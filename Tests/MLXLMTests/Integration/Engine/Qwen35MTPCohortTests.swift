@@ -282,24 +282,30 @@ struct Qwen35MTPCohortTests {
                 environment: environment, defaultLimit: defaultLimit) == expected)
     }
 
-    @Test("the 35B-A3B MoE geometry defaults to cohorts of two, dense targets to one row")
-    func defaultsBySparsity() throws {
-        #expect(Qwen35InlineMTPAssistant.defaultSpeculativeBatchLimit(sparseTarget: true) == 2)
-        #expect(Qwen35InlineMTPAssistant.defaultSpeculativeBatchLimit(sparseTarget: false) == 1)
+    @Test("every target loads with one row unless the environment sets the limit")
+    func defaultsToOneRow() throws {
         let dense = try fixture()
         let sparse = try fixture(experts: 4)
-        #expect(!Qwen35InlineMTPAssistant.takesSparseDefault(dense.0.configuration))
-        #expect(Qwen35InlineMTPAssistant.takesSparseDefault(sparse.0.configuration))
-        // The loaded limits follow the runner's DARKBLOOM_QWEN_MTP_MAX_BATCH.
+        #expect(!dense.1.cohortGeometry)
+        #expect(sparse.1.cohortGeometry)
+        // The loaded limits follow the runner's DARKBLOOM_QWEN_MTP_MAX_BATCH, else one row.
         let environment = ProcessInfo.processInfo.environment
-        #expect(
-            dense.1.speculativeBatchLimit
-                == Qwen35InlineMTPAssistant.speculativeBatchLimit(
-                    environment: environment, defaultLimit: 1))
-        #expect(
-            sparse.1.speculativeBatchLimit
-                == Qwen35InlineMTPAssistant.speculativeBatchLimit(
-                    environment: environment, defaultLimit: 2))
+        let expected = Qwen35InlineMTPAssistant.speculativeBatchLimit(
+            environment: environment, defaultLimit: 1)
+        #expect(dense.1.speculativeBatchLimit == expected)
+        #expect(sparse.1.speculativeBatchLimit == expected)
+    }
+
+    @Test(
+        "a set DARKBLOOM_QWEN_MTP_MAX_BATCH (any non-empty value) overrides a host default",
+        arguments: [
+            (nil, false), ("", false), (" ", false), ("1", true), ("2", true), ("off", true),
+        ]
+            as [(String?, Bool)])
+    func environmentOverride(raw: String?, expected: Bool) {
+        let environment =
+            raw.map { [Qwen35InlineMTPAssistant.speculativeBatchEnvironmentKey: $0] } ?? [:]
+        #expect(Qwen35InlineMTPAssistant.environmentSetsSpeculativeBatch(environment) == expected)
     }
 
     /// A single decode row keeps the MTP seed path at depth zero even when a

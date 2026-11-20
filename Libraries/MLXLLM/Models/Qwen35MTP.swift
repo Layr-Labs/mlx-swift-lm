@@ -286,26 +286,37 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
     /// Decode rows that may speculate together in one round: each row drafts
     /// on its own history and one captured `[B, 1 + k]` verification scores
     /// every row's window; each row commits its own accepted prefix
-    /// (`commitsAcceptedPrefixPerRow`, switch `DARKBLOOM_QWEN_MTP_ROW_WIDTHS`). The engine reads it once, when
-    /// it binds the assistant. `DARKBLOOM_QWEN_MTP_MAX_BATCH` (1...8; `1` is the
-    /// kill switch, and any other set value also keeps one row) wins; unset,
-    /// the 35B-A3B geometry (experts, hidden 2,048) takes
-    /// `sparseDefaultSpeculativeBatch` and every other target one row.
-    /// Assigned values outside 1...8 are clamped. Only plain rectangular verification of a
-    /// standard inline assistant uses it (`maximumSpeculativeBatch`).
+    /// (`commitsAcceptedPrefixPerRow`, switch `DARKBLOOM_QWEN_MTP_ROW_WIDTHS`).
+    /// The engine reads it once, when it binds the assistant. Loading sets it
+    /// from `DARKBLOOM_QWEN_MTP_MAX_BATCH` (1...8; `1` is the kill switch, and
+    /// any other set value also keeps one row), else one row. A host may raise
+    /// it for a measured chip and geometry (`cohortGeometry`) when the
+    /// environment does not set it (`environmentSetsSpeculativeBatch`).
+    /// Assigned values outside 1...8 are clamped. Only plain rectangular
+    /// verification of a standard inline assistant uses it
+    /// (`maximumSpeculativeBatch`).
     public var speculativeBatchLimit: Int = 1 {
         didSet { speculativeBatchLimit = min(max(speculativeBatchLimit, 1), 8) }
     }
 
     static let speculativeBatchEnvironmentKey = "DARKBLOOM_QWEN_MTP_MAX_BATCH"
-    static let sparseDefaultSpeculativeBatch = 2
 
-    static func defaultSpeculativeBatchLimit(sparseTarget: Bool) -> Int {
-        sparseTarget ? sparseDefaultSpeculativeBatch : 1
+    /// Whether `DARKBLOOM_QWEN_MTP_MAX_BATCH` is set (non-empty), so it, not a
+    /// host default, decides the limit.
+    public static func environmentSetsSpeculativeBatch(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard
+            let raw = environment[speculativeBatchEnvironmentKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return false }
+        return !raw.isEmpty
     }
 
-    /// The measured MoE geometry (Qwen 3.5 / 3.6 35B-A3B): experts and a
-    /// 2,048-wide residual. Larger MoE targets keep one row until measured.
+    /// The measured cohort geometry (Qwen 3.5 / 3.6 35B-A3B): experts and a
+    /// 2,048-wide residual. Other targets keep one row until measured.
+    public var cohortGeometry: Bool { Self.takesSparseDefault(target.configuration) }
+
     static func takesSparseDefault(_ configuration: Qwen35TextConfiguration) -> Bool {
         configuration.numExperts > 0 && configuration.hiddenSize <= 2048
     }
@@ -355,8 +366,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         super.init()
         speculativeBatchLimit = Self.speculativeBatchLimit(
             environment: ProcessInfo.processInfo.environment,
-            defaultLimit: Self.defaultSpeculativeBatchLimit(
-                sparseTarget: Self.takesSparseDefault(target.configuration)))
+            defaultLimit: 1)
     }
 
     static func resolvedVerificationMode(
