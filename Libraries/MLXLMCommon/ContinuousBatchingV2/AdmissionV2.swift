@@ -713,7 +713,7 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
         defer { lock.unlock() }
         return CBv2AdmissionCeilings(
             bytesCapacity: _bytesCapacity,
-            admissibleBytesCapacity: _bytesCapacity - externalReserveBytes)
+            admissibleBytesCapacity: max(0, _bytesCapacity - externalReserveBytes - watermark))
     }
 
     /// The ceiling every reservation is checked against. Callers hold `lock`.
