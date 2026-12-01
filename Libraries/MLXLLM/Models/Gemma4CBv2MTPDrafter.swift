@@ -3,8 +3,9 @@
 // ContinuousBatchingV2 drafter adapter: `CBv2MTPDrafter` over the v1
 // `Gemma4AssistantDraftModel`. The engine hands per-row frozen-KV captures
 // (`CBv2MTPRowCapture`); this adapter owns padding, mask construction,
-// target-embedding lookup, and the greedy argmax chain — the drafter module
-// itself is reused unchanged.
+// target-embedding lookup, and the greedy argmax chain (a coupled round takes
+// the engine's proposals instead) — the drafter module itself is reused
+// unchanged.
 //
 // Round invariants (must match the v1 `runGemma4MTPGreedyRound` semantics):
 //  - The query RoPE position is CONSTANT for every draft step of a round
@@ -30,7 +31,7 @@ import MLXLMCommon
 /// CBv2 engine drafter for Gemma 4 MTP. Construct once per (drafter, target)
 /// pair; `init` binds the drafter to the target so compatibility validation
 /// errors surface at construction, not mid-round.
-public final class Gemma4CBv2MTPDrafter: CBv2MTPDrafter {
+public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     /// Round-scoped state built by `prepare(rows:)`: the padded/stacked
     /// shared KV, the per-row padding masks, and the constant anchor
@@ -65,7 +66,8 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPDrafter {
 
     public var mtpTargetIdentity: ObjectIdentifier? { ObjectIdentifier(target) }
 
-    /// Drafts remain greedy proposals. The engine accepts only their prefix
+    /// Drafts are greedy proposals, or a coupled round's keyed race
+    /// (`CBv2MTPCoupledStepDrafter`). The engine accepts only their prefix
     /// matching independently keyed samples from the real target distribution,
     /// emits the target correction at the first mismatch and discards the
     /// rejected suffix. This needs no persistent assistant history or draft
@@ -113,6 +115,25 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPDrafter {
     public func draftStep(
         tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
     ) -> (tokens: MLXArray, hidden: MLXArray) {
+        let (logits, newHidden) = draftLogits(tokens: tokens, hidden: hidden, prepared: prepared)
+        return (logits.argMax(axis: -1).asType(.int32), newHidden)
+    }
+
+    /// Sampled rows propose the selection's keyed race over the draft logits;
+    /// the selection gives greedy rows the argmax, as `draftStep` does.
+    public func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture, step: Int,
+        selection: CBv2MTPBlockProposalSelection
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        let (logits, newHidden) = draftLogits(tokens: tokens, hidden: hidden, prepared: prepared)
+        let next = selection.propose(logits, step: step) ?? logits.argMax(axis: -1)
+        return (next.asType(.int32), newHidden)
+    }
+
+    /// One drafter step: `[B, vocab]` draft logits and the next hidden.
+    private func draftLogits(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
+    ) -> (logits: MLXArray, hidden: MLXArray) {
         guard let prepared = prepared as? Prepared else {
             preconditionFailure(
                 "Gemma4CBv2MTPDrafter.draftStep: prepared capture "
@@ -127,8 +148,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPDrafter {
             sharedKV: prepared.sharedKV,
             positionOffset: prepared.positionOffset,
             masks: prepared.masks)
-        let next = logits.squeezed(axis: 1).argMax(axis: -1).asType(.int32)
-        return (next, newHidden)
+        return (logits.squeezed(axis: 1), newHidden)
     }
 
     // MARK: - Padding + masks (B > 1)

@@ -486,7 +486,7 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
-/// Coupled proposals for one block round (`CBv2MTPConfig.coupledProposals`):
+/// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's
 /// verify draw runs at that row's output index (`generatedTokenCount + step`),
@@ -522,6 +522,18 @@ public protocol CBv2MTPCoupledBlockDrafter: CBv2MTPBatchedBlockDrafter {
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int, selection: CBv2MTPBlockProposalSelection
     ) -> MLXArray
+}
+
+/// A stateless step drafter that can propose with its rows' verify noise, as
+/// `CBv2MTPCoupledBlockDrafter` does for block drafters. The engine calls this
+/// instead of `draftStep` only for a round with a selection.
+public protocol CBv2MTPCoupledStepDrafter: CBv2MTPDrafter {
+    /// `draftStep` for draft index `step`, with the proposals taken from
+    /// `selection` over the step's draft logits. The hidden is unchanged.
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture, step: Int,
+        selection: CBv2MTPBlockProposalSelection
+    ) -> (tokens: MLXArray, hidden: MLXArray)
 }
 
 // MARK: - Config
@@ -705,7 +717,8 @@ public struct CBv2MTPConfig: Sendable {
     /// measuring it; `DARKBLOOM_CBV2_MTP_COST_CURVE=0` turns it off. No value
     /// turns it on for a family that has not opted in. Tokens are unaffected.
     public var costCurveDepthSelection: Bool
-    /// Coupled drafting for drafters that adopt `CBv2MTPCoupledBlockDrafter`:
+    /// Coupled drafting for drafters that adopt `CBv2MTPCoupledBlockDrafter`
+    /// or `CBv2MTPCoupledStepDrafter`:
     /// a sampled row under exact target-prefix acceptance proposes the keyed
     /// race its verify draw runs at each output index, instead of the draft's
     /// argmax. Output is unchanged (exact acceptance commits only the

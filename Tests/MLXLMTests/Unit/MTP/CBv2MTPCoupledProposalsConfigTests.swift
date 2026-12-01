@@ -6,9 +6,10 @@ import Testing
 extension UnitTests {
     /// Coupled drafting (`CBv2MTPConfig.coupledProposals`) is off unless a
     /// configuration opts in, and only sampled rows outside any grammar couple
-    /// (`EngineLoopV2.mtpCouplesProposals`). Only block drafters that adopt
-    /// `CBv2MTPCoupledBlockDrafter` (Inkling 2's DSpark drafter) receive a
-    /// selection, so every other family's rounds are unchanged.
+    /// (`EngineLoopV2.mtpCouplesProposals`). Only drafters that adopt
+    /// `CBv2MTPCoupledBlockDrafter` (Inkling 2's DSpark drafter) or
+    /// `CBv2MTPCoupledStepDrafter` (Gemma 4's drafter) receive a selection, so
+    /// every other family's rounds are unchanged.
     struct CBv2MTPCoupledProposalsConfigTests {
         @Test func offUnlessAConfigurationOptsIn() {
             #expect(!CBv2MTPConfig().coupledProposals)
