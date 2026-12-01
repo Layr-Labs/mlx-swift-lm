@@ -1925,6 +1925,15 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         max(0, admission.admissibleBytesCapacity)
     }
 
+    /// The admission ledger's capacity and admissible ceiling from one ledger
+    /// read. A host that derives a grant floor from both reads this pair, not
+    /// `capacity().kvBytesCapacity` (the step-published gauge) beside
+    /// `admissibleKVBytesCapacity` (the live ledger): a resize can land
+    /// between those two reads.
+    public var admissionCeilings: CBv2AdmissionCeilings {
+        admission.ceilings
+    }
+
     /// Runtime KV-budget update (multi-model co-residency re-slicing): fans
     /// out to the admission ledger and the KV backend. Safe from any thread
     /// — both ledgers are lock-protected, and a step racing the update sees

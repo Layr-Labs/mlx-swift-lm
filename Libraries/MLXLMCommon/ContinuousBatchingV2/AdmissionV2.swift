@@ -123,6 +123,21 @@ public enum CBv2BackendConstructionError: Error, Equatable {
     case liveReservations
 }
 
+// MARK: - Admission ceilings
+
+/// The admission ledger's two ceilings, read together under the ledger lock:
+/// the KV byte capacity, and the ceiling every reservation is checked against
+/// (capacity minus the external carve minus the watermark, clamped at zero).
+public struct CBv2AdmissionCeilings: Sendable, Equatable {
+    public let bytesCapacity: Int
+    public let admissibleBytesCapacity: Int
+
+    public init(bytesCapacity: Int, admissibleBytesCapacity: Int) {
+        self.bytesCapacity = bytesCapacity
+        self.admissibleBytesCapacity = admissibleBytesCapacity
+    }
+}
+
 // MARK: - AdmissionV2
 
 /// Byte-ledger admission controller. Thread-safe: `canEverFit` runs on the
@@ -687,6 +702,18 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _bytesCapacity - externalReserveBytes - watermark
+    }
+
+    /// The ledger capacity and the admissible ceiling from ONE lock hold.
+    /// A host deriving a re-slice floor from both must not pair the
+    /// step-published capacity gauge with a live ledger value: a resize can
+    /// land between the two reads.
+    public var ceilings: CBv2AdmissionCeilings {
+        lock.lock()
+        defer { lock.unlock() }
+        return CBv2AdmissionCeilings(
+            bytesCapacity: _bytesCapacity,
+            admissibleBytesCapacity: max(0, _bytesCapacity - externalReserveBytes - watermark))
     }
 
     /// The ceiling every reservation is checked against. Callers hold `lock`.
