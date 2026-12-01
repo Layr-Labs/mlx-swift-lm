@@ -64,6 +64,37 @@ final class CBv2ParityScriptedDrafter: CBv2MTPDrafter {
     }
 }
 
+/// The real Gemma drafter, counting the steps that received a coupled
+/// selection (`CBv2MTPCoupledStepDrafter`).
+final class CBv2CoupledStepSpyDrafter: CBv2MTPCoupledStepDrafter {
+    private let base: Gemma4CBv2MTPDrafter
+    private(set) var coupledSteps = 0
+
+    init(_ base: Gemma4CBv2MTPDrafter) { self.base = base }
+
+    var mtpTargetIdentity: ObjectIdentifier? { base.mtpTargetIdentity }
+    var supportsTargetPrefixAcceptance: Bool { base.supportsTargetPrefixAcceptance }
+
+    func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
+        base.prepare(rows: rows)
+    }
+
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        base.draftStep(tokens: tokens, hidden: hidden, prepared: prepared)
+    }
+
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture, step: Int,
+        selection: CBv2MTPBlockProposalSelection
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        coupledSteps += 1
+        return base.draftStep(
+            tokens: tokens, hidden: hidden, prepared: prepared, step: step, selection: selection)
+    }
+}
+
 private final class CBv2ParityConstantSampler: CBv2StepSampler {
     func sample(
         logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
@@ -317,7 +348,8 @@ struct CBv2MTPEngineParityTests {
         sampler: CBv2StepSampler = CBv2DefaultSampler(),
         verificationMode: CBv2MTPVerificationMode = .serialTarget,
         maxAutomaticRectangularTokens: Int = 8,
-        constrainedSpeculation: Bool = false
+        constrainedSpeculation: Bool = false,
+        coupledProposals: Bool = false
     ) -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         let depth = fixedDepth ?? k
@@ -327,7 +359,8 @@ struct CBv2MTPEngineParityTests {
             fixedDraftTokens: depth,
             verificationMode: verificationMode,
             maxAutomaticRectangularTokens: maxAutomaticRectangularTokens,
-            constrainedSpeculation: constrainedSpeculation)
+            constrainedSpeculation: constrainedSpeculation,
+            coupledProposals: coupledProposals)
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
             layerKinds: kinds,
@@ -584,6 +617,36 @@ struct CBv2MTPEngineParityTests {
                 #expect((actual[row].usage?.timing.mtpRounds ?? 0) > 0)
             }
             #expect(metrics.rounds > 0)
+        }
+    }
+
+    /// Coupled proposals reach the Gemma step drafter only for sampled rows,
+    /// and never change the output: exact acceptance emits the target's
+    /// keyed draws, so a seeded row gets the same tokens with coupling on or off.
+    @Test func coupledProposalsReachSampledRowsWithoutChangingTokens() async throws {
+        let fixture = try makeFixture()
+        let prompt = makePromptTokens(length: 13, seed: 301, vocabSize: vocabSize)
+        var sampled = request(id: 31, prompt: prompt, maxTokens: 24)
+        sampled.sampling = .init(temperature: 1, seed: 4242)
+        let greedy = request(id: 32, prompt: prompt, maxTokens: 24)
+        for item in [sampled, greedy] {
+            var tokens: [Bool: [Int]] = [:]
+            for coupled in [false, true] {
+                let spy = CBv2CoupledStepSpyDrafter(try realDrafter(fixture))
+                let engine = makeEngine(
+                    target: fixture.target, drafter: spy, coupledProposals: coupled)
+                let result = try await run(engine, item)
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                await engine.shutdown()
+                let label = "temperature \(item.sampling.temperature), coupled \(coupled)"
+                #expect(result.tokens.count == 24, "\(label)")
+                #expect(metrics.rounds > 0, "\(label)")
+                #expect(
+                    (spy.coupledSteps > 0) == (coupled && item.sampling.temperature > 0), "\(label)"
+                )
+                tokens[coupled] = result.tokens
+            }
+            #expect(tokens[true] == tokens[false], "temperature \(item.sampling.temperature)")
         }
     }
 
