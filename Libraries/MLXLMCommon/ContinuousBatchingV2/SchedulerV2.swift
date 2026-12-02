@@ -291,6 +291,15 @@ public final class SchedulerV2 {
     /// the block snapping (not covered by the grid).
     public var fixedPrefillChunkGrid: Int?
 
+    /// Whether a text prompt that finishes in this step may be admitted past
+    /// a full complement of partial prefills
+    /// (`CBv2SchedulerConfig.finishingPromptsPassPartialCap`). A fixed grid
+    /// keeps serialized admission. Shared by `plan()` and the first-token
+    /// projection.
+    var finishingPromptsMayPassPartialCap: Bool {
+        config.finishingPromptsPassPartialCap && fixedPrefillChunkGrid == nil
+    }
+
     /// Starvation guard for block-sized vision chunks (PR#63 review): the id
     /// of a row whose next multimodal block fits a FULL step budget (submit
     /// validates that) but not the budget REMAINING after earlier rows were
@@ -827,6 +836,10 @@ public final class SchedulerV2 {
                 // Mean-TTFT prefill serialization (opt-in): a full complement
                 // of mid-prefill running rows blocks further admission. FCFS:
                 // a capped head waiter must not be jumped, so the pass ends.
+                // A full complement still admits a text prompt that finishes
+                // in this step (`finishingPromptsPassPartialCap`); a waiter
+                // that would stay mid-prompt is then passed over below.
+                var partialCapFull = false
                 if let cap = config.maxConcurrentPartialPrefills, cap > 0 {
                     // cap > 0: nonpositive values are treated as UNLIMITED
                     // (fail-open to the historical interleave) — a cap of 0
@@ -835,7 +848,11 @@ public final class SchedulerV2 {
                     // counter covers running-pass assignments AND earlier
                     // admissions this plan; a row whose final chunk samples
                     // this step frees its slot for the successor.
-                    guard midPrefillAssigned < cap else { break }
+                    if midPrefillAssigned >= cap {
+                        guard finishingPromptsMayPassPartialCap, rec.request.multimodal == nil
+                        else { break }
+                        partialCapFull = true
+                    }
                 }
                 // Mixed-step prefill quota. Every admission is prefill work,
                 // so an exhausted quota ends the pass (like an exhausted
@@ -871,8 +888,18 @@ public final class SchedulerV2 {
                     // Same starvation guard as the running path: a head-of-
                     // queue block that fits a full budget but not what the
                     // running rows left over gets first claim next step.
-                    if deferredBlockRequestID == nil { deferredBlockRequestID = rec.id }
+                    // Never past a full complement: the deferred row's next
+                    // admission skips the partial cap.
+                    if !partialCapFull, deferredBlockRequestID == nil {
+                        deferredBlockRequestID = rec.id
+                    }
                     break
+                }
+                // Past a full complement only a prompt this chunk finishes is
+                // admitted; one that would stay mid-prompt keeps its place.
+                if partialCapFull, rec.remainingTokens - chunk > 1 {
+                    wIdx += 1
+                    continue
                 }
                 if let capacity {
                     // Mirrors the running path's striped shrink: a stripe the
