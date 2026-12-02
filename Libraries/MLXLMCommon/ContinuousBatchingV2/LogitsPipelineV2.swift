@@ -15,7 +15,9 @@
 //       re-binned from scratch in the step path.
 //   (3) temperature divide (greedy rows use 1.0 — argmax-invariant).
 //   (4) top-k / top-p / min-p via a single descending vocab sort + cumsum
-//       threshold, per-row parameters broadcast as [B, 1] tensors.
+//       threshold, per-row parameters broadcast as [B, 1] tensors. A row
+//       whose top-k is at most `topKFirstLimit` sorts only its top-k
+//       candidates (`applyTopKFirst`) instead of the whole vocab.
 //
 // Batch-composition invariance: every transform is row-independent (per-row
 // reductions along the vocab axis only), so a row's transformed logits
@@ -119,6 +121,9 @@ public final class LogitsPipelineV2 {
     private var topK: MLXArray?  // [B, 1] int32; disabled rows = vocabSize
     private var topP: MLXArray?  // [B, 1]; disabled rows = 2.0 sentinel
     private var minP: MLXArray?  // [B, 1]; disabled rows = 0.0
+    /// Stage (4)'s top-k-first plan (`TopKFirstPlan`), nil when every row
+    /// takes the full sort.
+    private var topKFirst: TopKFirstPlan?
     private var biasMatrix: MLXArray?  // [B, vocab] float32
 
     // Penalty state (incrementally maintained; see `commit`).
@@ -233,6 +238,11 @@ public final class LogitsPipelineV2 {
         topK = anyTopKPMinP ? MLXArray(topKs).reshaped([b, 1]) : nil
         topP = anyTopKPMinP ? MLXArray(topPs).reshaped([b, 1]) : nil
         minP = anyTopKPMinP ? MLXArray(minPs).reshaped([b, 1]) : nil
+        topKFirst =
+            anyTopKPMinP
+            ? TopKFirstPlan(
+                topKs: topKs, sampled: rows.map { $0.params.temperature >= Self.greedyEpsilon },
+                vocabSize: vocabSize) : nil
 
         biasMatrix = anyBias ? Self.buildBiasMatrix(rows: rows, vocabSize: vocabSize) : nil
 
@@ -276,6 +286,7 @@ public final class LogitsPipelineV2 {
         topK = nil
         topP = nil
         minP = nil
+        topKFirst = nil
         biasMatrix = nil
         outputCounts = nil
         repWindowCounts = nil
@@ -369,7 +380,7 @@ public final class LogitsPipelineV2 {
 
         // (4) top-k / top-p / min-p via one descending sort + cumsum.
         if anyTopKPMinP, let topK, let topP, let minP {
-            x = Self.applyTopKTopPMinP(x, topK: topK, topP: topP, minP: minP)
+            x = Self.applyTopKTopPMinP(x, topK: topK, topP: topP, minP: minP, topKFirst: topKFirst)
         }
 
         return Output(sampling: x, rawLogprobs: rawLogprobs)
@@ -438,11 +449,87 @@ public final class LogitsPipelineV2 {
 
     // MARK: - Vectorized top-k/top-p/min-p
 
+    /// `DARKBLOOM_CBV2_TOPK_FIRST`: `0`, `false`, `no` or `off` (trimmed, any
+    /// case) gives every row the full sort again; unset or any other value
+    /// sorts only the top-k candidates of a row whose top-k is at most
+    /// `topKFirstLimit`. Read once per process.
+    public static let topKFirstEnabled = topKFirstSwitch(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func topKFirstSwitch(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_TOPK_FIRST"] else { return true }
+        return !["0", "false", "no", "off"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// The largest top-k a row may have and still sort only its candidates.
+    static let topKFirstLimit = 1_024
+
+    /// How a batch's rows take stage (4), decided per row from that row's own
+    /// parameters only, so a row's filter never depends on its batchmates. A
+    /// sampled row whose top-k is at most `topKFirstLimit` sorts only its
+    /// candidates; a greedy row keeps its logits as they are (the full sort
+    /// keeps every token of it: its top-k, top-p and min-p are disabled); any
+    /// other sampled row takes the full sort.
+    struct TopKFirstPlan {
+        /// The most candidates any row needs: the largest such top-k.
+        let width: Int
+        /// `[B, 1]` rows that sort only their candidates; nil when every row
+        /// does.
+        let fastRows: MLXArray?
+        /// `[B, 1]` greedy rows, when no row needs the full sort and some
+        /// row is greedy.
+        let greedyRows: MLXArray?
+        /// Whether some sampled row takes the full sort.
+        let needsFullSort: Bool
+
+        /// nil when no sampled row sorts only its candidates, or the switch
+        /// is off.
+        init?(topKs: [Int32], sampled: [Bool], vocabSize: Int, enabled: Bool = topKFirstEnabled) {
+            guard enabled, topKs.count == sampled.count else { return nil }
+            let fast = zip(topKs, sampled).map { topK, sampled in
+                sampled && topK > 0 && Int(topK) <= LogitsPipelineV2.topKFirstLimit
+                    && Int(topK) < vocabSize
+            }
+            guard let width = zip(topKs, fast).filter({ $0.1 }).map({ Int($0.0) }).max() else {
+                return nil
+            }
+            self.width = width
+            needsFullSort = zip(fast, sampled).contains { fast, sampled in sampled && !fast }
+            fastRows = fast.allSatisfy { $0 } ? nil : MLXArray(fast).reshaped([fast.count, 1])
+            greedyRows =
+                !needsFullSort && sampled.contains(false)
+                ? MLXArray(sampled.map { !$0 }).reshaped([sampled.count, 1]) : nil
+        }
+    }
+
+    /// Stage (4). Rows in `topKFirst` sort only their top-k candidates
+    /// (`applyTopKFirst`), greedy rows beside them are left as they are, and
+    /// every other row takes the single full sort (`applyFullSort`).
+    static func applyTopKTopPMinP(
+        _ logits: MLXArray, topK: MLXArray, topP: MLXArray, minP: MLXArray,
+        topKFirst: TopKFirstPlan? = nil
+    ) -> MLXArray {
+        guard let topKFirst else {
+            return applyFullSort(logits, topK: topK, topP: topP, minP: minP)
+        }
+        let candidates = applyTopKFirst(
+            logits, width: topKFirst.width, topK: topK, topP: topP, minP: minP)
+        if topKFirst.needsFullSort, let fastRows = topKFirst.fastRows {
+            return which(
+                fastRows, candidates, applyFullSort(logits, topK: topK, topP: topP, minP: minP))
+        }
+        if let greedyRows = topKFirst.greedyRows {
+            return which(greedyRows, logits, candidates)
+        }
+        return candidates
+    }
+
     /// Single-sort implementation of stage (4). All three filters share one
     /// descending sort and one cumsum (vLLM's native path). The most
     /// probable token of each row is kept by construction, so a fully
     /// masked row cannot exist.
-    static func applyTopKTopPMinP(
+    static func applyFullSort(
         _ logits: MLXArray, topK: MLXArray, topP: MLXArray, minP: MLXArray
     ) -> MLXArray {
         let vocab = logits.dim(-1)
@@ -450,10 +537,41 @@ public final class LogitsPipelineV2 {
         let sortedIndices = argSort(-logits, axis: -1)
         let sortedLogits = takeAlong(logits, sortedIndices, axis: -1)
         let probs = softmax(sortedLogits, axis: -1)
-        let cumulative = cumsum(probs, axis: -1)
+        let masked = filterSorted(
+            sortedLogits, probs: probs, ranks: ranks(vocab), topK: topK, topP: topP, minP: minP)
+        // Scatter back to original token order: the sort is a permutation,
+        // so every position is written once.
+        return putAlong(negativeInfinity(like: logits), sortedIndices, values: masked, axis: -1)
+    }
 
+    /// Stage (4) over each row's `width` most probable candidates, best first.
+    /// Their probabilities are taken against the whole row
+    /// (`logSumExp`), so top-p and min-p read the same mass the full sort
+    /// reads; every token outside the candidates is dropped, as a row's top-k
+    /// (at most `width`) drops it. Rounding of that mass can differ from the
+    /// full sort's in the last bit, so a token whose cumulative mass sits
+    /// exactly on top-p can fall on the other side.
+    static func applyTopKFirst(
+        _ logits: MLXArray, width: Int, topK: MLXArray, topP: MLXArray, minP: MLXArray
+    ) -> MLXArray {
+        let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
+        let candidateLogits = takeAlong(logits, candidates, axis: -1)
+        let order = argSort(-candidateLogits, axis: -1)
+        let sortedIndices = takeAlong(candidates, order, axis: -1)
+        let sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        let probs = exp(sortedLogits - logSumExp(logits, axis: -1, keepDims: true))
+        let masked = filterSorted(
+            sortedLogits, probs: probs, ranks: ranks(width), topK: topK, topP: topP, minP: minP)
+        return putAlong(negativeInfinity(like: logits), sortedIndices, values: masked, axis: -1)
+    }
+
+    /// The three filters over descending `sortedLogits` and their `probs`.
+    private static func filterSorted(
+        _ sortedLogits: MLXArray, probs: MLXArray, ranks: MLXArray,
+        topK: MLXArray, topP: MLXArray, minP: MLXArray
+    ) -> MLXArray {
+        let cumulative = cumsum(probs, axis: -1)
         // top-k: keep ranks < k (disabled rows carry k == vocab).
-        let ranks = MLXArray(Array(0 ..< Int32(vocab))).reshaped([1, vocab])
         var keep = ranks .< topK
         // top-p: keep tokens whose preceding cumulative mass is within p
         // (the first token crossing the threshold stays in). Disabled rows
@@ -463,17 +581,32 @@ public final class LogitsPipelineV2 {
         // descending sort). Disabled rows carry 0.
         let maxProb = probs[0..., ..<1]
         keep = keep .&& (probs .>= (minP * maxProb))
+        return which(keep, sortedLogits, MLXArray(-Float.infinity))
+    }
 
-        let masked = which(keep, sortedLogits, MLXArray(-Float.infinity))
+    private static func negativeInfinity(like logits: MLXArray) -> MLXArray {
+        full(logits.shape, values: MLXArray(-Float.infinity), dtype: logits.dtype)
+    }
 
-        // Scatter back to original token order via the inverse permutation.
-        let inverse = putAlong(
-            MLXArray.zeros(like: sortedIndices),
-            sortedIndices,
-            values: broadcast(ranks.asType(sortedIndices.dtype), to: sortedIndices.shape),
-            axis: -1
-        )
-        return takeAlong(masked, inverse, axis: -1)
+    /// `[1, count]` int32 ranks `0 ..< count`, built once per count.
+    static func ranks(_ count: Int) -> MLXArray { rankCache.ranks(count) }
+
+    private static let rankCache = RankCache()
+
+    private final class RankCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var arrays: [Int: MLXArray] = [:]
+
+        func ranks(_ count: Int) -> MLXArray {
+            lock.withLock {
+                if let cached = arrays[count] { return cached }
+                if arrays.count >= 64 { arrays.removeAll() }
+                // Data-backed (no lazy node), so every engine thread may read it.
+                let ranks = MLXArray(Array(0 ..< Int32(count)), [1, count])
+                arrays[count] = ranks
+                return ranks
+            }
+        }
     }
 
     // MARK: - Membership-change tensor builders
