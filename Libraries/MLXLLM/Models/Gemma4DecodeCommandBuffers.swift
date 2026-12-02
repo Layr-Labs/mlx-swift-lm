@@ -16,12 +16,39 @@ import MLXLMCommon
 /// memory. Longer prefill chunks, and MTP rounds with a longer row, keep the
 /// defaults. Results do not depend on the partitioning.
 enum Gemma4DecodeCommandBuffers {
-    /// Nemotron Super's measured value: 100 operations per command buffer; the
-    /// input bound (1 TiB) never triggers.
-    static let limits = GPU.CommandBufferLimits(operations: 100, megabytes: 1 << 20)
+    /// `DARKBLOOM_GEMMA4_CB_OPS`: operations per command buffer for those
+    /// steps and rounds. A whole number (surrounding whitespace ignored); 0 or
+    /// less keeps MLX's defaults; unset or anything else is
+    /// `defaultOperations`. Read once per process.
+    static let operationsKey = "DARKBLOOM_GEMMA4_CB_OPS"
 
-    /// MTP rounds take `limits` unless `DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS`
-    /// is set to something other than 1, true, yes or on.
+    /// Nemotron Super's measured value, 100. Inkling 2 measured 400 and 1,000
+    /// about 10 % faster than 100 on an M5 Max; Gemma 4 has not been measured.
+    static let defaultOperations = 100
+
+    static let configuredOperations = operations(
+        ProcessInfo.processInfo.environment[operationsKey])
+
+    static func operations(_ raw: String?) -> Int? {
+        guard let raw, let value = Int(raw.trimmingCharacters(in: .whitespaces)) else {
+            return defaultOperations
+        }
+        return value > 0 ? value : nil
+    }
+
+    /// `operations` per command buffer; the input bound (1 TiB) never
+    /// triggers. With `configuredOperations` nil the steps keep MLX's
+    /// defaults (`configuredLimits` is nil) and this keeps the default count.
+    static let limits = GPU.CommandBufferLimits(
+        operations: configuredOperations ?? defaultOperations, megabytes: 1 << 20)
+
+    /// The limits steps take: nil when `DARKBLOOM_GEMMA4_CB_OPS` is 0 or less.
+    static let configuredLimits: GPU.CommandBufferLimits? =
+        configuredOperations == nil ? nil : limits
+
+    /// MTP rounds take `configuredLimits` unless
+    /// `DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS` is set to something other than
+    /// 1, true, yes or on.
     static let speculativeEnabled = speculativeEnabled(
         ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS"])
 
@@ -40,13 +67,13 @@ enum Gemma4DecodeCommandBuffers {
 
 extension Gemma4TextModel: CBv2DecodeCommandBufferLimitsProviding {
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
-        Gemma4DecodeCommandBuffers.limits
+        Gemma4DecodeCommandBuffers.configuredLimits
     }
 
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         let enabled =
             Gemma4DecodeCommandBuffers.speculativeOverrideForTesting
             ?? Gemma4DecodeCommandBuffers.speculativeEnabled
-        return enabled ? Gemma4DecodeCommandBuffers.limits : nil
+        return enabled ? Gemma4DecodeCommandBuffers.configuredLimits : nil
     }
 }
