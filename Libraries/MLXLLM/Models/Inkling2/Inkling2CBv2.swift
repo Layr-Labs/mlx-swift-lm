@@ -452,11 +452,23 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
     }
 }
 
-/// Decode steps commit by operation count only (see `FlintDecodeCommandBuffers`);
-/// results never depend on the partitioning.
+/// Decode steps, and MTP rounds whose rows each carry at most 8 tokens, commit by
+/// operation count only (see `FlintDecodeCommandBuffers`); results never depend
+/// on the partitioning.
 extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
         Self.decodeCommandBufferOperations.map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+    }
+
+    /// MTP rounds (the drafter and the verification forward) commit like decode
+    /// steps. MLX's defaults commit at 40-50 MB of distinct inputs; each layer's
+    /// routed-expert banks (about 650 MB, NVFP4) and BF16 attention (about 55 MB)
+    /// pass that, so a round committed after almost every one of a token's 48
+    /// layer applications and waited on MLX's ten command buffers in flight.
+    public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        Self.mtpCommandBufferOperations.map {
             GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
         }
     }
@@ -469,4 +481,18 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
     }()
+
+    static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
+
+    /// Operations per MTP-round command buffer: 400, as decode.
+    /// `DARKBLOOM_INKLING2_MTP_CB_OPS` overrides it; 0 keeps MLX's defaults.
+    static let mtpCommandBufferOperations = commandBufferOperations(
+        ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey])
+
+    /// A whole number of operations; 0 or less is nil (MLX's defaults); unset
+    /// or anything else is 400.
+    static func commandBufferOperations(_ raw: String?) -> Int? {
+        guard let raw, let value = Int(raw) else { return 400 }
+        return value > 0 ? value : nil
+    }
 }
