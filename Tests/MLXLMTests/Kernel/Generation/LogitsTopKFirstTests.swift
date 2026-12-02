@@ -147,15 +147,15 @@ extension KernelTests {
             #expect(mixed?.width == 40 && mixed?.needsFullSort == true)
         }
 
-        @Test func theSwitchTurnsOffOnlyForOffWords() {
+        @Test func theSwitchIsOnOnlyForOnWords() {
             let key = "DARKBLOOM_CBV2_TOPK_FIRST"
-            for off in ["0", "off", "false", "no", " OFF "] {
-                #expect(!LogitsPipelineV2.topKFirstSwitch(environment: [key: off]), "\(off)")
-            }
-            for on in ["1", "on", ""] {
+            for on in ["1", "on", "true", "yes", " ON "] {
                 #expect(LogitsPipelineV2.topKFirstSwitch(environment: [key: on]), "\(on)")
             }
-            #expect(LogitsPipelineV2.topKFirstSwitch(environment: [:]))
+            for off in ["0", "off", "false", "no", "", "2"] {
+                #expect(!LogitsPipelineV2.topKFirstSwitch(environment: [key: off]), "\(off)")
+            }
+            #expect(!LogitsPipelineV2.topKFirstSwitch(environment: [:]))
         }
     }
 }

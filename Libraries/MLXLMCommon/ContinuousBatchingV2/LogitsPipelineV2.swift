@@ -15,9 +15,10 @@
 //       re-binned from scratch in the step path.
 //   (3) temperature divide (greedy rows use 1.0 — argmax-invariant).
 //   (4) top-k / top-p / min-p via a single descending vocab sort + cumsum
-//       threshold, per-row parameters broadcast as [B, 1] tensors. A row
-//       whose top-k is at most `topKFirstLimit` sorts only its top-k
-//       candidates (`applyTopKFirst`) instead of the whole vocab.
+//       threshold, per-row parameters broadcast as [B, 1] tensors. With
+//       `DARKBLOOM_CBV2_TOPK_FIRST` on, a row whose top-k is at most
+//       `topKFirstLimit` sorts only its top-k candidates (`applyTopKFirst`)
+//       instead of the whole vocab.
 //
 // Batch-composition invariance: every transform is row-independent (per-row
 // reductions along the vocab axis only), so a row's transformed logits
@@ -449,16 +450,17 @@ public final class LogitsPipelineV2 {
 
     // MARK: - Vectorized top-k/top-p/min-p
 
-    /// `DARKBLOOM_CBV2_TOPK_FIRST`: `0`, `false`, `no` or `off` (trimmed, any
-    /// case) gives every row the full sort again; unset or any other value
-    /// sorts only the top-k candidates of a row whose top-k is at most
-    /// `topKFirstLimit`. Read once per process.
+    /// `DARKBLOOM_CBV2_TOPK_FIRST`: `1`, `true`, `yes` or `on` (trimmed, any
+    /// case) sorts only the top-k candidates of a row whose top-k is at most
+    /// `topKFirstLimit`; unset or any other value gives every row the full
+    /// sort. Off unless set: a host turns it on where it was measured. Read
+    /// once per process.
     public static let topKFirstEnabled = topKFirstSwitch(
         environment: ProcessInfo.processInfo.environment)
 
     static func topKFirstSwitch(environment: [String: String]) -> Bool {
-        guard let raw = environment["DARKBLOOM_CBV2_TOPK_FIRST"] else { return true }
-        return !["0", "false", "no", "off"].contains(
+        guard let raw = environment["DARKBLOOM_CBV2_TOPK_FIRST"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
