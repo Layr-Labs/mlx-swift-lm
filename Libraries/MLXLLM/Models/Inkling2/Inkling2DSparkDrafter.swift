@@ -65,6 +65,19 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         "DARKBLOOM_INKLING2_DSPARK_COMPILED_CHAIN")
     static var compiledChainEnabled: Bool { compiledChainOverride ?? compiledChainFromEnvironment }
 
+    /// A multi-row round runs each row's block forward over that row's own
+    /// context, then stacks the blocks: no right-padding of every row's
+    /// context K/V to the longest row, no cross-row concatenation and no
+    /// padding mask. Each row's block is the one its lone round builds; the
+    /// padded batch can move a draft across a bf16 near-tie, so only drafts
+    /// can differ, never a committed token (acceptance is exact). Off unless
+    /// `DARKBLOOM_INKLING2_DSPARK_ROW_BLOCKS=1` until it is measured: it
+    /// trades one copy of every row's context per layer for one block
+    /// forward per row. Tests set `rowBlocksOverride`.
+    @TaskLocal static var rowBlocksOverride: Bool? = nil
+    static let rowBlocksFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_ROW_BLOCKS")
+    static var rowBlocksEnabled: Bool { rowBlocksOverride ?? rowBlocksFromEnvironment }
+
     /// [context [B, depth, 3r] fp32, seeds [B] int32, base logits [B, depth, padded] bf16]
     /// -> [drafts [B, depth] int32]. Built in `init`, not lazily: a drafter
     /// may serve several engines, and Swift's lazy initialisation is not
@@ -485,12 +498,24 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             positions.append(round.position)
             rowContexts.append(round.contexts)
         }
-        let contexts = (0 ..< c.numHiddenLayers).map { layer in
-            Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
-        }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
-        let block = model.blockHidden(anchors: anchors, positions: positions, contexts: contexts)
+        let block: MLXArray
+        if batch > 1, Self.rowBlocksEnabled {
+            block = concatenated(
+                (0 ..< batch).map { row in
+                    model.blockHidden(
+                        anchors: anchors[row ..< (row + 1)], positions: [positions[row]],
+                        contexts: rowContexts[row].map {
+                            (keys: $0.keys, values: $0.values, mask: nil)
+                        })
+                }, axis: 0)
+        } else {
+            let contexts = (0 ..< c.numHiddenLayers).map { layer in
+                Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
+            }
+            block = model.blockHidden(anchors: anchors, positions: positions, contexts: contexts)
+        }
         let plan = model.markovPlan(
             rows: block[0..., 1 ... depth, 0...],
             markovFeatures: model.markovFeatures(
