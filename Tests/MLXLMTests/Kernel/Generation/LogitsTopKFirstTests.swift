@@ -3,7 +3,8 @@
 // Stage (4) of `LogitsPipelineV2`: a sampled row whose top-k is small sorts
 // only its candidates (`applyTopKFirst`) and keeps the full sort's tokens;
 // the full sort itself is unchanged; greedy rows are left as they are.
-// Synthetic rows on the CPU; a filter oracle, not a claim about model logits.
+// Synthetic rows on the CPU (a kernel test: MLX needs its Metal library
+// loaded); a filter oracle, not a claim about model logits.
 
 import Foundation
 import MLX
@@ -12,7 +13,7 @@ import Testing
 
 @testable import MLXLMCommon
 
-extension UnitTests {
+extension KernelTests {
     @Suite("Top-k-first filtering")
     struct LogitsTopKFirstTests {
         static let vocab = 4_096
