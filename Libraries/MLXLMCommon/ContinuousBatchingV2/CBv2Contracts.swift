@@ -933,6 +933,18 @@ public struct CBv2SchedulerConfig: Sendable {
     /// held back, nor is the one-shot deferred multimodal-block row. The
     /// first-token deadline projection charges every held step.
     public var decodeStepsBetweenPrefillChunks: Int = 0
+    /// A waiting text prompt whose whole remainder fits this step's chunk
+    /// never holds a partial-prefill slot, so it is admitted beside a full
+    /// complement of partial prefills (`maxConcurrentPartialPrefills`)
+    /// instead of waiting for them to finish; a waiter that would stay
+    /// mid-prompt is passed over, not admitted. A short prompt arriving during
+    /// a long prompt's prefill then gets its first token in the next step.
+    /// The first-token projection mirrors it. Chunk geometry and the step
+    /// budget are unchanged. Not under a fixed prefill chunk grid. Off
+    /// unless `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE` is on; a host may also
+    /// set it here.
+    public var finishingPromptsPassPartialCap: Bool =
+        CBv2SchedulerConfig.envFinishingPromptsPassPartialCap
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -957,6 +969,18 @@ public struct CBv2SchedulerConfig: Sendable {
         self.mixedStepPrefillTokenCap = mixedStepPrefillTokenCap
         self.maxWaiting = maxWaiting
         self.enablePrefixCache = enablePrefixCache
+    }
+
+    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE`: `1`, `true`, `yes` or `on`
+    /// (trimmed, any case) turns `finishingPromptsPassPartialCap` on; unset or
+    /// any other value leaves it off. Read once per process.
+    public static let envFinishingPromptsPassPartialCap = finishingPromptLane(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func finishingPromptLane(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     /// A request's ordinary chunk cap. First-token projection prices a

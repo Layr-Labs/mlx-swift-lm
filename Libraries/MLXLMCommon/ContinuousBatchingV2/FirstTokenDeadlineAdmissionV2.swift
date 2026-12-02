@@ -1083,7 +1083,11 @@ extension SchedulerV2 {
                     waitingIndex += 1
                     continue
                 }
-                guard midPrefillAssigned < 1, !promptWorkHeld else { break }
+                guard !promptWorkHeld else { break }
+                // As `plan()`: past the one partial slot, only a text prompt
+                // this step finishes is admitted.
+                let partialCapFull = midPrefillAssigned >= 1
+                if partialCapFull, !finishingPromptsMayPassPartialCap || row.isMultimodal { break }
                 let admissionHeadroom = prefillHeadroom()
                 guard admissionHeadroom > 0 else { break }
 
@@ -1102,6 +1106,10 @@ extension SchedulerV2 {
                     return .unbounded(reason: .prefixGeometryBlocked)
                 }
                 guard count > 0 else { break }
+                if partialCapFull, row.remainingKnownTokens - count > 1 {
+                    waitingIndex += 1
+                    continue
+                }
 
                 guard
                     let assignment = projectionAssignment(
