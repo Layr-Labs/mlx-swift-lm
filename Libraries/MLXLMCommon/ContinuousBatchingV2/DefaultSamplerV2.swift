@@ -561,7 +561,9 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 x,
                 topK: MLXArray(topKs).reshaped([b * w, 1]),
                 topP: MLXArray(topPs).reshaped([b * w, 1]),
-                minP: MLXArray(minPs).reshaped([b * w, 1]))
+                minP: MLXArray(minPs).reshaped([b * w, 1]),
+                topKFirst: LogitsPipelineV2.TopKFirstPlan(
+                    topKs: topKs, sampled: greedyFlags.map { !$0 }, vocabSize: vocab))
         }
         let probs = softmax(x, axis: -1)
         let noise = sampler.verifyExponentialNoise(rows: noiseRows, vocab: vocab)
