@@ -368,6 +368,15 @@ extension EngineLoopV2 {
                     capture.events.record(.promptEnd, position: range.upperBound)
                     continue
                 }
+                // `DARKBLOOM_PREFIX_CHECKPOINT_STRIDE` (`CBv2PrefixCheckpointStride`):
+                // `all` (the default) keeps every boundary; `last` the deepest
+                // and the coordinator's fork target.
+                guard
+                    CBv2PrefixCheckpointStride.current.admits(
+                        boundary: range.upperBound, chunk: recurrentCheckpointChunkGrid ?? cap,
+                        promptLength: rec.request.promptTokens.count,
+                        forkTarget: rec.request.prefixCheckpointTargetTokens)
+                else { continue }
                 let retention = capture.retention(
                     requestID: id, stride: nil,
                     hintTokens: rec.request.prefixCheckpointTargetTokens,
@@ -405,7 +414,11 @@ extension EngineLoopV2 {
                 recurrentCheckpointGeometry[id] = geometry
                 if !geometry.isArmed { rec.shortCheckpointCaptureDisarmed = true }
                 guard eligible, range.upperBound % cap == 0,
-                    range.upperBound < rec.request.promptTokens.count
+                    range.upperBound < rec.request.promptTokens.count,
+                    CBv2PrefixCheckpointStride.current.admits(
+                        boundary: range.upperBound, chunk: cap,
+                        promptLength: rec.request.promptTokens.count,
+                        forkTarget: rec.request.prefixCheckpointTargetTokens)
                 else { continue }
                 if capture.codec.assistant != nil {
                     guard
