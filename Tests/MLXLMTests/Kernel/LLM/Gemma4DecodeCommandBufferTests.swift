@@ -42,16 +42,59 @@ extension KernelTests {
 
         @Test func declaresDecodeLimitsOnlyThroughTheSteppableAdapter() throws {
             let adapter = CBv2SteppableLanguageModelAdapter(try gemma4())
-            #expect(adapter.decodeCommandBufferLimits == Gemma4DecodeCommandBuffers.limits)
+            #expect(
+                adapter.decodeCommandBufferLimits == Gemma4DecodeCommandBuffers.configuredLimits)
             // MTP rounds of decode and verification rows take the same limits.
             let requested = ProcessInfo.processInfo.environment[
                 "DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS"]
             #expect(
                 adapter.speculativeCommandBufferLimits
                     == (Gemma4DecodeCommandBuffers.speculativeEnabled(requested)
-                        ? Gemma4DecodeCommandBuffers.limits : nil))
-            #expect(Gemma4DecodeCommandBuffers.limits.operations == 100)
+                        ? Gemma4DecodeCommandBuffers.configuredLimits : nil))
+            let requestedOperations = ProcessInfo.processInfo.environment[
+                Gemma4DecodeCommandBuffers.operationsKey]
+            if requestedOperations == nil {
+                #expect(Gemma4DecodeCommandBuffers.limits.operations == 100)
+                #expect(Gemma4DecodeCommandBuffers.configuredLimits?.operations == 100)
+            }
             #expect(Gemma4DecodeCommandBuffers.limits.megabytes == 1 << 20)
+        }
+
+        @Test func operationsKnob() {
+            #expect(Gemma4DecodeCommandBuffers.defaultOperations == 100)
+            #expect(Gemma4DecodeCommandBuffers.operations(nil) == 100)
+            for (raw, expected) in [("400", 400), (" 1000 ", 1000), ("1", 1)] {
+                #expect(Gemma4DecodeCommandBuffers.operations(raw) == expected, "\(raw)")
+            }
+            for raw in ["0", "-5"] {
+                #expect(Gemma4DecodeCommandBuffers.operations(raw) == nil, "\(raw)")
+            }
+            for raw in ["", "abc", "4.5"] {
+                #expect(Gemma4DecodeCommandBuffers.operations(raw) == 100, "\(raw)")
+            }
+        }
+
+        /// Larger command buffers keep every logit bit, for decode rows and
+        /// MTP verification rows alike.
+        @Test func largerBuffersKeepExactBytes() throws {
+            let model = try gemma4()
+            for (rows, width) in [(1, 1), (4, 1), (1, 3), (3, 2), (2, 8)] {
+                let tokens = MLXArray((0 ..< rows * width).map { Int32(($0 * 5) % 64) })
+                    .reshaped(rows, width)
+                let expected = model(tokens, cache: nil)
+                eval(expected)
+                for operations in [400, 1000] {
+                    let limits = GPU.CommandBufferLimits(operations: operations, megabytes: 1 << 20)
+                    let actual = GPU.withCommandBufferLimits(limits) {
+                        let logits = model(tokens, cache: nil)
+                        eval(logits)
+                        return logits
+                    }
+                    #expect(
+                        expected.asData(access: .copy).data == actual.asData(access: .copy).data,
+                        "\(rows)x\(width) at \(operations)")
+                }
+            }
         }
 
         @Test func mtpRoundLimitsSwitch() {
