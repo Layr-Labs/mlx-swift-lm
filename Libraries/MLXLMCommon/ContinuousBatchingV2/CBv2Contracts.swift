@@ -940,9 +940,9 @@ public struct CBv2SchedulerConfig: Sendable {
     /// mid-prompt is passed over, not admitted. A short prompt arriving during
     /// a long prompt's prefill then gets its first token in the next step.
     /// The first-token projection mirrors it. Chunk geometry and the step
-    /// budget are unchanged. Not under a fixed prefill chunk grid.
-    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE` off restores serialized
-    /// admission.
+    /// budget are unchanged. Not under a fixed prefill chunk grid. Off
+    /// unless `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE` is on; a host may also
+    /// set it here.
     public var finishingPromptsPassPartialCap: Bool =
         CBv2SchedulerConfig.envFinishingPromptsPassPartialCap
     /// Max queue depth before rejecting with capacity error.
@@ -971,15 +971,15 @@ public struct CBv2SchedulerConfig: Sendable {
         self.enablePrefixCache = enablePrefixCache
     }
 
-    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE`: `0`, `false`, `no` or `off`
-    /// (trimmed, any case) turns `finishingPromptsPassPartialCap` off; unset or
-    /// any other value leaves it on. Read once per process.
+    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE`: `1`, `true`, `yes` or `on`
+    /// (trimmed, any case) turns `finishingPromptsPassPartialCap` on; unset or
+    /// any other value leaves it off. Read once per process.
     public static let envFinishingPromptsPassPartialCap = finishingPromptLane(
         environment: ProcessInfo.processInfo.environment)
 
     static func finishingPromptLane(environment: [String: String]) -> Bool {
-        guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE"] else { return true }
-        return !["0", "false", "no", "off"].contains(
+        guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 

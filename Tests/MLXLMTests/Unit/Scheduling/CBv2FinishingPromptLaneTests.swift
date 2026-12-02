@@ -135,17 +135,17 @@ extension UnitTests {
             }
         }
 
-        @Test func theSwitchTurnsOffOnlyForOffWords() {
-            for off in ["0", "off", "false", "no", " OFF "] {
+        @Test func theSwitchIsOnOnlyForOnWords() {
+            for on in ["1", "on", "true", "yes", " ON "] {
+                #expect(
+                    CBv2SchedulerConfig.finishingPromptLane(environment: [Self.key: on]), "\(on)")
+            }
+            for off in ["0", "off", "false", "no", "", "2"] {
                 #expect(
                     !CBv2SchedulerConfig.finishingPromptLane(environment: [Self.key: off]), "\(off)"
                 )
             }
-            for on in ["1", "on", "yes", ""] {
-                #expect(
-                    CBv2SchedulerConfig.finishingPromptLane(environment: [Self.key: on]), "\(on)")
-            }
-            #expect(CBv2SchedulerConfig.finishingPromptLane(environment: [:]))
+            #expect(!CBv2SchedulerConfig.finishingPromptLane(environment: [:]))
             #expect(
                 CBv2SchedulerConfig().finishingPromptsPassPartialCap
                     == CBv2SchedulerConfig.envFinishingPromptsPassPartialCap)
