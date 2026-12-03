@@ -211,6 +211,18 @@ private func xmlParameterSchema(_ key: String, in root: [String: any Sendable]) 
     }
     let properties = root["properties"] as? Schema
     if let direct = properties?[key] { return direct as? Schema }
+    // A plain integer map types unlisted keys. Patterns and nested schema
+    // scopes can give the same key a different declaration.
+    if root["type"] as? String == "object",
+        let extra = root["additionalProperties"] as? Schema, extra.count == 1,
+        extra["type"] as? String == "integer",
+        root["properties"] == nil || properties != nil,
+        root.keys.allSatisfy({
+            ["type", "properties", "required", "additionalProperties"].contains($0)
+        })
+    {
+        return extra
+    }
     guard root["anyOf"] != nil || root["oneOf"] != nil || root["allOf"] != nil else { return nil }
     let choices = ["anyOf", "oneOf", "allOf"].filter { root[$0] != nil }
     guard choices.count == 1, let keyword = choices.first,
