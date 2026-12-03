@@ -1021,12 +1021,15 @@ extension EngineLoopV2 {
         let draftTokens: MLXArray? =
             Self.mtpOutcomeSpeculation && mtp.inLowAcceptanceRegime(id)
             ? verify.acceptancePacket[0 ..< k].reshaped([1, k]) : nil
-        CBv2DraftRegime.xnorDraftHeadEligible = mtp.inDeepLowAcceptanceRegime(id)
-        defer { CBv2DraftRegime.xnorDraftHeadEligible = false }
-        let roots = speculator.speculateNextRound(
-            targetTokens: targets, targetHidden: verify.lastHidden, depth: k,
-            draftsBlock: draftsBlock, draftTokens: draftTokens,
-            dynTreeMeta: verify.dynTreeMeta, requestState: state)
+        let specContext = CBv2DraftRegime.RoundContext(
+            lowAcceptance: mtp.inLowAcceptanceRegime(id),
+            xnorDraftHeadEligible: mtp.inDeepLowAcceptanceRegime(id))
+        let roots = CBv2DraftRegime.withRoundContext(specContext) {
+            speculator.speculateNextRound(
+                targetTokens: targets, targetHidden: verify.lastHidden, depth: k,
+                draftsBlock: draftsBlock, draftTokens: draftTokens,
+                dynTreeMeta: verify.dynTreeMeta, requestState: state)
+        }
         guard !roots.isEmpty else { return }
         do {
             try withError { fault in

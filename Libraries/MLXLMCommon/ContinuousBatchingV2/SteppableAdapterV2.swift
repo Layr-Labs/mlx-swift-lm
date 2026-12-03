@@ -15,7 +15,13 @@ import Foundation
 import MLX
 
 /// A model whose multi-row forward can return only its last position's logits,
-/// `[B, 1, vocabulary]`; every row still writes its K/V. The stepper reads no other row.
+/// `[B, 1, vocabulary]`; every row still writes its K/V.
+///
+/// Contract note: when a model conforms to `CBv2LastPositionLogitsForwardable`,
+/// `CBv2SteppableLanguageModelAdapter.forward(tokens:caches:)` narrows its output
+/// shape from `[B, L, vocabulary]` to `[B, 1, vocabulary]` whenever `L > 1`.
+/// Callers that require logits for all `L` positions must call a full-logits
+/// interface rather than `CBv2SteppableLanguageModelAdapter.forward`.
 public protocol CBv2LastPositionLogitsForwardable {
     func cbv2LastPositionLogits(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray
 }

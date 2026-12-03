@@ -57,6 +57,10 @@ enum PagedSegmentTransfers {
         let count: Int
     }
 
+    /// Upper bound on prepared Metal launch cache entries so long-lived server
+    /// processes with varying segment offsets/batch counts cannot grow unboundedly.
+    private static let maxCachedLaunches = 256
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var writeLaunches:
@@ -196,7 +200,12 @@ enum PagedSegmentTransfers {
                         grid: (group.key.headDim, group.key.kvHeads, count),
                         threadGroup: (min(256, group.key.headDim), 1, 1),
                         outputShapes: [[1]], outputDTypes: [.int32])
-                    lock.withLock { writeLaunches[launchKey] = made }
+                    lock.withLock {
+                        if writeLaunches.count >= maxCachedLaunches {
+                            writeLaunches.removeAll(keepingCapacity: true)
+                        }
+                        writeLaunches[launchKey] = made
+                    }
                     launch = made
                 }
                 group.writeFence =
@@ -327,7 +336,12 @@ enum PagedSegmentTransfers {
                     grid: (headDim, kvHeads, 1),
                     threadGroup: (min(256, headDim), 1, 1),
                     outputShapes: [[1]], outputDTypes: [.int32])
-                lock.withLock { copyLaunches[launchKey] = made }
+                lock.withLock {
+                    if copyLaunches.count >= maxCachedLaunches {
+                        copyLaunches.removeAll(keepingCapacity: true)
+                    }
+                    copyLaunches[launchKey] = made
+                }
                 launch = made
             }
             if cross {
@@ -388,7 +402,12 @@ enum PagedSegmentTransfers {
                     grid: (group.key.headDim, group.key.kvHeads, count),
                     threadGroup: (min(256, group.key.headDim), 1, 1),
                     outputShapes: [[1]], outputDTypes: [.int32])
-                lock.withLock { copyLaunches[launchKey] = made }
+                lock.withLock {
+                    if copyLaunches.count >= maxCachedLaunches {
+                        copyLaunches.removeAll(keepingCapacity: true)
+                    }
+                    copyLaunches[launchKey] = made
+                }
                 launch = made
             }
             if cross {

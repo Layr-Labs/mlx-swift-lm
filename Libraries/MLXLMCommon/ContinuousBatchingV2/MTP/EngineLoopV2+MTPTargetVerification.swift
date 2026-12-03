@@ -462,9 +462,15 @@ extension EngineLoopV2 {
                         mtp.drafter.verifySortMinimumAssignments
                     ) {
                         try checkedModelForward(phase: .mtpVerification) {
-                            (mtp.model as? any CBv2FusedVerifyForwarding)?
+                            if let fused = (mtp.model as? any CBv2FusedVerifyForwarding)?
                                 .fusedVerifyForwardWithHidden(tokens: tokens, caches: caches)
-                                ?? mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                            {
+                                return fused
+                            }
+                            precondition(
+                                CBv2DraftRegime.activeDynamicTreeMeta == nil,
+                                "Dynamic tree verification requires fused target verify forward")
+                            return mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
                         }
                     }
                 }

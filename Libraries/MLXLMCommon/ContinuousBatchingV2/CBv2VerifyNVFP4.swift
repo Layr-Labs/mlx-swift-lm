@@ -577,7 +577,7 @@ public enum CBv2VerifyNVFP4 {
             header: ModelOptWeightOnlyNVFP4RowExact.header + tileHelper)
     }
 
-    nonisolated(unsafe) private static let kernels: [Int: MLXFast.MLXFastKernel] = [
+    private static let kernels: [Int: MLXFast.MLXFastKernel] = [
         1: kernel(segments: 1), 2: kernel(segments: 2), 4: kernel(segments: 4),
     ]
 

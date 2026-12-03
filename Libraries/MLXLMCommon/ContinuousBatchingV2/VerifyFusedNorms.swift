@@ -23,8 +23,19 @@ import os
 /// kernels. Nil means "not applicable here": the caller runs its ordinary
 /// forward. The result must be byte-identical to `forwardWithHidden`.
 public protocol CBv2FusedVerifyForwarding: AnyObject {
+    /// Returns `true` ONLY when `fusedVerifyForwardWithHidden` (and
+    /// `fusedVerifyForwardScoredWithHidden`) is guaranteed to execute the
+    /// fused trunk with both fused norms (`VerifyFusedNorms`) AND fused
+    /// QK/RoPE (`VerifyFusedQK`) active for `rows` total verify tokens.
+    /// Dynamic-tree verification MUST NOT be enabled unless this returns `true`.
+    func supportsDynamicTreeVerify(rows: Int) -> Bool
+
     func fusedVerifyForwardWithHidden(tokens: MLXArray, caches: [CBv2AttendingLayerCache])
         -> (logits: MLXArray, lastHidden: MLXArray)?
+}
+
+extension CBv2FusedVerifyForwarding {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool { false }
 }
 
 public protocol CBv2FusedVerifyReadoutForwarding: CBv2FusedVerifyForwarding {
@@ -38,6 +49,18 @@ public enum VerifyFusedNorms {
     /// `DARKBLOOM_VERIFY_FUSED_NORMS=0` turns the fused verify forward off.
     public static let enabled: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_VERIFY_FUSED_NORMS"] != "0"
+
+    private static let testOverrideLock = NSLock()
+    nonisolated(unsafe) private static var _enabledOverrideForTesting: Bool? = nil
+
+    internal static var enabledOverrideForTesting: Bool? {
+        get { testOverrideLock.withLock { _enabledOverrideForTesting } }
+        set { testOverrideLock.withLock { _enabledOverrideForTesting = newValue } }
+    }
+
+    public static var isEnabled: Bool {
+        enabledOverrideForTesting ?? enabled
+    }
 
     static let readsPerThread = 4
 
@@ -763,6 +786,18 @@ public enum VerifyFusedQK {
     /// `DARKBLOOM_VERIFY_FUSED_QK=0` keeps the tower's own attention inputs.
     public static let enabled: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_VERIFY_FUSED_QK"] != "0"
+
+    private static let testOverrideLock = NSLock()
+    nonisolated(unsafe) private static var _enabledOverrideForTesting: Bool? = nil
+
+    internal static var enabledOverrideForTesting: Bool? {
+        get { testOverrideLock.withLock { _enabledOverrideForTesting } }
+        set { testOverrideLock.withLock { _enabledOverrideForTesting = newValue } }
+    }
+
+    public static var isEnabled: Bool {
+        enabledOverrideForTesting ?? enabled
+    }
 
     /// `CBV2_FUSED_QK_WRITE=0` disables fused K/V paged-segment writing in `VerifyFusedQK`.
     public static let fusedWriteEnabled: Bool =

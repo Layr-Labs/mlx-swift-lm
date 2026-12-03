@@ -194,7 +194,7 @@ public enum CBv2GroupedProjection {
             header: ModelOptWeightOnlyNVFP4RowExact.header + nvfp4Helper)
     }
 
-    nonisolated(unsafe) private static let nvfp4Kernels: [Int: MLXFast.MLXFastKernel] = [
+    private static let nvfp4Kernels: [Int: MLXFast.MLXFastKernel] = [
         2: nvfp4Kernel(segments: 2), 4: nvfp4Kernel(segments: 4),
     ]
 
@@ -365,7 +365,7 @@ public enum CBv2GroupedProjection {
             header: ModelOptActivationKernels.header + fp8Helper)
     }
 
-    nonisolated(unsafe) private static let fp8Kernels: [Int: MLXFast.MLXFastKernel] = [
+    private static let fp8Kernels: [Int: MLXFast.MLXFastKernel] = [
         2: fp8Kernel(segments: 2), 4: fp8Kernel(segments: 4),
     ]
 
@@ -402,7 +402,7 @@ public enum CBv2GroupedProjection {
             outputNames: ["out"], source: source, header: ModelOptActivationKernels.header)
     }
 
-    nonisolated(unsafe) private static let castKernels: [Int: MLXFast.MLXFastKernel] = [
+    private static let castKernels: [Int: MLXFast.MLXFastKernel] = [
         2: castKernel(segments: 2), 4: castKernel(segments: 4),
     ]
 

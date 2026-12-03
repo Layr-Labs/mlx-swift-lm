@@ -227,10 +227,27 @@ extension MuseGlimmerCBv2Adapter: CBv2ResidentParametersProviding {
 /// kernel reproduces MLX's row reduction below 32 rows
 /// (`VerifyFusedNorms`). `DARKBLOOM_VERIFY_FUSED_NORMS=0` turns it off.
 extension MuseGlimmerTextModel {
+    /// Returns `true` ONLY when `fusedVerifyTrunk` is guaranteed to execute with
+    /// both `VerifyFusedNorms` AND `VerifyFusedQK` active for `rows` total verify
+    /// tokens (exact numerics, supported width/dtype/headDim on every layer).
+    /// Dynamic-tree verification MUST NOT be enabled unless this returns `true`.
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        guard VerifyFusedNorms.isEnabled, VerifyFusedQK.isEnabled,
+            !mtpHiddenLayerIDs.isEmpty,
+            numerics.exactWindows, !numerics.buildingPrompt
+        else { return false }
+        let dtype = activationDType
+        guard VerifyFusedNorms.supports(width: configuration.hiddenSize, rows: rows, dtype: dtype)
+        else { return false }
+        return model.layers.allSatisfy {
+            VerifyFusedQK.supports(headDim: $0.selfAttention.headDimensions, dtype: dtype)
+        }
+    }
+
     private func fusedVerifyTrunk(_ tokens: MLXArray, cache: [KVCache])
         -> (normed: MLXArray, hidden: MLXArray)?
     {
-        guard VerifyFusedNorms.enabled, !mtpHiddenLayerIDs.isEmpty,
+        guard VerifyFusedNorms.isEnabled, !mtpHiddenLayerIDs.isEmpty,
             cache.count == model.layers.count,
             cache.allSatisfy({ $0 is any CBv2AttendingLayerCache })
         else { return nil }
@@ -407,9 +424,12 @@ extension MuseGlimmerTextModel {
         preCastFP8: Bool = false
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
-        guard VerifyFusedQK.enabled,
+        guard VerifyFusedQK.isEnabled,
             VerifyFusedQK.supports(headDim: a.headDimensions, dtype: x.dtype)
         else {
+            precondition(
+                CBv2DraftRegime.activeDynamicTreeMeta == nil,
+                "Dynamic tree verification requires VerifyFusedQK for tree RoPE positions")
             return a(x, mask: .none, cache: attending as? KVCache, ropeOffsets: ropeOffsets)
         }
         let theta = configuration.layerRopeTheta[layerIndex]
@@ -421,10 +441,7 @@ extension MuseGlimmerTextModel {
             (batch == 1 && CBv2DraftRegime.activeDynamicTreeK > 0
                 && length == CBv2DraftRegime.activeDynamicTreeK + 1)
             ? CBv2DraftRegime.activeDynamicTreeMeta : nil
-        let treePos: UInt32 =
-            (dynTreeMeta == nil && batch == 1
-                && CBv2DraftRegime.activeVerifyTree?.totalSlots == length)
-            ? CBv2DraftRegime.activeVerifyTree!.packedPosDeltas : 0x7654_3210
+        let treePos: UInt32 = 0x7654_3210
         if VerifyFusedQK.fusedWriteEnabled, batch == 1,
             let paged = attending as? PagedLayerCache,
             let target = paged.prepareSingleRowDirectVerifyWrite(count: length, dtype: x.dtype)
@@ -703,6 +720,10 @@ extension MuseGlimmerTextModel {
 }
 
 extension MuseGlimmerCBv2Adapter: CBv2FusedVerifyForwarding {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        target.supportsDynamicTreeVerify(rows: rows)
+    }
+
     public func fusedVerifyForwardWithHidden(
         tokens: MLXArray, caches: [CBv2AttendingLayerCache]
     ) -> (logits: MLXArray, lastHidden: MLXArray)? {

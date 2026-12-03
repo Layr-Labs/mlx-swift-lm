@@ -1293,7 +1293,7 @@ public enum CBv2SmallProjection {
             outputNames: ["out"], source: source, header: ModelOptActivationKernels.header)
     }
 
-    nonisolated(unsafe) private static let castKernels: [Int: MLXFast.MLXFastKernel] = [
+    private static let castKernels: [Int: MLXFast.MLXFastKernel] = [
         1: castKernel1, 2: castKernel(segments: 2), 4: castKernel(segments: 4),
     ]
 

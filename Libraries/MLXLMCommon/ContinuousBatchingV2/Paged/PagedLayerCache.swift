@@ -1374,14 +1374,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return (finished, res.gateApplied)
     }
 
-    /// True when `buildColumnsAsRowsDescriptors` may take a tree branch
-    /// (dynamic or static) for this call shape. Strictly `b == 1`.
+    /// True when `buildColumnsAsRowsDescriptors` may take the GPU-dynamic tree
+    /// branch for this call shape. Strictly `b == 1` and only when the active
+    /// thread-local round context emitted dynamic tree metadata.
     private func columnsAsRowsUseTree(b: Int, l: Int) -> Bool {
         guard b == 1 else { return false }
-        if CBv2DraftRegime.activeDynamicTreeK > 0, l == CBv2DraftRegime.activeDynamicTreeK + 1 {
+        if CBv2DraftRegime.activeDynamicTreeK > 0,
+            CBv2DraftRegime.activeDynamicTreeMeta != nil,
+            l == CBv2DraftRegime.activeDynamicTreeK + 1
+        {
             return true
         }
-        if let tree = CBv2DraftRegime.activeVerifyTree, l == tree.totalSlots { return true }
         return false
     }
 
@@ -1411,26 +1414,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                             treeAncPacked: UInt32(win),
                             treeDepth: t,
                             isDynamicTree: true),
-                        identity: .init(serial: row.serial, tableVersion: row.tableVersion)))
-            }
-        } else if let tree = CBv2DraftRegime.activeVerifyTree, b == 1, l == tree.totalSlots {
-            let row = rows[0]
-            let treeBase = row.absoluteOffset - l
-            for t in 0 ..< l {
-                let qPos = treeBase + tree.posDeltas[t]
-                var start = row.baseOffset
-                if let window = row.windowSize {
-                    start = max(start, qPos - window + 1)
-                }
-                let length = qPos - start + 1
-                descriptors.append(
-                    PagedSegmentDispatchPlan.Row(
-                        pages: row.table,
-                        info: row.seqInfoRow(
-                            attending: (start, length),
-                            treeBase: Int32(treeBase),
-                            treeAncPacked: tree.ancPacked[t],
-                            treeDepth: tree.posDeltas[t]),
                         identity: .init(serial: row.serial, tableVersion: row.tableVersion)))
             }
         } else {

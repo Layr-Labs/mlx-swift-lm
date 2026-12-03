@@ -29,23 +29,47 @@ public protocol CBv2ResidentParametersProviding: AnyObject {
 /// model or drafter unloads (`deinit`), `release(key:)` ends residency,
 /// removes all allocations, commits the empty sets, calls `munlock` on every
 /// locked range, and drops retained buffer references so reloads never leak
-/// pinned memory. `CBV2_PARAMETER_RESIDENCY=0` turns it off.
+/// pinned memory.
+///
+/// **Opt-in by default** (`CBV2_PARAMETER_RESIDENCY=1` enables it; off by
+/// default so shared multi-model hosts never pin memory outside MLX's wired
+/// limit unintentionally). When enabled, total resident + locked bytes are
+/// capped by `CBV2_PARAMETER_RESIDENCY_MAX_BYTES` (default: 50% of
+/// `device.recommendedMaxWorkingSetSize`).
 public enum CBv2ParameterResidency {
-    static let enabled =
-        ProcessInfo.processInfo.environment["CBV2_PARAMETER_RESIDENCY"] != "0"
+    /// Opt-in by default; set `CBV2_PARAMETER_RESIDENCY=1` to enable.
+    public static let enabled =
+        ProcessInfo.processInfo.environment["CBV2_PARAMETER_RESIDENCY"] == "1"
 
-    private typealias BackingLookup =
-        @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
-
-    /// Optional runtime lookup for `cbv2_array_backing` if the linked Cmlx
-    /// exports it; when absent, `CBv2ParameterResidency` uses Cmlx's public
-    /// `mlx_array_get_buffer_info` + `mlx_array_data_uint8` with zero-copy
-    /// `MTLBuffer` aliasing (`makeBuffer(bytesNoCopy:...)`) + `mlock`/`munlock`.
-    private static let backingLookup: BackingLookup? = {
-        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "cbv2_array_backing")
+    /// Optional hard cap in bytes on cumulative pinned/resident parameter buffers
+    /// across all active registrations (`CBV2_PARAMETER_RESIDENCY_MAX_BYTES`).
+    public static let configuredMaxBytes: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["CBV2_PARAMETER_RESIDENCY_MAX_BYTES"],
+            let value = Int(raw), value > 0
         else { return nil }
-        return unsafeBitCast(sym, to: BackingLookup.self)
+        return value
     }()
+
+    private static let logger = Logger(
+        subsystem: "com.darkbloom.mlx-swift-lm", category: "CBv2ParameterResidency")
+
+    private static let testOverrideLock = NSLock()
+    nonisolated(unsafe) private static var _enabledOverrideForTesting: Bool? = nil
+    nonisolated(unsafe) private static var _maxBytesOverrideForTesting: Int? = nil
+
+    internal static var enabledOverrideForTesting: Bool? {
+        get { testOverrideLock.withLock { _enabledOverrideForTesting } }
+        set { testOverrideLock.withLock { _enabledOverrideForTesting = newValue } }
+    }
+
+    internal static var maxBytesOverrideForTesting: Int? {
+        get { testOverrideLock.withLock { _maxBytesOverrideForTesting } }
+        set { testOverrideLock.withLock { _maxBytesOverrideForTesting = newValue } }
+    }
+
+    public static var isEnabled: Bool {
+        enabledOverrideForTesting ?? enabled
+    }
 
     private struct LockedRange {
         let base: UnsafeMutableRawPointer
@@ -129,7 +153,7 @@ public enum CBv2ParameterResidency {
     @discardableResult
     public static func acquire(_ owners: [AnyObject], trackLease: Bool = true) -> [ObjectIdentifier]
     {
-        guard enabled else { return [] }
+        guard isEnabled else { return [] }
         guard #available(macOS 15.0, iOS 18.0, *) else { return [] }
         var acquiredKeys: [ObjectIdentifier] = []
         for owner in owners {
@@ -214,38 +238,23 @@ public enum CBv2ParameterResidency {
         let pageSize = max(Int(sysconf(_SC_PAGESIZE)), 4096)
         // Bounded sets, as MLX bounds its own (a 5% share of the working set).
         let cap = max(Int(device.recommendedMaxWorkingSetSize / 20), 64 << 20)
+        // Hard cumulative byte cap across all active registrations.
+        let maxTotalBytes =
+            maxBytesOverrideForTesting
+            ?? configuredMaxBytes
+            ?? Int(device.recommendedMaxWorkingSetSize / 2)
+        let alreadyPinnedBytes = lockedByteCount
+        var remainingBudget = max(0, maxTotalBytes - alreadyPinnedBytes)
         var seenPointers = Set<UInt>()
-        var seenObjects = Set<ObjectIdentifier>()
         var groups: [[any MTLBuffer]] = [[]]
         var groupBytes = 0
         var kept: [MLXArray] = []
         var retainedBuffers: [AnyObject] = []
         var lockedRanges: [LockedRange] = []
+        var skippedForCapCount = 0
+        var mlockFailureCount = 0
 
         for array in arrays {
-            if let backingLookup, let opaque = array.ctx.ctx, let pointer = backingLookup(opaque),
-                let buffer = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue()
-                    as? any MTLBuffer,
-                buffer.length > 0, buffer.heap == nil,
-                seenObjects.insert(ObjectIdentifier(buffer)).inserted
-            {
-                kept.append(array)
-                retainedBuffers.append(buffer)
-                if groupBytes + buffer.length > cap, !groups[groups.count - 1].isEmpty {
-                    groups.append([])
-                    groupBytes = 0
-                }
-                groups[groups.count - 1].append(buffer)
-                groupBytes += buffer.length
-                if buffer.storageMode == .shared {
-                    let base = buffer.contents()
-                    if mlock(base, buffer.length) == 0 {
-                        lockedRanges.append(LockedRange(base: base, length: buffer.length))
-                    }
-                }
-                continue
-            }
-
             var available = false
             var allocatedBytes = 0
             var dataOffset = 0
@@ -266,6 +275,10 @@ public enum CBv2ParameterResidency {
             guard alignedLength >= pageSize, seenPointers.insert(baseAddr).inserted else {
                 continue
             }
+            guard alignedLength <= remainingBudget else {
+                skippedForCapCount += 1
+                continue
+            }
             guard let basePtr = UnsafeMutableRawPointer(bitPattern: baseAddr) else { continue }
             guard
                 let aliasBuffer = device.makeBuffer(
@@ -275,6 +288,7 @@ public enum CBv2ParameterResidency {
 
             kept.append(array)
             retainedBuffers.append(aliasBuffer)
+            remainingBudget -= alignedLength
             if groupBytes + alignedLength > cap, !groups[groups.count - 1].isEmpty {
                 groups.append([])
                 groupBytes = 0
@@ -283,7 +297,20 @@ public enum CBv2ParameterResidency {
             groupBytes += alignedLength
             if mlock(basePtr, alignedLength) == 0 {
                 lockedRanges.append(LockedRange(base: basePtr, length: alignedLength))
+            } else {
+                mlockFailureCount += 1
             }
+        }
+
+        if skippedForCapCount > 0 {
+            logger.notice(
+                "Skipped \(skippedForCapCount) parameter buffer(s) exceeding residency cap of \(maxTotalBytes) bytes"
+            )
+        }
+        if mlockFailureCount > 0 {
+            logger.warning(
+                "mlock failed for \(mlockFailureCount) parameter buffer(s) (errno=\(errno)); residency sets remain active"
+            )
         }
 
         guard !kept.isEmpty else { return nil }
@@ -291,13 +318,20 @@ public enum CBv2ParameterResidency {
         for group in groups where !group.isEmpty {
             let descriptor = MTLResidencySetDescriptor()
             descriptor.initialCapacity = group.count
-            guard let set = try? device.makeResidencySet(descriptor: descriptor) else { break }
-            for buffer in group {
-                set.addAllocation(buffer)
+            do {
+                let set = try device.makeResidencySet(descriptor: descriptor)
+                for buffer in group {
+                    set.addAllocation(buffer)
+                }
+                set.commit()
+                set.requestResidency()
+                sets.append(set)
+            } catch {
+                logger.warning(
+                    "Failed to create MTLResidencySet: \(String(describing: error), privacy: .public)"
+                )
+                break
             }
-            set.commit()
-            set.requestResidency()
-            sets.append(set)
         }
         guard !sets.isEmpty else {
             for range in lockedRanges {

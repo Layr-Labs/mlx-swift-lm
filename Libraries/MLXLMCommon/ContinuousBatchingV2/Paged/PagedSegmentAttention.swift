@@ -324,7 +324,7 @@ enum PagedSegmentAttention {
             PagedSegmentTransfers.write(
                 group: group, slots: slots, keys: pending.keys, values: pending.values)
         }
-        if newKeys == nil, sinks == nil, dispatchCache != nil, PagedOnePassAttention.enabled,
+        if newKeys == nil, sinks == nil, dispatchCache != nil, PagedOnePassAttention.isEnabled,
             plan.buckets.count == 1,
             let heads = PagedOnePassAttention.eligible(
                 headDim: d, gqa: gqa, simdgroups: nsg, partitions: plan.maxPartitions, rows: b,

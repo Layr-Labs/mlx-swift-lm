@@ -1816,19 +1816,81 @@ public struct CBv2VerifyTree: Sendable {
     }
 }
 
-/// Set by the engine while a low-acceptance round's drafts and verify are built.
+/// Per-round verify/draft regime context scoped to the active engine thread
+/// via `withRoundContext(_:_:)` so concurrent `EngineV2` instances and
+/// parallel test suites never share or race on mutable round state.
 public enum CBv2DraftRegime {
-    nonisolated(unsafe) public static var lowAcceptance = false
-    /// Stricter deep-low-acceptance flag for approximate Stage-1 draft-head screening.
-    nonisolated(unsafe) public static var xnorDraftHeadEligible = false
-    /// Active static multi-leaf tree for the current low-acceptance round (nil = linear or dynamic).
-    nonisolated(unsafe) public static var activeVerifyTree: CBv2VerifyTree? = nil
-    /// Active GPU-dynamic tree draft count (`3...7`), or `0` when inactive.
-    nonisolated(unsafe) public static var activeDynamicTreeK: Int = 0
-    /// GPU `[18]` int32 tree descriptor emitted by the drafter for the active round:
-    /// `[0] = packedPosDeltas`, `[1...8] = ancPacked[0...7]`, `[9...16] = depth[0...7]`,
-    /// `[17] = packedParents`.
-    nonisolated(unsafe) public static var activeDynamicTreeMeta: MLXArray? = nil
+    /// Mutable per-round state owned by a single engine step / warmup scope on
+    /// the current thread.
+    public final class RoundContext {
+        public var lowAcceptance: Bool
+        /// Stricter deep-low-acceptance flag for approximate Stage-1 draft-head screening.
+        public var xnorDraftHeadEligible: Bool
+        /// Active GPU-dynamic tree draft count (`2...7`), or `0` when inactive.
+        public var activeDynamicTreeK: Int
+        /// GPU `[18]` int32 tree descriptor emitted by the drafter for the active round:
+        /// `[0] = packedPosDeltas`, `[1...8] = ancPacked[0...7]`, `[9...16] = depth[0...7]`,
+        /// `[17] = packedParents`.
+        public var activeDynamicTreeMeta: MLXArray?
+
+        public init(
+            lowAcceptance: Bool = false,
+            xnorDraftHeadEligible: Bool = false,
+            activeDynamicTreeK: Int = 0,
+            activeDynamicTreeMeta: MLXArray? = nil
+        ) {
+            self.lowAcceptance = lowAcceptance
+            self.xnorDraftHeadEligible = xnorDraftHeadEligible
+            self.activeDynamicTreeK = activeDynamicTreeK
+            self.activeDynamicTreeMeta = activeDynamicTreeMeta
+        }
+    }
+
+    private static let threadContextKey = "cbv2.draftRegime.roundContext"
+
+    /// The active per-round context on the current thread, or `nil` outside an
+    /// active `withRoundContext` scope.
+    public static var current: RoundContext? {
+        Thread.current.threadDictionary[threadContextKey] as? RoundContext
+    }
+
+    /// Executes `body` with `context` installed as the thread-local round
+    /// context, restoring any enclosing context on exit.
+    public static func withRoundContext<T>(
+        _ context: RoundContext, _ body: () throws -> T
+    ) rethrows -> T {
+        let dict = Thread.current.threadDictionary
+        let previous = dict[threadContextKey]
+        dict[threadContextKey] = context
+        defer {
+            if let previous {
+                dict[threadContextKey] = previous
+            } else {
+                dict.removeObject(forKey: threadContextKey)
+            }
+        }
+        return try body()
+    }
+
+    public static var lowAcceptance: Bool {
+        get { current?.lowAcceptance ?? false }
+        set { current?.lowAcceptance = newValue }
+    }
+
+    public static var xnorDraftHeadEligible: Bool {
+        get { current?.xnorDraftHeadEligible ?? false }
+        set { current?.xnorDraftHeadEligible = newValue }
+    }
+
+    public static var activeDynamicTreeK: Int {
+        get { current?.activeDynamicTreeK ?? 0 }
+        set { current?.activeDynamicTreeK = newValue }
+    }
+
+    public static var activeDynamicTreeMeta: MLXArray? {
+        get { current?.activeDynamicTreeMeta }
+        set { current?.activeDynamicTreeMeta = newValue }
+    }
     /// `CBV2_TREE_LOW=0` disables tree verification on low-acceptance rounds.
     public static let verifyTreeMode: Int = {
         ProcessInfo.processInfo.environment["CBV2_TREE_LOW"].flatMap(Int.init) ?? 1

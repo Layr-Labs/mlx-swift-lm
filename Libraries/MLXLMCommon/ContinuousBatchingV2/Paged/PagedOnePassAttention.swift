@@ -16,6 +16,12 @@ import MLXFast
 public enum PagedOnePassAttention {
     private static let environment = ProcessInfo.processInfo.environment
     static let enabled = environment["MUSE_PAGED_ONEPASS"] != "0"
+    nonisolated(unsafe) private static var _enabledOverrideForTesting: Bool?
+    static var enabledOverrideForTesting: Bool? {
+        get { lock.withLock { _enabledOverrideForTesting } }
+        set { lock.withLock { _enabledOverrideForTesting = newValue } }
+    }
+    static var isEnabled: Bool { enabledOverrideForTesting ?? enabled }
     /// Each state issues the K/V loads of 4 tokens before using them (same bits).
     /// `MUSE_PAGED_ONEPASS_BLOCK=0` restores the per-token loop.
     static let block = environment["MUSE_PAGED_ONEPASS_BLOCK"] == "0" ? 1 : 4

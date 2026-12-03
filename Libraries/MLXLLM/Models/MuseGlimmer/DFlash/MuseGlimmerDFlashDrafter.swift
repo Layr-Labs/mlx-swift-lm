@@ -374,161 +374,162 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                 // and draft head across every reachable row count `1 ... (maximumDraftTokens + 1)`
                 // so MLX's quantized matvec (`affine_qmv_wide` / `fp_qmv`) never compiles inside
                 // a timed decode window.
-                let prevLow = CBv2DraftRegime.lowAcceptance
-                for rows in 1 ... (settings.maximumDraftTokens + 1) {
-                    let dummyFeat = MLXArray.zeros(
-                        [rows, c.contextWidth], dtype: model.activationDType)
-                    let projCtx = model.projectContext(dummyFeat)
-                    CBv2DraftRegime.lowAcceptance = false
-                    let kvHi = speculativeContextKeyValues(projCtx, at: 0)
-                    warm += [kvHi.keys, kvHi.values]
-                    if fusedContextKV != nil {
-                        CBv2DraftRegime.lowAcceptance = true
-                        let kvLo = speculativeContextKeyValues(projCtx, at: 0)
-                        warm += [kvLo.keys, kvLo.values]
-                    }
-                    if rows <= settings.maximumDraftTokens {
-                        let dummyH = MLXArray.zeros(
-                            [1, rows, c.hiddenSize], dtype: model.activationDType)
-                        if let firstLayer = model.layers.first {
-                            CBv2DraftRegime.lowAcceptance = false
-                            warm.append(draftMLP(0, firstLayer.mlp, dummyH))
-                            CBv2DraftRegime.lowAcceptance = true
-                            warm.append(draftMLP(0, firstLayer.mlp, dummyH))
-                        }
-                        let dummyHeadIn = MLXArray.zeros(
-                            [rows, c.hiddenSize], dtype: model.activationDType)
-                        warm.append(draftHeadProduct(dummyHeadIn, readout: false))
-                    }
-                }
-                warm.append(
-                    concatenated(
-                        [
-                            MLXArray.ones([4], type: Bool.self),
-                            MLXArray.ones([4], type: Bool.self),
-                        ],
-                        axis: 0))
-                // Warm masked AND unmasked drafter SDPA for both `kL % 32 == 0` (544) and
-                // `kL % 32 != 0` (536) so neither `align_K_t` nor `align_K_n` compiles inside
-                // a timed decode window.
-                let dummyEmb = model.blockEmbeddings(anchor: maskEmbedding, mask: maskEmbedding)
-                let devPos = MLXArray(Int32(512))
-                for ctxLen in [520, 528] {
-                    let ck = MLXArray.zeros(
-                        [c.hiddenLayers, c.kvHeads, ctxLen, c.headDimensions],
-                        dtype: model.activationDType)
-                    let cv = MLXArray.zeros(
-                        [c.hiddenLayers, c.kvHeads, ctxLen, c.headDimensions],
-                        dtype: model.activationDType)
-                    let cols = MLXArray.ones([ctxLen + c.blockSize], type: Bool.self)
-                    let mask2d = broadcast(
-                        cols.reshaped([1, ctxLen + c.blockSize]),
-                        to: [c.blockSize, ctxLen + c.blockSize])
-                    CBv2DraftRegime.lowAcceptance = true
-                    let maskedRows = fastDraftBlockRows(
-                        embeddings: dummyEmb, at: ctxLen, context: (ck, cv), mask: mask2d,
-                        draftCount: settings.maximumDraftTokens, devicePosition: devPos)
-                    CBv2DraftRegime.lowAcceptance = false
-                    let unmaskedRows = fastDraftBlockRows(
-                        embeddings: dummyEmb, at: ctxLen, context: (ck, cv), mask: nil,
-                        draftCount: settings.maximumDraftTokens)
-                    eval(maskedRows, unmaskedRows)
-                }
-                if let nv = nvfp4Drafter, let epilogue = contextKeyEpilogue {
-                    let prevDeep = CBv2DraftRegime.xnorDraftHeadEligible
-                    CBv2DraftRegime.lowAcceptance = true
-                    CBv2DraftRegime.xnorDraftHeadEligible = true
-                    defer { CBv2DraftRegime.xnorDraftHeadEligible = prevDeep }
-                    var nvWarm = [MLXArray]()
+                let warmContext = CBv2DraftRegime.RoundContext()
+                CBv2DraftRegime.withRoundContext(warmContext) {
                     for rows in 1 ... (settings.maximumDraftTokens + 1) {
-                        let df = MLXArray.zeros([rows, c.contextWidth], dtype: .bfloat16)
-                        let kv = speculativeProjectAndContextKV(df, at: 0)
-                        nvWarm += [kv.keys, kv.values]
-                    }
-                    let qW = c.attentionHeads * c.headDimensions
-                    let dummyRingK = MLXArray.zeros(
-                        [c.hiddenLayers, c.kvHeads, c.slidingWindow, 128], dtype: .bfloat16)
-                    let dummyRingV = MLXArray.zeros(
-                        [c.hiddenLayers, c.kvHeads, c.slidingWindow, 128], dtype: .bfloat16)
-                    let dummyPos = MLXArray([Int32(0)])
-                    let dummyIP = MLXArray([Int32(0), Int32(0)])
-                    let dummyFence = MLXArray.zeros([1], dtype: .int32)
-                    if let firstLayer = model.layers.first {
-                        let qkvLaunch = Self.preparedBlockQKVRing(
-                            qHeads: c.attentionHeads, kvHeads: c.kvHeads,
-                            block: c.blockSize, window: c.slidingWindow)
-                        let wQKV = MLXArray.zeros(
-                            [1, c.blockSize, (c.attentionHeads + 2 * c.kvHeads) * 128],
-                            dtype: .bfloat16)
-                        let o1 = qkvLaunch([
-                            wQKV, firstLayer.attention.qNorm.weight,
-                            firstLayer.attention.kNorm.weight, dummyRingK, dummyRingV,
-                            dummyPos, epilogue.coefficients, dummyIP, dummyFence,
-                        ])
-                        let kvLaunch = Self.preparedBlockKVRing(
-                            kvHeads: c.kvHeads, block: c.blockSize, window: c.slidingWindow)
-                        let wKV = MLXArray.zeros(
-                            [1, c.blockSize, 2 * c.kvHeads * 128], dtype: .bfloat16)
-                        let o2 = kvLaunch([
-                            wKV, firstLayer.attention.kNorm.weight, dummyRingK, dummyRingV,
-                            dummyPos, epilogue.coefficients, dummyIP, o1[1],
-                        ])
-                        nvWarm += [o1[0], o1[1], o2[0]]
-                    }
-                    let lastLayer = model.layers[c.hiddenLayers - 1]
-                    for rows in [c.blockSize, 1, 2, 3, 4, 5, 6, 7] {
-                        let dh = MLXArray.zeros([1, rows, c.hiddenSize], dtype: .bfloat16)
-                        let dq = MLXArray.zeros([1, rows, qW], dtype: .bfloat16)
-                        if rows == c.blockSize {
-                            nvWarm.append(nv.blockQKV[0](dh))
-                            nvWarm.append(nv.lastKV(dh))
-                        } else {
-                            let lq = nv.lastQ(dh)
-                            nvWarm.append(
-                                Self.applyBlockQEpilogue(
-                                    lq, qNormWeight: lastLayer.attention.qNorm.weight,
-                                    posScalar: dummyPos, coefficients: epilogue.coefficients,
-                                    qHeads: c.attentionHeads, rows: rows))
+                        let dummyFeat = MLXArray.zeros(
+                            [rows, c.contextWidth], dtype: model.activationDType)
+                        let projCtx = model.projectContext(dummyFeat)
+                        warmContext.lowAcceptance = false
+                        let kvHi = speculativeContextKeyValues(projCtx, at: 0)
+                        warm += [kvHi.keys, kvHi.values]
+                        if fusedContextKV != nil {
+                            warmContext.lowAcceptance = true
+                            let kvLo = speculativeContextKeyValues(projCtx, at: 0)
+                            warm += [kvLo.keys, kvLo.values]
                         }
-                        let oOut = nv.oProj[0](dq)
-                        let (hMid, mx) = Self.fusedAddRMSNorm(
-                            residual: dh, delta: oOut, weight: nv.postAttnNormWeightScaled[0],
-                            eps: lastLayer.postAttentionNorm.eps, deltaScale: nv.oInvScale[0])
-                        let gu = nv.gateUp[0](mx)
-                        let downOut = nv.down[0](Self.splitSiluMul(gu, scale: nv.downInvScale[0]))
-                        nvWarm += [hMid, downOut]
+                        if rows <= settings.maximumDraftTokens {
+                            let dummyH = MLXArray.zeros(
+                                [1, rows, c.hiddenSize], dtype: model.activationDType)
+                            if let firstLayer = model.layers.first {
+                                warmContext.lowAcceptance = false
+                                warm.append(draftMLP(0, firstLayer.mlp, dummyH))
+                                warmContext.lowAcceptance = true
+                                warm.append(draftMLP(0, firstLayer.mlp, dummyH))
+                            }
+                            let dummyHeadIn = MLXArray.zeros(
+                                [rows, c.hiddenSize], dtype: model.activationDType)
+                            warm.append(draftHeadProduct(dummyHeadIn, readout: false))
+                        }
                     }
-                    eval(nvWarm)
-                    // Warm strided-ring SDPA on deep-low NVFP4 path for both 32-aligned and unaligned ctxLen,
-                    // covering BOTH unmasked and Boolean-masked contiguous-Q (`boolmask_qnt`) used by live
-                    // `speculateOutcomeBlock` so no SDPA Metal PSO compiles during timed decode.
+                    warm.append(
+                        concatenated(
+                            [
+                                MLXArray.ones([4], type: Bool.self),
+                                MLXArray.ones([4], type: Bool.self),
+                            ],
+                            axis: 0))
+                    // Warm masked AND unmasked drafter SDPA for both `kL % 32 == 0` (544) and
+                    // `kL % 32 != 0` (536) so neither `align_K_t` nor `align_K_n` compiles inside
+                    // a timed decode window.
+                    let dummyEmb = model.blockEmbeddings(anchor: maskEmbedding, mask: maskEmbedding)
+                    let devPos = MLXArray(Int32(512))
                     for ctxLen in [520, 528] {
-                        let tmpCtx = FastInPlaceContext(
-                            configuration: c, dtype: .bfloat16, inPlaceRing: true)
-                        tmpCtx.append(
-                            keys: MLXArray.zeros(
-                                [c.hiddenLayers, c.kvHeads, ctxLen, 128], dtype: .bfloat16),
-                            values: MLXArray.zeros(
-                                [c.hiddenLayers, c.kvHeads, ctxLen, 128], dtype: .bfloat16))
-                        let vis = tmpCtx.visibleContext()
-                        let rUnmasked = fastDraftBlockRows(
-                            embeddings: dummyEmb, at: ctxLen,
-                            context: vis.map { ($0.keys, $0.values) }, mask: vis?.mask,
-                            draftCount: settings.maximumDraftTokens,
-                            ringContext: tmpCtx, ringTailStart: ctxLen)
+                        let ck = MLXArray.zeros(
+                            [c.hiddenLayers, c.kvHeads, ctxLen, c.headDimensions],
+                            dtype: model.activationDType)
+                        let cv = MLXArray.zeros(
+                            [c.hiddenLayers, c.kvHeads, ctxLen, c.headDimensions],
+                            dtype: model.activationDType)
                         let cols = MLXArray.ones([ctxLen + c.blockSize], type: Bool.self)
-                        let boolMask = broadcast(
+                        let mask2d = broadcast(
                             cols.reshaped([1, ctxLen + c.blockSize]),
                             to: [c.blockSize, ctxLen + c.blockSize])
-                        let rMasked = fastDraftBlockRows(
-                            embeddings: dummyEmb, at: ctxLen,
-                            context: vis.map { ($0.keys, $0.values) }, mask: boolMask,
-                            draftCount: settings.maximumDraftTokens, devicePosition: devPos,
-                            ringContext: tmpCtx, ringTailStart: ctxLen)
-                        eval(rUnmasked, rMasked)
+                        warmContext.lowAcceptance = true
+                        let maskedRows = fastDraftBlockRows(
+                            embeddings: dummyEmb, at: ctxLen, context: (ck, cv), mask: mask2d,
+                            draftCount: settings.maximumDraftTokens, devicePosition: devPos)
+                        warmContext.lowAcceptance = false
+                        let unmaskedRows = fastDraftBlockRows(
+                            embeddings: dummyEmb, at: ctxLen, context: (ck, cv), mask: nil,
+                            draftCount: settings.maximumDraftTokens)
+                        eval(maskedRows, unmaskedRows)
+                    }
+                    if let nv = nvfp4Drafter, let epilogue = contextKeyEpilogue {
+                        warmContext.lowAcceptance = true
+                        warmContext.xnorDraftHeadEligible = true
+                        defer { warmContext.xnorDraftHeadEligible = false }
+                        var nvWarm = [MLXArray]()
+                        for rows in 1 ... (settings.maximumDraftTokens + 1) {
+                            let df = MLXArray.zeros([rows, c.contextWidth], dtype: .bfloat16)
+                            let kv = speculativeProjectAndContextKV(df, at: 0)
+                            nvWarm += [kv.keys, kv.values]
+                        }
+                        let qW = c.attentionHeads * c.headDimensions
+                        let dummyRingK = MLXArray.zeros(
+                            [c.hiddenLayers, c.kvHeads, c.slidingWindow, 128], dtype: .bfloat16)
+                        let dummyRingV = MLXArray.zeros(
+                            [c.hiddenLayers, c.kvHeads, c.slidingWindow, 128], dtype: .bfloat16)
+                        let dummyPos = MLXArray([Int32(0)])
+                        let dummyIP = MLXArray([Int32(0), Int32(0)])
+                        let dummyFence = MLXArray.zeros([1], dtype: .int32)
+                        if let firstLayer = model.layers.first {
+                            let qkvLaunch = Self.preparedBlockQKVRing(
+                                qHeads: c.attentionHeads, kvHeads: c.kvHeads,
+                                block: c.blockSize, window: c.slidingWindow)
+                            let wQKV = MLXArray.zeros(
+                                [1, c.blockSize, (c.attentionHeads + 2 * c.kvHeads) * 128],
+                                dtype: .bfloat16)
+                            let o1 = qkvLaunch([
+                                wQKV, firstLayer.attention.qNorm.weight,
+                                firstLayer.attention.kNorm.weight, dummyRingK, dummyRingV,
+                                dummyPos, epilogue.coefficients, dummyIP, dummyFence,
+                            ])
+                            let kvLaunch = Self.preparedBlockKVRing(
+                                kvHeads: c.kvHeads, block: c.blockSize, window: c.slidingWindow)
+                            let wKV = MLXArray.zeros(
+                                [1, c.blockSize, 2 * c.kvHeads * 128], dtype: .bfloat16)
+                            let o2 = kvLaunch([
+                                wKV, firstLayer.attention.kNorm.weight, dummyRingK, dummyRingV,
+                                dummyPos, epilogue.coefficients, dummyIP, o1[1],
+                            ])
+                            nvWarm += [o1[0], o1[1], o2[0]]
+                        }
+                        let lastLayer = model.layers[c.hiddenLayers - 1]
+                        for rows in [c.blockSize, 1, 2, 3, 4, 5, 6, 7] {
+                            let dh = MLXArray.zeros([1, rows, c.hiddenSize], dtype: .bfloat16)
+                            let dq = MLXArray.zeros([1, rows, qW], dtype: .bfloat16)
+                            if rows == c.blockSize {
+                                nvWarm.append(nv.blockQKV[0](dh))
+                                nvWarm.append(nv.lastKV(dh))
+                            } else {
+                                let lq = nv.lastQ(dh)
+                                nvWarm.append(
+                                    Self.applyBlockQEpilogue(
+                                        lq, qNormWeight: lastLayer.attention.qNorm.weight,
+                                        posScalar: dummyPos, coefficients: epilogue.coefficients,
+                                        qHeads: c.attentionHeads, rows: rows))
+                            }
+                            let oOut = nv.oProj[0](dq)
+                            let (hMid, mx) = Self.fusedAddRMSNorm(
+                                residual: dh, delta: oOut, weight: nv.postAttnNormWeightScaled[0],
+                                eps: lastLayer.postAttentionNorm.eps, deltaScale: nv.oInvScale[0])
+                            let gu = nv.gateUp[0](mx)
+                            let downOut = nv.down[0](
+                                Self.splitSiluMul(gu, scale: nv.downInvScale[0]))
+                            nvWarm += [hMid, downOut]
+                        }
+                        eval(nvWarm)
+                        // Warm strided-ring SDPA on deep-low NVFP4 path for both 32-aligned and unaligned ctxLen,
+                        // covering BOTH unmasked and Boolean-masked contiguous-Q (`boolmask_qnt`) used by live
+                        // `speculateOutcomeBlock` so no SDPA Metal PSO compiles during timed decode.
+                        for ctxLen in [520, 528] {
+                            let tmpCtx = FastInPlaceContext(
+                                configuration: c, dtype: .bfloat16, inPlaceRing: true)
+                            tmpCtx.append(
+                                keys: MLXArray.zeros(
+                                    [c.hiddenLayers, c.kvHeads, ctxLen, 128], dtype: .bfloat16),
+                                values: MLXArray.zeros(
+                                    [c.hiddenLayers, c.kvHeads, ctxLen, 128], dtype: .bfloat16))
+                            let vis = tmpCtx.visibleContext()
+                            let rUnmasked = fastDraftBlockRows(
+                                embeddings: dummyEmb, at: ctxLen,
+                                context: vis.map { ($0.keys, $0.values) }, mask: vis?.mask,
+                                draftCount: settings.maximumDraftTokens,
+                                ringContext: tmpCtx, ringTailStart: ctxLen)
+                            let cols = MLXArray.ones([ctxLen + c.blockSize], type: Bool.self)
+                            let boolMask = broadcast(
+                                cols.reshaped([1, ctxLen + c.blockSize]),
+                                to: [c.blockSize, ctxLen + c.blockSize])
+                            let rMasked = fastDraftBlockRows(
+                                embeddings: dummyEmb, at: ctxLen,
+                                context: vis.map { ($0.keys, $0.values) }, mask: boolMask,
+                                draftCount: settings.maximumDraftTokens, devicePosition: devPos,
+                                ringContext: tmpCtx, ringTailStart: ctxLen)
+                            eval(rUnmasked, rMasked)
+                        }
                     }
                 }
-                CBv2DraftRegime.lowAcceptance = prevLow
             }
             eval(warm)
             try errors.check()
@@ -1165,7 +1166,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                 s.memo = (dyn.tokens, rows)
                 return nil
             }
-            if dynK == 0 && CBv2DraftRegime.activeVerifyTree == nil {
+            if dynK == 0 {
                 let tokens = Self.fastDynamicTreeArgMax(
                     p.val, p.idx, vocab: target.dflashVocabularySize)
                 s.memo = (tokens, rows)
@@ -2237,55 +2238,57 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             ], axis: 0)
         let mask = broadcast(columns.reshaped([1, count + block]), to: [block, count + block])
         let position = MLXArray(Int32(start + 1)) + accepted
-        let prevLow = CBv2DraftRegime.lowAcceptance
-        CBv2DraftRegime.lowAcceptance = true
-        defer { CBv2DraftRegime.lowAcceptance = prevLow }
-        let useSpecBlockTail =
-            usedZeroCopyTail && Self.zeroCopyBlockTailEnabled
-            && context.canWriteSpeculativeBlockTail(at: existingCount + n, rows: block)
-        let rows = fastDraftBlockRows(
-            embeddings: model.blockEmbeddings(anchor: anchor, mask: maskEmbedding), at: next,
-            context: (ctxKeys, ctxValues), mask: mask,
-            draftCount: settings.maximumDraftTokens, devicePosition: position,
-            ringContext: useSpecBlockTail ? context : nil,
-            ringTailStart: useSpecBlockTail ? (existingCount + n) : 0)
-        if usedZeroCopyTail {
-            context.recordSpeculativeRead(rows)
-        }
-        if CBv2DraftRegime.xnorDraftHeadEligible,
-            CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
-            let comp = compressedDraftHead,
-            let p = comp.dynamicTreePartials(rows, params: dynTreeParams)
-        {
-            speculation.dynPartials = (val: p.val, idx: p.idx, sum: p.sum, hidden: rows)
-            speculation.memo = nil
+        let specContext = CBv2DraftRegime.RoundContext(
+            lowAcceptance: true,
+            xnorDraftHeadEligible: CBv2DraftRegime.xnorDraftHeadEligible)
+        return CBv2DraftRegime.withRoundContext(specContext) {
+            let useSpecBlockTail =
+                usedZeroCopyTail && Self.zeroCopyBlockTailEnabled
+                && context.canWriteSpeculativeBlockTail(at: existingCount + n, rows: block)
+            let rows = fastDraftBlockRows(
+                embeddings: model.blockEmbeddings(anchor: anchor, mask: maskEmbedding), at: next,
+                context: (ctxKeys, ctxValues), mask: mask,
+                draftCount: settings.maximumDraftTokens, devicePosition: position,
+                ringContext: useSpecBlockTail ? context : nil,
+                ringTailStart: useSpecBlockTail ? (existingCount + n) : 0)
+            if usedZeroCopyTail {
+                context.recordSpeculativeRead(rows)
+            }
+            if CBv2DraftRegime.xnorDraftHeadEligible,
+                CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
+                let comp = compressedDraftHead,
+                let p = comp.dynamicTreePartials(rows, params: dynTreeParams)
+            {
+                speculation.dynPartials = (val: p.val, idx: p.idx, sum: p.sum, hidden: rows)
+                speculation.memo = nil
+                speculation.confidence = nil
+                speculation.deviceOutcome = true
+                s.speculation = speculation
+                return [p.val, p.idx, p.sum, rows, projected.keys, projected.values]
+            }
+            let logits = draftHeadProduct(rows, readout: false)
+            guard logits.shape == [settings.maximumDraftTokens, target.dflashVocabularySize] else {
+                s.speculation = speculation
+                return [projected.keys, projected.values]
+            }
+            if CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
+                logits.ndim == 2, logits.dtype == .bfloat16, logits.dim(1) >= 256
+            {
+                let p = Self.fastDynamicTreeStage1(logits, params: dynTreeParams)
+                speculation.dynPartials = (val: p.val, idx: p.idx, sum: p.sum, hidden: rows)
+                speculation.memo = nil
+                speculation.confidence = nil
+                speculation.deviceOutcome = true
+                s.speculation = speculation
+                return [p.val, p.idx, p.sum, rows, projected.keys, projected.values]
+            }
+            let memo = (tokens: proposals(logits), hidden: rows)
+            speculation.memo = memo
             speculation.confidence = nil
             speculation.deviceOutcome = true
             s.speculation = speculation
-            return [p.val, p.idx, p.sum, rows, projected.keys, projected.values]
+            return [memo.tokens, memo.hidden, projected.keys, projected.values]
         }
-        let logits = draftHeadProduct(rows, readout: false)
-        guard logits.shape == [settings.maximumDraftTokens, target.dflashVocabularySize] else {
-            s.speculation = speculation
-            return [projected.keys, projected.values]
-        }
-        if CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
-            logits.ndim == 2, logits.dtype == .bfloat16, logits.dim(1) >= 256
-        {
-            let p = Self.fastDynamicTreeStage1(logits, params: dynTreeParams)
-            speculation.dynPartials = (val: p.val, idx: p.idx, sum: p.sum, hidden: rows)
-            speculation.memo = nil
-            speculation.confidence = nil
-            speculation.deviceOutcome = true
-            s.speculation = speculation
-            return [p.val, p.idx, p.sum, rows, projected.keys, projected.values]
-        }
-        let memo = (tokens: proposals(logits), hidden: rows)
-        speculation.memo = memo
-        speculation.confidence = nil
-        speculation.deviceOutcome = true
-        s.speculation = speculation
-        return [memo.tokens, memo.hidden, projected.keys, projected.values]
     }
 
     /// The confirmed speculation's per-row draft confidence, still lazy (the
@@ -2367,11 +2370,8 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             guard accepted == 0, s.pending == nil else { return .normal }
         }
         let memo =
-            (CBv2DraftRegime.activeVerifyTree == nil
-                && CBv2DraftRegime.activeDynamicTreeK == 0) ? speculation.memo : nil
-        let dynPartials =
-            (CBv2DraftRegime.activeVerifyTree == nil)
-            ? speculation.dynPartials : nil
+            (CBv2DraftRegime.activeDynamicTreeK == 0) ? speculation.memo : nil
+        let dynPartials = speculation.dynPartials
         s.pending = nil
         s.awaitsCarry = false
         s.committedInputCount += 1
@@ -2555,6 +2555,11 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
         return copies
     }
 
+    /// `DARKBLOOM_DFLASH_REQUANT_4BIT=0` disables in-memory 8-bit → 4-bit
+    /// affine requantization of the drafter's linear layers on load.
+    public static let requantize8BitEnabled: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_DFLASH_REQUANT_4BIT"] != "0"
+
     private static let requantLock = NSLock()
     nonisolated(unsafe) private static var requantizedModels = Set<ObjectIdentifier>()
 
@@ -2568,8 +2573,9 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
     /// `self_attn.{q,k,v,o}_proj`, ~597 MB) in memory on load to 4-bit
     /// `groupSize: 32` (~335 MB), leaving the 5-bit MLP weights untouched.
     /// Permitted because the drafter only proposes tokens; the target verifies
-    /// every emitted token.
+    /// every emitted token. Set `DARKBLOOM_DFLASH_REQUANT_4BIT=0` to disable.
     private static func requantize8BitLayers(_ model: MuseGlimmerDFlashDraftModel) {
+        guard requantize8BitEnabled else { return }
         let key = ObjectIdentifier(model)
         requantLock.lock()
         let claimed = requantizedModels.insert(key).inserted
