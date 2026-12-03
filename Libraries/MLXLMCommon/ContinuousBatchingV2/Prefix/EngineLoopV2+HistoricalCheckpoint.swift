@@ -188,7 +188,8 @@ extension CBv2CompleteCheckpointCapture {
             return historicalStagingAllowance(
                 requestID: requestID, retention: retention, role: role)
         }
-        let stride = retention.stride ?? historicalCheckpointStrideTokens
+        let stride =
+            codec.historicalPrefillGrid ?? retention.stride ?? historicalCheckpointStrideTokens
         var prepared: [CBv2CapturedCompleteCheckpoint] = []
         var latest: Int?
         for position in positions.reversed() {
@@ -317,6 +318,7 @@ extension EngineLoopV2 {
             recurrentGeometryObserverForTesting?(
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "historical")
+            guard capture.codec.historicalPrefillPolicy != .recompute else { continue }
             guard let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
                 rec.request.multimodal == nil, rec.request.positionState == nil,
                 rec.preemptionCount == 0,
@@ -461,7 +463,8 @@ extension EngineLoopV2 {
                     range: range, cap: grid, promptLength: rec.request.promptTokens.count,
                     packed: step.packedPrefixRows.contains(id), chunkGrid: grid)
                 positions =
-                    complete && range.upperBound.isMultiple(of: stride) ? [range.upperBound] : []
+                    complete && range.upperBound.isMultiple(of: CBv2BlockHasher.defaultBlockSize)
+                    ? [range.upperBound] : []
             } else {
                 positions = geometry.recordHistorical(
                     range: range, promptLength: rec.request.promptTokens.count,

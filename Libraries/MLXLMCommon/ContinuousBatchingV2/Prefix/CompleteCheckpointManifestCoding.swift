@@ -107,6 +107,7 @@ extension CBv2CompleteCheckpointManifest {
     public static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.schemaVersion == rhs.schemaVersion && lhs.identity == rhs.identity
             && lhs.backendLayout == rhs.backendLayout && lhs.position == rhs.position
+            && lhs.historicalPrefillGrid == rhs.historicalPrefillGrid
             && lhs.chunkSize == rhs.chunkSize && lhs.prefixTokens == rhs.prefixTokens
             && lhs.cacheSalt == rhs.cacheSalt && lhs.assistantCodecID == rhs.assistantCodecID
             && lhs.mediaIdentity == rhs.mediaIdentity && lhs.mediaTargetOnly == rhs.mediaTargetOnly
