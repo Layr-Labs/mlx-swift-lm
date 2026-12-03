@@ -610,6 +610,124 @@ extension KernelTests {
             }
         }
 
+        /// `INKLING2_MOE_BENCH=1`: A/B latency of fused `combineAndConvolve` vs
+        /// unfused `combineKernel` + `Inkling2StageFusion.convolution` at real
+        /// prefill shapes (`hidden = 2304`, `topK = 8`, `kernel = 4`), verifying
+        /// bit-exactness on both output and next conv state.
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["INKLING2_MOE_BENCH"] == "1"))
+        func benchCombineAndConvolve() throws {
+            let (hidden, topK, kernel) = (2304, 8, 4)
+            let convModule = try Inkling2StageFusionTests.module(
+                channels: hidden, dtype: .bfloat16, seed: 101)
+            let taps = convModule.weight.reshaped(hidden, kernel).asType(.float32)
+            eval(taps)
+
+            for l in [64, 512, 2048] {
+                let rows = l
+                let pairs = rows * topK
+                let projected =
+                    (MLXRandom.normal(
+                        [pairs, hidden], key: MLXRandom.key(UInt64(200 + l))) * 0.7).asType(
+                        .bfloat16)
+                let (indices, weights) = Self.routing(
+                    tokens: rows, experts: 128, topK: topK, seed: UInt64(300 + l))
+                let flatIndices = indices.reshaped(pairs).asType(.uint32)
+                let flatWeights = weights.reshaped(pairs).asType(.float32)
+                let residual =
+                    (MLXRandom.normal(
+                        [1, l, hidden], key: MLXRandom.key(UInt64(400 + l))) * 1.5).asType(.float32)
+                let prev =
+                    (MLXRandom.normal(
+                        [1, kernel - 1, hidden], key: MLXRandom.key(UInt64(500 + l))) * 0.9).asType(
+                        .bfloat16)
+                eval(projected, flatIndices, flatWeights, residual, prev)
+
+                let combineLaunch = Inkling2MoEPrefill.launches.launch(
+                    Inkling2MoEPrefill.Key(
+                        kind: 3, format: 0, n: hidden, k: 0, experts: 0, topK: topK, rows: rows,
+                        tile: Inkling2MoEPrefill.Tile())
+                ) {
+                    Inkling2MoEPrefill.combineKernel.prepare(
+                        template: [("T", DType.bfloat16), ("N", hidden), ("TOPK", topK)],
+                        grid: ((hidden / 4 + 63) / 64 * 64, rows, 1),
+                        threadGroup: (64, 1, 1),
+                        outputShapes: [[rows, hidden]], outputDTypes: [.bfloat16])
+                }
+
+                func runFused() -> [MLXArray] {
+                    let r = Inkling2MoEPrefill.combineAndConvolve(
+                        projected: projected, flatIndices: flatIndices, weights: flatWeights,
+                        previous: prev, taps: taps, residual: residual,
+                        batch: 1, length: l, hidden: hidden, topK: topK, kernel: kernel,
+                        inputType: .bfloat16, outputType: .bfloat16)
+                    return [r.output, r.next]
+                }
+
+                func runUnfused() -> [MLXArray] {
+                    let combined = combineLaunch([projected, flatIndices, flatWeights])[0]
+                        .reshaped(1, l, hidden)
+                    let refState = Inkling2ProjectionFusionTests.ConvState()
+                    refState.states[kernel - 1] = nil
+                    refState.states[Inkling2ConvKind.postMLP.rawValue] = prev
+                    let stage = Inkling2StageFusion.$override.withValue(true) {
+                        Inkling2StageFusion.convolution(
+                            convModule, combined, tail: .residual(residual, .bfloat16),
+                            slot: 0, kind: .postMLP, state: refState)!
+                    }
+                    return [stage.output, stage.next]
+                }
+
+                let fusedCheck = runFused()
+                let unfusedCheck = runUnfused()
+                eval(fusedCheck[0], fusedCheck[1], unfusedCheck[0], unfusedCheck[1])
+                #expect(Inkling2ProjectionFusionTests.bitsEqual(fusedCheck[0], unfusedCheck[0]))
+                #expect(Inkling2ProjectionFusionTests.bitsEqual(fusedCheck[1], unfusedCheck[1]))
+
+                func measure(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 5 { eval(body()) }
+                    let start = Date()
+                    let n = 30
+                    for _ in 0 ..< n { eval(body()) }
+                    return Date().timeIntervalSince(start) / Double(n) * 1000
+                }
+
+                let fusedMs = measure(runFused)
+                let unfusedMs = measure(runUnfused)
+                let speedup = unfusedMs / fusedMs
+                let savedMs = unfusedMs - fusedMs
+                if l == 64 {
+                    func measure48(_ body: () -> [MLXArray]) -> Double {
+                        for _ in 0 ..< 2 {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        let start = Date()
+                        let n = 15
+                        for _ in 0 ..< n {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        return Date().timeIntervalSince(start) / Double(n) * 1000
+                    }
+                    let fused48 = measure48(runFused)
+                    let unfused48 = measure48(runUnfused)
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH combineAndConvolve l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f fused_48x_ms=%.3f unfused_48x_ms=%.3f bits_equal=true",
+                            l, fusedMs, unfusedMs, speedup, savedMs, fused48, unfused48))
+                } else {
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH combineAndConvolve l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f bits_equal=true",
+                            l, fusedMs, unfusedMs, speedup, savedMs))
+                }
+            }
+        }
+
         final class Clock: @unchecked Sendable {
             var last = Date()
             var totals: [String: Double] = [:]

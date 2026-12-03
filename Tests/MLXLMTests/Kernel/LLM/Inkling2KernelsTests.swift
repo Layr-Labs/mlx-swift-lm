@@ -926,6 +926,111 @@ extension KernelTests {
                 }
             }
         }
+
+        /// `INKLING2_KERNELS_BENCH=1`: A/B latency of fused multi-row
+        /// `selectAndPlan` vs unfused `select` + `planRouting` at real shapes
+        /// (`experts = 128`, `topK = 8`), verifying bit-exactness on all five outputs.
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["INKLING2_KERNELS_BENCH"] == "1"))
+        func benchSelectAndPlan() throws {
+            let experts = 128
+            let topK = 8
+            let router = Inkling2Router(
+                hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+            SyntheticModel.randomize(router, seed: 42)
+            eval(router)
+
+            for rows in [2, 4, 8, 16, 32] {
+                let pairs = rows * topK
+                let slots = min(experts, pairs) + pairs / Inkling2Kernels.pairsPerChunk
+                let logits = MLXRandom.normal(
+                    [rows, experts], key: MLXRandom.key(UInt64(900 + rows)))
+                eval(logits)
+
+                let (refIdx, refWts, refSel) = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.select(router, logits: logits)
+                }
+                let refPlan = Inkling2Kernels.planRouting(
+                    refIdx, experts: experts, topK: topK, rows: rows, slots: slots)
+                let fusedCheck = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                        Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                    }
+                }
+                eval(refIdx, refWts, refSel, refPlan[0], refPlan[1])
+                eval(
+                    fusedCheck.indices, fusedCheck.weights, fusedCheck.selection,
+                    fusedCheck.plan[0], fusedCheck.plan[1])
+                #expect(Self.bitsEqual(fusedCheck.indices, refIdx))
+                #expect(Self.bitsEqual(fusedCheck.weights, refWts))
+                #expect(Self.bitsEqual(fusedCheck.selection, refSel))
+                #expect(Self.bitsEqual(fusedCheck.plan[0], refPlan[0]))
+                #expect(Self.bitsEqual(fusedCheck.plan[1], refPlan[1]))
+
+                func time48(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 3 {
+                        var outs: [MLXArray] = []
+                        for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                        eval(outs)
+                    }
+                    let start = Date()
+                    let n = 25
+                    for _ in 0 ..< n {
+                        var outs: [MLXArray] = []
+                        for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                        eval(outs)
+                    }
+                    return Date().timeIntervalSince(start) / Double(n) * 1000
+                }
+
+                func time1(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 10 { eval(body()) }
+                    let start = Date()
+                    let n = 100
+                    for _ in 0 ..< n { eval(body()) }
+                    return Date().timeIntervalSince(start) / Double(n) * 1_000_000
+                }
+
+                let fused48 = time48 {
+                    let r = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                        }
+                    }
+                    return [r.indices, r.weights, r.plan[0], r.plan[1]]
+                }
+                let unfused48 = time48 {
+                    let (idx, wts, _) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let plan = Inkling2Kernels.planRouting(
+                        idx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    return [idx, wts, plan[0], plan[1]]
+                }
+                let fused1 = time1 {
+                    let r = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                        }
+                    }
+                    return [r.indices, r.weights, r.plan[0], r.plan[1]]
+                }
+                let unfused1 = time1 {
+                    let (idx, wts, _) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let plan = Inkling2Kernels.planRouting(
+                        idx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    return [idx, wts, plan[0], plan[1]]
+                }
+                let speedup = unfused48 / fused48
+                let saved48 = unfused48 - fused48
+                print(
+                    String(
+                        format:
+                            "INKLING2_BENCH selectAndPlan rows=%d fused_48x_ms=%.3f unfused_48x_ms=%.3f speedup=%.2fx saved_48x_ms=%.3f fused_1x_us=%.1f unfused_1x_us=%.1f bits_equal=true",
+                        rows, fused48, unfused48, speedup, saved48, fused1, unfused1))
+            }
+        }
     }
 }
 
