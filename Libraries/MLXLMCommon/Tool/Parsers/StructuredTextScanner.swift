@@ -27,12 +27,17 @@ struct StructuredTextScanner: Sendable {
     /// Characters that open and close a quoted span.
     let quotes: Set<Character>
 
-    /// A marker that both opens and closes an opaque span, if the dialect has one.
-    let escapeMarker: String?
+    /// Markers that each open and close an opaque span.
+    let escapeMarkers: [String]
 
     init(quotes: Set<Character> = [], escapeMarker: String? = nil) {
         self.quotes = quotes
-        self.escapeMarker = escapeMarker
+        self.escapeMarkers = escapeMarker.map { [$0] } ?? []
+    }
+
+    init(quotes: Set<Character>, escapeMarkers: [String]) {
+        self.quotes = quotes
+        self.escapeMarkers = escapeMarkers
     }
 
     /// Bracket pairs tracked as nesting. All three share one depth counter, so
@@ -101,6 +106,27 @@ struct StructuredTextScanner: Sendable {
         return closingIndex
     }
 
+    /// Match each nested container before accepting an untagged Gemma object at the output limit.
+    func endOfToolObject(in text: Substring, openedAt open: String.Index) -> String.Index? {
+        var expected = [Character]()
+        var close: String.Index?
+        scan(text[open...]) { index, character, _ in
+            switch character {
+            case "{": expected.append("}")
+            case "[": expected.append("]")
+            case "}", "]":
+                guard expected.popLast() == character else { return .stop }
+                if expected.isEmpty {
+                    close = index
+                    return .stop
+                }
+            default: break
+            }
+            return .continue
+        }
+        return close
+    }
+
     // MARK: - Core scan
 
     private enum Step {
@@ -121,8 +147,8 @@ struct StructuredTextScanner: Sendable {
         while index < text.endIndex {
             let character = text[index]
 
-            if let marker = escapeMarker, activeQuote == nil,
-                text[index...].hasPrefix(marker)
+            if activeQuote == nil,
+                let marker = escapeMarkers.first(where: { text[index...].hasPrefix($0) })
             {
                 // Skip the whole marker span; a value may contain anything.
                 let contentStart = text.index(index, offsetBy: marker.count)

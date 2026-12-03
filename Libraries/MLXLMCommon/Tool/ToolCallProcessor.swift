@@ -1440,6 +1440,39 @@ public class ToolCallProcessor {
         return segments
     }
 
+    package var supportsGemmaFrameAtLimit: Bool {
+        (format == .gemma || format == .gemma4) && !strictGemma
+    }
+
+    /// Settle only a recognized Gemma frame at the output limit. A plain-text
+    /// suffix still belongs to the ordinary EOS path. Whole calls already in
+    /// toolCalls or already streamed remain in their original order.
+    package func finishGemmaFrameAtLimit() -> [ToolCallStreamSegment]? {
+        guard supportsGemmaFrameAtLimit, let gemma = parser as? GemmaFunctionParser else {
+            return nil
+        }
+        if state == .potentialToolCall {
+            // Keep ordinary text such as a comparison ending in a less-than sign.
+            guard toolCallBuffer.hasPrefix("<|") || toolCallBuffer.hasPrefix("<start_"),
+                parser.acceptedStartTags.contains(where: { $0.hasPrefix(toolCallBuffer) })
+            else { return nil }
+        } else if state != .collectingToolCall {
+            return nil
+        }
+
+        defer { resetFrame() }
+        var segments: [ToolCallStreamSegment] = []
+        var remaining = toolCallBuffer[...]
+        while !remaining.isEmpty {
+            guard let call = gemma.popCallAtLimit(&remaining, tools: tools) else {
+                segments.append(.callFailed(.unterminated))
+                break
+            }
+            completeCall(call, failedBuffer: toolCallBuffer, into: &segments)
+        }
+        return segments
+    }
+
     /// End of generation for the segment API. An exposed call completes from
     /// the EOS parse (formats whose end tag is a stop token) or fails:
     /// `unterminated` when nothing parses, `diverged` when the parse

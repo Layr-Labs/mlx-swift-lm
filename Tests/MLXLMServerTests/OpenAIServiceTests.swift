@@ -9,6 +9,32 @@ import Testing
 @testable import MLXLMServer
 
 struct OpenAIServiceTests {
+    @Test(arguments: [false, true])
+    func completedResponseItemsSurviveATruncatedCall(truncated: Bool) async throws {
+        var info = ServerGenerationInfo(
+            promptTokens: 10, completionTokens: 20, stopReason: "length")
+        info.truncatedToolCall = truncated
+        let service = MLXOpenAIService(
+            engine: ScriptedServerEngine(events: [
+                .toolCall(.init(function: .init(name: "lookup", arguments: ["count": .int(7)]))),
+                .info(info),
+            ]))
+        let request = OpenAIResponseRequest(model: "fixture", input: .text("check"), store: false)
+        let response = try await service.createResponse(request: request)
+        #expect(response.status == (truncated ? .incomplete : .completed))
+        #expect(response.output.map(\.name) == ["lookup"])
+        #expect(response.incompleteDetails?.reason == (truncated ? "max_output_tokens" : nil))
+        var frames = [String]()
+        for try await frame in try await service.streamResponseFrames(request: request) {
+            frames.append(frame)
+        }
+        #expect(
+            frames.contains {
+                $0.contains(truncated ? "event: response.incomplete" : "event: response.completed")
+            })
+        #expect(frames.contains { $0.contains("event: response.function_call_arguments.done") })
+    }
+
     @Test("native Nemotron channels survive the coordinator SSE serializer")
     func nativeNemotronChannelsPreserveProductionSSE() async throws {
         let engine = ScriptedServerEngine(events: [
