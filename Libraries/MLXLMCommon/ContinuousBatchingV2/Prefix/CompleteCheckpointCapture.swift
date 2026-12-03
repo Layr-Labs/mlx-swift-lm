@@ -671,7 +671,7 @@ extension CBv2CompleteCheckpointCapture {
     ) -> Bool {
         guard let prefix else { return true }
         guard position <= prefix.tokens.count else { return false }
-        let manifest = CBv2CompleteCheckpointManifest(
+        var manifest = CBv2CompleteCheckpointManifest(
             identity: codec.identity, position: position, chunkSize: chunkSize,
             prefixTokens: Array(prefix.tokens.prefix(position)), cacheSalt: prefix.cacheSalt,
             assistantCodecID: mediaTargetOnly ? nil : codec.assistant?.prefixCheckpointCodecID,
@@ -683,6 +683,7 @@ extension CBv2CompleteCheckpointCapture {
             glm5NextState: codec.glm5NextLayout?.state(position: position),
             checkpointQuantization: codec.checkpointQuantization,
             checkpointNativeDTypes: codec.checkpointNativeDTypes)
+        manifest.historicalPrefillGrid = codec.historicalPrefillGrid
         guard let encoded = try? manifest.storageEncoding() else { return false }
         return encoded.count <= store.maximumManifestBytes
     }

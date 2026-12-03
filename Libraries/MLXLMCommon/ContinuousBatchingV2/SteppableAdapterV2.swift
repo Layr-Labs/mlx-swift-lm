@@ -498,6 +498,11 @@ extension CBv2SteppableLanguageModelAdapter: CBv2TargetAuxiliaryAllocationProvid
 }
 
 extension CBv2SteppableLanguageModelAdapter: CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2RequiresHistoricalPrefillGrid: Bool {
+        (model as? any CBv2HistoricalAttentionCheckpointProviding)?
+            .cbv2RequiresHistoricalPrefillGrid == true
+    }
+
     public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
         (model as? any CBv2HistoricalAttentionCheckpointProviding)?
             .cbv2SupportsHistoricalAttentionCheckpoint == true
