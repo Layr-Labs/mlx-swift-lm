@@ -1386,7 +1386,12 @@ extension Qwen35InlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         guard let value = Int(raw), value >= 0 else { return 256 }
         return value == 0 ? nil : value
     }()
-    public var verifySortMinimumAssignments: Int? { Self.verifySortMinimum }
+    /// Only a cohort's verify windows move the threshold. With one speculating
+    /// row (`maximumSpeculativeBatch` of 1, the default) the target keeps its
+    /// own, exactly as before cohorts.
+    public var verifySortMinimumAssignments: Int? {
+        (maximumSpeculativeBatch ?? 1) > 1 ? Self.verifySortMinimum : nil
+    }
 
     static func enabledUnlessOff(
         _ key: String,

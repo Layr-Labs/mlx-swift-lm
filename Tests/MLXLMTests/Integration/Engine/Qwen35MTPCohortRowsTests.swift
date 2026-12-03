@@ -247,10 +247,16 @@ struct Qwen35MTPCohortRowsTests {
         #expect(SwitchGLUSortScope.minimumAssignments == nil)
     }
 
-    @Test("verify windows of the inline assistant keep the unsorted expert route by default")
+    @Test("only a cohort's verify windows keep the unsorted expert route by default")
     func verifySortDefault() throws {
-        // Assumes DARKBLOOM_QWEN_MTP_VERIFY_SORT_MIN is unset in the runner.
+        // Assumes DARKBLOOM_QWEN_MTP_VERIFY_SORT_MIN and DARKBLOOM_QWEN_MTP_MAX_BATCH
+        // are unset in the runner.
         let target = try fixture()
+        // One speculating row (the default) keeps the target's own threshold.
+        #expect(target.1.speculativeBatchLimit == 1)
+        #expect(target.1.verifySortMinimumAssignments == nil)
+        target.1.speculativeBatchLimit = 2
+        defer { target.1.speculativeBatchLimit = 1 }
         #expect(target.1.verifySortMinimumAssignments == 256)
     }
 }
