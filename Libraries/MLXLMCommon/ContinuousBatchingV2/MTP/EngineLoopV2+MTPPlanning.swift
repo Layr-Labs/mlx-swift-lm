@@ -387,6 +387,26 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        if clamp != nil {
+            mtp.beginDraftConfidencePlan()
+        }
+        if mtp.usesFixedDepthAcceptanceWindow, depth > 0, !eligibleRows.isEmpty {
+            // Host arithmetic over acceptance already read back at the
+            // previous finalize, plus, after a fully accepted round, the
+            // speculated next block's draft confidence when the device has
+            // already finished it (never waited for); no extra sync.
+            let verificationLimit = mtp.maximumAutomaticDepth(
+                plannedDecodeRows: rows.count)
+            let window =
+                eligibleRows.map { rec in
+                    mtp.fixedDepthAcceptanceWindow(
+                        for: rec.id,
+                        offeredDepth: depth,
+                        remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
+                        verificationLimit: verificationLimit)
+                }.min() ?? depth
+            lower(to: window, reason: "acceptance_window")
+        }
         if depth > 0 {
             lower(
                 to: Self.mtpDepthWithinOutputBudget(

@@ -212,6 +212,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
 
     private let stateLock = NSLock()
     private var rejectingSubmissions = false
+    private var residencyLeaseKeys: [ObjectIdentifier] = []
 
     /// Engine health (step watchdog): false while a step exceeds the
     /// configured step timeout. Providers surface this in heartbeats.
@@ -343,6 +344,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         let modelCapabilities =
             (model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities ?? .attentionOnly
         self.modelCapabilities = modelCapabilities
+        // Parameter buffers resident before the first step (memory only),
+        // leased for this engine's lifetime and released cleanly on shutdown / deinit.
+        self.residencyLeaseKeys = CBv2ParameterResidency.acquire(
+            [model as AnyObject] + (mtpDrafter.map { [$0 as AnyObject] } ?? []))
         if let violation = Self.backendCapabilityViolation(
             capabilities: modelCapabilities, backend: backend)
         {
@@ -2031,6 +2036,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// the engine queue is wedged, live streams are force-finished with
     /// `.error` and this returns instead of hanging forever.
     public func shutdown() async {
+        defer { releaseParameterResidency() }
         if nativeShutdownState != nil {
             _ = await shutdownReportingNativeCompletion()
             return  // Never run legacy post-timeout cleanup for a tracked engine.
@@ -2044,6 +2050,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     public func shutdownReportingNativeCompletion() async -> CBv2NativeShutdownOutcome {
+        defer { releaseParameterResidency() }
         guard nativeShutdownState != nil else {
             return .incomplete(
                 .init(engineID: nativeShutdownEngineID, generation: 1, reason: .notTracked))
@@ -2052,6 +2059,19 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // Admission close is part of the loop's one post-fence commit, not a
         // repeated/unconditional action by each concurrent shutdown waiter.
         return await loop.drainReportingNativeCompletion()
+    }
+
+    deinit {
+        releaseParameterResidency()
+    }
+
+    private func releaseParameterResidency() {
+        let keys: [ObjectIdentifier] = stateLock.withLock {
+            let current = residencyLeaseKeys
+            residencyLeaseKeys = []
+            return current
+        }
+        CBv2ParameterResidency.releaseLeases(keys)
     }
 
     /// Synchronous helper: `NSLock` is not async-safe to hold across

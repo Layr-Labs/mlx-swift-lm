@@ -592,6 +592,100 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
 
     private(set) var probabilities: [Double] = CBv2MTPRequestAcceptanceState.prior
 
+    /// Draft-confidence calibration: per position, the mean logit of the
+    /// drafter's top-1 probability over rounds whose target outcome at that
+    /// position was observed, and how many such rounds there were. Only
+    /// rounds whose block confidence was read feed it.
+    private(set) var confidenceLogitMeans: [Double] =
+        Array(repeating: 0, count: CBv2MTPRequestAcceptanceState.maximumDepth)
+    private(set) var confidenceSamples: [Int] =
+        Array(repeating: 0, count: CBv2MTPRequestAcceptanceState.maximumDepth)
+    /// Observed rounds at a position before its confidence modulates it.
+    static let minimumConfidenceSamples = 4
+    private static let confidenceLogitLimit = 9.0
+
+    /// Request-level acceptance regime: an EWMA of each observed round's
+    /// accepted / drafted fraction. Starts at 1 (a request begins in the
+    /// high-acceptance regime). The fixed-depth window may shorten a round
+    /// below the declared depth only while this is under
+    /// `lowAcceptanceRegimeThreshold`; at or above it the declared depth
+    /// runs, so occasional rejections on a request that accepts nearly every
+    /// draft never shrink its window.
+    private(set) var roundAcceptanceFraction = 1.0
+    private(set) var observedRegimeRounds = 0
+    private(set) var enteredLowAcceptanceRegime = false
+    private(set) var observedCommittedRounds = 0
+    private(set) var observedCommittedTokens = 0
+    private static let regimeAlpha = 0.15
+    static let lowAcceptanceRegimeThreshold = 0.75
+    static let lowAcceptanceExitThreshold = 0.85
+    static let fastRegimeEntry: Bool =
+        ProcessInfo.processInfo.environment["CBV2_FAST_REGIME"] != "0"
+    static let fastRegimeEntryV2: Bool =
+        ProcessInfo.processInfo.environment["CBV2_FAST_REGIME_V2"] != "0"
+    static let regimeHysteresisEnabled: Bool =
+        ProcessInfo.processInfo.environment["CBV2_REGIME_HYST"] != "0"
+
+    var inLowAcceptanceRegime: Bool {
+        if Self.regimeHysteresisEnabled && enteredLowAcceptanceRegime {
+            return roundAcceptanceFraction < Self.lowAcceptanceExitThreshold
+        }
+        return roundAcceptanceFraction < Self.lowAcceptanceRegimeThreshold
+    }
+
+    static let deepLowAcceptanceMinRounds: Int = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_MIN_ROUNDS"].flatMap(Int.init) ?? 3
+    }()
+    static let deepLowAcceptanceThreshold: Double = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_THRESHOLD"].flatMap(Double.init) ?? 0.55
+    }()
+    static let deepLowEarlyCommittedMinRounds: Int = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_EARLY_MIN_ROUNDS"].flatMap(Int.init) ?? 3
+    }()
+    static let deepLowEarlyCommittedHundredths: Int = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_EARLY_COMMITTED"].flatMap(Int.init)
+            ?? 305
+    }()
+    static let deepLowCommittedMinRounds: Int = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_COMMITTED_MIN_ROUNDS"].flatMap(Int.init)
+            ?? 6
+    }()
+    static let deepLowCommittedHundredths: Int = {
+        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_COMMITTED_THRESHOLD"].flatMap(Int.init)
+            ?? 390
+    }()
+
+    /// Stricter low-acceptance gate for deep-low drafter & XNOR Stage-1 screening.
+    var isDeepLowAcceptanceRegime: Bool {
+        (observedRegimeRounds >= Self.deepLowAcceptanceMinRounds
+            && roundAcceptanceFraction < Self.deepLowAcceptanceThreshold)
+            || (inLowAcceptanceRegime
+                && observedCommittedRounds >= Self.deepLowEarlyCommittedMinRounds
+                && observedCommittedTokens * 100
+                    < Self.deepLowEarlyCommittedHundredths * observedCommittedRounds)
+            || (inLowAcceptanceRegime
+                && observedCommittedRounds >= Self.deepLowCommittedMinRounds
+                && observedCommittedTokens * 100
+                    < Self.deepLowCommittedHundredths * observedCommittedRounds)
+    }
+
+    /// Records committed token totals for sustained acceptance-regime tracking.
+    mutating func observeCommitted(draftedDepth: Int, committedTokens: Int) {
+        guard draftedDepth > 0 else { return }
+        observedCommittedRounds += 1
+        observedCommittedTokens += max(committedTokens, 0)
+    }
+
+    init() {}
+
+    /// Every position starts at `flatPrior`. The fixed-depth acceptance
+    /// window uses an optimistic prior so a request's first rounds run at
+    /// the declared depth, exactly as an unclamped fixed-depth engine does.
+    init(flatPrior: Double) {
+        let prior = flatPrior.isFinite ? min(max(flatPrior, 0), 1) : 0
+        probabilities = Array(repeating: prior, count: Self.maximumDepth)
+    }
+
     /// One target-only decode step of a row whose depth policy chose no
     /// draft: every estimate moves `relaxationPerStep` of the way back to the
     /// prior. Rounds are the only other source of evidence, so without this
@@ -622,6 +716,29 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
         for position in 0 ..< accepted {
             probabilities[position] += Self.alpha * (1.0 - probabilities[position])
         }
+        // Regime signal: only rounds whose outcome was fully observed (a
+        // rejection, or every draft accepted) count; a truncation does not.
+        if drafted > 0,
+            (rejectionObserved && accepted < drafted)
+                || (!rejectionObserved && !endedByTruncation && accepted == drafted)
+        {
+            let fraction = Double(accepted) / Double(drafted)
+            let regimeWeight: Double
+            if Self.fastRegimeEntry {
+                let denom = Double(observedRegimeRounds + (Self.fastRegimeEntryV2 ? 1 : 2))
+                regimeWeight = max(Self.regimeAlpha, 1.0 / denom)
+            } else {
+                regimeWeight = Self.regimeAlpha
+            }
+            roundAcceptanceFraction +=
+                regimeWeight * (fraction - roundAcceptanceFraction)
+            if observedRegimeRounds < Int.max { observedRegimeRounds += 1 }
+            if roundAcceptanceFraction < Self.lowAcceptanceRegimeThreshold {
+                enteredLowAcceptanceRegime = true
+            } else if roundAcceptanceFraction >= Self.lowAcceptanceExitThreshold {
+                enteredLowAcceptanceRegime = false
+            }
+        }
         if rejectionObserved, accepted < drafted {
             probabilities[accepted] += Self.alpha * (0.0 - probabilities[accepted])
         } else if !rejectionObserved, !endedByTruncation,
@@ -632,6 +749,54 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
             // may profitably extend one position farther.
             probabilities[drafted] += Self.alpha * (0.95 - probabilities[drafted])
         }
+    }
+
+    /// Records the drafter's per-position top-1 probabilities for a round at
+    /// the positions whose outcome the round observed (the same positions
+    /// `observe` updates, without the full-acceptance extension).
+    mutating func observeConfidence(
+        _ confidence: [Double],
+        draftedDepth: Int,
+        acceptedDepth: Int,
+        rejectionObserved: Bool
+    ) {
+        let drafted = min(max(draftedDepth, 0), Self.maximumDepth, confidence.count)
+        let accepted = min(max(acceptedDepth, 0), drafted)
+        let observed = rejectionObserved && accepted < drafted ? accepted + 1 : accepted
+        for position in 0 ..< observed {
+            let value = confidence[position]
+            guard value.isFinite else { continue }
+            let n = confidenceSamples[position]
+            let weight = max(Self.alpha, 1.0 / Double(n + 1))
+            confidenceLogitMeans[position] +=
+                weight * (Self.clampedLogit(value) - confidenceLogitMeans[position])
+            confidenceSamples[position] = n == Int.max ? n : n + 1
+        }
+    }
+
+    /// The acceptance history shifted, in logit space, by how far this
+    /// round's drafter confidence sits from its calibrated mean at each
+    /// position. A position with too few calibration rounds, or without a
+    /// finite confidence, keeps its history probability, so with no
+    /// calibration this is exactly `probabilities`.
+    func confidenceAdjustedProbabilities(_ confidence: [Double]) -> [Double] {
+        probabilities.indices.map { position in
+            guard position < confidence.count, confidence[position].isFinite,
+                confidenceSamples[position] >= Self.minimumConfidenceSamples
+            else { return probabilities[position] }
+            let shifted =
+                Self.clampedLogit(probabilities[position])
+                + Self.clampedLogit(confidence[position]) - confidenceLogitMeans[position]
+            return 1.0 / (1.0 + exp(-shifted))
+        }
+    }
+
+    private static func clampedLogit(_ probability: Double) -> Double {
+        let p = min(max(probability, 0), 1)
+        let raw = log(p) - log1p(-p)
+        return raw.isFinite
+            ? min(max(raw, -confidenceLogitLimit), confidenceLogitLimit)
+            : (p >= 0.5 ? confidenceLogitLimit : -confidenceLogitLimit)
     }
 }
 
@@ -824,6 +989,59 @@ enum CBv2MTPMarginalDepthPolicy {
             depth += 1
         }
         return depth
+    }
+
+    /// Fixed-depth acceptance window. A fixed declared depth is a ceiling:
+    /// each round verifies `min(declared, window)` drafts, where the window
+    /// is the marginal rule above over the request's own acceptance history
+    /// (no wall-clock input, so the choice is deterministic for a given
+    /// accept/reject sequence). The floor of one draft keeps the history
+    /// observing: a depth-zero plan would record no acceptance and could
+    /// never reopen the window. Emitted tokens are the target's own either
+    /// way; only the number of verify rows changes.
+    static let fixedWindowFlatPrior = 0.9
+    static let fixedWindowHeadStepCostRatio: Double = {
+        if let raw = ProcessInfo.processInfo.environment["CBV2_HEAD_STEP_COST"],
+            let v = Double(raw), v.isFinite, v >= 0.0, v <= 0.5
+        {
+            return v
+        }
+        return 0.065
+    }()
+
+    static func fixedWindowDepth(
+        offeredDepth: Int,
+        remainingTokens: Int,
+        verificationLimit: Int,
+        acceptanceProbabilities: [Double]
+    ) -> Int {
+        guard offeredDepth > 0 else { return 0 }
+        let selected = selectDepth(
+            offeredDepth: offeredDepth,
+            remainingTokens: remainingTokens,
+            verificationLimit: verificationLimit,
+            acceptanceProbabilities: acceptanceProbabilities,
+            previousTargetTopTwoMargin: nil,
+            headStepCostRatio: fixedWindowHeadStepCostRatio)
+        return min(offeredDepth, max(1, selected))
+    }
+
+    /// Draft-confidence window (LibraSpec, arXiv 2608.08721 §3.2-3.3, with a
+    /// per-request calibration): the fixed-depth acceptance window evaluated
+    /// on the history probabilities shifted by this round's drafter
+    /// confidence (`confidenceAdjustedProbabilities`).
+    static func fixedWindowConfidenceDepth(
+        offeredDepth: Int,
+        remainingTokens: Int,
+        verificationLimit: Int,
+        acceptance: CBv2MTPRequestAcceptanceState,
+        confidence: [Double]
+    ) -> Int {
+        fixedWindowDepth(
+            offeredDepth: offeredDepth,
+            remainingTokens: remainingTokens,
+            verificationLimit: verificationLimit,
+            acceptanceProbabilities: acceptance.confidenceAdjustedProbabilities(confidence))
     }
 
     /// The depth with the most expected committed tokens per unit of round

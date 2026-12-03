@@ -8,17 +8,38 @@ enum PagedSegmentAttention {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
+    /// Front caches keyed by the structured variant identity, so a decode
+    /// call (one part bucket plus one merge per layer per step) never
+    /// formats a kernel name string to find an already-built kernel. Each
+    /// entry is the very object `kernels[name]` holds for that identity's
+    /// name; a miss falls through to the name-keyed path unchanged.
+    private struct PartKernelID: Hashable {
+        let key: PagedAttentionKernelKey
+        let bindings: Int
+        let kvHeads: Int
+        let allocatesScratch: Bool
+        let dynTree: Bool
+    }
+    nonisolated(unsafe) private static var partKernels: [PartKernelID: MLXFast.MLXFastKernel] =
+        [:]
+    nonisolated(unsafe) private static var mergeKernels:
+        [PagedAttentionKernelKey: MLXFast.MLXFastKernel] = [:]
+
     /// `allocatesScratch` is the first bucket's variant: `partials` and `meta`
     /// are its uninitialized outputs instead of mutable inputs. The body and
     /// arithmetic are identical; only the buffers' origin differs.
-    static func inputNames(bindings: Int, allocatesScratch: Bool = false) -> [String] {
+    static func inputNames(
+        bindings: Int, allocatesScratch: Bool = false, dynTree: Bool = false
+    ) -> [String] {
         ["q", "knew", "vnew"] + (0 ..< bindings).map { "segment\($0)" }
             + ["seqinfo", "params", "previous", "value_offsets", "records"]
+            + (dynTree ? ["tree_meta"] : [])
             + (allocatesScratch ? [] : ["partials", "meta"])
     }
 
-    static func body(bindings: Int) -> String {
+    static func body(bindings: Int, dynTree: Bool = false) -> String {
         let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
+        let treeArg = dynTree ? "tree_meta" : "nullptr"
         return """
             const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
             const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
@@ -29,50 +50,187 @@ enum PagedSegmentAttention {
             }
             threadgroup float q_smem[HPT * D];
             threadgroup float red_smem[NSG * HPT * (D + 2)];
-            cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, HAS_WRITE, HAS_SOFTCAP>(
+            cbv2::paged_attention_part_cached_impl<T, D, S, GQA, HPT, NSG, PTOK, HAS_WRITE, HAS_SOFTCAP, cbv2::PagedSegmentAccessor<T, SEGMENTS>, const device bool*, DYN_TREE>(
                 q, knew, vnew, cache, seqinfo, seqinfo, params, KVH, 0, record[6],
                 q_smem, red_smem, partials, meta,
                 position, thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
-                thread_index_in_simdgroup);
+                thread_index_in_simdgroup,
+                0, 0, -1, 0, 1, false, nullptr, false, nullptr, 0, 0, \(treeArg));
             """
     }
 
     private static func kernel(
         key: PagedAttentionKernelKey, bindings: Int, kvHeads: Int,
-        source: String, allocatesScratch: Bool = false
+        source: String, allocatesScratch: Bool = false, dynTree: Bool = false
     ) -> MLXFast.MLXFastKernel {
-        let name =
-            key.kernelName + "_segments\(bindings)_kvh\(kvHeads)"
-            + (allocatesScratch ? "_scratch" : "")
+        let id = PartKernelID(
+            key: key, bindings: bindings, kvHeads: kvHeads, allocatesScratch: allocatesScratch,
+            dynTree: dynTree)
         return lock.withLock {
-            if let existing = kernels[name] { return existing }
+            if let cached = partKernels[id] { return cached }
+            let name =
+                key.kernelName + "_segments\(bindings)_kvh\(kvHeads)"
+                + (allocatesScratch ? "_scratch" : "")
+                + (dynTree ? "_tree" : "")
+            if let existing = kernels[name] {
+                partKernels[id] = existing
+                return existing
+            }
             let made = MLXFast.metalKernel(
                 name: name,
-                inputNames: inputNames(bindings: bindings, allocatesScratch: allocatesScratch),
+                inputNames: inputNames(
+                    bindings: bindings, allocatesScratch: allocatesScratch, dynTree: dynTree),
                 outputNames: ["fence"] + (allocatesScratch ? ["partials", "meta"] : []),
-                source: body(bindings: bindings), header: source, ensureRowContiguous: true,
+                source: body(bindings: bindings, dynTree: dynTree), header: source,
+                ensureRowContiguous: true,
                 mutableInputs: (allocatesScratch ? [] : ["partials", "meta"])
                     + (key.hasWrite ? (0 ..< bindings).map { "segment\($0)" } : []))
             kernels[name] = made
+            partKernels[id] = made
             return made
         }
     }
 
+    nonisolated(unsafe) private static var unusedSinks: [Int: MLXArray] = [:]
+
+    /// The merge kernel's `sinks` binding when HAS_SINKS is false: the
+    /// shader never reads it (`if (HAS_SINKS)` guards the only load). A fresh
+    /// `zeros` per call was a broadcast that `ensureRowContiguous` copied, one
+    /// fill dispatch per layer per step. One materialized, never-mutated
+    /// buffer per size serves every call (same discipline as
+    /// `PagedAttentionKernel.zeroSinks`).
+    static func unusedMergeSinks(count: Int) -> MLXArray {
+        lock.withLock {
+            if let existing = unusedSinks[count] { return existing }
+            let made = MLXArray.zeros([count], dtype: .float32)
+            eval(made)
+            unusedSinks[count] = made
+            return made
+        }
+    }
+
+    nonisolated(unsafe) static let dummyTreeMeta: MLXArray = {
+        let arr = MLXArray.zeros([18], type: Int32.self)
+        eval(arr)
+        return arr
+    }()
+
+    /// Warms the two-pass segmented decode kernels (part + merge, both linear and dynamic-tree)
+    /// for `bindings = 1, hasWrite = false, allocatesScratch = true` so contexts exceeding
+    /// `PagedOnePassAttention.maxPartitions * PTOK` (or any probe fallback) pay zero live JIT.
+    static func warmTwoPass(
+        dtype: DType, queryHeads: Int, kvHeads: Int, headDim: Int, pageSize: Int,
+        softcap: Bool, source: String
+    ) -> [MLXArray] {
+        guard kvHeads > 0, queryHeads % kvHeads == 0,
+            let nsg = PagedAttentionKernel.simdgroupsPerThreadgroup(
+                headDim: headDim, gqa: queryHeads / kvHeads)
+        else { return [] }
+        let gqa = queryHeads / kvHeads
+        let hpt = PagedAttentionKernel.headsPerThreadgroup(headDim: headDim, gqa: gqa)
+        let splits = gqa / hpt
+        let ptok = PagedSegmentDispatchPlan.boundedPartitionTokens(
+            PagedAttentionKernel.partitionTokens, pageSize: pageSize)
+        let pageElements = kvHeads * pageSize * headDim
+        let storage = MLXArray.zeros([2 * pageElements], dtype: dtype)
+        let q = MLXArray.zeros([1, queryHeads, headDim], dtype: dtype)
+        let seqinfo = MLXArray([Int32(0), 1, 1, 0, 0, 0, 0, 0], [1, 8])
+        let params = MLXArray([Float(1), 1, 0, 0, 0, 0, 0, 0])
+        var fence = MLXArray.zeros([1], type: Int32.self)
+        let offsets = MLXArray([Int64](repeating: Int64(pageElements), count: 8))
+        var record = [Int32](repeating: 0, count: PagedSegmentDispatchPlan.recordStride)
+        record[3] = 1
+        record[6] = 1
+        let records = MLXArray(record)
+        let partKey = PagedAttentionKernelKey(
+            pass: .part, dtype: dtype, headDim: headDim, pageSize: pageSize, gqa: gqa,
+            simdgroups: nsg, hasSinks: false, hasSoftcap: softcap,
+            partitionTokens: ptok, hasWrite: false)
+        let mergeKey = PagedAttentionKernelKey(
+            pass: .merge, dtype: dtype, headDim: headDim, pageSize: pageSize, gqa: gqa,
+            simdgroups: 1, hasSinks: false, hasSoftcap: false, partitionTokens: ptok)
+        let mergeSinks = unusedMergeSinks(count: max(8, queryHeads))
+        let partialsShape = [1, queryHeads, 1, headDim]
+        let metaCount = max(8, queryHeads * 2)
+        let warmDynTree = CBv2DraftRegime.verifyTreeMode != 0 && CBv2DraftRegime.dynamicTreeEnabled
+        var out: [MLXArray] = []
+        for dynTree in (warmDynTree ? [false, true] : [false]) {
+            let template: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("D", headDim), ("S", pageSize),
+                ("KVH", kvHeads), ("GQA", gqa), ("HPT", hpt), ("NSG", nsg),
+                ("PTOK", ptok), ("HAS_WRITE", false), ("HAS_SOFTCAP", softcap),
+                ("SEGMENTS", 1), ("STRIDE", PagedSegmentDispatchPlan.recordStride),
+                ("DYN_TREE", dynTree),
+            ]
+            let warmBaseInputs: [MLXArray] =
+                [q, q, q, storage, seqinfo, params, fence, offsets, records]
+                + (dynTree ? [dummyTreeMeta] : [])
+            let partOutputs = kernel(
+                key: partKey, bindings: 1, kvHeads: kvHeads, source: source,
+                allocatesScratch: true, dynTree: dynTree)(
+                    warmBaseInputs,
+                    template: template,
+                    grid: (kvHeads * splits * 32 * nsg, 1, 1),
+                    threadGroup: (32 * nsg, 1, 1),
+                    outputShapes: [[1], partialsShape, [metaCount]],
+                    outputDTypes: [.int32, .float32, .float32])
+            fence = partOutputs[0]
+            // Also warm `allocatesScratch: false` (used by `zeroFilledScratch` / `mergeScratch`).
+            fence =
+                kernel(
+                    key: partKey, bindings: 1, kvHeads: kvHeads, source: source,
+                    allocatesScratch: false, dynTree: dynTree)(
+                    [q, q, q, storage, seqinfo, params, fence, offsets, records]
+                        + (dynTree ? [dummyTreeMeta] : [])
+                        + [partOutputs[1], partOutputs[2]],
+                    template: template,
+                    grid: (kvHeads * splits * 32 * nsg, 1, 1),
+                    threadGroup: (32 * nsg, 1, 1),
+                    outputShapes: [[1]],
+                    outputDTypes: [.int32])[0]
+            let merged = mergeKernel(key: mergeKey, source: source)(
+                [partOutputs[1], partOutputs[2], seqinfo, mergeSinks, fence, dummyTreeMeta],
+                template: [
+                    ("T", dtype), ("D", headDim), ("PTOK", ptok), ("HAS_SINKS", false),
+                    ("DYN_TREE", dynTree),
+                ],
+                grid: (queryHeads * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[1, queryHeads, headDim]], outputDTypes: [dtype])[0]
+            out += [fence, merged]
+        }
+        return out
+    }
+
+    static let orderedMergeBody: String = """
+        const int heads = partials_shape[1];
+        const int maxpart = partials_shape[2];
+        cbv2::paged_attention_merge_impl<T, D, PTOK, HAS_SINKS, DYN_TREE>(
+            partials, meta, seqinfo, sinks, heads, maxpart, out,
+            threadgroup_position_in_grid,
+            thread_index_in_simdgroup, 0, tree_meta);
+        """
+
     static func mergeKernel(key: PagedAttentionKernelKey, source: String)
         -> MLXFast.MLXFastKernel
     {
-        let name = key.kernelName + "_segments_ordered"
         return lock.withLock {
-            if let existing = kernels[name] { return existing }
+            if let cached = mergeKernels[key] { return cached }
+            let name = key.kernelName + "_segments_ordered"
+            if let existing = kernels[name] {
+                mergeKernels[key] = existing
+                return existing
+            }
             // previous is a binding-only dependency. CustomKernel registers
             // every input with the Metal encoder, which inserts a full buffer
             // barrier when this prior kernel output is consumed. An alias-only
             // Depends node cannot provide that barrier for hidden writes.
             let made = MLXFast.metalKernel(
-                name: name, inputNames: ["partials", "meta", "seqinfo", "sinks", "previous"],
-                outputNames: ["out"], source: PagedAttentionMSL.mergeBody,
+                name: name,
+                inputNames: ["partials", "meta", "seqinfo", "sinks", "previous", "tree_meta"],
+                outputNames: ["out"], source: orderedMergeBody,
                 header: source, ensureRowContiguous: true)
             kernels[name] = made
+            mergeKernels[key] = made
             return made
         }
     }
@@ -83,15 +241,47 @@ enum PagedSegmentAttention {
         sinks: MLXArray?, params: MLXArray, softcap: Bool, source: String,
         dispatchCache: PagedSegmentDispatchCache? = nil,
         zeroFilledScratch: Bool = false,
-        seqinfoCache: PagedSegmentSeqinfoCache? = nil
+        seqinfoCache: PagedSegmentSeqinfoCache? = nil,
+        mergeScratch: PagedSegmentMergeScratch? = nil,
+        treeMeta: MLXArray? = nil,
+        pending: (keys: MLXArray, values: MLXArray)? = nil
     ) -> MLXArray {
+        decodeWithOutputGate(
+            queries: queries, newKeys: newKeys, newValues: newValues, group: group, rows: rows,
+            sinks: sinks, params: params, softcap: softcap, source: source,
+            dispatchCache: dispatchCache, zeroFilledScratch: zeroFilledScratch,
+            seqinfoCache: seqinfoCache, mergeScratch: mergeScratch, treeMeta: treeMeta,
+            pending: pending, outputGate: nil
+        ).out
+    }
+
+    static func decodeWithOutputGate(
+        queries: MLXArray,
+        newKeys: MLXArray?,
+        newValues: MLXArray?,
+        group: PagedKVGroup,
+        rows: [PagedSegmentDispatchPlan.Row],
+        sinks: MLXArray?,
+        params: MLXArray,
+        softcap: Bool,
+        source: String,
+        dispatchCache: PagedSegmentDispatchCache? = nil,
+        zeroFilledScratch: Bool = false,
+        seqinfoCache: PagedSegmentSeqinfoCache? = nil,
+        mergeScratch: PagedSegmentMergeScratch? = nil,
+        treeMeta: MLXArray? = nil,
+        pending: (keys: MLXArray, values: MLXArray)? = nil,
+        outputGate: MLXArray?,
+        fp8Cast: (multipliers: MLXArray, overflowBound: MLXArray)? = nil
+    ) -> (out: MLXArray, gateApplied: Bool) {
         var q = queries.ndim == 4 ? queries.squeezed(axis: 2) : queries
-        guard !group.writeValidation.isFaulted else { return q }
+        guard !group.writeValidation.isFaulted else { return (q, false) }
+        precondition(pending == nil || treeMeta == nil, "the fused append serves linear rows only")
         if let newKeys, let newValues {
             guard
                 group.writeValidation.validate(
                     keys: newKeys, values: newValues, expected: group.dtype)
-            else { return q }
+            else { return (q, false) }
         }
         precondition(q.ndim == 3 && q.dim(0) == rows.count)
         precondition((newKeys == nil) == (newValues == nil))
@@ -124,6 +314,80 @@ enum PagedSegmentAttention {
         if newKeys != nil {
             precondition(k.shape == [b, kvh, d] && v.shape == k.shape)
         }
+        // `pending` columns `[KVH, B, D]`: row r's terminal position is its slot.
+        func scatterPending(_ pending: (keys: MLXArray, values: MLXArray)) {
+            let slots = rows.map {
+                let position = $0.info.attendStart + $0.info.attendLength - 1
+                let page = $0.pages[(position / group.pageSize) % $0.info.tableLength]
+                return page * Int32(group.pageSize) + Int32(position % group.pageSize)
+            }
+            PagedSegmentTransfers.write(
+                group: group, slots: slots, keys: pending.keys, values: pending.values)
+        }
+        if newKeys == nil, sinks == nil, dispatchCache != nil, PagedOnePassAttention.enabled,
+            plan.buckets.count == 1,
+            let heads = PagedOnePassAttention.eligible(
+                headDim: d, gqa: gqa, simdgroups: nsg, partitions: plan.maxPartitions, rows: b,
+                dynTree: treeMeta != nil)
+        {
+            let bucket = plan.buckets[0]
+            var fusedPending = pending
+            if let pending,
+                !PagedOnePassAttention.supportsAppend(
+                    dtype: dtype, headDim: d, kvHeads: kvh, gqa: gqa, pageSize: group.pageSize,
+                    hpt: heads, simdgroups: nsg, partitionTokens: ptok, softcap: softcap,
+                    maxPart: plan.maxPartitions, bindings: bucket.bindingClass)
+            {
+                scatterPending(pending)
+                guard !group.writeValidation.isFaulted else { return (q, false) }
+                fusedPending = nil
+            }
+            var fusedOutGate: MLXArray? = nil
+            var fusedFP8Cast: (multipliers: MLXArray, overflowBound: MLXArray)? = nil
+            if fusedPending == nil, !PagedOnePassAttention.checks, let outputGate,
+                outputGate.dtype == dtype, outputGate.shape == [b, qh, d],
+                PagedOnePassAttention.supportsOutputGate(
+                    dtype: dtype, headDim: d, kvHeads: kvh, gqa: gqa, pageSize: group.pageSize,
+                    hpt: heads, simdgroups: nsg, partitionTokens: ptok, softcap: softcap,
+                    maxPart: plan.maxPartitions, bindings: bucket.bindingClass,
+                    dynTree: treeMeta != nil, fp8Cast: fp8Cast != nil)
+            {
+                fusedOutGate = outputGate
+                fusedFP8Cast = fp8Cast
+            }
+            var backing = bucket.segmentIDs.map { group.segments[$0]!.storage }
+            backing.append(
+                contentsOf: repeatElement(backing[0], count: bucket.bindingClass - backing.count))
+            let result = PagedOnePassAttention.segments(
+                queries: q, backing: backing, seqinfo: seqinfo, params: params,
+                previous: group.writeFence, valueOffsets: prepared.metadata[0].valueOffsets,
+                records: prepared.metadata[0].records, dtype: dtype, kvHeads: kvh,
+                pageSize: group.pageSize, hpt: heads, simdgroups: nsg, partitionTokens: ptok,
+                softcap: softcap, source: source, treeMeta: treeMeta,
+                maxPart: plan.maxPartitions,
+                pending: fusedPending.map {
+                    ($0.keys.transposed(1, 0, 2), $0.values.transposed(1, 0, 2))
+                },
+                outputGate: fusedOutGate, fp8Cast: fusedFP8Cast)
+            if PagedOnePassAttention.checks {
+                // The reference reads the pages this dispatch wrote.
+                if fusedPending != nil { group.writeFence = result.fence }
+                // Self-test: the two-pass kernels on the same inputs, raw bits.
+                let reference = decode(
+                    queries: q, newKeys: nil, newValues: nil, group: group, rows: rows,
+                    sinks: nil, params: params, softcap: softcap, source: source,
+                    dispatchCache: nil, zeroFilledScratch: true, treeMeta: treeMeta)
+                PagedOnePassAttention.compare(
+                    onePass: result.out, twoPass: reference, appended: fusedPending != nil)
+                return (reference, false)
+            }
+            group.writeFence = result.fence
+            return (result.out, fusedOutGate != nil)
+        }
+        if let pending {
+            scatterPending(pending)
+            guard !group.writeValidation.isFaulted else { return (q, false) }
+        }
         let partialsShape = [b, qh, plan.maxPartitions, d]
         // Padding preserves a device pointer even for a one-head/one-partition probe.
         let metaCount = max(8, b * qh * plan.maxPartitions * 2)
@@ -135,9 +399,19 @@ enum PagedSegmentAttention {
         // head's full partial and (m, l) — so no unwritten slot is ever read
         // and the output bytes cannot change. `zeroFilledScratch` keeps the
         // original zero fills as the exactness reference for tests.
+        // `mergeScratch` serves the same zero-initialised mutable-input pair
+        // from the caller's previous call instead of two fresh fills. Only
+        // the slots the merge reads must hold this call's values, and pass A
+        // writes every one of them (above), so earlier contents are dead.
+        let reused =
+            zeroFilledScratch
+            ? mergeScratch?.buffers(partialsShape: partialsShape, metaCount: metaCount) : nil
         var partials: MLXArray? =
-            zeroFilledScratch ? MLXArray.zeros(partialsShape, dtype: .float32) : nil
-        var meta: MLXArray? = zeroFilledScratch ? MLXArray.zeros([metaCount], dtype: .float32) : nil
+            reused?.partials
+            ?? (zeroFilledScratch ? MLXArray.zeros(partialsShape, dtype: .float32) : nil)
+        var meta: MLXArray? =
+            reused?.meta
+            ?? (zeroFilledScratch ? MLXArray.zeros([metaCount], dtype: .float32) : nil)
         let partKey = PagedAttentionKernelKey(
             pass: .part, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: nsg, hasSinks: false, hasSoftcap: softcap,
@@ -150,29 +424,32 @@ enum PagedSegmentAttention {
             // never a separately declared writable output.
             backing.append(
                 contentsOf: repeatElement(backing[0], count: bindingCount - backing.count))
+            let dynTree = treeMeta != nil
             let inputs =
                 [q, k, v] + backing + [
                     seqinfo, params, group.writeFence, metadata.valueOffsets, metadata.records,
-                ]
+                ] + (treeMeta.map { [$0] } ?? [])
             let template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", d), ("S", group.pageSize),
                 ("KVH", kvh), ("GQA", gqa), ("HPT", hpt), ("NSG", nsg),
                 ("PTOK", ptok), ("HAS_WRITE", newKeys != nil),
                 ("HAS_SOFTCAP", softcap), ("SEGMENTS", bindingCount),
                 ("STRIDE", PagedSegmentDispatchPlan.recordStride),
+                ("DYN_TREE", dynTree),
             ]
             let grid = (kvh * splits * 32 * nsg, bucket.workCount, 1)
             if let partials, let meta {
                 group.writeFence =
                     kernel(
-                        key: partKey, bindings: bindingCount, kvHeads: kvh, source: source)(
+                        key: partKey, bindings: bindingCount, kvHeads: kvh, source: source,
+                        dynTree: dynTree)(
                         inputs + [partials, meta], template: template, grid: grid,
                         threadGroup: (32 * nsg, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[
                         0]
             } else {
                 let outputs = kernel(
                     key: partKey, bindings: bindingCount, kvHeads: kvh, source: source,
-                    allocatesScratch: true)(
+                    allocatesScratch: true, dynTree: dynTree)(
                         inputs, template: template, grid: grid, threadGroup: (32 * nsg, 1, 1),
                         outputShapes: [[1], partialsShape, [metaCount]],
                         outputDTypes: [.int32, .float32, .float32])
@@ -184,12 +461,54 @@ enum PagedSegmentAttention {
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)
-        let mergeSinks = sinks ?? MLXArray.zeros([max(8, qh)], dtype: .float32)
-        return mergeKernel(key: mergeKey, source: source)(
-            [partials!, meta!, seqinfo, mergeSinks, group.writeFence],
-            template: [("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil)],
+        let mergeSinks = sinks ?? unusedMergeSinks(count: max(8, qh))
+        let out = mergeKernel(key: mergeKey, source: source)(
+            [partials!, meta!, seqinfo, mergeSinks, group.writeFence, treeMeta ?? dummyTreeMeta],
+            template: [
+                ("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil),
+                ("DYN_TREE", treeMeta != nil),
+            ],
             grid: (qh * 32, b, 1), threadGroup: (32, 1, 1),
             outputShapes: [[b, qh, d]], outputDTypes: [dtype])[0]
+        return (out, false)
+    }
+}
+
+/// One merge-scratch pair per caller, zero-filled when its shape is first
+/// seen and passed to pass A as mutable inputs on every later call.
+///
+/// Exact: the merge reads, per row `b` and head, partitions `[0,
+/// ceil(len_b / PTOK))` at `maxPartitions` stride; the plan issues one work
+/// record per such (row, partition) with `maxPartitions` in `record[6]`; that
+/// record's threadgroups (one per kv head and head split) write every query
+/// head's full partial and `(m, l)` for it before the merge runs. So no slot
+/// the merge reads keeps a value from an earlier call, and the bytes it reads
+/// equal those it reads from a fresh zero fill.
+///
+/// Only for a caller with ONE decode per graph that depends on the previous
+/// call's output (a layer's verify window: the next round's queries derive
+/// from this round's logits), so the next pass A is encoded after this
+/// merge and MLX orders the write after the read (the scratch is registered
+/// as an output of pass A and an input of the merge). Never share one across
+/// independent decodes of one graph (serial verify columns).
+final class PagedSegmentMergeScratch {
+    private var shape: [Int] = []
+    private var metaCount = 0
+    private var pair: (partials: MLXArray, meta: MLXArray)?
+    /// Zero-filled pairs made (test hook).
+    private(set) var allocations = 0
+
+    func buffers(partialsShape: [Int], metaCount: Int) -> (partials: MLXArray, meta: MLXArray) {
+        if let pair, shape == partialsShape, self.metaCount == metaCount { return pair }
+        let made = (
+            partials: MLXArray.zeros(partialsShape, dtype: .float32),
+            meta: MLXArray.zeros([metaCount], dtype: .float32)
+        )
+        pair = made
+        shape = partialsShape
+        self.metaCount = metaCount
+        allocations += 1
+        return made
     }
 }
 
@@ -552,10 +871,16 @@ enum PagedMultiQueryAttention {
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)
-        let zeroSinks = MLXArray.zeros([max(8, qh)], dtype: .float32)
+        let zeroSinks = sinks ?? PagedSegmentAttention.unusedMergeSinks(count: max(8, qh))
         return PagedSegmentAttention.mergeKernel(key: mergeKey, source: source)(
-            [partials, meta, seqinfo, sinks ?? zeroSinks, group.writeFence],
-            template: [("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil)],
+            [
+                partials, meta, seqinfo, zeroSinks, group.writeFence,
+                PagedSegmentAttention.dummyTreeMeta,
+            ],
+            template: [
+                ("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil),
+                ("DYN_TREE", false),
+            ],
             grid: (qh * 32, count, 1), threadGroup: (32, 1, 1),
             outputShapes: [[count, qh, d]], outputDTypes: [dtype])[0]
     }
