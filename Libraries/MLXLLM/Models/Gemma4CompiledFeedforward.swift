@@ -28,12 +28,19 @@ private final class Gemma4WeakFeedforwardState: Updatable {
 /// Opaque holder so Module reflection does not expose a second parameter tree.
 /// Weak state and weak closure captures avoid retaining the owning decoder.
 final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
+    struct Middle: Equatable {
+        let routing: Gemma4FusedNorms.Routing?
+        let expertRows: Bool
+        let exactGeGLU: Bool
+    }
+
     private struct Entry {
         // Retaining these objects prevents identity reuse after replacement.
         // They are the original child modules, not derived copies of weights.
         let modules: [Module]
         let suppliesHostRowIndices: Bool
-        let forward: (MLXArray) -> MLXArray
+        let middle: Middle?
+        let forward: ([MLXArray]) -> [MLXArray]
     }
 
     private let lock = NSLock()
@@ -85,17 +92,6 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
 
     var isCompiled: Bool { lock.withLock { entry != nil } }
 
-    /// Whether the compiled feed-forward takes `input`'s shape for `owner`:
-    /// the same rule `callAsFunction` applies.
-    static func applies(
-        _ owner: Gemma4DecoderLayer, _ input: MLXArray, isExpertPrefill: Bool
-    ) -> Bool {
-        guard enabled, MLXHardwareInfo.isCompiledDecodeSupported,
-            let state = owner.feedforwardCompilationState()
-        else { return false }
-        return canCompile(owner, input, state: state, isExpertPrefill: isExpertPrefill)
-    }
-
     private static func canCompile(
         _ owner: Gemma4DecoderLayer, _ input: MLXArray,
         state: Gemma4FeedforwardCompilationState, isExpertPrefill: Bool
@@ -122,6 +118,13 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
     func callAsFunction(
         _ owner: Gemma4DecoderLayer, _ input: MLXArray, isExpertPrefill: Bool
     ) -> MLXArray? {
+        call(owner, [input], middle: nil, isExpertPrefill: isExpertPrefill)?.first
+    }
+
+    func call(
+        _ owner: Gemma4DecoderLayer, _ inputs: [MLXArray], middle: Middle?,
+        isExpertPrefill: Bool
+    ) -> [MLXArray]? {
         guard Self.enabled, MLXHardwareInfo.isCompiledDecodeSupported else { return nil }
         // Structural fallback must also retire an older trace. Otherwise an
         // adapter or unsupported replacement would retain the old weight bank.
@@ -130,12 +133,13 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
             return nil
         }
         let canCompile = Self.canCompile(
-            owner, input, state: state, isExpertPrefill: isExpertPrefill)
+            owner, inputs[0], state: state, isExpertPrefill: isExpertPrefill)
 
-        let result: (forward: ((MLXArray) -> MLXArray)?, retired: Entry?) = lock.withLock {
+        let result: (forward: (([MLXArray]) -> [MLXArray])?, retired: Entry?) = lock.withLock {
             var retired: Entry?
             if let current = entry,
-                current.suppliesHostRowIndices != state.suppliesHostRowIndices
+                current.middle != middle
+                    || current.suppliesHostRowIndices != state.suppliesHostRowIndices
                     || current.modules.count != state.modules.count
                     || !zip(current.modules, state.modules).allSatisfy({ $0 === $1 })
             {
@@ -148,21 +152,28 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
             if let entry { return (entry.forward, retired) }
             let weights = Gemma4WeakFeedforwardState(owner)
             let created = compile(inputs: [weights], shapeless: false) {
-                [weak owner] (input: MLXArray) -> MLXArray in
+                [weak owner] (arguments: [MLXArray]) -> [MLXArray] in
                 guard let owner else {
                     preconditionFailure("Gemma feed-forward trace outlived its decoder")
                 }
-                return owner.feedforward(input, isExpertPrefill: false)
+                if let middle {
+                    let (dense, experts, weights) = owner.fusedFeedforwardMiddle(
+                        arguments[0], arguments[1], arguments[2], isExpertPrefill: false,
+                        routing: middle.routing, expertRows: middle.expertRows,
+                        exactGeGLU: middle.exactGeGLU)
+                    return [dense, experts] + (weights.map { [$0] } ?? [])
+                }
+                return [owner.feedforward(arguments[0], isExpertPrefill: false)]
             }
             entry = Entry(
                 modules: state.modules,
                 suppliesHostRowIndices: state.suppliesHostRowIndices,
-                forward: created)
+                middle: middle, forward: created)
             return (created, retired)
         }
         withExtendedLifetime(result.retired) {}
         guard let forward = result.forward else { return nil }
         // Enter MLX's eval/compile locks only after releasing the holder lock.
-        return forward(input)
+        return forward(inputs)
     }
 }

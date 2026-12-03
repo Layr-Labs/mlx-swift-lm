@@ -1509,25 +1509,7 @@ public class Gemma4DecoderLayer: Module {
     /// summed across ranks before their separate post-norms.
     var tensorParallel: Gemma4TensorParallelContext?
     private let compiledFeedforward = Gemma4CompiledFeedforwardCache()
-    /// The fused path's feed-forward between its two norm kernels (dense MLP,
-    /// routing, experts), compiled for the shapes the compiled feed-forward
-    /// takes, so those shapes keep its fused element-wise kernels.
-    private let compiledFusedMiddle = CompiledTrace<Gemma4DecoderLayer> { layer, arguments in
-        let (dense, experts, weights) = layer.fusedFeedforwardMiddle(
-            arguments[0], arguments[1], arguments[2], isExpertPrefill: false,
-            routing: layer.compiledFusedMiddleRouting ?? nil,
-            expertRows: layer.compiledFusedMiddleExpertRows ?? false,
-            exactGeGLU: layer.compiledFusedMiddleGeGLU ?? false)
-        return [dense, experts] + (weights.map { [$0] } ?? [])
-    }
-    private let compiledFusedMiddleLock = NSLock()
-    private var compiledFusedMiddleHostRows: Bool?
-    /// The routing the compiled middle was traced with (outer nil: none yet).
-    private var compiledFusedMiddleRouting: Gemma4FusedNorms.Routing??
-    /// Whether the compiled middle was traced with `ExactGeGLU` available.
-    private var compiledFusedMiddleGeGLU: Bool?
-    /// Whether the compiled middle was traced returning the experts' rows.
-    private var compiledFusedMiddleExpertRows: Bool?
+    private let compiledFusedMiddle = Gemma4CompiledFeedforwardCache()
 
     var feedforwardTraceIsCompiled: Bool { compiledFeedforward.isCompiled }
     var fusedMiddleTraceIsCompiled: Bool { compiledFusedMiddle.isCompiled }
@@ -1770,7 +1752,7 @@ public class Gemma4DecoderLayer: Module {
                 feedforwardWithCompilation(
                     x + postAttentionLayernorm(attnOut), isExpertPrefill: isExpertPrefill))
         }
-        if isMoE, let router, let experts, let postFeedforwardLayernorm1,
+        if isMoE, let router, experts != nil, let postFeedforwardLayernorm1,
             let preFeedforwardLayernorm2, let postFeedforwardLayernorm2
         {
             let (sum, norms) = Gemma4FusedNorms.attentionTail(
@@ -1788,24 +1770,11 @@ public class Gemma4DecoderLayer: Module {
             // row its own lane, so the tail adds the rows in order.
             let expertRows =
                 Gemma4FusedNorms.isExpertSumEnabled && !isExpertPrefill && router.topK <= 8
-            if Gemma4CompiledFeedforwardCache.applies(self, sum, isExpertPrefill: isExpertPrefill) {
-                // A trace reads `suppliesHostRowIndices` and the routing once;
-                // retrace on a change.
-                let hostRows = experts.switchGLU.suppliesHostRowIndices
-                compiledFusedMiddleLock.withLock {
-                    if compiledFusedMiddleHostRows != hostRows
-                        || compiledFusedMiddleRouting != .some(routing)
-                        || compiledFusedMiddleGeGLU != exactGeGLU
-                        || compiledFusedMiddleExpertRows != expertRows
-                    {
-                        compiledFusedMiddle.invalidate()
-                        compiledFusedMiddleHostRows = hostRows
-                        compiledFusedMiddleRouting = .some(routing)
-                        compiledFusedMiddleGeGLU = exactGeGLU
-                        compiledFusedMiddleExpertRows = expertRows
-                    }
-                }
-                let outputs = compiledFusedMiddle(self, [norms[0], norms[1], norms[2]])
+            let middle = Gemma4CompiledFeedforwardCache.Middle(
+                routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU)
+            if let outputs = compiledFusedMiddle.call(
+                self, norms, middle: middle, isExpertPrefill: isExpertPrefill)
+            {
                 (dense, expertOutput) = (outputs[0], outputs[1])
                 expertWeights = outputs.count > 2 ? outputs[2] : nil
             } else {

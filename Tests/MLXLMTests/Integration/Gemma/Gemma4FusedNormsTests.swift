@@ -204,7 +204,9 @@ struct Gemma4FusedNormsTests {
         }
     }
 
-    private func configuration(moe: Bool, layers: Int, hidden: Int = 128) throws
+    private func configuration(
+        moe: Bool, layers: Int, hidden: Int = 128, experts count: Int = 16, selected: Int = 4
+    ) throws
         -> Gemma4TextConfiguration
     {
         let types = (0 ..< layers).map {
@@ -212,7 +214,7 @@ struct Gemma4FusedNormsTests {
         }
         let experts =
             moe
-            ? "\"enable_moe_block\": true, \"num_experts\": 16, \"top_k_experts\": 4, \"moe_intermediate_size\": 64,"
+            ? "\"enable_moe_block\": true, \"num_experts\": \(count), \"top_k_experts\": \(selected), \"moe_intermediate_size\": 64,"
             : "\"enable_moe_block\": false,"
         return try JSONDecoder().decode(
             Gemma4TextConfiguration.self,
@@ -319,7 +321,8 @@ struct Gemma4FusedNormsTests {
 
     @Test func cbv2SingleTokenUsesFusedMiddleAndKeepsLogits() throws {
         guard verified else { return }
-        let model = Gemma4TextModel(try configuration(moe: true, layers: 1))
+        let model = Gemma4TextModel(
+            try configuration(moe: true, layers: 1, experts: 128, selected: 8))
         try randomize(model, seed: 19_437)
         quantize(model: model) { path, _ in
             path.contains(".experts.")
@@ -341,6 +344,19 @@ struct Gemma4FusedNormsTests {
         #expect(!layer.fusedMiddleTraceIsCompiled)
         #expect(decode(true) == reference)
         #expect(layer.fusedMiddleTraceIsCompiled)
+
+        let path = "mlp.up_proj"
+        let up = try #require(layer.namedModules().first { $0.0 == path }?.1 as? QuantizedLinear)
+        let replacement = QuantizedLinear(
+            weight: up.weight, scales: .zeros(up.scales.shape, dtype: .bfloat16),
+            biases: .zeros(up.scales.shape, dtype: .bfloat16), groupSize: up.groupSize,
+            bits: up.bits)
+        replacement.train(false)
+        layer.update(modules: .unflattened([(path, replacement)]))
+        let after = decode(false)
+        #expect(after != reference)
+        #expect(decode(true) == after)
+
     }
 
     /// An attention output in another dtype (a float32 output projection)
