@@ -681,6 +681,7 @@ struct GemmaArgumentValueParser {
             return .string(value)
         }
         if consume("{") {
+            let schema = Self.containerSchema("object", in: schema)
             var object: [String: Literal] = [:]
             skipWhitespace()
             if consume("}") { return .object(object) }
@@ -695,6 +696,7 @@ struct GemmaArgumentValueParser {
             }
         }
         if consume("[") {
+            let schema = Self.containerSchema("array", in: schema)
             var array: [Literal] = []
             skipWhitespace()
             if consume("]") { return .array(array) }
@@ -713,6 +715,20 @@ struct GemmaArgumentValueParser {
             return .string(string)
         }
         return parseNumber()
+    }
+
+    // Bare keys can contain commas. Carry their declarations through a nullable
+    // container while parsing nested members, including objects inside arrays.
+    private static func containerSchema(_ type: String, in schema: [String: any Sendable]?)
+        -> [String: any Sendable]?
+    {
+        guard let schema, schema["properties"] == nil, schema["items"] == nil,
+            schema["allOf"] == nil, (schema["anyOf"] == nil) != (schema["oneOf"] == nil),
+            let branches = (schema["anyOf"] ?? schema["oneOf"]) as? [[String: any Sendable]]
+        else { return schema }
+        let nonNull = branches.filter { $0["type"] as? String != "null" }
+        guard nonNull.count == 1, nonNull[0]["type"] as? String == type else { return schema }
+        return nonNull[0]
     }
 
     private static func property(_ name: String, in schema: [String: any Sendable]?) -> [String:
