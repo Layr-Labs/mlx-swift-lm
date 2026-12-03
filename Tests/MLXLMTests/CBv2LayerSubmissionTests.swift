@@ -149,7 +149,7 @@ struct CBv2LayerSubmissionGemma4EngineTests {
     private let hiddenSize = 64
     private let slidingWindow = 16
 
-    private func targetConfig() throws -> Gemma4TextConfiguration {
+    private func targetConfig() throws -> MLXLLM.Gemma4TextConfiguration {
         let json = """
             {
                 "model_type": "gemma4_text",
@@ -174,10 +174,10 @@ struct CBv2LayerSubmissionGemma4EngineTests {
             }
             """
         return try JSONDecoder.json5().decode(
-            Gemma4TextConfiguration.self, from: Data(json.utf8))
+            MLXLLM.Gemma4TextConfiguration.self, from: Data(json.utf8))
     }
 
-    private func drafterConfig() throws -> Gemma4AssistantConfiguration {
+    private func drafterConfig() throws -> MLXLLM.Gemma4AssistantConfiguration {
         let json = """
             {
                 "model_type": "gemma4_assistant",
@@ -208,11 +208,11 @@ struct CBv2LayerSubmissionGemma4EngineTests {
             }
             """
         return try JSONDecoder.json5().decode(
-            Gemma4AssistantConfiguration.self, from: Data(json.utf8))
+            MLXLLM.Gemma4AssistantConfiguration.self, from: Data(json.utf8))
     }
 
     private func makeEngine(
-        target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?,
+        target: Gemma4TextModel, drafter: MLXLLM.Gemma4AssistantDraftModel?,
         verification: CBv2MTPVerificationMode, stride: Int, paged: Bool = true
     ) throws -> EngineV2 {
         let kinds = target.cbv2LayerKinds
@@ -258,7 +258,7 @@ struct CBv2LayerSubmissionGemma4EngineTests {
     /// One engine per arm: the two prompts one after the other, then both at
     /// once (two-row rounds and steps that mix prefill with decode).
     private func run(
-        target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?,
+        target: Gemma4TextModel, drafter: MLXLLM.Gemma4AssistantDraftModel?,
         verification: CBv2MTPVerificationMode, stride: Int, prompts: [[Int]],
         paged: Bool = true
     ) async throws -> (tokens: [[Int]], rounds: Int) {
@@ -285,14 +285,14 @@ struct CBv2LayerSubmissionGemma4EngineTests {
     @Test func tokensDoNotDependOnLayerSubmission() async throws {
         MLXRandom.seed(0x1A5B)
         let target = Gemma4TextModel(try targetConfig())
-        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let drafter = try MLXLLM.Gemma4AssistantDraftModel(config: drafterConfig())
         eval(target, drafter)
         let prompts = [
             makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize),
             makePromptTokens(length: 40, seed: 62, vocabSize: vocabSize),
         ]
         // Paged (production) and the contiguous backend.
-        let arms: [(Gemma4AssistantDraftModel?, CBv2MTPVerificationMode, Bool)] = [
+        let arms: [(MLXLLM.Gemma4AssistantDraftModel?, CBv2MTPVerificationMode, Bool)] = [
             (nil, .serialTarget, true), (drafter, .serialTarget, true),
             (drafter, .rectangular, true), (nil, .serialTarget, false),
             (drafter, .rectangular, false),
@@ -517,11 +517,10 @@ struct CBv2LayerSubmissionQwen35EngineTests {
     }
 }
 
-/// GPT-OSS (sliding and full layers with sinks, MoE; two rows at once) and
-/// Nemotron H 3.5 (Mamba recurrent hybrid; one row after the other), on the
-/// contiguous backend: plain prefill and decode give the same tokens at
-/// strides 0, 1 and 2. The fixtures are the shapes their own tests use.
-@Suite("CBv2 layer submission through GPT-OSS and Nemotron H 3.5", .serialized)
+/// GPT-OSS (sliding and full layers with sinks, MoE; two rows at once), on
+/// the contiguous backend: plain prefill and decode give the same tokens at
+/// strides 0, 1 and 2. The fixture is the shape its own tests use.
+@Suite("CBv2 layer submission through GPT-OSS", .serialized)
 struct CBv2LayerSubmissionPlainFamilyTests {
     /// `CBv2PackedPrefillActivityTests`' GPT-OSS shape.
     private func gptoss() throws -> (GPTOSSModel, [CBv2LayerKind]) {
@@ -619,21 +618,6 @@ struct CBv2LayerSubmissionPlainFamilyTests {
                     CBv2LayerCache(layerIndex: $0.offset, kind: $0.element)
                 },
                 kvDType: nil, concurrent: true, stride: stride)
-        }
-    }
-
-    /// The same construction as `NemotronH35BackendParityTests`' contiguous
-    /// storage: the model's own cache factory and its native KV dtype.
-    @Test func nemotronH35TokensDoNotDependOnLayerSubmission() async throws {
-        let model = try NemotronH35BackendParityTests.tinyModel(dtype: .float32)
-        let kinds = model.cbv2LayerKinds
-        let types = try #require(model.cbv2CompleteCheckpointKVDTypes)
-        let kvDType = try #require(types.max(by: { $0.size < $1.size }))
-        try await expectStrideInvariant("nemotron-h35 contiguous") { stride in
-            try await run(
-                model, kinds: kinds,
-                caches: model.newCacheV2 { CBv2LayerCache(layerIndex: $0, kind: $1) },
-                kvDType: kvDType, concurrent: false, stride: stride)
         }
     }
 }

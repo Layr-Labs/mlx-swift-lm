@@ -33,7 +33,7 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
         let promptStepsKept: Int
     }
 
-    private func targetConfig() throws -> Gemma4TextConfiguration {
+    private func targetConfig() throws -> MLXLLM.Gemma4TextConfiguration {
         let json = """
             {
                 "model_type": "gemma4_text",
@@ -58,10 +58,10 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
             }
             """
         return try JSONDecoder.json5().decode(
-            Gemma4TextConfiguration.self, from: Data(json.utf8))
+            MLXLLM.Gemma4TextConfiguration.self, from: Data(json.utf8))
     }
 
-    private func drafterConfig() throws -> Gemma4AssistantConfiguration {
+    private func drafterConfig() throws -> MLXLLM.Gemma4AssistantConfiguration {
         let json = """
             {
                 "model_type": "gemma4_assistant",
@@ -92,12 +92,12 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
             }
             """
         return try JSONDecoder.json5().decode(
-            Gemma4AssistantConfiguration.self, from: Data(json.utf8))
+            MLXLLM.Gemma4AssistantConfiguration.self, from: Data(json.utf8))
     }
 
     /// `stride` / `includesPrefill` nil take the environment.
     private func makeEngine(
-        target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?,
+        target: Gemma4TextModel, drafter: MLXLLM.Gemma4AssistantDraftModel?,
         verification: CBv2MTPVerificationMode, stride: Int?, includesPrefill: Bool?,
         coupledProposals: Bool = false
     ) throws -> EngineV2 {
@@ -147,7 +147,7 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
     /// that mix prompt chunks with decode rows). Counts are read after
     /// shutdown.
     private func run(
-        target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?,
+        target: Gemma4TextModel, drafter: MLXLLM.Gemma4AssistantDraftModel?,
         verification: CBv2MTPVerificationMode = .serialTarget,
         stride: Int?, includesPrefill: Bool?, prompts: [[Int]], maxTokens: Int,
         sampling: CBv2SamplingParams = CBv2SamplingParams(temperature: 0),
@@ -231,7 +231,7 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
     {
         MLXRandom.seed(0x1A5B)
         let target = Gemma4TextModel(try targetConfig())
-        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let drafter = try MLXLLM.Gemma4AssistantDraftModel(config: drafterConfig())
         eval(target, drafter)
         let prompts = [
             makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize),
@@ -270,7 +270,7 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
     {
         MLXRandom.seed(0x1A5E)
         let target = Gemma4TextModel(try targetConfig())
-        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let drafter = try MLXLLM.Gemma4AssistantDraftModel(config: drafterConfig())
         eval(target, drafter)
         let prompts = [
             makePromptTokens(length: 24, seed: 91, vocabSize: vocabSize),
@@ -318,7 +318,7 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
     func environmentSelectsDecodeOnly() async throws {
         MLXRandom.seed(0x1A5B)
         let target = Gemma4TextModel(try targetConfig())
-        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let drafter = try MLXLLM.Gemma4AssistantDraftModel(config: drafterConfig())
         eval(target, drafter)
         let prompts = [
             makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize),
@@ -353,7 +353,7 @@ extension CBv2LayerSubmissionDecodeOnlyTests {
     /// One engine. `together` submits every row at once; otherwise one row
     /// at a time, each finishing before the next is submitted.
     private func runCounted(
-        target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?, stride: Int,
+        target: Gemma4TextModel, drafter: MLXLLM.Gemma4AssistantDraftModel?, stride: Int,
         includesPrefill: Bool?, rows: [(prompt: [Int], maxTokens: Int)], together: Bool
     ) async throws -> Counted {
         let engine = try makeEngine(
@@ -428,8 +428,8 @@ extension CBv2LayerSubmissionDecodeOnlyTests {
     func keptStepsAreExactlyThePromptStepsWhenDecodeOnly(speculative: Bool) async throws {
         MLXRandom.seed(0x1A5B)
         let target = Gemma4TextModel(try targetConfig())
-        var drafter: Gemma4AssistantDraftModel?
-        if speculative { drafter = try Gemma4AssistantDraftModel(config: drafterConfig()) }
+        var drafter: MLXLLM.Gemma4AssistantDraftModel?
+        if speculative { drafter = try MLXLLM.Gemma4AssistantDraftModel(config: drafterConfig()) }
         if let drafter { eval(target, drafter) } else { eval(target) }
         let rows: [(prompt: [Int], maxTokens: Int)] = [
             (makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize), 24),
