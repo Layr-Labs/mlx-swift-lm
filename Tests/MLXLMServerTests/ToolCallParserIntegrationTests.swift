@@ -350,6 +350,75 @@ struct ToolCallParserIntegrationTests {
         #expect(tc.function.arguments["location"] == .string("Tokyo"))
     }
 
+    @Test(arguments: [false, true])
+    func preservesDeclaredCommaKeysInNullableObjects(strict: Bool) throws {
+        typealias Schema = [String: any Sendable]
+        let key = "notifications, enabled"
+        let settings: Schema = ["type": "object", "properties": [key: ["type": "boolean"]]]
+        let parameters: Schema = [
+            "type": "object", "properties": ["settings": ["anyOf": [settings, ["type": "null"]]]],
+        ]
+        let tools: [Schema] = [
+            ["function": ["name": "preview", "parameters": parameters] as Schema]
+        ]
+        let parser = GemmaFunctionParser(strict: strict)
+        let frame = "<|tool_call>call:preview{settings:{notifications, enabled:false}}<tool_call|>"
+        let call = try #require(parser.parse(content: frame, tools: tools))
+        #expect(call.function.arguments["settings"] == .object([key: .bool(false)]))
+
+        for width in [1, 3, frame.count] {
+            let handler = BatchedToolStreamHandler(
+                format: .gemma, tools: tools, strictGemma: strict)
+            let chars = Array(frame)
+            for i in stride(from: 0, to: chars.count, by: width) {
+                _ = handler.processChunk(String(chars[i ..< min(i + width, chars.count)]))
+            }
+            #expect(handler.finish().map(\.function.arguments) == [call.function.arguments])
+            #expect(handler.parseFailureCount == 0)
+        }
+
+        if strict {
+            for contents in [
+                "unknown, part:false", "notifications, enabled:false,notifications, enabled:true",
+            ] {
+                let invalid = "<|tool_call>call:preview{settings:{\(contents)}}<tool_call|>"
+                #expect(parser.parse(content: invalid, tools: tools) == nil)
+            }
+        }
+    }
+
+    @Test(arguments: ["oneOf", "anyOf", "allOf"])
+    func qwenXMLReadsFieldsDeclaredInRootBranches(keyword: String) throws {
+        typealias Schema = [String: any Sendable]
+        let numeric: Schema = [
+            "type": "object", "properties": ["id": ["type": "integer"]],
+            "additionalProperties": false,
+        ]
+        let text: Schema = [
+            "type": "object", "properties": ["reference": ["type": "string"]],
+            "additionalProperties": false,
+        ]
+        func parse(_ branches: [Schema]) throws -> MLXLMCommon.JSONValue? {
+            let parameters: Schema = [keyword: branches, "properties": [:] as Schema]
+            let tools: [Schema] = [
+                [
+                    "type": "function",
+                    "function": ["name": "lookup", "parameters": parameters] as Schema,
+                ]
+            ]
+            let handler = BatchedToolStreamHandler(format: .qwen35, tools: tools)
+            let frame =
+                "<tool_call><function=lookup><parameter=id>23</parameter></function></tool_call>"
+            for character in frame { _ = handler.processChunk(String(character)) }
+            return try #require(handler.finish().first).function.arguments["id"]
+        }
+        #expect(try parse(keyword == "allOf" ? [numeric] : [numeric, text]) == .int(23))
+        #expect(try parse([numeric, ["type": "object"]]) == .string("23"))
+        #expect(
+            try parse([numeric, ["type": "object", "properties": ["id": ["type": "string"]]]])
+                == .string("23"))
+    }
+
     /// Regression for the lost-call failure mode: with the pure XML parser,
     /// a Hermes-JSON payload inside <tool_call> returned nil from parse()
     /// and the whole call fell through as plain text on the serving path.
