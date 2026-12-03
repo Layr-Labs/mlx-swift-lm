@@ -633,6 +633,26 @@ enum ToolArgumentNormalization {
         return node
     }
 
+    /// Follow a parameters schema made only of local references and definitions.
+    /// Sibling constraints or a new reference scope need a combined reading.
+    static func xmlParametersObject(_ root: [String: any Sendable]) -> [String: any Sendable]? {
+        var node = root
+        var hops = 0
+        while node["$ref"] != nil {
+            guard hops < maximumReferenceHops,
+                node.keys.allSatisfy({
+                    $0 == "$ref" || $0 == "$defs" || $0 == "definitions"
+                        || annotationKeywords.contains($0)
+                }),
+                let pointer = node["$ref"] as? String,
+                let target = localTarget(pointer, in: root)
+            else { return nil }
+            node = target
+            hops += 1
+        }
+        return node["$id"] == nil && node["$dynamicRef"] == nil ? node : nil
+    }
+
     /// The schema object a same-document JSON pointer (RFC 6901) names, read as
     /// the coordinator's `$ref` resolver reads it: at most 1,024 bytes and 32
     /// tokens, each token percent-decoded (a malformed escape names nothing),
