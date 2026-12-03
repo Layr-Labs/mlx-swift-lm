@@ -1069,11 +1069,22 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         {
             // The caller explicitly supplied a durable store. Observed native
             // storage dtypes, including borrower rows, define this loaded codec.
+            let needsGrid =
+                (model as? any CBv2HistoricalAttentionCheckpointProviding)?
+                .cbv2RequiresHistoricalPrefillGrid == true
+            let plainGrid = min(
+                schedulerConfig.prefillChunkSize, schedulerConfig.maxBatchedTokensPerStep)
+            let historicalGrid =
+                needsGrid && schedulerConfig.maxConcurrentRequests == 1 && mtpDriver == nil
+                    && checkpointQuantization == nil && pagedCheckpointConfig.quantization == nil
+                ? (schedulerConfig.resolvedSoloPrefillStripeTokens(isMultimodal: false) ?? plainGrid)
+                : nil
             let codec = CBv2CompleteCheckpointCodec(
                 identity: completePrefixCache.identity, layerKinds: layerKinds,
                 recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
                 assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
-                checkpointQuantization: checkpointQuantization)
+                checkpointQuantization: checkpointQuantization,
+                historicalPrefillGrid: historicalGrid)
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)

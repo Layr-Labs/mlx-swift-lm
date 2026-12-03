@@ -28,7 +28,7 @@ extension CBv2CompleteCheckpointManifest {
         case prefixTokens, cacheSalt, assistantCodecID, tensors, attentionLayers
         case mediaIdentity, mediaTargetOnly, nativeBlockState, packedPrefixTokens
         case checkpointQuantization, checkpointNativeDTypes
-        case glm5NextState
+        case glm5NextState, historicalPrefillGrid
     }
 
     public init(from decoder: any Decoder) throws {
@@ -75,6 +75,7 @@ extension CBv2CompleteCheckpointManifest {
                 tensors: try values.decode([CBv2CheckpointTensorDescriptor].self, forKey: .tensors),
                 attentionLayers: try values.decodeIfPresent(
                     [CBv2CheckpointAttentionLayer].self, forKey: .attentionLayers)))
+        historicalPrefillGrid = try values.decodeIfPresent(Int.self, forKey: .historicalPrefillGrid)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -84,6 +85,7 @@ extension CBv2CompleteCheckpointManifest {
         try values.encode(backendLayout, forKey: .backendLayout)
         try values.encode(position, forKey: .position)
         try values.encode(chunkSize, forKey: .chunkSize)
+        try values.encodeIfPresent(historicalPrefillGrid, forKey: .historicalPrefillGrid)
         if Self.packsPrefixTokens(backendLayout: backendLayout, position: position) {
             try values.encode(
                 CBv2NativeBlockPackedTokens(tokens: prefixTokens), forKey: .packedPrefixTokens)

@@ -2549,6 +2549,10 @@ extension Gemma4TextModel: CBv2MTPForwardable {
 }
 
 extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2RequiresHistoricalPrefillGrid: Bool {
+        gemma4SupportsProductionExpertTopology(config)
+    }
+
     public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
         !cbv2LayerKinds.contains(where: \.isBidirectional)
     }

@@ -159,6 +159,8 @@ public struct CBv2CompleteCheckpointManifest: Codable, Sendable, Equatable {
     public let backendLayout: String
     public let position: Int
     public let chunkSize: Int
+    /// Set only after every donor prefill step through this boundary followed the grid.
+    var historicalPrefillGrid: Int?
     /// Read-only array aliases borrow the manifest's host ownership. Serving
     /// callers retain this manifest while using an alias; independently retained
     /// copies belong to the caller's own host-memory budget.

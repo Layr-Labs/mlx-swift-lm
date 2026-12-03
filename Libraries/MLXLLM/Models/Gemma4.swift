@@ -143,6 +143,10 @@ extension Gemma4Model: LoRAModel {
 }
 
 extension Gemma4Model: CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2RequiresHistoricalPrefillGrid: Bool {
+        textModel.cbv2RequiresHistoricalPrefillGrid
+    }
+
     public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
         textModel.cbv2SupportsHistoricalAttentionCheckpoint
     }

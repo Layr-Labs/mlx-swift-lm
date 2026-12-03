@@ -5,6 +5,12 @@ import MLX
 /// checkpoint codec and are deliberately excluded from this contract.
 public protocol CBv2HistoricalAttentionCheckpointProviding {
     var cbv2SupportsHistoricalAttentionCheckpoint: Bool { get }
+    /// This target requires matching prefill partitions for historical text reuse.
+    var cbv2RequiresHistoricalPrefillGrid: Bool { get }
+}
+
+extension CBv2HistoricalAttentionCheckpointProviding {
+    public var cbv2RequiresHistoricalPrefillGrid: Bool { false }
 }
 
 /// Canonical compact-layer mapping. Borrowers name an earlier owning row, never

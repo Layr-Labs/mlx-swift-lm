@@ -22,6 +22,7 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
     let pagedConfig: PagedKVPoolConfig?
     /// Lossy durable encoding, independent of the physical serving layout.
     let checkpointQuantization: PagedKVQuantizationConfig?
+    let historicalPrefillGrid: Int?
     let historicalLayout: CBv2HistoricalAttentionLayout?
     let contiguousLayout: CBv2HistoricalAttentionLayout?
     let glm5NextLayout: CBv2GLM5NextCompleteCheckpointLayout?
@@ -99,9 +100,11 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         nativePagedBinding: CBv2NativePagedModelBinding? = nil,
         contiguousHistorical: Bool = false,
         glm5NextBackend: PagedKVBackend? = nil,
-        historicalRecurrent: Bool = false
+        historicalRecurrent: Bool = false,
+        historicalPrefillGrid: Int? = nil
     ) {
         self.identity = identity
+        self.historicalPrefillGrid = historicalPrefillGrid
         self.layerKinds = layerKinds
         let asymmetric = layerKinds.contains { $0.valueHeadDim != $0.headDim }
         self.unsupportedAsymmetricGeometry = asymmetric
@@ -319,6 +322,11 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
                 || glm5NextLayout != nil
         else {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
+        if let grid = historicalPrefillGrid {
+            guard grid > 1, manifest.historicalPrefillGrid == grid,
+                manifest.position.isMultiple(of: grid)
+            else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
         }
         _ = try manifest.validateStructure()
         let (maximumLength, overflow) = request.promptTokens.count.addingReportingOverflow(
