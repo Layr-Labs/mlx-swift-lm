@@ -204,6 +204,11 @@ private func xmlParameterSchema(_ key: String, in root: [String: any Sendable]) 
     any Sendable]?
 {
     typealias Schema = [String: any Sendable]
+    // Keep the original document as the reference base when reading a field.
+    if root["$ref"] != nil {
+        guard let object = ToolArgumentNormalization.xmlParametersObject(root) else { return nil }
+        return xmlParameterSchema(key, in: object)
+    }
     let properties = root["properties"] as? Schema
     if let direct = properties?[key] { return direct as? Schema }
     guard root["anyOf"] != nil || root["oneOf"] != nil || root["allOf"] != nil else { return nil }
@@ -214,7 +219,7 @@ private func xmlParameterSchema(_ key: String, in root: [String: any Sendable]) 
     else { return nil }
     var match: Schema?
     for branch in branches {
-        guard branch["type"] as? String == "object" else { return nil }
+        guard branch["type"] as? String == "object", branch["$id"] == nil else { return nil }
         if let field = (branch["properties"] as? Schema)?[key] {
             guard match == nil, let schema = field as? Schema else { return nil }
             match = schema

@@ -387,6 +387,40 @@ struct ToolCallParserIntegrationTests {
         }
     }
 
+    @Test func qwenXMLReadsLocallyReferencedParameters() throws {
+        typealias Schema = [String: any Sendable]
+        let fields: Schema = [
+            "type": "object",
+            "properties": ["count": ["$ref": "#/$defs/Count"], "code": ["type": "string"]],
+        ]
+        let definitions: Schema = [
+            "Record": fields, "Count": ["type": "integer"], "Alias": ["$ref": "#/$defs/Record"],
+            "Cycle": ["$ref": "#/$defs/Cycle"],
+        ]
+        func parse(_ parameters: Schema) throws -> [String: MLXLMCommon.JSONValue] {
+            let tools: [Schema] = [
+                [
+                    "type": "function",
+                    "function": ["name": "record", "parameters": parameters] as Schema,
+                ]
+            ]
+            let handler = BatchedToolStreamHandler(format: .qwen35, tools: tools)
+            let frame =
+                "<tool_call><function=record><parameter=count>12</parameter>"
+                + "<parameter=code>007</parameter></function></tool_call>"
+            for character in frame { _ = handler.processChunk(String(character)) }
+            return try #require(handler.finish().first).function.arguments
+        }
+        let parameters: Schema = ["$ref": "#/$defs/Alias", "$defs": definitions]
+        #expect(try parse(parameters) == ["count": .int(12), "code": .string("007")])
+        for pointer in ["#/$defs/Missing", "#/$defs/Cycle", "https://example.invalid/schema"] {
+            #expect(try parse(["$ref": pointer, "$defs": definitions])["count"] == .string("12"))
+        }
+        var constrained = parameters
+        constrained["allOf"] = [["type": "object"]]
+        #expect(try parse(constrained)["count"] == .string("12"))
+    }
+
     @Test(arguments: ["oneOf", "anyOf", "allOf"])
     func qwenXMLReadsFieldsDeclaredInRootBranches(keyword: String) throws {
         typealias Schema = [String: any Sendable]
