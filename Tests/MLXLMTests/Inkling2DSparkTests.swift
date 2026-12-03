@@ -150,6 +150,66 @@ struct Inkling2DSparkTests {
         #expect(Self.maxAbs(f.head.foldWeight, referenceWeight) < 0.02)
     }
 
+    @Test func fusedMarkovHeadMatchesReference() throws {
+        let f = try Self.fixture()
+        let vPad = 384
+        let vocab = 360
+        let hidden = f.model.configuration.hiddenSize
+        let rank = f.model.configuration.markovRank
+        var root = Self.rootConfig(
+            mtp: [
+                "hidden_size": hidden, "num_hidden_layers": 1, "num_attention_heads": 2,
+                "num_key_value_heads": 1, "head_dim": hidden / 2, "intermediate_size": hidden * 2,
+                "rms_norm_eps": 1e-6, "rope_theta": 1_000_000.0, "local_layer_ids": [0],
+                "sliding_window_size": 16, "block_size": 4, "markov_rank": rank,
+                "markov_head_type": "rnn_hidden", "target_layer_ids": [5, 23, 41, 48],
+                "q_bias": false, "o_bias": false,
+            ],
+            vocabulary: vocab, padded: vPad, hidden: hidden)
+        if var text = root["text_config"] as? [String: Any] {
+            text["final_logit_softcapping"] = 30.0
+            root["text_config"] = text
+        }
+        let cfg = try Inkling2DSparkConfiguration.parse(
+            rootConfig: JSONSerialization.data(withJSONObject: root))
+        let model = Inkling2DSparkModel(cfg)
+        model.prepareDerivedWeights()
+
+        let foldW = (MLXRandom.normal([vPad, rank], key: MLXRandom.key(301)) * 0.2).asType(
+            .bfloat16)
+        let foldB = (MLXRandom.normal([vPad], key: MLXRandom.key(302)) * 0.1).asType(.bfloat16)
+        let unembed = MLXArray.zeros([vPad, hidden], dtype: .bfloat16)
+        let head = Inkling2DSparkFoldedHead(
+            unembedding: unembed, foldWeight: foldW, foldBias: foldB)
+        #expect(head.foldWeightT.shape == [rank, vPad])
+        #expect(head.foldWeightT.strides == [vPad, 1])
+
+        for batch in [1, 2] {
+            let steps = 4
+            let base =
+                (MLXRandom.normal([batch, steps, vPad], key: MLXRandom.key(UInt64(310 + batch)))
+                * 2.0).asType(.bfloat16)
+            let latent = tanh(
+                MLXRandom.normal([batch, rank], key: MLXRandom.key(UInt64(320 + batch))) * 0.5
+            ).asType(.bfloat16)
+            eval(base, latent)
+            let plan = Inkling2DSparkMarkovPlan(
+                baseLogits: base, context: MLXArray.zeros([batch, steps, 3 * rank]))
+            for step in 0 ..< steps {
+                let ref = Inkling2DSparkModel.$fusedHeadOverride.withValue(false) {
+                    model.draftTokens(plan: plan, step: step, latent: latent, head: head)
+                }
+                let got = Inkling2DSparkModel.$fusedHeadOverride.withValue(true) {
+                    model.draftTokens(plan: plan, step: step, latent: latent, head: head)
+                }
+                eval(ref, got)
+                #expect(
+                    arrayEqual(got, ref).item(Bool.self),
+                    "fusedMarkovHead batch=\(batch) step=\(step)")
+            }
+        }
+    }
+
     @Test func contextAndBlockMatchReference() throws {
         let f = try Self.fixture()
         let features = try #require(f.arrays["case0.features"])

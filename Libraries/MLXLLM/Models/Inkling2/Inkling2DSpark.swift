@@ -144,8 +144,28 @@ public struct Inkling2DSparkFoldedHead {
     public let unembedding: MLXArray
     public let foldWeight: MLXArray
     public let foldBias: MLXArray
+    /// Contiguous `[rank, paddedVocabulary]` transpose for coalesced fused head reads.
+    public let foldWeightT: MLXArray
     /// Certified base logits (nil: every round reads the full unembedding).
     public var certified: Inkling2DSparkCertifiedUnembed? = nil
+
+    public init(
+        unembedding: MLXArray, foldWeight: MLXArray, foldBias: MLXArray,
+        foldWeightT: MLXArray? = nil,
+        certified: Inkling2DSparkCertifiedUnembed? = nil
+    ) {
+        self.unembedding = unembedding
+        self.foldWeight = foldWeight
+        self.foldBias = foldBias
+        if let foldWeightT {
+            self.foldWeightT = foldWeightT
+        } else {
+            let wt = contiguous(foldWeight.transposed())
+            eval(wt)
+            self.foldWeightT = wt
+        }
+        self.certified = certified
+    }
 }
 
 /// Certified draft selection over the unembedding: drafts equal to the full
@@ -362,8 +382,11 @@ public final class Inkling2DSparkModel: Module {
         }
         let foldWeight = concatenated(weights, axis: 0)
         let foldBias = concatenated(biases, axis: 0)
-        eval(foldWeight, foldBias)
-        return .init(unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias)
+        let foldWeightT = contiguous(foldWeight.transposed())
+        eval(foldWeight, foldBias, foldWeightT)
+        return .init(
+            unembedding: unembedding, foldWeight: foldWeight, foldBias: foldBias,
+            foldWeightT: foldWeightT)
     }
 
     // MARK: Features
@@ -550,11 +573,226 @@ public final class Inkling2DSparkModel: Module {
         return logits.asType(dtype)[0..., 0 ..< c.vocabularySize]
     }
 
+    /// `DARKBLOOM_INKLING2_DSPARK_FUSED_HEAD=0` keeps separate `addMM + softcap + argMax`
+    /// in `draftTokens`.
+    static let fusedHeadEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSED_HEAD"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    @TaskLocal static var fusedHeadOverride: Bool? = nil
+    static var fusedHeadActive: Bool { fusedHeadOverride ?? fusedHeadEnabled }
+
+    private nonisolated(unsafe) static let stepScalars: [MLXArray] = {
+        let scalars = (0 ..< 16).map { MLXArray([Int32($0)]) }
+        eval(scalars)
+        return scalars
+    }()
+
+    private static let markovFoldArgMaxPartialKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_fold_argmax_partial",
+        inputNames: ["latent", "fold_wt", "fold_bias", "base", "step_arr"],
+        outputNames: ["pm", "pi", "pnan"],
+        source: """
+            constexpr uint TG = 256;
+            constexpr uint VPT = 4;
+            constexpr uint NSG = TG / 32;
+            constexpr uint NONE = 0xFFFFFFFFu;
+            threadgroup float lat[R];
+            threadgroup float rm[NSG];
+            threadgroup uint ri[NSG];
+            threadgroup uint rn[NSG];
+            const uint t = thread_position_in_threadgroup.x;
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint b = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint step = uint(step_arr[0]);
+            const size_t latOff = size_t(b) * uint(R);
+            for (uint r = t; r < uint(R); r += TG) {
+                lat[r] = float(latent[latOff + r]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint v0 = (tg * TG + t) * VPT;
+            float acc[VPT];
+            for (uint j = 0; j < VPT; j++) { acc[j] = 0.0f; }
+            if (v0 < uint(V)) {
+                for (uint r = 0; r < uint(R); r++) {
+                    const vec<T, VPT> f = *(const device vec<T, VPT>*)(fold_wt + size_t(r) * uint(V_PAD) + v0);
+                    const float lr = lat[r];
+                    for (uint j = 0; j < VPT; j++) {
+                        acc[j] = fma(lr, float(f[j]), acc[j]);
+                    }
+                }
+            }
+            float m = -INFINITY;
+            uint mi = NONE;
+            uint firstNaN = NONE;
+            if (v0 < uint(V)) {
+                const size_t baseOff = (size_t(b) * uint(S) + size_t(step)) * uint(V_PAD) + v0;
+                const vec<T, VPT> fbv = *(const device vec<T, VPT>*)(fold_bias + v0);
+                const vec<T, VPT> bv = *(const device vec<T, VPT>*)(base + baseOff);
+                const float cap = as_type<float>(int(CAP_BITS));
+                for (uint j = 0; j < VPT; j++) {
+                    const uint v = v0 + j;
+                    if (v < uint(V)) {
+                        const T bias_j = static_cast<T>(acc[j] + float(fbv[j]));
+                        const T sum_j = static_cast<T>(bv[j] + bias_j);
+                        float f32 = float(sum_j);
+                        if (cap > 0.0f) {
+                            f32 = metal::precise::tanh(f32 / cap) * cap;
+                        }
+                        const float val = float(static_cast<T>(f32));
+                        if (isnan(val)) {
+                            firstNaN = min(firstNaN, v);
+                        } else if (val > m || (val == m && v < mi)) {
+                            m = val;
+                            mi = v;
+                        }
+                    }
+                }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) {
+                const float om = simd_shuffle_xor(m, off);
+                const uint oi = simd_shuffle_xor(mi, off);
+                const uint on = simd_shuffle_xor(firstNaN, off);
+                firstNaN = min(firstNaN, on);
+                if (oi != NONE && (mi == NONE || om > m || (om == m && oi < mi))) {
+                    m = om;
+                    mi = oi;
+                }
+            }
+            if (lane == 0) {
+                rm[sg] = m;
+                ri[sg] = mi;
+                rn[sg] = firstNaN;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                float top = rm[0];
+                uint at_top = ri[0];
+                uint nan_top = rn[0];
+                for (uint g = 1; g < NSG; g++) {
+                    nan_top = min(nan_top, rn[g]);
+                    if (ri[g] != NONE && (at_top == NONE || rm[g] > top || (rm[g] == top && ri[g] < at_top))) {
+                        top = rm[g];
+                        at_top = ri[g];
+                    }
+                }
+                const size_t outIdx = size_t(b) * uint(NTG) + tg;
+                pm[outIdx] = top;
+                pi[outIdx] = at_top;
+                pnan[outIdx] = nan_top;
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private static let markovFoldArgMaxReduceKernel = MLXFast.metalKernel(
+        name: "inkling2_dspark_markov_fold_argmax_reduce",
+        inputNames: ["pm", "pi", "pnan"],
+        outputNames: ["token"],
+        source: """
+            constexpr uint TG = 256;
+            constexpr uint NSG = TG / 32;
+            constexpr uint NONE = 0xFFFFFFFFu;
+            threadgroup float rm[NSG];
+            threadgroup uint ri[NSG];
+            threadgroup uint rn[NSG];
+            const uint t = thread_position_in_threadgroup.x;
+            const uint b = threadgroup_position_in_grid.y;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const size_t rowBase = size_t(b) * uint(NTG);
+            float m = -INFINITY;
+            uint mi = NONE;
+            uint firstNaN = NONE;
+            for (uint k = t; k < uint(NTG); k += TG) {
+                const float v = pm[rowBase + k];
+                const uint idx = pi[rowBase + k];
+                firstNaN = min(firstNaN, pnan[rowBase + k]);
+                if (idx != NONE && (mi == NONE || v > m || (v == m && idx < mi))) {
+                    m = v;
+                    mi = idx;
+                }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) {
+                const float om = simd_shuffle_xor(m, off);
+                const uint oi = simd_shuffle_xor(mi, off);
+                const uint on = simd_shuffle_xor(firstNaN, off);
+                firstNaN = min(firstNaN, on);
+                if (oi != NONE && (mi == NONE || om > m || (om == m && oi < mi))) {
+                    m = om;
+                    mi = oi;
+                }
+            }
+            if (lane == 0) {
+                rm[sg] = m;
+                ri[sg] = mi;
+                rn[sg] = firstNaN;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (t == 0) {
+                float top = rm[0];
+                uint at_top = ri[0];
+                uint nan_top = rn[0];
+                for (uint g = 1; g < NSG; g++) {
+                    nan_top = min(nan_top, rn[g]);
+                    if (ri[g] != NONE && (at_top == NONE || rm[g] > top || (rm[g] == top && ri[g] < at_top))) {
+                        top = rm[g];
+                        at_top = ri[g];
+                    }
+                }
+                token[b] = int(nan_top != NONE ? nan_top : at_top);
+            }
+            """,
+        ensureRowContiguous: true)
+
+    private func fusedDraftTokens(
+        baseLogits: MLXArray, step: Int, latent: MLXArray, head: Inkling2DSparkFoldedHead
+    ) -> MLXArray? {
+        let c = configuration
+        guard Self.fusedHeadActive,
+            step >= 0, step < Self.stepScalars.count,
+            baseLogits.ndim == 3, baseLogits.dim(1) > step,
+            let vPad = baseLogits.shape.last, vPad >= c.vocabularySize, vPad % 4 == 0,
+            head.foldWeightT.shape == [c.markovRank, vPad],
+            head.foldBias.shape == [vPad],
+            latent.ndim == 2, latent.dim(0) == baseLogits.dim(0), latent.dim(1) == c.markovRank,
+            c.markovRank > 0, c.markovRank <= 1024,
+            baseLogits.dtype == .bfloat16, head.foldWeightT.dtype == .bfloat16,
+            head.foldBias.dtype == .bfloat16, latent.dtype == .bfloat16
+        else { return nil }
+        let batch = baseLogits.dim(0)
+        let steps = baseLogits.dim(1)
+        let ntg = (c.vocabularySize + 1023) / 1024
+        let capBits = Inkling2StageFusion.bits(max(c.finalLogitSoftcapping, 0))
+        let partials = Self.markovFoldArgMaxPartialKernel(
+            [latent, head.foldWeightT, head.foldBias, baseLogits, Self.stepScalars[step]],
+            template: [
+                ("T", baseLogits.dtype), ("V", c.vocabularySize), ("V_PAD", vPad),
+                ("R", c.markovRank), ("S", steps), ("NTG", ntg), ("CAP_BITS", capBits),
+            ],
+            grid: (ntg * 256, batch, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[batch, ntg], [batch, ntg], [batch, ntg]],
+            outputDTypes: [.float32, .uint32, .uint32])
+        return Self.markovFoldArgMaxReduceKernel(
+            partials,
+            template: [("NTG", ntg)],
+            grid: (256, batch, 1), threadGroup: (256, 1, 1),
+            outputShapes: [[batch]], outputDTypes: [.int32])[0]
+    }
+
     /// Greedy draft ids [B] int32.
     func draftTokens(base: MLXArray, latent: MLXArray, head: Inkling2DSparkFoldedHead)
         -> MLXArray
     {
-        argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
+        if let fused = fusedDraftTokens(
+            baseLogits: base.expandedDimensions(axis: 1), step: 0, latent: latent, head: head)
+        {
+            return fused
+        }
+        return argMax(draftLogits(base: base, latent: latent, head: head), axis: -1).asType(.int32)
     }
 
     /// Greedy draft ids [B] int32 of Markov step `step`: the full product's
@@ -566,6 +804,12 @@ public final class Inkling2DSparkModel: Module {
         guard let certified = head.certified, let lower = plan.lower, let upper = plan.upper,
             let rows = plan.rows
         else {
+            if let baseLogits = plan.baseLogits,
+                let fused = fusedDraftTokens(
+                    baseLogits: baseLogits, step: step, latent: latent, head: head)
+            {
+                return fused
+            }
             return draftTokens(base: plan.baseLogits![0..., step, 0...], latent: latent, head: head)
         }
         let bias = addMM(head.foldBias, latent, head.foldWeight.transposed())

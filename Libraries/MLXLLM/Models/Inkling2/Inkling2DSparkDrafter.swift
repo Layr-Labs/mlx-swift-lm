@@ -29,13 +29,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     var refusesPrefixCaptureForTesting = false
     /// Certified draft selection over the target's certified head
     /// (`Inkling2DSparkCertifiedUnembed`): the full product's drafts from the
-    /// int6 proxy and the rows in reach. Off unless
-    /// `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=1`: it saves about 0.6 ms of GPU
-    /// per round but adds more host build than that to the exposed draft
-    /// build, so rounds were not faster (M5 Max, 2026-11-21). Tests set
-    /// `certifiedOverride`.
+    /// int6 proxy and the rows in reach. On by default after M5 Ultra A/B
+    /// verification; `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=0` turns it off.
+    /// Tests set `certifiedOverride`.
     @TaskLocal static var certifiedOverride: Bool? = nil
-    static let certifiedFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_CERTIFIED")
+    static let certifiedFromEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_CERTIFIED"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static var certifiedUnembedEnabled: Bool { certifiedOverride ?? certifiedFromEnvironment }
 
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
