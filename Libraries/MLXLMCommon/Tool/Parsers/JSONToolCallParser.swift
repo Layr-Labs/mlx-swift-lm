@@ -86,10 +86,12 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
         }
 
         guard
-            let normalizedData = try? JSONSerialization.data(withJSONObject: jsonObject),
-            let function = try? JSONDecoder().decode(ToolCall.Function.self, from: normalizedData)
+            let name = jsonObject["name"] as? String,
+            let object = jsonObject["arguments"] as? [String: Any],
+            let data = try? JSONSerialization.data(withJSONObject: object),
+            let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: data)
         else { return nil }
 
-        return ToolCall(function: function, id: id)
+        return ToolCall(function: .init(name: name, arguments: arguments), id: id)
     }
 }

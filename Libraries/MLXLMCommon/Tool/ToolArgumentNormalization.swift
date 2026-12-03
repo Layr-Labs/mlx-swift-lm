@@ -7,7 +7,7 @@ import Foundation
 /// values keep their original spelling so the caller can reject or inspect them.
 enum ToolArgumentNormalization {
     static func normalize(_ call: ToolCall, tools: [[String: any Sendable]]?) -> ToolCall {
-        guard !call.function.arguments.isEmpty, let tools,
+        guard call.function.argumentPairs == nil, !call.function.arguments.isEmpty, let tools,
             let schema = ToolSchemaValidator.parametersSchema(
                 ofToolNamed: call.function.name, in: tools),
             let properties = schema["properties"] as? [String: any Sendable]

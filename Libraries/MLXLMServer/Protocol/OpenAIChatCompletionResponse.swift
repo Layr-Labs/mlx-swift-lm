@@ -80,7 +80,7 @@ public struct OpenAIErrorResponse: Codable, Sendable, Equatable {
 
 extension OpenAIToolCall {
     init(toolCall: ToolCall, id: String, index: Int? = nil) throws {
-        let data = try JSONEncoder.openAIServer.encode(toolCall.function.arguments)
+        let data = try toolCall.function.encodedArguments(using: .openAIServer)
         let arguments = String(decoding: data, as: UTF8.self)
         self.init(
             id: id,

@@ -14,7 +14,9 @@ extension OpenAIChatMessage {
     /// renderer reads `tool_calls` from assistant history. Used by
     /// `MLXModelContainerEngine` for tool-history chats and
     /// `/apply-template`.
-    func templateMessage() -> [String: any Sendable] {
+    ///
+    /// Pair-aware renderers may request the original arguments JSON alongside the legacy mapping.
+    public func templateMessage(preservingArgumentJSON: Bool = false) -> [String: any Sendable] {
         var entry: [String: any Sendable] = [
             "role": role.rawValue,
             "content": textContent,
@@ -27,17 +29,18 @@ extension OpenAIChatMessage {
         }
         if let toolCalls, !toolCalls.isEmpty {
             entry["tool_calls"] = toolCalls.map { call -> [String: any Sendable] in
-                [
+                let decoded = decodeToolCallArguments(call.function.arguments)
+                var function: [String: any Sendable] = [
+                    "name": call.function.name,
+                    "arguments": decoded,
+                ]
+                if preservingArgumentJSON {
+                    function["arguments_json"] = call.function.arguments
+                }
+                return [
                     "id": call.id,
                     "type": call.type,
-                    "function": [
-                        "name": call.function.name,
-                        // Decode the JSON-string arguments into an object so the
-                        // chat template renders the `is mapping` branch. See
-                        // `decodeToolCallArguments` for why a raw string corrupts
-                        // Gemma multi-turn tool calls (double-brace rendering).
-                        "arguments": decodeToolCallArguments(call.function.arguments),
-                    ] as [String: any Sendable],
+                    "function": function,
                 ]
             }
         }

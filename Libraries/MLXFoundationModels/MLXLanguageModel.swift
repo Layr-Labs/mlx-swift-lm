@@ -943,8 +943,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
                                     ["incompleteOutput": true], entryID: entryID, into: channel)
                             } else if !result.toolCalls.isEmpty {
                                 for call in result.toolCalls {
-                                    let argumentsData = try JSONEncoder().encode(
-                                        call.function.arguments)
+                                    let argumentsData = try call.function.encodedArguments()
                                     let arguments = String(
                                         decoding: argumentsData, as: UTF8.self)
                                     await Self.emitToolCall(
