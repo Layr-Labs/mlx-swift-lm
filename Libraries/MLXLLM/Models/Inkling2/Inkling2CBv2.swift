@@ -111,6 +111,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     /// Verify windows stage every position's state (`stageCaptured`) so the
     /// engine can keep the accepted prefix.
     let capturesPositions: Bool
+    var capturesConvPositions: Bool { capturesPositions }
     private var inputs: [Int: [MLXArray]] = [:]
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
 

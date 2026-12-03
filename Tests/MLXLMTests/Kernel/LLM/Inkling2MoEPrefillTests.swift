@@ -365,6 +365,191 @@ extension KernelTests {
                 abs(on.asType(.float32) - off.asType(.float32)).max().item(Float.self)
                     <= 0.02 * scale)
         }
+
+        /// Fused prefill `combineAndConvolve` matches unfused `combineKernel` +
+        /// `Inkling2StageFusion.convolution` bit-for-bit (`0` mismatched bits)
+        /// across short, `S_TILE=61`-boundary, multi-batch, non-256-multiple `hidden`,
+        /// carried/strided states, and signed-zero/edge values.
+        @Test func combineAndConvolveIsBitExact() throws {
+            let kernel = 4
+            for (b, l, c, topK) in [
+                (1, 1, 64, 2),
+                (1, 2, 128, 8),
+                (1, 3, 64, 4),
+                (1, 17, 320, 8),
+                (1, 61, 256, 8),
+                (1, 62, 128, 8),
+                (2, 65, 320, 8),
+                (1, 131, 256, 8),
+            ] {
+                let rows = b * l
+                let pairs = rows * topK
+                let seed = UInt64(b * 10000 + l * 100 + c)
+                var projected = (MLXRandom.normal([pairs, c], key: MLXRandom.key(seed)) * 0.7)
+                    .asType(.bfloat16)
+                // Exercise signed zeros and extreme magnitudes.
+                projected[0] = (-MLXArray.zeros([c], dtype: .float32)).asType(.bfloat16)
+                if pairs > 1 { projected[pairs - 1] = projected[pairs - 1] * 25 }
+                let (indices, weights) = Self.routing(
+                    tokens: rows, experts: 16, topK: topK, seed: seed + 1)
+                let flatIndices = indices.reshaped(pairs).asType(.uint32)
+                let flatWeights = weights.reshaped(pairs).asType(.float32)
+
+                let convModule = try Inkling2StageFusionTests.module(
+                    channels: c, dtype: .bfloat16, seed: seed + 2)
+                let taps = convModule.weight.reshaped(c, kernel).asType(.float32)
+
+                for outType in [DType.bfloat16, .float32] {
+                    for strided in [false, true] {
+                        let residualBase =
+                            strided
+                            ? Inkling2StageFusionTests.values(
+                                b, l, c, dtype: .float32, layout: 1, sigma: 1.5, seed: seed + 3)
+                            : (MLXRandom.normal([b, l, c], key: MLXRandom.key(seed + 3)) * 1.5)
+                                .asType(.float32)
+                        let prevBase: MLXArray? =
+                            strided
+                            ? Inkling2StageFusionTests.values(
+                                b, kernel - 1, c, dtype: .bfloat16, layout: 2, sigma: 0.9,
+                                seed: seed + 4)
+                            : (MLXRandom.normal([b, kernel - 1, c], key: MLXRandom.key(seed + 4))
+                                * 0.9).asType(.bfloat16)
+                        let prev = prevBase ?? MLXArray.zeros([b, kernel - 1, c], dtype: .bfloat16)
+                        eval(projected, flatIndices, flatWeights, taps, residualBase, prev)
+
+                        // Unfused reference: `combineKernel` -> `Inkling2StageFusion.convolution`.
+                        let combineLaunch = Inkling2MoEPrefill.launches.launch(
+                            Inkling2MoEPrefill.Key(
+                                kind: 3, format: 0, n: c, k: 0, experts: 0, topK: topK, rows: rows,
+                                tile: Inkling2MoEPrefill.Tile())
+                        ) {
+                            Inkling2MoEPrefill.combineKernel.prepare(
+                                template: [("T", DType.bfloat16), ("N", c), ("TOPK", topK)],
+                                grid: ((c / 4 + 63) / 64 * 64, rows, 1),
+                                threadGroup: (64, 1, 1),
+                                outputShapes: [[rows, c]], outputDTypes: [.bfloat16])
+                        }
+                        let combined = combineLaunch([projected, flatIndices, flatWeights])[0]
+                            .reshaped(b, l, c)
+                        let refState = Inkling2ProjectionFusionTests.ConvState()
+                        refState.states[kernel - 1] = nil
+                        refState.states[Inkling2ConvKind.postMLP.rawValue] = prevBase
+                        let fusedStage = Inkling2StageFusion.$override.withValue(true) {
+                            Inkling2StageFusion.convolution(
+                                convModule, combined, tail: .residual(residualBase, outType),
+                                slot: 0, kind: .postMLP, state: refState)
+                        }!
+
+                        let (gotOut, gotNext) = Inkling2MoEPrefill.combineAndConvolve(
+                            projected: projected, flatIndices: flatIndices, weights: flatWeights,
+                            previous: prev, taps: taps, residual: residualBase,
+                            batch: b, length: l, hidden: c, topK: topK, kernel: kernel,
+                            inputType: .bfloat16, outputType: outType)
+                        eval(fusedStage.output, fusedStage.next, gotOut, gotNext)
+
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(gotOut, fusedStage.output),
+                            "output mismatch b=\(b) l=\(l) c=\(c) topK=\(topK) outType=\(outType) strided=\(strided)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(gotNext, fusedStage.next),
+                            "next mismatch b=\(b) l=\(l) c=\(c) topK=\(topK) outType=\(outType) strided=\(strided)"
+                        )
+                    }
+                }
+            }
+        }
+
+        /// Full `Inkling2Model` prefill (`fusedCombineConvOverride` on vs off)
+        /// matches bit-for-bit on logits and carried conv states across short,
+        /// `S_TILE=61`-boundary, and chunked sequence lengths.
+        @Test func decoderPrefillFusedCombineConvIsBitExact() throws {
+            var base = Inkling2ModelTests.base
+            var textCfg = base["text_config"] as! [String: Any]
+            textCfg["hidden_size"] = 128
+            textCfg["intermediate_size"] = 64
+            textCfg["moe_intermediate_size"] = 64
+            textCfg["n_routed_experts"] = 16
+            textCfg["num_experts_per_tok"] = 8
+            base["text_config"] = textCfg
+            let config = try SyntheticModel.configuration(Inkling2Configuration.self, base)
+            let model = Inkling2Model(config)
+            SyntheticModel.randomize(model, seed: 42)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try model.prepare()
+            eval(model)
+
+            // Confirm the fused combine+conv kernel actually covers the layer call.
+            let layer0 = model.model.layers[0]
+            let probeX = MLXRandom.normal([1, 5, 128], key: MLXRandom.key(77)).asType(.bfloat16)
+            let probeRes = MLXRandom.normal([1, 5, 128], key: MLXRandom.key(78)).asType(.float32)
+            let probeState = Inkling2ModelTests.IncrementalState()
+            probeState.begin(5)
+            #expect(
+                Inkling2RowExact.$active.withValue(false) {
+                    Inkling2MoEPrefill.$override.withValue(true) {
+                        Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
+                            Inkling2MoEPrefill.sparseMoEAndPostConv(
+                                layer0.mlp, probeX, convolution: layer0.postMLPConvolution,
+                                residual: probeRes, outputType: .bfloat16, slot: 0, kind: .postMLP,
+                                state: probeState)
+                        }
+                    }
+                } != nil)
+
+            let tokens = Inkling2ModelTests.tokens(9, count: 67)
+            for chunks in [[2, 17, 48], [65]] {
+                let stateOn = Inkling2ModelTests.IncrementalState()
+                let stateOff = Inkling2ModelTests.IncrementalState()
+                var logitsOn: [MLXArray] = []
+                var logitsOff: [MLXArray] = []
+                for length in chunks {
+                    let slice = tokens[0..., stateOn.offset ..< stateOn.offset + length]
+                    stateOn.begin(length)
+                    stateOff.begin(length)
+                    logitsOn.append(
+                        Inkling2RowExact.$active.withValue(false) {
+                            Inkling2MoEPrefill.$override.withValue(true) {
+                                Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
+                                    model.forward(slice, state: stateOn).logits
+                                }
+                            }
+                        })
+                    logitsOff.append(
+                        Inkling2RowExact.$active.withValue(false) {
+                            Inkling2MoEPrefill.$override.withValue(true) {
+                                Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(false) {
+                                    model.forward(slice, state: stateOff).logits
+                                }
+                            }
+                        })
+                    stateOn.end(length)
+                    stateOff.end(length)
+                }
+                let outOn = concatenated(logitsOn, axis: 1)
+                let outOff = concatenated(logitsOff, axis: 1)
+                eval(outOn, outOff)
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(outOn, outOff),
+                    "prefill logits mismatch for chunks \(chunks)")
+                #expect(stateOn.conv.count == stateOff.conv.count)
+                for (slotKey, onArr) in stateOn.conv {
+                    let offArr = stateOff.conv[slotKey]!
+                    eval(onArr, offArr)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onArr, offArr),
+                        "conv state mismatch at slotKey \(slotKey) chunks \(chunks)")
+                }
+            }
+        }
         // MARK: Bench
 
         /// `INKLING2_MOE_BENCH=1`: ms per call at the real shapes, 2,048 tokens,

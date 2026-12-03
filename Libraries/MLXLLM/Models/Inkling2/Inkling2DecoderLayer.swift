@@ -200,21 +200,30 @@ final class Inkling2DecoderLayer: Module {
         }
         let mlpNormed = mlpNorm(mlpIn).asType(dtype)
         Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
-        let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
-        Inkling2Diagnostics.section?("experts", [routed])
         let output: MLXArray
         let mlpState: MLXArray
-        if let fused = Inkling2StageFusion.convolution(
-            postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
-            kind: .postMLP, state: state)
+        if !Inkling2RowExact.active, Inkling2Diagnostics.section == nil,
+            !state.capturesConvPositions,
+            let fused = Inkling2MoEPrefill.sparseMoEAndPostConv(
+                mlp, mlpNormed, convolution: postMLPConvolution, residual: residual,
+                outputType: dtype, slot: slot, kind: .postMLP, state: state)
         {
-            (output, mlpState) = (fused.output, fused.next)
+            (output, mlpState) = fused
         } else {
-            let mixed: MLXArray
-            (mixed, mlpState) = postMLPConvolution(
-                routed, state: state.convState(slot: slot, .postMLP))
-            state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
-            output = (residual + mixed.asType(.float32)).asType(dtype)
+            let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
+            Inkling2Diagnostics.section?("experts", [routed])
+            if let fused = Inkling2StageFusion.convolution(
+                postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
+                kind: .postMLP, state: state)
+            {
+                (output, mlpState) = (fused.output, fused.next)
+            } else {
+                let mixed: MLXArray
+                (mixed, mlpState) = postMLPConvolution(
+                    routed, state: state.convState(slot: slot, .postMLP))
+                state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
+                output = (residual + mixed.asType(.float32)).asType(dtype)
+            }
         }
         Inkling2Diagnostics.section?("post-mlp", [output, mlpState])
         return output

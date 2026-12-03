@@ -55,6 +55,10 @@ public protocol Inkling2StepState: AnyObject {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
 }
 
+extension Inkling2StepState {
+    var capturesConvPositions: Bool { false }
+}
+
 public enum Inkling2ReferenceAttention {
     /// `eager_attention_forward` with the relative bias (distance `< extent` only),
     /// the causal/window mask and the sink column, over explicit keys. FP32
