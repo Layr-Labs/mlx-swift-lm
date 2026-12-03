@@ -53,6 +53,14 @@ public protocol Inkling2StepState: AnyObject {
     func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray)
     /// Store the step's K/V for `slot` and attend. Returns `[B, L, heads * headDim]`.
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray
+    /// Whether this state consumes `Inkling2AttentionInputs.relativeLogits`.
+    /// Cores that compute relative bias in-kernel from `relativeStates` +
+    /// `relativeProjection` skip the eager `[B, heads, L, extent]` projection.
+    var needsRelativeLogits: Bool { get }
+}
+
+extension Inkling2StepState {
+    public var needsRelativeLogits: Bool { true }
 }
 
 extension Inkling2StepState {
@@ -379,9 +387,12 @@ final class Inkling2Attention: Module {
         let relativeStates =
             Inkling2ProjectionFusion.clip(relativeProducts, relativeClip, tau: tau)
             ?? logScaled(relativeClip(relativeProducts.reshaped(b, l, heads, -1)))
-        let relativeLogits = Inkling2RowExact.matmul(
-            relativeStates, transposedWeight: relativeProjection.proj.T
-        ).transposed(0, 2, 1, 3)
+        let relativeLogits =
+            state.needsRelativeLogits
+            ? Inkling2RowExact.matmul(
+                relativeStates, transposedWeight: relativeProjection.proj.T
+            ).transposed(0, 2, 1, 3)
+            : MLXArray.zeros([0], dtype: dtype)
 
         let keyProducts = products?.key ?? project(keyProjection, keyInput)
         let keys =

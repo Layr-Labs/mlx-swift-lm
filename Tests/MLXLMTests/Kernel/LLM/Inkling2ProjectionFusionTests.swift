@@ -324,5 +324,72 @@ extension KernelTests {
             }
             #expect(Self.bitsEqual(chunked(false), chunked(true)))
         }
+
+        @Test func projVec4IsBitExact() throws {
+            let module = try Self.clipModule(
+                heads: 24, dimensions: 128, threshold: 22.627416997969522, seed: 41)
+            for dtype in [DType.bfloat16, .float16, .float32] {
+                for strided in [false, true] {
+                    let x = Self.products(
+                        1, 37, 24 * 128, dtype: dtype, strided: strided, sigma: 2.0, seed: 42)
+                    let t = Self.tau(1, 37, perRow: false, seed: 43)
+                    let refClip = try #require(
+                        Self.fused(true) {
+                            Inkling2ProjectionFusion.$vec4Override.withValue(false) {
+                                Inkling2ProjectionFusion.clip(x, module, tau: t)
+                            }
+                        })
+                    let gotClip = try #require(
+                        Self.fused(true) {
+                            Inkling2ProjectionFusion.$vec4Override.withValue(true) {
+                                Inkling2ProjectionFusion.clip(x, module, tau: t)
+                            }
+                        })
+                    #expect(Self.bitsEqual(gotClip, refClip), "clip \(dtype) strided=\(strided)")
+
+                    for dynamic in [false, true] {
+                        let convModule: Module =
+                            dynamic
+                            ? Inkling2DynamicShortConvolution(
+                                channels: 8 * 128, inputDimensions: 256, heads: 8, kernel: 4)
+                            : Inkling2ShortConvolution(channels: 8 * 128, kernel: 4)
+                        let cx = Self.products(
+                            1, 17, 8 * 128, dtype: dtype, strided: strided, sigma: 1.5, seed: 44)
+                        let cIn = Self.products(
+                            1, 17, 256, dtype: dtype, strided: false, sigma: 1.0, seed: 45)
+                        let prev = Self.products(
+                            1, 3, 8 * 128, dtype: dtype, strided: strided, sigma: 1.0, seed: 46)
+                        let sOff = ConvState()
+                        sOff.states[21] = prev
+                        let sOn = ConvState()
+                        sOn.states[21] = prev
+                        let refConv = try #require(
+                            Self.fused(true) {
+                                Inkling2ProjectionFusion.$vec4Override.withValue(false) {
+                                    Inkling2ProjectionFusion.convolution(
+                                        convModule, cx, input: cIn, projected: nil, heads: 8,
+                                        tail: .clip(22.627416997969522), dtype: dtype, slot: 5,
+                                        kind: .key, state: sOff)
+                                }
+                            })
+                        let gotConv = try #require(
+                            Self.fused(true) {
+                                Inkling2ProjectionFusion.$vec4Override.withValue(true) {
+                                    Inkling2ProjectionFusion.convolution(
+                                        convModule, cx, input: cIn, projected: nil, heads: 8,
+                                        tail: .clip(22.627416997969522), dtype: dtype, slot: 5,
+                                        kind: .key, state: sOn)
+                                }
+                            })
+                        #expect(
+                            Self.bitsEqual(gotConv, refConv),
+                            "conv \(dtype) dyn=\(dynamic) strided=\(strided)")
+                        #expect(
+                            Self.bitsEqual(sOn.states[21]!, sOff.states[21]!),
+                            "conv state \(dtype) dyn=\(dynamic) strided=\(strided)")
+                    }
+                }
+            }
+        }
     }
 }

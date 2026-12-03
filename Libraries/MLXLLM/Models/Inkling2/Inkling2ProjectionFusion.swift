@@ -34,6 +34,16 @@ enum Inkling2ProjectionFusion {
     /// Off with the plain op-by-op graphs (`DARKBLOOM_INKLING2_FUSED=0`).
     static var active: Bool { (override ?? enabled) && Inkling2Fused.active }
 
+    /// `DARKBLOOM_INKLING2_PROJ_VEC4=0` keeps scalar element loads/stores in
+    /// `clipWideKernel` and `convolutionKernel`/`convolutionStateKernel`.
+    static let vec4Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJ_VEC4"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    @TaskLocal static var vec4Override: Bool? = nil
+    static var vec4Active: Bool { active && (vec4Override ?? vec4Enabled) }
+
     /// Width of a row summed by one simdgroup (32 lanes of 4 elements).
     static let wideRow = 128
     /// MLX sums contiguous rows of 65 or more with `row_reduce_simple` from
@@ -76,13 +86,17 @@ enum Inkling2ProjectionFusion {
             tauMode = tau.size == l ? 1 : 2
             tauValues = tau.reshaped(-1)
         }
-        let template: [(String, any KernelTemplateArg)] = [
+        let vec4 =
+            wide && vec4Active && products.strides[0] % 4 == 0 && products.strides[1] % 4 == 0
+            && scale.strides[0] % 4 == 0 && scale.strides[1] == 1
+        var template: [(String, any KernelTemplateArg)] = [
             ("T", products.dtype), ("S", scale.dtype), ("H", heads), ("D", d), ("TAU", tauMode),
             ("THR", bits(module.threshold)), ("CEPS", bits(clipEpsilon)),
         ]
+        if wide { template.append(("VEC4", vec4)) }
         let key = Key(
             kind: wide ? 0 : 1, types: [products.dtype, scale.dtype],
-            values: [heads, d, b, l, tauMode, bits(module.threshold)])
+            values: [heads, d, b, l, tauMode, bits(module.threshold), vec4 ? 1 : 0])
         let launch = launches.launch(key) {
             wide
                 ? clipWideKernel.prepare(
@@ -157,19 +171,29 @@ enum Inkling2ProjectionFusion {
             case .clip(let threshold): (0, threshold)
             case .norm(let eps): (1, eps)
             }
+        let vec4X =
+            vec4Active && products.strides[0] % 4 == 0 && products.strides[1] % 4 == 0
+        let vec4P =
+            vec4X && previous.strides[0] % 4 == 0 && previous.strides[1] % 4 == 0
+            && previous.strides[2] == 1
+        let vec4Out = vec4Active
         let dynamicValues = dynamic ?? constants.floats
         let template: [(String, any KernelTemplateArg)] = [
             ("T", dtype), ("P", previous.dtype), ("Q", dynamicValues.dtype), ("H", heads),
             ("K", kernel), ("DYN", dynamic != nil), ("TAIL", tailCode),
             ("DIV", bits(divisor)), ("TV", bits(tailValue)), ("CEPS", bits(clipEpsilon)),
             ("INV", bits(1 / Float(wideRow))),
+            ("VEC4X", vec4X), ("VEC4P", vec4P), ("VEC4OUT", vec4Out),
         ]
         // With the stage kernels on, the kernel also writes the carried state
         // (the same rows of `previous ++ products`, copied).
         let writesState = Inkling2StageFusion.active && previous.dtype == dtype
         let key = Key(
             kind: writesState ? 3 : 2, types: [dtype, previous.dtype, dynamicValues.dtype],
-            values: [heads, kernel, b, l, dynamic != nil ? 1 : 0, tailCode, bits(tailValue)])
+            values: [
+                heads, kernel, b, l, dynamic != nil ? 1 : 0, tailCode, bits(tailValue),
+                (vec4X ? 1 : 0) + (vec4P ? 2 : 0) + (vec4Out ? 4 : 0),
+            ])
         let launch = launches.launch(key) {
             let grid = ((rows + 7) / 8 * 256, 1, 1)
             return writesState
@@ -287,11 +311,20 @@ enum Inkling2ProjectionFusion {
             const int64_t base = b * x_strides[0] + t * x_strides[1] + head * 128 + first;
             const uint zero = zeros[0];
             float v[4];
-            for (int i = 0; i < 4; ++i) {
-                const float xv = static_cast<float>(x[base + i]);
-                const float sv = static_cast<float>(
-                    scale[head * scale_strides[0] + (first + i) * scale_strides[1]]);
-                v[i] = xv * sv;
+            if constexpr (VEC4) {
+                const vec<T, 4> xv4 = *(const device vec<T, 4>*)(x + base);
+                const vec<S, 4> sv4 = *(const device vec<S, 4>*)(
+                    scale + head * scale_strides[0] + first * scale_strides[1]);
+                for (int i = 0; i < 4; ++i) {
+                    v[i] = static_cast<float>(xv4[i]) * static_cast<float>(sv4[i]);
+                }
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    const float xv = static_cast<float>(x[base + i]);
+                    const float sv = static_cast<float>(
+                        scale[head * scale_strides[0] + (first + i) * scale_strides[1]]);
+                    v[i] = xv * sv;
+                }
             }
             float total = 0.0f;
             for (int i = 0; i < 4; ++i) {
@@ -302,14 +335,28 @@ enum Inkling2ProjectionFusion {
             const float factor =
                 inkling2_pf_clip_factor(total, as_type<float>(THR), as_type<float>(CEPS));
             const int64_t out = int64_t(token) * (H * 128) + head * 128 + first;
-            for (int i = 0; i < 4; ++i) {
-                T r = static_cast<T>(v[i] * factor);
-                if (TAU != 0) {
-                    const float scaled = static_cast<float>(r)
-                        * tau[(TAU == 1 ? t : token) * tau_strides[0]];
-                    r = static_cast<T>(scaled);
+            if constexpr (VEC4) {
+                vec<T, 4> outv;
+                for (int i = 0; i < 4; ++i) {
+                    T r = static_cast<T>(v[i] * factor);
+                    if (TAU != 0) {
+                        const float scaled = static_cast<float>(r)
+                            * tau[(TAU == 1 ? t : token) * tau_strides[0]];
+                        r = static_cast<T>(scaled);
+                    }
+                    outv[i] = r;
                 }
-                y[out + i] = r;
+                *(device vec<T, 4>*)(y + out) = outv;
+            } else {
+                for (int i = 0; i < 4; ++i) {
+                    T r = static_cast<T>(v[i] * factor);
+                    if (TAU != 0) {
+                        const float scaled = static_cast<float>(r)
+                            * tau[(TAU == 1 ? t : token) * tau_strides[0]];
+                        r = static_cast<T>(scaled);
+                    }
+                    y[out + i] = r;
+                }
             }
             """#,
         header: header, ensureRowContiguous: false)
@@ -376,14 +423,36 @@ enum Inkling2ProjectionFusion {
         source: convolutionSource + #"""
 
             if (t == L - 1) {
-                for (int i = 0; i < 4; ++i) {
-                    const int c = first + i;
-                    for (int r = 0; r < K - 1; ++r) {
-                        const int q = L + r;
-                        const T carried = q < K - 1
-                            ? prev[b * prev_strides[0] + q * prev_strides[1] + c * prev_strides[2]]
-                            : x[b * x_strides[0] + (q - (K - 1)) * x_strides[1] + c];
-                        next[(int64_t(b) * (K - 1) + r) * (H * 128) + c] = carried;
+                for (int r = 0; r < K - 1; ++r) {
+                    const int q = L + r;
+                    vec<T, 4> cv4;
+                    if (q < K - 1) {
+                        if constexpr (VEC4P) {
+                            const vec<P, 4> pv = *(const device vec<P, 4>*)(
+                                prev + b * prev_strides[0] + q * prev_strides[1] + first);
+                            for (int i = 0; i < 4; ++i) { cv4[i] = static_cast<T>(pv[i]); }
+                        } else {
+                            for (int i = 0; i < 4; ++i) {
+                                cv4[i] = prev[b * prev_strides[0] + q * prev_strides[1]
+                                    + (first + i) * prev_strides[2]];
+                            }
+                        }
+                    } else {
+                        const int xi = q - (K - 1);
+                        if constexpr (VEC4X) {
+                            cv4 = *(const device vec<T, 4>*)(
+                                x + b * x_strides[0] + xi * x_strides[1] + first);
+                        } else {
+                            for (int i = 0; i < 4; ++i) {
+                                cv4[i] = x[b * x_strides[0] + xi * x_strides[1] + (first + i)];
+                            }
+                        }
+                    }
+                    const int64_t dst = (int64_t(b) * (K - 1) + r) * (H * 128) + first;
+                    if constexpr (VEC4OUT) {
+                        *(device vec<T, 4>*)(next + dst) = cv4;
+                    } else {
+                        for (int i = 0; i < 4; ++i) { next[dst + i] = cv4[i]; }
                     }
                 }
             }
@@ -404,36 +473,56 @@ enum Inkling2ProjectionFusion {
         const int first = head * 128 + lane * 4;
         const uint zero = zeros[0];
         float v[4];
-        for (int i = 0; i < 4; ++i) {
-            const int c = first + i;
-            float acc = 0.0f;
-            for (int j = 0; j < K; ++j) {
-                // Static tap j reads context row t + j; dynamic lag j row t + K - 1 - j.
-                const int r = DYN ? t + K - 1 - j : t + j;
-                const float window = r < K - 1
-                    ? static_cast<float>(
-                        prev[b * prev_strides[0] + r * prev_strides[1] + c * prev_strides[2]])
-                    : static_cast<float>(
-                        x[b * x_strides[0] + (r - (K - 1)) * x_strides[1] + c]);
-                float tap;
-                if (DYN) {
-                    const float s = taps[j * taps_strides[0] + c * taps_strides[1]];
-                    const float d = static_cast<float>(dyn[b * dyn_strides[0]
-                        + t * dyn_strides[1] + (head * K + j) * dyn_strides[2]]);
-                    tap = s + d;
+        float acc4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < K; ++j) {
+            const int r = DYN ? t + K - 1 - j : t + j;
+            float win4[4];
+            if (r < K - 1) {
+                if constexpr (VEC4P) {
+                    const vec<P, 4> pv = *(const device vec<P, 4>*)(
+                        prev + b * prev_strides[0] + r * prev_strides[1] + first);
+                    for (int i = 0; i < 4; ++i) { win4[i] = static_cast<float>(pv[i]); }
                 } else {
-                    tap = taps[c * taps_strides[0] + j * taps_strides[1]];
+                    for (int i = 0; i < 4; ++i) {
+                        win4[i] = static_cast<float>(prev[
+                            b * prev_strides[0] + r * prev_strides[1]
+                            + (first + i) * prev_strides[2]]);
+                    }
                 }
-                const float term = window * tap;
-                if (j == 0) {
-                    acc = term;
+            } else {
+                const int xi = r - (K - 1);
+                if constexpr (VEC4X) {
+                    const vec<T, 4> xv = *(const device vec<T, 4>*)(
+                        x + b * x_strides[0] + xi * x_strides[1] + first);
+                    for (int i = 0; i < 4; ++i) { win4[i] = static_cast<float>(xv[i]); }
                 } else {
-                    acc = acc + term;
+                    for (int i = 0; i < 4; ++i) {
+                        win4[i] = static_cast<float>(
+                            x[b * x_strides[0] + xi * x_strides[1] + (first + i)]);
+                    }
                 }
             }
-            const float xv = static_cast<float>(x[b * x_strides[0] + t * x_strides[1] + c]);
-            const float sum = acc + xv;
-            const float conv = sum / as_type<float>(DIV);
+            const float dyn_tap = DYN ? static_cast<float>(dyn[
+                b * dyn_strides[0] + t * dyn_strides[1] + (head * K + j) * dyn_strides[2]]) : 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                const int c = first + i;
+                const float tap = DYN
+                    ? (taps[j * taps_strides[0] + c * taps_strides[1]] + dyn_tap)
+                    : taps[c * taps_strides[0] + j * taps_strides[1]];
+                const float term = win4[i] * tap;
+                acc4[i] = (j == 0) ? term : (acc4[i] + term);
+            }
+        }
+        vec<T, 4> cur_xv4;
+        if constexpr (VEC4X) {
+            cur_xv4 = *(const device vec<T, 4>*)(x + b * x_strides[0] + t * x_strides[1] + first);
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                cur_xv4[i] = x[b * x_strides[0] + t * x_strides[1] + (first + i)];
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            const float conv = (acc4[i] + static_cast<float>(cur_xv4[i])) / as_type<float>(DIV);
             v[i] = static_cast<float>(static_cast<T>(conv));
         }
         float total = 0.0f;
@@ -451,8 +540,14 @@ enum Inkling2ProjectionFusion {
             factor = metal::precise::rsqrt(shifted);
         }
         const int64_t out = int64_t(token) * (H * 128) + first;
-        for (int i = 0; i < 4; ++i) {
-            y[out + i] = static_cast<T>(v[i] * factor);
+        if constexpr (VEC4OUT) {
+            vec<T, 4> outv;
+            for (int i = 0; i < 4; ++i) { outv[i] = static_cast<T>(v[i] * factor); }
+            *(device vec<T, 4>*)(y + out) = outv;
+        } else {
+            for (int i = 0; i < 4; ++i) {
+                y[out + i] = static_cast<T>(v[i] * factor);
+            }
         }
         """#
 }

@@ -80,7 +80,8 @@ extension Inkling2AttentionInputs {
     public func column(_ j: Int) -> Inkling2AttentionInputs {
         Inkling2AttentionInputs(
             queries: queries[0..., 0..., j ..< j + 1], keys: keys, values: values,
-            relativeLogits: relativeLogits[0..., 0..., j ..< j + 1],
+            relativeLogits: relativeLogits.ndim == 4
+                ? relativeLogits[0..., 0..., j ..< j + 1] : relativeLogits,
             relativeStates: relativeStates[0..., j ..< j + 1],
             relativeProjection: relativeProjection,
             sinks: sinks[0..., 0..., j ..< j + 1], positions: positions[0..., j ..< j + 1],
@@ -92,7 +93,8 @@ extension Inkling2AttentionInputs {
         func pick(_ x: MLXArray) -> MLXArray { x.dim(0) == 1 ? x : x[i ..< i + 1] }
         return Inkling2AttentionInputs(
             queries: pick(queries), keys: pick(keys), values: pick(values),
-            relativeLogits: pick(relativeLogits), relativeStates: pick(relativeStates),
+            relativeLogits: relativeLogits.ndim == 4 ? pick(relativeLogits) : relativeLogits,
+            relativeStates: pick(relativeStates),
             relativeProjection: relativeProjection, sinks: pick(sinks),
             positions: pick(positions), window: window, scale: scale, isPrefill: isPrefill)
     }
@@ -101,6 +103,9 @@ extension Inkling2AttentionInputs {
 /// One CBv2 step: positions from the slot caches' host offsets, conv states
 /// gathered from and staged into the rows' recurrent transactions.
 final class Inkling2EngineStepState: Inkling2StepState {
+    var needsRelativeLogits: Bool {
+        !(core is Inkling2KernelAttentionCore) || !Inkling2Kernels.lazyRelLogitsActive
+    }
     let positions: MLXArray
     let caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
