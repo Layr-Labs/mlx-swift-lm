@@ -501,6 +501,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
                 keys: keys, values: values,
@@ -715,6 +716,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             "PagedLayerCache: KV-shared layer \(layerIndex) owns no storage")
         precondition(
             pagedRows.count == keys.dim(0), "PagedLayerCache: K/V batch does not match rows")
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
         var views: [(keys: MLXArray, values: MLXArray)] = []
         views.reserveCapacity(pagedRows.count)
         let length = keys.dim(2)
@@ -767,6 +769,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         queries: MLXArray, scale: Float, sinks: MLXArray?
     ) -> MLXArray {
         guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries])
         if kind.headDim != kind.valueHeadDim {
             // A shared storage group proves geometry, not model-layer ownership.
             // Refuse the wrong producer before gathering or borrowing chunk views.
@@ -2203,6 +2206,7 @@ extension PagedLayerCache {
                 keys: keys, values: values, group: groupKey, rank: 4, batch: pagedRows.count,
                 layerIndex: layerIndex)
         else { return nil }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
         guard kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
             !pagedRows.isEmpty, groupKey.quantization == nil, !groupKey.isAsymmetric,
             boundSpanContext == nil
