@@ -350,6 +350,38 @@ struct ToolCallParserIntegrationTests {
         #expect(tc.function.arguments["location"] == .string("Tokyo"))
     }
 
+    @Test(arguments: ["oneOf", "anyOf", "allOf"])
+    func qwenXMLReadsFieldsDeclaredInRootBranches(keyword: String) throws {
+        typealias Schema = [String: any Sendable]
+        let numeric: Schema = [
+            "type": "object", "properties": ["id": ["type": "integer"]],
+            "additionalProperties": false,
+        ]
+        let text: Schema = [
+            "type": "object", "properties": ["reference": ["type": "string"]],
+            "additionalProperties": false,
+        ]
+        func parse(_ branches: [Schema]) throws -> MLXLMCommon.JSONValue? {
+            let parameters: Schema = [keyword: branches, "properties": [:] as Schema]
+            let tools: [Schema] = [
+                [
+                    "type": "function",
+                    "function": ["name": "lookup", "parameters": parameters] as Schema,
+                ]
+            ]
+            let handler = BatchedToolStreamHandler(format: .qwen35, tools: tools)
+            let frame =
+                "<tool_call><function=lookup><parameter=id>23</parameter></function></tool_call>"
+            for character in frame { _ = handler.processChunk(String(character)) }
+            return try #require(handler.finish().first).function.arguments["id"]
+        }
+        #expect(try parse(keyword == "allOf" ? [numeric] : [numeric, text]) == .int(23))
+        #expect(try parse([numeric, ["type": "object"]]) == .string("23"))
+        #expect(
+            try parse([numeric, ["type": "object", "properties": ["id": ["type": "string"]]]])
+                == .string("23"))
+    }
+
     /// Regression for the lost-call failure mode: with the pure XML parser,
     /// a Hermes-JSON payload inside <tool_call> returned nil from parse()
     /// and the whole call fell through as plain text on the serving path.

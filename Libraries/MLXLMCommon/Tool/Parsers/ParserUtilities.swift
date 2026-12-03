@@ -198,6 +198,35 @@ func convertValueWithTypes(_ value: String, types: [String]) -> any Sendable {
     ToolArgumentNormalization.normalize(.string(value), schema: ["type": types]).sendableValue
 }
 
+/// For XML, a field can belong to one branch of a root object union. Read it
+/// with that declaration only when every other branch forbids the field.
+private func xmlParameterSchema(_ key: String, in root: [String: any Sendable]) -> [String:
+    any Sendable]?
+{
+    typealias Schema = [String: any Sendable]
+    let properties = root["properties"] as? Schema
+    if let direct = properties?[key] { return direct as? Schema }
+    guard root["anyOf"] != nil || root["oneOf"] != nil || root["allOf"] != nil else { return nil }
+    let choices = ["anyOf", "oneOf", "allOf"].filter { root[$0] != nil }
+    guard choices.count == 1, let keyword = choices.first,
+        let branches = root[keyword] as? [Schema], branches.count <= 32,
+        keyword != "allOf" || branches.count == 1
+    else { return nil }
+    var match: Schema?
+    for branch in branches {
+        guard branch["type"] as? String == "object" else { return nil }
+        if let field = (branch["properties"] as? Schema)?[key] {
+            guard match == nil, let schema = field as? Schema else { return nil }
+            match = schema
+        } else if branch["additionalProperties"] as? Bool != false
+            || branch["patternProperties"] != nil
+        {
+            return nil
+        }
+    }
+    return match
+}
+
 /// Read a textual parameter using its declared schema; unknown or ambiguous
 /// schemas preserve the original text. Validation is a separate boundary.
 /// `resolvingReferences` reads a local `$ref` as the schema it names in the
@@ -210,11 +239,15 @@ func convertParameterValue(
     resolvingReferences: Bool = false, readsLiterals: Bool = true
 ) -> any Sendable {
     guard let tools,
-        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools),
-        let properties = parameters["properties"] as? [String: any Sendable]
+        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools)
     else { return value }
+    let properties = parameters["properties"] as? [String: any Sendable]
+    let field =
+        resolvingReferences
+        ? xmlParameterSchema(paramName, in: parameters)
+        : properties?[paramName] as? [String: any Sendable]
     return ToolArgumentNormalization.normalize(
-        .string(value), schema: properties[paramName] as? [String: any Sendable],
+        .string(value), schema: field,
         root: resolvingReferences ? parameters : nil,
         literals: !readsLiterals ? .never : resolvingReferences ? .preferred : .whenTextRejected
     ).sendableValue
@@ -227,11 +260,10 @@ func parameterKeepsText(
     paramName: String, funcName: String, tools: [[String: any Sendable]]?
 ) -> Bool {
     guard let tools,
-        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools),
-        let properties = parameters["properties"] as? [String: any Sendable]
+        let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: tools)
     else { return true }
     return ToolArgumentNormalization.keepsText(
-        schema: properties[paramName] as? [String: any Sendable], root: parameters)
+        schema: xmlParameterSchema(paramName, in: parameters), root: parameters)
 }
 
 // MARK: - String Utilities
