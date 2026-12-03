@@ -262,7 +262,8 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
     /// with and without coupled proposals: decode-only submission gives the
     /// tokens of whole-graph submission for the same seed. Two whole-graph runs
     /// are compared first; if sampled rows do not repeat across engines at
-    /// all, there is nothing to compare.
+    /// all, there is nothing to compare, and the test records a known issue
+    /// instead of passing silently.
     @Test(arguments: [false, true])
     func sampledMTPTokensDoNotDependOnDecodeOnlySubmission(coupledProposals: Bool)
         async throws
@@ -286,9 +287,9 @@ struct CBv2LayerSubmissionDecodeOnlyTests {
             coupledProposals: coupledProposals)
         #expect(reference.rounds > 0, "coupled \(coupledProposals): no MTP round ran")
         guard repeated.tokens == reference.tokens else {
-            print(
-                "CBV2-LAYER-SUBMIT-DECODE-ONLY sampled, coupled \(coupledProposals):"
-                    + " whole-graph runs differ across engines; nothing to compare")
+            withKnownIssue("sampled rows did not repeat across engines; nothing to compare") {
+                Issue.record("coupled \(coupledProposals): whole-graph runs differ across engines")
+            }
             return
         }
         for stride in [1, 2] {

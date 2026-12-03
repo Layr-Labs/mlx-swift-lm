@@ -1,6 +1,7 @@
 ### CBv2 early layer submission (opt-in)
 
-- A step that does not chain (an MTP round, or a step with prompt work) can
+- A step that does not chain (an MTP round or an unchained decode step; a
+  step with prompt work only when `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`) can
   submit its graph at every N-th attention layer while the engine builds it,
   so the GPU starts on the first layers instead of waiting for the whole
   graph. The stride is per engine (`CBv2EngineLoopConfig.layerSubmissionStride`);

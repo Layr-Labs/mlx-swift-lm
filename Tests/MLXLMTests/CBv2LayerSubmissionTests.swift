@@ -615,7 +615,9 @@ struct CBv2LayerSubmissionPlainFamilyTests {
         try await expectStrideInvariant("gpt-oss contiguous") { stride in
             try await run(
                 model, kinds: kinds,
-                caches: kinds.enumerated().map { CBv2LayerCache(layerIndex: $0.offset, kind: $0.element) },
+                caches: kinds.enumerated().map {
+                    CBv2LayerCache(layerIndex: $0.offset, kind: $0.element)
+                },
                 kvDType: nil, concurrent: true, stride: stride)
         }
     }

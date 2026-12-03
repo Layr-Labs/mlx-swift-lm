@@ -152,8 +152,9 @@ extension EngineLoopV2 {
         guard nativeShutdownState == nil, attentionMetadata == nil, attentionPacket == nil,
             pool?.usesStepOwnedAttention != true, pool?.nativeModelBinding == nil
         else { return try body() }
-        guard config.layerSubmissionIncludesPrefill ?? CBv2LayerSubmission.configuredIncludesPrefill
-            || !promptWork()
+        guard
+            config.layerSubmissionIncludesPrefill ?? CBv2LayerSubmission.configuredIncludesPrefill
+                || !promptWork()
         else {
             layerSubmissionPromptStepsKept += 1
             return try body()
