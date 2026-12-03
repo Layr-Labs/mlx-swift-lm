@@ -1222,6 +1222,20 @@ final class CBv2MTPRoundDriver {
         metricsLock.unlock()
     }
 
+    /// One multi-row verify step whose rows committed different widths.
+    func recordRowWidthSplitStep() {
+        metricsLock.lock()
+        metrics.rowWidthSplitSteps += 1
+        metricsLock.unlock()
+    }
+
+    /// One cohort draft step built by the drafter's `draftRowsStep`.
+    func recordBatchedDraftStep() {
+        metricsLock.lock()
+        metrics.batchedDraftSteps += 1
+        metricsLock.unlock()
+    }
+
     func recordEarlyDraftSubmission() {
         metricsLock.lock()
         metrics.earlyDraftSubmissions += 1

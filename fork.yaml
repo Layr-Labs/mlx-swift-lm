@@ -638,9 +638,14 @@ def:
             dispatches (`Qwen35DecodeCommandBuffers`, as GPT-OSS, Nemotron and Gemma 4 do); prefill chunks, MTP
             rounds and the Prism Hadamard text pack keep MLX's defaults, and
             `DARKBLOOM_QWEN35_DECODE_COMMAND_BUFFERS=0` restores them for decode. Outputs keep their bits.
+            Opt-in decode cohorts (`Qwen35InlineMTPAssistant.speculativeBatchLimit`,
+            `DARKBLOOM_QWEN_MTP_MAX_BATCH`, 1 by default): up to eight decode rows draft on their own
+            histories, one `[B, 1 + k]` verification scores every row, and each row commits its own
+            accepted prefix.
           globs:
             - "Libraries/MLXLLM/Models/Qwen35*.swift"
             - "changelog.d/qwen35-decode-command-buffers.md"
+            - "changelog.d/qwen35-mtp-decode-cohorts.md"
             - "Libraries/MLXLLM/Models/Qwen3Next.swift"
             - "Libraries/MLXLMCommon/GatedDelta.swift"
             - "Libraries/MLXLLM/Models/GatedDeltaConvolution.swift"
