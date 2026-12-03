@@ -362,7 +362,8 @@ def:
         argument JSON that the complete-frame parse must agree with when the frame closes. A Qwen 3.5
         XML parameter streams as text only when the complete parse keeps all of its text
         (`ToolArgumentNormalization.keepsText`), and Qwen XML values read a local `$ref` as the schema it
-        names, or by the `type` beside an unresolved one.
+        names, or by the `type` beside an unresolved one. A plain object declaring integer-valued
+        `additionalProperties` types an unlisted XML argument at parameter close.
         `ToolCallPolicy.returnsFailedCallsAsText` defaults to true (David, 2026-10-23): the fork's frame state
         machine returns a failed frame as visible text, as on fork main before the upstream merge. Upstream's
         recovery state machine (rejection events) needs an explicit false; upstream's tool tests and the
@@ -379,6 +380,8 @@ def:
       globs:
         - "changelog.d/glm5-tool-grammar-only.md"
         - "changelog.d/qwen35-stream-schema-reading.md"
+        - "changelog.d/xml-integer-map-arguments.md"
+        - "Tests/MLXLMTests/Unit/Tool/QwenXMLAdditionalIntegerTests.swift"
         - "changelog.d/tool-argument-exact-numbers-untyped-containers.md"
         - "Libraries/MLXLMCommon/Tool/**"
         - "Libraries/MLXFoundationModels/ToolCalling/AllowedToolOutputRouter.swift"
@@ -489,11 +492,28 @@ def:
             assignments) take the same trace outside scoped batch-decode frames
             (`DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD_SORTED=0` keeps them eager); outputs keep their bits.
             Two-draft verification rows of three tokens below 64 assignments take the trace too.
+            With DARKBLOOM_GEMMA4_FUSED_NORMS=1, decode-shaped forwards run each layer's norm chains around the
+            feed-forward as two kernels (`Gemma4FusedNorms`): post-attention norm, residual add and the
+            sum's three norms; then the branch post-norms, their sum, the shared post-norm, residual add,
+            layer scalar and the next layer's input norm. Each value is the unfused ops' expression, so
+            outputs keep their bits (`Gemma4FusedNormsTests`). The compiler that built MLX's metallib
+            decides how a norm's mean rounds, so the kernels run only where `RMSNormMeanForm` has measured
+            the form that matches MLX's prebuilt norm for the row width, on GPU family 17 (M5), and once
+            they have written the unfused ops' bytes on the rows that separate the forms (a Metal error or
+            a difference keeps the unfused ops and logs once). `DARKBLOOM_GEMMA4_FUSED_NORMS=0` is the rollback.
+            The same decode-shaped forwards run each paged attention layer's q/k/v norms and RoPE as one
+            kernel, and the expert routing after the router's projection (MLX's stable-sort top k,
+            softmax and per-expert scale) as one kernel per row, where `RoPEForm` and `SoftmaxForm` have
+            measured how MLX's prebuilt rope and softmax round; outputs keep their bits. The approximate-GELU
+            products run as one kernel (`ExactGeGLU`, checked against `compiledGeGLU` on every bf16/f16 gate
+            value), and the feed-forward tail forms the experts' weighted sum as `weightedExpertSum` does.
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
             - "changelog.d/gemma4-lattice-decode.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
+            - "changelog.d/exact-fused-norms.md"
+            - "changelog.d/exact-fused-attention-prologue.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
             - "Tests/MLXLMTests/Integration/Gemma/**"
             - "docs/benchmarks/gemma4-lossless-dispatch-2026-10-25/README.md"
