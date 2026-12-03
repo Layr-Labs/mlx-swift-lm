@@ -239,4 +239,41 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
             tight.firstTokenWorkProjection(for: waiting.id),
             .unbounded(reason: .prefixGeometryBlocked))
     }
+
+    /// Reconciled grid contract: `prefillChunkAlignment` disables the
+    /// finishing-prompt partial-cap lane and suppresses `fixedPrefillChunkGrid`
+    /// so the two grid modes cannot collide or overshoot the step budget.
+    func testAlignmentSuppressesFixedGridAndFinishingPromptLane() throws {
+        var config = CBv2SchedulerConfig(
+            maxConcurrentRequests: 6, maxBatchedTokensPerStep: 256,
+            prefillChunkSize: 128, maxConcurrentPartialPrefills: 1, maxWaiting: 16)
+        config.finishingPromptsPassPartialCap = true
+
+        let aligned = SchedulerV2(config: config)
+        XCTAssertTrue(aligned.finishingPromptsMayPassPartialCap)
+        aligned.prefillChunkAlignment = 256
+        aligned.fixedPrefillChunkGrid = 128
+        XCTAssertFalse(aligned.finishingPromptsMayPassPartialCap)
+
+        let decode = try decodingRow(aligned)
+        let prompt = try enqueue(aligned, length: 600)
+        var promptCuts = [Int]()
+        for _ in 0 ..< 16 {
+            guard let rec = aligned.record(for: prompt.id),
+                rec.numComputedTokens < rec.request.promptTokens.count
+            else { break }
+            let plan = aligned.plan()
+            let total = plan.assignments.reduce(0) { $0 + $1.numTokens }
+            XCTAssertLessThanOrEqual(total, 256, "fixedPrefillChunkGrid must not overshoot budget")
+            let n = tokens(plan, prompt.id)
+            if n > 0 { promptCuts.append(n) }
+            CBv2SchedSim.confirm(aligned, plan: plan)
+        }
+        XCTAssertEqual(promptCuts, [256, 256, 88])
+        XCTAssertGreaterThan(aligned.record(for: decode.id)?.generatedTokenCount ?? 0, 1)
+
+        let fixedOnly = SchedulerV2(config: config)
+        fixedOnly.fixedPrefillChunkGrid = 128
+        XCTAssertFalse(fixedOnly.finishingPromptsMayPassPartialCap)
+    }
 }
