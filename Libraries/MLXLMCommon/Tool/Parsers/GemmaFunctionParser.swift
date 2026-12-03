@@ -111,7 +111,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         self.escapeMarker = nil
         self.strict = strict
         self.grammarOnly = grammarOnly
-        self.scanner = StructuredTextScanner(quotes: ["\""])
+        self.scanner = StructuredTextScanner(quotes: ["\""], escapeMarkers: quoteMarkers)
     }
 
     /// A parser for one Gemma dialect with explicit tags and escape marker.
@@ -163,6 +163,23 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         else { return nil }
 
         return ToolCall(function: .init(name: funcName, arguments: arguments))
+    }
+
+    /// A token limit may omit the closing tag, but cannot supply a missing argument brace.
+    func popCallAtLimit(_ frame: inout Substring, tools: [[String: any Sendable]]?) -> ToolCall? {
+        guard let start = acceptedStartTags.first(where: { frame.hasPrefix($0) }),
+            let open = frame.firstIndex(of: "{"),
+            !frame.dropFirst(start.count).prefix(upTo: open).contains("<"),
+            let close = scanner.endOfToolObject(in: frame, openedAt: open),
+            let call = parse(content: String(frame[...close]), tools: tools)
+        else { return nil }
+        frame = frame[frame.index(after: close)...].drop(while: \.isWhitespace)
+        // The close is one special token on the catalog model. A text stream
+        // may also stop partway through that tag after a whole argument body.
+        if acceptedEndTags.contains(where: { $0.hasPrefix(frame) }) {
+            frame = frame[frame.endIndex...]
+        }
+        return call
     }
 
     /// Shared with the incremental streamer so an exposed name is exactly the

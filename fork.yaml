@@ -381,6 +381,7 @@ def:
         - "changelog.d/glm5-tool-grammar-only.md"
         - "changelog.d/qwen35-stream-schema-reading.md"
         - "changelog.d/xml-integer-map-arguments.md"
+        - "changelog.d/gemma-tool-frame-at-limit.md"
         - "Tests/MLXLMTests/Unit/Tool/QwenXMLAdditionalIntegerTests.swift"
         - "changelog.d/tool-argument-exact-numbers-untyped-containers.md"
         - "Libraries/MLXLMCommon/Tool/**"

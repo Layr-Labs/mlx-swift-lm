@@ -269,7 +269,9 @@ public struct MLXOpenAIService: Sendable {
                             )
                             // A call cut off by the token limit keeps the
                             // engine's reason ("length"), as in OpenAI streams.
-                            if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty {
+                            if finishReason != "tool_calls" || !openStreamedToolCalls.isEmpty
+                                || info.truncatedToolCall
+                            {
                                 finishReason = info.stopReason
                             }
                         }
@@ -514,7 +516,7 @@ public struct MLXOpenAIService: Sendable {
                     completionTokens: info.completionTokens,
                     cachedPromptTokens: info.cachedPromptTokens
                 )
-                if output.finishReason != "tool_calls" {
+                if output.finishReason != "tool_calls" || info.truncatedToolCall {
                     output.finishReason = info.stopReason
                 }
             }
@@ -593,7 +595,7 @@ public struct MLXOpenAIService: Sendable {
         }
 
         let incomplete =
-            output.toolCalls.isEmpty && ["length", "content_filter"].contains(output.finishReason)
+            ["length", "content_filter"].contains(output.finishReason)
         var response = OpenAIResponse(
             id: idProvider("resp"),
             status: incomplete ? .incomplete : .completed,

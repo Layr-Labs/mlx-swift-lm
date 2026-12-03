@@ -9,6 +9,55 @@ import Testing
 struct GemmaNestedToolMemberTests {
     typealias Schema = [String: any Sendable]
 
+    @Test func budgetedFramesRequireTheirOuterBrace() throws {
+        let first = "<|tool_call>call:record{x:1}"
+        for suffix in ["", "<tool_cal", "<|tool_call>call:record{x:[{a:2}]}"] {
+            let handler = BatchedToolStreamHandler(format: .gemma, tools: nil)
+            _ = handler.processChunk(first + suffix)
+            let segments = try #require(handler.finishGemmaFrameAtLimit())
+            #expect(segments.isEmpty)
+            let calls = handler.finish()
+            #expect(calls.first?.function.arguments == ["x": .int(1)])
+            #expect(calls.count == (suffix.hasPrefix("<|tool_call>") ? 2 : 1))
+            #expect(handler.takeResidualText() == nil)
+        }
+        for tail in ["x:[{a:2}", "x:[1}}", #"x:"}"#, #"x:<|"|>} "#, "x:<escape>}"] {
+            let handler = BatchedToolStreamHandler(format: .gemma, tools: nil)
+            _ = handler.processChunk(first + "<|tool_call>call:record{" + tail)
+            let segments = try #require(handler.finishGemmaFrameAtLimit())
+            #expect(
+                segments.contains {
+                    if case .callFailed(.unterminated) = $0 { true } else { false }
+                })
+            #expect(handler.finish().map(\.function.arguments) == [["x": .int(1)]])
+            #expect(handler.takeResidualText() == nil)
+        }
+    }
+
+    @Test(arguments: [ToolCallFormat.gemma, .gemma4])
+    func explicitAndInferredDialectsSuppressAnOpenFrame(format: ToolCallFormat) throws {
+        let first = "<|tool_call>call:record{x:1}<tool_call|>"
+        let control = BatchedToolStreamHandler(format: format, tools: nil)
+        _ = control.processChunk(first)
+        let expected = control.finish()
+        #expect(expected.count == 1)
+        let handler = BatchedToolStreamHandler(format: format, tools: nil)
+        _ = handler.processChunk(first + "<|tool_call>call:record{x:")
+        let segments = try #require(handler.finishGemmaFrameAtLimit())
+        #expect(
+            segments.contains { if case .callFailed(.unterminated) = $0 { true } else { false } })
+        #expect(handler.finish().map(\.function) == expected.map(\.function))
+        #expect(handler.takeResidualText() == nil)
+    }
+
+    @Test func ordinaryAutoTextStillFlushesAtTheLimit() {
+        let handler = BatchedToolStreamHandler(format: .gemma, tools: nil)
+        let text = handler.processChunk("value <") ?? ""
+        #expect(handler.finishGemmaFrameAtLimit() == nil)
+        #expect(handler.finish().isEmpty)
+        #expect(text + (handler.takeResidualText() ?? "") == "value <")
+    }
+
     @Test(arguments: ["anyOf", "oneOf"], [false, true])
     func nullableContainerCarriesNestedKeyDeclarations(keyword: String, strict: Bool) throws {
         let key = "notifications, enabled"
