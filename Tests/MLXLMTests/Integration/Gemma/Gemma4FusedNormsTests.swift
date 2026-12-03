@@ -33,7 +33,7 @@ struct Gemma4FusedNormsTests {
     @Test func cpuDecodeKeepsReferenceLogits() throws {
         try Device.withDefaultDevice(.cpu) {
             let model = Gemma4TextModel(try configuration(moe: true, layers: 2))
-            try randomize(model, seed: 17_001)
+            try randomize(model, seed: 17_001, dtype: .float32)
             #expect(!Gemma4FusedNorms.supports(width: 128, dtype: .bfloat16))
             func decode(_ enable: Bool) -> Data {
                 Gemma4FusedNorms.$enabledOverride.withValue(enable) {
@@ -235,7 +235,7 @@ struct Gemma4FusedNormsTests {
     }
 
     /// Random bf16 weights, norm weights near one, a layer scalar below one.
-    private func randomize(_ module: Module, seed: UInt64) throws {
+    private func randomize(_ module: Module, seed: UInt64, dtype: DType = .bfloat16) throws {
         var weights = [String: MLXArray]()
         for (index, (name, parameter)) in module.parameters().flattened().sorted(by: {
             $0.0 < $1.0
@@ -244,9 +244,9 @@ struct Gemma4FusedNormsTests {
             if parameter.ndim < 2 {
                 let base: Float = name.hasSuffix("layer_scalar") ? 0.5 : 1
                 weights[name] = (MLXRandom.normal(parameter.shape, key: key) / 8 + base)
-                    .asType(.bfloat16)
+                    .asType(dtype)
             } else {
-                weights[name] = (MLXRandom.normal(parameter.shape, key: key) / 16).asType(.bfloat16)
+                weights[name] = (MLXRandom.normal(parameter.shape, key: key) / 16).asType(dtype)
             }
         }
         try module.update(parameters: .unflattened(weights), verify: .all)
