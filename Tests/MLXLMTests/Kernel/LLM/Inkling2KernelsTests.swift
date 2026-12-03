@@ -851,6 +851,80 @@ extension KernelTests {
             let cos = Self.cosine(ours, plain)
             print("INKLING2_KERNELS module \(format) kernel vs plain cosine \(cos)")
             #expect(cos >= 0.9999)
+
+            // Verify fused `selectAndPlan` produces bit-exact MoE outputs vs separate `select` + `plan`.
+            let fusedMoe = Inkling2RowExact.$active.withValue(true) {
+                Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(true) { moe(x) }
+                }
+            }
+            let unfusedMoe = Inkling2RowExact.$active.withValue(true) {
+                Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(false) { moe(x) }
+                }
+            }
+            eval(fusedMoe, unfusedMoe)
+            #expect(Self.bitsEqual(fusedMoe, unfusedMoe))
+        }
+
+        /// Fused `selectAndPlan` produces the exact `indices`, `weights`,
+        /// `selection`, `items` and `order` bits of separate `select` +
+        /// `planRouting` across multi-row shapes, non-32-multiple experts,
+        /// single-wave vs multi-wave row loops, and tie/saturation edges.
+        @Test func selectAndPlanMatchesSelectAndPlanBitForBit() throws {
+            for (experts, topK) in [(8, 2), (40, 4), (128, 8), (256, 8)] {
+                let router = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                SyntheticModel.randomize(router, seed: UInt64(experts * 31 + topK))
+                eval(router)
+
+                for rows in [2, 3, 8, 9, 16, 33] {
+                    var logits = MLXRandom.normal(
+                        [rows, experts], key: MLXRandom.key(UInt64(rows * 100 + experts)))
+                    // Inject ties and saturated logits on edge rows.
+                    logits[0, 0 ..< min(experts, 6)] = MLXArray(
+                        [Float](
+                            repeating: 0.25, count: min(experts, 6)))
+                    logits[1, 0] = MLXArray(Float(100.0))
+                    if experts > 1 { logits[1, 1] = MLXArray(Float(-100.0)) }
+                    if experts > 2 { logits[1, 2] = MLXArray(Float(-0.0)) }
+                    eval(logits)
+
+                    let (refIdx, refWts, refSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let pairs = rows * topK
+                    let slots = min(experts, pairs) + pairs / 64
+                    let refPlan = Inkling2Kernels.planRouting(
+                        refIdx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    let fused = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)
+                        }
+                    }
+                    #expect(fused != nil, "experts=\(experts) rows=\(rows)")
+                    guard let fused else { continue }
+                    eval(refIdx, refWts, refSel, refPlan[0], refPlan[1])
+                    eval(
+                        fused.indices, fused.weights, fused.selection, fused.plan[0], fused.plan[1])
+
+                    #expect(
+                        Self.bitsEqual(fused.indices, refIdx),
+                        "indices mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.weights, refWts),
+                        "weights mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.selection, refSel),
+                        "selection mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.plan[0], refPlan[0]),
+                        "items mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.plan[1], refPlan[1]),
+                        "order mismatch experts=\(experts) rows=\(rows)")
+                }
+            }
         }
     }
 }

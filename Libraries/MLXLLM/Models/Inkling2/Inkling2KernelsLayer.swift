@@ -2079,6 +2079,7 @@ extension Inkling2Kernels {
                     [Segment(input: 0, weight: halfCopies.copy(router.weight))], k: h,
                     dtype: dtype, outType: .float32)
             } : nil
+        var routingPlan: [MLXArray]? = nil
         if routerOnLoad == nil, rows == 1, let fused = routerSelectOneRow(router, mlpInput) {
             (indices, routeWeights, selection) = fused
         } else {
@@ -2088,7 +2089,17 @@ extension Inkling2Kernels {
                         [mlpInput], [Segment(input: 0, weight: halfCopies.copy(router.weight))],
                         outType: .float32)
             else { preconditionFailure("Inkling2 fused layer: router not covered") }
-            (indices, routeWeights, selection) = select(router, logits: logits)
+            if usesExpertPlan(
+                rows: rows, topK: router.topK, hidden: h, dtype: dtype, gateUp: gateUp,
+                down: downBank),
+                let fused = selectAndPlan(router, logits: logits)
+            {
+                (indices, routeWeights, selection, routingPlan) = (
+                    fused.indices, fused.weights, fused.selection, fused.plan
+                )
+            } else {
+                (indices, routeWeights, selection) = select(router, logits: logits)
+            }
         }
         Inkling2Diagnostics.routerIndices?(indices)
         Inkling2Diagnostics.routerSelection?(selection)
@@ -2096,7 +2107,8 @@ extension Inkling2Kernels {
         guard
             let expertOutputs = expertsUpDown(
                 mlpInput, indices: indices, gateUp: gateUp, down: downBank,
-                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
+                gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap,
+                routingPlan: routingPlan)
         else { preconditionFailure("Inkling2 fused layer: experts not covered") }
 
         // 7. Combine, post-MLP conv, residual.
