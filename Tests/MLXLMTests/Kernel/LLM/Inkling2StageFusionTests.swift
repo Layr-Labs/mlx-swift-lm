@@ -293,5 +293,225 @@ extension KernelTests {
                 }
             }
         }
+
+        /// Fused prefill `convolveAndMix` matches `Inkling2StageFusion.convolution`
+        /// followed by `Inkling2ResidualMix.mix` bit-for-bit on `mlpIn`, `residual`,
+        /// and carried `.postAttention` state across boundary flags, block counts,
+        /// widths (`128`, `2304`), and sequence lengths; plus full-model parity.
+        @Test func postAttentionConvolveAndMixIsBitExact() throws {
+            for h in [128, 2304] {
+                let conv = try Self.module(channels: h, dtype: .bfloat16, seed: UInt64(h + 11))
+                let query = MLXRandom.normal([h], key: MLXRandom.key(UInt64(h + 12)))
+                eval(conv, query)
+
+                for blockCount in [0, 1, 4] {
+                    for boundary in [false, true] {
+                        for (b, l) in [(1, 1), (1, 17), (2, 13)] {
+                            if h == 2304 && (blockCount == 1 || l == 17) { continue }
+                            let seed = UInt64(
+                                h * 1000 + blockCount * 100 + l * 10 + (boundary ? 1 : 0))
+                            let attended = Self.values(
+                                b, l, h, dtype: .bfloat16, layout: 1, sigma: 1.1, seed: seed)
+                            let hidden = Self.values(
+                                b, l, h, dtype: .bfloat16, layout: 0, sigma: 1.3, seed: seed + 1)
+                            let prev = Self.values(
+                                b, 3, h, dtype: .bfloat16, layout: 2, sigma: 0.8, seed: seed + 2)
+                            let blocks = (0 ..< blockCount).map { i in
+                                Self.values(
+                                    b, l, h, dtype: .bfloat16, layout: 0, sigma: 1.0,
+                                    seed: seed + 10 + UInt64(i))
+                            }
+                            eval([attended, hidden, prev] + blocks)
+
+                            let stRef = ConvState()
+                            stRef.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                            let stFused = ConvState()
+                            stFused.states[Inkling2ConvKind.postAttention.rawValue] = prev
+
+                            let stage = try #require(
+                                Self.fused(true) {
+                                    Inkling2StageFusion.convolution(
+                                        conv, attended, tail: boundary ? .widened : .added(hidden),
+                                        slot: 0, kind: .postAttention, state: stRef)
+                                })
+                            let refMix = Inkling2ResidualMix.$override.withValue(true) {
+                                Inkling2ResidualMix.mix(
+                                    queries: query, states: blocks + [stage.output])
+                            }[.ellipsis, 0, 0...]
+
+                            let fused = try #require(
+                                Inkling2RowExact.$active.withValue(false) {
+                                    Self.fused(true) {
+                                        Inkling2ResidualMix.$override.withValue(true) {
+                                            Inkling2ResidualMix.$postAttentionMixOverride.withValue(
+                                                true
+                                            ) {
+                                                Inkling2ResidualMix.convolveAndMix(
+                                                    conv, attended, hidden: hidden,
+                                                    isBlockBoundary: boundary, blocks: blocks,
+                                                    query: query, slot: 0, kind: .postAttention,
+                                                    state: stFused)
+                                            }
+                                        }
+                                    }
+                                })
+                            eval(
+                                refMix, stage.output, stage.next, fused.mlpIn, fused.residual,
+                                stFused.states[Inkling2ConvKind.postAttention.rawValue]!)
+
+                            #expect(
+                                Self.bitsEqual(fused.residual, stage.output),
+                                "residual h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                            #expect(
+                                Self.bitsEqual(fused.mlpIn, refMix),
+                                "mlpIn h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                            #expect(
+                                Self.bitsEqual(
+                                    stFused.states[Inkling2ConvKind.postAttention.rawValue]!,
+                                    stage.next),
+                                "next h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                        }
+                    }
+                }
+            }
+
+            // Full model prefill parity with `postAttentionMixOverride` on vs off.
+            let model = try Inkling2ModelTests.makeModel(seed: 71)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try model.prepare()
+            let tokens = Inkling2ModelTests.tokens(9, count: 61)
+            let on = Inkling2RowExact.$active.withValue(false) {
+                Self.fused(true) {
+                    Inkling2ResidualMix.$postAttentionMixOverride.withValue(true) {
+                        model.forwardNoCache(tokens).logits
+                    }
+                }
+            }
+            let off = Inkling2RowExact.$active.withValue(false) {
+                Self.fused(true) {
+                    Inkling2ResidualMix.$postAttentionMixOverride.withValue(false) {
+                        model.forwardNoCache(tokens).logits
+                    }
+                }
+            }
+            eval(on, off)
+            #expect(Self.bitsEqual(on, off))
+        }
+
+        /// `INKLING2_STAGE_BENCH=1`: A/B latency of fused `convolveAndMix` vs
+        /// unfused `Inkling2StageFusion.convolution` + `Inkling2ResidualMix.mix`
+        /// at real Inkling-2-Mini shapes (`H=2304`, `S=5`, `K=4`).
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["INKLING2_STAGE_BENCH"] == "1"))
+        func benchPostAttentionConvolveAndMix() throws {
+            let (h, kernel, blockCount) = (2304, 4, 4)
+            let conv = try Self.module(channels: h, dtype: .bfloat16, seed: 81)
+            let query = MLXRandom.normal([h], key: MLXRandom.key(82))
+            eval(conv, query)
+
+            for l in [64, 512, 2048] {
+                let seed = UInt64(3000 + l)
+                let attended = Self.values(
+                    1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.1, seed: seed)
+                let hidden = Self.values(
+                    1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.3, seed: seed + 1)
+                let prev = Self.values(
+                    1, kernel - 1, h, dtype: .bfloat16, layout: 0, sigma: 0.8, seed: seed + 2)
+                let blocks = (0 ..< blockCount).map { i in
+                    Self.values(
+                        1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.0,
+                        seed: seed + 10 + UInt64(i))
+                }
+                eval([attended, hidden, prev] + blocks)
+
+                func runFused() -> [MLXArray] {
+                    let st = ConvState()
+                    st.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                    let r = Inkling2RowExact.$active.withValue(false) {
+                        Self.fused(true) {
+                            Inkling2ResidualMix.$override.withValue(true) {
+                                Inkling2ResidualMix.$postAttentionMixOverride.withValue(true) {
+                                    Inkling2ResidualMix.convolveAndMix(
+                                        conv, attended, hidden: hidden, isBlockBoundary: false,
+                                        blocks: blocks, query: query, slot: 0,
+                                        kind: .postAttention, state: st)!
+                                }
+                            }
+                        }
+                    }
+                    return [
+                        r.mlpIn, r.residual, st.states[Inkling2ConvKind.postAttention.rawValue]!,
+                    ]
+                }
+
+                func runUnfused() -> [MLXArray] {
+                    let st = ConvState()
+                    st.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                    let stage = Self.fused(true) {
+                        Inkling2StageFusion.convolution(
+                            conv, attended, tail: .added(hidden), slot: 0,
+                            kind: .postAttention, state: st)!
+                    }
+                    let mix = Inkling2ResidualMix.$override.withValue(true) {
+                        Inkling2ResidualMix.mix(queries: query, states: blocks + [stage.output])
+                    }[.ellipsis, 0, 0...]
+                    return [mix, stage.output, stage.next]
+                }
+
+                let a = runFused()
+                let b = runUnfused()
+                eval(a + b)
+                for i in 0 ..< 3 { #expect(Self.bitsEqual(a[i], b[i])) }
+
+                func measure(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 5 { eval(body()) }
+                    let start = Date()
+                    let n = 30
+                    for _ in 0 ..< n { eval(body()) }
+                    return Date().timeIntervalSince(start) / Double(n) * 1000
+                }
+
+                let fusedMs = measure(runFused)
+                let unfusedMs = measure(runUnfused)
+                if l == 64 {
+                    func measure48(_ body: () -> [MLXArray]) -> Double {
+                        for _ in 0 ..< 2 {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        let start = Date()
+                        let n = 15
+                        for _ in 0 ..< n {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        return Date().timeIntervalSince(start) / Double(n) * 1000
+                    }
+                    let fused48 = measure48(runFused)
+                    let unfused48 = measure48(runUnfused)
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH postAttentionConvolveAndMix l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f fused_48x_ms=%.3f unfused_48x_ms=%.3f speedup_48x=%.2fx bits_equal=true",
+                            l, fusedMs, unfusedMs, unfusedMs / fusedMs, unfusedMs - fusedMs,
+                            fused48, unfused48, unfused48 / fused48))
+                } else {
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH postAttentionConvolveAndMix l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f bits_equal=true",
+                            l, fusedMs, unfusedMs, unfusedMs / fusedMs, unfusedMs - fusedMs))
+                }
+            }
+        }
     }
 }

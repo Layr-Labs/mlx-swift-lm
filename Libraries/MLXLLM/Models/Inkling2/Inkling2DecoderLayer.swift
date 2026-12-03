@@ -179,22 +179,35 @@ final class Inkling2DecoderLayer: Module {
         var residual: MLXArray
         var mlpBlocks = blocks
         if isBlockBoundary { mlpBlocks.append(hidden) }
-        // Inkling2StageFusion: the convolution and the residual add in one kernel, same bits.
-        if let fused = Inkling2StageFusion.convolution(
-            postAttentionConvolution, attended, tail: isBlockBoundary ? .widened : .added(hidden),
-            slot: slot, kind: .postAttention, state: state)
+        var mlpIn: MLXArray
+        if !Inkling2RowExact.active, Inkling2Diagnostics.section == nil,
+            !state.capturesConvPositions,
+            let fusedMix = Inkling2ResidualMix.convolveAndMix(
+                postAttentionConvolution, attended, hidden: hidden,
+                isBlockBoundary: isBlockBoundary, blocks: mlpBlocks,
+                query: mlpInput.query, slot: slot, kind: .postAttention, state: state)
         {
-            residual = fused.output
+            residual = fusedMix.residual
+            mlpIn = fusedMix.mlpIn
         } else {
-            let (convolved, attentionState) = postAttentionConvolution(
-                attended, state: state.convState(slot: slot, .postAttention))
-            state.setConvState(slot: slot, .postAttention, attentionState, input: attended)
-            residual = convolved.asType(.float32)
-            if !isBlockBoundary {
-                residual = hidden.asType(.float32) + residual
+            // Inkling2StageFusion: the convolution and the residual add in one kernel, same bits.
+            if let fused = Inkling2StageFusion.convolution(
+                postAttentionConvolution, attended,
+                tail: isBlockBoundary ? .widened : .added(hidden),
+                slot: slot, kind: .postAttention, state: state)
+            {
+                residual = fused.output
+            } else {
+                let (convolved, attentionState) = postAttentionConvolution(
+                    attended, state: state.convState(slot: slot, .postAttention))
+                state.setConvState(slot: slot, .postAttention, attentionState, input: attended)
+                residual = convolved.asType(.float32)
+                if !isBlockBoundary {
+                    residual = hidden.asType(.float32) + residual
+                }
             }
+            mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
         }
-        var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
         if let controllers, let mm = message(3) {
             mlpIn = controllers.mlp(mlpIn, message: mm)
         }
