@@ -1,9 +1,11 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
-// Qwen4-Exp n-gram PLE: hashed IDs, oQ affine gather, mmap-first residency.
-// Source of truth: Fusion `mlx_vlm/models/qwen4_exp/language.py`.
-// Default mmap gather is Fusion #3372 (unique + concurrent shard copy +
-// one dequant). `DARKBLOOM_QWEN4_PLE_GATHER=0` restores serial dequant.
+// Qwen4-Exp n-gram PLE: hashed IDs, oQ affine gather, memory or SSD residency
+// (`Qwen4ExpPLEResidencyMode`). Source of truth: Fusion
+// `mlx_vlm/models/qwen4_exp/language.py`. The resident table gathers rows on
+// the GPU (`Qwen4ExpPLEShardGather`). The default SSD gather is Fusion #3372
+// (unique + concurrent shard copy + one dequant).
+// `DARKBLOOM_QWEN4_PLE_GATHER=0` restores the serial SSD dequant.
 
 import Cmlx
 import CoreFoundation
@@ -756,13 +758,17 @@ final class Qwen4ExpNGramEmbedding: Module {
         [:]
     private var mmapReady = false
     private let deferredByteBudget: Int
+    /// The resident table's GPU row gather; nil for SSD rows or when
+    /// `DARKBLOOM_QWEN4_PLE_GPU_GATHER=0`.
+    private let shardGather: Qwen4ExpPLEShardGather?
 
     init(
         _ args: Qwen4ExpTextConfiguration,
         layerIndex: Int,
         pleIndex: Int,
         mmap: Bool,
-        deferredByteBudget: Int? = nil
+        deferredByteBudget: Int? = nil,
+        gpuGather: Bool? = nil
     ) {
         self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
         self.mmap = mmap
@@ -771,6 +777,9 @@ final class Qwen4ExpNGramEmbedding: Module {
             "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding"
         self.deferredByteBudget =
             deferredByteBudget ?? Qwen4ExpPLEDeferredBufferPolicy.byteBudget()
+        self.shardGather =
+            !mmap && (gpuGather ?? Qwen4ExpPLEGPUGather.isEnabled())
+            ? Qwen4ExpPLEShardGather(tables: tables) : nil
         _ngramEmbedding.wrappedValue = Qwen4ExpShardedEmbedding(
             mmap: mmap, shardSizes: tables.shardSizes, headEmbedDim: tables.headEmbedDim)
         super.init()
@@ -780,13 +789,32 @@ final class Qwen4ExpNGramEmbedding: Module {
         gatherFlat(ids.flatMap { $0 }, rows: ids.count)
     }
 
+    /// Rows for GPU ids `[..., ngramHeads]`. A resident table gathers them on
+    /// the GPU without reading the ids back; SSD rows (and the resident
+    /// fallback) evaluate the ids and copy on the host.
     func gather(_ ids: MLXArray) -> MLXArray {
         let heads = tables.ngramHeads
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
+        if !mmap {
+            if let values = shardGather?.values(ids, shards: ngramEmbedding.shards) {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return values.reshaped(rows, heads * tables.headEmbedDim)
+                    * ngramEmbedding.weightScale
+            }
+            Qwen4ExpPLEResidentGatherInvocation.recordHost()
+        }
         eval(ids)
         let flat = ids.asArray(Int64.self).map { Int($0) }
         return gatherFlat(flat, rows: rows)
+    }
+
+    /// Bind a resident table's shards for the GPU gather (load time).
+    /// Returns whether the GPU gather can serve this table.
+    @discardableResult
+    func prepareResidentGather() -> Bool {
+        guard !mmap, let shardGather else { return false }
+        return shardGather.prepare(shards: ngramEmbedding.shards)
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -1088,8 +1116,9 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// primitive on the same bytes; only `values[inverse]` (a row copy) is
     /// gone because every row is written in place.
     ///
-    /// `nil` when the table is resident (no mmap rows to defer) or the mmap
-    /// catalog is unavailable; callers then take the eager path.
+    /// `nil` when the table is resident (its GPU gather reads the ids on the
+    /// device, so there is nothing to defer) or the mmap catalog is
+    /// unavailable; callers then take the eager path.
     func deferredGather(tokenRows: Int) -> (values: MLXArray, fill: ([Int]) -> Void)? {
         guard mmap, tokenRows > 0 else { return nil }
         let geometry: MmapGeometry
@@ -1385,7 +1414,10 @@ final class Qwen4ExpPLELayer: Module {
     @ModuleInfo(key: "norm_conv") var normConv: Qwen4ExpRMSNorm
     @ModuleInfo(key: "conv1d") var conv1d: Conv1d
 
-    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int, pleIndex: Int, mmap: Bool) {
+    init(
+        _ args: Qwen4ExpTextConfiguration, layerIndex: Int, pleIndex: Int, mmap: Bool,
+        gpuGather: Bool? = nil
+    ) {
         self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
         self.hcCount = args.hcCount
         self.hiddenSize = args.hiddenSize
@@ -1394,7 +1426,7 @@ final class Qwen4ExpPLELayer: Module {
         self.modelLayerIndex = layerIndex
         let hcHidden = args.hcCount * args.hiddenSize
         _pleEmbedding.wrappedValue = Qwen4ExpNGramEmbedding(
-            args, layerIndex: layerIndex, pleIndex: pleIndex, mmap: mmap)
+            args, layerIndex: layerIndex, pleIndex: pleIndex, mmap: mmap, gpuGather: gpuGather)
         _keyProj.wrappedValue = Linear(args.pleEmbedDim, hcHidden, bias: false)
         _valueProj.wrappedValue = Linear(args.pleEmbedDim, args.hiddenSize, bias: false)
         _normKey.wrappedValue = Qwen4ExpRMSNorm(
@@ -1720,6 +1752,10 @@ final class Qwen4ExpPLELayer: Module {
 
     func validateExternalResources() throws {
         try pleEmbedding.validateExternalResources()
+    }
+
+    func prepareResidentGather() {
+        pleEmbedding.prepareResidentGather()
     }
 
     /// Called after the engine drains, before the model container is dropped.
