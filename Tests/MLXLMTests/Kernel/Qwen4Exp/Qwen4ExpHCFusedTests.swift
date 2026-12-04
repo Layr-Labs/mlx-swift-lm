@@ -108,6 +108,51 @@ extension KernelTests {
             Memory.clearCache()
         }
 
+        /// The two-launch mixer (norm folded into the hybrid projection)
+        /// against the three-launch mixer: hidden, mixed and injection bit
+        /// for bit, with and without a pending injection, every verify width
+        /// with the token-grouped kernels on and off, and a folded window of
+        /// multirow decode rows.
+        @Test(arguments: cases)
+        func twoLaunchMixerMatchesThreeLaunches(_ c: Case) throws {
+            let mixer = Self.mixer(c, seed: UInt64(9700 + c.hidden + c.downBits + c.upBits))
+            let bits = Support.bitPatterns
+            for (tokens, foldedRows) in (1 ... Qwen4ExpHCFused.maxTokens).map({ ($0, false) })
+                + [(12, true)]
+            {
+                let seed = UInt64(9800 + c.hidden + tokens)
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: seed)
+                let branch = Support.input([1, tokens, c.hidden], seed: seed + 1)
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.bfloat16)
+                eval(injection)
+                let plan = try #require(mixer.fusedPlan(hyper, foldedRows: foldedRows))
+                let inject = try #require(mixer.blockInjectWeight)
+                for grouped in [false, true] {
+                    for pending in [false, true] {
+                        let label = "\(c) T=\(tokens) grouped=\(grouped) pending=\(pending)"
+                        func run(_ two: Bool) throws -> (MLXArray, MLXArray, MLXArray) {
+                            try #require(
+                                Qwen4ExpHCFused.$twoLaunchOverride.withValue(two) {
+                                    Qwen4ExpHCFused.apply(
+                                        plan, hyper: hyper,
+                                        pending: pending ? (branch, injection) : nil,
+                                        norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                                        injection: inject, tokenGrouped: grouped)
+                                }, "\(label)")
+                        }
+                        let two = try run(true)
+                        let three = try run(false)
+                        eval(two.0, two.1, two.2, three.0, three.1, three.2)
+                        #expect(bits(two.0) == bits(three.0), "\(label) hidden")
+                        #expect(bits(two.1) == bits(three.1), "\(label) mixed")
+                        #expect(bits(two.2) == bits(three.2), "\(label) injection")
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
         /// Widths past MLX's looped norm reduction, other dtypes, B > 1 and
         /// the kill switch keep the compiled trace.
         @Test func ineligibleInputsKeepTheCompiledTrace() {
