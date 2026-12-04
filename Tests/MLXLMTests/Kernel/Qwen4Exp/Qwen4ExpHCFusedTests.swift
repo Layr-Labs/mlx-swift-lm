@@ -167,9 +167,9 @@ extension KernelTests {
         @Test(arguments: cases)
         func splitChainsKeepTheFloatChainBits(_ c: Case) throws {
             let mixer = Self.mixer(c, seed: UInt64(9750 + c.hidden + c.downBits + c.injectBits))
+            let injectBank = try #require(mixer.blockInjectWeight)
             let bank = try #require(
-                Qwen4ExpHCHybrid.compatible(
-                    down: mixer.inputMixWeightDown, injection: try #require(mixer.blockInjectWeight)))
+                Qwen4ExpHCHybrid.compatible(down: mixer.inputMixWeightDown, injection: injectBank))
             let width = 4 * c.hidden
             // Geometries the split launch does not take keep three launches.
             guard
