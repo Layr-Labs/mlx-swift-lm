@@ -711,7 +711,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let B = qkv.dim(0)
         let S = qkv.dim(1)
 
-        let fused = fusedConvolution(convState, qkv)
+        typealias P = Qwen4ExpDecodeProfile
+        let fused = P.substage(
+            "gdn.conv", { fusedConvolution(convState, qkv) },
+            arrays: { $0.map { [$0.convInput, $0.output] } ?? [] })
         let convInput =
             fused?.convInput ?? concatenated([qwen4Keep(convState), qwen4Keep(qkv)], axis: 1)
         let nKeep = convKernelSize - 1
@@ -730,15 +733,22 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let v = qwen4Keep(convSplit[2].reshaped(B, S, numVHeads, headVDim))
 
-        let (qNormed, kNormed) =
-            fusedNormalizedQK(convOut)
-            ?? normalizedQK(
-                q: convSplit[0].reshaped(B, S, numKHeads, headKDim),
-                k: convSplit[1].reshaped(B, S, numKHeads, headKDim))
+        let (qNormed, kNormed) = P.substage(
+            "gdn.qk",
+            {
+                fusedNormalizedQK(convOut)
+                    ?? normalizedQK(
+                        q: convSplit[0].reshaped(B, S, numKHeads, headKDim),
+                        k: convSplit[1].reshaped(B, S, numKHeads, headKDim))
+            }, arrays: { [$0.0, $0.1, v] })
 
-        let (out, newSsmState) = applyGatedDelta(
-            q: qNormed, k: kNormed, v: v, a: a, b: b,
-            state: ssmState, mask: mask)
+        let (out, newSsmState) = P.substage(
+            "gdn.recur",
+            {
+                applyGatedDelta(
+                    q: qNormed, k: kNormed, v: v, a: a, b: b,
+                    state: ssmState, mask: mask)
+            }, arrays: { [$0.0, $0.1] })
         return (out, newConvState, newSsmState)
     }
 
@@ -1135,7 +1145,9 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let S = inputs.dim(1)
         precondition(states.count == B, "Qwen35 CBv2 recurrent row count mismatch")
 
-        let (qkv, z, b, a) = projectInputs(inputs, B: B, S: S)
+        typealias P = Qwen4ExpDecodeProfile
+        let (qkv, z, b, a) = P.substage(
+            "gdn.proj", { projectInputs(inputs, B: B, S: S) }, arrays: { [$0.0, $0.1, $0.2, $0.3] })
 
         var convRows: [MLXArray] = []
         var ssmRows: [MLXArray] = []
@@ -1162,8 +1174,11 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 conv: newConvState[row ..< row + 1], ssm: newSsmState[row ..< row + 1])
         }
 
-        let normedOut = gatedOutputNorm(out, gate: z)
-        return (qwen4Linear(outProj, normedOut.reshaped(B, S, -1)), rows)
+        let normedOut = P.substage("gdn.norm") { gatedOutputNorm(out, gate: z) }
+        return (
+            P.substage("gdn.out_proj") { qwen4Linear(outProj, normedOut.reshaped(B, S, -1)) },
+            rows
+        )
     }
 
     /// CBv2 MTP rectangular verify path. Widths one and two retain the
@@ -1904,7 +1919,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         }
         gates = MLX.softmax(gates, axis: -1, precise: true)
 
-        let (inds, scores) = routerFinalizer(gates)
+        let (inds, scores) = Qwen4ExpDecodeProfile.substage(
+            "moe.router", { routerFinalizer(gates) }, arrays: { [$0.0, $0.1] })
 
         let tokenShape = x.shape
         let flattened = qwen35FlattenMoEInputs(x: x, indices: inds, scores: scores)
@@ -1933,11 +1949,12 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             combined = packed.output
             sharedY = packed.rowsSum.asType(shared.dtype)
         } else {
-            combined = routedExperts()
-            sharedY =
+            combined = Qwen4ExpDecodeProfile.substage("moe.experts") { routedExperts() }
+            sharedY = Qwen4ExpDecodeProfile.substage("moe.shared") {
                 useQwen4AffineQMM && !exactTargetVerify
-                ? sharedExpert.qwen4AffinePrefill(x)
-                : sharedExpert.qwen35TargetVerify(x, exact: exactTargetVerify)
+                    ? sharedExpert.qwen4AffinePrefill(x)
+                    : sharedExpert.qwen35TargetVerify(x, exact: exactTargetVerify)
+            }
         }
         // Qwen4: the N=1 8-bit gate takes the exact affine QMV at every
         // width (equal to stock qmv at T=1, the same bits at verify width).
