@@ -586,20 +586,25 @@ extension KernelTests {
                 return (y, state)
             }
             let reference = run()
-            for block in ["8", "16"] {
+            for (block, deferY) in [("8", "0"), ("16", "0"), ("32", "1"), ("8", "1")] {
                 let variant = Qwen4ExpKernelSupport.withEnvironment([
-                    Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block
+                    Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block,
+                    Qwen4ExpGDNBlockedSeq.deferYEnvFlag: deferY,
                 ]) {
                     #expect(
-                        Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64) == Int(block))
+                        Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64)
+                            == (block == "32" ? 32 : Int(block)))
+                    #expect(Qwen4ExpGDNBlockedSeq.deferY() == (deferY == "1"))
                     return run()
                 }
                 #expect(
                     Qwen4ExpKernelSupport.bitPatterns(variant.0)
-                        == Qwen4ExpKernelSupport.bitPatterns(reference.0), "y DB=\(block)")
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.0),
+                    "y DB=\(block) deferY=\(deferY)")
                 #expect(
                     Qwen4ExpKernelSupport.bitPatterns(variant.1)
-                        == Qwen4ExpKernelSupport.bitPatterns(reference.1), "state DB=\(block)")
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.1),
+                    "state DB=\(block) deferY=\(deferY)")
             }
             #expect(
                 Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64, environment: [:]) == 32)

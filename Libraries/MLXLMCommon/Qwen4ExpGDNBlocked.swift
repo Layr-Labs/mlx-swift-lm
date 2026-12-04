@@ -54,6 +54,19 @@ package enum Qwen4ExpGDNBlockedSeq: Sendable {
     /// four or two times as many threadgroups (one or two per simdgroup).
     /// Every row keeps its own lanes, order and reductions, so the bits are
     /// the same; only the parallelism changes.
+    /// `DARKBLOOM_QWEN4_GDN_DEFER_Y=1`: each step's y reduction runs during
+    /// the next step and y is written per block from threadgroup memory. The
+    /// same lane values are reduced, so the bits are the same.
+    package static let deferYEnvFlag = "DARKBLOOM_QWEN4_GDN_DEFER_Y"
+
+    package static func deferY(environment: [String: String] = Qwen4ExpEnvironment.snapshot)
+        -> Bool
+    {
+        ["1", "true", "yes", "on"].contains(
+            environment[deferYEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? "")
+    }
+
     package static let valueBlockEnvFlag = "DARKBLOOM_QWEN4_GDN_VALUE_BLOCK"
 
     package static func resolvedValueBlock(
@@ -182,26 +195,159 @@ private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
 }
 
+private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
+    """
+        constexpr int TB = \(blockT);
+        constexpr int DB = \(valueBlock);
+        const int tid = thread_position_in_threadgroup.x;
+        const int blk = threadgroup_position_in_grid.x;
+        const int hv  = threadgroup_position_in_grid.y;
+        const int b   = threadgroup_position_in_grid.z;
+        const int hk  = hv / (Hv / Hk);
+        const int dv0 = blk * DB;
+
+        // Preserve the canonical gated_delta_step reduction exactly: one
+        // 32-lane SIMD group per value row, with each lane owning four
+        // contiguous Dk values. Eight SIMD groups cover four value rows each
+        // so the threadgroup still processes the same DB=32 block. The old
+        // 8-lane/16-value partition was mathematically close but rounded
+        // differently, making a long blocked prefill diverge when a restored
+        // suffix fell through to the canonical short-window kernel.
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int DV_PER_SIMD = DB / SIMD_GROUPS;
+        const int simd = tid / 32;
+        const int lane = tid % 32;
+        const int d0 = lane * 4;
+
+        threadgroup InT k_s[TB][Dk + 8];
+        threadgroup InT q_s[TB][Dk + 8];
+        threadgroup InT v_s[TB][DB + 8];
+        threadgroup float g_s[TB];
+        threadgroup float b_s[TB];
+        threadgroup InT y_s[TB][DB];
+
+        const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
+        const device InT* v_base = v + ((size_t)b * T * Hv + hv) * Dv + dv0;
+        const size_t krow = (size_t)Hk * Dk;
+
+        float st[DV_PER_SIMD][4];
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            const device float* S_in =
+                state_in + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) st[j][i] = S_in[i];
+        }
+
+        device InT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
+
+        for (int t0 = 0; t0 < T; t0 += TB) {
+            const int tt = min(TB, T - t0);
+            for (int p = tid; p < tt * Dk; p += 256) {
+                const int r = p / Dk, d = p % Dk;
+                k_s[r][d] = k_base[(size_t)(t0 + r) * krow + d];
+                q_s[r][d] = q_base[(size_t)(t0 + r) * krow + d];
+            }
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, d = p % DB;
+                v_s[r][d] = v_base[(size_t)(t0 + r) * Hv * Dv + d];
+            }
+            for (int p = tid; p < tt; p += 256) {
+                g_s[p] = g[((size_t)b * T + t0 + p) * Hv + hv];
+                b_s[p] = beta[((size_t)b * T + t0 + p) * Hv + hv];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float pend[DV_PER_SIMD];
+            for (int t = 0; t < tt; ++t) {
+                const float gt = g_s[t];
+                const float bt = b_s[t];
+                for (int j = 0; j < DV_PER_SIMD; ++j) {
+                    const int dv = simd * DV_PER_SIMD + j;
+                    float kv_mem = 0.0f;
+                    {
+                        #pragma clang fp reassociate(off)
+                        #pragma clang fp contract(off)
+                        float kv_compensation = 0.0f;
+                        for (int i = 0; i < 4; ++i) {
+                            st[j][i] = st[j][i] * gt;
+                            const float product =
+                                st[j][i] * (float)k_s[t][d0 + i];
+                            const float corrected = product - kv_compensation;
+                            const float next_sum = kv_mem + corrected;
+                            kv_compensation = (next_sum - kv_mem) - corrected;
+                            kv_mem = next_sum;
+                        }
+                    }
+                    // The previous step's y reduction, off the recurrence's
+                    // critical path (the same lane values, so the same sum).
+                    if (t > 0) {
+                        const float yprev = simd_sum(pend[j]);
+                        if (lane == 0) {
+                            y_s[t - 1][dv] = (InT)yprev;
+                        }
+                    }
+                    kv_mem = simd_sum(kv_mem);
+                    const float delta =
+                        ((float)v_s[t][dv] - kv_mem) * bt;
+
+                    float out = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        st[j][i] =
+                            st[j][i] + (float)k_s[t][d0 + i] * delta;
+                        out += st[j][i] * (float)q_s[t][d0 + i];
+                    }
+                    pend[j] = out;
+                }
+            }
+            for (int j = 0; j < DV_PER_SIMD; ++j) {
+                const float ylast = simd_sum(pend[j]);
+                if (lane == 0) {
+                    y_s[tt - 1][simd * DV_PER_SIMD + j] = (InT)ylast;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int p = tid; p < tt * DB; p += 256) {
+                const int r = p / DB, c = p % DB;
+                y_base[(size_t)(t0 + r) * Hv * Dv + c] = y_s[r][c];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (int j = 0; j < DV_PER_SIMD; ++j) {
+            const int dv = simd * DV_PER_SIMD + j;
+            device float* S_out =
+                state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
+            for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
+        }
+    """
+}
+
 private final class Qwen4ExpGDNBlockedKernelManager: Sendable {
     static let shared = Qwen4ExpGDNBlockedKernelManager()
 
     private let lock = NSLock()
     nonisolated(unsafe) private var kernels: [Int: MLXFast.MLXFastKernel] = [:]
 
-    func kernel(blockT: Int, valueBlock: Int = 32) -> MLXFast.MLXFastKernel {
+    func kernel(blockT: Int, valueBlock: Int = 32, deferY: Bool = false) -> MLXFast.MLXFastKernel {
         lock.lock()
         defer { lock.unlock() }
-        let key = blockT * 1000 + valueBlock
+        let key = blockT * 1000 + valueBlock + (deferY ? 100_000 : 0)
         if let existing = kernels[key] { return existing }
+        let base = "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)"
+        let name =
+            (valueBlock == 32 ? base : base + "_db\(valueBlock)") + (deferY ? "_dy" : "")
+        let source =
+            deferY
+            ? gdnDeferredSource(blockT: blockT, valueBlock: valueBlock)
+            : (valueBlock == 32
+                ? gdnBlockedSeqSource(blockT: blockT)
+                : gdnBlockedSeqSource(blockT: blockT, valueBlock: valueBlock))
         let built = MLXFast.metalKernel(
-            name: valueBlock == 32
-                ? "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)"
-                : "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)_db\(valueBlock)",
+            name: name,
             inputNames: ["q", "k", "v", "g", "beta", "state_in", "T"],
             outputNames: ["y", "state_out"],
-            source: valueBlock == 32
-                ? gdnBlockedSeqSource(blockT: blockT)
-                : gdnBlockedSeqSource(blockT: blockT, valueBlock: valueBlock),
+            source: source,
             header: gdnBlockedHeader)
         kernels[key] = built
         return built
@@ -226,7 +372,7 @@ package func gatedDeltaBlockedSeq(
     let valueBlock = Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: Dv)
     let dvBlocks = Dv / valueBlock
     let kernel = Qwen4ExpGDNBlockedKernelManager.shared.kernel(
-        blockT: blockT, valueBlock: valueBlock)
+        blockT: blockT, valueBlock: valueBlock, deferY: Qwen4ExpGDNBlockedSeq.deferY())
     let outputs = kernel(
         [q, k, v, g, beta, state, MLXArray(T)],
         template: [
