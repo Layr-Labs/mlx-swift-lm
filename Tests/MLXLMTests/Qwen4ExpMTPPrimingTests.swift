@@ -38,6 +38,56 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
+    @Test func moeTargetsPrimeTheHeadByDefaultAndSwitchesStillWin() {
+        let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
+        let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
+        for type in ["qwen4_moe", "qwen4_moe_text"] {
+            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type)
+            #expect(policy == .full)
+            #expect(Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy) == .full)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [replayKey: "1"], defaultPolicy: policy)
+                    == .unprimed)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [skipKey: "1"], defaultPolicy: policy)
+                    == .coldOnly)
+        }
+        // Flash-Next keeps its qualified carry-only head.
+        for type in ["qwen4_exp", "qwen4_exp_text"] {
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type) == .unprimed)
+        }
+    }
+
+    @Test func costRefreshDefaultsToTheMoEFamilyAndHonorsItsSwitch() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: nil))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: true))
+        for raw in ["0", "false", " NO ", "off"] { #expect(A.parseSwitch(raw) == false) }
+        for raw in ["1", "true", "Yes", " on "] { #expect(A.parseSwitch(raw) == true) }
+        for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }
+    }
+
+    @Test func draftVocabularyTiersFollowTheCommittedTokens() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        func rows(_ type: String, _ override: Int??, _ maximum: Int) -> Int? {
+            A.resolvedDraftVocabularyRows(modelType: type, override: override, maximumHostToken: maximum)
+        }
+        #expect(rows("qwen4_moe_text", nil, -1) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_535) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_536) == 131_072)
+        #expect(rows("qwen4_moe_text", nil, 151_643) == 151_680)
+        #expect(rows("qwen4_moe_text", nil, 151_680) == nil)
+        #expect(rows("qwen4_exp_text", nil, 10) == nil)
+        #expect(rows("qwen4_moe_text", .some(nil), 10) == nil)
+        #expect(rows("qwen4_exp_text", .some(4096), 10) == 4096)
+        #expect(rows("qwen4_moe_text", .some(4096), 4096) == nil)
+        #expect(A.qwen4MoEDraftVocabularyTiers.allSatisfy { $0 % 64 == 0 })
+        #expect(A.qwen4MoEDraftVocabularyTiers.last! >= 151_643)
+    }
+
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {
         let tokens = [MLXArray([Int32(0), 1, 2]).reshaped([1, 3]),
                       MLXArray([Int32(3)]).reshaped([1, 1]),
@@ -214,6 +264,56 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(resumedSettled.logicalInputBase == 0)
         #expect(warmSettled.committedInputCount == coldSettled.committedInputCount)
         #expect(resumedSettled.committedInputCount == coldSettled.committedInputCount)
+    }
+
+    @Test func boundedPrimingReplaysOnlyTheNewestPairs() throws {
+        let c = configuration()
+        MLXRandom.seed(8421)
+        let target = Qwen4ExpTextModel(c)
+        let bounded = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 8)
+        let whole = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 0)
+        whole.update(parameters: bounded.parameters())
+        eval(target.parameters(), bounded.parameters(), whole.parameters())
+        #expect(bounded.primeTokenLimit == 8 && whole.primeTokenLimit == 0)
+
+        let state = bounded.makeRequestState()
+        let reference = whole.makeRequestState()
+        defer {
+            bounded.releaseRequestState(state)
+            whole.releaseRequestState(reference)
+        }
+        // 24 trusted pairs plus the carry: the bounded head replays the newest
+        // seven pairs and the carry; the reference sees only those pairs.
+        observe(bounded, state, range: 0..<25)
+        observe(whole, reference, range: 17..<25)
+        let first = draft(bounded, state, seed: 25)
+        let expected = draft(whole, reference, seed: 25)
+        #expect(first.asArray(Float.self) == expected.asArray(Float.self))
+        // Discard restores the whole trusted history (the carry included) for
+        // the next round, which still replays only the newest eight inputs.
+        bounded.discardRound(requestState: state)
+        #expect(state.committedInputCount == 25 && state.stagedInputCount == 0)
+        _ = draft(bounded, state, seed: 26)
+        settle(bounded, state)
+        let settled = try bounded.snapshotRequestState(state)
+        #expect(settled.cacheLayers[0].offset == 8)
+        #expect(settled.logicalInputBase == 18)
+        #expect(settled.committedInputCount == 26)
+        // A warm head is never bounded again.
+        observe(bounded, state, range: 26..<40)
+        _ = draft(bounded, state, seed: 40)
+        settle(bounded, state)
+        #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_moe_text", override: nil) == 4096)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_exp_text", override: nil) == 0)
     }
 
     @Test func coldSkipDiscardRestoresTrustedHistoryForRetry() throws {

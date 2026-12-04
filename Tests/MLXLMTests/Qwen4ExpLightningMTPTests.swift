@@ -153,7 +153,7 @@ struct Qwen4ExpLightningMTPTests {
                 == .automatic)
     }
 
-    @Test("Qwen4 chain supports five but production defaults to four")
+    @Test("Qwen4 chain supports five; production defaults to four, three for qwen4_moe")
     func fiveDraftChainPolicy() throws {
         let key = "DARKBLOOM_QWEN_MTP_MAX_DRAFT"
         #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 5)
@@ -173,6 +173,21 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
                 forceDoubleForward: true, maxDraftOverride: 5) == 1)
+        // qwen4_moe targets default to the reference runtime's depth 3; the
+        // override still wins, Flash-Next keeps four.
+        #expect(Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens == 3)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: nil, modelType: "qwen4_moe_text")
+                == 3)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: 4, modelType: "qwen4_moe_text")
+                == 4)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: nil, modelType: "qwen4_exp_text")
+                == 4)
         #expect(
             Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
                 environment: [key: " 5 "]) == 5)

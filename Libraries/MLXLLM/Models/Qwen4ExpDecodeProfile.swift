@@ -52,17 +52,22 @@ enum Qwen4ExpDecodeProfile {
         let callIndex: Int
         let contextTokens: Int
         let width: Int
+        /// Decode rows of the sampled call (exact multirow), 1 otherwise.
+        let rows: Int
         let mode: Mode
         var stageNs: [String: UInt64] = [:]
         var stageCpuNs: [String: UInt64] = [:]
         var modelNs: UInt64 = 0
         var modelCpuNs: UInt64 = 0
+        /// Printed after the line's prefix when set (e.g. `mtp-draft`).
+        var tag = ""
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
 
-        init(callIndex: Int, contextTokens: Int, width: Int = 1, mode: Mode) {
+        init(callIndex: Int, contextTokens: Int, width: Int = 1, rows: Int = 1, mode: Mode) {
             self.callIndex = callIndex
             self.contextTokens = contextTokens
             self.width = width
+            self.rows = rows
             self.mode = mode
         }
 
@@ -79,6 +84,7 @@ enum Qwen4ExpDecodeProfile {
     struct CoarseSample {
         let callIndex: Int
         let contextTokens: Int
+        var rows: Int = 1
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
     }
 
@@ -131,13 +137,26 @@ enum Qwen4ExpDecodeProfile {
             environment: environment)
     }
 
+    /// `DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_ROWS` (default 1): most decode
+    /// rows a sampled call may carry. Raising it attributes exact multirow
+    /// steps (`Qwen4ExpMultirow`); the default keeps Fusion's B1 predicate.
+    static func maxRows(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
+        profileInt(
+            "DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_ROWS", default: 1, minimum: 1,
+            environment: environment)
+    }
+
     /// Fusion `_new_decode_profile_sample` predicate: ordinary B1/T1 text decode
-    /// (widened to `maxWidth` when the operator asks for verify-width samples).
+    /// (widened to `maxWidth` when the operator asks for verify-width samples,
+    /// and to `maxRows` decode rows).
     static func isOrdinaryDecode(
         inputs: MLXArray, inputEmbeddings: MLXArray?, contextTokens: Int,
-        maxWidth: Int = Qwen4ExpDecodeProfile.maxWidth()
+        maxWidth: Int = Qwen4ExpDecodeProfile.maxWidth(),
+        maxRows: Int = Qwen4ExpDecodeProfile.maxRows()
     ) -> Bool {
-        inputEmbeddings == nil && inputs.ndim == 2 && inputs.dim(0) == 1
+        inputEmbeddings == nil && inputs.ndim == 2 && (1 ... maxRows).contains(inputs.dim(0))
             && (1 ... maxWidth).contains(inputs.dim(1))
             && contextTokens > 0
     }
@@ -177,7 +196,8 @@ enum Qwen4ExpDecodeProfile {
             return nil
         }
         let sample = Sample(
-            callIndex: callIndex, contextTokens: contextTokens, width: inputs.dim(1), mode: mode)
+            callIndex: callIndex, contextTokens: contextTokens, width: inputs.dim(1),
+            rows: inputs.dim(0), mode: mode)
         lock.lock()
         activeSample = sample
         lock.unlock()
@@ -196,6 +216,21 @@ enum Qwen4ExpDecodeProfile {
         let sample = Sample(
             callIndex: fineCalls, contextTokens: contextTokens, width: inputs.dim(1),
             mode: .synchronized)
+        activeSample = sample
+        lock.unlock()
+        return sample
+    }
+
+    /// A synchronized sample of one Lightning MTP draft step
+    /// (`DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE=stages`); the caller ends it with
+    /// `endFine`. Diagnostic only.
+    static func beginDraft(width: Int, contextTokens: Int) -> Sample {
+        lock.lock()
+        fineCalls += 1
+        let sample = Sample(
+            callIndex: fineCalls, contextTokens: contextTokens, width: width,
+            mode: .synchronized)
+        sample.tag = "mtp-draft "
         activeSample = sample
         lock.unlock()
         return sample
@@ -325,8 +360,8 @@ enum Qwen4ExpDecodeProfile {
         switch sample.mode {
         case .synchronized:
             line =
-                "[qwen4-decode-profile] synchronized diagnostic call=\(sample.callIndex) "
-                + "context=\(sample.contextTokens) width=\(sample.width) "
+                "[qwen4-decode-profile] \(sample.tag)synchronized diagnostic call=\(sample.callIndex) "
+                + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "total=\(fmt(totalMs))ms model=\(fmt(modelMs))ms "
                 + "outer+logits=\(fmt(outerMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"
         case .buildOnly:
@@ -337,7 +372,7 @@ enum Qwen4ExpDecodeProfile {
             let submit = "submit=\(fmt(sample.milliseconds("submit")))ms"
             line =
                 "[qwen4-decode-build] construction-only call=\(sample.callIndex) "
-                + "context=\(sample.contextTokens) width=\(sample.width) "
+                + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "graph_build=\(fmt(Double(buildNs) / 1_000_000))ms "
                 + "graph_build_cpu=\(fmt(Double(buildCpuNs) / 1_000_000))ms "
                 + "final_eval=\(fmt(Double(evalNs) / 1_000_000))ms total=\(fmt(totalMs))ms "
@@ -370,7 +405,8 @@ enum Qwen4ExpDecodeProfile {
         guard shouldSample(callIndex: callIndex, warmup: warmup, interval: interval) else {
             return nil
         }
-        return CoarseSample(callIndex: callIndex, contextTokens: contextTokens)
+        return CoarseSample(
+            callIndex: callIndex, contextTokens: contextTokens, rows: inputs.dim(0))
     }
 
     static func endCoarse(_ sample: CoarseSample, logits: MLXArray, buildStart: UInt64) {
@@ -388,7 +424,8 @@ enum Qwen4ExpDecodeProfile {
                 + "context=\(sample.contextTokens) graph_build=\(fmt(buildMs))ms "
                 + "graph_build_cpu=\(fmt(cpuMs))ms "
                 + "graph_build_blocked=\(fmt(max(0, buildMs - cpuMs)))ms "
-                + "final_eval=\(fmt(evalMs))ms total=\(fmt(buildMs + evalMs))ms")
+                + "final_eval=\(fmt(evalMs))ms total=\(fmt(buildMs + evalMs))ms"
+                + (sample.rows > 1 ? " rows=\(sample.rows)" : ""))
     }
 
     // MARK: - Logits / stage dump (parity forensics)

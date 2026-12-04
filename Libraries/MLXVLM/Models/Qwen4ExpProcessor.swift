@@ -53,6 +53,16 @@ public struct Qwen4ExpProcessor: UserInputProcessor {
         self.tokenizer = tokenizer
     }
 
+    /// The language-model tokens one still image of `height` x `width` px
+    /// renders between its vision delimiters, with the checkpoint's bounds or
+    /// `processing.minPixels` / `maxPixels`: what a caller's memory estimate
+    /// should charge for it instead of a flat allotment.
+    public func imageVisualTokens(
+        height: Int, width: Int, processing: UserInput.Processing? = nil
+    ) throws -> Int {
+        try imageProcessor.imageVisualTokens(height: height, width: width, processing: processing)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         guard !input.videos.isEmpty else { return try await imageProcessor.prepare(input: input) }
         guard let videoConfig else {
@@ -63,10 +73,48 @@ public struct Qwen4ExpProcessor: UserInputProcessor {
         var imagesOnly = input
         imagesOnly.videos = []
         let imageInput = try await imageProcessor.prepare(input: imagesOnly)
+        let caps = try Self.videoCaps(videoConfig, processing: input.processing)
         return try await Qwen4ExpVideoPreparation.prepare(
             input: input, imageInput: imageInput,
-            tokenizer: tokenizer, config: videoConfig,
-            minPixels: input.processing.minPixels ?? videoConfig.size.shortestEdge,
-            maxPixels: input.processing.maxPixels ?? videoConfig.size.longestEdge)
+            tokenizer: tokenizer, config: caps.config,
+            minPixels: caps.minPixels, maxPixels: caps.maxPixels)
+    }
+
+    /// The video sampling and clip pixel bounds for one request: the
+    /// checkpoint's `video_preprocessor_config.json` under the request's
+    /// `processing.video` caps, as `Qwen3VLProcessor` reads them.
+    /// - `maxFrames` lowers the checkpoint's `max_frames`;
+    /// - a `targetFrames` sampling takes exactly that many frames (at most the clip's), a
+    ///   `framesPerSecond` sampling replaces the checkpoint's `fps`;
+    /// - `maxPixels` bounds each clip's frames x height x width.
+    ///
+    /// Without video caps the bounds are what they were before the caps were read:
+    /// `processing.minPixels` / `maxPixels`, else the checkpoint's video `size`.
+    static func videoCaps(
+        _ checkpoint: Qwen4ExpVideoConfiguration, processing: UserInput.Processing
+    ) throws -> (config: Qwen4ExpVideoConfiguration, minPixels: Int, maxPixels: Int) {
+        let video = processing.video
+        let minPixels = processing.minPixels ?? checkpoint.size.shortestEdge
+        let maxPixels = processing.maxPixels ?? checkpoint.size.longestEdge
+        guard video.maxFrames != nil || video.sampling != nil || video.maxPixels != nil else {
+            return (checkpoint, minPixels, maxPixels)
+        }
+        var maxFrames = min(video.maxFrames ?? checkpoint.maxFrames, checkpoint.maxFrames)
+        var minFrames = checkpoint.minFrames
+        if let target = video.targetFrames {
+            maxFrames = min(maxFrames, target)
+            minFrames = maxFrames
+        }
+        let fps = video.targetFramesPerSecond ?? checkpoint.fps
+        let clipPixels = video.maxPixels.map { min($0, maxPixels) } ?? maxPixels
+        guard maxFrames > 0, clipPixels > 0, fps.isFinite, fps > 0 else {
+            throw VLMError.processing("Qwen video sampling caps must be positive")
+        }
+        let config = Qwen4ExpVideoConfiguration(
+            size: checkpoint.size, patchSize: checkpoint.patchSize,
+            mergeSize: checkpoint.mergeSize, temporalPatchSize: checkpoint.temporalPatchSize,
+            imageMean: checkpoint.imageMean, imageStd: checkpoint.imageStd,
+            fps: fps, minFrames: min(minFrames, maxFrames), maxFrames: maxFrames)
+        return (config, min(minPixels, clipPixels), clipPixels)
     }
 }

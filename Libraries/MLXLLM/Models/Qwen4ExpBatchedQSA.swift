@@ -8,6 +8,16 @@ extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
         model.batchingPolicy.read { model.currentBatchedQSAPolicy }
     }
 
+    /// Exact multirow targets (`Qwen4ExpMultirow`) admit eight rows; the
+    /// Flash-Next opt-in keeps its four-row candidate.
+    public var cbv2Qwen4MaximumBatchRows: Int {
+        guard cbv2Qwen4BatchedAttentionEnabled else { return 1 }
+        return model.exactMultirow
+            ? Qwen4ExpMultirow.maximumRows : CBv2Qwen4BatchPolicy.maximumCandidateRows
+    }
+
+    public var cbv2Qwen4BatchesByDefault: Bool { model.exactMultirow }
+
     /// Construction/load-time only, before this model is attached to a live
     /// engine. This is the same policy bit every QSA layer actually reads.
     public func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws {
@@ -29,6 +39,14 @@ extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
 extension Qwen4ExpModel: CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4BatchedAttentionEnabled: Bool {
         languageModel.cbv2Qwen4BatchedAttentionEnabled
+    }
+
+    public var cbv2Qwen4MaximumBatchRows: Int {
+        languageModel.cbv2Qwen4MaximumBatchRows
+    }
+
+    public var cbv2Qwen4BatchesByDefault: Bool {
+        languageModel.cbv2Qwen4BatchesByDefault
     }
 
     public func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws {
@@ -70,6 +88,85 @@ final class Qwen4ExpBatchedQSAPolicyState {
     }
 }
 
+/// Exact multirow decode for the 35B-A3B (`qwen4_moe*`): up to
+/// `maximumRows` decode rows share one target forward and every row keeps
+/// the bytes of its own one-row call (the Qwen batching contract).
+///
+/// Row-invariant by construction: the affine QMV and gather QMV kernels
+/// (one grid slice per vector), PLE, GDN and the per-row sparse attention
+/// views. Shape-dependent pieces are routed so a row cannot see its
+/// batchmates: decode-shaped MoE calls never sort their assignments (the
+/// sorted reduction rounds differently from the unsorted one), and the
+/// hyper-connection mixers fold `[B, 1, W]` rows into the window
+/// `[1, B, W]` of their per-token kernels (column t of a window equals the
+/// T = 1 launch on row t) or run each row through its own call.
+///
+/// Default on for `qwen4_moe*` targets only; Flash-Next (`qwen4_exp*`)
+/// keeps its single-row default and the four-row opt-in.
+/// `DARKBLOOM_QWEN4_MULTIROW=0` restores the previous behaviour for every
+/// Qwen4 target (read once per process).
+public enum Qwen4ExpMultirow {
+    public static let environmentKey = "DARKBLOOM_QWEN4_MULTIROW"
+    /// Rows one exact multirow forward accepts.
+    public static let maximumRows = 8
+
+    public static func isEnabled(
+        modelType: String?,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw == "0" || raw == "false" || raw == "no" || raw == "off" { return false }
+        guard let modelType else { return false }
+        return modelType.hasPrefix("qwen4_moe")
+    }
+
+    /// Widest MTP verify window a cohort row carries (1 + the five-step
+    /// draft chain), with headroom.
+    public static let maximumWindow = 8
+
+    /// Dense rows share their rotary embeddings and index-query math
+    /// (`Qwen4ExpAttention.attendRowsDense`); `DARKBLOOM_QWEN4_MULTIROW_DENSE=0`
+    /// keeps the per-row path.
+    /// Prompts are cut on one grid alone or in company
+    /// (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`);
+    /// `DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL=0` keeps the historical
+    /// planning (a lone request's solo stripe, plain chunks beside others).
+    static var companyInvariantPrefill: Bool {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    /// Dense rows of a paged bank attend in one bank call (shared K/V write
+    /// and read passes); `DARKBLOOM_QWEN4_MULTIROW_BANK=0` attends row by row
+    /// through the views.
+    static let bankAttention: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_BANK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static let denseRows: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
+    static func isMultirowDecode(_ x: MLXArray) -> Bool {
+        x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
+    }
+
+    /// Multirow decode rows or MTP cohort verify windows `[B, T, ...]`:
+    /// `2 ... maximumRows` rows of `1 ... maximumWindow` tokens. Qwen4 has no
+    /// packed prefill, so a multirow call is never a prompt chunk.
+    static func isMultirowWindow(_ x: MLXArray) -> Bool {
+        x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
+            && (1 ... maximumWindow).contains(x.dim(1))
+    }
+}
+
 /// Experimental multirow QSA. Production admission uses this same exact
 /// opt-in spelling; absence never enables an unqualified batching path.
 enum Qwen4ExpBatchedQSA {
@@ -86,10 +183,12 @@ enum Qwen4ExpBatchedQSA {
         // request from its original offset-based RoPE to explicit M-RoPE.
         // Never infer absence by comparing plane values: genuine media
         // decode positions may also have three identical planes.
+        // No positions: offset-based RoPE whatever the scope says (a cohort's
+        // draft step runs outside the target's position scope).
+        guard let positions else { return nil }
         if CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch) == false {
             return nil
         }
-        guard let positions else { return nil }
         precondition(row >= 0 && row < batch)
         if positions.ndim == 2, positions.shape == [batch, length] {
             return positions[row ..< row + 1, 0...]

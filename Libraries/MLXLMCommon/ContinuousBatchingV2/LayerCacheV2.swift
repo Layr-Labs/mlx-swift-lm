@@ -254,11 +254,15 @@ extension CBv2LayerCache: CBv2Qwen4BatchScopeProviding {
             _ = CBv2Qwen4IndexerBind.restore(view, from: row)
             return view
         }
-        return CBv2Qwen4BatchScope(rows: owners, caches: views) { [self] length in
-            precondition(rows.count == owners.count && zip(rows, owners).allSatisfy { $0 === $1 })
-            cachedPositionOffsets = cachedPositionOffsets + Int32(length)
-            clearQwen4IndexerState()
-        }
+        return CBv2Qwen4BatchScope(
+            rows: owners, caches: views,
+            commit: { [self] length in
+                precondition(
+                    rows.count == owners.count && zip(rows, owners).allSatisfy { $0 === $1 })
+                cachedPositionOffsets = cachedPositionOffsets + Int32(length)
+                clearQwen4IndexerState()
+            },
+            release: { [self] in clearQwen4IndexerState() })
     }
 }
 

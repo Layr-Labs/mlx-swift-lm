@@ -6,6 +6,10 @@ import MLX
 public protocol CBv2Qwen4BatchCapabilityConfiguring: AnyObject {
     var cbv2Qwen4BatchedAttentionEnabled: Bool { get }
     var cbv2Qwen4MaximumBatchRows: Int { get }
+    /// Whether the target batches when the provider makes no explicit
+    /// choice: true for exact multirow targets (batched rows keep their
+    /// one-row bytes), false for the experimental four-row candidate.
+    var cbv2Qwen4BatchesByDefault: Bool { get }
     func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws
     func cbv2InstallQwen4BatchedAttention(enabled: Bool) throws
 }
@@ -29,6 +33,8 @@ extension CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4MaximumBatchRows: Int {
         cbv2Qwen4BatchedAttentionEnabled ? CBv2Qwen4BatchPolicy.maximumCandidateRows : 1
     }
+
+    public var cbv2Qwen4BatchesByDefault: Bool { false }
 }
 
 /// QSA decomposes attention after the batched projections. These views borrow
@@ -43,18 +49,37 @@ public final class CBv2Qwen4BatchScope {
     private let rows: [CBv2SequenceKV]
     private let offsets: [Int]
     private let commit: (Int) -> Void
+    private let release: () -> Void
     private var finished = false
 
     init(
         rows: [CBv2SequenceKV],
         caches: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
-        commit: @escaping (Int) -> Void
+        commit: @escaping (Int) -> Void,
+        release: @escaping () -> Void = {}
     ) {
         precondition(rows.count > 1 && rows.count == caches.count)
         self.rows = rows
         self.offsets = rows.map(\.absoluteOffset)
         self.caches = caches
         self.commit = commit
+        self.release = release
+    }
+
+    /// The bank itself attended every row (one multirow `updateAndAttend`,
+    /// which advanced its own offsets); the views only carried each row's
+    /// index side-state. Check every row advanced exactly once and drop the
+    /// bank's transient index state without advancing it again.
+    @discardableResult
+    public func finishAfterBankAttention(length: Int) -> Bool {
+        precondition(!finished && length > 0)
+        finished = true
+        guard !caches.contains(where: { $0.qwen4HasWriteFault }) else { return false }
+        precondition(
+            zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
+            "Qwen4 bank attention did not advance every KV owner exactly once")
+        release()
+        return true
     }
 
     /// The original bank remains bound to its entire cohort. Advance its

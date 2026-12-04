@@ -275,6 +275,9 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private var fusedInProj: Linear?
     private var fusedInputSourceSignature: [MLXArray]?
     private var fusedInputPermanentlyIneligible = false
+    /// Qwen4 multirow decode: the last step's batched states and the row
+    /// views it staged (see `cbv2Recurrent`). Not a module parameter.
+    private let qwen4RowBatch = Qwen4GDNRowBatch()
 
     @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
     @ParameterInfo(key: "A_log") var aLog: MLXArray
@@ -610,6 +613,11 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         if qkNormalization == .qwen4L2, case .sigmoid = norm.gateActivation,
             Qwen4ExpFusions.isEnabled
         {
+            if let fused = Qwen4ExpGDNGatedNorm.apply(
+                out: out, gate: gate, weight: norm.weight, eps: norm.eps)
+            {
+                return fused
+            }
             let normed = MLXFast.rmsNorm(out, weight: norm.weight, eps: norm.eps)
             // rmsNorm may promote a low-precision activation when the norm
             // weight is float32. Match the ordinary norm's final cast; this is
@@ -733,6 +741,20 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let v = qwen4Keep(convSplit[2].reshaped(B, S, numVHeads, headVDim))
 
+        // Qwen4: the L2 q/k norm and the decay/beta gates in one launch.
+        if qkNormalization == .qwen4L2, mask == nil, Qwen4ExpFusions.isEnabled,
+            convOut.ndim == 3, convOut.dim(1) <= 16, convOut.dtype == .bfloat16,
+            let fused = Qwen4ExpGDNL2QK.applyWithGates(
+                convOut: convOut, heads: numKHeads, dim: headKDim,
+                scale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                a: a, b: b, aLog: aLog, dtBias: dtBias)
+        {
+            let (out, newSsmState) = applyGatedDelta(
+                q: fused.q, k: fused.k, v: v, a: a, b: b,
+                state: ssmState, mask: mask, gates: (fused.g, fused.beta))
+            return (out, newConvState, newSsmState)
+        }
+
         let (qNormed, kNormed) = P.substage(
             "gdn.qk",
             {
@@ -778,14 +800,16 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         a: MLXArray,
         b: MLXArray,
         state: MLXArray?,
-        mask: MLXArray?
+        mask: MLXArray?,
+        gates: (g: MLXArray, beta: MLXArray)? = nil
     ) -> (MLXArray, MLXArray) {
         gatedDeltaUpdate(
             q: q, k: k, v: v, a: a, b: b,
             aLog: aLog, dtBias: dtBias,
             state: state, mask: mask,
             useBlockedSeq: qkNormalization == .qwen4L2,
-            fuseQwen35Gates: qkNormalization == .qwen35RMSScaled && Qwen35DecodeFusions.isEnabled)
+            fuseQwen35Gates: qkNormalization == .qwen35RMSScaled && Qwen35DecodeFusions.isEnabled,
+            precomputedGates: gates)
     }
 
     /// Run one legacy-cache verify chunk while retaining only the transformed
@@ -1073,8 +1097,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         modelLayerIndex: Int,
         recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
-        let (output, rows) = cbv2Recurrent(
-            inputs, states: recurrentState.map { $0.inputState(modelLayerIndex: modelLayerIndex) })
+        let states = recurrentState.map { $0.inputState(modelLayerIndex: modelLayerIndex) }
+        let (output, rows) =
+            qwen4CompiledDecodeStep(inputs, states: states)
+            ?? cbv2Recurrent(inputs, states: states)
         for (row, evaluation) in recurrentState.enumerated() {
             do {
                 try evaluation.stage(
@@ -1085,6 +1111,59 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             }
         }
         return output
+    }
+
+    private let compiledQwen4StepLock = NSLock()
+    private var compiledQwen4Step: (@Sendable ([MLXArray]) -> [MLXArray])?
+
+    /// Tests: whether a compiled Qwen4 decode step was built.
+    var hasCompiledQwen4DecodeStep: Bool {
+        compiledQwen4StepLock.withLock { compiledQwen4Step != nil }
+    }
+
+    /// The Qwen4 one-token decode step (`[1, 1, H]`, BF16, a carried conv and
+    /// SSM state) through one `compile` trace of `cbv2Recurrent`: the host
+    /// replays the traced graph instead of rebuilding it in Swift per layer.
+    /// The traced nodes are the uncompiled step's (MLX fuses only elementwise
+    /// chains, each op at its own dtype), so the output and both new states
+    /// are bit-identical (`Qwen4DecodeMoEGDNTests`). Taken only once the
+    /// fused input projection and the cached q/k scale exist (both evaluate
+    /// on first use) and outside the routing overrides tests scope.
+    func qwen4CompiledDecodeStep(
+        _ inputs: MLXArray, states: [CBv2RecurrentLayerState?]
+    ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
+        guard qkNormalization == .qwen4L2, Qwen4ExpCompiledGDN.isEnabled,
+            inputs.ndim == 3, inputs.dim(0) == 1, inputs.dim(1) == 1,
+            inputs.dtype == .bfloat16, states.count == 1,
+            let conv = states[0]?.conv, let ssm = states[0]?.ssm,
+            conv.dtype == .bfloat16, ssm.dtype == .float32,
+            GatedDeltaConvolution.enabledOverride == nil,
+            Qwen4ExpGDNL2QK.enabledOverride == nil,
+            Qwen4ExpGDNGatedNorm.enabledOverride == nil,
+            Qwen4ExpGDNL2QK.gatesOverride == nil,
+            Qwen4ExpGDNFusedStep.enabledOverride == nil,
+            Qwen35DecodeFusions.v2Override == nil,
+            !CBv2ForwardShapeObservation.isActive,
+            prepareFusedInputProjection()
+        else { return nil }
+        _ = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16)
+        Qwen4ExpGDNGatedNorm.prepare(eps: norm.eps)
+        Qwen4ExpGDNFusedStep.prepare(eps: norm.eps)
+        let step = compiledQwen4StepLock.withLock { () -> @Sendable ([MLXArray]) -> [MLXArray] in
+            if let compiledQwen4Step { return compiledQwen4Step }
+            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
+                [unowned self] (args: [MLXArray]) -> [MLXArray] in
+                let (output, rows) = self.cbv2Recurrent(
+                    args[0], states: [CBv2RecurrentLayerState(conv: args[1], ssm: args[2])])
+                return [output, rows[0].conv!, rows[0].ssm!]
+            }
+            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            compiledQwen4Step = fn
+            return fn
+        }
+        let out = step([inputs, conv, ssm])
+        guard out.count == 3 else { return nil }
+        return (out[0], [CBv2RecurrentLayerState(conv: out[1], ssm: out[2])])
     }
 
     /// `cbv2Forward` for given input states (nil: zeros); the caller stages the new states.
@@ -1114,14 +1193,52 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                         [1, numVHeads, headVDim, headKDim], dtype: .float32))
         }
 
-        let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
-        let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+        // Qwen4 multirow decode: when every row hands back exactly the row
+        // views the previous step staged, in the same order, that step's
+        // batched states are these rows' states; reuse them instead of
+        // concatenating copies (the same values).
+        let reused =
+            B > 1 && qkNormalization == .qwen4L2 && Qwen4GDNRowBatch.enabled
+            ? qwen4RowBatch.batched(for: states) : nil
+        let convState =
+            reused?.conv
+            ?? (convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0))
+        let ssmState =
+            reused?.ssm
+            ?? (ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0))
+        // Qwen4 one-token step: conv, q/k norm, gates, recurrence and gated
+        // norm in one launch (`Qwen4ExpGDNFusedStep`, the same values).
+        if qkNormalization == .qwen4L2, B == 1, S == 1, Qwen4ExpFusions.isEnabled,
+            case .sigmoid = norm.gateActivation, conv1d.bias == nil,
+            !(inProjQKV is HadamardQuantizedLinear),
+            let fused = Qwen4ExpGDNFusedStep.apply(
+                qkv: qkv, z: z, a: a, b: b, convState: convState,
+                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                normWeight: norm.weight, eps: norm.eps,
+                keyHeads: numKHeads, valueHeads: numVHeads)
+        {
+            let nKeep = convKernelSize - 1
+            let newConvState = fused.convInput[0..., (fused.convInput.dim(1) - nKeep)...]
+            let rows = [
+                CBv2RecurrentLayerState(
+                    conv: newConvState[0 ..< 1], ssm: fused.state[0 ..< 1])
+            ]
+            return (qwen4Linear(outProj, fused.normed.reshaped(B, S, -1)), rows)
+        }
         let (out, newConvState, newSsmState) = processChunk(
             qkv: qkv, a: a, b: b,
             convState: convState, ssmState: ssmState, mask: nil)
         let rows = (0 ..< B).map { row in
             CBv2RecurrentLayerState(
                 conv: newConvState[row ..< row + 1], ssm: newSsmState[row ..< row + 1])
+        }
+        if qkNormalization == .qwen4L2 {
+            if B > 1 && Qwen4GDNRowBatch.enabled {
+                qwen4RowBatch.record(conv: newConvState, ssm: newSsmState, rows: rows)
+            } else {
+                qwen4RowBatch.clear()
+            }
         }
 
         let normedOut = P.substage("gdn.norm") { gatedOutputNorm(out, gate: z) }
@@ -1718,6 +1835,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     let topK: Int
     private let useQwen4AffineQMM: Bool
     private let routerFinalizer: Qwen35A3BRouterFinalizer
+    private let compiledQwen4DecodeLock = NSLock()
+    private var compiledQwen4Decode: (@Sendable ([MLXArray]) -> [MLXArray])?
 
     @ModuleInfo(key: "gate") var gate: Linear
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
@@ -1799,22 +1918,106 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 self.callAsFunction($0, exactTargetVerify: exactTargetVerify)
             }
         }
+        if !exactTargetVerify, qwen4CompiledDecodeEligible(x) {
+            let out = qwen4CompiledDecode()([x])
+            if out.count == 1 { return out[0] }
+        }
+        return forwardBody(x, exactTargetVerify: exactTargetVerify)
+    }
+
+    /// Qwen4 decode and short verify columns (`[1, S, H]`, S ≤ 7, BF16)
+    /// run the block's own graph through one `compile` trace per width, so
+    /// the host replays the traced graph instead of rebuilding ~25 nodes in
+    /// Swift per layer. Every traced node is the uncompiled graph's (MLX
+    /// fuses only elementwise chains, keeping each op's dtype), so the
+    /// output is bit-identical (`Qwen4DecodeMoEGDNTests`). The width bound
+    /// keeps every column below the 64-assignment sort threshold, and the
+    /// trace is used only outside any scope that moves that threshold.
+    /// The trace holds the checkpoint banks as constants; weights are final
+    /// before the first decode.
+    private func qwen4CompiledDecodeEligible(_ x: MLXArray) -> Bool {
+        useQwen4AffineQMM && x.ndim == 3 && x.dim(0) == 1
+            && x.dim(1) >= 1 && x.dim(1) * topK < 64
+            && x.dtype == .bfloat16 && SwitchGLUSortScope.minimumAssignments == nil
+            && !CBv2ForwardShapeObservation.isActive
+            && Qwen4ExpCompiledMoE.isEnabled
+    }
+
+    private func qwen4CompiledDecode() -> @Sendable ([MLXArray]) -> [MLXArray] {
+        compiledQwen4DecodeLock.withLock {
+            if let compiledQwen4Decode { return compiledQwen4Decode }
+            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
+                [unowned self] (args: [MLXArray]) -> [MLXArray] in
+                [self.forwardBody(args[0], exactTargetVerify: false)]
+            }
+            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            compiledQwen4Decode = fn
+            return fn
+        }
+    }
+
+    /// Tests: whether a compiled Qwen4 decode trace was built.
+    var hasCompiledQwen4Decode: Bool { compiledQwen4DecodeLock.withLock { compiledQwen4Decode != nil } }
+
+    private func forwardBody(_ x: MLXArray, exactTargetVerify: Bool) -> MLXArray {
         let qwen4BatchedDecode =
             useQwen4AffineQMM && x.ndim == 3
             && x.dim(0) > 1 && x.dim(1) == 1
             && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
+        // Qwen4 MTP cohort verify `[B, S, H]` (exact multirow only; no other
+        // caller sends several rows of a verify window): each row routes as
+        // its own window does, one M = 1 projection per column.
+        let qwen4CohortVerify =
+            useQwen4AffineQMM && x.ndim == 3 && x.dim(0) > 1
+            && (2 ... Qwen4ExpAffineQMV.maxTokens).contains(x.dim(1))
+            && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
         var gates: MLXArray
         if qwen4BatchedDecode {
             gates = qwen4CanonicalBatchedRouterProjection(gate, x)
-        } else {
+        } else if qwen4CohortVerify {
             gates =
-                exactTargetVerify || qwen4RoutesTimewise(x)
-                ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
+                qwen4RowExactRouterProjection(gate, x)
+                ?? concatenated(
+                    (0 ..< x.dim(0)).map { row in
+                        qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
+                    }, axis: 0)
+        } else {
+            if qwen4RoutesTimewise(x), let rows = qwen4RowExactRouterProjection(gate, x) {
+                // One gathered GEMV, every column with its M = 1 bits.
+                gates = rows
+            } else {
+                gates =
+                    exactTargetVerify || qwen4RoutesTimewise(x)
+                    ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
+            }
         }
-        gates = MLX.softmax(gates, axis: -1, precise: true)
+        // Qwen4 decode, one or two rows: after the router GEMV, the whole
+        // block in two launches (router softmax/top-8 folded into the front).
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
+            Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
+            x.dim(0) * x.dim(1) <= Qwen4ExpMoEDecodeFolds.maxRows,
+            let block = Qwen4ExpMoEDecodeFolds.routedBlock(
+                x, routerLogits: gates, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate, sharedDown: sharedExpert.downProj,
+                switchMLP: switchMLP, outputShape: x.shape)
+        {
+            return block
+        }
 
-        let (inds, scores) = Qwen4ExpDecodeProfile.substage(
-            "moe.router", { routerFinalizer(gates) }, arrays: { [$0.0, $0.1] })
+        let inds: MLXArray
+        let scores: MLXArray
+        if useQwen4AffineQMM, numExperts == 256, topK == 8, normTopkProb,
+            Qwen4ExpRowOwnedRouter.enabled(),
+            let fused = Qwen4ExpFusedRouter.apply(gates)
+        {
+            // The precise softmax and the row-owned top-8 in one launch.
+            (inds, scores) = (fused.expertIDs, fused.routeScores)
+        } else {
+            gates = MLX.softmax(gates, axis: -1, precise: true)
+            (inds, scores) = routerFinalizer(gates)
+        }
 
         let tokenShape = x.shape
         let flattened = qwen35FlattenMoEInputs(x: x, indices: inds, scores: scores)
@@ -1826,6 +2029,56 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 flatX, flatIndices, weights: flatScores.asType(x.dtype),
                 fuseSortedReduction: true, isProductionPrefill: true
             ).reshaped(tokenShape)
+        }
+
+        // Qwen4 decode, one or two rows: the shared expert's front, the
+        // routed experts' gate/up and SwiGLU in one launch, then the down
+        // projections, weighted sum and gated shared combine in one more.
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            flatIndices.size < 64, flatIndices.ndim == 2,
+            flatIndices.dim(0) <= Qwen4ExpMoEDecodeFolds.maxRows,
+            let front = Qwen4ExpMoEDecodeFolds.moeFront(
+                x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),
+            let tail = Qwen4ExpMoEDecodeFolds.tail(
+                swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
+                down: front.down, flatIndices: flatIndices,
+                weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
+                outputShape: tokenShape)
+        {
+            return tail
+        }
+
+        // Qwen4 decode / short verify: the shared expert's gate, up, SwiGLU
+        // and gate logit in one launch, and for one or two rows the routed
+        // weighted sum and the shared combine in one more
+        // (`Qwen4ExpMoEDecodeFolds`, the separate launches' values).
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            flatIndices.size < 64,
+            let front = Qwen4ExpMoEDecodeFolds.sharedExpertFront(
+                x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate)
+        {
+            let weights = flatScores.asType(x.dtype)
+            if let tail = Qwen4ExpMoEDecodeFolds.tail(
+                swiglu: front.swiglu, sharedDown: sharedExpert.downProj, switchMLP: switchMLP,
+                flatX: flatX, flatIndices: flatIndices, weights: weights,
+                gateLogit: front.gateLogit, outputShape: tokenShape)
+            {
+                return tail
+            }
+            let sharedY = Qwen4ExpAffineQMM.apply(sharedExpert.downProj, front.swiglu)
+            let routedRows = switchMLP(flatX, flatIndices)
+            if let folded = Qwen4ExpMoEDecodeFolds.combine(
+                routed: routedRows, scores: weights, sharedGate: front.gateLogit,
+                shared: sharedY, outputShape: tokenShape)
+            {
+                return folded
+            }
+            let combined = weightedExpertSum(routedRows, weights).reshaped(tokenShape)
+            return Qwen4ExpFusions.sharedExpertCombine(combined, front.gateLogit, sharedY)
         }
 
         let combined: MLXArray
@@ -3394,5 +3647,52 @@ extension Qwen35Model: MTPCapable {
 
     public func makeMTPCache() -> [any KVCache] {
         languageModel.makeMTPCache()
+    }
+}
+
+/// The batched recurrent states of a Qwen4 GDN layer's last multirow decode
+/// step and the per-row views it staged. A following step whose rows hand
+/// back exactly those view objects, in order, reads the batched arrays
+/// directly (`cbv2Recurrent`); any other step concatenates its rows as
+/// before. Identity, never values, decides a match, so a reused state is the
+/// same values the concatenation would copy.
+/// `DARKBLOOM_QWEN4_GDN_ROW_BATCH=0` always concatenates.
+final class Qwen4GDNRowBatch {
+    static let enabledByEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_GDN_ROW_BATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var enabledOverride: Bool?
+    static var enabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    private var conv: MLXArray?
+    private var ssm: MLXArray?
+    private var convRows: [MLXArray] = []
+    private var ssmRows: [MLXArray] = []
+
+    func batched(for states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
+        guard let conv, let ssm, states.count == convRows.count, states.count == ssmRows.count
+        else { return nil }
+        for (index, state) in states.enumerated() {
+            guard let state, let rowConv = state.conv, let rowSSM = state.ssm,
+                rowConv === convRows[index], rowSSM === ssmRows[index]
+            else { return nil }
+        }
+        return (conv, ssm)
+    }
+
+    func record(conv: MLXArray, ssm: MLXArray, rows: [CBv2RecurrentLayerState]) {
+        self.conv = conv
+        self.ssm = ssm
+        convRows = rows.compactMap(\.conv)
+        ssmRows = rows.compactMap(\.ssm)
+    }
+
+    func clear() {
+        conv = nil
+        ssm = nil
+        convRows = []
+        ssmRows = []
     }
 }

@@ -58,6 +58,97 @@ enum Qwen4ExpGDNL2QK {
         return (outputs[0], outputs[1])
     }
 
+    /// `apply` plus `Qwen4ExpFusions.gdnGates` in the same launch: extra
+    /// threadgroups write `g = exp(-exp(f32(A_log)) * softplus(a + dt_bias))`
+    /// and `beta = f32(sigmoid(b))` `[B, S, Hv]` with the compiled chain's
+    /// functors (MLX's `LogAddExp`, `Exp`, `Sigmoid`) and dtypes. Nil where
+    /// not covered. Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_GATES=0`.
+    static let gatesEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FUSED_GATES"] != "0"
+    @TaskLocal static var gatesOverride: Bool?
+
+    static func applyWithGates(
+        convOut: MLXArray, heads: Int, dim: Int, scale: MLXArray,
+        a: MLXArray, b: MLXArray, aLog: MLXArray, dtBias: MLXArray
+    ) -> (q: MLXArray, k: MLXArray, g: MLXArray, beta: MLXArray)? {
+        guard gatesOverride ?? gatesEnabled, isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            convOut.ndim == 3, convOut.dtype == .bfloat16, dim == 128, heads >= 1,
+            convOut.dim(1) >= 1, convOut.dim(1) <= 16,
+            convOut.dim(2) >= 2 * heads * dim,
+            scale.dtype == .bfloat16, scale.size == 1,
+            a.ndim == 3, b.shape == a.shape, a.dim(0) == convOut.dim(0),
+            a.dim(1) == convOut.dim(1), a.dtype == .bfloat16, b.dtype == .bfloat16,
+            aLog.ndim == 1, dtBias.ndim == 1, aLog.dim(0) == a.dim(2),
+            dtBias.dim(0) == a.dim(2), aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
+            a.dim(2) >= 1, a.dim(2) <= 128
+        else { return nil }
+        let batch = convOut.dim(0)
+        let steps = convOut.dim(1)
+        let valueHeads = a.dim(2)
+        let outputs = gatesKernel(
+            [convOut, scale.reshaped([1]), a, b, aLog, dtBias],
+            template: [("T", convOut.dtype), ("D", dim), ("H", heads), ("HV", valueHeads)],
+            grid: (32, heads, batch * steps * 3), threadGroup: (32, 1, 1),
+            outputShapes: [
+                [batch, steps, heads, dim], [batch, steps, heads, dim],
+                [batch, steps, valueHeads], [batch, steps, valueHeads],
+            ],
+            outputDTypes: [convOut.dtype, convOut.dtype, .float32, .float32])
+        return (outputs[0], outputs[1], outputs[2], outputs[3])
+    }
+
+    private static let gatesKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_l2_qk_gates", inputNames: ["conv", "qs", "ga", "gb", "alog", "dtb"],
+        outputNames: ["qn", "kn", "g", "beta"],
+        source: """
+            const uint gz = threadgroup_position_in_grid.z;
+            const uint gS = conv_shape[1];
+            const uint gB = conv_shape[0];
+            if (gz >= gB * gS * 2) {
+              // Gates: one threadgroup per (b, s); lanes walk the value heads.
+              if (threadgroup_position_in_grid.y != 0) { return; }
+              const uint gbs = gz - gB * gS * 2;
+              const uint bb = gbs / gS;
+              const uint ss = gbs % gS;
+              for (uint h = thread_index_in_simdgroup; h < uint(HV); h += 32) {
+                const T av = ga[bb * ga_strides[0] + ss * ga_strides[1] + h * ga_strides[2]];
+                const T bv = gb[bb * gb_strides[0] + ss * gb_strides[1] + h * gb_strides[2]];
+                const T sum = av + dtb[h * dtb_strides[0]];
+                const T sp = Qwen4GatesLogAddExp()(sum, static_cast<T>(0));
+                const float decay = -metal::precise::exp(static_cast<float>(alog[h * alog_strides[0]]));
+                const float scaled = decay * static_cast<float>(sp);
+                g[gbs * HV + h] = metal::precise::exp(scaled);
+                beta[gbs * HV + h] = static_cast<float>(Qwen4GatesSigmoid()(bv));
+              }
+              return;
+            }
+        """ + source,
+        header: """
+            struct Qwen4GatesSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            struct Qwen4GatesLogAddExp {
+              template <typename U>
+              U operator()(U x, U y) thread {
+                if (metal::isnan(x) || metal::isnan(y)) {
+                  return metal::numeric_limits<U>::quiet_NaN();
+                }
+                constexpr U inf = metal::numeric_limits<U>::infinity();
+                U maxval = metal::max(x, y);
+                U minval = metal::min(x, y);
+                return (minval == -inf || maxval == inf)
+                    ? maxval
+                    : (maxval + log1p(metal::exp(minval - maxval)));
+              }
+            };
+            """,
+        ensureRowContiguous: false)
+
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_gdn_l2_qk", inputNames: ["conv", "qs"],
         outputNames: ["qn", "kn"], source: source, ensureRowContiguous: false)
@@ -97,4 +188,383 @@ enum Qwen4ExpGDNL2QK {
           dst[base + i] = y;
         }
         """
+}
+
+/// The Qwen4 Gated DeltaNet's one-token decode step replays one `compile`
+/// trace (`Qwen35GatedDeltaNet.qwen4CompiledDecodeStep`). Diagnostic only:
+/// `DARKBLOOM_QWEN4_COMPILED_GDN=0` builds the step node by node (the same
+/// values).
+enum Qwen4ExpCompiledGDN {
+    static let flag = "DARKBLOOM_QWEN4_COMPILED_GDN"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}
+
+/// The Qwen4 Gated DeltaNet's gated output norm for BF16 decode and verify
+/// rows in one launch: `MLXFast.rmsNorm(out, weight, eps)` over each
+/// 128-value head (MLX's `rms_single_row`: four values a lane, one SIMD
+/// sum, `precise::rsqrt(sum / D + eps)`, `w * T(x * inv)`), then
+/// `Qwen4ExpFusions.gatedNormFinish` (`sigmoid(float(gate)) * float(normed)`
+/// rounded to BF16). Two launches become one, the same values; gated on the
+/// verified GPU families. Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_NORM=0`.
+enum Qwen4ExpGDNGatedNorm {
+    static let flag = "DARKBLOOM_QWEN4_GDN_FUSED_NORM"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// `out`, `gate` `[B, S, H, 128]` BF16 and `weight [128]` BF16; nil
+    /// where not covered.
+    static func apply(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
+        guard isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            out.ndim == 4, out.dim(-1) == 128, out.dtype == .bfloat16,
+            gate.shape == out.shape, gate.dtype == .bfloat16,
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16,
+            out.dim(1) >= 1, out.dim(1) <= 16
+        else { return nil }
+        let rows = out.size / 128
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        return kernel(
+            [out, gate, weight, epsilon],
+            template: [("T", out.dtype)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+    }
+
+    /// The epsilon constant evaluates on first use; create it before any
+    /// compile trace reaches `apply`.
+    static func prepare(eps: Float) {
+        _ = ResidualRMSNorm.Constants.shared.epsilon(eps)
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
+        outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
+
+    private static let header = """
+        struct Qwen4NormSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        """
+
+    // `rms_single_row` (axis 128, N_READS = 4, one SIMD group; its second
+    // SIMD sum adds zeros) with the norm weight, then the sigmoid gate.
+    private static let source = """
+        constexpr int N_READS = 4;
+        constexpr int D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.y;
+        const device T* xr = x + size_t(row) * D + lane * N_READS;
+        const device T* gr = gate + size_t(row) * D + lane * N_READS;
+        device T* yr = y + size_t(row) * D + lane * N_READS;
+        float thread_x[N_READS];
+        float acc = 0;
+        for (int i = 0; i < N_READS; i++) {
+          thread_x[i] = xr[i];
+          acc += thread_x[i] * thread_x[i];
+        }
+        acc = simd_sum(acc);
+        acc = simd_sum(lane == 0 ? acc : 0.0f);
+        const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        for (int i = 0; i < N_READS; i++) {
+          const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
+          const float g = Qwen4NormSigmoid()(static_cast<float>(gr[i]));
+          yr[i] = static_cast<T>(g * static_cast<float>(normed));
+        }
+        """
+}
+
+/// The whole Qwen4 Gated DeltaNet one-token step between the two projections
+/// in ONE launch, one threadgroup (32 SIMD groups) per (row, value head):
+///   1. SIMD groups 0/1/2 run the causal conv + SiLU of this head's q, k
+///      (key head hv / (HV / HK)) and v channels with `GatedDeltaConvolution`'s
+///      arithmetic, then the L2 q/k norm with `Qwen4ExpGDNL2QK`'s; one SIMD
+///      group the head's decay and beta with `applyWithGates`'. Results go to
+///      threadgroup memory at the types those launches write. The conv input
+///      (`[state; x]`) is written once per channel.
+///   2. `gated_delta_step` (T = 1): every SIMD group runs four value rows,
+///      each with the stock kernel's lane layout (32 lanes x Dk/32 keys), its
+///      Kahan `kv_mem` and its two `simd_sum`s.
+///   3. SIMD group 0 runs `Qwen4ExpGDNGatedNorm` on the head's 128 outputs.
+/// Every value takes the separate launches' arithmetic in the same order;
+/// only where the intermediates live changes. Four launches become one.
+/// Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_STEP=0`.
+enum Qwen4ExpGDNFusedStep {
+    static let enabledByEnvironment =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FUSED_STEP"] != "0"
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    struct Output {
+        let normed: MLXArray
+        let convInput: MLXArray
+        let state: MLXArray
+    }
+
+    /// `qkv [B, 1, C]`, `z [B, 1, HV, 128]`, `a`, `b [B, 1, HV]` (views of the
+    /// fused input projection), `convState [B, K-1, C]`, `ssm [B, HV, 128,
+    /// 128]` FP32; nil where not covered.
+    static func apply(
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
+        guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
+            Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
+            Qwen4ExpGDNGatedNorm.isEnabled, Qwen4ExpGDNFusedConvolution.enabled(),
+            GatedDeltaConvolution.isEnabled,
+            Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            qkv.ndim == 3, qkv.dim(1) == 1, qkv.dtype == .bfloat16,
+            convState.ndim == 3, convState.dtype == .bfloat16,
+            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
+            convState.dim(1) == 3, convWeight.ndim == 3, convWeight.dim(1) == 4,
+            convWeight.dim(2) == 1, convWeight.dim(0) == qkv.dim(2),
+            convWeight.dtype == .bfloat16,
+            keyHeads >= 1, valueHeads % keyHeads == 0,
+            qkv.dim(2) == (2 * keyHeads + valueHeads) * 128,
+            z.ndim == 4, z.dim(0) == qkv.dim(0), z.dim(1) == 1, z.dim(2) == valueHeads,
+            z.dim(3) == 128, z.dtype == .bfloat16,
+            a.ndim == 3, b.shape == a.shape, a.dim(0) == qkv.dim(0), a.dim(1) == 1,
+            a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
+            aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
+            aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
+            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32,
+            normWeight.shape == [128], normWeight.dtype == .bfloat16,
+            qScale.dtype == .bfloat16, qScale.size == 1
+        else { return nil }
+        let batch = qkv.dim(0)
+        let channels = qkv.dim(2)
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        let outputs = kernel(
+            [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon],
+            template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                ("C", channels)],
+            grid: (32, 32, batch * valueHeads), threadGroup: (32, 32, 1),
+            outputShapes: [[batch, 1, valueHeads, 128], [batch, 4, channels], ssm.shape],
+            outputDTypes: [.bfloat16, .bfloat16, .float32])
+        return Output(normed: outputs[0], convInput: outputs[1], state: outputs[2])
+    }
+
+    /// Constants the launch reads; create them before any compile trace.
+    static func prepare(eps: Float) {
+        _ = ResidualRMSNorm.Constants.shared.epsilon(eps)
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_decode_step",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+            "nw", "eps"],
+        outputNames: ["y", "conv_input", "state_out"],
+        source: """
+            constexpr int D = 128;
+            constexpr int N_READS = 4;
+            constexpr int KEPT = 3;
+            constexpr int n_per_t = D / 32;
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint n = threadgroup_position_in_grid.z;
+            const uint bb = n / uint(HV);
+            const uint hv = n % uint(HV);
+            const uint hk = hv / uint(HV / HK);
+            threadgroup T tq[D];
+            threadgroup T tk[D];
+            threadgroup T tv[D];
+            threadgroup T ty[D];
+            threadgroup float tg_g[1];
+            threadgroup float tg_beta[1];
+
+            if (sg < 3) {
+              const bool is_q = sg == 0;
+              const bool is_k = sg == 1;
+              const uint channel_base = is_q ? hk * uint(D)
+                  : (is_k ? uint(HK) * uint(D) + hk * uint(D)
+                          : 2 * uint(HK) * uint(D) + hv * uint(D));
+              const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
+              T x[N_READS];
+              for (int i = 0; i < N_READS; i++) {
+                const uint c = channel_base + lane * N_READS + uint(i);
+                // GatedDeltaConvolution: [state; x] rows read through their
+                // strides, float accumulation over the taps, SiLU at T.
+                float acc = 0.0;
+                for (int tap = 0; tap < KEPT + 1; ++tap) {
+                  const T row_v = tap < KEPT
+                      ? st[bb * st_strides[0] + tap * st_strides[1] + c * st_strides[2]]
+                      : qkv[bb * qkv_strides[0] + c * qkv_strides[2]];
+                  acc += static_cast<float>(row_v) * cw[c * cw_strides[0] + tap * cw_strides[1]];
+                }
+                const T conv = static_cast<T>(acc);
+                const T sig = Qwen4StepConvSigmoid()(conv);
+                x[i] = conv * sig;
+                if (write_conv) {
+                  for (int r = 0; r < KEPT; ++r) {
+                    conv_input[(size_t(bb) * (KEPT + 1) + r) * C + c] =
+                        st[bb * st_strides[0] + r * st_strides[1] + c * st_strides[2]];
+                  }
+                  conv_input[(size_t(bb) * (KEPT + 1) + KEPT) * C + c] =
+                      qkv[bb * qkv_strides[0] + c * qkv_strides[2]];
+                }
+              }
+              if (is_q || is_k) {
+                // Qwen4ExpGDNL2QK.
+                T total = static_cast<T>(0);
+                for (int i = 0; i < N_READS; i++) {
+                  const T squared = x[i] * x[i];
+                  total = squared + total;
+                }
+                total = static_cast<T>(simd_sum(static_cast<float>(total)));
+                total = static_cast<T>(0) + total;
+                const T shifted = total + static_cast<T>(1e-6f);
+                const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+                const T scale = qs[0];
+                for (int i = 0; i < N_READS; i++) {
+                  T yv = x[i] * inv;
+                  if (is_q) {
+                    yv = yv * scale;
+                    tq[lane * N_READS + i] = yv;
+                  } else {
+                    tk[lane * N_READS + i] = yv;
+                  }
+                }
+              } else {
+                for (int i = 0; i < N_READS; i++) {
+                  tv[lane * N_READS + i] = x[i];
+                }
+              }
+            } else if (sg == 3 && lane == 0) {
+              // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups.
+              const T av = ga[bb * ga_strides[0] + hv * ga_strides[2]];
+              const T bv = gb[bb * gb_strides[0] + hv * gb_strides[2]];
+              const T sum = av + dtb[hv * dtb_strides[0]];
+              const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
+              const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
+              const float scaled = decay * static_cast<float>(sp);
+              tg_g[0] = metal::precise::exp(scaled);
+              tg_beta[0] = static_cast<float>(Qwen4StepSigmoid()(bv));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // gated_delta_step, T = 1, four value rows per SIMD group.
+            {
+              const uint dk_idx = lane;
+              const float g_v = tg_g[0];
+              const float beta_v = tg_beta[0];
+              for (int r = 0; r < 4; ++r) {
+                const uint dv_idx = sg + 32 * uint(r);
+                auto i_state = state_in + (n * D + dv_idx) * D;
+                auto o_state = state_out + (n * D + dv_idx) * D;
+                float state[n_per_t];
+                for (int i = 0; i < n_per_t; ++i) {
+                  auto s_idx = n_per_t * dk_idx + i;
+                  state[i] = static_cast<float>(i_state[s_idx]);
+                }
+                float kv_mem = 0.0f;
+                {
+                  #pragma clang fp reassociate(off)
+                  #pragma clang fp contract(off)
+                  float kv_compensation = 0.0f;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    auto s_idx = n_per_t * dk_idx + i;
+                    state[i] = state[i] * g_v;
+                    auto product = state[i] * tk[s_idx];
+                    auto corrected = product - kv_compensation;
+                    auto next_sum = kv_mem + corrected;
+                    kv_compensation = (next_sum - kv_mem) - corrected;
+                    kv_mem = next_sum;
+                  }
+                }
+                kv_mem = simd_sum(kv_mem);
+                auto delta = (tv[dv_idx] - kv_mem) * beta_v;
+                float out = 0.0f;
+                for (int i = 0; i < n_per_t; ++i) {
+                  auto s_idx = n_per_t * dk_idx + i;
+                  state[i] = state[i] + tk[s_idx] * delta;
+                  out += state[i] * tq[s_idx];
+                }
+                out = simd_sum(out);
+                if (lane == 0) {
+                  ty[dv_idx] = static_cast<T>(out);
+                }
+                for (int i = 0; i < n_per_t; ++i) {
+                  auto s_idx = n_per_t * dk_idx + i;
+                  o_state[s_idx] = static_cast<float>(state[i]);
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0) {
+              // Qwen4ExpGDNGatedNorm.
+              const uint base = lane * N_READS;
+              float thread_x[N_READS];
+              float acc = 0;
+              for (int i = 0; i < N_READS; i++) {
+                thread_x[i] = ty[base + i];
+                acc += thread_x[i] * thread_x[i];
+              }
+              acc = simd_sum(acc);
+              acc = simd_sum(lane == 0 ? acc : 0.0f);
+              const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+              for (int i = 0; i < N_READS; i++) {
+                const T normed = nw[base + i] * static_cast<T>(thread_x[i] * inv_mean);
+                const T zv = zg[bb * zg_strides[0] + hv * zg_strides[2] + (base + i) * zg_strides[3]];
+                const float g = Qwen4StepSigmoid()(static_cast<float>(zv));
+                y[size_t(n) * D + base + i] = static_cast<T>(g * static_cast<float>(normed));
+              }
+            }
+            """,
+        header: """
+            struct Qwen4StepConvSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            struct Qwen4StepSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            struct Qwen4StepLogAddExp {
+              template <typename U>
+              U operator()(U x, U y) thread {
+                if (metal::isnan(x) || metal::isnan(y)) {
+                  return metal::numeric_limits<U>::quiet_NaN();
+                }
+                constexpr U inf = metal::numeric_limits<U>::infinity();
+                U maxval = metal::max(x, y);
+                U minval = metal::min(x, y);
+                return (minval == -inf || maxval == inf)
+                    ? maxval
+                    : (maxval + log1p(metal::exp(minval - maxval)));
+              }
+            };
+            """,
+        ensureRowContiguous: true)
 }

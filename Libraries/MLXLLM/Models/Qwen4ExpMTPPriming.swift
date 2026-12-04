@@ -21,11 +21,24 @@ enum Qwen4ExpMTPPriming {
 
     enum ReplayPolicy { case full, coldOnly, unprimed }
 
+    /// The policy when neither switch is set. Flash-Next (`qwen4_exp`) keeps
+    /// its qualified carry-only head. The Qwen4 MoE family (`qwen4_moe`) folds
+    /// the whole trusted prompt history into the head before its first draft,
+    /// as the reference runtime primes its head during prefill (omlx
+    /// `mlx_lm_mtp/prompt_priming.py`); a restored prefix replays the
+    /// checkpointed history the same way, so cached and uncached prompts
+    /// still initialize identically. `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY=1`
+    /// restores the carry-only head for every target.
+    static func defaultReplayPolicy(modelType: String) -> ReplayPolicy {
+        Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: modelType) ? .full : .unprimed
+    }
+
     /// Prefix checkpoints contain unprimed target history. The default must
     /// initialize that history exactly like the same uncached prompt. The old
     /// explicit cold-only switch retains its narrower experimental behavior.
     static func replayPolicy(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultPolicy: ReplayPolicy = .unprimed
     ) -> ReplayPolicy {
         func enabled(_ value: String) -> Bool {
             ["1", "true", "yes", "on"].contains(
@@ -37,7 +50,7 @@ enum Qwen4ExpMTPPriming {
         if let value = environment[skipColdPromptReplayEnvironmentFlag] {
             return enabled(value) ? .coldOnly : .full
         }
-        return .unprimed
+        return defaultPolicy
     }
 
     static func skipsColdPromptReplay(
