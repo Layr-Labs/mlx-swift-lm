@@ -84,6 +84,10 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(rows("qwen4_moe_text", .some(nil), 10) == nil)
         #expect(rows("qwen4_exp_text", .some(4096), 10) == 4096)
         #expect(rows("qwen4_moe_text", .some(4096), 4096) == nil)
+        #expect(A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_moe_text", override: nil))
+        #expect(!A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_exp_text", override: true))
         #expect(A.qwen4MoEDraftVocabularyTiers.allSatisfy { $0 % 64 == 0 })
         #expect(A.qwen4MoEDraftVocabularyTiers.last! >= 151_643)
     }

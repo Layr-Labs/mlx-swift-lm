@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 
 /// Qwen4 MoE blocks at the Qwen 3.6 A3B router geometry (E256/K8, normalized,
 /// hidden 2048: the Qwen4 35B-A3B) finalize BF16 probability rows with the
@@ -220,6 +221,88 @@ enum Qwen4ExpFusedRouter {
                       merged_probabilities[source] / float(rounded_denominator));
                 }
               }
+            }
+            """,
+        ensureRowContiguous: true)
+}
+
+/// The unquantized BF16 router projection `x @ W^T` of one request's 1...16
+/// token rows with one SIMD group per (expert, row) instead of MLX's four
+/// experts per SIMD group. Each SIMD group runs MLX's one-row `gemv` arithmetic
+/// for its row (`gemv_bfloat16_bm4_bn1_sm1_sn32_tm4_tn4`: lane l takes four
+/// consecutive inputs of every 128-wide block, `result += T(w) * float(x)`
+/// in block order, then the `simd_shuffle_down` tree), so every logit keeps
+/// its bits while the weight read spreads over 4x the SIMD groups. A window's
+/// rows of one expert are adjacent, so the expert's weight row is fetched
+/// once. Diagnostic only: `DARKBLOOM_QWEN4_ROUTER_GEMV=0`.
+enum Qwen4ExpRouterGEMV {
+    static let enabledByEnvironment =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_ROUTER_GEMV"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// `linear(x)` for `x [1, S, K]` (each row as its own one-row call), or
+    /// nil where MLX's one-row kernel is not the `bm4/tm4/tn4` gemv.
+    static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        guard isEnabled, ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Linear.self),
+            linear.bias == nil, Device.defaultDevice().deviceType == .gpu
+        else { return nil }
+        let weight = linear.weight
+        guard weight.ndim == 2, [.bfloat16, .float16, .float32].contains(weight.dtype),
+            x.dtype == weight.dtype, x.ndim == 3, x.dim(0) == 1, (1 ... 16).contains(x.dim(1)),
+            x.dim(2) == weight.dim(1)
+        else { return nil }
+        let outputs = weight.dim(0)
+        let inputs = weight.dim(1)
+        // MLX's choice for M = 1: bm 4 (out < 4096), K > 64, K < 16 x out;
+        // whole 128-wide blocks and whole 16-row tiles (no tail adjustment).
+        guard outputs % 16 == 0, outputs < 4096, inputs % 128 == 0, inputs > 64,
+            inputs < 16 * outputs
+        else { return nil }
+        let rows = x.dim(1)
+        let result = kernel(
+            [x, weight],
+            template: [("T", x.dtype), ("K", inputs), ("N", outputs), ("R", rows)],
+            grid: (32, outputs * rows, 1), threadGroup: (32, 4, 1),
+            outputShapes: [[1, rows, outputs]], outputDTypes: [x.dtype])
+        return result[0]
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_router_gemv_sg",
+        inputNames: ["x", "w"],
+        outputNames: ["y"],
+        source: """
+            constexpr int TN = 4;
+            constexpr int BLOCK_N = 32 * TN;
+            const uint lane = thread_index_in_simdgroup;
+            const uint g = threadgroup_position_in_grid.y * 4 + simdgroup_index_in_threadgroup;
+            const uint n = g / uint(R);
+            const uint row = g % uint(R);
+            const device T* mat = w + size_t(n) * K;
+            const device T* in_vec = x + size_t(row) * K;
+            float result = 0.0f;
+            thread T inter[TN];
+            thread float v_coeff[TN];
+            int bn = int(lane) * TN;
+            for (int i = 0; i < K / BLOCK_N; ++i) {
+              for (int tn = 0; tn < TN; tn++) {
+                v_coeff[tn] = static_cast<float>(in_vec[bn + tn]);
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                inter[tn] = mat[bn + tn];
+              }
+              for (int tn = 0; tn < TN; tn++) {
+                result += inter[tn] * v_coeff[tn];
+              }
+              bn += BLOCK_N;
+            }
+            for (ushort sn = 16; sn >= 1; sn >>= 1) {
+              result += simd_shuffle_down(result, sn);
+            }
+            if (lane == 0) {
+              y[size_t(row) * N + n] = static_cast<T>(result);
             }
             """,
         ensureRowContiguous: true)
