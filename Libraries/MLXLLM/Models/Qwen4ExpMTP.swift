@@ -888,6 +888,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         supportsDepthZeroChaining && Self.chainedBaseline
     }
     static let chainedBaseline = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE")
+    /// A cohort bucket whose measured depth-one round costs at least two
+    /// chained plain steps stays at depth zero (no acceptance can pay for it),
+    /// rechecked periodically. `DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN=0` keeps
+    /// drafting and exploring there.
+    public var holdsUnprofitableCohortsAtDepthZero: Bool {
+        pricesCohortPlainStepsAsChained && Self.cohortBreakEven
+    }
+    static let cohortBreakEven = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN")
 
     static func enabledUnlessOff(
         _ key: String,

@@ -1466,6 +1466,48 @@ final class CBv2MTPRoundDriver {
     /// Cohort chained-plain probes started (tests and diagnostics).
     private(set) var chainedProbes = 0
 
+    /// The rows' mean first-draft acceptance plus a margin
+    /// (`cohortBreakEvenMargin`), the tokens a depth-one round can expect to
+    /// add per row; 1 (the full-acceptance bound) without rows or estimates.
+    func cohortFirstDraftGain(_ rows: [CBv2RequestID]) -> Double {
+        let firsts = rows.compactMap { requestAcceptance[$0]?.probabilities.first }
+        guard !firsts.isEmpty, firsts.count == rows.count else { return 1 }
+        let mean = firsts.reduce(0, +) / Double(firsts.count)
+        return min(1, mean + Self.cohortBreakEvenMargin)
+    }
+    /// Headroom over the measured acceptance before a bucket is held.
+    static let cohortBreakEvenMargin = 0.1
+
+    /// Held plans after which a held cohort bucket lets one plan through.
+    static let cohortBreakEvenRecheckInterval = 256
+    private var cohortBreakEvenHeld: [Int: Int] = [:]
+    /// Cohort plans held at depth zero by the break-even rule (diagnostics).
+    private(set) var cohortBreakEvenHolds = 0
+
+    /// Whether this cohort plan stays at depth zero because no depth-one
+    /// round can pay for its bucket (`holdsUnprofitableCohortsAtDepthZero`).
+    /// `advances` is false for a preview of the same plan.
+    func holdsCohortAtDepthZero(
+        decodeRowBucket bucket: Int, rows: [CBv2RequestID] = [], advances: Bool
+    ) -> Bool {
+        guard bucket > 1, pricesCohortPlainStepsAsChained,
+            (drafter as? any CBv2MTPRequestStatefulDrafter)?.holdsUnprofitableCohortsAtDepthZero
+                == true,
+            let cost = rawCostEstimators[bucket],
+            cost.cohortDraftingCannotPay(gain: cohortFirstDraftGain(rows))
+        else { return false }
+        let held = (cohortBreakEvenHeld[bucket] ?? 0) + 1
+        if held >= Self.cohortBreakEvenRecheckInterval {
+            if advances { cohortBreakEvenHeld[bucket] = 0 }
+            return false
+        }
+        if advances {
+            cohortBreakEvenHeld[bucket] = held
+            cohortBreakEvenHolds &+= 1
+        }
+        return true
+    }
+
     func chainedBaselineSamplesForTesting(decodeRowBucket: Int) -> Int {
         rawCostEstimators[decodeRowBucket]?.chainedBaselineSamples ?? 0
     }
