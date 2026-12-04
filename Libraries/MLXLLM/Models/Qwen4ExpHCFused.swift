@@ -875,6 +875,7 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
     }
     threadgroup float hc_part[4 * NSIMD];
     threadgroup float staged_q[STAGED * 32];
+    threadgroup float lead_q[4 * 32];
 
     {
         const int s = int(sg) / 4;
@@ -964,14 +965,23 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0) return;
-        for (int row = 0; row < 4; ++row) {
-            for (int b = NQ; b < NB; ++b) {
-                result[row] += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+        // SIMD group 0's running lane chains; SIMD group r (r < 4) then
+        // finishes row r with the staged blocks in block order.
+        if (sg == 0) {
+            for (int row = 0; row < 4; ++row) {
+                lead_q[row * 32 + int(lane)] = result[row];
             }
-            result[row] = simd_sum(result[row]);
-            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(result[row]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= 4) return;
+        {
+            const int row = int(sg);
+            float acc = lead_q[row * 32 + int(lane)];
+            for (int b = NQ; b < NB; ++b) {
+                acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
         }
         return;
     }
@@ -1025,14 +1035,21 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    for (int row = 0; row < 4; ++row) {
-        for (int b = NE; b < NB; ++b) {
-            result[row] += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+    if (sg == 0) {
+        for (int row = 0; row < 4; ++row) {
+            lead_q[row * 32 + int(lane)] = result[row];
         }
-        result[row] = simd_sum(result[row]);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(result[row]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg >= 4) return;
+    {
+        const int row = int(sg);
+        float acc = lead_q[row * 32 + int(lane)];
+        for (int b = NE; b < NB; ++b) {
+            acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(acc);
     }
     """
 }
