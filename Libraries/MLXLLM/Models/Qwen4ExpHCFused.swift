@@ -656,6 +656,32 @@ extension Qwen4ExpHCFused {
             plan.hidden.isMultiple(of: 256), plan.hidden / 128 <= 32,
             let downBiases = bank.down.biases, let injectBiases = bank.injection.biases
         else { return nil }
+        // Sixteen-way split (one 4-row quad a threadgroup) where it fits.
+        if let staged = wideStagedBlocks(
+            hidden: plan.hidden, width: width, downBits: bank.down.bits,
+            injectBits: bank.injection.bits), bank.rows % 4 == 0
+        {
+            let outputs = normHybridWideKernel(rows: bank.rows)(
+                [
+                    hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
+                    bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
+                    injectBiases,
+                ],
+                template: [
+                    ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
+                    ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
+                    ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
+                ],
+                grid: (512, bank.rows / 4 + 1, tokens),
+                threadGroup: (512, 1, 1),
+                outputShapes: [
+                    residual ? [1, tokens, width] : [1], [1, tokens, width],
+                    [1, tokens, bank.rows + plan.hcCount],
+                ],
+                outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
+            Qwen4ExpHCHybridInvocation.recordNative()
+            return (residual ? outputs[0] : hyper, outputs[1], outputs[2])
+        }
         guard
             let staged = stagedBlocks(
                 hidden: plan.hidden, width: width, downBits: bank.down.bits,
@@ -682,6 +708,50 @@ extension Qwen4ExpHCFused {
             outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
         Qwen4ExpHCHybridInvocation.recordNative()
         return (residual ? outputs[0] : hyper, outputs[1], outputs[2])
+    }
+
+    /// `DARKBLOOM_QWEN4_HC_WIDE_SPLIT=0` keeps the four-way split (8 rows a
+    /// threadgroup).
+    static let wideSplitEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_WIDE_SPLIT"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var wideSplitOverride: Bool?
+
+    /// Row-blocks of per-lane qdot values the sixteen-way split stages (every
+    /// SIMD group's share of the down or inject chains but the first one's),
+    /// or nil where the chains do not split sixteen ways or the staged
+    /// values would pass 30 KB.
+    static func wideStagedBlocks(hidden: Int, width: Int, downBits: Int, injectBits: Int) -> Int? {
+        guard wideSplitOverride ?? wideSplitEnabled, hidden.isMultiple(of: 512) else { return nil }
+        let downBlock = packFactor(downBits) * 2 * 32
+        let injectBlock = packFactor(injectBits) * 32
+        guard width.isMultiple(of: downBlock * 16), width.isMultiple(of: injectBlock * 16)
+        else { return nil }
+        let downBlocks = width / downBlock
+        let injectBlocks = width / injectBlock
+        let staged = 4 * max(downBlocks - downBlocks / 16, injectBlocks - injectBlocks / 16)
+        return staged * 32 * 4 <= 30 * 1024 ? staged : nil
+    }
+
+    private static let normHybridWideLock = NSLock()
+    nonisolated(unsafe) private static var normHybridWideKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    static func normHybridWideKernel(rows: Int) -> MLXFast.MLXFastKernel {
+        normHybridWideLock.withLock {
+            if let kernel = normHybridWideKernels[rows] { return kernel }
+            let kernel = MLXFast.metalKernel(
+                name: "qwen4_hc_norm_hybrid_w16_r\(rows)",
+                inputNames: [
+                    "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
+                    "down_b", "inject_w", "inject_s", "inject_b",
+                ],
+                outputNames: ["hidden", "normed", "combined"],
+                source: qwen4HCNormHybridWideSource(rows: rows),
+                header: qwen4HCHybridHeader + qwen4HCNormHybridHeader,
+                ensureRowContiguous: true)
+            normHybridWideKernels[rows] = kernel
+            return kernel
+        }
     }
 
     private static let normHybridLock = NSLock()
@@ -775,6 +845,192 @@ private let qwen4HCNormHybridHeader = """
         return static_cast<T>(out);
     }
     """
+
+/// The fused norm + hybrid body with sixteen SIMD groups a threadgroup: one
+/// 4-row down quad (or the 4 inject rows) per threadgroup, SIMD group j
+/// computing the blocks [j·NB/16, (j+1)·NB/16) of the rows' lane chains, j = 0
+/// adding the others' staged values after its own in block order. The
+/// stream sums of squares: SIMD group j takes a quarter of stream j / 4's
+/// virtual SIMD groups (`qwen4_hc_norm`'s lane order).
+func qwen4HCNormHybridWideSource(rows: Int) -> String {
+    """
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint tok = threadgroup_position_in_grid.z;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    constexpr int NSIMD = H / 128;
+    constexpr int QUARTER_NSIMD = NSIMD / 4;
+    constexpr int QUADS = \(rows / 4);
+    const device T* hyper_row = hyper + size_t(tok) * K;
+    const device T* branch_row = branch + size_t(tok) * H;
+    T inject_row[4];
+    for (int s = 0; s < 4; ++s) {
+        inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+    }
+    threadgroup float hc_part[4 * NSIMD];
+    threadgroup float staged_q[STAGED * 32];
+
+    {
+        const int s = int(sg) / 4;
+        for (int vv = 0; vv < QUARTER_NSIMD; ++vv) {
+            const int v = (int(sg) % 4) * QUARTER_NSIMD + vv;
+            const int t = v * 32 + int(lane);
+            float total = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                T h = hc_stream_value<T, RESIDUAL>(
+                    hyper_row, branch_row, inject_row, H, s, t * 4 + i);
+                float y = static_cast<float>(h);
+                float sq = y * y;
+                total = sq + total;
+            }
+            float partial = simd_sum(total);
+            if (lane == 0) {
+                hc_part[s * NSIMD + v] = partial;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float r[4];
+    for (int s = 0; s < 4; ++s) {
+        float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+        float sum = simd_sum(value);
+        float mean = sum * inv[0];
+        float shifted = mean + eps[0];
+        r[s] = metal::precise::rsqrt(shifted);
+    }
+
+    constexpr int GROUPS = K / 64;
+
+    if (tg < uint(QUADS)) {
+        for (int p = int(tg) * 512 + int(tid); p < K; p += QUADS * 512) {
+            const int s = p / H;
+            const int j = p - s * H;
+            T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
+            if (RESIDUAL) {
+                hidden[size_t(tok) * K + p] = h;
+            }
+            normed[size_t(tok) * K + p] = hc_normed_value<T, WT>(h, r[s], weight, p);
+        }
+
+        constexpr int PF = hc_pack_factor<DOWN_BITS>();
+        constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
+        constexpr int ROW_BYTES = K * BP / PF;
+        constexpr int PPT = 2;
+        constexpr int VPT = PF * PPT;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int NB = K / BLOCK;
+        constexpr int NQ = NB / 16;
+        const int out_row = int(tg) * 4;
+        float result[4] = {0.0f};
+        float xv[VPT];
+        T xb[VPT];
+        for (int b = int(sg) * NQ; b < (int(sg) + 1) * NQ; ++b) {
+            const int k = b * BLOCK;
+            const device uint8_t* wp = (const device uint8_t*)down_w
+                + out_row * ROW_BYTES + int(lane) * PPT * BP + k * BP / PF;
+            const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+            const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+            for (int i = 0; i < VPT; ++i) {
+                const int p = k + int(lane) * VPT + i;
+                const int s = p / H;
+                T h = hc_stream_value<T, RESIDUAL>(
+                    hyper_row, branch_row, inject_row, H, s, p - s * H);
+                xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
+            }
+            float sum = hc_load_vector_regs<T, VPT, DOWN_BITS>(xb, xv);
+            for (int row = 0; row < 4; ++row) {
+                if (sg == 0) {
+                    result[row] += hc_qdot<VPT, DOWN_BITS>(
+                        wp + row * ROW_BYTES,
+                        xv,
+                        float(sp[row * GROUPS]),
+                        float(bp[row * GROUPS]),
+                        sum);
+                } else {
+                    staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
+                        hc_qdot<VPT, DOWN_BITS>(
+                            wp + row * ROW_BYTES,
+                            xv,
+                            float(sp[row * GROUPS]),
+                            float(bp[row * GROUPS]),
+                            sum);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0) return;
+        for (int row = 0; row < 4; ++row) {
+            for (int b = NQ; b < NB; ++b) {
+                result[row] += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+            }
+            result[row] = simd_sum(result[row]);
+            if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(result[row]);
+        }
+        return;
+    }
+
+    constexpr int IPF = hc_pack_factor<INJECT_BITS>();
+    constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
+    constexpr int IROW_BYTES = K * IBP / IPF;
+    constexpr int VPT = IPF;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SCALE_STEP = 64 / VPT;
+    constexpr int NB = K / BLOCK;
+    constexpr int NE = NB / 16;
+    float result[4] = {0.0f};
+    float xv[VPT];
+    T xb[VPT];
+    for (int b = int(sg) * NE; b < (int(sg) + 1) * NE; ++b) {
+        const int k = b * BLOCK;
+        const device uint8_t* wp = (const device uint8_t*)inject_w
+            + int(lane) * IBP + k * IBP / IPF;
+        const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+        const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+        for (int i = 0; i < VPT; ++i) {
+            const int p = k + int(lane) * VPT + i;
+            const int s = p / H;
+            T h = hc_stream_value<T, RESIDUAL>(
+                hyper_row, branch_row, inject_row, H, s, p - s * H);
+            xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
+        }
+        float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+        for (int row = 0; row < 4; ++row) {
+            float q;
+            if (b < NB - 1) {
+                q = hc_qdot<VPT, INJECT_BITS>(
+                    wp + row * IROW_BYTES,
+                    xv,
+                    float(sp[row * GROUPS]),
+                    float(bp[row * GROUPS]),
+                    sum);
+            } else {
+                q = hc_qdot_safe<VPT, INJECT_BITS>(
+                    wp + row * IROW_BYTES,
+                    xv,
+                    float(sp[row * GROUPS]),
+                    float(bp[row * GROUPS]),
+                    sum);
+            }
+            if (sg == 0) {
+                result[row] += q;
+            } else {
+                staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    for (int row = 0; row < 4; ++row) {
+        for (int b = NE; b < NB; ++b) {
+            result[row] += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+        }
+        result[row] = simd_sum(result[row]);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(result[row]);
+    }
+    """
+}
 
 /// The fused norm + split hybrid body for a `rows`-row down bank.
 func qwen4HCNormHybridSource(rows: Int) -> String {

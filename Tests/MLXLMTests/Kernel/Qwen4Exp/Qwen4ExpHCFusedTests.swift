@@ -146,11 +146,16 @@ extension KernelTests {
                                 }, "\(label)")
                         }
                         let two = try run(true)
+                        let four = try Qwen4ExpHCFused.$wideSplitOverride.withValue(false) {
+                            try run(true)
+                        }
                         let three = try run(false)
-                        eval(two.0, two.1, two.2, three.0, three.1, three.2)
+                        eval(two.0, two.1, two.2, four.0, four.1, four.2, three.0, three.1, three.2)
                         #expect(bits(two.0) == bits(three.0), "\(label) hidden")
                         #expect(bits(two.1) == bits(three.1), "\(label) mixed")
                         #expect(bits(two.2) == bits(three.2), "\(label) injection")
+                        #expect(bits(four.1) == bits(three.1), "\(label) four-way mixed")
+                        #expect(bits(four.2) == bits(three.2), "\(label) four-way injection")
                     }
                 }
             }
@@ -233,6 +238,36 @@ extension KernelTests {
                     #expect(bits(split[2]) == bits(hybrid[0]), "\(label) down/inject chains")
                     if residual {
                         #expect(bits(split[0]) == bits(norm[0]), "\(label) hidden")
+                    }
+                    // The sixteen-way split, where the geometry takes it.
+                    if let wide = Qwen4ExpHCFused.$wideSplitOverride.withValue(true, operation: {
+                        Qwen4ExpHCFused.wideStagedBlocks(
+                            hidden: c.hidden, width: width, downBits: c.downBits,
+                            injectBits: c.injectBits)
+                    }) {
+                        let w16 = Qwen4ExpHCFused.normHybridWideKernel(rows: bank.rows)(
+                            [
+                                hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                                bank.down.weight, downS, downB, bank.injection.weight, injS, injB,
+                            ],
+                            template: [
+                                ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                                ("H", c.hidden), ("RESIDUAL", residual),
+                                ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
+                                ("K", width), ("STAGED", wide),
+                            ],
+                            grid: (512, bank.rows / 4 + 1, tokens), threadGroup: (512, 1, 1),
+                            outputShapes: [
+                                residual ? [1, tokens, width] : [1], [1, tokens, width],
+                                [1, tokens, bank.rows + 4],
+                            ],
+                            outputDTypes: [.float32, .float32, .float32])
+                        eval(w16[0], w16[1], w16[2])
+                        #expect(bits(w16[1]) == bits(norm[1]), "\(label) wide normed")
+                        #expect(bits(w16[2]) == bits(hybrid[0]), "\(label) wide chains")
+                        if residual {
+                            #expect(bits(w16[0]) == bits(norm[0]), "\(label) wide hidden")
+                        }
                     }
                 }
             }
