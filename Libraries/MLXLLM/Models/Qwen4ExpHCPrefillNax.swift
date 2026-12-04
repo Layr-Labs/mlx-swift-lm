@@ -117,7 +117,7 @@ enum Qwen4ExpHCPrefillNax {
         header: header,
         ensureRowContiguous: true)
 
-    private static let header = #"""
+    static let header = #"""
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
         using namespace metal;

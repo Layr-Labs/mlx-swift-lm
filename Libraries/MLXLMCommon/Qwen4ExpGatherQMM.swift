@@ -138,7 +138,8 @@ enum Qwen4ExpGatherQMM: Sendable {
     /// Banks whose sorted prefill takes the expert tiles. A3B's 256-expert
     /// bank prefills faster on the stock sorted gather (`gather_qmm_rhs`,
     /// NAX on M5), so it keeps that; its decode still takes the QMV.
-    /// `DARKBLOOM_QWEN4_A3B_PREFILL_TILES=1` restores the tiles for A3B.
+    /// `DARKBLOOM_QWEN4_A3B_PREFILL_TILES=1` restores the tiles for A3B
+    /// (inverted polarity: unset keeps the stock gather, `=1` restores).
     static var tileGeometries: [Qwen4ExpExpertGeometry] {
         a3bPrefillTiles ? [.flashNext, .a3b] : [.flashNext]
     }

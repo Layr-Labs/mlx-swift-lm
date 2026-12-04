@@ -35,9 +35,7 @@ enum Qwen4ExpQSANax {
     static let topK = 512
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        ["1", "true", "yes", "on"].contains(
-            environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                ?? "")
+        Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
 
     /// Neural Accelerators (MLX's NAX probe: OS, architecture and build).
