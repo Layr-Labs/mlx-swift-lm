@@ -1188,6 +1188,7 @@ final class CBv2MTPRoundDriver {
             verificationLimit: verificationLimit,
             acceptanceProbabilities: acceptance.probabilities)
         if CBv2DraftRegime.treeAdditiveSlot,
+            PagedAttentionKernel.partitionTargetThreadgroups == 0,
             CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
             shouldUseVerifyTree(for: id)
         {
@@ -1452,6 +1453,15 @@ final class CBv2MTPRoundDriver {
     func recordEarlyDraftSubmission() {
         metricsLock.lock()
         metrics.earlyDraftSubmissions += 1
+        metricsLock.unlock()
+    }
+
+    func recordDynamicTreeRound(branchHit: Bool) {
+        metricsLock.lock()
+        metrics.dynamicTreeVerificationRounds += 1
+        if branchHit {
+            metrics.dynamicTreeBranchHits += 1
+        }
         metricsLock.unlock()
     }
 

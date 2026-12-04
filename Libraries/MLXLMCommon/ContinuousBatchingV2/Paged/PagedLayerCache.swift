@@ -1285,6 +1285,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     dispatchCache: segmentDispatchCache)
             }
         }
+        precondition(
+            CBv2DraftRegime.activeDynamicTreeMeta == nil,
+            "Dynamic tree verification cannot fall back to linear column decode attention")
         outputs.reserveCapacity(l)
         for t in 0 ..< l {
             let column = queries[0..., 0..., t ..< (t + 1), 0...]

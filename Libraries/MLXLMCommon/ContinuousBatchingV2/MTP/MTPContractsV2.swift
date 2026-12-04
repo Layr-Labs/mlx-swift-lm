@@ -955,6 +955,10 @@ public struct CBv2MTPMetrics: Sendable {
     /// both across batch/depth regimes.
     public var rectangularVerificationRounds: Int = 0
     public var serialVerificationRounds: Int = 0
+    /// Dynamic-tree verification rounds executed and rounds where a non-chain
+    /// tree branch was accepted (`branchHit == true`).
+    public var dynamicTreeVerificationRounds: Int = 0
+    public var dynamicTreeBranchHits: Int = 0
     /// Most recently selected step-global depth (zero means target-only).
     public var selectedDepth: Int = 0
     /// Planned decode-row bucket used for the most recent selection.

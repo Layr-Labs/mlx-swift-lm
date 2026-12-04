@@ -592,6 +592,63 @@ struct MuseGlimmerChallengeOptimizationsTests {
             #expect(CBv2ParameterResidency.activeRegistrationCount == 0)
             #expect(CBv2ParameterResidency.activeResidencySetCount == 0)
             #expect(CBv2ParameterResidency.lockedByteCount == 0)
+            #expect(CBv2ParameterResidency.residentByteCount == 0)
+        }
+    }
+
+    @Test
+    func parameterResidencyCapEnforcedWhenMlockFails() throws {
+        defer {
+            CBv2ParameterResidency.enabledOverrideForTesting = nil
+            CBv2ParameterResidency.maxBytesOverrideForTesting = nil
+            CBv2ParameterResidency.simulateMlockFailureForTesting = false
+        }
+
+        let supportsResidency = CBv2ParameterResidency.supportsMetalResidencySets
+        if !Self.isParavirtualGPU {
+            #expect(supportsResidency)
+        }
+
+        // Each provider holds 2 * 16_384 Float32 elements = 131_072 bytes (page-aligned).
+        // Set the cumulative residency cap so exactly one provider fits, then simulate
+        // `mlock` failure so `lockedByteCount` stays 0 while Metal residency sets remain active.
+        let oneProviderBytes = 2 * 16_384 * MemoryLayout<Float>.stride
+        CBv2ParameterResidency.enabledOverrideForTesting = true
+        CBv2ParameterResidency.simulateMlockFailureForTesting = true
+        CBv2ParameterResidency.maxBytesOverrideForTesting = oneProviderBytes
+
+        let provider1 = SyntheticResidentProvider(count: 2, elementsPerTensor: 16_384)
+        let provider2 = SyntheticResidentProvider(count: 2, elementsPerTensor: 16_384)
+
+        let keys1 = CBv2ParameterResidency.acquire([provider1])
+        defer { CBv2ParameterResidency.releaseLeases(keys1) }
+
+        if supportsResidency {
+            #expect(keys1.count == 1)
+            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+            #expect(CBv2ParameterResidency.lockedByteCount == 0)
+            #expect(CBv2ParameterResidency.residentByteCount == oneProviderBytes)
+
+            // Second provider MUST be rejected by the cap even though `lockedByteCount == 0`.
+            let keys2 = CBv2ParameterResidency.acquire([provider2])
+            defer { CBv2ParameterResidency.releaseLeases(keys2) }
+            #expect(keys2.isEmpty)
+            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+            #expect(CBv2ParameterResidency.residentByteCount == oneProviderBytes)
+
+            // Releasing provider1 frees the budget so provider2 can now register.
+            CBv2ParameterResidency.releaseLeases(keys1)
+            #expect(CBv2ParameterResidency.activeRegistrationCount == 0)
+            #expect(CBv2ParameterResidency.residentByteCount == 0)
+
+            let keys2AfterRelease = CBv2ParameterResidency.acquire([provider2])
+            defer { CBv2ParameterResidency.releaseLeases(keys2AfterRelease) }
+            #expect(keys2AfterRelease.count == 1)
+            #expect(CBv2ParameterResidency.lockedByteCount == 0)
+            #expect(CBv2ParameterResidency.residentByteCount == oneProviderBytes)
+        } else {
+            #expect(keys1.isEmpty)
+            #expect(CBv2ParameterResidency.residentByteCount == 0)
         }
     }
 
@@ -1097,13 +1154,16 @@ struct MuseGlimmerChallengeOptimizationsTests {
         _ = adapter
     }
 
-    /// Compares dynamic-tree verify rounds directly against serial greedy target decode
-    /// AND verifies the `CBV2_TREE_LOW=0` kill-switch cleanly disables tree verify rounds.
+    /// Compares dynamic-tree verify rounds directly against serial greedy target decode,
+    /// verifies the `CBV2_TREE_LOW=0` kill-switch cleanly disables tree verify rounds,
+    /// and verifies `DARKBLOOM_CBV2_PAGED_PTOK_TARGET > 0` disables tree verify rather than
+    /// falling back to linear column decode attention with tree metadata active.
     @Test
     func dynamicTreeVerifyMatchesSerialGreedyAndHonorsKillSwitch() async throws {
         defer {
             CBv2DraftRegime.verifyTreeModeOverrideForTesting = nil
             CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = nil
+            PagedAttentionKernel.partitionTargetOverrideForTesting = nil
         }
 
         let layers = 6
@@ -1134,7 +1194,7 @@ struct MuseGlimmerChallengeOptimizationsTests {
 
         func run(
             drafter: MuseGlimmerDFlashDrafter?, id: UInt64
-        ) async throws -> (tokens: [Int], dynTreeCalls: Int) {
+        ) async throws -> (tokens: [Int], dynTreeCalls: Int, treeRounds: Int, branchHits: Int) {
             let backend = try PagedKVBackend(
                 layerKinds: model.cbv2LayerKinds,
                 config: .init(
@@ -1162,8 +1222,14 @@ struct MuseGlimmerChallengeOptimizationsTests {
                         id: .init(id), promptTokens: prompt,
                         sampling: CBv2SamplingParams(temperature: 0), maxTokens: 48)))
             let dynCalls = caches.map(\.mtpDynamicTreeAttentionCallsForTesting).reduce(0, +)
+            let metrics = engine.mtpMetricsSnapshot()
             await engine.shutdown()
-            return (result.tokens, dynCalls)
+            return (
+                result.tokens,
+                dynCalls,
+                metrics?.dynamicTreeVerificationRounds ?? 0,
+                metrics?.dynamicTreeBranchHits ?? 0
+            )
         }
 
         // 1. Serial greedy baseline (no drafter).
@@ -1173,10 +1239,12 @@ struct MuseGlimmerChallengeOptimizationsTests {
 
         // 2. Dynamic tree verify enabled: random drafter enters low-acceptance regime,
         //    must execute dynamic-tree verify rounds, and must match serial greedy exactly.
+        PagedAttentionKernel.partitionTargetOverrideForTesting = 0
         CBv2DraftRegime.verifyTreeModeOverrideForTesting = 1
         CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = true
         let withTree = try await run(drafter: drafter, id: 2)
         #expect(withTree.dynTreeCalls > 0, "expected dynamic tree verify rounds to execute")
+        #expect(withTree.treeRounds > 0, "expected dynamicTreeVerificationRounds > 0")
         #expect(withTree.tokens == serial.tokens)
 
         // 3. Kill-switch (`CBV2_TREE_LOW=0`): must execute zero dynamic-tree verify rounds
@@ -1184,7 +1252,120 @@ struct MuseGlimmerChallengeOptimizationsTests {
         CBv2DraftRegime.verifyTreeModeOverrideForTesting = 0
         let treeKilled = try await run(drafter: drafter, id: 3)
         #expect(treeKilled.dynTreeCalls == 0, "CBV2_TREE_LOW=0 must disable dynamic tree verify")
+        #expect(treeKilled.treeRounds == 0)
         #expect(treeKilled.tokens == serial.tokens)
+
+        // 4. Adaptive PTOK (`DARKBLOOM_CBV2_PAGED_PTOK_TARGET > 0`): columns-as-rows and
+        //    direct-verify attention return nil when adaptive PTOK is active, so dynamic
+        //    tree verification MUST be disabled (0 tree rounds) while preserving greedy parity.
+        CBv2DraftRegime.verifyTreeModeOverrideForTesting = 1
+        CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = true
+        PagedAttentionKernel.partitionTargetOverrideForTesting = 64
+        let withAdaptivePTOK = try await run(drafter: drafter, id: 4)
+        #expect(
+            withAdaptivePTOK.dynTreeCalls == 0,
+            "DARKBLOOM_CBV2_PAGED_PTOK_TARGET > 0 must disable dynamic tree verify")
+        #expect(withAdaptivePTOK.treeRounds == 0)
+        #expect(withAdaptivePTOK.tokens == serial.tokens)
+    }
+
+    /// Exercises a real non-chain tree branch acceptance (`dynamicTreeBranchHits > 0`)
+    /// including paged KV slot compaction, verifying exact greedy token parity against
+    /// serial target decode.
+    @Test
+    func dynamicTreeVerifyAcceptsNonChainBranchAndMatchesSerialGreedy() async throws {
+        defer {
+            CBv2DraftRegime.verifyTreeModeOverrideForTesting = nil
+            CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = nil
+            PagedAttentionKernel.partitionTargetOverrideForTesting = nil
+        }
+
+        let layers = 6
+        let hidden = 1536
+        let intermediate = 2048
+        let window = 64
+        let vocab = 256
+        let taps = [1, 2, 3, 4, 5]
+        var textConfig = MuseGlimmerFixture.pagedText(
+            window: window, layers: layers, hidden: hidden, intermediate: intermediate)
+        textConfig["vocab_size"] = vocab
+        let model = try MuseGlimmerFixture.model(textConfig, dtype: .bfloat16)
+        // Concentrate both target and drafter top-k proposals onto an 8-token active
+        // subset of the 256-token vocabulary so secondary tree leaves deterministically
+        // match the target's greedy argmax while keeping acceptance in the low regime.
+        if let head = model.lmHead as? Linear {
+            let active = head.weight[0 ..< 8, 0...] * Float(8.0)
+            let inactive = head.weight[8 ..< vocab, 0...] * Float(0.01)
+            let concentrated = concatenated([active, inactive], axis: 0).asType(.bfloat16)
+            eval(concentrated)
+            model.update(parameters: .unflattened(["lm_head.weight": concentrated]))
+        }
+        model.mtpHiddenLayerIDs = taps
+        try model.setRowExactWindows(true)
+        model.prefillChunkAlignment = 32
+
+        let dflashConfig = try MuseGlimmerDFlashConfiguration(
+            hiddenSize: hidden, intermediateSize: 512,
+            hiddenLayers: 5, attentionHeads: 12, kvHeads: 4, headDimensions: 128, blockSize: 16,
+            maskTokenID: vocab - 1, targetLayerIDs: taps, slidingWindow: 544, rmsNormEps: 1e-5,
+            ropeTheta: 500_000)
+        let draftModel = try MuseGlimmerDFlashFixture.model(
+            dflashConfig, seed: 41, dtype: .bfloat16)
+        let drafter = try MuseGlimmerDFlashDrafter(
+            target: model, model: draftModel,
+            settings: .verifying(
+                model, maximumSpeculativeRows: 1, batchesVerifyColumnsAsDecodeRows: true))
+
+        func run(
+            drafter: MuseGlimmerDFlashDrafter?, id: UInt64
+        ) async throws -> (tokens: [Int], treeRounds: Int, branchHits: Int) {
+            let backend = try PagedKVBackend(
+                layerKinds: model.cbv2LayerKinds,
+                config: .init(
+                    capacityBytes: 256 << 20, dtype: model.activationDType, maxPrefillChunk: 32,
+                    nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20,
+                    layerDTypes: model.kvStorageDTypes))
+            let caches = backend.makeLayerCaches()
+            let engine = EngineV2(
+                model: MuseGlimmerCBv2Adapter(model), layerKinds: model.cbv2LayerKinds,
+                backend: backend, cacheProvider: CBv2LayerCacheBank(caches: caches),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: 1, maxBatchedTokensPerStep: 32,
+                    prefillChunkSize: 32, soloPrefillStripeTokens: 32, maxWaiting: 2,
+                    enablePrefixCache: false),
+                admissionConfig: .init(watermarkFraction: 0),
+                mtpDrafter: drafter,
+                mtpConfig: CBv2MTPConfig(
+                    enabled: drafter != nil, maxDraftTokens: 7, maxSpeculativeBatch: 1,
+                    fixedDraftTokens: 7, verificationMode: .rectangularExact,
+                    maxAutomaticRectangularTokens: 16))
+            let prompt = MuseGlimmerFixture.tokens(48, vocabulary: vocab, salt: 23).map(Int.init)
+            let result = await cbv2SchedCollect(
+                try engine.submit(
+                    CBv2Request(
+                        id: .init(id), promptTokens: prompt,
+                        sampling: CBv2SamplingParams(temperature: 0), maxTokens: 96)))
+            let metrics = engine.mtpMetricsSnapshot()
+            await engine.shutdown()
+            return (
+                result.tokens,
+                metrics?.dynamicTreeVerificationRounds ?? 0,
+                metrics?.dynamicTreeBranchHits ?? 0
+            )
+        }
+
+        let serial = try await run(drafter: nil, id: 1)
+        #expect(serial.tokens.count == 96)
+
+        PagedAttentionKernel.partitionTargetOverrideForTesting = 0
+        CBv2DraftRegime.verifyTreeModeOverrideForTesting = 1
+        CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = true
+        let withTree = try await run(drafter: drafter, id: 2)
+        #expect(withTree.treeRounds > 0, "expected dynamic tree verify rounds to execute")
+        #expect(
+            withTree.branchHits > 0,
+            "expected at least one non-chain tree branch to be accepted and compacted")
+        #expect(withTree.tokens == serial.tokens)
     }
 
     @Test("VerifyFusedNorms bit-exactness at 30B width=6656 against MuseGlimmerFusion")

@@ -815,6 +815,9 @@ extension EngineLoopV2 {
                 chainDepth: verifyTree?.chainDepth ?? k,
                 k: k,
                 accepted: observedAccepted, branchHit: outcome.branchHit)
+            if verifyTree != nil {
+                mtp.recordDynamicTreeRound(branchHit: outcome.branchHit)
+            }
 
             if let finishReason {
                 if let state = metadata.assistantState {

@@ -820,8 +820,13 @@ extension EngineLoopV2 {
         // Dynamic-tree verification is ONLY eligible when the target forward is
         // guaranteed to run the fused trunk with both fused norms and fused QK/RoPE
         // active and paged columns-as-rows attention backing every layer.
+        // Paged columns-as-rows / direct-verify attention both require fixed PTOK
+        // (`partitionTargetThreadgroups == 0`); when adaptive PTOK is enabled,
+        // those kernels return nil and fall back to linear column decode, so tree
+        // verification MUST stay disabled.
         let pagedTreeReady =
             batch == 1
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
             && mtp.drafter.batchesVerifyColumnsAsDecodeRows
             && !rowMetadata[0].storageRows.isEmpty
             && rowMetadata[0].storageRows.allSatisfy { $0 is PagedSequenceKV }

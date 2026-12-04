@@ -56,6 +56,7 @@ public enum CBv2ParameterResidency {
     private static let testOverrideLock = NSLock()
     nonisolated(unsafe) private static var _enabledOverrideForTesting: Bool? = nil
     nonisolated(unsafe) private static var _maxBytesOverrideForTesting: Int? = nil
+    nonisolated(unsafe) private static var _simulateMlockFailureForTesting: Bool = false
 
     internal static var enabledOverrideForTesting: Bool? {
         get { testOverrideLock.withLock { _enabledOverrideForTesting } }
@@ -65,6 +66,11 @@ public enum CBv2ParameterResidency {
     internal static var maxBytesOverrideForTesting: Int? {
         get { testOverrideLock.withLock { _maxBytesOverrideForTesting } }
         set { testOverrideLock.withLock { _maxBytesOverrideForTesting = newValue } }
+    }
+
+    internal static var simulateMlockFailureForTesting: Bool {
+        get { testOverrideLock.withLock { _simulateMlockFailureForTesting } }
+        set { testOverrideLock.withLock { _simulateMlockFailureForTesting = newValue } }
     }
 
     public static var isEnabled: Bool {
@@ -124,6 +130,9 @@ public enum CBv2ParameterResidency {
         /// not need an availability annotation; used only behind `#available`.
         let sets: [AnyObject]
         let lockedRanges: [LockedRange]
+        /// Cumulative byte length of all buffers committed into `sets`,
+        /// regardless of whether `mlock` succeeded.
+        let residentBytes: Int
         var engineLeases = 0
         var released = false
 
@@ -133,12 +142,13 @@ public enum CBv2ParameterResidency {
 
         init(
             arrays: [MLXArray], buffers: [AnyObject], sets: [AnyObject],
-            lockedRanges: [LockedRange]
+            lockedRanges: [LockedRange], residentBytes: Int
         ) {
             self.arrays = arrays
             self.buffers = buffers
             self.sets = sets
             self.lockedRanges = lockedRanges
+            self.residentBytes = residentBytes
         }
 
         func teardown() {
@@ -175,6 +185,10 @@ public enum CBv2ParameterResidency {
 
     public static var lockedByteCount: Int {
         lock.withLock { registrations.values.reduce(0) { $0 + $1.lockedBytes } }
+    }
+
+    public static var residentByteCount: Int {
+        lock.withLock { registrations.values.reduce(0) { $0 + $1.residentBytes } }
     }
 
     public static var releaseCount: Int {
@@ -220,16 +234,35 @@ public enum CBv2ParameterResidency {
                 continue
             }
             if trackLease { registration.engineLeases = 1 }
-            let duplicate: Registration? = lock.withLock {
+            enum CommitOutcome {
+                case installed
+                case reusedExisting(Registration)
+                case exceededCap(Registration)
+            }
+            let outcome: CommitOutcome = lock.withLock {
                 if let current = registrations[key] {
                     if trackLease { current.engineLeases += 1 }
-                    return registration
+                    return .reusedExisting(registration)
+                }
+                if let device = MTLCreateSystemDefaultDevice() {
+                    let maxTotalBytes = effectiveMaxTotalBytes(device: device)
+                    let currentResident = registrations.values.reduce(0) { $0 + $1.residentBytes }
+                    if currentResident + registration.residentBytes > maxTotalBytes {
+                        return .exceededCap(registration)
+                    }
                 }
                 registrations[key] = registration
-                return nil
+                return .installed
             }
-            duplicate?.teardown()
-            if trackLease { acquiredKeys.append(key) }
+            switch outcome {
+            case .installed:
+                if trackLease { acquiredKeys.append(key) }
+            case .reusedExisting(let duplicate):
+                duplicate.teardown()
+                if trackLease { acquiredKeys.append(key) }
+            case .exceededCap(let dropped):
+                dropped.teardown()
+            }
         }
         return acquiredKeys
     }
@@ -272,27 +305,32 @@ public enum CBv2ParameterResidency {
         release(key: provider.residentParameterKey)
     }
 
+    private static func effectiveMaxTotalBytes(device: any MTLDevice) -> Int {
+        maxBytesOverrideForTesting
+            ?? configuredMaxBytes
+            ?? Int(device.recommendedMaxWorkingSetSize / 2)
+    }
+
     @available(macOS 15.0, iOS 18.0, *)
     private static func register(_ arrays: [MLXArray]) -> Registration? {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
         let pageSize = max(Int(sysconf(_SC_PAGESIZE)), 4096)
         // Bounded sets, as MLX bounds its own (a 5% share of the working set).
         let cap = max(Int(device.recommendedMaxWorkingSetSize / 20), 64 << 20)
-        // Hard cumulative byte cap across all active registrations.
-        let maxTotalBytes =
-            maxBytesOverrideForTesting
-            ?? configuredMaxBytes
-            ?? Int(device.recommendedMaxWorkingSetSize / 2)
-        let alreadyPinnedBytes = lockedByteCount
-        var remainingBudget = max(0, maxTotalBytes - alreadyPinnedBytes)
+        // Hard cumulative byte cap across all active registrations. Track total
+        // resident bytes (not just `mlock`ed bytes) so buffers retained in
+        // `MTLResidencySet`s when `mlock` fails still count against the cap.
+        let maxTotalBytes = effectiveMaxTotalBytes(device: device)
+        let alreadyResidentBytes = residentByteCount
+        var remainingBudget = max(0, maxTotalBytes - alreadyResidentBytes)
         var seenPointers = Set<UInt>()
         var groups: [[any MTLBuffer]] = [[]]
         var groupBytes = 0
         var kept: [MLXArray] = []
-        var retainedBuffers: [AnyObject] = []
         var lockedRanges: [LockedRange] = []
         var skippedForCapCount = 0
         var mlockFailureCount = 0
+        let simulateMlockFailure = simulateMlockFailureForTesting
 
         for array in arrays {
             var available = false
@@ -327,7 +365,6 @@ public enum CBv2ParameterResidency {
             else { continue }
 
             kept.append(array)
-            retainedBuffers.append(aliasBuffer)
             remainingBudget -= alignedLength
             if groupBytes + alignedLength > cap, !groups[groups.count - 1].isEmpty {
                 groups.append([])
@@ -335,7 +372,7 @@ public enum CBv2ParameterResidency {
             }
             groups[groups.count - 1].append(aliasBuffer)
             groupBytes += alignedLength
-            if mlock(basePtr, alignedLength) == 0 {
+            if !simulateMlockFailure, mlock(basePtr, alignedLength) == 0 {
                 lockedRanges.append(LockedRange(base: basePtr, length: alignedLength))
             } else {
                 mlockFailureCount += 1
@@ -355,6 +392,8 @@ public enum CBv2ParameterResidency {
 
         guard !kept.isEmpty else { return nil }
         var sets: [any MTLResidencySet] = []
+        var committedBuffers: [AnyObject] = []
+        var committedResidentBytes = 0
         for group in groups where !group.isEmpty {
             let descriptor = MTLResidencySetDescriptor()
             descriptor.initialCapacity = group.count
@@ -366,6 +405,10 @@ public enum CBv2ParameterResidency {
                 set.commit()
                 set.requestResidency()
                 sets.append(set)
+                for buffer in group {
+                    committedBuffers.append(buffer)
+                    committedResidentBytes += buffer.length
+                }
             } catch {
                 logger.warning(
                     "Failed to create MTLResidencySet: \(String(describing: error), privacy: .public)"
@@ -380,8 +423,8 @@ public enum CBv2ParameterResidency {
             return nil
         }
         return Registration(
-            arrays: kept, buffers: retainedBuffers, sets: sets.map { $0 as AnyObject },
-            lockedRanges: lockedRanges)
+            arrays: kept, buffers: committedBuffers, sets: sets.map { $0 as AnyObject },
+            lockedRanges: lockedRanges, residentBytes: committedResidentBytes)
     }
 }
 
