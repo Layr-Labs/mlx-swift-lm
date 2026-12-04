@@ -715,9 +715,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return baseOverflow || cacheOverflow || backlogOverflow ? Int.max : total
         }
 
+        /// Also true before a round whose drafts will be copied from the
+        /// context: that round runs no head chain, so its wall time is not a
+        /// sample of an ordinary round at its depth.
         var hasPendingPrefillForCostAccounting: Bool {
             Qwen4ExpMTPPriming.isPrefillCost(
                 cacheTokens: cacheOffset, backlogTokens: backlogInputCount)
+                || (!roundInFlight && contextCopy.map {
+                    !$0.isPaused
+                        && !$0.propose(limit: Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens)
+                            .isEmpty
+                } == true)
         }
 
         var stagedInputCount: Int {
