@@ -121,9 +121,21 @@ public enum Qwen4ExpMultirow {
         return modelType.hasPrefix("qwen4_moe")
     }
 
+    /// Widest MTP verify window a cohort row carries (1 + the five-step
+    /// draft chain), with headroom.
+    public static let maximumWindow = 8
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
+    }
+
+    /// Multirow decode rows or MTP cohort verify windows `[B, T, ...]`:
+    /// `2 ... maximumRows` rows of `1 ... maximumWindow` tokens. Qwen4 has no
+    /// packed prefill, so a multirow call is never a prompt chunk.
+    static func isMultirowWindow(_ x: MLXArray) -> Bool {
+        x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
+            && (1 ... maximumWindow).contains(x.dim(1))
     }
 }
 

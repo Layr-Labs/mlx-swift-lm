@@ -649,17 +649,18 @@ final class Qwen4ExpGatedResidual: Module {
         -> (MLXArray, MLXArray, MLXArray)
     {
         if foldsRows(hyper) {
-            let rows = hyper.dim(0)
+            let (rows, columns) = (hyper.dim(0), hyper.dim(1))
+            let tokens = rows * columns
             if let plan = foldedPlan(hyper), let blockInjectWeight,
                 let out = Qwen4ExpHCFused.apply(
-                    plan, hyper: hyper.reshaped(1, rows, -1),
-                    pending: (branch.reshaped(1, rows, -1), injection.reshaped(1, rows, -1)),
+                    plan, hyper: hyper.reshaped(1, tokens, -1),
+                    pending: (branch.reshaped(1, tokens, -1), injection.reshaped(1, tokens, -1)),
                     norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight)
             {
                 Qwen4ExpHyperConnectionCompile.recordFusedResidual()
                 return (
-                    out.0.reshaped(rows, 1, -1), out.1.reshaped(rows, 1, -1),
-                    out.2.reshaped(rows, 1, -1)
+                    out.0.reshaped(rows, columns, -1), out.1.reshaped(rows, columns, -1),
+                    out.2.reshaped(rows, columns, -1)
                 )
             }
             let hidden =
@@ -696,30 +697,36 @@ final class Qwen4ExpGatedResidual: Module {
             foldedRows: foldedRows)
     }
 
-    /// Exact multirow decode rows `[B, 1, W]` (`Qwen4ExpMultirow`).
+    /// Exact multirow rows `[B, T, W]` (`Qwen4ExpMultirow`): decode rows
+    /// (T = 1) or MTP cohort verify windows.
     func foldsRows(_ hyper: MLXArray) -> Bool {
-        exactMultirow && hyper.ndim == 3 && Qwen4ExpMultirow.isMultirowDecode(hyper)
+        exactMultirow && hyper.ndim == 3 && Qwen4ExpMultirow.isMultirowWindow(hyper)
     }
 
-    /// The fused mixer for decode rows folded into the window `[1, B, W]`,
-    /// where the one-row call would take it too (compiled decode on).
+    /// The fused mixer for rows folded into the window `[1, B·T, W]`, where
+    /// each row's one-request call takes it too: compiled decode on and T
+    /// within the fused mixer's verify widths (the one-request call of a
+    /// wider window keeps the compiled trace).
     private func foldedPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.Plan? {
-        let window = hyper.reshaped(1, hyper.dim(0), hyper.dim(2))
-        guard Qwen4ExpHyperConnectionCompile.eligible(window) else { return nil }
+        // `Qwen4ExpHyperConnectionCompile.eligible` of one row `[1, T, W]`.
+        guard hyper.dim(1) <= Qwen4ExpHCFused.maxTokens, hyper.dtype == .bfloat16,
+            Qwen4ExpHyperConnectionCompile.isEnabled()
+        else { return nil }
+        let window = hyper.reshaped(1, hyper.dim(0) * hyper.dim(1), hyper.dim(2))
         return fusedPlan(window, foldedRows: true)
     }
 
-    /// Each decode row's own one-row bits: the fused mixer's per-token
-    /// kernels on the folded window (column t equals the T = 1 launch on row
-    /// t), else every row through its own call.
+    /// Each row's own one-request bits: the fused mixer's per-token kernels
+    /// on the folded window (column t equals the T = 1 launch on token t),
+    /// else every row through its own call.
     private func projectRows(_ hyper: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
-        let rows = hyper.dim(0)
+        let (rows, columns) = (hyper.dim(0), hyper.dim(1))
         if let plan = foldedPlan(hyper), let blockInjectWeight,
             let out = Qwen4ExpHCFused.apply(
-                plan, hyper: hyper.reshaped(1, rows, -1), pending: nil, norm: hcNorm,
+                plan, hyper: hyper.reshaped(1, rows * columns, -1), pending: nil, norm: hcNorm,
                 down: inputMixWeightDown, injection: blockInjectWeight)
         {
-            return (out.1.reshaped(rows, 1, -1), out.2.reshaped(rows, 1, -1))
+            return (out.1.reshaped(rows, columns, -1), out.2.reshaped(rows, columns, -1))
         }
         var mixed: [MLXArray] = []
         var injections: [MLXArray] = []
@@ -1646,13 +1653,14 @@ final class Qwen4ExpDecoderLayer: Module {
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
-    /// Exact multirow decode rows never sort their expert assignments: at
-    /// 64 (eight top-8 rows) SwitchGLU would group them by expert and reduce
-    /// through the sorted path, which rounds differently from the unsorted
-    /// reduction every smaller cohort and the one-row call use. Unsorted,
-    /// each (row, expert) pair stays its own M = 1 gathered product.
+    /// Exact multirow rows (decode and MTP cohort verify) never sort their
+    /// expert assignments: at 64 (eight top-8 decode rows) SwitchGLU would
+    /// group them by expert and reduce through the sorted path, which rounds
+    /// differently from the unsorted reduction every smaller cohort and the
+    /// one-request call use. Unsorted, each (row, expert) pair stays its own
+    /// M = 1 gathered product and per-assignment down-projection QMV.
     private func routedMLP(_ x: MLXArray) -> MLXArray {
-        guard exactMultirow, Qwen4ExpMultirow.isMultirowDecode(x) else { return mlp(x) }
+        guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else { return mlp(x) }
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 

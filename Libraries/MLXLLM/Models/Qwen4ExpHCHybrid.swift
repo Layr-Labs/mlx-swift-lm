@@ -121,8 +121,11 @@ public enum Qwen4ExpHCHybrid: Sendable {
 
     /// Widest window the one-dispatch hybrid serves (Lightning verify 1+k).
     static let maxTokens = 16
+    /// Window of folded decode rows (Qwen4 exact multirow): every token is
+    /// its own grid slice, so the limit only bounds the launch.
+    static let maxFoldedTokens = 128
 
-    static func eligible(_ x: MLXArray, width: Int) -> Bool {
+    static func eligible(_ x: MLXArray, width: Int, maxTokens: Int = maxTokens) -> Bool {
         x.ndim == 3 && x.dim(0) == 1 && (1 ... maxTokens).contains(x.dim(1))
             && x.dim(2) == width && x.dtype == .bfloat16
     }
@@ -132,12 +135,12 @@ public enum Qwen4ExpHCHybrid: Sendable {
     /// token), or nil (caller keeps the two canonical dispatches). Column t
     /// of a window equals the T=1 launch on row t bit for bit.
     static func apply(
-        _ x: MLXArray, down: Linear, injection: Linear,
+        _ x: MLXArray, down: Linear, injection: Linear, maxTokens: Int = maxTokens,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard isEnabled(environment: environment),
             let bank = compatible(down: down, injection: injection),
-            eligible(x, width: bank.width),
+            eligible(x, width: bank.width, maxTokens: maxTokens),
             let dBiases = bank.down.biases, let iBiases = bank.injection.biases
         else {
             Qwen4ExpHCHybridInvocation.recordFallback()

@@ -115,11 +115,16 @@ extension KernelTests {
             #expect(
                 Support.isNil(
                     Self.call(Support.input([2, 1, 128], seed: 6115), indices, odd, sorted: false)))
-            // Unsorted rows that miss the QMV kernel stay on the stock path.
+            // Unsorted rows past the multirow assignment limit miss the QMV
+            // kernel and stay on the stock path.
+            let wider = Support.input(
+                [Qwen4ExpAffineQMV.maxUnsortedAssignments + 1, 1, 128], seed: 6117)
+            let widerIndices = MLXArray.zeros(
+                [Qwen4ExpAffineQMV.maxUnsortedAssignments + 1], dtype: .int32)
+            #expect(Support.isNil(Self.call(wider, widerIndices, bank, sorted: false)))
+            // Sorted rows past 256 assignments and below 2048 miss the tile geometry.
             let wide = Support.input([300, 1, 128], seed: 6116)
             let wideIndices = MLXArray.zeros([300], dtype: .int32)
-            #expect(Support.isNil(Self.call(wide, wideIndices, bank, sorted: false)))
-            // Sorted rows below 2048 miss the tile geometry.
             #expect(Support.isNil(Self.call(wide, wideIndices, bank, sorted: true)))
 
             let after = Qwen4ExpGatherQMMInvocation.snapshot()

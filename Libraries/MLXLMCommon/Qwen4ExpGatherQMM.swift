@@ -212,7 +212,12 @@ enum Qwen4ExpGatherQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let assignments = xCompute.size / max(inputDim, 1)
-        if assignments <= Qwen4ExpAffineQMV.maxAssignments,
+        // Unsorted rows (decode, verify, and exact multirow cohorts, which
+        // never sort) take the per-assignment QMV at any count, so a row's
+        // bits never depend on how many assignments share its call.
+        let assignmentLimit =
+            sorted ? Qwen4ExpAffineQMV.maxAssignments : Qwen4ExpAffineQMV.maxUnsortedAssignments
+        if assignments <= assignmentLimit,
             let y = Qwen4ExpAffineQMV.tryGather(
                 x: xCompute,
                 indices: indices,
@@ -221,6 +226,7 @@ enum Qwen4ExpGatherQMM: Sendable {
                 biases: affineBiases,
                 bits: bits,
                 groupSize: groupSize,
+                maximumAssignments: assignmentLimit,
                 environment: Qwen4ExpEnvironment.snapshot)
         {
             Qwen4ExpGatherQMMInvocation.recordNative()
