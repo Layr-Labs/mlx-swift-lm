@@ -721,6 +721,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         views.reserveCapacity(pagedRows.count)
         let length = keys.dim(2)
         if length == 1 {
+            // A decode write bypasses the prompt mirror: the row has left its
+            // prompt, so the mirror goes (it would miss this row).
+            dropPrefillMirrors()
             for (rowIndex, row) in pagedRows.enumerated() {
                 row.write(
                     keys: keys[rowIndex ..< rowIndex + 1].squeezed(axis: 0),
@@ -758,6 +761,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         keys: MLXArray, values: MLXArray, tokenIndices: MLXArray
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(qwen4CanGatherSelectedKV(keys: keys, values: values))
+        // Decode or a verify window, written past the prompt mirror: drop it.
+        dropPrefillMirrors()
         let row = pagedRows[0]
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: keys.dim(2))
@@ -1660,7 +1665,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         chunkKeys: MLXArray, chunkValues: MLXArray,
         rowKeys: MLXArray, rowValues: MLXArray, dtype: DType
     ) -> PrefillKV? {
-        guard prefillMirrorAllowed, Self.prefillMirrorEnabled, row.windowSize == nil,
+        // An MTP verify window is not a prompt chunk: it never reads or keeps
+        // the mirror. Its rejected columns are rolled back in the pages only,
+        // and later decode / compact verify writes bypass the mirror, so a
+        // mirror kept across rounds could match the window's offset by count
+        // while holding rows the pages no longer hold.
+        guard prefillMirrorAllowed, Self.prefillMirrorEnabled, !mtpSerializesRectangularAttention,
+            row.windowSize == nil,
             start == row.baseOffset,
             pool.groupKey(forLayer: layerIndex).quantization == nil,
             !pool.usesStepOwnedAttention, kind.sharesKVWithLayer == nil,

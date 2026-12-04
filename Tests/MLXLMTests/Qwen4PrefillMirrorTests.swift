@@ -100,6 +100,63 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         )
     }
 
+    /// The mirror serves prompt chunks only. A one-token write and a
+    /// selected-KV write bypass it and drop it; an MTP verify window neither
+    /// reads nor keeps it and attends the pages' rows (a mirror kept across
+    /// verify rounds could match a window's offset by count while holding
+    /// rolled-back draft rows).
+    func testMirrorIsDroppedPastThePromptAndNeverServesAVerifyWindow() throws {
+        let kind = CBv2LayerKind(attention: .full, headDim: 8, kvHeads: 1, queryHeads: 1)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 8 << 20, maxPrefillChunk: 32, nominalMaxSequenceLength: 64,
+                segmentSizeBytes: 32768, layerDTypes: [.bfloat16]))
+        let rows = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 64)
+        let cache = try XCTUnwrap(backend.makeLayerCaches().first)
+        cache.setRows([try XCTUnwrap(rows[0])])
+        defer {
+            Stream.gpu.synchronize()
+            cache.setRows([])
+            backend.release(rows)
+        }
+        cache.prefillMirrorAllowed = true
+        func kv(_ n: Int, _ seed: Float) -> MLXArray {
+            (MLXArray(0 ..< Int32(n * 8)).asType(.float32).reshaped([1, 1, n, 8]) * 0.03125
+                + seed).asType(.bfloat16)
+        }
+        func bits(_ a: MLXArray) -> [UInt32] { Qwen4ExpKernelSupport.bitPatterns(a) }
+
+        // A prompt chunk writes through the mirror.
+        let (k0, v0) = (kv(4, 1), kv(4, 2))
+        var views = cache.updateKVAndAdvanceOffsets(keys: k0, values: v0)
+        eval(views.flatMap { [$0.keys, $0.values] } + cache.innerState())
+        XCTAssertEqual(cache.prefillMirrorChunks, 1)
+        XCTAssertGreaterThan(cache.prefillMirrorBytes, 0)
+
+        // A verify window: no mirror read, mirror dropped, the pages' rows.
+        let (k1, v1) = (kv(3, 3), kv(3, 4))
+        cache.mtpSerializesRectangularAttention = true
+        views = cache.updateKVAndAdvanceOffsets(keys: k1, values: v1)
+        cache.mtpSerializesRectangularAttention = false
+        eval(views.flatMap { [$0.keys, $0.values] } + cache.innerState())
+        XCTAssertEqual(cache.prefillMirrorChunks, 1)
+        XCTAssertEqual(cache.prefillMirrorBytes, 0)
+        XCTAssertEqual(bits(views[0].keys), bits(concatenated([k0, k1], axis: 2)))
+        XCTAssertEqual(bits(views[0].values), bits(concatenated([v0, v1], axis: 2)))
+
+        // A later prompt-style chunk re-seeds the mirror; a one-token write
+        // then drops it.
+        views = cache.updateKVAndAdvanceOffsets(keys: kv(2, 5), values: kv(2, 6))
+        eval(views.flatMap { [$0.keys, $0.values] } + cache.innerState())
+        XCTAssertEqual(cache.prefillMirrorChunks, 2)
+        XCTAssertGreaterThan(cache.prefillMirrorBytes, 0)
+        views = cache.updateKVAndAdvanceOffsets(keys: kv(1, 7), values: kv(1, 8))
+        eval(views.flatMap { [$0.keys, $0.values] } + cache.innerState())
+        XCTAssertEqual(cache.prefillMirrorBytes, 0)
+    }
+
     func testQSAPrefillReadsTheMirrorWithTheSameBits() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
