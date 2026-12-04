@@ -190,7 +190,7 @@ extension KernelTests {
             let eps = MLXArray([mixer.hcNorm.eps])
             let inverse = MLXArray([Float(1.0 / Double(c.hidden))])
             let bits = Support.bitPatterns
-            for tokens in [1, 3] {
+            for tokens in [1, 3, 8] {
                 let seed = UInt64(9760 + c.hidden + tokens)
                 let hyper = (Support.input([1, tokens, width], seed: seed) * 3).asType(.float32)
                 let branch = (Support.input([1, tokens, c.hidden], seed: seed + 1) * 2)
@@ -273,6 +273,32 @@ extension KernelTests {
                         #expect(bits(w16[2]) == bits(hybrid[0]), "\(label) wide chains")
                         if residual {
                             #expect(bits(w16[0]) == bits(norm[0]), "\(label) wide hidden")
+                        }
+                        // Token-minor dispatch order (multirow folded windows):
+                        // the same threadgroups, the same bits.
+                        let minor = Qwen4ExpHCFused.normHybridWideKernel(
+                            rows: bank.rows, tokenMinor: true)(
+                            [
+                                hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                                bank.down.weight, downS, downB, bank.injection.weight, injS, injB,
+                            ],
+                            template: [
+                                ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                                ("H", c.hidden), ("RESIDUAL", residual),
+                                ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
+                                ("K", width), ("STAGED", wide),
+                            ],
+                            grid: (512, tokens, bank.rows / 4 + 1), threadGroup: (512, 1, 1),
+                            outputShapes: [
+                                residual ? [1, tokens, width] : [1], [1, tokens, width],
+                                [1, tokens, bank.rows + 4],
+                            ],
+                            outputDTypes: [.float32, .float32, .float32])
+                        eval(minor[0], minor[1], minor[2])
+                        #expect(bits(minor[1]) == bits(w16[1]), "\(label) token-minor normed")
+                        #expect(bits(minor[2]) == bits(w16[2]), "\(label) token-minor chains")
+                        if residual {
+                            #expect(bits(minor[0]) == bits(w16[0]), "\(label) token-minor hidden")
                         }
                     }
                 }
