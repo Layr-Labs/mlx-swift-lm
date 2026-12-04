@@ -197,6 +197,30 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// The two-launch block (router folded into the front) against the
     /// four-launch block (router launch, front, tail), with the fused router's
     /// ids and scores checked directly.
+    /// The tail with its experts in parallel SIMD groups against the tail
+    /// that runs them one after another, through the whole block (S = 1...7),
+    /// and the block against the unfolded ops.
+    func testQwen4MoEParallelTailKeepsBytes() throws {
+        let block = try qwen4A3BMoE(seed: 99)
+        for steps in [1, 2, 4, 7] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(2_600 + steps))) {
+                (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let (serial, parallel, unfolded) = Qwen4ExpCompiledMoE.$enabledOverride.withValue(false)
+            {
+                (
+                    Qwen4ExpAffineQMV.$tailParallelOverride.withValue(false) { block(x) },
+                    Qwen4ExpAffineQMV.$tailParallelOverride.withValue(true) { block(x) },
+                    Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(false) { block(x) }
+                )
+            }
+            eval(serial, parallel, unfolded)
+            assertBitIdentical(parallel, serial, "S=\(steps) parallel vs serial tail")
+            assertBitIdentical(parallel, unfolded, "S=\(steps) parallel tail vs unfolded")
+        }
+    }
+
     func testQwen4MoERouterFoldKeepsBytes() throws {
         let block = try qwen4A3BMoE(seed: 97)
         for steps in [1, 2, 5, 7] {

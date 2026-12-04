@@ -478,7 +478,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 groupSize: routed.groupSize)
         else { return nil }
         let nTiles = (outputDim + blockN - 1) / blockN
-        let outputs = kernel(
+        // Parallel experts: one threadgroup per 4-row quad, SIMD group k < 8
+        // runs expert k's rows and SIMD group 8 the shared rows; the combine
+        // then reads them in slot order (`moeTailParallelKernel`).
+        let parallel =
+            (tailParallelOverride ?? tailParallelEnabled) && outputDim % 4 == 0
+            && moeTailParallelKernel != nil
+        let outputs = (parallel ? moeTailParallelKernel! : kernel)(
             [sharedX, shared.weight, shared.scales, shared.biases,
                 routedX, indices, routed.weight, routed.scales, routed.biases, scores, gate],
             template: [
@@ -495,14 +501,23 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("PPT_R",
                     packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)),
             ],
-            grid: (simdWidth, simdgroups * nTiles, rows),
-            threadGroup: (simdWidth, simdgroups, 1),
+            grid: parallel
+                ? (simdWidth, (topK + 1) * (outputDim / 4), rows)
+                : (simdWidth, simdgroups * nTiles, rows),
+            threadGroup: parallel ? (simdWidth, topK + 1, 1) : (simdWidth, simdgroups, 1),
             outputShapes: [[rows, outputDim]],
             outputDTypes: [compute])
         guard let y = outputs.first else { return nil }
         Qwen4ExpAffineQMVInvocation.recordGatherNative()
         return y
     }
+
+    /// `DARKBLOOM_QWEN4_MOE_TAIL_PARALLEL=0`: the tail's experts run one after
+    /// another in each SIMD group (the previous kernel).
+    public static let tailParallelEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_TAIL_PARALLEL"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var tailParallelOverride: Bool?
 
     /// Up to four dense QMV projections of the same `x` (same bits, group
     /// size and packs per lane) in ONE launch: each projection's rows run
@@ -1469,6 +1484,75 @@ private let qwen4MoETailSource = """
       }
     }
     """
+
+// The tail with its eight experts and the shared rows in parallel SIMD
+// groups of one threadgroup per 4-row quad. Every projection runs the same
+// `qwen4_qmv_rows` and `simd_sum` as `qwen4MoETailSource`; the combine then
+// takes the rounded values in slot order, so the output is that kernel's.
+private let moeTailParallelKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_tail_parallel",
+    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
+    outputNames: ["y"],
+    source: """
+        constexpr int PF_R = qmv_pack_factor<BITS_R>();
+        constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
+        uint quad = threadgroup_position_in_grid.y;
+        uint b_idx = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        int out_row = int(quad) * 4;
+        threadgroup T routed_tg[TOPK * 4];
+        threadgroup T shared_tg[4];
+        if (int(sg) < TOPK) {
+          const int k = int(sg);
+          const size_t expert_w_bytes = size_t(N_SIZE) * size_t(K_SIZE * BP_R / PF_R);
+          const size_t expert_g = size_t(N_SIZE) * size_t(K_SIZE / GS_R);
+          const int slot = int(b_idx) * TOPK + k;
+          const uint expert = idx[slot];
+          const device uint32_t* we = (const device uint32_t*)(
+              (const device uint8_t*)w_r + size_t(expert) * expert_w_bytes);
+          float rr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          qwen4_qmv_rows<T, BITS_R, GS_R, PPT_R, K_SIZE, N_SIZE>(
+              xr + slot * K_SIZE, we, s_r + size_t(expert) * expert_g,
+              b_r + size_t(expert) * expert_g, out_row, lane, rr);
+          for (int row = 0; row < 4; ++row) {
+            const T routed_v = T(simd_sum(rr[row]));
+            if (lane == 0) {
+              routed_tg[k * 4 + row] = routed_v;
+            }
+          }
+        } else {
+          float sh[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          qwen4_qmv_rows<T, BITS_S, GS_S, PPT_S, K_SIZE, N_SIZE>(
+              xs + int(b_idx) * K_SIZE, w_s, s_s, b_s, out_row, lane, sh);
+          for (int row = 0; row < 4; ++row) {
+            const T shared_v = T(simd_sum(sh[row]));
+            if (lane == 0) {
+              shared_tg[row] = shared_v;
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0 || lane != 0) {
+          return;
+        }
+        T acc[4] = {T(0.0f), T(0.0f), T(0.0f), T(0.0f)};
+        for (int k = 0; k < TOPK; ++k) {
+          const T score = scores[int(b_idx) * TOPK + k];
+          for (int row = 0; row < 4; ++row) {
+            const T product = T(float(routed_tg[k * 4 + row]) * float(score));
+            acc[row] = T(float(acc[row]) + float(product));
+          }
+        }
+        const T g = gate[b_idx];
+        const T s = Qwen4SharedSigmoid()(g);
+        for (int row = 0; row < 4; ++row) {
+          const T weighted = s * shared_tg[row];
+          y[int(b_idx) * N_SIZE + out_row + row] = acc[row] + weighted;
+        }
+        """,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
 
 // MLX's `Sigmoid` functor (mlx/backend/metal/kernels/unary_ops.h) and the
 // dense kernel's per-row loop, so the fused launch reproduces each separate
