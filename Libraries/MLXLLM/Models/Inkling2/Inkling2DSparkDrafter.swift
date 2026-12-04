@@ -685,16 +685,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
     /// The engine configuration the drafter ships with: on, up to the
     /// checkpoint's full block (7 drafts), up to eight speculating rows, one
-    /// verify window per round. `adaptive` lets the engine's marginal policy
-    /// pick each round's depth from the request's measured acceptance and the
-    /// measured cost of each window depth (down to plain decode where drafting
-    /// does not pay); otherwise every round drafts `maxDraftTokens`. The exactness of
-    /// the window is the target's claim (`requiredVerificationMode`).
+    /// verify window per round. `adaptive` (off by default) lets the engine's
+    /// marginal policy pick each round's depth from the request's measured
+    /// acceptance and the measured cost of each window depth (down to plain
+    /// decode where drafting does not pay); by default (`adaptive = false`)
+    /// every round drafts `maxDraftTokens`. The exactness of the window is the
+    /// target's claim (`requiredVerificationMode`).
     /// `coupledProposals` (off by default) lets sampled rows under exact
     /// acceptance propose their verify draw's keyed race instead of the
     /// argmax; output is unchanged.
     public static func defaultMTPConfig(
-        maxDraftTokens: Int = 7, adaptive: Bool = true, maxSpeculativeRows: Int = 8,
+        maxDraftTokens: Int = 7, adaptive: Bool = false, maxSpeculativeRows: Int = 8,
         coupledProposals: Bool = false
     ) -> CBv2MTPConfig {
         CBv2MTPConfig(
