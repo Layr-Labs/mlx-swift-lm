@@ -688,6 +688,17 @@ final class Qwen4ExpGatedResidual: Module {
             plan, hyper: hyper, pending: pending, norm: hcNorm)
         let projected = lowRankProjections(normed)
         let mix = silu(projected.mix / Float(hcCount))
+        if let upBank = Qwen4ExpHCPrefillNax.bank(
+            inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
+            hcCount: hcCount)
+        {
+            // MLX's NAX up projection and the tail in one launch, same bits.
+            let (mixed, injection) = Qwen4ExpHCPrefillNax.upTail(
+                mix, up: upBank, normed: normed, injectRaw: projected.injectRaw,
+                hidden: hiddenSize)
+            Qwen4ExpHCFusedInvocation.recordPrefill()
+            return (hidden, mixed, injection)
+        }
         let up = Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix)
         let (mixed, injection) = Qwen4ExpHCFused.tail(
             plan, up: up, normed: normed, injectRaw: projected.injectRaw)
