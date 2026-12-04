@@ -1953,7 +1953,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
-            Qwen4ExpFusedRouter.isEnabled, x.ndim == 3, x.dim(0) * x.dim(1) <= 2,
+            Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
+            x.dim(0) * x.dim(1) <= Qwen4ExpMoEDecodeFolds.maxRows,
             let block = Qwen4ExpMoEDecodeFolds.routedBlock(
                 x, routerLogits: gates, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
                 sharedGate: sharedExpertGate, sharedDown: sharedExpert.downProj,
@@ -1992,7 +1993,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // projections, weighted sum and gated shared combine in one more.
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
-            flatIndices.size < 64, flatIndices.ndim == 2, flatIndices.dim(0) <= 2,
+            flatIndices.size < 64, flatIndices.ndim == 2,
+            flatIndices.dim(0) <= Qwen4ExpMoEDecodeFolds.maxRows,
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
                 sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),

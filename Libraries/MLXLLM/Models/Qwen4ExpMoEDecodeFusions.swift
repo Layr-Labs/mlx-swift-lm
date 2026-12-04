@@ -31,6 +31,13 @@ enum Qwen4ExpMoEDecodeFolds {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 
+    /// Token rows the tail and combine folds serve: decode and MTP verify
+    /// windows below the 64-assignment sort threshold (top-8). Each row's
+    /// weighted sum keeps MLX's per-output sequential slot order
+    /// (`col_reduce_small` over the 8 slots) at every such width
+    /// (`testQwen4CombineMatchesWeightedSumAtVerifyWidths`).
+    static let maxRows = 7
+
     /// Per-fold diagnostic switches under the main one:
     /// `DARKBLOOM_QWEN4_MOE_FOLD_FRONT=0`, `DARKBLOOM_QWEN4_MOE_FOLD_COMBINE=0`.
     static let frontEnabled =
@@ -90,7 +97,7 @@ enum Qwen4ExpMoEDecodeFolds {
             x.ndim >= 2, routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256
         else { return nil }
         let rows = x.size / x.dim(-1)
-        guard rows == 1 || rows == 2, routerLogits.size == rows * 256,
+        guard (1 ... maxRows).contains(rows), routerLogits.size == rows * 256,
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
             let shared = qmvPacking(sharedDown, rows: rows),
@@ -116,7 +123,7 @@ enum Qwen4ExpMoEDecodeFolds {
             flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
         else { return nil }
         let rows = flatIndices.dim(0)
-        guard rows == 1 || rows == 2, let shared = qmvPacking(sharedDown, rows: rows),
+        guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed,
                 indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
@@ -136,7 +143,7 @@ enum Qwen4ExpMoEDecodeFolds {
             flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
         else { return nil }
         let rows = flatIndices.dim(0)
-        guard rows == 1 || rows == 2, let shared = qmvPacking(sharedDown, rows: rows),
+        guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
             let routed = switchMLP.qwen4UnsortedActivatedRows(flatX, flatIndices),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed.activated,
@@ -191,7 +198,7 @@ enum Qwen4ExpMoEDecodeFolds {
             sharedGate.dtype == .bfloat16, shared.dtype == .bfloat16
         else { return nil }
         let rows = routed.dim(0)
-        guard rows == 1 || rows == 2, scores.size == rows * 8, sharedGate.size == rows,
+        guard (1 ... maxRows).contains(rows), scores.size == rows * 8, sharedGate.size == rows,
             shared.size == rows * 2_048
         else { return nil }
         let output = combineKernel(

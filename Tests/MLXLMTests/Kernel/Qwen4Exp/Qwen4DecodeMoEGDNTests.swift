@@ -199,7 +199,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// ids and scores checked directly.
     func testQwen4MoERouterFoldKeepsBytes() throws {
         let block = try qwen4A3BMoE(seed: 97)
-        for steps in [1, 2, 1] {
+        for steps in [1, 2, 5, 7] {
             let x = withRandomState(MLXRandom.RandomState(seed: UInt64(2_500 + steps))) {
                 (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
             }
@@ -228,6 +228,37 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 front.ids.asType(.int32).asArray(Int32.self),
                 router.expertIDs.reshaped(steps, 8).asType(.int32).asArray(Int32.self))
             assertBitIdentical(front.scores, router.routeScores.reshaped(steps, 8), "scores S=\(steps)")
+        }
+    }
+
+    /// The combine fold (MLX's slot-order BF16 weighted sum + gated shared)
+    /// against `weightedExpertSum` and `sharedExpertCombine` at every width
+    /// the folds serve.
+    func testQwen4CombineMatchesWeightedSumAtVerifyWidths() throws {
+        for rows in 1 ... Qwen4ExpMoEDecodeFolds.maxRows {
+            let (routed, scoresLogits, gate, shared) = withRandomState(
+                MLXRandom.RandomState(seed: UInt64(2_700 + rows))
+            ) {
+                (
+                    (MLXRandom.normal([rows, 8, 2_048]) * 2).asType(.bfloat16),
+                    MLXRandom.normal([rows, 8]),
+                    (MLXRandom.normal([rows, 1]) * 3).asType(.bfloat16),
+                    (MLXRandom.normal([rows, 2_048])).asType(.bfloat16)
+                )
+            }
+            let scores = softmax(scoresLogits, axis: -1).asType(.bfloat16)
+            eval(routed, scores, gate, shared)
+            let folded = try XCTUnwrap(
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.combine(
+                        routed: routed, scores: scores, sharedGate: gate, shared: shared,
+                        outputShape: [1, rows, 2_048])
+                })
+            let reference = Qwen4ExpFusions.sharedExpertCombine(
+                weightedExpertSum(routed, scores).reshaped(1, rows, 2_048),
+                gate.reshaped(1, rows, 1), shared.reshaped(1, rows, 2_048))
+            eval(folded, reference)
+            assertBitIdentical(folded, reference, "rows=\(rows)")
         }
     }
 
@@ -289,7 +320,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         XCTAssertFalse(Qwen4ExpMoEDecodeFolds.enabled(environment: [Qwen4ExpMoEDecodeFolds.flag: "0"]))
         let block = try qwen4A3BMoE(seed: 67)
         for compiled in [false, true] {
-            for steps in [1, 2, 3, 6] {
+            for steps in [1, 2, 3, 6, 7, 8] {
                 let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_100 + steps))) {
                     (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
                 }

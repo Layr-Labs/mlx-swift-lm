@@ -348,7 +348,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
         if dead { return nil }
-        guard let kernel = moeTailKernel, rows == 1 || rows == 2, topK == 8 else { return nil }
+        guard let kernel = moeTailKernel, (1 ... 7).contains(rows), topK == 8 else { return nil }
         let compute = MLX.DType.bfloat16
         guard sharedX.dtype == compute, routedX.dtype == compute, scores.dtype == compute,
             gate.dtype == compute, indices.dtype == .uint32,
