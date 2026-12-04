@@ -60,6 +60,21 @@ public enum Qwen4ExpAffineQMV: Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var disabled = false
 
+    /// `DARKBLOOM_QWEN4_QMV_TOKEN_MINOR`: dense QMV threadgroups iterate a
+    /// window's tokens fastest (one output tile's rows back to back), so a
+    /// verify window streams each weight tile once; the 248,320-row head was
+    /// re-streamed from memory per column (≈0.4 ms per extra column on an M5
+    /// Ultra). Same kernel arithmetic per threadgroup; decode (one token)
+    /// uses the same binary. On unless `0/false/no/off`. Read once.
+    public static let tokenMinor: Bool = tokenMinorEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+
+    static func tokenMinorEnabled(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_QMV_TOKEN_MINOR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
     public static func isEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
@@ -160,7 +175,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
         biases: MLXArray,
         bits: Int,
         groupSize: Int,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        tokenMinor: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -201,7 +217,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // contiguous inputs), so both keep the caller's leading shape: no
         // reshape nodes on the decode path.
         let nTiles = (outputDim + blockN - 1) / blockN
-        let outputs = kernel(
+        // Token-minor order (`tokenMinor`): the window's rows of one output
+        // tile are consecutive threadgroups, so the tile's weights are read
+        // once for every verify column instead of once per column. Each
+        // threadgroup's arithmetic is the token-major kernel's, unchanged.
+        let tokenMinorKernel = (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
+        let outputs = (tokenMinorKernel ?? kernel)(
             [xCompute, weight, scales, biases],
             template: [
                 ("T", compute),
@@ -211,7 +232,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("N_SIZE", outputDim),
                 ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
             ],
-            grid: (simdWidth, simdgroups * nTiles, rows),
+            grid: tokenMinorKernel == nil
+                ? (simdWidth, simdgroups * nTiles, rows)
+                : (simdWidth * rows, simdgroups * nTiles, 1),
             threadGroup: (simdWidth, simdgroups, 1),
             outputShapes: [leading + [outputDim]],
             outputDTypes: [compute])
@@ -297,6 +320,26 @@ private let qmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     source: qwen4AffineQMVSource,
     header: qwen4AffineQMVHeader,
     ensureRowContiguous: true)
+
+/// `qmvKernel` with the token index on the threadgroup x axis (fastest) and
+/// the output tile on y. The source is the token-major source with exactly
+/// that one index read changed.
+private let qmvTokenMinorKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_tm",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVTokenMinorSource,
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
+
+let qwen4AffineQMVTokenMinorSource: String = {
+    let tokenMajor = "uint b_idx = threadgroup_position_in_grid.z;"
+    precondition(
+        qwen4AffineQMVSource.components(separatedBy: tokenMajor).count == 2,
+        "Qwen4 QMV source must read its token index exactly once")
+    return qwen4AffineQMVSource.replacingOccurrences(
+        of: tokenMajor, with: "uint b_idx = threadgroup_position_in_grid.x;")
+}()
 
 private let gatherQmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_gather_qmv",

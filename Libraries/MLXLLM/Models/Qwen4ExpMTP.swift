@@ -1152,48 +1152,60 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         let isFirstStep = !state.roundInFlight
-        let output: (mixed: MLXArray, residual: MLXArray)
-        if isFirstStep {
-            let skipsColdHistory = shouldSkipColdPromptReplay(state)
-            if !skipsColdHistory && Qwen4ExpMTPPriming.needsChunking(
-                backlog: state.backlogTokens, chunkTokens: primeChunkTokens)
+        if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
+        let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
+        let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
+        let (draft, lastResidual) = Qwen4ExpMTPDraftProfile.time(
+            step: profiledStep, feedTokens: profiledFeed,
             {
-                prepareRound(
-                    tokens: tokens, hidden: hidden, state: state,
-                    skippedColdInputCount: 0)
-                output = Qwen4ExpMTPPriming.forward(
-                    hidden: state.roundTrustedHidden, tokens: state.roundTrustedTokens,
-                    chunkTokens: primeChunkTokens,
-                    forward: { hidden, tokens in
-                        self.moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
-                    },
-                    materialize: { output in
-                        // A chunk boundary must drain the graph, including the
-                        // sidecars omitted by CBv2LayerCache.innerState(). Original
-                        // trusted observations stay owned until round settlement.
-                        CBv2DeferredHostFill.resolveBeforeEvaluation()
-                        eval([output.mixed, output.residual]
-                            + state.caches.flatMap { $0.innerState() }
-                            + state.qwen4Sidecars)
-                    })
-            } else {
-                let feed = beginRound(
-                    tokens: tokens, hidden: hidden, state: state,
-                    skipColdPromptReplay: skipsColdHistory)
-                output = moduleForward(
-                    hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
-            }
-        } else {
-            precondition(
-                state.roundDraftSteps < Self.maximumChainedDraftTokens,
-                "Lightning MTP exceeded its five-step draft chain")
-            output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
-        }
-        let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-        let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-        let draft = draftToken(hidden: lastMixed, shortlist: shortlist)
-        state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
-        state.roundDraftSteps += 1
+                let output: (mixed: MLXArray, residual: MLXArray)
+                if isFirstStep {
+                    let skipsColdHistory = shouldSkipColdPromptReplay(state)
+                    if !skipsColdHistory && Qwen4ExpMTPPriming.needsChunking(
+                        backlog: state.backlogTokens, chunkTokens: primeChunkTokens)
+                    {
+                        prepareRound(
+                            tokens: tokens, hidden: hidden, state: state,
+                            skippedColdInputCount: 0)
+                        output = Qwen4ExpMTPPriming.forward(
+                            hidden: state.roundTrustedHidden, tokens: state.roundTrustedTokens,
+                            chunkTokens: primeChunkTokens,
+                            forward: { hidden, tokens in
+                                self.moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+                            },
+                            materialize: { output in
+                                // A chunk boundary must drain the graph, including the
+                                // sidecars omitted by CBv2LayerCache.innerState(). Original
+                                // trusted observations stay owned until round settlement.
+                                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                                eval([output.mixed, output.residual]
+                                    + state.caches.flatMap { $0.innerState() }
+                                    + state.qwen4Sidecars)
+                            })
+                    } else {
+                        let feed = beginRound(
+                            tokens: tokens, hidden: hidden, state: state,
+                            skipColdPromptReplay: skipsColdHistory)
+                        output = moduleForward(
+                            hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                    }
+                } else {
+                    precondition(
+                        state.roundDraftSteps < Self.maximumChainedDraftTokens,
+                        "Lightning MTP exceeded its five-step draft chain")
+                    output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+                }
+                let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+                let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+                let draft = draftToken(hidden: lastMixed, shortlist: shortlist)
+                state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+                state.roundDraftSteps += 1
+                return (draft, lastResidual)
+            },
+            targets: { result in
+                [result.0, result.1] + state.caches.flatMap { $0.innerState() }
+                    + state.qwen4Sidecars
+            })
 
         if isFirstStep {
             state.roundValidHistoryOffset = state.cacheOffset
