@@ -1098,6 +1098,8 @@ final class Qwen4ExpAttention: Module {
             outputs.append(output)
         }
         if bankAttends {
+            let harvestFirst = Qwen4ExpMultirow.harvestsBankRowsBeforeTheWriteForTesting
+            if harvestFirst { harvestBankRows(scope) }
             let attended = bank.updateAndAttend(
                 queries: rotatedQueries, keys: rotatedKeys, values: values, scale: scale,
                 sinks: nil
@@ -1110,14 +1112,18 @@ final class Qwen4ExpAttention: Module {
             // frontier, so before the write it dropped this window and, on
             // the next step, the whole history (a row then crossing the
             // budget had nothing to select from).
-            for view in scope.caches where !view.qwen4HasWriteFault {
-                if let layer = view as? PagedLayerCache, layer.rows.count == 1 {
-                    CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
-                }
-            }
+            if !harvestFirst { harvestBankRows(scope) }
             return ([attended], true)
         }
         return (outputs, false)
+    }
+
+    private func harvestBankRows(_ scope: CBv2Qwen4BatchScope) {
+        for view in scope.caches where !view.qwen4HasWriteFault {
+            if let layer = view as? PagedLayerCache, layer.rows.count == 1 {
+                CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+            }
+        }
     }
 
     /// The original singleton attention arithmetic, after projection. A
