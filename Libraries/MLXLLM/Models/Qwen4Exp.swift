@@ -1500,7 +1500,9 @@ final class Qwen4ExpTextModelInner: Module {
                 recurrentState: recurrentState,
                 positionIds: positionIds,
                 captureRecurrentWindow: captureRecurrentWindow)
-            layerSubmission?.submit(hiddenStates)
+            if let layerSubmission {
+                Qwen4ExpDecodeProfile.timed("submit") { layerSubmission.submit(hiddenStates) }
+            }
         }
         return hiddenStates
     }
