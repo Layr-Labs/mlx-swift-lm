@@ -2118,6 +2118,9 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
+            !Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(
+                multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                tokenRows: x.dim(0) * x.dim(1)),
             x.dim(0) * x.dim(1)
                 <= Qwen4ExpMoEDecodeFolds.rowLimit(
                     multirow: qwen4BatchedDecode || qwen4CohortVerify),
@@ -2160,8 +2163,11 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // projections, weighted sum and gated shared combine in one more.
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
-            flatIndices.size < 64, flatIndices.ndim == 2,
-            flatIndices.dim(0) <= Qwen4ExpMoEDecodeFolds.maxRows,
+            flatIndices.size < 64 || qwen4BatchedDecode || qwen4CohortVerify,
+            flatIndices.ndim == 2,
+            flatIndices.dim(0)
+                <= Qwen4ExpMoEDecodeFolds.rowLimit(
+                    multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
                 sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),
@@ -2169,7 +2175,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
                 down: front.down, flatIndices: flatIndices,
                 weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
-                outputShape: tokenShape)
+                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify)
         {
             return tail
         }
