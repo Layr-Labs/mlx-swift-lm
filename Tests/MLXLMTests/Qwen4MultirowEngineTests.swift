@@ -167,6 +167,7 @@ struct Qwen4MultirowEngineTests {
         Qwen4ExpBatchedQSAInvocation.reset()
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot().calls
         let sharedBefore = PagedSharedRowTransfersInvocation.snapshot().calls
+        let rowsSDPABefore = PagedRowsVectorSDPA.snapshot()
         let together = try engine(target: target, rows: 4, mtp: mtp)
         let streams = try requests().map { (id: $0.id, stream: try together.submit($0)) }
         var actual: [CBv2RequestID: [Int]] = [:]
@@ -185,6 +186,10 @@ struct Qwen4MultirowEngineTests {
         #expect(Qwen4ExpBatchedQSAInvocation.snapshot().maximumBatch >= 2)
         if budget > 128 {
             #expect(PagedSharedRowTransfersInvocation.snapshot().calls > sharedBefore)
+            if !mtp {
+                // Dense rows attended in one rows-SDPA launch per layer.
+                #expect(PagedRowsVectorSDPA.snapshot() > rowsSDPABefore)
+            }
         }
         if mtp {
             let metrics = try #require(together.mtpMetricsSnapshot())
