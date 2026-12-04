@@ -294,6 +294,17 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// expert while it builds this drafter's verify windows
     /// (`SwitchGLUSortScope`). nil keeps the target's own threshold.
     var verifySortMinimumAssignments: Int? { get }
+    /// True when the marginal depth policy keeps its measured round costs
+    /// fresh (`CBv2MTPRawCostEstimator.refreshesColdEstimates`): the first
+    /// isolated plain (depth-zero) step cost is a warm-up, like the first
+    /// sample at each positive depth, and the plain step is probed again
+    /// before it is used; a sample under half a depth's estimate replaces it;
+    /// and a measured depth the policy has not run for
+    /// `CBv2MTPRawCostEstimator.staleProbeInterval` isolated steps is run once.
+    /// Without it, one cold sample (a fresh engine's first decode, a window
+    /// width's first kernel compiles) holds the depth choice for the engine's
+    /// life: the deepest depth or none. Tokens are unaffected. Default false.
+    var refreshesColdCostEstimates: Bool { get }
     /// Variable request-owned residency outside target KV. Admission charges
     /// this conservatively for every reserved token when the drafter is active.
     var requestStateBytesPerToken: Int { get }
@@ -342,6 +353,7 @@ extension CBv2MTPDrafter {
     public var prefersBatchedRectangularAttention: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
+    public var refreshesColdCostEstimates: Bool { false }
 }
 
 /// Opaque, request-owned assistant state. It is deliberately distinct from

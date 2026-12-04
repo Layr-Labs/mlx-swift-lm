@@ -38,6 +38,38 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
+    @Test func moeTargetsPrimeTheHeadByDefaultAndSwitchesStillWin() {
+        let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
+        let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
+        for type in ["qwen4_moe", "qwen4_moe_text"] {
+            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type)
+            #expect(policy == .full)
+            #expect(Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy) == .full)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [replayKey: "1"], defaultPolicy: policy)
+                    == .unprimed)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [skipKey: "1"], defaultPolicy: policy)
+                    == .coldOnly)
+        }
+        // Flash-Next keeps its qualified carry-only head.
+        for type in ["qwen4_exp", "qwen4_exp_text"] {
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type) == .unprimed)
+        }
+    }
+
+    @Test func costRefreshDefaultsToTheMoEFamilyAndHonorsItsSwitch() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: nil))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: true))
+        for raw in ["0", "false", " NO ", "off"] { #expect(A.parseSwitch(raw) == false) }
+        for raw in ["1", "true", "Yes", " on "] { #expect(A.parseSwitch(raw) == true) }
+        for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }
+    }
+
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {
         let tokens = [MLXArray([Int32(0), 1, 2]).reshaped([1, 3]),
                       MLXArray([Int32(3)]).reshaped([1, 1]),
