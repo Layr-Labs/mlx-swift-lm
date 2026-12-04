@@ -101,12 +101,27 @@ enum Qwen4ExpMoEDecodeFolds {
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
             let shared = qmvPacking(sharedDown, rows: rows),
-            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32)),
+            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32))
+        else { return nil }
+        let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
+            Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                x: $0, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256))?.routed ?? $0
+        }
+        guard
             let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
-                x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256)),
+                x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256))
+        else { return nil }
+        let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
+            Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: $0, shared: shared, routedX: front.routed,
+                indices: front.ids, routed: banks.down, scores: front.scores,
+                gate: front.gateLogit, rows: rows, topK: 8) ?? $0
+        }
+        guard
             let y = Qwen4ExpAffineQMV.tryMoETail(
-                sharedX: front.swiglu, shared: shared, routedX: front.routed,
+                sharedX: tailInput, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
                 gate: front.gateLogit, rows: rows, topK: 8)
         else { return nil }
