@@ -13,8 +13,12 @@ import MLX
 import MLXLMCommon
 
 enum Qwen4ExpMTPDraftProfile {
-    static let enabled: Bool =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE"] == "1"
+    /// `1`: per-step build/eval timing. `stages`: also a synchronized
+    /// per-stage sample of each timed step (`[qwen4-decode-profile] mtp-draft`).
+    static let enabled: Bool = ["1", "stages"].contains(
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE"] ?? "")
+    static let stages: Bool =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE"] == "stages"
     private static let warmup = Qwen4ExpDecodeProfile.profileInt(
         "DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE_WARMUP", default: 8, minimum: 0)
     private static let interval = Qwen4ExpDecodeProfile.profileInt(
@@ -53,9 +57,16 @@ enum Qwen4ExpMTPDraftProfile {
         Stream().synchronize()
         let start = Qwen4ExpDecodeProfile.now()
         let cpuStart = Qwen4ExpDecodeProfile.cpuNow()
+        let sample =
+            stages
+            ? Qwen4ExpDecodeProfile.beginDraft(width: feedTokens, contextTokens: 0) : nil
         let result = build()
         let built = Qwen4ExpDecodeProfile.now()
         let cpu = Qwen4ExpDecodeProfile.cpuNow() &- cpuStart
+        if let sample, let first = targets(result).first {
+            // Synchronizes and logs the per-stage line, then the step below.
+            Qwen4ExpDecodeProfile.endFine(sample, logits: first, totalStart: start)
+        }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         eval(targets(result))
         Stream().synchronize()

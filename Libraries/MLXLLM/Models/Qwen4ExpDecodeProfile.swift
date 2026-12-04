@@ -59,6 +59,8 @@ enum Qwen4ExpDecodeProfile {
         var stageCpuNs: [String: UInt64] = [:]
         var modelNs: UInt64 = 0
         var modelCpuNs: UInt64 = 0
+        /// Printed after the line's prefix when set (e.g. `mtp-draft`).
+        var tag = ""
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
 
         init(callIndex: Int, contextTokens: Int, width: Int = 1, rows: Int = 1, mode: Mode) {
@@ -219,6 +221,21 @@ enum Qwen4ExpDecodeProfile {
         return sample
     }
 
+    /// A synchronized sample of one Lightning MTP draft step
+    /// (`DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE=stages`); the caller ends it with
+    /// `endFine`. Diagnostic only.
+    static func beginDraft(width: Int, contextTokens: Int) -> Sample {
+        lock.lock()
+        fineCalls += 1
+        let sample = Sample(
+            callIndex: fineCalls, contextTokens: contextTokens, width: width,
+            mode: .synchronized)
+        sample.tag = "mtp-draft "
+        activeSample = sample
+        lock.unlock()
+        return sample
+    }
+
     /// In build-only mode `graphBuildNs` is the un-forced construction time
     /// of the whole call; the final eval is then timed separately so the
     /// line reads like `[qwen4-decode-coarse]` with a per-stage breakdown.
@@ -315,7 +332,7 @@ enum Qwen4ExpDecodeProfile {
         switch sample.mode {
         case .synchronized:
             line =
-                "[qwen4-decode-profile] synchronized diagnostic call=\(sample.callIndex) "
+                "[qwen4-decode-profile] \(sample.tag)synchronized diagnostic call=\(sample.callIndex) "
                 + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "total=\(fmt(totalMs))ms model=\(fmt(modelMs))ms "
                 + "outer+logits=\(fmt(outerMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"

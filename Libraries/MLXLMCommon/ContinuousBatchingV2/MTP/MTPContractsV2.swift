@@ -470,6 +470,26 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// Host values of trusted target tokens the request just committed, at
+    /// absolute positions `start...`: prompt and decode inputs, each round's
+    /// seed and each round's kept tokens (a position may repeat with the same
+    /// token). Host integers the engine already holds, never device work, so
+    /// a drafter may adapt its proposals to the request's text. Drafts only
+    /// decide how many target tokens a round accepts. Default no-op.
+    func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState)
+    /// Drafts the drafter will propose by copying from the request's own
+    /// context this round, at most `limit` (0: none, the depth policy
+    /// decides). Must be a pure function of the request state the drafter
+    /// will see when the round's first draft step runs. A positive count
+    /// sets the round's depth (bounded by every ordinary limit), and the
+    /// round's outcome does not train the policy's acceptance estimates.
+    /// Default 0.
+    func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int
+    /// True between a round's first draft step and its finalize/discard when
+    /// the round's drafts were copied from the context. Default false.
+    func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
     /// Opt-in observation-fenced assistants receive this after all current
     /// evaluationTargets have completed, before finalization/retirement. A
     /// model may drain its retained construction stream and reconcile measured
@@ -495,6 +515,12 @@ extension CBv2MTPRequestStatefulDrafter {
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState
+    ) {}
+    public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
+    public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
