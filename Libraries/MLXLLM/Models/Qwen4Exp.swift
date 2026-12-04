@@ -1027,9 +1027,20 @@ final class Qwen4ExpAttention: Module {
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
         // B1: the q, k, v and indexer projections in one launch when all four
         // take the dense QMV (`Qwen4ExpQSAProjectionFold`, the same values).
+        let projectionInput = Qwen4ExpStageRepeat.chained("qsa.pre", x) { input in
+            let projected =
+                Qwen4ExpQSAProjectionFold.project(input, [qProj, kProj, vProj, indexer.indexQKProj])
+                ?? [qwen4Linear(qProj, input), qwen4Linear(kProj, input)]
+            let split = projected[0].reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
+            return Qwen4ExpQSAQKKernel.apply(
+                q: split[0], k: projected[1].reshaped(B, L, kvHeads, -1), qWeight: qNorm.weight,
+                kWeight: kNorm.weight, eps: qNorm.eps, offsets: cache.positionOffsets,
+                rotaryDim: ropeDims, base: ropeBase)?.queries ?? split[0]
+        }
         let folded =
             B == 1
-            ? Qwen4ExpQSAProjectionFold.project(x, [qProj, kProj, vProj, indexer.indexQKProj])
+            ? Qwen4ExpQSAProjectionFold.project(
+                projectionInput, [qProj, kProj, vProj, indexer.indexQKProj])
             : nil
         let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
@@ -1100,7 +1111,8 @@ final class Qwen4ExpAttention: Module {
         let gated =
             Qwen4ExpFusions.isEnabled && output.dtype == gate.dtype
             ? Qwen35DecodeFusions.sigmoidGate(output, gate) : output * sigmoid(gate)
-        return Qwen4ExpDecodeProfile.substage("qsa.out") { qwen4Linear(oProj, gated) }
+        let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", gated) { qwen4Linear(oProj, $0) }
+        return Qwen4ExpDecodeProfile.substage("qsa.out") { qwen4Linear(oProj, gatedInput) }
     }
 
     /// Exact multirow rows that all attend densely (below the QSA budget, text
@@ -2950,8 +2962,12 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
 }
 
 
-/// Diagnostic only: `DARKBLOOM_QWEN4_STAGE_REPEAT=<stage>:<k>` (stage `moe`,
-/// `gdn` or `hc`) runs every call of that decode stage k times, each extra
+/// Diagnostic only: `DARKBLOOM_QWEN4_STAGE_REPEAT=<stage>:<k>` runs every call
+/// of that decode stage k times. Stages: `moe`, `gdn`, `hc` (whole calls) and
+/// the launches inside them: `moe.router`, `moe.front`, `moe.tail`, `gdn.in`,
+/// `gdn.step`, `gdn.out`, `hc.a` (norm + down/inject), `hc.b` (up-mix),
+/// `qsa.pre` (projections + q/k prework), `qsa.out` (gate + o_proj), `ple`
+/// (the PLE mix and short conv). Each extra
 /// call chained to the next through `x + y[..., :1] * 0` (one launch, the same
 /// input values), so a bench's step-time delta divided by (k - 1) x calls is
 /// the stage's pipelined per-call cost. The GDN extras run the step without
@@ -2974,12 +2990,13 @@ enum Qwen4ExpStageRepeat {
     }
 
     /// `x` after `count - 1` chained extra calls of `body` (or `x` itself).
+    /// Each extra output's first element (times zero) feeds the next input.
     static func chained(_ stage: String, _ x: MLXArray, _ body: (MLXArray) -> MLXArray) -> MLXArray {
         guard let spec, spec.stage == stage else { return x }
         var input = x
         for _ in 1 ..< spec.count {
             let y = body(input)
-            input = chainCompiled([input, y[.ellipsis, 0 ..< 1]])[0]
+            input = chainCompiled([input, y.reshaped(-1)[0 ..< 1]])[0]
         }
         return input
     }

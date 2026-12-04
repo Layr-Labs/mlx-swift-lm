@@ -1630,7 +1630,13 @@ final class Qwen4ExpPLELayer: Module {
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
         Qwen4ExpDecodeProfile.dumpTensor("ple.embeddings", layer: modelLayerIndex, embeddings)
-        let (gated, normed) = mix(hidden: hidden, embeddings: embeddings, mask: nil)
+        // Diagnostic only (`DARKBLOOM_QWEN4_STAGE_REPEAT=ple:k`; no-op unset).
+        let pleInput = Qwen4ExpStageRepeat.chained("ple", hidden) { h in
+            let (g, n) = mix(hidden: h, embeddings: embeddings, mask: nil)
+            let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+            return g + shortConv(n, state: state)
+        }
+        let (gated, normed) = mix(hidden: pleInput, embeddings: embeddings, mask: nil)
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)

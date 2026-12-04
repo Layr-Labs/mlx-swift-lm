@@ -131,18 +131,17 @@ enum Qwen4ExpHCFused {
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
         let residual = pending != nil
-        let branch = pending?.branch ?? hyper
-        let inject = pending?.injection ?? hyper
-        let hidden: MLXArray
-        let normed: MLXArray
-        let combined: MLXArray
-        if let folded = normHybrid(
-            plan, hyper: hyper, branch: branch, inject: inject, residual: residual, norm: norm,
-            eps: eps, inverse: inverse, down: down, injection: injection,
-            tokenGrouped: tokenGrouped)
-        {
-            (hidden, normed, combined) = folded
-        } else {
+        // Norm + down/inject: one launch (`normHybrid`) or two.
+        func stageA(_ hyper: MLXArray) -> (MLXArray, MLXArray, MLXArray)? {
+            let branch = pending?.branch ?? hyper
+            let inject = pending?.injection ?? hyper
+            if let folded = normHybrid(
+                plan, hyper: hyper, branch: branch, inject: inject, residual: residual,
+                norm: norm, eps: eps, inverse: inverse, down: down, injection: injection,
+                tokenGrouped: tokenGrouped)
+            {
+                return folded
+            }
             let normOutputs = normKernel(
                 [hyper, branch, inject, norm.weight, eps, inverse],
                 template: [
@@ -153,33 +152,38 @@ enum Qwen4ExpHCFused {
                 threadGroup: (plan.hidden / 4, 1, 1),
                 outputShapes: [[1, tokens, width], [1, tokens, width]],
                 outputDTypes: [hyper.dtype, hyper.dtype])
-            hidden = residual ? normOutputs[0] : hyper
-            normed = normOutputs[1]
             guard
                 let projected = Qwen4ExpHCHybrid.apply(
-                    normed, down: down, injection: injection,
+                    normOutputs[1], down: down, injection: injection,
                     maxTokens: max(plan.windowLimit, Qwen4ExpHCHybrid.maxTokens),
                     tokenGrouped: tokenGrouped)
             else { return nil }
-            combined = projected
+            return (residual ? normOutputs[0] : hyper, normOutputs[1], projected)
         }
+        let hyperInput = Qwen4ExpStageRepeat.chained("hc.a", hyper) { stageA($0)?.2 ?? $0 }
+        guard let stagedA = stageA(hyperInput) else { return nil }
+        let (hidden, normed, combinedOut) = stagedA
         guard let upBiases = plan.up.biases else { return nil }
         // `Qwen4ExpHCHybrid.tokenGrouped`: one threadgroup per column tile
         // holds every token's two simdgroups.
         let grouped = Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped)
-        let mixed = (grouped ? groupedUpmixKernel : upmixKernel)(
-            [combined, plan.up.weight, plan.up.scales, upBiases, normed],
-            template: [
-                ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
-                ("K_SIZE", plan.rows), ("H", plan.hidden),
-                ("PACKS_PER_THREAD", plan.packsPerThread),
-            ],
-            grid: grouped
-                ? (32, 2 * tokens * (plan.hidden / 2 + 1), 1)
-                : (32, 2 * (plan.hidden / 2 + 1), tokens),
-            threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
-            outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
-            outputDTypes: [hyper.dtype, hyper.dtype])
+        func upmix(_ combined: MLXArray) -> [MLXArray] {
+            (grouped ? groupedUpmixKernel : upmixKernel)(
+                [combined, plan.up.weight, plan.up.scales, upBiases, normed],
+                template: [
+                    ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
+                    ("K_SIZE", plan.rows), ("H", plan.hidden),
+                    ("PACKS_PER_THREAD", plan.packsPerThread),
+                ],
+                grid: grouped
+                    ? (32, 2 * tokens * (plan.hidden / 2 + 1), 1)
+                    : (32, 2 * (plan.hidden / 2 + 1), tokens),
+                threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
+                outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
+                outputDTypes: [hyper.dtype, hyper.dtype])
+        }
+        let combined = Qwen4ExpStageRepeat.chained("hc.b", combinedOut) { upmix($0)[0] }
+        let mixed = upmix(combined)
         Qwen4ExpHCFusedInvocation.record()
         return (hidden, mixed[0], mixed[1])
     }
