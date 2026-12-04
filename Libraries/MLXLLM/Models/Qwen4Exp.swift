@@ -1639,11 +1639,12 @@ final class Qwen4ExpTextModelInner: Module {
             caches: caches)
         var attentionIndex = 0
         // A layer's MLP injection runs inside the next layer's attention mixer
-        // call unless each layer's stream is needed on its own.
+        // call unless stage dumps need each layer's stream. Early submission
+        // enqueues the MLP branch instead of the stream: the branch's call
+        // also computes the stream's other two inputs.
         let deferInjection =
-            layerSubmission == nil
-            && (Qwen4ExpDecodeProfile.dumpDirectory == nil
-                || Qwen4ExpDecodeProfile.dumpStagesPosition == nil)
+            Qwen4ExpDecodeProfile.dumpDirectory == nil
+            || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
         for (modelLayerIndex, layer) in layers.enumerated() {
             let attentionCache: (any CBv2AttendingLayerCache)?
@@ -1666,6 +1667,9 @@ final class Qwen4ExpTextModelInner: Module {
                     recurrentState: recurrentState,
                     positionIds: positionIds,
                     captureRecurrentWindow: captureRecurrentWindow)
+                if let layerSubmission, case .pending(let branch, _, _) = residual {
+                    layerSubmission.submit(branch)
+                }
             } else {
                 hiddenStates = layer.cbv2Forward(
                     layer.materialize(residual),
