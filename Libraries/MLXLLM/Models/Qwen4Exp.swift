@@ -766,6 +766,17 @@ final class Qwen4ExpGatedResidual: Module {
             plan, hyper: hyper, pending: pending, norm: hcNorm)
         let projected = lowRankProjections(normed)
         let mix = silu(projected.mix / Float(hcCount))
+        if let upBank = Qwen4ExpHCPrefillNax.bank(
+            inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
+            hcCount: hcCount)
+        {
+            // MLX's NAX up projection and the tail in one launch, same bits.
+            let (mixed, injection) = Qwen4ExpHCPrefillNax.upTail(
+                mix, up: upBank, normed: normed, injectRaw: projected.injectRaw,
+                hidden: hiddenSize)
+            Qwen4ExpHCFusedInvocation.recordPrefill()
+            return (hidden, mixed, injection)
+        }
         let up = Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix)
         let (mixed, injection) = Qwen4ExpHCFused.tail(
             plan, up: up, normed: normed, injectRaw: projected.injectRaw)
@@ -1212,6 +1223,9 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA long-context text prefill cannot fall back to dense SDPA \(detail)")
             }
+            // Paged rows read their history from a contiguous mirror instead of
+            // gathering it out of the pages for every chunk.
+            Qwen4ExpPrefillMirror.arm(cache, keys: keys)
             let views = Qwen4ExpDecodeProfile.substage(
                 "qsa.kv_write",
                 { gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values) },

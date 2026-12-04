@@ -135,12 +135,22 @@ extension KernelTests {
                     mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
 
                 let before = Qwen4ExpHCFusedInvocation.prefillSnapshot()
+                let naxBefore = Qwen4ExpHCPrefillNaxInvocation.snapshot()
                 let folded = mixer.injectThenProject(
                     branch: branch, hyper: hyper, injection: injection)
                 let plain = mixer(hyper)
                 let finalMixed = final.mix(hyper)
                 eval(folded.0, folded.1, folded.2, plain.0, plain.2, finalMixed)
                 #expect(Qwen4ExpHCFusedInvocation.prefillSnapshot() == before + 3, "\(label)")
+                // The tensor-unit up projection serves rows MLX gives its NAX qmm.
+                let nax =
+                    Qwen4ExpHCPrefillNax.available && tokens >= Qwen4ExpHCPrefillNax.minimumRows
+                    && !Qwen4ExpAffineQMM.matchesGeometry(
+                        tokens: tokens, inputDim: c.lowRank, outputDim: 4 * c.hidden,
+                        bits: c.upBits, groupSize: 64)
+                #expect(
+                    Qwen4ExpHCPrefillNaxInvocation.snapshot() - naxBefore == (nax ? 3 : 0),
+                    "\(label)")
 
                 let stream = Qwen4ExpGatedResidual.hyperInjectionGraph(
                     branch: branch, hyper: hyper, injection: injection)
@@ -161,6 +171,24 @@ extension KernelTests {
                 #expect(bits(finalMixed) == bits(canonicalFinal.mixed), "\(label) final mixed")
             }
             Memory.clearCache()
+        }
+
+        /// With the tensor-unit up projection off, the prefill mixer keeps the
+        /// same bits.
+        @Test func prefillNaxKillSwitchKeepsTheBits() throws {
+            let c = Self.cases[2]
+            let mixer = Self.mixer(c, seed: 9950)
+            let hyper = Support.input([1, 300, 4 * c.hidden], seed: 9951)
+            let on = mixer(hyper)
+            eval(on.0, on.2)
+            let off = Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: "0"]) {
+                #expect(!Qwen4ExpHCPrefillNax.isEnabled())
+                let off = mixer(hyper)
+                eval(off.0, off.2)
+                return off
+            }
+            #expect(Support.bitPatterns(on.0) == Support.bitPatterns(off.0))
+            #expect(Support.bitPatterns(on.2) == Support.bitPatterns(off.2))
         }
 
         /// Decode and verify widths, other dtypes, B > 1 and the kill switch
