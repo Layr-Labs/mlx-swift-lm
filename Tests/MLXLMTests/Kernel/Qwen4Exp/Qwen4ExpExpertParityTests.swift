@@ -162,8 +162,11 @@ extension KernelTests {
         ///
         /// The serial gate/up stays on the stock gather, which sums the
         /// input in float32 where the Qwen4 kernel sums groups of four in
-        /// the input dtype. Rows may therefore differ by bfloat16 rounding.
-        /// The bound is `5e-2 + 2e-2 * |serial|`, as in the kernel tests.
+        /// the input dtype, so these rows are NOT bit-identical to serial
+        /// decode. The bfloat16 differences pass through SiLU, the product
+        /// and the down projection. Tolerance: 5% of the largest serial
+        /// output covers a few such roundings; a wrong expert is of order
+        /// 100%.
         @Test func sortedVerifyTakesTheQwen4KernelsAtBothGeometries() throws {
             for (g, widths) in [
                 (Qwen4ExpExpertGeometry.a3b, [8, 16]),
@@ -189,10 +192,13 @@ extension KernelTests {
                         }, axis: 0)
                     eval(serial)
                     let difference = Support.maxAbsDifference(window, serial)
-                    print("[qwen4-expert-parity] \(g) S=\(width) sorted max_abs=\(difference)")
+                    let scale = max(abs(serial.asType(.float32))).item(Float.self)
+                    print(
+                        "[qwen4-expert-parity] \(g) S=\(width) sorted max_abs=\(difference) scale=\(scale)"
+                    )
                     #expect(
-                        Support.isClose(window, serial, atol: 5e-2, rtol: 2e-2),
-                        "\(g) S=\(width) max difference \(difference)")
+                        difference <= 0.05 * Swift.max(scale, 1e-3),
+                        "\(g) S=\(width) max difference \(difference) of \(scale)")
                 }
                 Memory.clearCache()
             }
