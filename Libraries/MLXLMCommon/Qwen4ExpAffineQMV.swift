@@ -114,6 +114,14 @@ public enum Qwen4ExpAffineQMV: Sendable {
     }()
     public static let maxMultiTokens = 8
 
+    /// Output rows per simdgroup of the multi-token kernel: four (as the
+    /// one-token kernel) for head-sized outputs, one for the layers'
+    /// projections so a window keeps enough simdgroups in flight. Each
+    /// row's arithmetic does not depend on how many rows share a simdgroup.
+    static func multiTokenRowsPerSimdgroup(outputDim: Int) -> Int {
+        outputDim >= 65_536 ? 4 : 1
+    }
+
     static func tokenGroupedEnabled(environment: [String: String]) -> Bool {
         let raw = environment["DARKBLOOM_QWEN4_QMV_TOKEN_GROUPED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -282,12 +290,18 @@ public enum Qwen4ExpAffineQMV: Sendable {
         if (multiToken ?? Self.multiToken), !multirow, (2 ... maxMultiTokens).contains(rows),
             let multiKernel = qmvMultiTokenKernel
         {
-            // Multi-token (`multiToken`): one simdgroup computes four output
-            // rows for every token of the window.
+            // Multi-token (`multiToken`): one simdgroup computes `ROWS`
+            // output rows for every token of the window (up to `MAX_TOKENS`).
+            let rowsPerSimdgroup = Self.multiTokenRowsPerSimdgroup(outputDim: outputDim)
+            let tiles = (outputDim + simdgroups * rowsPerSimdgroup - 1)
+                / (simdgroups * rowsPerSimdgroup)
             outputs = multiKernel(
                 [xCompute, weight, scales, biases, MLXArray(Int32(rows))],
-                template: template,
-                grid: (simdWidth, simdgroups * nTiles, 1),
+                template: template + [
+                    ("ROWS", rowsPerSimdgroup),
+                    ("MAX_TOKENS", rows <= 2 ? 2 : (rows <= 4 ? 4 : 8)),
+                ],
+                grid: (simdWidth, simdgroups * tiles, 1),
                 threadGroup: (simdWidth, simdgroups, 1),
                 outputShapes: [leading + [outputDim]],
                 outputDTypes: [compute])
@@ -746,41 +760,43 @@ private let qwen4AffineQMVMultiTokenSource = """
     constexpr int WPT = qmv_unpacked_count<VPT, BITS>();
     constexpr int BLOCK = VPT * 32;
     constexpr int SCALE_STEP = GS / VPT;
-    constexpr int BN = 8;
-    constexpr int MAX_TOKENS = 8;
+    constexpr int R = ROWS;
+    constexpr int BN = 2 * R;
+    constexpr int TOKENS_CAP = MAX_TOKENS;
     uint n_tile = threadgroup_position_in_grid.y;
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
     const int token_count = tokens;
 
-    int out_row = int(n_tile) * BN + int(sg) * 4;
+    int out_row = int(n_tile) * BN + int(sg) * R;
     if (out_row >= N_SIZE) {
       return;
     }
-    // Every loop below has a compile-time trip count (MAX_TOKENS, 4) and a
+    // Every loop below has a compile-time trip count (TOKENS_CAP, R) and a
     // uniform predicate instead of an early exit, so the window unrolls and
-    // its accumulators stay in registers.
-    const int rows_here = min(4, N_SIZE - out_row);
+    // its accumulators stay in registers. Each row's and token's arithmetic
+    // is the one-token kernel's.
+    const int rows_here = min(R, N_SIZE - out_row);
     int in_vec_size_w = K_SIZE * BP / PF;
     int in_vec_size_g = K_SIZE / GS;
     const device uint8_t* ws = (const device uint8_t*)w
         + out_row * in_vec_size_w + int(lane) * PPT * BP;
     auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
     auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
-    float result[MAX_TOKENS][4];
+    float result[TOKENS_CAP][R];
     #pragma unroll
-    for (int t = 0; t < MAX_TOKENS; ++t) {
+    for (int t = 0; t < TOKENS_CAP; ++t) {
       #pragma unroll
-      for (int row = 0; row < 4; ++row) result[t][row] = 0.0f;
+      for (int row = 0; row < R; ++row) result[t][row] = 0.0f;
     }
     float xv[VPT];
-    float wf[4][WPT];
-    float row_scale[4];
-    float row_bias[4];
+    float wf[R][WPT];
+    float row_scale[R];
+    float row_bias[R];
     int k = 0;
     for (; k + BLOCK <= K_SIZE; k += BLOCK) {
       #pragma unroll
-      for (int row = 0; row < 4; ++row) {
+      for (int row = 0; row < R; ++row) {
         if (row < rows_here) {
           qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
           row_scale[row] = float(sc[row * in_vec_size_g]);
@@ -788,12 +804,12 @@ private let qwen4AffineQMVMultiTokenSource = """
         }
       }
       #pragma unroll
-      for (int t = 0; t < MAX_TOKENS; ++t) {
+      for (int t = 0; t < TOKENS_CAP; ++t) {
         if (t < token_count) {
           const device T* xp = x + t * K_SIZE + k + int(lane) * VPT;
           float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
           #pragma unroll
-          for (int row = 0; row < 4; ++row) {
+          for (int row = 0; row < R; ++row) {
             if (row < rows_here) {
               result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
                   wf[row], xv, row_scale[row], row_bias[row], sum);
@@ -809,7 +825,7 @@ private let qwen4AffineQMVMultiTokenSource = """
       const int col = k + int(lane) * VPT;
       if (col < K_SIZE) {
         #pragma unroll
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < R; ++row) {
           if (row < rows_here) {
             qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
             row_scale[row] = float(sc[row * in_vec_size_g]);
@@ -817,11 +833,11 @@ private let qwen4AffineQMVMultiTokenSource = """
           }
         }
         #pragma unroll
-        for (int t = 0; t < MAX_TOKENS; ++t) {
+        for (int t = 0; t < TOKENS_CAP; ++t) {
           if (t < token_count) {
             float sum = qmv_load_vector_bounded<T, VPT, BITS>(x + t * K_SIZE, col, K_SIZE, xv);
             #pragma unroll
-            for (int row = 0; row < 4; ++row) {
+            for (int row = 0; row < R; ++row) {
               if (row < rows_here) {
                 result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
                     wf[row], xv, row_scale[row], row_bias[row], sum);
@@ -832,10 +848,10 @@ private let qwen4AffineQMVMultiTokenSource = """
       }
     }
     #pragma unroll
-    for (int t = 0; t < MAX_TOKENS; ++t) {
+    for (int t = 0; t < TOKENS_CAP; ++t) {
       if (t < token_count) {
         #pragma unroll
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < R; ++row) {
           int n = out_row + row;
           float r = simd_sum(result[t][row]);
           if (lane == 0 && n < N_SIZE) {
