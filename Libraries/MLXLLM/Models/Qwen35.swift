@@ -2170,7 +2170,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                     multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices,
+                multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
                 down: front.down, flatIndices: flatIndices,

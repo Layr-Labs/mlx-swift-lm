@@ -962,6 +962,32 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Multirow MoE launches with rows adjacent on the grid (rows on y, tiles
+    /// on z) against the tiles-on-y order: the same bits, through the router
+    /// fold (two and three rows), the router launch (five and eight rows)
+    /// and cohort windows.
+    func testQwen4MultirowMoERowsAdjacentKeepBytes() throws {
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            let block = try qwen4A3BMoE(seed: 113)
+            for (rows, columns) in [(2, 1), (3, 1), (5, 1), (8, 1), (4, 3)] {
+                let x = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(3_500 + rows * 10 + columns))
+                ) {
+                    (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+                }
+                eval(x)
+                let adjacent = Qwen4ExpMoEDecodeFolds.$rowsAdjacentOverride.withValue(true) {
+                    block(x)
+                }
+                let tiled = Qwen4ExpMoEDecodeFolds.$rowsAdjacentOverride.withValue(false) {
+                    block(x)
+                }
+                eval(adjacent, tiled)
+                assertBitIdentical(adjacent, tiled, "\(rows)x\(columns)")
+            }
+        }
+    }
+
     /// The QSA projection fold over exact multirow rows `[B, 1, 2048]`: every
     /// row equals its own one-row fold.
     func testQwen4MultirowQSAProjectionFoldKeepsEachRowsBytes() throws {
