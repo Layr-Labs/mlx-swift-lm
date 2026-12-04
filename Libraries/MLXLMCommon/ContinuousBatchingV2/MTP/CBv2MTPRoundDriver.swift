@@ -1104,7 +1104,8 @@ final class CBv2MTPRoundDriver {
             draftedDepth: draftedDepth,
             acceptedDepth: acceptedDepth,
             rejectionObserved: rejectionObserved,
-            endedByTruncation: endedByTruncation)
+            endedByTruncation: endedByTruncation,
+            optimismLimit: drafter.fullAcceptanceOptimismLimit)
         requestAcceptance[id] = state
     }
 
