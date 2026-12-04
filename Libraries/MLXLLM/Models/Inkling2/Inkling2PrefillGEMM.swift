@@ -22,6 +22,24 @@ enum Inkling2PrefillGEMM {
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
 
+    /// `DARKBLOOM_INKLING2_PREFILL_GEMM_SWZ` (`0` disables CTA swizzle, default `0`;
+    /// positive integer sets the N-strip width).
+    static let swizzleDefault: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GEMM_SWZ"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty, let value = Int(raw) else { return 0 }
+        return max(0, value)
+    }()
+
+    /// Test hook: overrides `swizzleDefault` for the current task.
+    @TaskLocal static var swizzleOverride: Int? = nil
+
+    static func effectiveSwizzle(nTiles: Int) -> Int {
+        let requested = max(0, swizzleOverride ?? swizzleDefault)
+        guard requested > 1, nTiles > 1 else { return 0 }
+        return min(requested, nTiles)
+    }
+
     static var active: Bool {
         (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable
     }
@@ -54,16 +72,21 @@ enum Inkling2PrefillGEMM {
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
-        let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype)) {
+        let nTiles = (n + tileColumns - 1) / tileColumns
+        let mTiles = (rows + tileRows - 1) / tileRows
+        let swz = effectiveSwizzle(nTiles: nTiles)
+        let grid =
+            swz == 0
+            ? (nTiles * threads, mTiles, 1)
+            : (swz * mTiles * threads, (nTiles + swz - 1) / swz, 1)
+        let launch = launches.launch(Key(n: n, k: k, rows: rows, dtype: x.dtype, swz: swz)) {
             kernel.prepare(
                 template: [
                     ("T", x.dtype), ("N", n), ("K", k), ("TM", rowFragments),
                     ("TP", columnPairs), ("WM", rowGroups), ("WN", columnGroups),
+                    ("SWZ", swz),
                 ],
-                grid: (
-                    (n + tileColumns - 1) / tileColumns * threads,
-                    (rows + tileRows - 1) / tileRows, 1
-                ),
+                grid: grid,
                 threadGroup: (threads, 1, 1), outputShapes: [[rows, n]],
                 outputDTypes: [x.dtype])
         }
@@ -75,6 +98,7 @@ enum Inkling2PrefillGEMM {
         let k: Int
         let rows: Int
         let dtype: DType
+        var swz: Int = 0
     }
 
     final class Launches: @unchecked Sendable {
@@ -108,8 +132,12 @@ enum Inkling2PrefillGEMM {
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const int M = int(x_shape[0]);
-            const int r0 = int(threadgroup_position_in_grid.y) * (WM * SM) + (int(sg) / WN) * SM;
-            const int c0 = int(threadgroup_position_in_grid.x) * (WN * SN) + (int(sg) % WN) * SN;
+            const int tg_x = int(threadgroup_position_in_grid.x);
+            const int tg_y = int(threadgroup_position_in_grid.y);
+            const int mTile = (SWZ == 0) ? tg_y : (tg_x / SWZ);
+            const int nTile = (SWZ == 0) ? tg_x : (tg_y * SWZ + (tg_x % SWZ));
+            const int r0 = mTile * (WM * SM) + (int(sg) / WN) * SM;
+            const int c0 = nTile * (WN * SN) + (int(sg) % WN) * SN;
             if (r0 >= M || c0 >= N) return;
             const int vf = min(TM, (M - r0 + 15) / 16);
             const short2 fc = dg::coord(lane);

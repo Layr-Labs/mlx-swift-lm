@@ -460,3 +460,364 @@ enum Inkling2GateInput {
         )[0].reshaped(outer + [2 * hidden])
     }
 }
+
+/// Fused NAX prefill message gates (`J = 1` or `J = 3`, optional broadcast `h`
+/// `[1, S, D]`): `gateNormInvKernel` -> `gateDownNaxSplitKernel` ->
+/// `gateMmNaxKernel`. Eliminates the `[J, S, 2 * D]` intermediate and runs both
+/// gate projections on `mpp::tensor_ops::matmul2d`.
+enum Inkling2GateNAX {
+    /// `DARKBLOOM_INKLING2_GATE_NAX=1` enables the NAX BF16 message-gate path
+    /// (defaulted off because BF16 intermediate quantization alters exact greedy tokens).
+    static let enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_NAX"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+
+    /// Test hook: overrides `enabled` for the current task.
+    @TaskLocal static var override: Bool? = nil
+
+    static var active: Bool {
+        (override ?? enabled) && Inkling2PagedAttention.neuralAcceleratorsAvailable
+            && !Inkling2RowExact.active
+    }
+
+    /// Returns `w` in `.bfloat16` if it is already `.bfloat16` or lossless in BF16.
+    static func exactBF16(_ w: MLXArray) -> MLXArray? {
+        if w.dtype == .bfloat16 { return w }
+        guard w.dtype == .float32 else { return nil }
+        let half = w.asType(.bfloat16)
+        eval(half)
+        return arrayEqual(half.asType(.float32), w).item(Bool.self) ? half : nil
+    }
+
+    /// Ends with a newline: MLX appends the kernel signature right after it.
+    private static let naxHeader = #"""
+        #include <metal_tensor>
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+        #define INK2_FOR_HELD(c, i, row, col) \
+          for (ushort i = 0, i##_cap = ushort((c).get_capacity()); i < i##_cap; ++i) \
+            if ((c).is_valid_element(i)) \
+              for (bool i##_go = true; i##_go; i##_go = false) \
+                for (const auto i##_ids = (c).get_multidimensional_index(i); i##_go; i##_go = false) \
+                  for (const int col = int(i##_ids[0]), row = int(i##_ids[1]); i##_go; i##_go = false)
+
+        """#
+
+    private static let gateNormInvKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_norm_inv",
+        inputNames: ["h", "m"],
+        outputNames: ["a", "b", "inv"],
+        source: #"""
+            constexpr int T = 256;
+            constexpr int VEC_D = D / 4;
+            constexpr int VEC_PER = (VEC_D + T - 1) / T;
+            constexpr int SIMDS = T / 32;
+            threadgroup float stat[2 * SIMDS];
+            const uint S = uint(m_shape[1]);
+            const uint row = threadgroup_position_in_grid.y;
+            const uint j = row / S;
+            const uint s = row - j * S;
+            const uint aj = (AJ == 1) ? 0u : j;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint simd = simdgroup_index_in_threadgroup;
+            const size_t hBase = (size_t(aj) * size_t(S) + size_t(s)) * size_t(D);
+            const size_t mBase = size_t(row) * size_t(D);
+            const bool writeA = (AJ != 1) || (j == 0u);
+            float sh = 0.0f;
+            float sm = 0.0f;
+            for (int p = 0; p < VEC_PER; ++p) {
+                const int v = int(tid) + p * T;
+                if (v < VEC_D) {
+                    const size_t off = size_t(v) * 4u;
+                    const float4 hv = float4(*(const device vec<HT, 4>*)(h + hBase + off));
+                    const float4 mv = float4(*(const device vec<MT, 4>*)(m + mBase + off));
+                    if (writeA) {
+                        *(device vec<bfloat, 4>*)(a + hBase + off) = vec<bfloat, 4>(hv);
+                    }
+                    *(device vec<bfloat, 4>*)(b + mBase + off) = vec<bfloat, 4>(mv);
+                    sh = fma(hv.x, hv.x, sh);
+                    sh = fma(hv.y, hv.y, sh);
+                    sh = fma(hv.z, hv.z, sh);
+                    sh = fma(hv.w, hv.w, sh);
+                    sm = fma(mv.x, mv.x, sm);
+                    sm = fma(mv.y, mv.y, sm);
+                    sm = fma(mv.z, mv.z, sm);
+                    sm = fma(mv.w, mv.w, sm);
+                }
+            }
+            sh = simd_sum(sh);
+            sm = simd_sum(sm);
+            if (lane == 0) {
+                stat[simd] = sh;
+                stat[SIMDS + simd] = sm;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float th = 0.0f;
+                float tm = 0.0f;
+                for (int g = 0; g < SIMDS; ++g) {
+                    th += stat[g];
+                    tm += stat[SIMDS + g];
+                }
+                const size_t invBase = size_t(row) * 2u;
+                inv[invBase] = rsqrt(th / float(D) + 1e-6f);
+                inv[invBase + 1u] = rsqrt(tm / float(D) + 1e-6f);
+            }
+            """#,
+        ensureRowContiguous: true
+    )
+
+    private static let gateDownNaxSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_down_nax_split",
+        inputNames: ["a", "b", "w", "inv"],
+        outputNames: ["y"],
+        source: #"""
+            using namespace mpp::tensor_ops;
+
+            constexpr int NT = 32 * NSG;
+            static_assert(BM > 0 && BN % 16 == 0 && RANK % BN == 0 && (D % 4) == 0,
+                          "gate_down_nax_split geometry");
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const int S = a_shape[1];
+            const int c0 = int(threadgroup_position_in_grid.x) * BN;
+            const int r0 = int(threadgroup_position_in_grid.y) * BM;
+            const int j = int(threadgroup_position_in_grid.z);
+            const int tile_rows = min(BM, S - r0);
+            if (tile_rows <= 0) return;
+
+            const int aj = (AJ == 1) ? 0 : j;
+            const size_t a_row_off = (size_t(aj) * size_t(S) + size_t(r0)) * size_t(D);
+            const size_t b_row_off = (size_t(j) * size_t(S) + size_t(r0)) * size_t(D);
+            const size_t w_base = (size_t(j) * size_t(RANK) + size_t(c0)) * size_t(2 * D);
+
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tA(
+                (device bfloat*)a + a_row_off,
+                dextents<int32_t, 2>(D, tile_rows),
+                array<int32_t, 2>({1, D}));
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tB(
+                (device bfloat*)b + b_row_off,
+                dextents<int32_t, 2>(D, tile_rows),
+                array<int32_t, 2>({1, D}));
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tW0(
+                (device bfloat*)w + w_base,
+                dextents<int32_t, 2>(D, BN),
+                array<int32_t, 2>({1, 2 * D}));
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tW1(
+                (device bfloat*)w + w_base + size_t(D),
+                dextents<int32_t, 2>(D, BN),
+                array<int32_t, 2>({1, 2 * D}));
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                matmul2d_descriptor::mode::multiply);
+            matmul2d<desc, execution_simdgroups<NSG>> op;
+            auto cT0 = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tW0), float>();
+            auto cT1 = op.template get_destination_cooperative_tensor<decltype(tB), decltype(tW1), float>();
+            op.run(tA, tW0, cT0);
+            op.run(tB, tW1, cT1);
+
+            threadgroup float inv0[BM];
+            threadgroup float inv1[BM];
+            for (int r = int(tid); r < tile_rows; r += NT) {
+                const size_t base = (size_t(j) * size_t(S) + size_t(r0 + r)) * 2u;
+                inv0[r] = float(inv[base]);
+                inv1[r] = float(inv[base + 1u]);
+            }
+
+            threadgroup bfloat stg[BM * (BN + 8)] __attribute__((aligned(16)));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            INK2_FOR_HELD(cT0, i, row_i, col_i) {
+                if (row_i < tile_rows) {
+                    stg[row_i * (BN + 8) + col_i] =
+                        bfloat(cT0[i] * inv0[row_i] + cT1[i] * inv1[row_i]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int e = int(tid); e < tile_rows * (BN / 4); e += NT) {
+                const int lr = e / (BN / 4);
+                const int lc = (e % (BN / 4)) * 4;
+                *(device vec<bfloat, 4>*)(y + ((size_t(j) * size_t(S) + size_t(r0 + lr))
+                                               * size_t(RANK) + size_t(c0 + lc))) =
+                    *(const threadgroup vec<bfloat, 4>*)(stg + lr * (BN + 8) + lc);
+            }
+            """#,
+        header: naxHeader,
+        ensureRowContiguous: true
+    )
+
+    private static let gateMmNaxKernel = MLXFast.metalKernel(
+        name: "inkling2_gate_mm_nax",
+        inputNames: ["aOrig", "msOrig", "st", "f", "g"],
+        outputNames: ["y"],
+        source: #"""
+            using namespace mpp::tensor_ops;
+
+            constexpr int NT = 32 * NSG;
+            constexpr int ER = 16;
+            constexpr int STRIDE = BN + 4;
+            static_assert(BM % ER == 0 && BN % 16 == 0 && D % BN == 0, "gate_mm_nax geometry");
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const int S = st_shape[1];
+            const int c0 = int(threadgroup_position_in_grid.x) * BN;
+            const int r0 = int(threadgroup_position_in_grid.y) * BM;
+            const int j = int(threadgroup_position_in_grid.z);
+            const int tile_rows = min(BM, S - r0);
+            if (tile_rows <= 0) return;
+
+            const int aj = (AJ == 1) ? 0 : j;
+
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tST(
+                (device bfloat*)st + (size_t(j) * size_t(S) + size_t(r0)) * size_t(RANK),
+                dextents<int32_t, 2>(RANK, tile_rows),
+                array<int32_t, 2>({1, RANK}));
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tF(
+                (device bfloat*)f + (size_t(j) * size_t(D) + size_t(c0)) * size_t(RANK),
+                dextents<int32_t, 2>(RANK, BN),
+                array<int32_t, 2>({1, RANK}));
+            tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tG(
+                (device bfloat*)g + (size_t(j) * size_t(D) + size_t(c0)) * size_t(RANK),
+                dextents<int32_t, 2>(RANK, BN),
+                array<int32_t, 2>({1, RANK}));
+
+            constexpr auto desc = matmul2d_descriptor(
+                BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+                matmul2d_descriptor::mode::multiply);
+            matmul2d<desc, execution_simdgroups<NSG>> op;
+            auto cF = op.template get_destination_cooperative_tensor<decltype(tST), decltype(tF), float>();
+            auto cG = op.template get_destination_cooperative_tensor<decltype(tST), decltype(tG), float>();
+            op.run(tST, tF, cF);
+            op.run(tST, tG, cG);
+
+            threadgroup float sf[ER * STRIDE] __attribute__((aligned(16)));
+            threadgroup float sg[ER * STRIDE] __attribute__((aligned(16)));
+            constexpr int VEC_PER_ROW = BN / 4;
+            constexpr int EPI_T = ER * VEC_PER_ROW;
+
+            for (int h = 0; h < BM / ER; ++h) {
+                if (ER * h >= tile_rows) break;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                INK2_FOR_HELD(cF, i, row_i, col_i) {
+                    const int r = row_i - ER * h;
+                    if (r >= 0 && r < ER) sf[r * STRIDE + col_i] = float(cF[i]);
+                }
+                INK2_FOR_HELD(cG, i, row_i, col_i) {
+                    const int r = row_i - ER * h;
+                    if (r >= 0 && r < ER) sg[r * STRIDE + col_i] = float(cG[i]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int e = int(tid); e < EPI_T; e += NT) {
+                    const int lr = e / VEC_PER_ROW;
+                    const int lc = (e % VEC_PER_ROW) * 4;
+                    const int row = ER * h + lr;
+                    if (row < tile_rows) {
+                        const size_t a_off =
+                            (size_t(aj) * size_t(S) + size_t(r0 + row)) * size_t(D) + size_t(c0 + lc);
+                        const size_t m_off =
+                            (size_t(j) * size_t(S) + size_t(r0 + row)) * size_t(D) + size_t(c0 + lc);
+                        const float4 av = float4(*(const device vec<AT, 4>*)(aOrig + a_off));
+                        const float4 mv = float4(*(const device vec<MT, 4>*)(msOrig + m_off));
+                        const float4 fv = float4(*(const threadgroup vec<float, 4>*)(sf + lr * STRIDE + lc));
+                        const float4 gv = float4(*(const threadgroup vec<float, 4>*)(sg + lr * STRIDE + lc));
+                        *(device float4*)(y + m_off) =
+                            (float4(1.0f) - metal::precise::tanh(fv)) * av + metal::precise::tanh(gv) * mv;
+                    }
+                }
+            }
+            """#,
+        header: naxHeader,
+        ensureRowContiguous: true
+    )
+
+    /// `h`: `[AJ, S, D]` (`AJ == 1 || AJ == J`), `m`: `[J, S, D]`, `down`:
+    /// `[J, RANK, 2 * D]` BF16, `forget`/`gain`: `[J, D, RANK]` BF16.
+    /// Returns `[J, S, D]` FP32, or `nil` when not covered.
+    static func apply(
+        h: MLXArray, m: MLXArray, down: MLXArray, forget: MLXArray, gain: MLXArray
+    ) -> MLXArray? {
+        guard active, h.ndim == 3, m.ndim == 3, down.ndim == 3, forget.ndim == 3, gain.ndim == 3
+        else { return nil }
+        let (j, s, d) = (m.dim(0), m.dim(1), m.dim(2))
+        let aj = h.dim(0)
+        guard j >= 1, s >= 1, d >= 64, d % 64 == 0, aj == 1 || aj == j,
+            h.dim(1) == s, h.dim(2) == d,
+            j * s <= Int(Int32.max),
+            h.dtype == .float32 || h.dtype == .bfloat16,
+            m.dtype == .float32 || m.dtype == .bfloat16,
+            down.dtype == .bfloat16, forget.dtype == .bfloat16, gain.dtype == .bfloat16
+        else { return nil }
+        let rank = down.dim(1)
+        guard rank >= 32, rank % 32 == 0,
+            down.shape == [j, rank, 2 * d],
+            forget.shape == [j, d, rank],
+            gain.shape == [j, d, rank]
+        else { return nil }
+
+        let normOut = gateNormInvKernel(
+            [h, m],
+            template: [("HT", h.dtype), ("MT", m.dtype), ("D", d), ("AJ", aj)],
+            grid: (256, j * s, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[aj, s, d], [j, s, d], [j, s, 2]],
+            outputDTypes: [.bfloat16, .bfloat16, .float32]
+        )
+        let (a, b, inv) = (normOut[0], normOut[1], normOut[2])
+
+        let bm = 64
+        let nsg = 8
+        let nt = 32 * nsg
+        let downBN = rank % 64 == 0 ? 64 : 32
+        let st = gateDownNaxSplitKernel(
+            [a, b, down, inv],
+            template: [
+                ("D", d), ("RANK", rank), ("AJ", aj), ("BM", bm), ("BN", downBN), ("NSG", nsg),
+            ],
+            grid: ((rank / downBN) * nt, (s + bm - 1) / bm, j),
+            threadGroup: (nt, 1, 1),
+            outputShapes: [[j, s, rank]],
+            outputDTypes: [.bfloat16]
+        )[0]
+
+        let mmBN = d % 128 == 0 ? 128 : 64
+        return gateMmNaxKernel(
+            [h, m, st, forget, gain],
+            template: [
+                ("AT", h.dtype), ("MT", m.dtype), ("D", d), ("RANK", rank), ("AJ", aj),
+                ("BM", bm), ("BN", mmBN), ("NSG", nsg),
+            ],
+            grid: ((d / mmBN) * nt, (s + bm - 1) / bm, j),
+            threadGroup: (nt, 1, 1),
+            outputShapes: [[j, s, d]],
+            outputDTypes: [.float32]
+        )[0]
+    }
+
+    /// Single-gate NAX path (`J = 1`): `h`, `m` `[..., D]`, `down` `[RANK, 2 * D]`,
+    /// `forget`/`gain` `[D, RANK]`. Returns `[..., D]` FP32, or `nil`.
+    static func applySingle(
+        _ h: MLXArray, message m: MLXArray, down: MLXArray, forget: MLXArray, gain: MLXArray
+    ) -> MLXArray? {
+        guard active, h.ndim >= 1, h.shape == m.shape, down.ndim == 2, forget.ndim == 2,
+            gain.ndim == 2
+        else { return nil }
+        let d = h.dim(-1)
+        let rows = h.size / max(d, 1)
+        let rank = down.dim(0)
+        guard rows > 0, d > 0, down.dim(1) == 2 * d,
+            forget.shape == [d, rank], gain.shape == [d, rank]
+        else { return nil }
+        guard
+            let y = apply(
+                h: h.reshaped(1, rows, d),
+                m: m.reshaped(1, rows, d),
+                down: down.reshaped(1, rank, 2 * d),
+                forget: forget.reshaped(1, d, rank),
+                gain: gain.reshaped(1, d, rank))
+        else { return nil }
+        return y.reshaped(h.shape)
+    }
+}

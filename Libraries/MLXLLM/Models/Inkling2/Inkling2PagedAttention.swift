@@ -397,6 +397,36 @@ public enum Inkling2PagedAttention {
         var splitQPT = queriesPerThreadgroup(
             split: true, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size,
             simdgroupsPerBlock: psub)
+        let naxMode = activePagedSplitNaxMode
+        let naxNR = l <= 8 ? 1 : 2
+        let naxEligibleBase =
+            kernel == .automatic
+            && naxMode > 0
+            && neuralAcceleratorsAvailable
+            && (2 ... splitMaximumQueries).contains(l)
+            && (dtype == .bfloat16 || dtype == .float16)
+            && queries.dtype == dtype
+            && headDim % 32 == 0
+            && relativeWidth <= maximumRelativeDim
+            && segmentList.count <= maximumSegments
+            && 32 * gqa <= 1024
+        let naxBK: Int
+        if naxEligibleBase {
+            let requestedBK = naxMode == 2 ? 64 : 32
+            if naxSplitThreadgroupBytes(gqa: gqa, nr: naxNR, bk: requestedBK)
+                <= threadgroupMemoryLimit
+            {
+                naxBK = requestedBK
+            } else if requestedBK == 64
+                && naxSplitThreadgroupBytes(gqa: gqa, nr: naxNR, bk: 32) <= threadgroupMemoryLimit
+            {
+                naxBK = 32
+            } else {
+                naxBK = 0
+            }
+        } else {
+            naxBK = 0
+        }
         if case .segmentBuckets(let buckets) = cache.storage {
             precondition(
                 l <= splitMaximumQueries && kernel != .prefill && kernel != .sequential,
@@ -408,7 +438,8 @@ public enum Inkling2PagedAttention {
                     dtype: dtype, headDim: headDim, gqa: gqa, qpt: splitQPT, storageBindings: 0,
                     tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
                     write: write, psub: psub),
-                kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l, stream: stream)
+                kvHeads: kvHeads, queryHeads: queryHeads, b: b, l: l, naxBK: naxBK,
+                stream: stream)
         }
         var fusedStates =
             b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
@@ -419,6 +450,9 @@ public enum Inkling2PagedAttention {
             let partialsBytes = b * queryHeads * l * plan.maxPartitions * (headDim + 2) * 4
             if l > splitMaximumQueries {
                 pass = .sequential
+            } else if naxBK > 0 && (plan.maxPartitions == 1 || partialsBytes <= splitPartialsLimit)
+            {
+                pass = plan.maxPartitions == 1 ? .naxDirect : .naxSplit
             } else if b <= fusedMaximumBatch && plan.maxPartitions <= fusedMaximumPartitions
                 && fusedStates * 4 <= fusedWorkspaceLimit
                 && segmentList.count <= fusedMaximumSegmentBindings
@@ -473,12 +507,14 @@ public enum Inkling2PagedAttention {
                 b * kvHeads * ((l + splitQPT - 1) / splitQPT) * splitQPT * gqa * plan.maxPartitions
                 * (headDim + 2)
         }
+        let isNax = pass == .naxDirect || pass == .naxSplit
         let qpt: Int
         switch pass {
         case .sequential:
             qpt = queriesPerThreadgroup(
                 split: false, queries: l, gqa: gqa, headDim: headDim, elementSize: dtype.size)
         case .prefill: qpt = min(l, prefillQueriesPerThreadgroup)
+        case .naxDirect, .naxSplit: qpt = naxNR
         default: qpt = splitQPT
         }
         let blocks = pass == .prefill ? (qpt * gqa + 15) / 16 : (qpt * gqa + 7) / 8
@@ -486,11 +522,58 @@ public enum Inkling2PagedAttention {
         // The split family runs `psub` simdgroups per block (one per half
         // partition); the sequential and prefill kernels one.
         let passPSUB = pass == .split || pass == .fused ? psub : 1
-        let threads = 32 * blocks * passPSUB
+        let threads = isNax ? 32 * gqa : 32 * blocks * passPSUB
         let variant = Variant(
             dtype: dtype, headDim: headDim, gqa: gqa, qpt: qpt, storageBindings: storageBindings,
             tokenMajor: tokenMajor, extent: extent, relativeWidth: relativeWidth,
-            write: write, psub: passPSUB)
+            write: write, psub: passPSUB, naxBK: isNax ? naxBK : 0)
+        if pass == .naxDirect {
+            let launch = launches.launch(
+                .init(
+                    pass: .naxDirect, variant: variant, b: b, l: l, heads: queryHeads, parts: 1)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .naxDirect),
+                    grid: (kvHeads * threads, b, 1), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim], [1]],
+                    outputDTypes: [dtype, .int32])
+            }
+            let outputs = launch(
+                [queries, relativeStates, proj, sinks, newKeys, newValues] + storageInputs + [
+                    cache.tables, plan.rowInfo, cache.writeFence,
+                ], stream: stream)
+            return Output(output: outputs[0], writeFence: outputs[1])
+        }
+        if pass == .naxSplit {
+            let maxParts = plan.maxPartitions
+            let split = launches.launch(
+                .init(
+                    pass: .naxSplit, variant: variant, b: b, l: l, heads: queryHeads,
+                    parts: maxParts)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .naxSplit),
+                    grid: (kvHeads * threads, b, maxParts), threadGroup: (threads, 1, 1),
+                    outputShapes: [[b, queryHeads, l, maxParts, headDim + 2], [1]],
+                    outputDTypes: [.float32, .int32])
+            }
+            let parts = split(
+                [queries, relativeStates, proj, newKeys, newValues] + storageInputs + [
+                    cache.tables, plan.rowInfo, cache.writeFence,
+                ], stream: stream)
+            let merge = launches.launch(
+                .init(
+                    pass: .merge, variant: variant.mergeVariant, b: b, l: l, heads: queryHeads,
+                    parts: 0)
+            ) {
+                $0.prepare(
+                    template: variant.template(pass: .merge),
+                    grid: (queryHeads * 32, l, b), threadGroup: (32, 1, 1),
+                    outputShapes: [[b, l, queryHeads * headDim]], outputDTypes: [dtype])
+            }
+            let output = merge([parts[0], plan.rowInfo, sinks], stream: stream)
+            return Output(output: output[0], writeFence: parts[1])
+        }
         if pass == .fused {
             let (counters, states) = plan.workspace.buffers(
                 counters: b * kvHeads * groups, states: fusedStates)
@@ -613,12 +696,14 @@ public enum Inkling2PagedAttention {
         _ buckets: [PagedKV.SegmentBucket], queries: MLXArray, relativeStates: MLXArray,
         proj: MLXArray, sinks: MLXArray, newKeys: MLXArray, newValues: MLXArray, cache: PagedKV,
         plan: Plan, variant base: Variant, kvHeads: Int, queryHeads: Int, b: Int, l: Int,
-        stream: StreamOrDevice
+        naxBK: Int = 0, stream: StreamOrDevice
     ) -> Output {
         let dtype = base.dtype
         let headDim = base.headDim
-        let groups = (l + base.qpt - 1) / base.qpt
-        let threads = 32 * base.blocks * base.psub
+        let useNax = naxBK > 0
+        let naxNR = l <= 8 ? 1 : 2
+        let groups = useNax ? 1 : (l + base.qpt - 1) / base.qpt
+        let threads = useNax ? 32 * base.gqa : 32 * base.blocks * base.psub
         let maxParts = plan.maxPartitions
         precondition(
             buckets.reduce(0) { $0 + $1.itemCount }
@@ -633,10 +718,17 @@ public enum Inkling2PagedAttention {
                 headDim: headDim)
             precondition(bucket.ranges.size >= 2 * bindings, "bucket ranges are too short")
             let variant = Variant(
-                dtype: dtype, headDim: headDim, gqa: base.gqa, qpt: base.qpt,
+                dtype: dtype, headDim: headDim, gqa: base.gqa, qpt: useNax ? naxNR : base.qpt,
                 storageBindings: bindings, tokenMajor: base.tokenMajor, extent: base.extent,
-                relativeWidth: base.relativeWidth, write: base.write, psub: base.psub)
-            let pass: Pass = partials == nil ? .splitItemsFirst : .splitItems
+                relativeWidth: base.relativeWidth, write: base.write,
+                psub: useNax ? 1 : base.psub, naxBK: naxBK)
+            let pass: Pass
+            if useNax {
+                pass = partials == nil ? .naxSplitItemsFirst : .naxSplitItems
+            } else {
+                pass = partials == nil ? .splitItemsFirst : .splitItems
+            }
+            let firstBucket = pass == .splitItemsFirst || pass == .naxSplitItemsFirst
             let launch = launches.launch(
                 .init(
                     pass: pass, variant: variant, b: b, l: l, heads: queryHeads,
@@ -646,9 +738,9 @@ public enum Inkling2PagedAttention {
                     template: variant.template(pass: pass),
                     grid: (kvHeads * groups * threads, bucket.itemCount, 1),
                     threadGroup: (threads, 1, 1),
-                    outputShapes: pass == .splitItemsFirst
+                    outputShapes: firstBucket
                         ? [[b, queryHeads, l, maxParts, headDim + 2], [1]] : [[1]],
-                    outputDTypes: pass == .splitItemsFirst ? [.float32, .int32] : [.int32])
+                    outputDTypes: firstBucket ? [.float32, .int32] : [.int32])
             }
             let common =
                 [queries, relativeStates, proj, newKeys, newValues] + inputs + [
@@ -776,6 +868,33 @@ public enum Inkling2PagedAttention {
         return value > 0 ? value : nil
     }()
 
+    /// `DARKBLOOM_INKLING2_PAGED_SPLIT_NAX`: `0` (default, off), `1` (BK=32),
+    /// `2` (BK=64). Runs the NAX split/direct kernel in `.automatic` for
+    /// multi-token decode/verify calls (`2 <= L <= splitMaximumQueries`).
+    static let pagedSplitNax: Int = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAGED_SPLIT_NAX"],
+            let value = Int(raw),
+            value == 1 || value == 2
+        else { return 0 }
+        return value
+    }()
+
+    /// Test hook: overrides `pagedSplitNax` for the current task.
+    @TaskLocal static var pagedSplitNaxOverride: Int? = nil
+
+    static var activePagedSplitNaxMode: Int {
+        let mode = pagedSplitNaxOverride ?? pagedSplitNax
+        return (mode == 1 || mode == 2) ? mode : 0
+    }
+
+    /// Threadgroup bytes of the NAX split/direct kernel: `GQA * (8 * NR) * SW`
+    /// float32 bias scratch (`SW = 96` for `BK = 64`, `64` for `BK = 32`).
+    static func naxSplitThreadgroupBytes(gqa: Int, nr: Int, bk: Int) -> Int {
+        let sw = bk == 64 ? 96 : 64
+        return gqa * 8 * nr * sw * 4
+    }
+
     /// Rows from which the one-dispatch kernel runs one simdgroup per block.
     public static let fusedOneSimdgroupRows = 3
 
@@ -819,6 +938,10 @@ public enum Inkling2PagedAttention {
         /// bucket allocates the call's partials, later ones write them in place.
         case splitItemsFirst
         case splitItems
+        case naxSplit
+        case naxSplitItemsFirst
+        case naxSplitItems
+        case naxDirect
         case fused
         case merge
         /// The merge pass ordered behind a fence (bucketed calls).
@@ -845,6 +968,8 @@ public enum Inkling2PagedAttention {
         /// Simdgroups per block of the split family: 2 take a partition's two
         /// halves in parallel, 1 takes them in order. Same bits.
         var psub: Int = 1
+        /// NAX split/direct tile keys (32 or 64), or 0 for non-NAX passes.
+        var naxBK: Int = 0
 
         /// The merge pass depends on the dtype, head dim and layout only.
         var mergeVariant: Variant {
@@ -870,6 +995,15 @@ public enum Inkling2PagedAttention {
                     ("BIAS", 1), ("TM", tokenMajor),
                 ]
             }
+            if pass == .naxSplit || pass == .naxSplitItemsFirst || pass == .naxSplitItems
+                || pass == .naxDirect
+            {
+                return [
+                    ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("NR", qpt),
+                    ("BK", naxBK), ("PTOK", partitionTokens), ("REL", extent),
+                    ("DREL", relativeWidth), ("BIAS", 1), ("HAS_WRITE", write), ("TM", tokenMajor),
+                ]
+            }
             var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", headDim), ("S", pageSize), ("GQA", gqa), ("QPT", qpt),
                 ("NB", blocks), ("PTOK", partitionTokens), ("REL", extent),
@@ -887,6 +1021,9 @@ public enum Inkling2PagedAttention {
             case .merge, .mergeAfter:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_"
                     + (tokenMajor ? "tm" : "hm")
+            case .naxSplit, .naxSplitItemsFirst, .naxSplitItems, .naxDirect:
+                return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_nr\(qpt)_"
+                    + "bk\(naxBK)_\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
             case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
                 return "inkling2_paged_\(pass)_\(dtypeName(dtype))_d\(headDim)_g\(gqa)_q\(qpt)_"
                     + "\(storage)_\(tokenMajor ? "tm" : "hm")" + (write ? "_write" : "")
@@ -951,13 +1088,22 @@ public enum Inkling2PagedAttention {
                 if let made = kernels[name] { return made }
                 let made: MLXFast.MLXFastKernel
                 switch pass {
-                case .split, .splitItemsFirst, .splitItems, .fused, .sequential, .prefill:
-                    let items = pass == .splitItemsFirst || pass == .splitItems
+                case .split, .splitItemsFirst, .splitItems, .naxSplit, .naxSplitItemsFirst,
+                    .naxSplitItems, .naxDirect, .fused, .sequential, .prefill:
+                    let items =
+                        pass == .splitItemsFirst || pass == .splitItems
+                        || pass == .naxSplitItemsFirst || pass == .naxSplitItems
+                    let isNax =
+                        pass == .naxSplit || pass == .naxSplitItemsFirst || pass == .naxSplitItems
+                        || pass == .naxDirect
                     let binding = storageBinding(variant.storageBindings, mapped: items)
                     let body: String
                     switch pass {
                     case .split, .splitItemsFirst, .splitItems:
                         body = Inkling2PagedAttentionMetal.splitBody
+                    case .naxSplit, .naxSplitItemsFirst, .naxSplitItems:
+                        body = Inkling2PagedAttentionMetal.naxSplitBody
+                    case .naxDirect: body = Inkling2PagedAttentionMetal.naxDirectBody
                     case .fused: body = Inkling2PagedAttentionMetal.fusedBody
                     case .prefill: body = Inkling2PagedAttentionMetal.prefillBody
                     default: body = Inkling2PagedAttentionMetal.sequentialBody
@@ -973,12 +1119,13 @@ public enum Inkling2PagedAttention {
                         (extra, workspace, outputs) = (
                             ["counters", "work"], ["counters", "work"], ["out", "fence"]
                         )
-                    case .split: (extra, workspace, outputs) = ([], [], ["partials", "fence"])
-                    case .splitItemsFirst:
+                    case .split, .naxSplit:
+                        (extra, workspace, outputs) = ([], [], ["partials", "fence"])
+                    case .splitItemsFirst, .naxSplitItemsFirst:
                         (extra, workspace, outputs) = (
                             ["items", "segrange"], [], ["partials", "fence"]
                         )
-                    case .splitItems:
+                    case .splitItems, .naxSplitItems:
                         (extra, workspace, outputs) = (
                             ["items", "segrange", "partials"], ["partials"], ["fence"]
                         )
@@ -986,7 +1133,7 @@ public enum Inkling2PagedAttention {
                     }
                     // The split pass never reads the sinks (the merge applies them).
                     let perQuery =
-                        pass == .split || items
+                        pass == .split || pass == .naxSplit || items
                         ? ["q", "rel", "proj", "knew", "vnew"]
                         : ["q", "rel", "proj", "sinks", "knew", "vnew"]
                     made = MLXFast.metalKernel(
@@ -999,7 +1146,8 @@ public enum Inkling2PagedAttention {
                         ).replacingOccurrences(
                             of: "ITEM_DECL", with: items ? bucketItems : gridItems),
                         header: Inkling2PagedAttentionMetal.header
-                            + (pass == .prefill ? Inkling2PagedAttentionMetal.prefillHeader : ""),
+                            + (pass == .prefill || isNax
+                                ? Inkling2PagedAttentionMetal.prefillHeader : ""),
                         mutableInputs: (variant.write ? pageInputs : []) + workspace)
                 case .merge, .mergeAfter:
                     // `wfence` only orders the merge behind a bucketed call's

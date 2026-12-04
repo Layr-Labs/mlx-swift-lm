@@ -513,5 +513,173 @@ extension KernelTests {
                 }
             }
         }
+
+        /// NAX prefill message gates (`DARKBLOOM_INKLING2_GATE_NAX`): matches
+        /// `Inkling2MessageGate` for `J=1` and `J=3` (`AJ=1` shared and `AJ=3`
+        /// separate), preserves chunk invariance across prefill lengths, and
+        /// falls back cleanly when row-exact mode is active.
+        @Test(.enabled(if: Inkling2PagedAttention.neuralAcceleratorsAvailable))
+        func gateNaxMatchesReferenceAndChunkInvariance() throws {
+            let (s, d, rank) = (73, 128, 32)
+            func makeGate(seed: UInt64) throws -> Inkling2MessageGate {
+                let g = Inkling2MessageGate(hidden: d, rank: rank)
+                let down = (MLXRandom.normal([rank, 2 * d], key: MLXRandom.key(seed)) * 0.2)
+                    .asType(.bfloat16)
+                let forget = (MLXRandom.normal([d, rank], key: MLXRandom.key(seed + 1)) * 0.2)
+                    .asType(.bfloat16).asType(.float32)
+                let gain = (MLXRandom.normal([d, rank], key: MLXRandom.key(seed + 2)) * 0.2)
+                    .asType(.bfloat16).asType(.float32)
+                try g.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("down_weight", down), ("forget_weight", forget), ("gain_weight", gain),
+                    ]), verify: .all)
+                return g
+            }
+
+            let gates = try (0 ..< 3).map { try makeGate(seed: UInt64(400 + $0 * 10)) }
+            let h = Self.values(1, s, d, dtype: .bfloat16, layout: 0, sigma: 1.0, seed: 450)
+                .reshaped(s, d)
+            let m3 = (MLXRandom.normal([3, s, d], key: MLXRandom.key(451)) * 1.1).asType(.bfloat16)
+            eval(h, m3)
+
+            // J=1 (`applySingle`) parity + fallback for non-BF16-exact weights.
+            let ref0 = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(false) {
+                    gates[0](h.reshaped(1, s, d), message: m3[0 ..< 1])
+                }
+            }
+            let nax0 = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    gates[0](h.reshaped(1, s, d), message: m3[0 ..< 1])
+                }
+            }
+            eval(ref0, nax0)
+            let maxAbs0 = abs(nax0.asType(.float32) - ref0.asType(.float32)).max().item(Float.self)
+            let scale0 = max(1e-6, abs(ref0.asType(.float32)).max().item(Float.self))
+            let cos0 =
+                (nax0.asType(.float32) * ref0.asType(.float32)).sum().item(Float.self)
+                / (sqrt((nax0.asType(.float32) * nax0.asType(.float32)).sum())
+                * sqrt((ref0.asType(.float32) * ref0.asType(.float32)).sum())).item(Float.self)
+            #expect(
+                cos0 >= 0.9999 && maxAbs0 / scale0 < 3e-2, "gateNax J=1 rel=\(maxAbs0 / scale0)")
+
+            // J=3 (`apply` with AJ=1 shared AND AJ=3 separate) parity against `Inkling2MessageGate`.
+            let h3 = MLXRandom.normal([3, s, d], key: MLXRandom.key(452)).asType(.bfloat16)
+            eval(h3)
+            let downS = stacked(gates.map { $0.down })
+            let forgetS = stacked(gates.map { $0.forget.asType(.bfloat16) })
+            let gainS = stacked(gates.map { $0.gain.asType(.bfloat16) })
+            for aj in [1, 3] {
+                let hIn = aj == 1 ? h.reshaped(1, s, d) : h3
+                let refs3 = (0 ..< 3).map { j in
+                    let hj = (aj == 1 ? h.reshaped(1, s, d) : h3[j ..< j + 1].reshaped(1, s, d))
+                    return Inkling2RowExact.$active.withValue(false) {
+                        Inkling2GateNAX.$override.withValue(false) {
+                            gates[j](hj, message: m3[j ..< j + 1])
+                        }
+                    }.reshaped(s, d)
+                }
+                let ref3 = stacked(refs3, axis: 0)
+                let nax3 = Inkling2RowExact.$active.withValue(false) {
+                    Inkling2GateNAX.$override.withValue(true) {
+                        Inkling2GateNAX.apply(
+                            h: hIn, m: m3, down: downS, forget: forgetS, gain: gainS)!
+                    }
+                }
+                eval(ref3, nax3)
+                let d3 = abs(nax3 - ref3.asType(.float32)).max().item(Float.self)
+                let s3 = max(1e-6, abs(ref3.asType(.float32)).max().item(Float.self))
+                let c3 =
+                    (nax3 * ref3.asType(.float32)).sum().item(Float.self)
+                    / (sqrt((nax3 * nax3).sum())
+                    * sqrt((ref3.asType(.float32) * ref3.asType(.float32)).sum())).item(
+                        Float.self)
+                #expect(
+                    c3 >= 0.9999 && d3 / s3 < 3e-2, "gateNax J=3 AJ=\(aj) rel=\(d3 / s3) cos=\(c3)")
+            }
+
+            // Chunk invariance across single-call vs split prefill for J=3 (`AJ=1`).
+            let whole = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h.reshaped(1, s, d), m: m3, down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let head = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h[0 ..< 64].reshaped(1, 64, d), m: m3[0..., 0 ..< 64, 0...],
+                        down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let tail = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h[64...].reshaped(1, s - 64, d), m: m3[0..., 64..., 0...],
+                        down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let joined = concatenated([head, tail], axis: 1)
+            eval(whole, joined)
+            #expect(Self.bitsEqual(whole, joined), "gateNax chunk invariance mismatch")
+
+            // Full model prefill (`gateNaxOverride` true vs false) parity and row-exact fallback,
+            // sized (`hidden_size = 128`, `gate_rank = 32`) so `Inkling2GateNAX` executes on all loop layers.
+            var rawBase = Inkling2ModelTests.base
+            var rawText = rawBase["text_config"] as! [String: Any]
+            var rawLoop = rawText["loop_config"] as! [String: Any]
+            rawText["hidden_size"] = 128
+            rawText["head_dim"] = 32
+            rawText["intermediate_size"] = 64
+            rawText["n_routed_experts"] = 2
+            rawText["num_experts_per_tok"] = 2
+            rawLoop["gate_rank"] = 32
+            rawText["loop_config"] = rawLoop
+            rawBase["text_config"] = rawText
+            let naxConfig = try SyntheticModel.configuration(Inkling2Configuration.self, rawBase)
+            let model = Inkling2Model(naxConfig)
+            SyntheticModel.randomize(model, seed: 460)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        let name = $0.0
+                        let arr = $0.1
+                        if name.hasSuffix(".forget_weight") || name.hasSuffix(".gain_weight") {
+                            return (name, arr.asType(.bfloat16).asType(.float32))
+                        }
+                        return (
+                            name,
+                            arr.dtype == .float32 && !Inkling2Checkpoint.keepsFP32(name)
+                                ? arr.asType(.bfloat16) : arr
+                        )
+                    }))
+            try model.prepare()
+            let tokens = Inkling2ModelTests.tokens(13, count: 65)
+            let on = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) { model.forwardNoCache(tokens).logits }
+            }
+            let off = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(false) { model.forwardNoCache(tokens).logits }
+            }
+            eval(on, off)
+            let diff = abs(on.asType(.float32) - off.asType(.float32)).max().item(Float.self)
+            let scale = max(1, abs(off.asType(.float32)).max().item(Float.self))
+            let cosM =
+                (on.asType(.float32) * off.asType(.float32)).sum().item(Float.self)
+                / (sqrt((on.asType(.float32) * on.asType(.float32)).sum())
+                * sqrt((off.asType(.float32) * off.asType(.float32)).sum())).item(Float.self)
+            #expect(
+                cosM >= 0.999 && diff / scale < 5e-2,
+                "full model gateNax diff/scale=\(diff / scale) cos=\(cosM)")
+
+            let exactOn = Inkling2RowExact.$active.withValue(true) {
+                Inkling2GateNAX.$override.withValue(true) { model.forwardNoCache(tokens).logits }
+            }
+            let exactOff = Inkling2RowExact.$active.withValue(true) {
+                Inkling2GateNAX.$override.withValue(false) { model.forwardNoCache(tokens).logits }
+            }
+            eval(exactOn, exactOff)
+            #expect(Self.bitsEqual(exactOn, exactOff))
+        }
     }
 }

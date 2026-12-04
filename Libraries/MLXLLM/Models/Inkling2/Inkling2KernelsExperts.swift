@@ -476,6 +476,26 @@ extension Inkling2Kernels {
     /// 256). `DARKBLOOM_INKLING2_EXPERT_GROUP_TG`.
     nonisolated(unsafe) static var expertGroupTG = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_TG", default: 128)
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2=1` enables the 8-lane quarter
+    /// grouped expert GEMVs (`ups8lV2Kernel` / `downs8lV2Kernel`); defaulted
+    /// off after M5U A/B regression vs existing grouped GEMVs.
+    static let expertGroup8lV2Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    /// Test hook: overrides `expertGroup8lV2Enabled` for the current task.
+    @TaskLocal static var expertGroup8lV2Override: Bool? = nil
+    static var expertGroup8lV2Active: Bool {
+        active && (expertGroup8lV2Override ?? expertGroup8lV2Enabled)
+    }
+    /// Simdgroups per threadgroup (`4` or `8`, default `4`) for the 8-lane
+    /// quarter grouped expert GEMVs. `DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2_SGS`.
+    nonisolated(unsafe) static var expertGroup8lV2Sgs: Int = {
+        let v = Int(
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2_SGS"] ?? "")
+        return (v == 4 || v == 8) ? v! : 4
+    }()
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -1127,6 +1147,117 @@ extension Inkling2Kernels {
                 }
                 return t;
             }
+
+            // Register-safe selection from a small per-thread array of MAXBM entries.
+            template <int MAXBM>
+            inline int ink2e_pick_at(thread const int* arr, uint m) {
+                int v = arr[0];
+                #pragma unroll
+                for (int i = 1; i < MAXBM; i++) {
+                    if (m == uint(i)) {
+                        v = arr[i];
+                    }
+                }
+                return v;
+            }
+
+            // Cooperatively stage ELEMS elements of T per pair (for cnt pairs)
+            // from device memory into tg_x[m][0 ..< ELEMS] (stride 256), preserving
+            // exact T bits via uint4 copies when sizeof(T) == 2.
+            template <typename T, int ELEMS, int MAXBM>
+            inline void ink2e_stage_x(
+                const device T* x, thread const int* r_arr, int cnt, int k_base, int K,
+                uint tid, uint nt, threadgroup T* tg_x) {
+                if constexpr (sizeof(T) == 2) {
+                    constexpr uint U4_PR = uint(ELEMS) / 8u;
+                    const uint total = uint(cnt) * U4_PR;
+                    for (uint idx = tid; idx < total; idx += nt) {
+                        const uint m = idx / U4_PR;
+                        const uint c8 = idx % U4_PR;
+                        const int r = ink2e_pick_at<MAXBM>(r_arr, m);
+                        ((threadgroup uint4*)(tg_x + m * 256u))[c8] =
+                            ((const device uint4*)(x + size_t(r) * size_t(K) + size_t(k_base)))[c8];
+                    }
+                } else {
+                    constexpr uint F4_PR = uint(ELEMS) / 4u;
+                    const uint total = uint(cnt) * F4_PR;
+                    for (uint idx = tid; idx < total; idx += nt) {
+                        const uint m = idx / F4_PR;
+                        const uint c4 = idx % F4_PR;
+                        const int r = ink2e_pick_at<MAXBM>(r_arr, m);
+                        ((threadgroup float4*)(tg_x + m * 256u))[c4] =
+                            ((const device float4*)(x + size_t(r) * size_t(K) + size_t(k_base)))[c4];
+                    }
+                }
+            }
+
+            // Read superblock `sub` (32 elements of T) from a staged tg_x row
+            // widened to FP32 identically to ink2_load8<T>.
+            template <typename T>
+            inline void ink2e_tg_inputs(const threadgroup T* tg_row, int sub, thread float* v) {
+                if constexpr (sizeof(T) == 2) {
+                    const threadgroup uint4* xp = (const threadgroup uint4*)(tg_row + sub * 32);
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        ink2e_unpack8<T>(xp[b], v + b * 8);
+                    }
+                } else {
+                    const threadgroup float4* xp = (const threadgroup float4*)(tg_row + sub * 32);
+                    #pragma unroll
+                    for (int b = 0; b < 8; b++) {
+                        const float4 f = xp[b];
+                        v[b * 4 + 0] = f.x;
+                        v[b * 4 + 1] = f.y;
+                        v[b * 4 + 2] = f.z;
+                        v[b * 4 + 3] = f.w;
+                    }
+                }
+            }
+
+            // Accumulate superblock sb of two consecutive weight rows across
+            // cnt staged tg_x rows in exact ink2e_inorder_step / ink2e_decode
+            // k-slot FMA order.
+            template <typename T, typename WT, int FMT, int K, int IO, int MAXBM>
+            inline void ink2e_tg_superblock(
+                const threadgroup T* tg_x, int cnt, int sub,
+                const device WT* row0_ptr, const device uchar* srow0_ptr, int sb, thread float* acc) {
+                const size_t rs = ink2_row_stride<FMT, K>();
+                const size_t ss = FMT == 0 ? size_t(0) : ink2_scale_stride<FMT, K>();
+                ink2e_sb<WT, FMT> cur[2];
+                cur[0] = ink2e_load<WT, FMT>(row0_ptr, srow0_ptr, sb);
+                cur[1] = ink2e_load<WT, FMT>(row0_ptr + rs, srow0_ptr + ss, sb);
+                if constexpr (IO == 1 && FMT == 1 && sizeof(T) == 2) {
+                    #pragma unroll
+                    for (int m = 0; m < MAXBM; m++) {
+                        if (m < cnt) {
+                            const threadgroup uint4* xp =
+                                (const threadgroup uint4*)(tg_x + m * 256 + sub * 32);
+                            const uint4 xr[4] = {xp[0], xp[1], xp[2], xp[3]};
+                            ink2e_inorder_step<T, WT, 2>(xr, cur, acc + m * 2);
+                        }
+                    }
+                } else {
+                    float wv[2][32];
+                    ink2e_decode<WT, FMT>(cur[0], wv[0]);
+                    ink2e_decode<WT, FMT>(cur[1], wv[1]);
+                    #pragma unroll
+                    for (int m = 0; m < MAXBM; m++) {
+                        if (m < cnt) {
+                            float xv[32];
+                            ink2e_tg_inputs<T>(tg_x + m * 256, sub, xv);
+                            #pragma unroll
+                            for (int j = 0; j < 4; j++) {
+                                #pragma unroll
+                                for (int c = 0; c < 8; c++) {
+                                    const int k = (c / 2) * 8 + 2 * j + (c & 1);
+                                    acc[m * 2 + 0] = fma(wv[0][k], xv[k], acc[m * 2 + 0]);
+                                    acc[m * 2 + 1] = fma(wv[1][k], xv[k], acc[m * 2 + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             """
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
@@ -1529,6 +1660,138 @@ extension Inkling2Kernels {
         source: expertSource(up: false, planned: true),
         header: expertHeader)
 
+    /// Eight-lane-per-quarter planned grouped expert kernel (`ups8lV2Kernel`
+    /// and `downs8lV2Kernel`): threadgroup `(32, SGS, 1)`, each quarter owns
+    /// one `(gate, up)` pair (`up: true`) or two consecutive output rows
+    /// (`up: false`). `cnt == 1` runs barrierless L1-direct `ink2e_chains`;
+    /// `cnt >= 2` stages exact `T` rows into TG-SRAM and runs `ink2e_chains`
+    /// arithmetic bit-for-bit.
+    private static func group8lV2Source(up: Bool) -> String {
+        let rowExpr = up ? "rowGroup * 4 + int(qtr)" : "(rowGroup * 4 + int(qtr)) * 2"
+        let rowSafeExpr = up ? "min(row0, N / 2 - 1)" : "min(row0, N - 2)"
+        let weightRowExpr = up ? "size_t(2 * rowSafe)" : "size_t(rowSafe)"
+        let rArrExpr = up ? "p_arr[m] / TOPK" : "p_arr[m]"
+        let rArr0Expr = up ? "p_arr[0] / TOPK" : "p_arr[0]"
+        let epilogue =
+            up
+            ? """
+                if (int(sub) < cnt && row0 < N / 2) {
+                    const int pair = ink2e_pick_at<MAXBM>(p_arr, sub);
+                    const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
+                    float g = float(static_cast<T>(v0 * inv));
+                    float u = float(static_cast<T>(v1 * inv));
+                    const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                        * (1.0f / (1.0f + metal::precise::exp(-g)));
+                    const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                    out[size_t(pair) * size_t(N / 2) + size_t(row0)] = static_cast<T>(a);
+                }
+            """
+            : """
+                if (int(sub) < cnt && row0 < N) {
+                    const int pair = ink2e_pick_at<MAXBM>(p_arr, sub);
+                    const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
+                    out[size_t(pair) * size_t(N) + size_t(row0)] = static_cast<T>(v0 * inv);
+                    out[size_t(pair) * size_t(N) + size_t(row0) + 1] = static_cast<T>(v1 * inv);
+                }
+            """
+        return """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sub = lane & 7u;
+            const uint qtr = lane >> 3;
+            const uint sg = thread_position_in_threadgroup.y;
+            const uint tid = sg * 32u + lane;
+            const int outDim = N / 8;
+            const uint nt = SWAPPED ? uint(SGS) * 32u : min(uint(SGS), uint(outDim) - threadgroup_position_in_grid.y * uint(SGS)) * 32u;
+            const int tile = SWAPPED ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
+            const int rowGroup = SWAPPED ? (int(threadgroup_position_in_grid.x) * SGS + int(sg)) : int(thread_position_in_grid.y);
+            const int row0 = \(rowExpr);
+            const int expert = items[tile * 3];
+            if (expert < 0) {
+                return;
+            }
+            const int first = items[tile * 3 + 1];
+            const int cnt = items[tile * 3 + 2];
+
+            int p_arr[MAXBM];
+            int r_arr[MAXBM];
+            p_arr[0] = order[first];
+            r_arr[0] = \(rArr0Expr);
+            #pragma unroll
+            for (int m = 1; m < MAXBM; m++) {
+                p_arr[m] = m < cnt ? order[first + m] : p_arr[0];
+                r_arr[m] = \(rArrExpr);
+            }
+
+            const int rowSafe = \(rowSafeExpr);
+            const size_t r0 = size_t(expert) * size_t(N) + \(weightRowExpr);
+            const device WT* row0_ptr = w + r0 * ink2_row_stride<FMT, K>();
+            const device uchar* srow0_ptr = sc + (FMT == 0 ? size_t(0) : r0 * ink2_scale_stride<FMT, K>());
+
+            threadgroup T tg_x[MAXBM][256] __attribute__((aligned(16)));
+            float acc[MAXBM * 2];
+            #pragma unroll
+            for (int i = 0; i < MAXBM * 2; i++) {
+                acc[i] = 0.0f;
+            }
+
+            if (cnt == 1) {
+                ink2e_chains<T, ink2e_xdev<T>, WT, FMT, K, SK, 2, IO>(
+                    ink2e_xdev<T>{x + size_t(r_arr[0]) * size_t(K)}, row0_ptr, srow0_ptr, int(sub), acc);
+            } else {
+                int k_base = 0;
+                for (; k_base + 256 <= K; k_base += 256) {
+                    ink2e_stage_x<T, 256, MAXBM>(x, r_arr, cnt, k_base, K, tid, nt, &tg_x[0][0]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    ink2e_tg_superblock<T, WT, FMT, K, IO, MAXBM>(
+                        &tg_x[0][0], cnt, int(sub), row0_ptr, srow0_ptr, k_base / 32 + int(sub), acc);
+                    if (k_base + 256 < K) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                if constexpr (K % 256 != 0) {
+                    constexpr int REM = K % 256;
+                    ink2e_stage_x<T, REM, MAXBM>(x, r_arr, cnt, k_base, K, tid, nt, &tg_x[0][0]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (int(sub) < REM / 32) {
+                        ink2e_tg_superblock<T, WT, FMT, K, IO, MAXBM>(
+                            &tg_x[0][0], cnt, int(sub), row0_ptr, srow0_ptr, k_base / 32 + int(sub), acc);
+                    }
+                }
+            }
+
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < MAXBM; m++) {
+                if (m < cnt) {
+                    const float t0 = ink2e_chain_total<SK>(acc[m * 2]);
+                    const float t1 = ink2e_chain_total<SK>(acc[m * 2 + 1]);
+                    const float b0 = simd_shuffle(t0, ushort(qtr * 8u));
+                    const float b1 = simd_shuffle(t1, ushort(qtr * 8u));
+                    if (int(sub) == m) {
+                        v0 = b0;
+                        v1 = b1;
+                    }
+                }
+            }
+            \(epilogue)
+            """
+    }
+
+    private static let ups8lV2Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_ups_8l_v2",
+        inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: group8lV2Source(up: true),
+        header: expertsGemvHeader)
+
+    private static let downs8lV2Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_downs_8l_v2",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"],
+        outputNames: ["out"],
+        source: group8lV2Source(up: false),
+        header: expertsGemvHeader)
+
     /// Each row's `TOPK` expert outputs times their route weights, summed in
     /// FP32 in ascending expert order from zero (the reference's `index_add_`
     /// order), rounded to T.
@@ -1654,6 +1917,19 @@ extension Inkling2Kernels {
         return combineLaunch([projected, idx, w])[0]
     }
 
+    /// Whether the 8-lane quarter planned grouped GEMVs (`ups8lV2Kernel` and
+    /// `downs8lV2Kernel`) cover a step of `rows` rows.
+    private static func usesExpertGroup8lV2(
+        rows: Int, hidden: Int, intermediate: Int, upOperand: DType, downOperand: DType
+    ) -> Bool {
+        expertGroup8lV2Active && expertGroupGemv && expertGroupPlanned
+            && rows >= 2 && rows <= 8
+            && upOperand != .float32 && downOperand != .float32
+            && gemvSite("up") && gemvSite("down")
+            && hidden >= 32 && hidden % 32 == 0 && hidden % 8 == 0
+            && intermediate >= 32 && intermediate % 32 == 0 && intermediate % 4 == 0
+    }
+
     /// Whether `expertsUpDown` for `rows` uses the `[items, order]` plan.
     static func usesExpertPlan(
         rows: Int, topK: Int, hidden: Int, dtype: DType,
@@ -1663,10 +1939,14 @@ extension Inkling2Kernels {
             covers(rows: rows, topK: topK, hidden: hidden, dtype: dtype, gateUp: gateUp, down: down)
         else { return false }
         let pairs = rows * topK
+        let intermediate = gateUp.outputs / 2
         let upOperand = operandType(
             x: dtype, weight: gateUp.weight.dtype, dense: gateUp.format == .dense)
         let downOperand = operandType(
             x: dtype, weight: down.weight.dtype, dense: down.format == .dense)
+        let use8lV2 = usesExpertGroup8lV2(
+            rows: rows, hidden: hidden, intermediate: intermediate,
+            upOperand: upOperand, downOperand: downOperand)
         let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
         let block =
             expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
@@ -1675,9 +1955,10 @@ extension Inkling2Kernels {
         let groupRows =
             block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
         let takesGroup =
-            expertGroupGemv && rows <= groupRows && (block > 0 || pairs <= pairsPerChunk)
-            && upOperand != .float32 && downOperand != .float32
-            && gemvSite("up") && gemvSite("down")
+            use8lV2
+            || (expertGroupGemv && rows <= groupRows && (block > 0 || pairs <= pairsPerChunk)
+                && upOperand != .float32 && downOperand != .float32
+                && gemvSite("up") && gemvSite("down"))
         return takesGroup ? expertGroupPlanned : (pairs > planThreshold)
     }
 
@@ -1825,6 +2106,66 @@ extension Inkling2Kernels {
             gemvActivated =
                 upLaunch(
                     [x, idx] + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
+        }
+
+        // Steps of 2 to 8 rows: 8-lane-per-quarter grouped GEMVs (barrierless
+        // L1-direct for cnt == 1, TG-SRAM T staging for cnt >= 2; same bits as
+        // gateUpGemv2Kernel / downGemv2Kernel).
+        if usesExpertGroup8lV2(
+            rows: rows, hidden: hidden, intermediate: intermediate,
+            upOperand: upOperand, downOperand: downOperand)
+        {
+            let sgs = expertGroup8lV2Sgs == 8 ? 8 : 4
+            let maxBM = min(8, rows)
+            let groupRouting =
+                routingPlan
+                ?? planRouting(idx, experts: experts, topK: topK, rows: rows, slots: slots)
+            let qtrInter = intermediate / 4
+            let upSwapped = expertGroupSwapped && qtrInter % sgs == 0
+            let upKey = LaunchKey(
+                kernel: 56 + flags + (upSwapped ? 1_000_000 : 0) + sgs * 10_000_000,
+                dtype: x.dtype, weightType: gateUp.weight.dtype,
+                a: gateUp.formatCode, b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+            let upLaunch = launches.launch(upKey) {
+                ups8lV2Kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", gateUp.weight.dtype),
+                        ("FMT", gateUp.formatCode), ("N", gateUp.outputs), ("K", hidden),
+                        ("TOPK", topK), ("SK", expertSK(hidden)),
+                        ("IO", inOrder(gateUp) ? 1 : 0),
+                        ("SGS", sgs), ("MAXBM", maxBM), ("SWAPPED", upSwapped ? 1 : 0),
+                    ],
+                    grid: upSwapped
+                        ? (32 * (qtrInter / sgs), sgs * slots, 1)
+                        : (32 * slots, qtrInter, 1),
+                    threadGroup: (32, sgs, 1),
+                    outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+            }
+            let activated = upLaunch(
+                [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
+
+            let octHidden = hidden / 8
+            let downSwapped = expertGroupSwapped && octHidden % sgs == 0
+            let downKey = LaunchKey(
+                kernel: 57 + flags + (downSwapped ? 1_000_000 : 0) + sgs * 10_000_000,
+                dtype: x.dtype, weightType: down.weight.dtype,
+                a: down.formatCode, b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+            let downLaunch = launches.launch(downKey) {
+                downs8lV2Kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", down.weight.dtype),
+                        ("FMT", down.formatCode), ("N", hidden), ("K", intermediate),
+                        ("SK", expertSK(intermediate)),
+                        ("IO", inOrder(down) ? 1 : 0),
+                        ("SGS", sgs), ("MAXBM", maxBM), ("SWAPPED", downSwapped ? 1 : 0),
+                    ],
+                    grid: downSwapped
+                        ? (32 * (octHidden / sgs), sgs * slots, 1)
+                        : (32 * slots, octHidden, 1),
+                    threadGroup: (32, sgs, 1),
+                    outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
+            }
+            return downLaunch([activated] + groupRouting + inputs(down))[0]
         }
 
         // Steps of 2 to 8 rows: grouped GEMVs (same bits as the tiles). Blocks of pairs

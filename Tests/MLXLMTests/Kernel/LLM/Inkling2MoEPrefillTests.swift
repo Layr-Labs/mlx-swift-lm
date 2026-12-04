@@ -496,11 +496,13 @@ extension KernelTests {
             #expect(
                 Inkling2RowExact.$active.withValue(false) {
                     Inkling2MoEPrefill.$override.withValue(true) {
-                        Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
-                            Inkling2MoEPrefill.sparseMoEAndPostConv(
-                                layer0.mlp, probeX, convolution: layer0.postMLPConvolution,
-                                residual: probeRes, outputType: .bfloat16, slot: 0, kind: .postMLP,
-                                state: probeState)
+                        Inkling2MoEPrefill.$sumTiledOverride.withValue(true) {
+                            Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
+                                Inkling2MoEPrefill.sparseMoEAndPostConv(
+                                    layer0.mlp, probeX, convolution: layer0.postMLPConvolution,
+                                    residual: probeRes, outputType: .bfloat16, slot: 0,
+                                    kind: .postMLP, state: probeState)
+                            }
                         }
                     }
                 } != nil)
@@ -518,8 +520,10 @@ extension KernelTests {
                     logitsOn.append(
                         Inkling2RowExact.$active.withValue(false) {
                             Inkling2MoEPrefill.$override.withValue(true) {
-                                Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
-                                    model.forward(slice, state: stateOn).logits
+                                Inkling2MoEPrefill.$sumTiledOverride.withValue(true) {
+                                    Inkling2MoEPrefill.$fusedCombineConvOverride.withValue(true) {
+                                        model.forward(slice, state: stateOn).logits
+                                    }
                                 }
                             }
                         })
@@ -737,6 +741,74 @@ extension KernelTests {
                 let t = Date()
                 totals[name, default: 0] += t.timeIntervalSince(last)
                 last = t
+            }
+        }
+
+        /// Tiled `combineAndConvolve` S-tiles (`DARKBLOOM_INKLING2_SUM_TILED`,
+        /// `DARKBLOOM_INKLING2_SUM_STILE`) and prefill MoE CTA swizzle
+        /// (`DARKBLOOM_INKLING2_MOE_PREFILL_SWZ`) preserve exact output bits.
+        @Test func sumTiledAndSwizzleAreBitExact() throws {
+            // 1. Verify `sumTiledSTileOverride` across valid S-tile sizes matches unfused bits.
+            let (b, l, c, topK, kernel) = (1, 130, 128, 8, 4)
+            let rows = b * l
+            let pairs = rows * topK
+            let convModule = try Inkling2StageFusionTests.module(
+                channels: c, dtype: .bfloat16, seed: 301)
+            let taps = convModule.weight.reshaped(c, kernel).asType(.float32)
+            let projected =
+                (MLXRandom.normal([pairs, c], key: MLXRandom.key(302)) * 0.6).asType(.bfloat16)
+            let (indices, weights) = Self.routing(tokens: rows, experts: 16, topK: topK, seed: 303)
+            let flatIndices = indices.reshaped(pairs).asType(.uint32)
+            let flatWeights = weights.reshaped(pairs).asType(.float32)
+            let residual = MLXRandom.normal([b, l, c], key: MLXRandom.key(304))
+            let prev = MLXRandom.normal([b, kernel - 1, c], key: MLXRandom.key(305)).asType(
+                .bfloat16)
+            eval(taps, projected, flatIndices, flatWeights, residual, prev)
+
+            var sTileOuts: [(MLXArray, MLXArray)] = []
+            for sTile in [13, 29, 45, 53, 61] {
+                let res = Inkling2MoEPrefill.$sumTiledOverride.withValue(true) {
+                    Inkling2MoEPrefill.$sumTiledSTileOverride.withValue(sTile) {
+                        Inkling2MoEPrefill.combineAndConvolve(
+                            projected: projected, flatIndices: flatIndices, weights: flatWeights,
+                            previous: prev, taps: taps, residual: residual, batch: b, length: l,
+                            hidden: c, topK: topK, kernel: kernel, inputType: .bfloat16,
+                            outputType: .bfloat16)
+                    }
+                }
+                eval(res.output, res.next)
+                sTileOuts.append(res)
+            }
+            for i in 1 ..< sTileOuts.count {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(sTileOuts[i].0, sTileOuts[0].0),
+                    "sTile output mismatch at index \(i)")
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(sTileOuts[i].1, sTileOuts[0].1),
+                    "sTile next mismatch at index \(i)")
+            }
+
+            // 2. Verify MoE prefill CTA swizzle matches `swz = 0` bit-for-bit across all formats.
+            let (experts, hidden, intermediate, tokens) = (16, 256, 128, 72)
+            let x = MLXRandom.normal([tokens, hidden], key: MLXRandom.key(310)).asType(.bfloat16)
+            let (idxSwz, wtSwz) = Self.routing(
+                tokens: tokens, experts: experts, topK: topK, seed: 311)
+            for format in [Inkling2ExpertFormat.nvfp4, .mxfp8, .dense] {
+                let (gateUp, _) = try Self.bank(
+                    format, experts: experts, rows: 2 * intermediate, columns: hidden, seed: 320)
+                let (down, _) = try Self.bank(
+                    format, experts: experts, rows: hidden, columns: intermediate, seed: 321)
+                let ref = Inkling2MoEPrefill.$swizzleOverride.withValue(0) {
+                    Self.run(x, idxSwz, wtSwz, gateUp, down)
+                }
+                for swz in [3, 4] {
+                    let got = Inkling2MoEPrefill.$swizzleOverride.withValue(swz) {
+                        Self.run(x, idxSwz, wtSwz, gateUp, down)
+                    }
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(got, ref),
+                        "moe prefill swz=\(swz) format=\(format)")
+                }
             }
         }
     }

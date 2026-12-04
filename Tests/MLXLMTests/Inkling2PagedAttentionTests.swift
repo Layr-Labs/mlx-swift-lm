@@ -992,6 +992,74 @@ final class Inkling2PagedAttentionTests: XCTestCase {
         }
         XCTAssertEqual(outputs[0], outputs[1], "slab and segmented engine pages differ")
     }
+
+    /// NAX verify-window (`2 <= L <= 16`) split paged attention
+    /// (`DARKBLOOM_INKLING2_PAGED_SPLIT_NAX`, modes 1=`BK32` and 2=`BK64`):
+    /// matches the FP32 reference across `NR=1`/`NR=2`, sliding/full windows,
+    /// `bfloat16`/`float16`, and gives identical bits on slab vs segmented storage.
+    func testPagedSplitNaxMatchesReferenceAndLayoutInvariance() throws {
+        guard Attention.neuralAcceleratorsAvailable else {
+            throw XCTSkip("neural accelerators unavailable")
+        }
+        let histories = [200, 1450]
+        for dtype in [DType.bfloat16, .float16] {
+            let proj = Self.makeProj(seed: dtype == .bfloat16 ? 27 : 28, dtype: dtype)
+            for window in [nil, 1024] as [Int?] {
+                for l in [2, 7, 9, 16] {
+                    let seqs = histories.enumerated().map {
+                        Self.makeSequence(
+                            total: $1 + l, seed: UInt64(600 + $0 * 17 + l), dtype: dtype)
+                    }
+                    let (pool, tables, lengths) = Self.layout(
+                        seqs, history: histories, ringPages: window.map { _ in 65 },
+                        dtype: dtype, seed: 51)
+                    let c = Self.call(
+                        seqs, start: histories, l: l, tableLengths: lengths, dtype: dtype)
+                    let (segments, segmentTables) = Self.segmentize(
+                        pool, tables: tables, count: 4, seed: UInt64(l))
+                    let expected = histories.indices.map { row in
+                        Self.reference(
+                            seqs[row], start: histories[row], l: l, base: 0, proj: proj,
+                            window: window)
+                    }
+                    for mode in [1, 2] {
+                        let slabOut = Attention.$pagedSplitNaxOverride.withValue(mode) {
+                            Self.run(
+                                c, pool: pool, tables: tables, proj: proj, window: window,
+                                kernel: .automatic
+                            ).output
+                        }
+                        let segOut = Attention.$pagedSplitNaxOverride.withValue(mode) {
+                            Attention.attend(
+                                queries: c.queries, newKeys: c.newKeys, newValues: c.newValues,
+                                relativeStates: c.states, proj: proj, sinks: c.sinks,
+                                cache: .init(
+                                    segments: segments, tables: segmentTables,
+                                    writeFence: MLXArray.zeros([1], dtype: .int32)),
+                                rows: c.rows, window: window, scale: Self.scale,
+                                kernel: .automatic
+                            ).output
+                        }
+                        eval(slabOut, segOut)
+                        XCTAssertEqual(
+                            Self.bytes(slabOut), Self.bytes(segOut),
+                            "slab vs seg mismatch mode=\(mode) dtype=\(dtype) L=\(l) win=\(window ?? 0)"
+                        )
+                        for row in histories.indices {
+                            var stats = ErrorStats()
+                            stats.add(slabOut[row], expected[row])
+                            let refScale = max(1, abs(expected[row]).max().item(Float.self))
+                            let tol: Float = dtype == .bfloat16 ? 8e-3 : 2e-3
+                            XCTAssertLessThan(
+                                stats.maxAbs, tol * refScale,
+                                "nax mode=\(mode) dtype=\(dtype) L=\(l) win=\(window ?? 0) row=\(row) maxAbs=\(stats.maxAbs)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Deterministic shuffles for page layouts.

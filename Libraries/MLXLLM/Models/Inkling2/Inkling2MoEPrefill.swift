@@ -39,8 +39,47 @@ enum Inkling2MoEPrefill {
     /// Test hook: overrides `fusedCombineConvEnabled` for the current task.
     @TaskLocal static var fusedCombineConvOverride: Bool? = nil
 
+    /// `DARKBLOOM_INKLING2_SUM_TILED=1` enables the tiled combine+conv path
+    /// (defaulted off after M5U A/B `p14` decode regression vs `combineKernel` +
+    /// `Inkling2StageFusion.convolution`).
+    static let sumTiledEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SUM_TILED"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+
+    /// Test hook: overrides `sumTiledEnabled` for the current task.
+    @TaskLocal static var sumTiledOverride: Bool? = nil
+
+    static var sumTiledActive: Bool { sumTiledOverride ?? sumTiledEnabled }
+
+    /// `DARKBLOOM_INKLING2_SUM_STILE` overrides the S-tile row count (valid:
+    /// `13, 29, 45, 53, 61`; default `61`), clamped to fit 32 KB threadgroup memory.
+    static let sumTiledSTileDefault: Int = {
+        let valid = [13, 29, 45, 53, 61]
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SUM_STILE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, let value = Int(raw), valid.contains(value) else { return 61 }
+        return value
+    }()
+
+    /// Test hook: overrides `sumTiledSTileDefault` for the current task.
+    @TaskLocal static var sumTiledSTileOverride: Int? = nil
+
+    static var sumTiledSTile: Int {
+        let valid = [13, 29, 45, 53, 61]
+        let value = sumTiledSTileOverride ?? sumTiledSTileDefault
+        return valid.contains(value) ? value : 61
+    }
+
+    static func resolvedSTile(kernel: Int, inputType: DType) -> Int {
+        let maxRows = inputType == .float32 ? 32 : 64
+        let cap = maxRows - (kernel - 1)
+        return max(1, min(sumTiledSTile, cap))
+    }
+
     static var fusedCombineConvActive: Bool {
-        active && Inkling2StageFusion.active
+        active && Inkling2StageFusion.active && sumTiledActive
             && (fusedCombineConvOverride ?? fusedCombineConvEnabled)
     }
 
@@ -70,6 +109,29 @@ enum Inkling2MoEPrefill {
                 && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
                 && threads <= 1024 && 2 * columns * (depth + padding) * 2 <= 32 * 1024
         }
+    }
+
+    /// Test hook: overrides `swizzleDefault` for the current task.
+    /// `nil` uses auto (`4` when `4 | nTiles`, else `3` when `3 | nTiles`, else `0`).
+    @TaskLocal static var swizzleOverride: Int? = nil
+
+    /// `DARKBLOOM_INKLING2_MOE_PREFILL_SWZ` (`0` disables CTA swizzle; positive
+    /// integer sets the N-strip width when it divides `nTiles`; unset = auto).
+    static let swizzleDefault: Int? = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_SWZ"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty, let value = Int(raw) else { return nil }
+        return max(0, value)
+    }()
+
+    static func effectiveSwizzle(nTiles: Int) -> Int {
+        if let requested = swizzleOverride ?? swizzleDefault {
+            guard requested > 0, nTiles >= requested, nTiles % requested == 0 else { return 0 }
+            return requested
+        }
+        if nTiles >= 4, nTiles % 4 == 0 { return 4 }
+        if nTiles >= 3, nTiles % 3 == 0 { return 3 }
+        return 0
     }
 
     /// Bench and test hook: overrides `defaultTile` for the current task.
@@ -214,10 +276,11 @@ enum Inkling2MoEPrefill {
         else { return nil }
         let (b, l, c) = (x.dim(0), x.dim(1), x.dim(2))
         let kernel = module.kernel
-        let sTile = 64 - (kernel - 1)
+        let sTile = resolvedSTile(kernel: kernel, inputType: x.dtype)
         let tile = tileOverride ?? defaultTile
         let flat = x.reshaped(-1, c)
-        guard kernel >= 2, sTile >= 1, b * l > 0, module.weight.size == c * kernel,
+        guard kernel >= 2, (x.dtype == .float32 ? 32 : 64) - (kernel - 1) >= 1, b * l > 0,
+            module.weight.size == c * kernel,
             moe.router.topK <= 32, residual.shape == x.shape, residual.dtype == .float32,
             Inkling2StageFusion.floatTypes.contains(outputType),
             covers(
@@ -251,7 +314,7 @@ enum Inkling2MoEPrefill {
         batch b: Int, length l: Int, hidden c: Int, topK: Int, kernel: Int,
         inputType: DType, outputType: DType, tile: Tile = Tile()
     ) -> (output: MLXArray, next: MLXArray) {
-        let sTile = 64 - (kernel - 1)
+        let sTile = resolvedSTile(kernel: kernel, inputType: inputType)
         let divisor = sqrt(Float(kernel + 1))
         let outCode = outputType == .bfloat16 ? 0 : (outputType == .float16 ? 1 : 2)
         let key = Key(
@@ -298,18 +361,24 @@ enum Inkling2MoEPrefill {
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool) -> MLXArray {
             let (n, k) = (bank.outputs, bank.inputs)
+            let nTiles = n / tile.columns
+            let swz = effectiveSwizzle(nTiles: nTiles)
+            let grid =
+                swz == 0
+                ? (nTiles * tile.threads, maximumTiles, 1)
+                : (swz * maximumTiles * tile.threads, nTiles / swz, 1)
             let key = Key(
                 kind: up ? 1 : 2, format: bank.formatCode, n: n, k: k, experts: experts,
-                topK: topK, rows: rows, tile: tile)
+                topK: topK, rows: rows, tile: tile, swz: swz)
             let launch = launches.launch(key) {
                 gemmKernel.prepare(
                     template: [
                         ("T", input.dtype), ("FMT", bank.formatCode), ("N", n), ("K", k),
                         ("E", experts), ("TOPK", topK), ("BM", tile.rows), ("BN", tile.columns),
                         ("BK", tile.depth), ("WM", tile.rowGroups), ("WN", tile.columnGroups),
-                        ("PAD", tile.padding), ("RELAX", true), ("UP", up),
+                        ("PAD", tile.padding), ("RELAX", true), ("UP", up), ("SWZ", swz),
                     ],
-                    grid: (n / tile.columns * tile.threads, maximumTiles, 1),
+                    grid: grid,
                     threadGroup: (tile.threads, 1, 1),
                     outputShapes: [[pairs, up ? n / 2 : n]], outputDTypes: [input.dtype])
             }
@@ -339,6 +408,7 @@ enum Inkling2MoEPrefill {
         let rows: Int
         let tile: Tile
         var batch: Int = 0
+        var swz: Int = 0
     }
 
     final class Launches: @unchecked Sendable {
@@ -481,12 +551,15 @@ enum Inkling2MoEPrefill {
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_index_in_threadgroup;
-            const int item = int(threadgroup_position_in_grid.y);
+            const int tg_x = int(threadgroup_position_in_grid.x);
+            const int tg_y = int(threadgroup_position_in_grid.y);
+            const int item = (SWZ == 0) ? tg_y : (tg_x / SWZ);
             const int expert = tiles[item * 4];
             if (expert < 0) return;
             const int start = tiles[item * 4 + 1];
             const int count = tiles[item * 4 + 2];
-            const int n0 = int(threadgroup_position_in_grid.x) * BN;
+            const int nTile = (SWZ == 0) ? tg_x : (tg_y * SWZ + (tg_x % SWZ));
+            const int n0 = nTile * BN;
             const int sm = int(sg) / WN;
             const int sn = int(sg) % WN;
             const int r0 = sm * SM;
@@ -864,18 +937,51 @@ enum Inkling2MoEPrefill {
 
             float4 tap0[K];
             float4 tap1[K];
-            _Pragma("clang loop unroll(full)")
-            for (int j = 0; j < K; ++j) {
-                tap0[j] = float4(
-                    taps[int64_t(col0 + 0u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 1u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 2u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 3u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
-                tap1[j] = float4(
-                    taps[int64_t(col0 + 4u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 5u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 6u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
-                    taps[int64_t(col0 + 7u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
+            if constexpr (K == 4 && sizeof(taps[0]) == 4) {
+                if (taps_strides[0] == 4 && taps_strides[1] == 1 && col0 + 7u < uint(N)) {
+                    const device float4* tp = (const device float4*)(taps + int64_t(col0) * 4);
+                    const float4 c0 = tp[0];
+                    const float4 c1 = tp[1];
+                    const float4 c2 = tp[2];
+                    const float4 c3 = tp[3];
+                    const float4 c4 = tp[4];
+                    const float4 c5 = tp[5];
+                    const float4 c6 = tp[6];
+                    const float4 c7 = tp[7];
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; ++j) {
+                        tap0[j] = float4(c0[j], c1[j], c2[j], c3[j]);
+                        tap1[j] = float4(c4[j], c5[j], c6[j], c7[j]);
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 4; ++j) {
+                        tap0[j] = float4(
+                            taps[int64_t(col0 + 0u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 1u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 2u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 3u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
+                        tap1[j] = float4(
+                            taps[int64_t(col0 + 4u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 5u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 6u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                            taps[int64_t(col0 + 7u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
+                    }
+                }
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < K; ++j) {
+                    tap0[j] = float4(
+                        taps[int64_t(col0 + 0u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 1u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 2u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 3u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
+                    tap1[j] = float4(
+                        taps[int64_t(col0 + 4u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 5u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 6u) * taps_strides[0] + int64_t(j) * taps_strides[1]],
+                        taps[int64_t(col0 + 7u) * taps_strides[0] + int64_t(j) * taps_strides[1]]);
+                }
             }
             const float div_val = as_type<float>(DIV);
             const bool prev_unit = prev_strides[2] == 1;
@@ -957,16 +1063,36 @@ enum Inkling2MoEPrefill {
                 float4 ov0;
                 float4 ov1;
                 if (other_unit) {
-                    ov0 = float4(
-                        static_cast<float>(other[obase + int64_t(col0 + 0u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 1u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 2u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 3u)]));
-                    ov1 = float4(
-                        static_cast<float>(other[obase + int64_t(col0 + 4u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 5u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 6u)]),
-                        static_cast<float>(other[obase + int64_t(col0 + 7u)]));
+                    if constexpr (sizeof(other[0]) == 4) {
+                        if (col0 + 7u < uint(N) && (obase & 3) == 0) {
+                            const device float4* op =
+                                (const device float4*)(other + obase + int64_t(col0));
+                            ov0 = op[0];
+                            ov1 = op[1];
+                        } else {
+                            ov0 = float4(
+                                static_cast<float>(other[obase + int64_t(col0 + 0u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 1u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 2u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 3u)]));
+                            ov1 = float4(
+                                static_cast<float>(other[obase + int64_t(col0 + 4u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 5u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 6u)]),
+                                static_cast<float>(other[obase + int64_t(col0 + 7u)]));
+                        }
+                    } else {
+                        ov0 = float4(
+                            static_cast<float>(other[obase + int64_t(col0 + 0u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 1u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 2u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 3u)]));
+                        ov1 = float4(
+                            static_cast<float>(other[obase + int64_t(col0 + 4u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 5u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 6u)]),
+                            static_cast<float>(other[obase + int64_t(col0 + 7u)]));
+                    }
                 } else {
                     ov0 = float4(
                         static_cast<float>(other[obase + int64_t(col0 + 0u) * other_strides[2]]),

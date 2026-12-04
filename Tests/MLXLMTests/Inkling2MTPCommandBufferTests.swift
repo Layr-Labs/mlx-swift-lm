@@ -27,4 +27,26 @@ final class Inkling2MTPCommandBufferTests: XCTestCase {
         XCTAssertEqual(
             Inkling2Model.mtpCommandBufferOperations, Inkling2Model.decodeCommandBufferOperations)
     }
+
+    func testVerifyFlushEveryParsing() {
+        XCTAssertEqual(Inkling2Model.verifyFlushEveryKey, "DARKBLOOM_INKLING2_VERIFY_FLUSH_EVERY")
+        XCTAssertEqual(Inkling2Model.parseVerifyFlushEvery(nil), 12)
+        XCTAssertEqual(Inkling2Model.parseVerifyFlushEvery("0"), 0)
+        XCTAssertEqual(Inkling2Model.parseVerifyFlushEvery("16"), 16)
+        XCTAssertEqual(Inkling2Model.parseVerifyFlushEvery("-3"), 0)
+        XCTAssertEqual(Inkling2Model.parseVerifyFlushEvery("bad"), 12)
+    }
+
+    func testPostPrefillClearCacheParsing() {
+        XCTAssertEqual(
+            Inkling2Model.postPrefillClearCacheKey,
+            "DARKBLOOM_INKLING2_POST_PREFILL_CLEAR_CACHE")
+        XCTAssertNil(Inkling2Model.parsePostPrefillClearCache(nil))
+        XCTAssertEqual(Inkling2Model.parsePostPrefillClearCache("1"), 4096)
+        XCTAssertEqual(Inkling2Model.parsePostPrefillClearCache("true"), 4096)
+        XCTAssertEqual(Inkling2Model.parsePostPrefillClearCache("8192"), 8192)
+        XCTAssertNil(Inkling2Model.parsePostPrefillClearCache("0"))
+        XCTAssertNil(Inkling2Model.parsePostPrefillClearCache("false"))
+        XCTAssertNil(Inkling2Model.parsePostPrefillClearCache("-1"))
+    }
 }

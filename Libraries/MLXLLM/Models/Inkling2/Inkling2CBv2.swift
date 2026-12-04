@@ -370,6 +370,11 @@ extension Inkling2Model {
         capture: Set<Int> = [], capturesPositions: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let embeddings = inputEmbedding ?? model.embed(tokens)
+        if !Inkling2PrefillStep.active,
+            Inkling2PostPrefillCacheTrim.consumeIfPending(for: self)
+        {
+            Memory.clearCache()
+        }
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
         let state = Inkling2EngineStepState(
@@ -377,8 +382,20 @@ extension Inkling2Model {
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
+        let flushEvery =
+            (!Inkling2PrefillStep.active && embeddings.dim(1) > 1)
+            ? Self.activeVerifyFlushEvery : 0
+        let totalVisits = configuration.text.visitCount
+        let visitOutput: ((Int, MLXArray) -> Void)? =
+            flushEvery > 0
+            ? { visit, next in
+                if (visit + 1) % flushEvery == 0, visit + 1 < totalVisits {
+                    asyncEval(next)
+                }
+            } : nil
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            model(embeddings: embeddings, state: state, capture: capture)
+            model(
+                embeddings: embeddings, state: state, capture: capture, visitOutput: visitOutput)
         }
     }
 
@@ -490,13 +507,17 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
+        let prefillTokens = inputEmbedding?.dim(1) ?? inputs.dim(1)
+        if let threshold = Self.activePostPrefillClearCacheThreshold, prefillTokens >= threshold {
+            Inkling2PostPrefillCacheTrim.markPending(for: self)
+        }
         let hidden = Inkling2PrefillStep.$active.withValue(true) {
             cbv2Hidden(
                 inputs, inputEmbedding: inputEmbedding, cache: cache,
                 recurrentState: recurrentState, positionIds: positionIds
             ).hidden
         }
-        Inkling2Diagnostics.step(self, "prefill-built", inputEmbedding?.dim(1) ?? inputs.dim(1))
+        Inkling2Diagnostics.step(self, "prefill-built", prefillTokens)
         switch requirement {
         case .evaluationOnly:
             return hidden[0..., -1, 0 ..< 1]
@@ -548,5 +569,71 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+
+    static let verifyFlushEveryKey = "DARKBLOOM_INKLING2_VERIFY_FLUSH_EVERY"
+
+    static let defaultVerifyFlushEvery = 12
+
+    /// Mid-verify `asyncEval` cadence in visits (`0` disables; default `12`).
+    static let verifyFlushEvery: Int = parseVerifyFlushEvery(
+        ProcessInfo.processInfo.environment[verifyFlushEveryKey])
+
+    @TaskLocal static var verifyFlushEveryOverride: Int? = nil
+
+    static var activeVerifyFlushEvery: Int {
+        max(0, verifyFlushEveryOverride ?? verifyFlushEvery)
+    }
+
+    static func parseVerifyFlushEvery(_ raw: String?) -> Int {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+            let value = Int(raw)
+        else { return defaultVerifyFlushEvery }
+        return max(0, min(value, 48))
+    }
+
+    static let postPrefillClearCacheKey = "DARKBLOOM_INKLING2_POST_PREFILL_CLEAR_CACHE"
+    static let defaultPostPrefillClearCacheThreshold = 4096
+
+    /// Minimum prefill chunk tokens after which MLX's allocator cache is trimmed
+    /// on the transition to decode/verify (default off unless set via `1`/`true`
+    /// or an explicit positive integer threshold).
+    static let postPrefillClearCacheThreshold: Int? = parsePostPrefillClearCache(
+        ProcessInfo.processInfo.environment[postPrefillClearCacheKey])
+
+    @TaskLocal static var postPrefillClearCacheOverride: Int? = nil
+
+    static var activePostPrefillClearCacheThreshold: Int? {
+        if let override = postPrefillClearCacheOverride {
+            return override > 0 ? override : nil
+        }
+        return postPrefillClearCacheThreshold
+    }
+
+    static func parsePostPrefillClearCache(_ raw: String?) -> Int? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return nil }
+        if ["0", "false", "off", "no"].contains(raw) { return nil }
+        if ["1", "true", "on", "yes"].contains(raw) {
+            return defaultPostPrefillClearCacheThreshold
+        }
+        guard let value = Int(raw) else { return nil }
+        return value > 0 ? value : nil
+    }
+}
+
+private enum Inkling2PostPrefillCacheTrim {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var pendingModels: Set<ObjectIdentifier> = []
+
+    static func markPending(for model: Inkling2Model) {
+        let id = ObjectIdentifier(model)
+        lock.withLock { _ = pendingModels.insert(id) }
+    }
+
+    static func consumeIfPending(for model: Inkling2Model) -> Bool {
+        let id = ObjectIdentifier(model)
+        return lock.withLock { pendingModels.remove(id) != nil }
     }
 }
