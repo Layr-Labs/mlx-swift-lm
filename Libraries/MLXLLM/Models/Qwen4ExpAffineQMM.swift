@@ -115,6 +115,18 @@ public enum Qwen4ExpAffineQMMInvocation: Sendable {
     }
 }
 
+/// The Qwen4 shared expert's `silu(gate) * up` as one compiled kernel (with
+/// `Qwen4ExpFusions`). Diagnostic only: `DARKBLOOM_QWEN4_SHARED_SWIGLU=0`
+/// keeps the two kernels (the same values).
+enum Qwen4ExpSharedSwiGLU {
+    static let flag = "DARKBLOOM_QWEN4_SHARED_SWIGLU"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+}
+
 enum Qwen4ExpAffineQMM: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_AFFINE_QMM"
     static let q8MinTokensEnv = "DARKBLOOM_QWEN4_AFFINE_Q8_MIN_TOKENS"
@@ -252,7 +264,13 @@ enum Qwen4ExpAffineQMM: Sendable {
     }
 
     static func applyMLP(gate: Linear, up: Linear, down: Linear, x: MLXArray) -> MLXArray {
-        let gated = silu(apply(gate, x)) * apply(up, x)
+        // `silu(gate) * up` as one compiled kernel when compiled elementwise
+        // chains are on: silu's own traced ops then the product, each at the
+        // activation dtype (`Qwen35DecodeFusions.siluMultiply`), the same values.
+        let gated =
+            Qwen4ExpFusions.isEnabled && Qwen4ExpSharedSwiGLU.enabled()
+            ? Qwen35DecodeFusions.siluMultiply(apply(gate, x), apply(up, x))
+            : silu(apply(gate, x)) * apply(up, x)
         return apply(down, gated)
     }
 

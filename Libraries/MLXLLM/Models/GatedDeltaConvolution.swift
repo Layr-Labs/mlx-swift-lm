@@ -19,6 +19,18 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// The Qwen4 (`qwen4L2`) Gated DeltaNet takes `GatedDeltaConvolution` for BF16
+/// decode and verify rows (at most 8 steps), as Qwen 3.5 does. Diagnostic
+/// only: `DARKBLOOM_QWEN4_GDN_FUSED_CONV=0` keeps the unfused ops.
+enum Qwen4ExpGDNFusedConvolution {
+    static let flag = "DARKBLOOM_QWEN4_GDN_FUSED_CONV"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+}
+
 enum GatedDeltaConvolution {
     /// Diagnostic only: `DARKBLOOM_GDN_FUSED_CONV=0` keeps the unfused ops.
     static let enabledByEnvironment: Bool =

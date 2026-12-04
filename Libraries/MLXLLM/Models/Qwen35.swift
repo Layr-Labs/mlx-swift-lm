@@ -636,9 +636,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private func fusedConvolution(_ convState: MLXArray, _ qkv: MLXArray) -> (
         convInput: MLXArray, output: MLXArray
     )? {
-        guard qkNormalization == .qwen35RMSScaled, conv1d.bias == nil,
-            !(inProjQKV is HadamardQuantizedLinear)
-        else { return nil }
+        guard conv1d.bias == nil, !(inProjQKV is HadamardQuantizedLinear) else { return nil }
+        switch qkNormalization {
+        case .qwen35RMSScaled:
+            break
+        case .qwen4L2:
+            // BF16 rows only: there `qwen4Keep` is the identity and the
+            // compiled silu is `silu`'s own expression, so the kernel writes
+            // the unfused ops' values (`Qwen4GDNFusedConvolutionTests`).
+            guard Qwen4ExpGDNFusedConvolution.enabled(),
+                convState.dtype == .bfloat16, qkv.dtype == .bfloat16
+            else { return nil }
+        }
         return GatedDeltaConvolution.apply(state: convState, inputs: qkv, weight: conv1d.weight)
     }
 
@@ -646,6 +655,16 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     /// kernel (`GatedDeltaQKNorm`, the same values) for decode-shaped Qwen 3.5
     /// steps; nil elsewhere.
     private func fusedNormalizedQK(_ convOut: MLXArray) -> (MLXArray, MLXArray)? {
+        if qkNormalization == .qwen4L2 {
+            // BF16 decode and verify rows: `Qwen4ExpGDNL2QK` writes
+            // `normalizedQK`'s values (`Qwen4DecodeMoEGDNTests`).
+            guard convOut.ndim == 3, convOut.dim(1) <= 16, convOut.dtype == .bfloat16,
+                let fused = Qwen4ExpGDNL2QK.apply(
+                    convOut: convOut, heads: numKHeads, dim: headKDim,
+                    scale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k)
+            else { return nil }
+            return (fused.q, fused.k)
+        }
         guard qkNormalization == .qwen35RMSScaled, Qwen35DecodeFusions.isEnabledV2,
             convOut.ndim == 3, convOut.dim(1) <= 8
         else { return nil }
@@ -1704,9 +1723,14 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         self.numExperts = args.numExperts
         self.topK = args.numExpertsPerTok
         self.useQwen4AffineQMM = weightedReductionProfile == .qwen4ProductionSwiGLU
-        self.routerFinalizer = qwen35A3BRouterFinalizer(
-            hidden: args.hiddenSize, experts: args.numExperts,
-            topK: args.numExpertsPerTok, normalize: args.normTopkProb)
+        self.routerFinalizer =
+            weightedReductionProfile == .qwen4ProductionSwiGLU
+            ? qwen4ExpRouterFinalizer(
+                hidden: args.hiddenSize, experts: args.numExperts,
+                topK: args.numExpertsPerTok, normalize: args.normTopkProb)
+            : qwen35A3BRouterFinalizer(
+                hidden: args.hiddenSize, experts: args.numExperts,
+                topK: args.numExpertsPerTok, normalize: args.normTopkProb)
 
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
         _switchMLP.wrappedValue = SwitchGLU(

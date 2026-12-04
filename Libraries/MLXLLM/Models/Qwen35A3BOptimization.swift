@@ -576,7 +576,7 @@ typealias Qwen35A3BRouterFinalizer = (MLXArray) -> (
     expertIDs: MLXArray, routeScores: MLXArray
 )
 
-private func qwen35A3BStockRoute(
+func qwen35A3BStockRoute(
     _ probabilities: MLXArray, topK: Int, normalize: Bool
 ) -> (expertIDs: MLXArray, routeScores: MLXArray) {
     let kth = probabilities.dim(-1) - topK

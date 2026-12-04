@@ -1,0 +1,267 @@
+// Copyright © 2026 Eigen Labs.
+//
+// The Qwen 3.5 A3B decode lanes engaged for the native Qwen4 stack at the
+// 35B-A3B geometry: the row-owned E256/K8 router finalizer and the fused
+// Gated DeltaNet convolution step. Each lane must write the unfused path's
+// bytes (ids, order and scores; conv state, recurrent state and output).
+
+import Foundation
+import MLX
+import MLXNN
+import XCTest
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+final class Qwen4DecodeMoEGDNTests: XCTestCase {
+    private func assertBitIdentical(
+        _ got: MLXArray, _ want: MLXArray, _ label: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(got.dtype, want.dtype, "\(label): dtype", file: file, line: line)
+        XCTAssertEqual(got.shape, want.shape, "\(label): shape", file: file, line: line)
+        let a = got.asType(.float32).asArray(Float.self)
+        let b = want.asType(.float32).asArray(Float.self)
+        let mismatches = zip(a, b).lazy.filter { $0.bitPattern != $1.bitPattern }.count
+        XCTAssertEqual(
+            mismatches, 0, "\(label): \(mismatches)/\(a.count) elements differ bitwise",
+            file: file, line: line)
+    }
+
+    // MARK: Row-owned router finalizer
+
+    func testSwitchesParse() {
+        for on in [nil, "", "1", "on", "yes"] as [String?] {
+            let environment = on.map { [Qwen4ExpRowOwnedRouter.flag: $0] } ?? [:]
+            XCTAssertTrue(Qwen4ExpRowOwnedRouter.enabled(environment: environment))
+            let conv = on.map { [Qwen4ExpGDNFusedConvolution.flag: $0] } ?? [:]
+            XCTAssertTrue(Qwen4ExpGDNFusedConvolution.enabled(environment: conv))
+        }
+        for off in ["0", "false", "OFF", " no "] {
+            XCTAssertFalse(Qwen4ExpRowOwnedRouter.enabled(environment: [Qwen4ExpRowOwnedRouter.flag: off]))
+            XCTAssertFalse(
+                Qwen4ExpGDNFusedConvolution.enabled(environment: [Qwen4ExpGDNFusedConvolution.flag: off]))
+        }
+    }
+
+    /// BF16 probability rows with many exact ties (logits on a quarter grid),
+    /// as a [1, S, 256] verify column or a [B, 1, 256] batched decode.
+    private func tiedProbabilities(shape: [Int], seed: UInt64) -> MLXArray {
+        let logits = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            floor(MLXRandom.normal(shape) * 4) / 4
+        }
+        let probabilities = softmax(logits.asType(.bfloat16), axis: -1, precise: true)
+        eval(probabilities)
+        return probabilities
+    }
+
+    func testQwen4RowOwnedFinalizerMatchesStockRouteWithTies() throws {
+        let stock = qwen4ExpRouterFinalizer(
+            hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: false)
+        let rowOwned = qwen4ExpRouterFinalizer(
+            hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: true)
+        var seed: UInt64 = 40
+        for shape in [[1, 1, 256], [1, 2, 256], [1, 6, 256], [1, 16, 256], [4, 1, 256], [16, 256]] {
+            for _ in 0 ..< 4 {
+                seed += 1
+                let probabilities = tiedProbabilities(shape: shape, seed: seed)
+                let (expectedIDs, expectedScores) = stock(probabilities)
+                let (actualIDs, actualScores) = rowOwned(probabilities)
+                eval(expectedIDs, expectedScores, actualIDs, actualScores)
+                XCTAssertEqual(actualIDs.dtype, expectedIDs.dtype, "\(shape)")
+                XCTAssertEqual(actualIDs.shape, expectedIDs.shape, "\(shape)")
+                XCTAssertEqual(
+                    actualIDs.asType(.int32).asArray(Int32.self),
+                    expectedIDs.asType(.int32).asArray(Int32.self), "ids \(shape) seed \(seed)")
+                assertBitIdentical(actualScores, expectedScores, "scores \(shape) seed \(seed)")
+            }
+        }
+    }
+
+    func testQwen4RowOwnedFinalizerKeepsStockOutsideItsLane() throws {
+        let rowOwned = qwen4ExpRouterFinalizer(
+            hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: true)
+        let stock = qwen4ExpRouterFinalizer(
+            hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: false)
+        // Float32 rows and prefill widths (more than 16 rows) keep the stock ops.
+        for probabilities in [
+            tiedProbabilities(shape: [1, 3, 256], seed: 7).asType(.float32),
+            tiedProbabilities(shape: [1, 17, 256], seed: 8),
+        ] {
+            let (expectedIDs, expectedScores) = stock(probabilities)
+            let (actualIDs, actualScores) = rowOwned(probabilities)
+            eval(expectedIDs, expectedScores, actualIDs, actualScores)
+            XCTAssertEqual(
+                actualIDs.asType(.int32).asArray(Int32.self),
+                expectedIDs.asType(.int32).asArray(Int32.self))
+            assertBitIdentical(actualScores, expectedScores, "scores \(probabilities.shape)")
+        }
+    }
+
+    // MARK: Shared expert SwiGLU
+
+    /// `Qwen35DecodeFusions.siluMultiply` (the compiled product the shared
+    /// expert takes) against the two kernels it replaces, over BF16 values
+    /// from tiny to saturating magnitudes, at decode and verify widths.
+    func testSharedExpertCompiledSwiGLUKeepsBytes() throws {
+        XCTAssertTrue(Qwen4ExpSharedSwiGLU.enabled(environment: [:]))
+        XCTAssertFalse(Qwen4ExpSharedSwiGLU.enabled(environment: [Qwen4ExpSharedSwiGLU.flag: "0"]))
+        for (rows, scale) in [(1, 0.01), (1, 1.0), (1, 12.0), (6, 4.0), (16, 40.0)] as [(Int, Float)] {
+            let (gate, up) = withRandomState(MLXRandom.RandomState(seed: UInt64(rows * 97))) {
+                (
+                    (MLXRandom.normal([1, rows, 512]) * scale).asType(.bfloat16),
+                    (MLXRandom.normal([1, rows, 512]) * scale).asType(.bfloat16)
+                )
+            }
+            eval(gate, up)
+            let reference = silu(gate) * up
+            let fused = Qwen35DecodeFusions.siluMultiply(gate, up)
+            eval(reference, fused)
+            assertBitIdentical(fused, reference, "rows=\(rows) scale=\(scale)")
+        }
+    }
+
+    // MARK: Fused Gated DeltaNet convolution
+
+    /// A Qwen4 (`qwen4L2`, sigmoid output gate) Gated DeltaNet with the A3B
+    /// head layout scaled down: 4 value heads, 2 key heads of 128.
+    private func qwen4GDN(seed: UInt64) throws -> Qwen35GatedDeltaNet {
+        let json = """
+            {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 64,
+                "linear_num_value_heads": 4,
+                "linear_num_key_heads": 2,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "vocab_size": 32,
+                "full_attention_interval": 2,
+                "num_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let gdn = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let gdn = Qwen35GatedDeltaNet(config, qkNormalization: .qwen4L2, outputGate: .sigmoid)
+            gdn.update(
+                parameters: ModuleParameters.unflattened(
+                    gdn.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+            return gdn
+        }
+        quantize(model: gdn, groupSize: 64, bits: 8)
+        eval(gdn)
+        return gdn
+    }
+
+    /// The fused L2 q/k normalization against `Qwen4ExpFusions.l2QK` and the
+    /// uncompiled expression, on convolution outputs at the A3B head layout
+    /// (16 key heads of 128 ahead of the value channels), at decode, verify
+    /// and batched widths, from tiny to large magnitudes.
+    func testQwen4FusedL2QKMatchesTheUnfusedNormalization() throws {
+        let heads = 16
+        let dim = 128
+        let scale = MLXArray(pow(Float(dim), -0.5)).asType(.bfloat16)
+        var seed: UInt64 = 300
+        for (batch, steps) in [(1, 1), (1, 2), (1, 6), (1, 16), (4, 1)] {
+            for magnitude in [0.001, 0.3, 3.0, 60.0] as [Float] {
+                seed += 1
+                let conv = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                    (MLXRandom.normal([batch, steps, 2 * heads * dim + 4096]) * magnitude)
+                        .asType(.bfloat16)
+                }
+                eval(conv)
+                guard let fused = Qwen4ExpGDNL2QK.apply(
+                    convOut: conv, heads: heads, dim: dim, scale: scale)
+                else {
+                    throw XCTSkip("Qwen4ExpGDNL2QK is not verified on this GPU family")
+                }
+                let split = MLX.split(conv, indices: [heads * dim, 2 * heads * dim], axis: -1)
+                let q = split[0].reshaped(batch, steps, heads, dim)
+                let k = split[1].reshaped(batch, steps, heads, dim)
+                let compiled = Qwen4ExpFusions.l2QK(q: q, k: k, scale: scale)
+                let qPlain = q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale
+                let kPlain = k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6)
+                eval(fused.q, fused.k, compiled.0, compiled.1, qPlain, kPlain)
+                let label = "B=\(batch) S=\(steps) x\(magnitude)"
+                assertBitIdentical(fused.q, compiled.0, "q vs compiled \(label)")
+                assertBitIdentical(fused.k, compiled.1, "k vs compiled \(label)")
+                assertBitIdentical(fused.q, qPlain, "q vs plain \(label)")
+                assertBitIdentical(fused.k, kPlain, "k vs plain \(label)")
+            }
+        }
+    }
+
+    func testQwen4FusedL2QKKeepsRecurrentBytes() throws {
+        let gdn = try qwen4GDN(seed: 23)
+        for steps in [1, 2, 6] {
+            let (input, states) = withRandomState(MLXRandom.RandomState(seed: UInt64(500 + steps))) {
+                let input = (MLXRandom.normal([1, steps, 256]) * 0.5).asType(.bfloat16)
+                let states = [
+                    CBv2RecurrentLayerState(
+                        conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                            .asType(.bfloat16),
+                        ssm: (MLXRandom.normal(
+                            [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                            .asType(.float32)) as CBv2RecurrentLayerState?
+                ]
+                return (input, states)
+            }
+            eval(input, states[0]!.conv!, states[0]!.ssm!)
+            let reference = Qwen4ExpGDNL2QK.$enabledOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: states)
+            }
+            let fused = Qwen4ExpGDNL2QK.$enabledOverride.withValue(true) {
+                gdn.cbv2Recurrent(input, states: states)
+            }
+            eval(reference.output, fused.output)
+            assertBitIdentical(fused.output, reference.output, "output S=\(steps)")
+            assertBitIdentical(fused.states[0].ssm!, reference.states[0].ssm!, "ssm S=\(steps)")
+        }
+    }
+
+    func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
+        let gdn = try qwen4GDN(seed: 21)
+        for steps in [1, 2, 4, 8] {
+            for batch in [1, 2] {
+                let (input, states) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(100 + steps * 3 + batch))
+                ) {
+                    let input = (MLXRandom.normal([batch, steps, 256]) * 0.5).asType(.bfloat16)
+                    let states = (0 ..< batch).map { _ in
+                        CBv2RecurrentLayerState(
+                            conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                                .asType(.bfloat16),
+                            ssm: (MLXRandom.normal(
+                                [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                                .asType(.float32)) as CBv2RecurrentLayerState?
+                    }
+                    return (input, states)
+                }
+                eval(input)
+                for state in states { eval(state!.conv!, state!.ssm!) }
+                let reference = GatedDeltaConvolution.$enabledOverride.withValue(false) {
+                    gdn.cbv2Recurrent(input, states: states)
+                }
+                let fused = GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                    gdn.cbv2Recurrent(input, states: states)
+                }
+                eval(reference.output, fused.output)
+                let label = "S=\(steps) B=\(batch)"
+                assertBitIdentical(fused.output, reference.output, "output \(label)")
+                for row in 0 ..< batch {
+                    assertBitIdentical(
+                        fused.states[row].conv!, reference.states[row].conv!, "conv \(label)")
+                    assertBitIdentical(
+                        fused.states[row].ssm!, reference.states[row].ssm!, "ssm \(label)")
+                }
+            }
+        }
+    }
+}
