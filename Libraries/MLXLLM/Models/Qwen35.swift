@@ -1799,14 +1799,21 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         if qwen4BatchedDecode {
             gates = qwen4CanonicalBatchedRouterProjection(gate, x)
         } else if qwen4CohortVerify {
-            gates = concatenated(
-                (0 ..< x.dim(0)).map { row in
-                    qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
-                }, axis: 0)
-        } else {
             gates =
-                exactTargetVerify || qwen4RoutesTimewise(x)
-                ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
+                qwen4RowExactRouterProjection(gate, x)
+                ?? concatenated(
+                    (0 ..< x.dim(0)).map { row in
+                        qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
+                    }, axis: 0)
+        } else {
+            if qwen4RoutesTimewise(x), let rows = qwen4RowExactRouterProjection(gate, x) {
+                // One gathered GEMV, every column with its M = 1 bits.
+                gates = rows
+            } else {
+                gates =
+                    exactTargetVerify || qwen4RoutesTimewise(x)
+                    ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
+            }
         }
         gates = MLX.softmax(gates, axis: -1, precise: true)
 

@@ -228,6 +228,41 @@ extension KernelTests {
             Memory.clearCache()
         }
 
+        /// Router rows as one gathered GEMV keep each vector's M = 1
+        /// GEMV bits, at A3B and Flash-Next geometry, for decode rows,
+        /// one-request verify windows and cohort verify windows.
+        @Test func routerRowsAsOneGatheredGEMVKeepTheirOneVectorBits() throws {
+            for (hidden, experts) in [(2048, 256), (2560, 512)] {
+                let gate = Linear(hidden, experts, bias: false)
+                let w = (MLXRandom.normal([experts, hidden], key: MLXRandom.key(UInt64(9850 + experts)))
+                    * 0.02).asType(.bfloat16)
+                gate.update(parameters: ModuleParameters.unflattened([("weight", w)]))
+                eval(gate)
+                for (rows, columns) in [(1, 2), (1, 6), (2, 1), (5, 1), (8, 1), (2, 6), (3, 5), (8, 5), (8, 6)] {
+                    let x = Support.input(
+                        [rows, columns, hidden], seed: UInt64(9860 + rows * 10 + columns))
+                    let projected = try #require(qwen4RowExactRouterProjection(gate, x))
+                    eval(projected)
+                    #expect(projected.shape == [rows, columns, experts])
+                    for row in 0 ..< rows {
+                        for column in 0 ..< columns {
+                            let one = gate(x[row ..< row + 1, column ..< column + 1])
+                            eval(one)
+                            #expect(
+                                Support.bitPatterns(
+                                    projected[row ..< row + 1, column ..< column + 1])
+                                    == Support.bitPatterns(one),
+                                "H=\(hidden) B=\(rows) T=\(columns) row=\(row) col=\(column)")
+                        }
+                    }
+                }
+                Support.withEnvironment([Qwen4ExpRouterWide.flag: "0"]) {
+                    #expect(qwen4RowExactRouterProjection(gate, Support.input([2, 1, hidden], seed: 9870)) == nil)
+                }
+            }
+            Memory.clearCache()
+        }
+
         /// Eight A3B decode rows (64 assignments) inside the multirow sort
         /// scope stay unsorted: each row keeps its one-row bits.
         @Test func eightA3BRowsWithoutSortingKeepTheirOneRowBits() throws {
