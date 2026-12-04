@@ -3,9 +3,9 @@
 // Qwen4 routed MoE gather_qmm (W4G64). Up to 256 assignments of any bank
 // take the exact expert-indexed QMV (decode, MTP verify). Sorted prefill
 // takes the `affine_gather_qmm_gemma4_expert_tiles` microkernel Fusion/
-// mlx-swift compile for E=128/256, plus a JIT descriptor builder at
-// NE=512 (Flash-Next). Assignment counts are T×top-k, which the Gemma
-// classifier rejects. Kill: DARKBLOOM_QWEN4_GATHER_QMM=0.
+// mlx-swift compile for E=128/256, plus a JIT descriptor builder at the
+// qualified bank's NE (512 Flash-Next, 256 A3B). Assignment counts are
+// T×top-k, which the Gemma classifier rejects. Kill: DARKBLOOM_QWEN4_GATHER_QMM=0.
 
 import Foundation
 import MLX
@@ -131,6 +131,8 @@ public enum Qwen4ExpGatherQMMInvocation: Sendable {
 
 enum Qwen4ExpGatherQMM: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_GATHER_QMM"
+    /// Flash-Next's expert count: its tile builder keeps the original name
+    /// and source.
     static let expertCount = 512
     static let minAssignments = 2048
     static let bits = 4
@@ -159,17 +161,19 @@ enum Qwen4ExpGatherQMM: Sendable {
     static func matchesGeometry(assignments: Int, inputDim: Int, outputDim: Int, experts: Int)
         -> Bool
     {
-        guard experts == expertCount else { return false }
         guard assignments >= minAssignments else { return false }
         guard inputDim > 0, outputDim > 0 else { return false }
         guard inputDim % groupSize == 0, inputDim % blockK == 0 else { return false }
         guard outputDim % blockN == 0 else { return false }
-        // Flash-Next fused gate_up [512, 1280, 2560], split gate/up [512, 640, 2560],
-        // down [512, 2560, 640].
-        let fused = inputDim == 2560 && outputDim == 1280
-        let split = inputDim == 2560 && outputDim == 640
-        let down = inputDim == 640 && outputDim == 2560
-        return fused || split || down
+        // Each qualified bank: fused gate_up [E, 2I, H], split gate/up
+        // [E, I, H], down [E, H, I] (Flash-Next 512/2560/640, A3B 256/2048/512).
+        return Qwen4ExpExpertGeometry.qualified.contains { g in
+            guard experts == g.experts else { return false }
+            let fused = inputDim == g.hidden && outputDim == 2 * g.intermediate
+            let split = inputDim == g.hidden && outputDim == g.intermediate
+            let down = inputDim == g.intermediate && outputDim == g.hidden
+            return fused || split || down
+        }
     }
 
     static func tryMatmul(
@@ -227,7 +231,7 @@ enum Qwen4ExpGatherQMM: Sendable {
             Qwen4ExpGatherQMMInvocation.recordMissSorted()
             return nil
         }
-        guard builderKernel != nil, tileKernel != nil else {
+        guard tileKernel != nil else {
             logMiss("kernel header missing")
             return nil
         }
@@ -264,13 +268,15 @@ enum Qwen4ExpGatherQMM: Sendable {
         let x2d = xCompute.ndim == 2 ? xCompute : xCompute.reshaped([assignments, inputDim])
         let idx =
             indices.dtype == .uint32 ? indices.flattened() : indices.asType(.uint32).flattened()
-        let maxTiles = (assignments + blockM - 1) / blockM + expertCount - 1
-        guard let builder = builderKernel, let tiles = tileKernel else { return nil }
+        let maxTiles = (assignments + blockM - 1) / blockM + experts - 1
+        guard let builder = builderKernel(experts: experts), let tiles = tileKernel else {
+            return nil
+        }
 
         let built = builder(
             [idx, MLXArray(Int32(assignments))],
-            grid: (expertCount, 1, 1),
-            threadGroup: (expertCount, 1, 1),
+            grid: (experts, 1, 1),
+            threadGroup: (experts, 1, 1),
             outputShapes: [[maxTiles, 4], [2]],
             outputDTypes: [.uint32, .uint32])
         guard built.count == 2 else { return nil }
@@ -316,16 +322,33 @@ enum Qwen4ExpGatherQMM: Sendable {
     }
 }
 
-private let builderKernel: MLXFast.MLXFastKernel? = {
-    guard qwen4GatherQMMHeader() != nil else { return nil }
-    return MLXFast.metalKernel(
-        name: "qwen4_build_sorted_expert_tiles_e512",
-        inputNames: ["indices", "M"],
-        outputNames: ["descriptors", "count"],
-        source: qwen4GatherBuilderSource,
-        header: "",
-        ensureRowContiguous: true)
-}()
+/// The sorted-tile descriptor builder runs one thread per expert, so the
+/// expert count is a compile-time constant: one kernel per qualified bank.
+/// MLX caches compiled kernels by name, so each count has its own.
+func qwen4GatherBuilderName(experts: Int) -> String {
+    "qwen4_build_sorted_expert_tiles_e\(experts)"
+}
+
+private let qwen4GatherBuilderLock = NSLock()
+nonisolated(unsafe) private var qwen4GatherBuilders: [Int: MLXFast.MLXFastKernel] = [:]
+
+private func builderKernel(experts: Int) -> MLXFast.MLXFastKernel? {
+    guard Qwen4ExpExpertGeometry.isQualifiedBank(experts: experts),
+        qwen4GatherQMMHeader() != nil
+    else { return nil }
+    return qwen4GatherBuilderLock.withLock {
+        if let kernel = qwen4GatherBuilders[experts] { return kernel }
+        let kernel = MLXFast.metalKernel(
+            name: qwen4GatherBuilderName(experts: experts),
+            inputNames: ["indices", "M"],
+            outputNames: ["descriptors", "count"],
+            source: qwen4GatherBuilderSource(experts: experts),
+            header: "",
+            ensureRowContiguous: true)
+        qwen4GatherBuilders[experts] = kernel
+        return kernel
+    }
+}
 
 private let tileKernel: MLXFast.MLXFastKernel? = {
     guard let header = qwen4GatherQMMHeader() else { return nil }
@@ -338,8 +361,11 @@ private let tileKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-private let qwen4GatherBuilderSource = """
-    constexpr uint expert_count = 512;
+/// Builder body for `experts` threads. At 512 experts it is the original
+/// source byte for byte.
+func qwen4GatherBuilderSource(experts: Int) -> String {
+    """
+    constexpr uint expert_count = \(experts);
     constexpr uint BM = 32;
     constexpr uint simdgroup_count = expert_count / 32;
     const int M_i = (int)M;
@@ -431,6 +457,7 @@ private let qwen4GatherBuilderSource = """
       descriptors[slot * 4 + 3] = 0;
     }
     """
+}
 
 private let qwen4GatherTileSource = """
     constexpr int BM = 32;

@@ -51,8 +51,12 @@ final class Qwen4ExpConfigurationTests: XCTestCase {
         XCTAssertFalse(text.cbv2Capabilities.supportsCompactRecurrentMTPReplay)
         XCTAssertFalse(text.cbv2Capabilities.supportsPrefixReuse)
         let recurrent = text.cbv2RecurrentStateSpec()
-        let gdn = recurrent.layers.filter { $0.modelLayerIndex < Qwen4ExpNGramGeometry.pleRecurrentLayerBase }
-        let ple = recurrent.layers.filter { $0.modelLayerIndex >= Qwen4ExpNGramGeometry.pleRecurrentLayerBase }
+        let gdn = recurrent.layers.filter {
+            $0.modelLayerIndex < Qwen4ExpNGramGeometry.pleRecurrentLayerBase
+        }
+        let ple = recurrent.layers.filter {
+            $0.modelLayerIndex >= Qwen4ExpNGramGeometry.pleRecurrentLayerBase
+        }
         XCTAssertEqual(gdn.count, 36)
         XCTAssertEqual(ple.count, 1)
         XCTAssertEqual(ple[0].modelLayerIndex, Qwen4ExpNGramGeometry.recurrentLayerIndex(1))
@@ -104,7 +108,8 @@ final class Qwen4ExpConfigurationTests: XCTestCase {
     func testHostNGramShiftRightResetsAtEOS() {
         let eos = 248_044
         let tokens = [1, 2, eos, 4, 5]
-        XCTAssertEqual(Qwen4ExpNGramIDs.shiftRightIgnoreEOS(tokens: tokens, shift: 0, eos: eos), tokens)
+        XCTAssertEqual(
+            Qwen4ExpNGramIDs.shiftRightIgnoreEOS(tokens: tokens, shift: 0, eos: eos), tokens)
         XCTAssertEqual(
             Qwen4ExpNGramIDs.shiftRightIgnoreEOS(tokens: tokens, shift: 1, eos: eos),
             [eos, 1, 2, eos, 4])
@@ -396,7 +401,7 @@ final class Qwen4ExpConfigurationTests: XCTestCase {
                 tokens: 32, inputDim: 2560, outputDim: 2560, bits: 4, groupSize: 64))
     }
 
-    func testGatherQMMGeometryMatchesFlashNextMoE() {
+    func testGatherQMMGeometryMatchesQualifiedMoE() {
         XCTAssertTrue(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 2560, outputDim: 1280, experts: 512))
@@ -406,9 +411,17 @@ final class Qwen4ExpConfigurationTests: XCTestCase {
         XCTAssertTrue(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 640, outputDim: 2560, experts: 512))
-        XCTAssertFalse(
+        // A3B fused gate_up [256, 1024, 2048] and down [256, 2048, 512].
+        XCTAssertTrue(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 2048, outputDim: 1024, experts: 256))
+        XCTAssertTrue(
+            Qwen4ExpGatherQMM.matchesGeometry(
+                assignments: 81920, inputDim: 512, outputDim: 2048, experts: 256))
+        // A shape of one checkpoint over the other's bank is not served.
+        XCTAssertFalse(
+            Qwen4ExpGatherQMM.matchesGeometry(
+                assignments: 81920, inputDim: 2048, outputDim: 1024, experts: 512))
         XCTAssertFalse(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 1000, inputDim: 2560, outputDim: 1280, experts: 512))

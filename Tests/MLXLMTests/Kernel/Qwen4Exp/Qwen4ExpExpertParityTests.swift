@@ -198,6 +198,39 @@ extension KernelTests {
             }
         }
 
+        /// Prefill at both geometries: 2048 or more sorted assignments take
+        /// the expert-tile kernel for both projections and the fused weighted
+        /// unsort, and nothing falls back to the stock gather. The output is
+        /// within bfloat16 rounding of the stock gather's (kernels off):
+        /// `5e-2 + 2e-2 * |stock|`.
+        @Test func sortedPrefillTakesTheExpertTilesAtBothGeometries() throws {
+            for g in [Qwen4ExpExpertGeometry.a3b, .flashNext] {
+                let glu = try Self.experts(g, seed: UInt64(7900 + g.experts))
+                let tokens = (2048 + g.topK - 1) / g.topK
+                let routed = Self.route(g, width: tokens, seed: UInt64(7950 + g.experts))
+                let before = Qwen4ExpGatherQMMInvocation.snapshot()
+                resetWeightedExpertUnsortStats()
+                let native = Self.reduce(glu, routed.x, routed.indices, routed.weights)
+                eval(native)
+                let unsorts = weightedExpertUnsortStats().effectiveCalls
+                let after = Qwen4ExpGatherQMMInvocation.snapshot()
+                #expect(after.native - before.native == 2, "\(g)")
+                #expect(after.fallback == before.fallback, "\(g)")
+                #expect(after.missGeometry == before.missGeometry, "\(g)")
+                #expect(unsorts == 1, "\(g)")
+                let stock = Support.withEnvironment([Qwen4ExpGatherQMM.envFlag: "0"]) {
+                    let y = Self.reduce(glu, routed.x, routed.indices, routed.weights)
+                    eval(y)
+                    return y
+                }
+                #expect(native.shape == [tokens, g.hidden])
+                #expect(
+                    Support.isClose(native, stock, atol: 5e-2, rtol: 2e-2),
+                    "\(g) max difference \(Support.maxAbsDifference(native, stock))")
+                Memory.clearCache()
+            }
+        }
+
         /// With the Qwen4 expert kernels switched off every projection takes
         /// the stock gather. Stock M=1 gathers run the same `gather_qmv` for
         /// any assignment count below 4 x E, so every verify row keeps its
