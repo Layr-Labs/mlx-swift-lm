@@ -11,7 +11,13 @@
 //       measurement. Stage names match Fusion's log line exactly.
 //   DARKBLOOM_QWEN4_DECODE_COARSE_PROFILE=1
 //       Ordinary lazy path: time graph construction separately from the
-//       final logits eval. Ignored when the fine profile is on.
+//       final logits eval. Ignored when the fine profile is on. Also reports
+//       the building thread's CPU time (`graph_build_cpu`) and the rest of
+//       the build's wall time (`graph_build_blocked`: waits inside the
+//       build, such as host reads of GPU values or MLX's ten-task limit).
+//   DARKBLOOM_QWEN4_DECODE_PROFILE=build
+//       Construction-only stages (no forced eval), each with its wall and
+//       thread CPU time, plus `submit` (the per-layer asyncEval).
 //   DARKBLOOM_QWEN4_DECODE_PROFILE_WARMUP    (default 8)
 //   DARKBLOOM_QWEN4_DECODE_PROFILE_INTERVAL  (default 16)
 //
@@ -47,7 +53,10 @@ enum Qwen4ExpDecodeProfile {
         let width: Int
         let mode: Mode
         var stageNs: [String: UInt64] = [:]
+        var stageCpuNs: [String: UInt64] = [:]
         var modelNs: UInt64 = 0
+        var modelCpuNs: UInt64 = 0
+        let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
 
         init(callIndex: Int, contextTokens: Int, width: Int = 1, mode: Mode) {
             self.callIndex = callIndex
@@ -56,8 +65,9 @@ enum Qwen4ExpDecodeProfile {
             self.mode = mode
         }
 
-        func add(_ stage: String, _ elapsed: UInt64) {
+        func add(_ stage: String, _ elapsed: UInt64, cpu: UInt64 = 0) {
             stageNs[stage, default: 0] += elapsed
+            stageCpuNs[stage, default: 0] += cpu
         }
 
         func milliseconds(_ stage: String) -> Double {
@@ -68,6 +78,7 @@ enum Qwen4ExpDecodeProfile {
     struct CoarseSample {
         let callIndex: Int
         let contextTokens: Int
+        let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
     }
 
     /// `1` = Fusion synchronized stages; `build` = construction-only stages.
@@ -177,6 +188,7 @@ enum Qwen4ExpDecodeProfile {
     /// line reads like `[qwen4-decode-coarse]` with a per-stage breakdown.
     static func endFine(_ sample: Sample, logits: MLXArray, totalStart: UInt64) {
         let built = now()
+        let builtCpu = cpuNow() &- sample.cpuStart
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         eval(logits)
         Stream().synchronize()
@@ -186,7 +198,7 @@ enum Qwen4ExpDecodeProfile {
         lock.unlock()
         logFine(
             sample, totalNs: finished &- totalStart, buildNs: built &- totalStart,
-            evalNs: finished &- built)
+            evalNs: finished &- built, buildCpuNs: builtCpu)
     }
 
     /// Fusion `_profile_stage`: run, force the result, synchronize, attribute.
@@ -195,14 +207,25 @@ enum Qwen4ExpDecodeProfile {
     static func stage(_ name: String, _ body: () -> MLXArray) -> MLXArray {
         guard let sample = current else { return body() }
         let started = now()
+        let startedCpu = cpuNow()
         let result = body()
         if sample.mode == .synchronized {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             eval(result)
             Stream().synchronize()
         }
-        sample.add(name, now() &- started)
+        sample.add(name, now() &- started, cpu: cpuNow() &- startedCpu)
         return result
+    }
+
+    /// Times a side effect (the per-layer submission) in build-only mode.
+    @inline(__always)
+    static func timed(_ name: String, _ body: () -> Void) {
+        guard let sample = current, sample.mode == .buildOnly else { return body() }
+        let started = now()
+        let startedCpu = cpuNow()
+        body()
+        sample.add(name, now() &- started, cpu: cpuNow() &- startedCpu)
     }
 
     @inline(__always)
@@ -211,13 +234,14 @@ enum Qwen4ExpDecodeProfile {
     {
         guard let sample = current else { return body() }
         let started = now()
+        let startedCpu = cpuNow()
         let result = body()
         if sample.mode == .synchronized {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             eval(result.flatMap { [$0.keys, $0.values] })
             Stream().synchronize()
         }
-        sample.add(name, now() &- started)
+        sample.add(name, now() &- started, cpu: cpuNow() &- startedCpu)
         return result
     }
 
@@ -227,18 +251,20 @@ enum Qwen4ExpDecodeProfile {
     {
         guard let sample = current else { return body() }
         let started = now()
+        let startedCpu = cpuNow()
         let result = body()
         if sample.mode == .synchronized {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             eval(result.0, result.1, result.2)
             Stream().synchronize()
         }
-        sample.add(name, now() &- started)
+        sample.add(name, now() &- started, cpu: cpuNow() &- startedCpu)
         return result
     }
 
-    private static func logFine(_ sample: Sample, totalNs: UInt64, buildNs: UInt64, evalNs: UInt64)
-    {
+    private static func logFine(
+        _ sample: Sample, totalNs: UInt64, buildNs: UInt64, evalNs: UInt64, buildCpuNs: UInt64
+    ) {
         let totalMs = Double(totalNs) / 1_000_000
         let modelMs = Double(sample.modelNs) / 1_000_000
         let outerMs = max(0, totalMs - modelMs)
@@ -258,12 +284,20 @@ enum Qwen4ExpDecodeProfile {
                 + "total=\(fmt(totalMs))ms model=\(fmt(modelMs))ms "
                 + "outer+logits=\(fmt(outerMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"
         case .buildOnly:
+            let cpuStages = (stageOrder + ["submit"])
+                .filter { sample.stageCpuNs[$0] != nil }
+                .map { "\($0)=\(fmt(Double(sample.stageCpuNs[$0] ?? 0) / 1_000_000))ms" }
+                .joined(separator: " ")
+            let submit = "submit=\(fmt(sample.milliseconds("submit")))ms"
             line =
                 "[qwen4-decode-build] construction-only call=\(sample.callIndex) "
                 + "context=\(sample.contextTokens) width=\(sample.width) "
                 + "graph_build=\(fmt(Double(buildNs) / 1_000_000))ms "
+                + "graph_build_cpu=\(fmt(Double(buildCpuNs) / 1_000_000))ms "
                 + "final_eval=\(fmt(Double(evalNs) / 1_000_000))ms total=\(fmt(totalMs))ms "
-                + "model_build=\(fmt(modelMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"
+                + "model_build=\(fmt(modelMs))ms \(stages) \(submit) "
+                + "model_other=\(fmt(unaccountedMs))ms "
+                + "cpu: \(cpuStages)"
         }
         let details = ["qsa.kv_read", "qsa.pool", "qsa.attend"]
             .filter { sample.stageNs[$0] != nil }
@@ -296,15 +330,19 @@ enum Qwen4ExpDecodeProfile {
 
     static func endCoarse(_ sample: CoarseSample, logits: MLXArray, buildStart: UInt64) {
         let built = now()
+        let builtCpu = cpuNow() &- sample.cpuStart
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         eval(logits)
         Stream().synchronize()
         let evaluated = now()
         let buildMs = Double(built &- buildStart) / 1_000_000
         let evalMs = Double(evaluated &- built) / 1_000_000
+        let cpuMs = Double(builtCpu) / 1_000_000
         emit(
             "[qwen4-decode-coarse] ordinary lazy path call=\(sample.callIndex) "
                 + "context=\(sample.contextTokens) graph_build=\(fmt(buildMs))ms "
+                + "graph_build_cpu=\(fmt(cpuMs))ms "
+                + "graph_build_blocked=\(fmt(max(0, buildMs - cpuMs)))ms "
                 + "final_eval=\(fmt(evalMs))ms total=\(fmt(buildMs + evalMs))ms")
     }
 
@@ -439,6 +477,10 @@ enum Qwen4ExpDecodeProfile {
 
     @inline(__always)
     static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    /// The calling thread's CPU time (user + system), nanoseconds.
+    @inline(__always)
+    static func cpuNow() -> UInt64 { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) }
 
     private static func fmt(_ ms: Double) -> String { String(format: "%.3f", ms) }
 
