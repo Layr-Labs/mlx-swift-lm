@@ -287,7 +287,7 @@ enum Qwen4ExpHCFused {
         header: tailHeader,
         ensureRowContiguous: true)
 
-    private static let normKernel = MLXFast.metalKernel(
+    static let normKernel = MLXFast.metalKernel(
         name: "qwen4_hc_norm",
         inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
         outputNames: ["hidden", "normed"],
@@ -621,6 +621,23 @@ extension Qwen4ExpHCFused {
 
     static func packFactor(_ bits: Int) -> Int { bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits) }
 
+    /// Row-blocks of per-lane qdot values the split launch stages in
+    /// threadgroup memory (the down traversal's chains in quarters, the
+    /// inject traversal's in eighths), or nil where the blocks do not split
+    /// evenly or would pass 28 KB.
+    static func stagedBlocks(hidden: Int, width: Int, downBits: Int, injectBits: Int) -> Int? {
+        let downBlock = packFactor(downBits) * 2 * 32
+        let injectBlock = packFactor(injectBits) * 32
+        guard width.isMultiple(of: downBlock * 4), width.isMultiple(of: injectBlock * 8),
+            hidden.isMultiple(of: downBlock), hidden.isMultiple(of: injectBlock)
+        else { return nil }
+        let downBlocks = width / downBlock
+        let injectBlocks = width / injectBlock
+        let staged = max(
+            2 * 4 * (downBlocks - downBlocks / 4), 4 * (injectBlocks - injectBlocks / 8))
+        return staged * 32 * 4 <= 28 * 1024 ? staged : nil
+    }
+
     /// `(hidden, normed, combined)` for the up-mix launch, or nil where the
     /// hybrid projection or this split does not apply.
     static func normHybrid(
@@ -639,17 +656,11 @@ extension Qwen4ExpHCFused {
             plan.hidden.isMultiple(of: 256), plan.hidden / 128 <= 32,
             let downBiases = bank.down.biases, let injectBiases = bank.injection.biases
         else { return nil }
-        // Block chains: the down traversal's (two packs a lane) in quarters,
-        // the inject traversal's (one pack a lane) in eighths.
-        let downBlock = packFactor(bank.down.bits) * 2 * 32
-        let injectBlock = packFactor(bank.injection.bits) * 32
-        guard width.isMultiple(of: downBlock * 4), width.isMultiple(of: injectBlock * 8),
-            plan.hidden.isMultiple(of: downBlock), plan.hidden.isMultiple(of: injectBlock)
+        guard
+            let staged = stagedBlocks(
+                hidden: plan.hidden, width: width, downBits: bank.down.bits,
+                injectBits: bank.injection.bits)
         else { return nil }
-        let downBlocks = width / downBlock
-        let injectBlocks = width / injectBlock
-        let staged = max(2 * 4 * (downBlocks - downBlocks / 4), 4 * (injectBlocks - injectBlocks / 8))
-        guard staged * 32 * 4 <= 28 * 1024 else { return nil }
         let tiles = bank.rows / 8
         let outputs = normHybridKernel(rows: bank.rows)(
             [

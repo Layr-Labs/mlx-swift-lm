@@ -157,6 +157,88 @@ extension KernelTests {
             Memory.clearCache()
         }
 
+        /// The split launch's float lane chains, without the final BF16
+        /// rounding that could hide a one-ulp difference: both paths run at
+        /// T = float32 (the projections' scales and biases widened exactly),
+        /// and the down/inject outputs and normed streams must match the
+        /// norm launch + hybrid launch bit for bit. Random inputs, mixed-sign
+        /// effective weights and per-group scales; with and without a pending
+        /// injection; one and three tokens.
+        @Test(arguments: cases)
+        func splitChainsKeepTheFloatChainBits(_ c: Case) throws {
+            let mixer = Self.mixer(c, seed: UInt64(9750 + c.hidden + c.downBits + c.injectBits))
+            let bank = try #require(
+                Qwen4ExpHCHybrid.compatible(
+                    down: mixer.inputMixWeightDown, injection: try #require(mixer.blockInjectWeight)))
+            let width = 4 * c.hidden
+            // Geometries the split launch does not take keep three launches.
+            guard
+                let staged = Qwen4ExpHCFused.stagedBlocks(
+                    hidden: c.hidden, width: width, downBits: c.downBits,
+                    injectBits: c.injectBits)
+            else { return }
+            let f32 = { (a: MLXArray) in a.asType(.float32) }
+            let downS = f32(bank.down.scales)
+            let downB = f32(bank.down.biases!)
+            let injS = f32(bank.injection.scales)
+            let injB = f32(bank.injection.biases!)
+            let eps = MLXArray([mixer.hcNorm.eps])
+            let inverse = MLXArray([Float(1.0 / Double(c.hidden))])
+            let bits = Support.bitPatterns
+            for tokens in [1, 3] {
+                let seed = UInt64(9760 + c.hidden + tokens)
+                let hyper = (Support.input([1, tokens, width], seed: seed) * 3).asType(.float32)
+                let branch = (Support.input([1, tokens, c.hidden], seed: seed + 1) * 2)
+                    .asType(.float32)
+                let inject = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.float32)
+                eval(hyper, branch, inject)
+                for residual in [false, true] {
+                    let label = "\(c) T=\(tokens) residual=\(residual)"
+                    let norm = Qwen4ExpHCFused.normKernel(
+                        [hyper, branch, inject, mixer.hcNorm.weight, eps, inverse],
+                        template: [
+                            ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                            ("H", c.hidden), ("RESIDUAL", residual),
+                        ],
+                        grid: (c.hidden / 4, 4, tokens), threadGroup: (c.hidden / 4, 1, 1),
+                        outputShapes: [[1, tokens, width], [1, tokens, width]],
+                        outputDTypes: [.float32, .float32])
+                    let hybrid = Qwen4ExpHCHybrid.kernel(rows: bank.rows)(
+                        [norm[1], bank.down.weight, downS, downB, bank.injection.weight, injS, injB],
+                        template: [
+                            ("T", MLX.DType.float32), ("DOWN_BITS", c.downBits),
+                            ("INJECT_BITS", c.injectBits), ("K", width),
+                        ],
+                        grid: (32, 2 * (bank.rows / 8 + 1), tokens), threadGroup: (32, 2, 1),
+                        outputShapes: [[1, tokens, bank.rows + 4]], outputDTypes: [.float32])
+                    let split = Qwen4ExpHCFused.normHybridKernel(rows: bank.rows)(
+                        [
+                            hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                            bank.down.weight, downS, downB, bank.injection.weight, injS, injB,
+                        ],
+                        template: [
+                            ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                            ("H", c.hidden), ("RESIDUAL", residual), ("DOWN_BITS", c.downBits),
+                            ("INJECT_BITS", c.injectBits), ("K", width), ("STAGED", staged),
+                        ],
+                        grid: (256, bank.rows / 8 + 1, tokens), threadGroup: (256, 1, 1),
+                        outputShapes: [
+                            residual ? [1, tokens, width] : [1], [1, tokens, width],
+                            [1, tokens, bank.rows + 4],
+                        ],
+                        outputDTypes: [.float32, .float32, .float32])
+                    eval(norm[0], norm[1], hybrid[0], split[0], split[1], split[2])
+                    #expect(bits(split[1]) == bits(norm[1]), "\(label) normed")
+                    #expect(bits(split[2]) == bits(hybrid[0]), "\(label) down/inject chains")
+                    if residual {
+                        #expect(bits(split[0]) == bits(norm[0]), "\(label) hidden")
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
         /// Prefill chunks wider than the compiled trace: the norm and tail
         /// kernels around the canonical projections give the canonical
         /// graph's bits for the plain call, the call with a pending injection
