@@ -63,6 +63,24 @@ final class Qwen4ExpProcessorTests: XCTestCase {
                                 "Explicit caller processing choices remain supported")
     }
 
+    func testImageVisualTokensMatchThePreparedGrid() async throws {
+        let config = try JSONDecoder().decode(Qwen4ExpProcessorConfiguration.self, from: data)
+        let processor = Qwen4ExpProcessor(config, tokenizer: ImageTokenFixture())
+        for (width, height) in [(2240, 1120), (1280, 720), (3000, 2000), (16, 16), (2000, 40)] {
+            let tokens = try processor.imageVisualTokens(height: height, width: width)
+            let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+            let prepared = try await processor.prepare(input: UserInput(prompt: "x", images: [.ciImage(image)]))
+            XCTAssertEqual(tokens, try XCTUnwrap(prepared.image?.frames?.first).product / 4, "\(width)x\(height)")
+        }
+        XCTAssertEqual(try processor.imageVisualTokens(height: 720, width: 1280), 880)
+        XCTAssertEqual(try processor.imageVisualTokens(height: 2000, width: 3000), 5828)
+        XCTAssertEqual(try processor.imageVisualTokens(height: 8000, width: 8000), 16384, "the checkpoint ceiling")
+        XCTAssertEqual(try processor.imageVisualTokens(height: 16, width: 16), 64, "the checkpoint floor")
+        var limited = UserInput.Processing()
+        limited.maxPixels = 1024 * 32 * 32
+        XCTAssertLessThanOrEqual(try processor.imageVisualTokens(height: 2000, width: 3000, processing: limited), 1024)
+    }
+
     func testMalformedSettingsFailClosed() throws {
         for (key, value): (String, Any) in [("image_std", [0.5, 0.0, 0.5]),
             ("image_mean", [0.5]), ("patch_size", 0), ("max_pixels", 100),
