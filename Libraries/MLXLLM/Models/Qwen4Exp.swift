@@ -1556,7 +1556,7 @@ public class Qwen4ExpTextModel:
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.mmapPLE = Qwen4ExpPLEResidency.useMmap
+        self.mmapPLE = Qwen4ExpPLEResidency.useMmap(forModelType: args.modelType)
         self.pleDirectoryLease = mmapPLE ? Qwen4ExpPLEResidency.retainCurrentDirectory() : nil
         do {
             _model.wrappedValue = try Qwen4ExpTextModelInner(args, mmapPLE: mmapPLE)
@@ -1797,6 +1797,16 @@ public enum Qwen4ExpPLEResidency {
     public static let qwen4ExpModelTypes: Set<String> = [
         "qwen4_exp",
         "qwen4_exp_text",
+        "qwen4_moe",
+        "qwen4_moe_text",
+    ]
+
+    /// Checkpoint types whose n-gram table is memory resident unless
+    /// `DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD` turns SSD rows on. Flash-Next
+    /// (`qwen4_exp*`) keeps SSD rows by default.
+    public static let residentByDefaultModelTypes: Set<String> = [
+        "qwen4_moe",
+        "qwen4_moe_text",
     ]
 
     private static let directoryLock = NSLock()
@@ -1837,10 +1847,20 @@ public enum Qwen4ExpPLEResidency {
         modelDirectory
     }
 
-    public static var useMmap: Bool {
+    public static var useMmap: Bool { useMmap(forModelType: nil) }
+
+    /// An explicit `DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD` value wins for every
+    /// type; unset, the checkpoint type's default applies.
+    public static func useMmap(forModelType modelType: String?) -> Bool {
         let raw = ProcessInfo.processInfo.environment[mmapFlag]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
+            return false
+        }
+        if raw == "1" || raw == "true" || raw == "yes" || raw == "on" {
+            return true
+        }
+        if let modelType, residentByDefaultModelTypes.contains(modelType) {
             return false
         }
         return true
@@ -1857,7 +1877,7 @@ public enum Qwen4ExpPLEResidency {
     public static func acquireLoadLease(
         directory: URL, modelType: String?
     ) throws -> Qwen4ExpPLEDirectoryLease? {
-        guard useMmap, isQwen4ExpModelType(modelType) else { return nil }
+        guard useMmap(forModelType: modelType), isQwen4ExpModelType(modelType) else { return nil }
         guard adopt(directory: directory) else {
             throw Qwen4ExpPLEResidencyError.conflictingActiveModel
         }

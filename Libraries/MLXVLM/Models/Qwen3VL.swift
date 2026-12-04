@@ -429,7 +429,10 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
                 default: return .fast
                 }
             }
-            guard modelType == "qwen3_vl_moe" || modelType == "qwen4_exp" else { return .fast }
+            guard
+                modelType == "qwen3_vl_moe" || modelType == "qwen4_exp"
+                    || modelType == "qwen4_moe_vision"
+            else { return .fast }
             precondition(
                 hiddenAct == "gelu_pytorch_tanh",
                 "Qwen3-VL MoE and Qwen4 vision blocks require gelu_pytorch_tanh")
