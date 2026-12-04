@@ -806,31 +806,13 @@ public enum CBv2SmallProjection {
     /// Two codes per bit operation in the weight decode, with the exact
     /// factor 256 moved into the scale.
     nonisolated(unsafe) static var vectorDecode = false
-    /// `CBV2_FP8_DV=1` enables vectorized two-code E4M3 decode on low-acceptance verify rows.
-    private static let vectorDecodeEnv: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FP8_DV"] == "1"
-    /// `CBV2_FP8_BL_DV=0` disables branchless half2+float2 direct-to-inter decode on strict-low verify rows.
-    public static let branchlessDVEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FP8_BL_DV"] != "0"
-    /// `CBV2_FP8_OPROJ_COOP=0` disables 4 KB double-buffered cooperative s_av on non-SPLIT (o_proj) strict-low verify rows.
-    public static let coopOProjEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FP8_OPROJ_COOP"] != "0"
-    /// `CBV2_DENSE_COOP=0` disables 4 KB double-buffered cooperative s_av on non-SPLIT dense BF16 (q/gate) strict-low verify rows.
-    public static let coopDenseEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DENSE_COOP"] != "0"
-    /// `CBV2_FP8_TM4=0` disables single-body TM=4 RG=1 pure-SPLIT FP8 verify kernels on strict-C3 low-acceptance rows >= 5.
-    public static let fp8TM4Enabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FP8_TM4"] != "0"
-
-    /// `CBV2_FP8_RG`: row-groups per threadgroup for pure-SPLIT FP8/dense verify tiles at rows >= 5 (1, 2, or 4; default 4).
-    public static let fp8RowGroups: Int = {
-        let raw = ProcessInfo.processInfo.environment["CBV2_FP8_RG"].flatMap(Int.init) ?? 4
-        return (raw == 1 || raw == 2 || raw == 4) ? raw : 4
-    }()
-
-    /// `CBV2_FP8_O_PF`: prefetch depth override for non-SPLIT (`BN = 1`, e.g. `o_proj`) tiles on low-acceptance verify rows.
-    private static let oPrefetchEnv: Int? =
-        ProcessInfo.processInfo.environment["CBV2_FP8_O_PF"].flatMap(Int.init)
+    private static let vectorDecodeEnv = false
+    public static let branchlessDVEnabled = true
+    public static let coopOProjEnabled = true
+    public static let coopDenseEnabled = true
+    public static let fp8TM4Enabled = true
+    public static let fp8RowGroups = 4
+    private static let oPrefetchEnv: Int? = nil
 
     /// Weight words loaded ahead, in iterations: none for K-split tiles
     /// (deeper measured slower: registers), 4 (up to 4 rows) or 2 for the
@@ -843,9 +825,7 @@ public enum CBv2SmallProjection {
 
     /// Activation rows outermost in the inner loop (same chains).
     nonisolated(unsafe) public static var rowsOuter = false
-    /// `CBV2_FP8_ROWS_OUTER`: `0` = off, `1` = on for `rows >= 5` (default), `2` = always on.
-    public static let fp8RowsOuterMode: Int =
-        ProcessInfo.processInfo.environment["CBV2_FP8_ROWS_OUTER"].flatMap(Int.init) ?? 1
+    public static let fp8RowsOuterMode = 1
 
     /// Benchmarks only: weight words loaded ahead, in iterations (1: none).
     nonisolated(unsafe) public static var prefetchOverride: Int?
@@ -897,6 +877,24 @@ public enum CBv2SmallProjection {
     }
 
     private static let fastLock = OSAllocatedUnfairLock(initialState: FastFP8CacheBox())
+
+    /// Evicts cached projection plans, shared cast parameters, and branchless-safe
+    /// entries referencing any layer in `layerIDs`.
+    public static func evict(layerIDs: Set<ObjectIdentifier>) {
+        guard !layerIDs.isEmpty else { return }
+        fastLock.withLockUnchecked { box in
+            box.fp8 = box.fp8.filter {
+                !layerIDs.contains($0.key.id0) && !layerIDs.contains($0.key.idLast)
+            }
+            box.dense = box.dense.filter {
+                !layerIDs.contains($0.key.id0) && !layerIDs.contains($0.key.idLast)
+            }
+            box.sharedCast = box.sharedCast.filter {
+                !layerIDs.contains($0.key.id0) && !layerIDs.contains($0.key.idLast)
+            }
+            box.branchlessSafe.subtract(layerIDs)
+        }
+    }
 
     /// Batch-verifies once at boot that each FP8 layer's weight matrix has zero
     /// E4M3 NaN bytes (`0x7F`/`0xFF`) and a finite normal `outputScale` that

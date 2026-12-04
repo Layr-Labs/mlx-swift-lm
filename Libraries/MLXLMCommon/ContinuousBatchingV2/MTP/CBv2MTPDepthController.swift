@@ -619,12 +619,9 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
     private static let regimeAlpha = 0.15
     static let lowAcceptanceRegimeThreshold = 0.75
     static let lowAcceptanceExitThreshold = 0.85
-    static let fastRegimeEntry: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FAST_REGIME"] != "0"
-    static let fastRegimeEntryV2: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FAST_REGIME_V2"] != "0"
-    static let regimeHysteresisEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_REGIME_HYST"] != "0"
+    static let fastRegimeEntry = true
+    static let fastRegimeEntryV2 = true
+    static let regimeHysteresisEnabled = true
 
     var inLowAcceptanceRegime: Bool {
         if Self.regimeHysteresisEnabled && enteredLowAcceptanceRegime {
@@ -633,27 +630,12 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
         return roundAcceptanceFraction < Self.lowAcceptanceRegimeThreshold
     }
 
-    static let deepLowAcceptanceMinRounds: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_MIN_ROUNDS"].flatMap(Int.init) ?? 3
-    }()
-    static let deepLowAcceptanceThreshold: Double = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_THRESHOLD"].flatMap(Double.init) ?? 0.55
-    }()
-    static let deepLowEarlyCommittedMinRounds: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_EARLY_MIN_ROUNDS"].flatMap(Int.init) ?? 3
-    }()
-    static let deepLowEarlyCommittedHundredths: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_EARLY_COMMITTED"].flatMap(Int.init)
-            ?? 305
-    }()
-    static let deepLowCommittedMinRounds: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_COMMITTED_MIN_ROUNDS"].flatMap(Int.init)
-            ?? 6
-    }()
-    static let deepLowCommittedHundredths: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DEEP_LOW_COMMITTED_THRESHOLD"].flatMap(Int.init)
-            ?? 390
-    }()
+    static let deepLowAcceptanceMinRounds = 3
+    static let deepLowAcceptanceThreshold = 0.55
+    static let deepLowEarlyCommittedMinRounds = 3
+    static let deepLowEarlyCommittedHundredths = 305
+    static let deepLowCommittedMinRounds = 6
+    static let deepLowCommittedHundredths = 390
 
     /// Stricter low-acceptance gate for deep-low drafter & XNOR Stage-1 screening.
     var isDeepLowAcceptanceRegime: Bool {
@@ -1000,14 +982,7 @@ enum CBv2MTPMarginalDepthPolicy {
     /// never reopen the window. Emitted tokens are the target's own either
     /// way; only the number of verify rows changes.
     static let fixedWindowFlatPrior = 0.9
-    static let fixedWindowHeadStepCostRatio: Double = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_HEAD_STEP_COST"],
-            let v = Double(raw), v.isFinite, v >= 0.0, v <= 0.5
-        {
-            return v
-        }
-        return 0.065
-    }()
+    static let fixedWindowHeadStepCostRatio = 0.065
 
     static func fixedWindowDepth(
         offeredDepth: Int,

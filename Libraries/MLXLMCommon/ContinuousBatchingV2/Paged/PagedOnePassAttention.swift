@@ -23,37 +23,20 @@ public enum PagedOnePassAttention {
     }
     static var isEnabled: Bool { enabledOverrideForTesting ?? enabled }
     /// Each state issues the K/V loads of 4 tokens before using them (same bits).
-    /// `MUSE_PAGED_ONEPASS_BLOCK=0` restores the per-token loop.
-    static let block = environment["MUSE_PAGED_ONEPASS_BLOCK"] == "0" ? 1 : 4
-    /// The direct-slab decode entry (microbenchmarks, probes) takes the
-    /// one-pass kernel only on request.
-    static let slabEnabled = environment["MUSE_PAGED_ONEPASS_SLAB"] == "1"
+    static let block = 4
+    /// Direct-slab decode stays two-pass unless opted in for microbenchmarks.
+    static let slabEnabled = false
     /// Partitions one threadgroup can hold (contexts up to `4 * PTOK`).
-    static let maxPartitions: Int = {
-        if let raw = environment["MUSE_PAGED_ONEPASS_MAXPART"], let value = Int(raw),
-            (1 ... 8).contains(value)
-        {
-            return value
-        }
-        return 4
-    }()
-    /// Match compiled MAXPART to `plan.maxPartitions` (`1...maxPartitions`) when `CBV2_ONEPASS_DYN_PART != "0"`.
-    static let dynamicMaxPartitions: Bool =
-        environment["CBV2_ONEPASS_DYN_PART"] != "0"
-    private static let requestedHeads: Int = {
-        if let raw = environment["MUSE_PAGED_ONEPASS_HPT"], let value = Int(raw), value >= 1 {
-            return value
-        }
-        // Two heads share each K/V row load: at 8 rows the one-head form is
-        // throughput-bound (measured 43 vs 31 us per layer), at 1 row equal.
-        return 2
-    }()
-    /// `MUSE_PAGED_ONEPASS_CHECK=1` or `CBV2_ONEPASS_CHECK=1`: every one-pass dispatch also runs the
+    static let maxPartitions = 4
+    /// Match compiled MAXPART to `plan.maxPartitions` (`1...maxPartitions`).
+    static let dynamicMaxPartitions = true
+    /// Two heads share each K/V row load: at 8 rows the one-head form is
+    /// throughput-bound (measured 43 vs 31 us per layer), at 1 row equal.
+    private static let requestedHeads = 2
+    /// `MUSE_PAGED_ONEPASS_CHECK=1`: every one-pass dispatch also runs the
     /// two-pass kernels and compares raw bits (slow; a self-test, not a mode).
-    static let checks =
-        environment["MUSE_PAGED_ONEPASS_CHECK"] == "1"
-        || environment["CBV2_ONEPASS_CHECK"] == "1"
-    private static let logs = environment["MUSE_PAGED_ONEPASS_LOG"] == "1"
+    static let checks = environment["MUSE_PAGED_ONEPASS_CHECK"] == "1"
+    private static let logs = false
     /// Set by the load-time probe in `warm` when a one-pass pipeline cannot
     /// hold the kernel's threadgroup directly. MLX would then re-resolve a
     /// constrained pipeline on every dispatch (host string work per layer);
@@ -62,20 +45,39 @@ public enum PagedOnePassAttention {
     /// Set by `warm` when the `DYN_TREE = true` one-pass variant fails the threadgroup probe;
     /// leaves `DYN_TREE = false` unaffected and falls back to two-pass only for dynamic-tree rounds.
     nonisolated(unsafe) static var dynTreeProbeFailed = false
-    /// `CBV2_ONEPASS_APPEND=0`: linear rectangular verify keeps the separate K/V
-    /// scatter instead of the write-owning one-pass variant (same bytes either way).
-    static let appendEnabled = environment["CBV2_ONEPASS_APPEND"] != "0"
-    /// `CBV2_ONEPASS_OUTGATE=0`: keep separate BF16 `output * sigmoid(gate)` launch.
-    public static let outputGateEnabled = environment["CBV2_ONEPASS_OUTGATE"] != "0"
+    static let appendEnabled = true
+    public static let outputGateEnabled = true
     /// True once `warm` qualified at least one write-owning variant.
     static var appendWarmed: Bool { appendEnabled && lock.withLock { !appendVariants.isEmpty } }
-    /// `MUSE_PAGED_ONEPASS_PROBE_FAIL=1`: the probe asks for a threadgroup no
-    /// pipeline holds, to exercise the two-pass fallback (a self-test).
-    private static let forceProbeFailure = environment["MUSE_PAGED_ONEPASS_PROBE_FAIL"] == "1"
+    private static let forceProbeFailure = false
     private static let lock = NSLock()
+    private struct WarmedConfig: Hashable {
+        let dtype: DType
+        let queryHeads: Int
+        let kvHeads: Int
+        let headDim: Int
+        let pageSize: Int
+        let softcap: Bool
+    }
+    nonisolated(unsafe) private static var warmedConfigs: Set<WarmedConfig> = []
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var appendVariants: Set<AppendKey> = []
     nonisolated(unsafe) private static var outGateVariants: Set<OutGateKey> = []
+
+    /// Returns `true` only for attention geometries that explicitly qualified
+    /// via `warm(...)` (Muse Glimmer) or when overridden in unit tests, so
+    /// unrelated models cannot enter the one-pass path unprobed.
+    static func isQualified(
+        dtype: DType, queryHeads: Int, kvHeads: Int, headDim: Int, pageSize: Int, softcap: Bool
+    ) -> Bool {
+        lock.withLock {
+            if _enabledOverrideForTesting == true { return true }
+            return warmedConfigs.contains(
+                WarmedConfig(
+                    dtype: dtype, queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
+                    pageSize: pageSize, softcap: softcap))
+        }
+    }
     nonisolated(unsafe) private static var checked = 0
     nonisolated(unsafe) private static var differing = 0
     nonisolated(unsafe) private static var appendedChecks = 0
@@ -245,6 +247,12 @@ public enum PagedOnePassAttention {
                     }
                 }
             }
+        }
+        lock.withLock {
+            _ = warmedConfigs.insert(
+                WarmedConfig(
+                    dtype: dtype, queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
+                    pageSize: pageSize, softcap: softcap))
         }
     }
 

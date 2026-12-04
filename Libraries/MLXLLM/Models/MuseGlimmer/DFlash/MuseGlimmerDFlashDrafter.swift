@@ -113,21 +113,22 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
     public let settings: Settings
     /// `[1, hiddenSize]`, the target's raw embedding of the mask token.
     private let maskEmbedding: MLXArray
-    /// Low-acceptance rounds' MLP: 3-bit group-32 copies of each layer's pinned 5-bit
-    /// gate/up (concatenated into `gateUp` when `fusedProjEnabled`) and down
-    /// (`CBV2_DRAFTER_LOW_MLP_BITS`, 5 disables). Empty when disabled or when a
-    /// projection is not the pinned affine form.
+    /// Low-acceptance rounds' MLP: opt-in lower-bit group-32 copies of each
+    /// layer's pinned 5-bit gate/up (concatenated into `gateUp` when
+    /// `fusedProjEnabled`) and down (`CBV2_DRAFTER_LOW_MLP_BITS=2..4` enables).
+    /// Empty by default to avoid duplicating drafter MLP weights in memory.
     private let lowMLP:
         [(
             gate: QuantizedLinear?, up: QuantizedLinear?, gateUp: QuantizedLinear?,
             down: QuantizedLinear
         )]
-    /// Load-time concatenated 4-bit drafter projections (bit-identical to separate
+    /// Load-time concatenated drafter projections (bit-identical to separate
     /// calls; gated on low-acceptance rounds to keep high-acceptance Pair 1 untouched).
-    private static let fusedProjEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DRAFTER_FUSED_PROJ"] != "0"
+    private static let fusedProjEnabled = true
+    /// Opt-in shadow NVFP4 drafter copy (`CBV2_DRAFTER_NVFP4=1` enables; off by
+    /// default to avoid duplicating drafter weights in memory).
     private static let nvfp4DrafterEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DRAFTER_NVFP4"] != "0"
+        ProcessInfo.processInfo.environment["CBV2_DRAFTER_NVFP4"] == "1"
 
     private struct NVFP4DrafterState {
         let fc: QuantizedLinear
@@ -253,6 +254,9 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
         self.dynTreeParams = dtParams
         contextKeyEpilogue = ContextKeyEpilogue(model)
         try MLX.withError { errors in
+            if let textTarget = target as? MuseGlimmerTextModel {
+                textTarget.warmVerifyFastPaths()
+            }
             var warm = [maskEmbedding]
             if let textTarget = target as? MuseGlimmerTextModel,
                 model.activationDType == .bfloat16
@@ -399,7 +403,9 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                             }
                             let dummyHeadIn = MLXArray.zeros(
                                 [rows, c.hiddenSize], dtype: model.activationDType)
-                            warm.append(draftHeadProduct(dummyHeadIn, readout: false))
+                            // Evaluate each draft-head width immediately so `[rows, vocab]`
+                            // warmup buffers do not accumulate simultaneously.
+                            eval(draftHeadProduct(dummyHeadIn, readout: false))
                         }
                     }
                     warm.append(
@@ -414,7 +420,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                     // a timed decode window.
                     let dummyEmb = model.blockEmbeddings(anchor: maskEmbedding, mask: maskEmbedding)
                     let devPos = MLXArray(Int32(512))
-                    for ctxLen in [520, 528] {
+                    for ctxLen in [520, 528] where ctxLen <= c.slidingWindow {
                         let ck = MLXArray.zeros(
                             [c.hiddenLayers, c.kvHeads, ctxLen, c.headDimensions],
                             dtype: model.activationDType)
@@ -503,7 +509,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                         // Warm strided-ring SDPA on deep-low NVFP4 path for both 32-aligned and unaligned ctxLen,
                         // covering BOTH unmasked and Boolean-masked contiguous-Q (`boolmask_qnt`) used by live
                         // `speculateOutcomeBlock` so no SDPA Metal PSO compiles during timed decode.
-                        for ctxLen in [520, 528] {
+                        for ctxLen in [520, 528] where ctxLen <= c.slidingWindow {
                             let tmpCtx = FastInPlaceContext(
                                 configuration: c, dtype: .bfloat16, inPlaceRing: true)
                             tmpCtx.append(
@@ -534,6 +540,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             eval(warm)
             try errors.check()
         }
+        Memory.clearCache()
     }
 
     // MARK: Engine policy
@@ -569,8 +576,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
 
     // MARK: Request state
 
-    private static let inPlaceRingEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DFLASH_INPLACE_RING"] != "0"
+    private static let inPlaceRingEnabled = true
 
     /// Request-owned zero-copy in-place DFlash ring context (eliminates ~84 MB/round
     /// failed-donation `SliceUpdate` copies while keeping exact `[L, H, W, D]` storage
@@ -584,8 +590,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
         let dtype: DType
         let inPlaceRing: Bool
 
-        private static let ospecZeroCopyEnabled: Bool =
-            ProcessInfo.processInfo.environment["CBV2_OSPEC_ZEROCOPY"] != "0"
+        private static let ospecZeroCopyEnabled = true
 
         private var keys: MLXArray?
         private var values: MLXArray?
@@ -1531,8 +1536,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             """,
         ensureRowContiguous: true)
 
-    private static let zeroCopyBlockTailEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DFLASH_ZEROCOPY_BLK"] != "0"
+    private static let zeroCopyBlockTailEnabled = true
 
     private static let blockQEpilogueKernel = MLXFast.metalKernel(
         name: "dflash_block_q_epilogue",
@@ -2497,10 +2501,12 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             down: QuantizedLinear
         )]
     {
-        let bits =
-            ProcessInfo.processInfo.environment["CBV2_DRAFTER_LOW_MLP_BITS"]
-            .flatMap { Int($0) }.map { min(max($0, 2), 5) } ?? 3
-        guard bits < 5 else { return [] }
+        guard
+            let rawBits = ProcessInfo.processInfo.environment["CBV2_DRAFTER_LOW_MLP_BITS"]
+                .flatMap({ Int($0) }),
+            rawBits >= 2, rawBits < 5
+        else { return [] }
+        let bits = rawBits
         func low(_ linear: Linear) -> QuantizedLinear? {
             guard let ql = linear as? QuantizedLinear, ql.mode == .affine, ql.bits > bits else {
                 return nil
@@ -2555,10 +2561,11 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
         return copies
     }
 
-    /// `DARKBLOOM_DFLASH_REQUANT_4BIT=0` disables in-memory 8-bit → 4-bit
-    /// affine requantization of the drafter's linear layers on load.
+    /// `DARKBLOOM_DFLASH_REQUANT_4BIT=1` enables in-memory 8-bit → 4-bit
+    /// affine requantization of the drafter's linear layers on load (off by
+    /// default to preserve 8-bit drafter acceptance rate).
     public static let requantize8BitEnabled: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_DFLASH_REQUANT_4BIT"] != "0"
+        ProcessInfo.processInfo.environment["DARKBLOOM_DFLASH_REQUANT_4BIT"] == "1"
 
     private static let requantLock = NSLock()
     nonisolated(unsafe) private static var requantizedModels = Set<ObjectIdentifier>()
@@ -2573,7 +2580,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
     /// `self_attn.{q,k,v,o}_proj`, ~597 MB) in memory on load to 4-bit
     /// `groupSize: 32` (~335 MB), leaving the 5-bit MLP weights untouched.
     /// Permitted because the drafter only proposes tokens; the target verifies
-    /// every emitted token. Set `DARKBLOOM_DFLASH_REQUANT_4BIT=0` to disable.
+    /// every emitted token. Opt-in via `DARKBLOOM_DFLASH_REQUANT_4BIT=1`.
     private static func requantize8BitLayers(_ model: MuseGlimmerDFlashDraftModel) {
         guard requantize8BitEnabled else { return }
         let key = ObjectIdentifier(model)
@@ -2724,8 +2731,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             postAttnNormWeightScaled: postAttnNormW)
     }
 
-    private static let drafterLayer4NAX: Bool =
-        ProcessInfo.processInfo.environment["CBV2_DRAFTER_L4_NAX"] == "1"
+    private static let drafterLayer4NAX = false
 
     /// One block forward returning only the `draftCount` active draft rows
     /// (`1 ..< 1 + draftCount`). Layers `0 ..< last` run on all `blockSize`
@@ -4392,11 +4398,12 @@ extension MuseGlimmerDFlashDrafter {
     ///   1,024 candidates per row directly into `(p_val, p_idx, p_sum)` for
     ///   `fastDynamicTreeStage2`, eliminating the `[R, V]` BF16 logit tensor and
     ///   cutting draft head traffic from ~762 MB/rd to ~208 MB/rd.
-    /// Target weights are strictly read-only; used only on low-acceptance dynamic
-    /// tree rounds (`CBV2_DRAFTER_XNOR_HEAD=0` disables).
+    /// Target weights are strictly read-only; opt-in for low-acceptance dynamic
+    /// tree rounds (`CBV2_DRAFTER_XNOR_HEAD=1` enables; off by default to avoid
+    /// allocating an extra 1-bit head index in memory).
     private final class CompressedDraftHead: @unchecked Sendable {
         private static let enabled: Bool =
-            ProcessInfo.processInfo.environment["CBV2_DRAFTER_XNOR_HEAD"] != "0"
+            ProcessInfo.processInfo.environment["CBV2_DRAFTER_XNOR_HEAD"] == "1"
 
         private static let header = """
             inline half dflash_xnor_e4m3(uint bits) {

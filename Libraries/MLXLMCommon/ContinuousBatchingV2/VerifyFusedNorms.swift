@@ -587,10 +587,8 @@ public enum VerifyFusedNorms {
 
     // MARK: - Fused Elementwise + FP8 Cast (0-ULP for FP8 o_proj & mlp.down)
 
-    public static let fusedElementwiseFP8Enabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FUSED_ELEM_FP8"] != "0"
-    public static let fusedSiluProdEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FUSED_SILU_PROD"] != "0"
+    public static let fusedElementwiseFP8Enabled = true
+    public static let fusedSiluProdEnabled = true
 
     private static let siluProdKernel = MLXFast.metalKernel(
         name: "verify_fused_silu_prod",
@@ -799,9 +797,7 @@ public enum VerifyFusedQK {
         enabledOverrideForTesting ?? enabled
     }
 
-    /// `CBV2_FUSED_QK_WRITE=0` disables fused K/V paged-segment writing in `VerifyFusedQK`.
-    public static let fusedWriteEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_FUSED_QK_WRITE"] != "0"
+    public static var fusedWriteEnabled: Bool { isEnabled }
 
     static let source = """
         uint lane = thread_position_in_threadgroup.x;
@@ -863,9 +859,14 @@ public enum VerifyFusedQK {
             float sintheta = metal::fast::sin(theta);
             float x1 = low ? v[i] : other;
             float x2 = low ? other : v[i];
-            float rx1 = x1 * costheta - x2 * sintheta;
-            float rx2 = x1 * sintheta + x2 * costheta;
-            dst[i] = static_cast<bfloat16_t>(low ? rx1 : rx2);
+            // Match MLX `rope.metal` FMA contraction order on both halves:
+            // without explicit `fma`, LLVM folds `low ? rx1 : rx2` into
+            // `v[i] * cos +/- other * sin`, flipping the FMA operand on the
+            // upper half (`low == false`) and introducing 1-ULP BF16 diffs.
+            float res = low
+                ? metal::fma(x1, costheta, -(x2 * sintheta))
+                : metal::fma(x2, costheta, x1 * sintheta);
+            dst[i] = static_cast<bfloat16_t>(res);
           }
         } else {
           for (int i = 0; i < 4; i++) {
@@ -935,9 +936,10 @@ public enum VerifyFusedQK {
             float sintheta = metal::fast::sin(theta);
             float x1 = low ? v[i] : other;
             float x2 = low ? other : v[i];
-            float rx1 = x1 * costheta - x2 * sintheta;
-            float rx2 = x1 * sintheta + x2 * costheta;
-            out4[i] = static_cast<bfloat16_t>(low ? rx1 : rx2);
+            float res = low
+                ? metal::fma(x1, costheta, -(x2 * sintheta))
+                : metal::fma(x2, costheta, x1 * sintheta);
+            out4[i] = static_cast<bfloat16_t>(res);
           }
         } else {
           #pragma unroll

@@ -149,9 +149,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     /// One immutable metadata plan; never owns segment storage or a write fence.
     let segmentDispatchCache = PagedSegmentDispatchCache()
-    /// Merge scratch of `attendColumnsAsDecodeRows`, reused across verify
-    /// rounds (one call per layer per round; see `PagedSegmentMergeScratch`).
-    let columnsAsRowsScratch = PagedSegmentMergeScratch()
     /// Test hook: segmented decode as it ran before decode-metadata reuse —
     /// a fresh dispatch plan, zero-filled merge scratch and a private seqinfo
     /// upload on every call. It is the exactness reference; output and KV
@@ -186,6 +183,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     package var mtpBatchesRectangularColumnsAsRows = false
     /// Rounds attended as decode rows (test hook).
     public private(set) var mtpColumnsAsRowsCalls = 0
+    /// Dynamic-tree verify attention calls executed on this layer cache (test hook).
+    internal private(set) var mtpDynamicTreeAttentionCallsForTesting = 0
     /// Diagnosis (`DARKBLOOM_PAGED_ENGINE_TRACE=1`): segment dispatch plan
     /// hits/rebuilds and host nanoseconds, nil when tracing is off.
     public static let engineTrace =
@@ -1363,9 +1362,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
             zeroFilledScratch: true,
             seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo,
-            mergeScratch: segmentDecodeReference ? nil : columnsAsRowsScratch,
             treeMeta: dynTreeMeta,
-            outputGate: outputGate, fp8Cast: fp8Cast)
+            outputGate: outputGate, fp8Cast: fp8Cast,
+            allowOnePass: kind.sharesKVWithLayer == nil)
         mtpColumnsAsRowsCalls += 1
         advancePositionOffsets(by: l)
         let output = res.out.reshaped(b, l, qh, d)
@@ -1398,6 +1397,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 && l == CBv2DraftRegime.activeDynamicTreeK + 1)
             ? CBv2DraftRegime.activeDynamicTreeMeta : nil
         if dynTreeMeta != nil {
+            mtpDynamicTreeAttentionCallsForTesting += 1
             let row = rows[0]
             let treeBase = row.absoluteOffset - l
             let win = row.windowSize ?? 0
@@ -1506,9 +1506,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
             zeroFilledScratch: true,
             seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo,
-            mergeScratch: segmentDecodeReference ? nil : columnsAsRowsScratch,
             treeMeta: dynTreeMeta,
-            pending: canAppend ? (keys.squeezed(axis: 0), values.squeezed(axis: 0)) : nil)
+            pending: canAppend ? (keys.squeezed(axis: 0), values.squeezed(axis: 0)) : nil,
+            allowOnePass: kind.sharesKVWithLayer == nil)
         mtpColumnsAsRowsCalls += 1
         let output = result.reshaped(b, l, qh, d).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)

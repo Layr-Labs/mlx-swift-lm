@@ -383,6 +383,7 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
         let key = ObjectIdentifier(self)
         CBv2ParameterResidency.release(key: key)
         Self.releaseWarmTracking(for: key)
+        releaseVerifyCaches()
     }
 
     /// The published drafter's five layers when the model is deep enough.

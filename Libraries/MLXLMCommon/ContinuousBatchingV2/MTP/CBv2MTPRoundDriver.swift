@@ -1891,167 +1891,52 @@ public enum CBv2DraftRegime {
         get { current?.activeDynamicTreeMeta }
         set { current?.activeDynamicTreeMeta = newValue }
     }
-    /// `CBV2_TREE_LOW=0` disables tree verification on low-acceptance rounds.
-    public static let verifyTreeMode: Int = {
+    private static let treeOverrideLock = NSLock()
+    nonisolated(unsafe) private static var _verifyTreeModeOverrideForTesting: Int? = nil
+    nonisolated(unsafe) private static var _dynamicTreeEnabledOverrideForTesting: Bool? = nil
+
+    internal static var verifyTreeModeOverrideForTesting: Int? {
+        get { treeOverrideLock.withLock { _verifyTreeModeOverrideForTesting } }
+        set { treeOverrideLock.withLock { _verifyTreeModeOverrideForTesting = newValue } }
+    }
+
+    internal static var dynamicTreeEnabledOverrideForTesting: Bool? {
+        get { treeOverrideLock.withLock { _dynamicTreeEnabledOverrideForTesting } }
+        set { treeOverrideLock.withLock { _dynamicTreeEnabledOverrideForTesting = newValue } }
+    }
+
+    /// Kill switch: `CBV2_TREE_LOW=0` disables tree verification on low-acceptance rounds.
+    private static let verifyTreeModeEnv: Int = {
         ProcessInfo.processInfo.environment["CBV2_TREE_LOW"].flatMap(Int.init) ?? 1
     }()
-    /// `CBV2_DYN_TREE=0` disables GPU-dynamic tree selection (falls back to static tree).
-    public static let dynamicTreeEnabled: Bool =
+    public static var verifyTreeMode: Int {
+        verifyTreeModeOverrideForTesting ?? verifyTreeModeEnv
+    }
+    /// Kill switch: `CBV2_DYN_TREE=0` disables GPU-dynamic tree selection.
+    private static let dynamicTreeEnabledEnv: Bool =
         ProcessInfo.processInfo.environment["CBV2_DYN_TREE"] != "0"
-    /// `CBV2_TREE_OLDPOL=1` forces k-wide accept/reject updates on tree rounds.
-    /// Default (`false`) uses terminal-branch and chain-depth semantics so tree rounds preserve width.
-    public static let treeOldAcceptancePolicy: Bool =
-        ProcessInfo.processInfo.environment["CBV2_TREE_OLDPOL"] == "1"
-    /// Minimum verify draft count `k` eligible for dynamic tree (`CBV2_TREE_MIN_WIDTH`, default 4).
-    public static let dynamicTreeMinWidth: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_TREE_MIN_WIDTH"],
-            let v = Int(raw), (2 ... 7).contains(v)
-        {
-            return v
-        }
-        return 4
-    }()
-    /// Maximum verify draft count `k` eligible for dynamic tree (`CBV2_TREE_MAX_WIDTH`, default 7).
-    public static let dynamicTreeMaxWidth: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_TREE_MAX_WIDTH"],
-            let v = Int(raw), (2 ... 7).contains(v)
-        {
-            return v
-        }
-        return 7
-    }()
-    /// Maximum branch leaves placed for `k < 5` (`CBV2_DYN_TREE_MAX_LEAVES`, default 5).
-    public static let dynamicTreeMaxLeaves: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_MAX_LEAVES"],
-            let v = Int(raw), (0 ... 6).contains(v)
-        {
-            return v
-        }
-        return 5
-    }()
-    /// Maximum branch slots placed for `k == 5` (`CBV2_DYN_TREE_MAX_LEAVES_5`, defaults to `dynamicTreeMaxLeaves`).
-    public static let dynamicTreeMaxLeavesAt5: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_MAX_LEAVES_5"],
-            let v = Int(raw), (0 ... 6).contains(v)
-        {
-            return v
-        }
-        return dynamicTreeMaxLeaves
-    }()
-    /// Maximum branch slots placed for `k >= 6` (`CBV2_DYN_TREE_MAX_LEAVES_6`, defaults to `dynamicTreeMaxLeavesAt5`).
-    public static let dynamicTreeMaxLeavesAt6: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_MAX_LEAVES_6"],
-            let v = Int(raw), (0 ... 6).contains(v)
-        {
-            return v
-        }
-        return dynamicTreeMaxLeavesAt5
-    }()
-    /// Maximum branch length after forking (`CBV2_DYN_TREE_BRANCH_LEN`, default 2; 1 = leaves only).
-    public static let dynamicTreeMaxBranchLen: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_BRANCH_LEN"],
-            let v = Int(raw), (1 ... 4).contains(v)
-        {
-            return v
-        }
-        return 2
-    }()
-    /// Conditional probability multiplier for depth-2+ branch continuations (`CBV2_DYN_TREE_CONT_DECAY`, default 0.70).
-    public static let dynamicTreeContDecay: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_CONT_DECAY"],
-            let v = Float(raw), v.isFinite, v >= 0.0, v <= 2.0
-        {
-            return v
-        }
-        return 0.70
-    }()
-    /// Maximum parent chain depth allowed to host branch leaves (`CBV2_DYN_TREE_MAX_DEPTH`, default 5).
-    public static let dynamicTreeMaxLeafDepth: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_MAX_DEPTH"],
-            let v = Int(raw), (1 ... 6).contains(v)
-        {
-            return v
-        }
-        return 5
-    }()
-    /// Softmax temperature for GPU-dynamic tree scoring (`CBV2_DYN_TREE_TEMP`, default 0.15).
-    public static let dynamicTreeTemp: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_TEMP"],
-            let v = Float(raw), v.isFinite, v > 0.05, v <= 10.0
-        {
-            return v
-        }
-        return 0.15
-    }()
-    /// Chain EV multiplier (`CBV2_DYN_TREE_BONUS`, default 1.0; `0.0` forces best EV leaf(s)).
-    public static let dynamicTreeChainBonus: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_BONUS"],
-            let v = Float(raw), v.isFinite, v >= 0.0, v <= 5.0
-        {
-            return v
-        }
-        return 1.0
-    }()
-    /// Leaf purity discount at depth >= 1 (`CBV2_DYN_TREE_PURITY=1` multiplies by `surv[r]`).
-    public static let dynamicTreePurityMode: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DYN_TREE_PURITY"].flatMap(Int.init) ?? 0
-    }()
-    /// Survival decay multiplier per depth (`CBV2_DYN_TREE_DECAY`, default 1.0).
-    public static let dynamicTreeDecay: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_DECAY"],
-            let v = Float(raw), v.isFinite, v > 0.1, v <= 2.0
-        {
-            return v
-        }
-        return 1.0
-    }()
-    /// Exact global DP tree selection over chain length L (`CBV2_DYN_TREE_DP`, default 1).
-    public static let dynamicTreeDPMode: Int = {
-        ProcessInfo.processInfo.environment["CBV2_DYN_TREE_DP"].flatMap(Int.init) ?? 1
-    }()
-    /// Candidates per position considered in dynamic tree (`CBV2_DYN_TREE_TOPK`, 3...5, default 5).
-    public static let dynamicTreeTopK: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_TOPK"],
-            let v = Int(raw), (3 ... 5).contains(v)
-        {
-            return v
-        }
-        return 5
-    }()
-    /// Per-depth temperature slope `T(r) = max(0.05, T_0 + r * slope)` (`CBV2_DYN_TREE_TEMP_SLOPE`, default 0.0).
-    public static let dynamicTreeTempSlope: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_TEMP_SLOPE"],
-            let v = Float(raw), v.isFinite, v >= -0.2, v <= 1.0
-        {
-            return v
-        }
-        return 0.0
-    }()
-    /// Per-depth leaf discount `pow(leafDecay, r)` (`CBV2_DYN_TREE_LEAF_DECAY`, default 1.0).
-    public static let dynamicTreeLeafDecay: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_LEAF_DECAY"],
-            let v = Float(raw), v.isFinite, v > 0.1, v <= 2.0
-        {
-            return v
-        }
-        return 1.0
-    }()
-    /// Continuous leaf purity exponent `pow(surv[r], purityExp)` for `r >= 1` (`CBV2_DYN_TREE_PURITY_EXP`, default 0.5).
-    public static let dynamicTreePurityExp: Float = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_DYN_TREE_PURITY_EXP"],
-            let v = Float(raw), v.isFinite, v >= 0.0, v <= 3.0
-        {
-            return v
-        }
-        return 0.5
-    }()
-    /// Optional host-side cooldown after full-chain tree hit (`CBV2_TREE_COOLDOWN=1`).
-    public static let treeCooldownEnabled: Bool =
-        ProcessInfo.processInfo.environment["CBV2_TREE_COOLDOWN"] == "1"
-    /// Reserve dynamic-tree leaf slots additively instead of shrinking chain depth (`CBV2_TREE_ADDITIVE != "0"`, default on).
-    public static let treeAdditiveSlot: Bool =
-        ProcessInfo.processInfo.environment["CBV2_TREE_ADDITIVE"] != "0"
-    /// Use full verify ceiling (`k = 7`) on deep-low dynamic tree rounds (`CBV2_TREE_FULL_CEILING != "0"`, default on).
-    public static let treeFullCeilingDeepLow: Bool =
-        ProcessInfo.processInfo.environment["CBV2_TREE_FULL_CEILING"] != "0"
+    public static var dynamicTreeEnabled: Bool {
+        dynamicTreeEnabledOverrideForTesting ?? dynamicTreeEnabledEnv
+    }
+    public static let treeOldAcceptancePolicy = false
+    public static let dynamicTreeMinWidth = 4
+    public static let dynamicTreeMaxWidth = 7
+    public static let dynamicTreeMaxLeaves = 5
+    public static let dynamicTreeMaxLeavesAt5 = 5
+    public static let dynamicTreeMaxLeavesAt6 = 5
+    public static let dynamicTreeMaxBranchLen = 2
+    public static let dynamicTreeContDecay: Float = 0.70
+    public static let dynamicTreeMaxLeafDepth = 5
+    public static let dynamicTreeTemp: Float = 0.15
+    public static let dynamicTreeChainBonus: Float = 1.0
+    public static let dynamicTreePurityMode = 0
+    public static let dynamicTreeDecay: Float = 1.0
+    public static let dynamicTreeDPMode = 1
+    public static let dynamicTreeTopK = 5
+    public static let dynamicTreeTempSlope: Float = 0.0
+    public static let dynamicTreeLeafDecay: Float = 1.0
+    public static let dynamicTreePurityExp: Float = 0.5
+    public static let treeCooldownEnabled = false
+    public static let treeAdditiveSlot = true
+    public static let treeFullCeilingDeepLow = true
 }

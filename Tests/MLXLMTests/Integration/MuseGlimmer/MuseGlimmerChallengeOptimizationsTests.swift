@@ -607,62 +607,76 @@ struct MuseGlimmerChallengeOptimizationsTests {
             layerKinds: [kind],
             config: .init(
                 capacityBytes: 64 << 20, maxPrefillChunk: 64,
-                segmentSizeBytes: 512 << 10, layerDTypes: [.bfloat16]))
-        let states = try backend.makeSequenceState(
-            layerKinds: [kind], promptLength: 0, maxLength: 128)
-        defer { backend.release(states) }
-        let row = try #require(states[0] as? PagedSequenceKV)
-        let group = backend.pool.group(row.groupKey)
+                segmentSizeBytes: 2 << 20, layerDTypes: [.bfloat16]))
+        // Unwarmed geometries MUST NOT qualify for one-pass attention without explicit warm().
+        PagedOnePassAttention.enabledOverrideForTesting = nil
+        #expect(
+            !PagedOnePassAttention.isQualified(
+                dtype: .bfloat16, queryHeads: 16, kvHeads: 4, headDim: 256, pageSize: 16,
+                softcap: false))
 
-        // Populate 48 context tokens across 3 pages.
-        let ctxLen = 48
-        let kCtx = MuseGlimmerFixture.hostTensor([kvHeads, ctxLen, headDim], seed: 1001)
-            .asType(.bfloat16)
-        let vCtx = MuseGlimmerFixture.hostTensor([kvHeads, ctxLen, headDim], seed: 1002)
-            .asType(.bfloat16)
-        eval(kCtx, vCtx)
-        row.write(keys: kCtx, values: vCtx)
-        eval(group.writeFence)
-
-        let q = MuseGlimmerFixture.hostTensor([1, queryHeads, headDim], seed: 1003)
-            .asType(.bfloat16)
-        eval(q)
         let scale = 1.0 / Float(headDim).squareRoot()
         let params = MLXArray([Float(0), scale, 0, 0, 0, 0, 0, 0])
-        let desc = PagedSegmentDispatchPlan.Row(
-            pages: row.table,
-            info: row.seqInfoRow(attending: (start: 0, length: ctxLen)),
-            identity: .init(serial: row.serial, tableVersion: row.tableVersion))
-        let dispatchCache = PagedSegmentDispatchCache()
-
-        // Confirm one-pass eligibility for Muse Glimmer's GQA=16, D=128 shape.
         let gqa = queryHeads / kvHeads
         let nsg = try #require(
             PagedAttentionKernel.simdgroupsPerThreadgroup(headDim: headDim, gqa: gqa))
-        #expect(
-            PagedOnePassAttention.eligible(
-                headDim: headDim, gqa: gqa, simdgroups: nsg, partitions: 1, rows: 1,
-                dynTree: false) != nil)
 
-        PagedOnePassAttention.enabledOverrideForTesting = true
-        let onePass = PagedSegmentAttention.decode(
-            queries: q, newKeys: nil, newValues: nil, group: group, rows: [desc],
-            sinks: nil, params: params, softcap: false, source: backend.pool.kernelSource,
-            dispatchCache: dispatchCache)
-        PagedOnePassAttention.enabledOverrideForTesting = false
-        let twoPass = PagedSegmentAttention.decode(
-            queries: q, newKeys: nil, newValues: nil, group: group, rows: [desc],
-            sinks: nil, params: params, softcap: false, source: backend.pool.kernelSource,
-            dispatchCache: dispatchCache)
-        eval(onePass, twoPass)
+        // Verify bit-for-bit parity across 1-partition (48), 2-partition (300), and
+        // 3-partition (600) contexts.
+        for ctxLen in [48, 300, 600] {
+            let states = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 0, maxLength: ctxLen + 64)
+            defer { backend.release(states) }
+            let row = try #require(states[0] as? PagedSequenceKV)
+            let group = backend.pool.group(row.groupKey)
 
-        let a = onePass.asType(.float32).asArray(Float.self)
-        let b = twoPass.asType(.float32).asArray(Float.self)
-        #expect(a.count == b.count && !a.isEmpty)
-        let differingBits = zip(a, b).reduce(0) {
-            $0 + ($1.0.bitPattern == $1.1.bitPattern ? 0 : 1)
+            let kCtx = MuseGlimmerFixture.hostTensor(
+                [kvHeads, ctxLen, headDim], seed: UInt64(1000 + ctxLen)
+            ).asType(.bfloat16)
+            let vCtx = MuseGlimmerFixture.hostTensor(
+                [kvHeads, ctxLen, headDim], seed: UInt64(2000 + ctxLen)
+            ).asType(.bfloat16)
+            eval(kCtx, vCtx)
+            row.write(keys: kCtx, values: vCtx)
+            eval(group.writeFence)
+
+            let q = MuseGlimmerFixture.hostTensor(
+                [1, queryHeads, headDim], seed: UInt64(3000 + ctxLen)
+            ).asType(.bfloat16)
+            eval(q)
+            let desc = PagedSegmentDispatchPlan.Row(
+                pages: row.table,
+                info: row.seqInfoRow(attending: (start: 0, length: ctxLen)),
+                identity: .init(serial: row.serial, tableVersion: row.tableVersion))
+            let dispatchCache = PagedSegmentDispatchCache()
+            let parts = (ctxLen + 255) / 256
+            #expect(
+                PagedOnePassAttention.eligible(
+                    headDim: headDim, gqa: gqa, simdgroups: nsg, partitions: parts, rows: 1,
+                    dynTree: false) != nil)
+
+            PagedOnePassAttention.enabledOverrideForTesting = true
+            let onePass = PagedSegmentAttention.decode(
+                queries: q, newKeys: nil, newValues: nil, group: group, rows: [desc],
+                sinks: nil, params: params, softcap: false, source: backend.pool.kernelSource,
+                dispatchCache: dispatchCache, allowOnePass: true)
+            PagedOnePassAttention.enabledOverrideForTesting = false
+            let twoPass = PagedSegmentAttention.decode(
+                queries: q, newKeys: nil, newValues: nil, group: group, rows: [desc],
+                sinks: nil, params: params, softcap: false, source: backend.pool.kernelSource,
+                dispatchCache: dispatchCache, allowOnePass: false)
+            eval(onePass, twoPass)
+
+            let a = onePass.asType(.float32).asArray(Float.self)
+            let b = twoPass.asType(.float32).asArray(Float.self)
+            #expect(a.count == b.count && !a.isEmpty)
+            let differingBits = zip(a, b).reduce(0) {
+                $0 + ($1.0.bitPattern == $1.1.bitPattern ? 0 : 1)
+            }
+            #expect(
+                differingBits == 0,
+                "one-pass vs 2-pass differed in \(differingBits) elements at ctxLen=\(ctxLen)")
         }
-        #expect(differingBits == 0, "one-pass vs 2-pass differed in \(differingBits) elements")
     }
 
     @Test
@@ -756,5 +770,418 @@ struct MuseGlimmerChallengeOptimizationsTests {
             verificationLimit: maxDraft,
             acceptanceProbabilities: state.probabilities)
         #expect(selected == maxDraft)
+    }
+
+    /// Full-width (`hiddenSize = 1536 > 1024`, `headDim = 128`, `layers = 20 > midTrunkFlushLayer`)
+    /// mixed FP8/NVFP4/Dense + NVFP4 `lmHead` greedy DFlash parity reproducer.
+    @Test
+    func fullWidthFusedVerifyMatchesTargetGreedyParity() async throws {
+        let layers = 20
+        let hidden = 1536
+        let intermediate = 2048
+        let window = 64
+        let taps = [1, 5, 9, 13, 17]
+        let checkpoint = try MuseGlimmerTinyCheckpoint(
+            layers: layers, hidden: hidden, intermediate: intermediate, window: window,
+            order: [.fp8, .nvfp4, .dense], head: .nvfp4, dtype: .bfloat16)
+        let written = try checkpoint.write()
+        defer { try? FileManager.default.removeItem(at: written.directory) }
+        let model = try MuseGlimmerInstallation.stage(
+            configuration: checkpoint.configuration, source: try written.source(),
+            dtype: .bfloat16, activationOverflow: .museGlimmer
+        ).model
+        model.mtpHiddenLayerIDs = taps
+        try model.setRowExactWindows(true)
+        model.prefillChunkAlignment = 32
+
+        let dflashConfig = try MuseGlimmerDFlashConfiguration(
+            hiddenSize: hidden, intermediateSize: 512,
+            hiddenLayers: 5, attentionHeads: 12, kvHeads: 4, headDimensions: 128, blockSize: 16,
+            maskTokenID: 95, targetLayerIDs: taps, slidingWindow: 544, rmsNormEps: 1e-5,
+            ropeTheta: 500_000)
+        let draftModel = try MuseGlimmerDFlashFixture.model(
+            dflashConfig, seed: 11, dtype: .bfloat16)
+        let drafter = try MuseGlimmerDFlashDrafter(
+            target: model, model: draftModel,
+            settings: .verifying(
+                model, maximumSpeculativeRows: 1, batchesVerifyColumnsAsDecodeRows: true))
+
+        func makeEngine(_ withDrafter: MuseGlimmerDFlashDrafter?) throws -> EngineV2 {
+            let backend = try PagedKVBackend(
+                layerKinds: model.cbv2LayerKinds,
+                config: .init(
+                    capacityBytes: 256 << 20, dtype: model.activationDType, maxPrefillChunk: 32,
+                    nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20,
+                    layerDTypes: model.kvStorageDTypes))
+            let caches = backend.makeLayerCaches()
+            return EngineV2(
+                model: MuseGlimmerCBv2Adapter(model), layerKinds: model.cbv2LayerKinds,
+                backend: backend, cacheProvider: CBv2LayerCacheBank(caches: caches),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: 1, maxBatchedTokensPerStep: 32,
+                    prefillChunkSize: 32, soloPrefillStripeTokens: 32, maxWaiting: 2,
+                    enablePrefixCache: false),
+                admissionConfig: .init(watermarkFraction: 0),
+                mtpDrafter: withDrafter,
+                mtpConfig: CBv2MTPConfig(
+                    enabled: withDrafter != nil, maxDraftTokens: 7, maxSpeculativeBatch: 1,
+                    fixedDraftTokens: nil, verificationMode: .rectangularExact,
+                    maxAutomaticRectangularTokens: 16))
+        }
+
+        let prompt = MuseGlimmerFixture.tokens(48, vocabulary: 96, salt: 7).map(Int.init)
+        let sampling = CBv2SamplingParams(temperature: 0)
+
+        let targetEngine = try makeEngine(nil)
+        let targetResult = await cbv2SchedCollect(
+            try targetEngine.submit(
+                CBv2Request(id: .init(1), promptTokens: prompt, sampling: sampling, maxTokens: 160))
+        )
+        await targetEngine.shutdown()
+
+        let dflashEngine = try makeEngine(drafter)
+        let dflashResult = await cbv2SchedCollect(
+            try dflashEngine.submit(
+                CBv2Request(id: .init(2), promptTokens: prompt, sampling: sampling, maxTokens: 160))
+        )
+        await dflashEngine.shutdown()
+
+        #expect(targetResult.tokens.count == 160)
+        #expect(dflashResult.tokens == targetResult.tokens)
+    }
+
+    @Test
+    func verifyFusedQKBitExactness() throws {
+        let heads = 32
+        let kvHeads = 2
+        let headDim = 128
+        let eps: Float = 1e-5
+        let theta: Float = 500_000.0
+        let qkNorm = MuseGlimmerUnitRMSNorm(eps: eps)
+        let rope = RoPE(dimensions: headDim, traditional: false, base: theta, scale: 1.0)
+        for qkScaleFactor: Float in [1.0, 0.75] {
+            for length in [1, 2, 4, 8] {
+                for off in [0, 48, 63, 64, 70, 512, 1025] {
+                    let qRaw =
+                        (MuseGlimmerFixture.hostTensor(
+                            [1, length, heads * headDim], seed: UInt64(100 + off + length)) * 2.5)
+                        .asType(.bfloat16)
+                    let kRaw =
+                        (MuseGlimmerFixture.hostTensor(
+                            [1, length, kvHeads * headDim], seed: UInt64(200 + off + length)) * 2.5)
+                        .asType(.bfloat16)
+                    let offsets = MLXArray([Int32(off)])
+                    eval(qRaw, kRaw, offsets)
+
+                    var refQ = qkNorm(qRaw.reshaped(1, length, heads, headDim))
+                    refQ = (refQ.asType(.float32) * qkScaleFactor).asType(.bfloat16)
+                        .transposed(0, 2, 1, 3)
+                    var refK = qkNorm(kRaw.reshaped(1, length, kvHeads, headDim))
+                        .transposed(0, 2, 1, 3)
+                    refQ = rope(refQ, offset: offsets)
+                    refK = rope(refK, offset: offsets)
+
+                    let fusedNoRope = VerifyFusedQK.apply(
+                        queries: qRaw, keys: kRaw, heads: heads, kvHeads: kvHeads, headDim: headDim,
+                        eps: eps, queryScale: qkScaleFactor, ropeBase: nil, offsets: nil)
+                    var refQNoRope = qkNorm(qRaw.reshaped(1, length, heads, headDim))
+                    refQNoRope = (refQNoRope.asType(.float32) * qkScaleFactor).asType(.bfloat16)
+                        .transposed(0, 2, 1, 3)
+                    eval(refQNoRope, fusedNoRope.queries)
+                    let qDiffNoRope = sum(
+                        fusedNoRope.queries.view(dtype: .uint16) .!= refQNoRope.view(dtype: .uint16)
+                    ).item(Int.self)
+                    #expect(
+                        qDiffNoRope == 0,
+                        "NO-ROPE qDiff=\(qDiffNoRope) scale=\(qkScaleFactor) length=\(length) off=\(off)"
+                    )
+
+                    let fused = VerifyFusedQK.apply(
+                        queries: qRaw, keys: kRaw, heads: heads, kvHeads: kvHeads, headDim: headDim,
+                        eps: eps, queryScale: qkScaleFactor, ropeBase: theta, offsets: offsets)
+
+                    eval(refQ, refK, fused.queries, fused.keys)
+                    let qDiff = sum(
+                        fused.queries.view(dtype: .uint16) .!= refQ.view(dtype: .uint16)
+                    ).item(Int.self)
+                    let kDiff = sum(
+                        fused.keys.view(dtype: .uint16) .!= refK.view(dtype: .uint16)
+                    ).item(Int.self)
+                    #expect(
+                        qDiff == 0,
+                        "qDiff=\(qDiff) scale=\(qkScaleFactor) length=\(length) off=\(off)")
+                    #expect(
+                        kDiff == 0,
+                        "kDiff=\(kDiff) scale=\(qkScaleFactor) length=\(length) off=\(off)")
+                }
+            }
+        }
+
+        // Also verify `VerifyFusedQK.applyAndWrite` (the direct-to-paged-pool write kernel)
+        // matches reference Q, K, and V bit-for-bit across both RoPE and non-RoPE layers.
+        let pageSize = 16
+        let kind = CBv2LayerKind(
+            attention: .full, headDim: headDim, kvHeads: kvHeads, queryHeads: heads)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                nominalMaxSequenceLength: 128, segmentSizeBytes: 1 << 20,
+                layerDTypes: [.bfloat16]))
+        for ropeBase: Float? in [theta, nil] {
+            let states = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 0, maxLength: 64)
+            let caches = backend.makeLayerCaches()
+            defer {
+                eval(caches.flatMap { $0.innerState() })
+                for cache in caches { cache.setRows([]) }
+                backend.release(states)
+            }
+            let row = try #require(states[0] as? PagedSequenceKV)
+            caches[0].setRows([row])
+            let length = 8
+            let qRaw =
+                (MuseGlimmerFixture.hostTensor(
+                    [1, length, heads * headDim], seed: 301) * 2.5).asType(.bfloat16)
+            let kRaw =
+                (MuseGlimmerFixture.hostTensor(
+                    [1, length, kvHeads * headDim], seed: 302) * 2.5).asType(.bfloat16)
+            let vRaw =
+                (MuseGlimmerFixture.hostTensor(
+                    [1, length, kvHeads * headDim], seed: 303) * 2.5).asType(.bfloat16)
+            let offsets = MLXArray([Int32(0)])
+            eval(qRaw, kRaw, vRaw, offsets)
+
+            let bank = CBv2LayerCacheBank(caches: caches)
+            let direct = try #require(
+                bank.withMTPRectangularVerification(columnsAsRows: true) {
+                    caches[0].prepareSingleRowDirectVerifyWrite(count: length, dtype: .bfloat16)
+                })
+            let writtenQ = VerifyFusedQK.applyAndWrite(
+                queries: qRaw, keys: kRaw, values: vRaw,
+                heads: heads, kvHeads: kvHeads, headDim: headDim,
+                eps: eps, queryScale: 0.75, ropeBase: ropeBase, offsets: offsets,
+                target: direct
+            ).transposed(0, 2, 1, 3)
+            eval([writtenQ] + caches[0].innerState())
+            let snap = row.snapshot()
+            eval(snap.keys, snap.values)
+
+            var refQ = qkNorm(qRaw.reshaped(1, length, heads, headDim))
+            refQ = (refQ.asType(.float32) * Float(0.75)).asType(.bfloat16).transposed(0, 2, 1, 3)
+            var refK = qkNorm(kRaw.reshaped(1, length, kvHeads, headDim)).transposed(0, 2, 1, 3)
+            let refV = vRaw.reshaped(1, length, kvHeads, headDim).transposed(0, 2, 1, 3)
+            if ropeBase != nil {
+                refQ = rope(refQ, offset: offsets)
+                refK = rope(refK, offset: offsets)
+            }
+            eval(refQ, refK, refV)
+
+            let qDiff = sum(writtenQ.view(dtype: .uint16) .!= refQ.view(dtype: .uint16))
+                .item(Int.self)
+            let kDiff = sum(snap.keys.view(dtype: .uint16) .!= refK.view(dtype: .uint16))
+                .item(Int.self)
+            let vDiff = sum(snap.values.view(dtype: .uint16) .!= refV.view(dtype: .uint16))
+                .item(Int.self)
+            #expect(qDiff == 0, "applyAndWrite qDiff=\(qDiff) rope=\(ropeBase != nil)")
+            #expect(kDiff == 0, "applyAndWrite kDiff=\(kDiff) rope=\(ropeBase != nil)")
+            #expect(vDiff == 0, "applyAndWrite vDiff=\(vDiff) rope=\(ropeBase != nil)")
+        }
+    }
+
+    @Test
+    func fusedVerifyScoredNilFallbackDoesNotMutateKVCache() throws {
+        let taps = [1, 3]
+        let checkpoint = try MuseGlimmerTinyCheckpoint(
+            layers: 4, hidden: 1536, intermediate: 2048, window: 64,
+            order: [.fp8, .nvfp4], head: .nvfp4, dtype: .bfloat16)
+        let written = try checkpoint.write()
+        defer { try? FileManager.default.removeItem(at: written.directory) }
+        let model = try MuseGlimmerInstallation.stage(
+            configuration: checkpoint.configuration, source: try written.source(),
+            dtype: .bfloat16, activationOverflow: .museGlimmer
+        ).model
+        model.mtpHiddenLayerIDs = taps
+
+        let backend = try PagedKVBackend(
+            layerKinds: model.cbv2LayerKinds,
+            config: .init(
+                capacityBytes: 64 << 20, dtype: model.activationDType, maxPrefillChunk: 32,
+                nominalMaxSequenceLength: 128, segmentSizeBytes: 1 << 20,
+                layerDTypes: model.kvStorageDTypes))
+        let states = try backend.makeSequenceState(
+            layerKinds: model.cbv2LayerKinds, promptLength: 0, maxLength: 64)
+        let caches = backend.makeLayerCaches()
+        defer {
+            eval(caches.flatMap { $0.innerState() })
+            for cache in caches { cache.setRows([]) }
+            backend.release(states)
+        }
+        for (layer, cache) in caches.enumerated() {
+            cache.setRows([try #require(states[layer])])
+        }
+        let adapter = MuseGlimmerCBv2Adapter(model)
+        let bank = CBv2LayerCacheBank(caches: caches)
+
+        func lengths() -> [Int] {
+            caches.map(\.offset)
+        }
+
+        // 1. With row-exact windows disabled (`exactWindows == false`), the scored fast path
+        //    MUST return `nil` without mutating any layer cache offset.
+        try model.setRowExactWindows(false)
+        let tokens8 = MLXArray(Array(Int32(0) ..< Int32(8)), [1, 8])
+        let nilResult = bank.withMTPRectangularVerification(columnsAsRows: true) {
+            adapter.fusedVerifyForwardScoredWithHidden(tokens: tokens8, caches: caches)
+        }
+        #expect(nilResult == nil)
+        #expect(lengths().allSatisfy { $0 == 0 })
+
+        // 2. With row-exact windows enabled and > maximumRows (9 > 8), it MUST also return
+        //    `nil` without mutating any layer cache offset.
+        try model.setRowExactWindows(true)
+        let tokens9 = MLXArray(Array(Int32(0) ..< Int32(9)), [1, 9])
+        let overWidthResult = bank.withMTPRectangularVerification(columnsAsRows: true) {
+            adapter.fusedVerifyForwardScoredWithHidden(tokens: tokens9, caches: caches)
+        }
+        #expect(overWidthResult == nil)
+        #expect(lengths().allSatisfy { $0 == 0 })
+
+        // 3. When preconditions hold (or VERIFY_PROJ=0 returns nil cleanly before trunk),
+        //    length must be either 0 (returned nil) or 8 (returned scored result),
+        //    never mutated on a nil return.
+        let liveResult = bank.withMTPRectangularVerification(columnsAsRows: true) {
+            adapter.fusedVerifyForwardScoredWithHidden(tokens: tokens8, caches: caches)
+        }
+        if let scored = liveResult {
+            eval(
+                [scored.topTwoIDs, scored.topTwoValues, scored.nonFinite, scored.lastHidden]
+                    + caches.flatMap { $0.innerState() })
+            #expect(lengths().allSatisfy { $0 == 8 })
+        } else {
+            #expect(lengths().allSatisfy { $0 == 0 })
+        }
+    }
+
+    @Test
+    func memoryHygieneDefaultsAndVerifyCacheEviction() throws {
+        let checkpoint = try MuseGlimmerTinyCheckpoint(
+            layers: 2, hidden: 1536, intermediate: 2048, window: 64,
+            order: [.fp8, .nvfp4], head: .nvfp4, dtype: .bfloat16)
+        let written = try checkpoint.write()
+        defer { try? FileManager.default.removeItem(at: written.directory) }
+        var model: MuseGlimmerTextModel? = try MuseGlimmerInstallation.stage(
+            configuration: checkpoint.configuration, source: try written.source(),
+            dtype: .bfloat16, activationOverflow: .museGlimmer
+        ).model
+        let adapter = MuseGlimmerCBv2Adapter(try #require(model))
+
+        // Target prefill must use MLX's default command-buffer limits (`nil`) rather than
+        // inflating prefill memory with an unbounded megabytes cap.
+        #expect(adapter.prefillCommandBufferLimits == nil)
+
+        // 4-bit drafter requantization is opt-in so default 8-bit acceptance is preserved.
+        if ProcessInfo.processInfo.environment["DARKBLOOM_DFLASH_REQUANT_4BIT"] != "1" {
+            #expect(!MuseGlimmerDFlashDrafter.requantize8BitEnabled)
+        }
+
+        // Calling `cbv2Capabilities` on a target-only adapter should not crash or require
+        // verify warmup, and `deinit` must cleanly evict static verify plan caches.
+        let caps = adapter.cbv2Capabilities
+        #expect(caps.supportsMTP)
+        try model?.setRowExactWindows(true)
+        model?.warmVerifyFastPaths()
+        model = nil
+        _ = adapter
+    }
+
+    /// Compares dynamic-tree verify rounds directly against serial greedy target decode
+    /// AND verifies the `CBV2_TREE_LOW=0` kill-switch cleanly disables tree verify rounds.
+    @Test
+    func dynamicTreeVerifyMatchesSerialGreedyAndHonorsKillSwitch() async throws {
+        defer {
+            CBv2DraftRegime.verifyTreeModeOverrideForTesting = nil
+            CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = nil
+        }
+
+        let layers = 6
+        let hidden = 1536
+        let intermediate = 2048
+        let window = 64
+        let vocab = 256
+        let taps = [1, 2, 3, 4, 5]
+        var textConfig = MuseGlimmerFixture.pagedText(
+            window: window, layers: layers, hidden: hidden, intermediate: intermediate)
+        textConfig["vocab_size"] = vocab
+        let model = try MuseGlimmerFixture.model(textConfig, dtype: .bfloat16)
+        model.mtpHiddenLayerIDs = taps
+        try model.setRowExactWindows(true)
+        model.prefillChunkAlignment = 32
+
+        let dflashConfig = try MuseGlimmerDFlashConfiguration(
+            hiddenSize: hidden, intermediateSize: 512,
+            hiddenLayers: 5, attentionHeads: 12, kvHeads: 4, headDimensions: 128, blockSize: 16,
+            maskTokenID: vocab - 1, targetLayerIDs: taps, slidingWindow: 544, rmsNormEps: 1e-5,
+            ropeTheta: 500_000)
+        let draftModel = try MuseGlimmerDFlashFixture.model(
+            dflashConfig, seed: 29, dtype: .bfloat16)
+        let drafter = try MuseGlimmerDFlashDrafter(
+            target: model, model: draftModel,
+            settings: .verifying(
+                model, maximumSpeculativeRows: 1, batchesVerifyColumnsAsDecodeRows: true))
+
+        func run(
+            drafter: MuseGlimmerDFlashDrafter?, id: UInt64
+        ) async throws -> (tokens: [Int], dynTreeCalls: Int) {
+            let backend = try PagedKVBackend(
+                layerKinds: model.cbv2LayerKinds,
+                config: .init(
+                    capacityBytes: 256 << 20, dtype: model.activationDType, maxPrefillChunk: 32,
+                    nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20,
+                    layerDTypes: model.kvStorageDTypes))
+            let caches = backend.makeLayerCaches()
+            let engine = EngineV2(
+                model: MuseGlimmerCBv2Adapter(model), layerKinds: model.cbv2LayerKinds,
+                backend: backend, cacheProvider: CBv2LayerCacheBank(caches: caches),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: 1, maxBatchedTokensPerStep: 32,
+                    prefillChunkSize: 32, soloPrefillStripeTokens: 32, maxWaiting: 2,
+                    enablePrefixCache: false),
+                admissionConfig: .init(watermarkFraction: 0),
+                mtpDrafter: drafter,
+                mtpConfig: CBv2MTPConfig(
+                    enabled: drafter != nil, maxDraftTokens: 7, maxSpeculativeBatch: 1,
+                    fixedDraftTokens: 7, verificationMode: .rectangularExact,
+                    maxAutomaticRectangularTokens: 16))
+            let prompt = MuseGlimmerFixture.tokens(48, vocabulary: vocab, salt: 19).map(Int.init)
+            let result = await cbv2SchedCollect(
+                try engine.submit(
+                    CBv2Request(
+                        id: .init(id), promptTokens: prompt,
+                        sampling: CBv2SamplingParams(temperature: 0), maxTokens: 48)))
+            let dynCalls = caches.map(\.mtpDynamicTreeAttentionCallsForTesting).reduce(0, +)
+            await engine.shutdown()
+            return (result.tokens, dynCalls)
+        }
+
+        // 1. Serial greedy baseline (no drafter).
+        let serial = try await run(drafter: nil, id: 1)
+        #expect(serial.tokens.count == 48)
+        #expect(serial.dynTreeCalls == 0)
+
+        // 2. Dynamic tree verify enabled: random drafter enters low-acceptance regime,
+        //    must execute dynamic-tree verify rounds, and must match serial greedy exactly.
+        CBv2DraftRegime.verifyTreeModeOverrideForTesting = 1
+        CBv2DraftRegime.dynamicTreeEnabledOverrideForTesting = true
+        let withTree = try await run(drafter: drafter, id: 2)
+        #expect(withTree.dynTreeCalls > 0, "expected dynamic tree verify rounds to execute")
+        #expect(withTree.tokens == serial.tokens)
+
+        // 3. Kill-switch (`CBV2_TREE_LOW=0`): must execute zero dynamic-tree verify rounds
+        //    and still match serial greedy exactly.
+        CBv2DraftRegime.verifyTreeModeOverrideForTesting = 0
+        let treeKilled = try await run(drafter: drafter, id: 3)
+        #expect(treeKilled.dynTreeCalls == 0, "CBV2_TREE_LOW=0 must disable dynamic tree verify")
+        #expect(treeKilled.tokens == serial.tokens)
     }
 }

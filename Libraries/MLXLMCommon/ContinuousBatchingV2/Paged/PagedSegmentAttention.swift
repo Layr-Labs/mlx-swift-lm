@@ -244,14 +244,15 @@ enum PagedSegmentAttention {
         seqinfoCache: PagedSegmentSeqinfoCache? = nil,
         mergeScratch: PagedSegmentMergeScratch? = nil,
         treeMeta: MLXArray? = nil,
-        pending: (keys: MLXArray, values: MLXArray)? = nil
+        pending: (keys: MLXArray, values: MLXArray)? = nil,
+        allowOnePass: Bool = false
     ) -> MLXArray {
         decodeWithOutputGate(
             queries: queries, newKeys: newKeys, newValues: newValues, group: group, rows: rows,
             sinks: sinks, params: params, softcap: softcap, source: source,
             dispatchCache: dispatchCache, zeroFilledScratch: zeroFilledScratch,
             seqinfoCache: seqinfoCache, mergeScratch: mergeScratch, treeMeta: treeMeta,
-            pending: pending, outputGate: nil
+            pending: pending, outputGate: nil, allowOnePass: allowOnePass
         ).out
     }
 
@@ -272,7 +273,8 @@ enum PagedSegmentAttention {
         treeMeta: MLXArray? = nil,
         pending: (keys: MLXArray, values: MLXArray)? = nil,
         outputGate: MLXArray?,
-        fp8Cast: (multipliers: MLXArray, overflowBound: MLXArray)? = nil
+        fp8Cast: (multipliers: MLXArray, overflowBound: MLXArray)? = nil,
+        allowOnePass: Bool = false
     ) -> (out: MLXArray, gateApplied: Bool) {
         var q = queries.ndim == 4 ? queries.squeezed(axis: 2) : queries
         guard !group.writeValidation.isFaulted else { return (q, false) }
@@ -324,7 +326,11 @@ enum PagedSegmentAttention {
             PagedSegmentTransfers.write(
                 group: group, slots: slots, keys: pending.keys, values: pending.values)
         }
-        if newKeys == nil, sinks == nil, dispatchCache != nil, PagedOnePassAttention.isEnabled,
+        if allowOnePass, newKeys == nil, sinks == nil, dispatchCache != nil,
+            PagedOnePassAttention.isEnabled,
+            PagedOnePassAttention.isQualified(
+                dtype: dtype, queryHeads: qh, kvHeads: kvh, headDim: d, pageSize: group.pageSize,
+                softcap: softcap),
             plan.buckets.count == 1,
             let heads = PagedOnePassAttention.eligible(
                 headDim: d, gqa: gqa, simdgroups: nsg, partitions: plan.maxPartitions, rows: b,

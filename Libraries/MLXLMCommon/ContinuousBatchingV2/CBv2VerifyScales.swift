@@ -570,22 +570,18 @@ public enum CBv2VerifyScales {
 
     private static let topTwoLock = OSAllocatedUnfairLock(initialState: TopTwoCacheBox())
 
+    /// Evicts cached NVFP4 readout plans referencing any layer in `layerIDs`.
+    public static func evict(layerIDs: Set<ObjectIdentifier>) {
+        guard !layerIDs.isEmpty else { return }
+        topTwoLock.withLockUnchecked { box in
+            box.plans = box.plans.filter { !layerIDs.contains($0.key.id) }
+        }
+    }
+
     public static let fusedLMHeadEnabled: Bool =
         ProcessInfo.processInfo.environment["CBV2_FUSED_LMHEAD"] != "0"
-
-    public static let fusedLMHeadChunks: Int = {
-        if let raw = ProcessInfo.processInfo.environment["CBV2_FUSED_LMHEAD_CHUNKS"],
-            let v = Int(raw), [64, 128, 256, 512, 1024, 2048, 4096].contains(v)
-        {
-            return v
-        }
-        return 2048
-    }()
-
-    public static let fusedLMHeadTN: Int = {
-        let raw = ProcessInfo.processInfo.environment["CBV2_FUSED_LMHEAD_TN"].flatMap(Int.init) ?? 1
-        return (raw == 1 || raw == 2) ? raw : 1
-    }()
+    public static let fusedLMHeadChunks = 2048
+    public static let fusedLMHeadTN = 1
 
     /// Zero-logit-materialization NVFP4 `lm_head` + readout + exact top-2 + non-finite
     /// for 1 to 8 rows (`[B, L, H]`), bit-exact to `product(lmHead, x)` followed by

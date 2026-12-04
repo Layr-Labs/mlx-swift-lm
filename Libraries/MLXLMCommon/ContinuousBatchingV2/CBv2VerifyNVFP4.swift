@@ -40,13 +40,12 @@ public enum CBv2VerifyNVFP4 {
         }
     }
 
-    private static let env = ProcessInfo.processInfo.environment
-    private static let prefetchEnv: Int? = env["CBV2_NVFP4_PF"].flatMap(Int.init)
-    private static let downPrefetchEnv: Int? = env["CBV2_NVFP4_DOWN_PF"].flatMap(Int.init)
-    private static let downTN1Env: Bool = env["CBV2_NVFP4_DOWN_TN1"] != "0"
-    private static let peeledPFEnv: Bool = env["CBV2_NVFP4_PEELED_PF"] != "0"
-    private static let wholeChunkEnv: Bool? = env["CBV2_NVFP4_WHOLE_CHUNK"].map { $0 != "0" }
-    private static let scaleVecEnv: Bool? = env["CBV2_NVFP4_SV"].map { $0 != "0" }
+    private static let prefetchEnv: Int? = nil
+    private static let downPrefetchEnv: Int? = nil
+    private static let downTN1Env = true
+    private static let peeledPFEnv = true
+    private static let wholeChunkEnv: Bool? = nil
+    private static let scaleVecEnv: Bool? = nil
 
     /// Tests and benchmarks pin a geometry here (nil: `geometry(rows:inputs:)`).
     nonisolated(unsafe) public static var geometryOverride: Geometry?
@@ -619,6 +618,16 @@ public enum CBv2VerifyNVFP4 {
     }
 
     private static let cacheLock = OSAllocatedUnfairLock(initialState: CacheBox())
+
+    /// Evicts cached projection plans referencing any layer in `layerIDs`.
+    public static func evict(layerIDs: Set<ObjectIdentifier>) {
+        guard !layerIDs.isEmpty else { return }
+        cacheLock.withLockUnchecked { box in
+            box.plans = box.plans.filter {
+                !layerIDs.contains($0.key.id0) && !layerIDs.contains($0.key.idLast)
+            }
+        }
+    }
 
     private static func preparedLaunch(
         segments: Int, dtype: DType, rows: Int, inputs: Int, fragments: Int, prefetch: Int,

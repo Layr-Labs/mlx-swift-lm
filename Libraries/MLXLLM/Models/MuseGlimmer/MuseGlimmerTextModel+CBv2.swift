@@ -38,10 +38,7 @@ extension MuseGlimmerTextModel: CBv2ModelCapabilityProviding {
     /// rectangular prompt cohorts is proven. Prompts are cut on the
     /// `prefillChunkAlignment` grid.
     public var cbv2Capabilities: CBv2ModelCapabilities {
-        // Engine build: compile the fused verify kernels before any window.
-        warmGroupedProjections()
-        warmFusedVerifyKernels()
-        return CBv2ModelCapabilities(
+        CBv2ModelCapabilities(
             supportsPrefixReuse: true, supportsPagedKV: true, requiresNativePagedKV: true,
             supportsCompiledDecode: false, supportsPackedPrefill: false, supportsMTP: true,
             requiresPagedKV: true, prefillChunkAlignment: prefillChunkAlignment)
@@ -57,15 +54,13 @@ extension MuseGlimmerTextModel: CBv2ModelCapabilityProviding {
 /// alone opens more than MLX's ten in-flight command buffers and its
 /// `asyncEval` waits for the GPU before the verify graph can be built; the
 /// verify forward then commits after nearly every projection. A round's
-/// temporaries are small (depth + 1 rows; one 16-row block), and rounds that
-/// carry a prompt chunk take `prefillCommandBufferLimits`. Results do not
-/// depend on the partitioning.
+/// temporaries are small (depth + 1 rows; one 16-row block), while prompt
+/// prefill chunks keep MLX's default command-buffer limits (`nil`) so large
+/// intermediate prefill activations flush normally. Results do not depend on
+/// the partitioning.
 extension MuseGlimmerCBv2Adapter {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
         MuseGlimmerDecodeCommandBuffers.limits
-    }
-    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
-        GPU.CommandBufferLimits(operations: 60, megabytes: 1 << 20)
     }
 }
 
@@ -256,6 +251,7 @@ extension MuseGlimmerTextModel {
         guard numerics.isExact(h),
             VerifyFusedNorms.supports(width: h.dim(-1), rows: rows, dtype: h.dtype)
         else { return nil }
+        warmVerifyFastPaths()
 
         let layers = model.layers
         let capture = mtpHiddenLayerIDs
@@ -264,7 +260,8 @@ extension MuseGlimmerTextModel {
         let width = h.dim(-1)
         let dtype = h.dtype
         let allowPreCastFP8 =
-            routesVerifyProjections && !MuseGlimmerVerifyProjections.selfTest
+            VerifyFusedQK.isEnabled && routesVerifyProjections
+            && !MuseGlimmerVerifyProjections.selfTest
             && (1 ... MuseGlimmerVerifyProjections.maximumRows).contains(rows)
         var layerInput: MLXArray
         var layerInputPreCastFP8 = false
@@ -373,10 +370,16 @@ extension MuseGlimmerTextModel {
             topTwoIDs: MLXArray, topTwoValues: MLXArray, nonFinite: MLXArray, hidden: MLXArray
         )?
     {
+        let rows = tokens.size
         guard lmHead is ModelOptWeightOnlyNVFP4Linear,
-            let trunk = fusedVerifyTrunk(tokens, cache: cache),
-            verifyRows(trunk.normed) != nil
+            routesVerifyProjections,
+            numerics.exactWindows, !numerics.buildingPrompt,
+            (1 ... MuseGlimmerVerifyProjections.maximumRows).contains(rows),
+            let trunk = fusedVerifyTrunk(tokens, cache: cache)
         else { return nil }
+        // `fusedVerifyTrunk` has already mutated `cache` by advancing every layer's
+        // KV offsets. Never return `nil` past this point or the caller would re-run
+        // a second verify forward on the already-advanced caches.
         if let fused = CBv2VerifyScales.nvfp4ReadoutTopTwo(
             lmHead, trunk.normed,
             outputMultiplier: configuration.outputMultiplier,
@@ -399,19 +402,31 @@ extension MuseGlimmerTextModel {
             return (fused.ids, fused.values, fused.nonFinite, trunk.hidden)
         }
         let nvHead = lmHead as? ModelOptWeightOnlyNVFP4Linear
-        guard
-            let product =
-                (MuseGlimmerVerifyProjections.nvfp4LMHeadEnabled
-                    ? nvHead.flatMap({ CBv2VerifyNVFP4.product($0, trunk.normed) }) : nil)
-                    ?? CBv2VerifyScales.product(lmHead, trunk.normed),
+        if let product =
+            (MuseGlimmerVerifyProjections.nvfp4LMHeadEnabled
+                ? nvHead.flatMap({ CBv2VerifyNVFP4.product($0, trunk.normed) }) : nil)
+                ?? CBv2VerifyScales.product(lmHead, trunk.normed),
             product.ndim == 3, product.dtype == .bfloat16
-        else { return nil }
-        checkRouted([product], [lmHead], trunk.normed, kind: "nvfp4.lm_head")
-        let scored = cbv2FusedReadoutTopTwoAndNonFinite(
-            product,
-            outputMultiplier: configuration.outputMultiplier,
-            softcap: configuration.finalLogitSoftcapping)
-        return (scored.ids, scored.values, scored.nonFinite, trunk.hidden)
+        {
+            checkRouted([product], [lmHead], trunk.normed, kind: "nvfp4.lm_head")
+            let scored = cbv2FusedReadoutTopTwoAndNonFinite(
+                product,
+                outputMultiplier: configuration.outputMultiplier,
+                softcap: configuration.finalLogitSoftcapping)
+            return (scored.ids, scored.values, scored.nonFinite, trunk.hidden)
+        }
+        let logits = outputLogits(trunk.normed)
+        let batch = logits.dim(0)
+        let width = logits.dim(1)
+        let vocabulary = logits.dim(2)
+        let topTwo = cbv2TopTwoRows(logits.reshaped([1, batch * width, vocabulary]))
+        let nonFinite = isNaN(sum(logits - logits, axes: [2])).asType(.int32)
+        return (
+            topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
+            topTwo.values.reshaped([batch, width, 2]).asType(.float32),
+            nonFinite,
+            trunk.hidden
+        )
     }
 
     /// `MuseGlimmerTextAttention`'s CBv2 branch with the q/k norms, the
@@ -533,13 +548,60 @@ extension MuseGlimmerTextModel {
     nonisolated(unsafe) private static var fusedVerifyWarmed = Set<ObjectIdentifier>()
     private static let fusedVerifyWarmLock = NSLock()
 
+    nonisolated(unsafe) private static var verifyFastPathsWarmed = Set<ObjectIdentifier>()
+    private static let verifyFastPathWarmLock = NSLock()
+
+    /// Warms grouped and fused verify kernels on demand (at DFlash drafter init
+    /// or before the first fused verify step), skipping target-only engines and
+    /// releasing temporary warmup allocations from MLX's buffer cache afterwards.
+    func warmVerifyFastPaths() {
+        Self.verifyFastPathWarmLock.lock()
+        let claimed = Self.verifyFastPathsWarmed.insert(ObjectIdentifier(self)).inserted
+        Self.verifyFastPathWarmLock.unlock()
+        guard claimed else { return }
+        warmGroupedProjections()
+        warmFusedVerifyKernels()
+        Memory.clearCache()
+    }
+
     static func releaseWarmTracking(for key: ObjectIdentifier) {
+        verifyFastPathWarmLock.lock()
+        verifyFastPathsWarmed.remove(key)
+        verifyFastPathWarmLock.unlock()
         fusedVerifyWarmLock.lock()
         fusedVerifyWarmed.remove(key)
         fusedVerifyWarmLock.unlock()
         groupedWarmLock.lock()
         groupedWarmed.remove(key)
         groupedWarmLock.unlock()
+    }
+
+    /// Evicts static verify projection and readout plan caches referencing this
+    /// model's layers so deallocated models do not retain weight references.
+    func releaseVerifyCaches() {
+        var ids = Set<ObjectIdentifier>()
+        ids.reserveCapacity(model.layers.count * 8 + 1)
+        func record(_ layer: Any) {
+            if type(of: layer) is AnyClass {
+                ids.insert(ObjectIdentifier(layer as AnyObject))
+            }
+        }
+        record(lmHead)
+        for layer in model.layers {
+            let a = layer.selfAttention
+            record(a.queryProj)
+            record(a.keyProj)
+            record(a.valueProj)
+            record(a.gateProj)
+            record(a.outputProj)
+            let mlp = layer.mlp
+            record(mlp.gateProj)
+            record(mlp.upProj)
+            record(mlp.downProj)
+        }
+        CBv2VerifyNVFP4.evict(layerIDs: ids)
+        CBv2VerifyScales.evict(layerIDs: ids)
+        CBv2SmallProjection.evict(layerIDs: ids)
     }
 
     /// Runs each fused verify kernel once per set of template values (the
@@ -765,22 +827,12 @@ enum MuseGlimmerVerifyProjections {
     static let enabled = environment["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"] != "0"
     static let selfTest = environment["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ_SELFTEST"] == "1"
     static let maximumRows = 8
-    static let midTrunkFlushLayer: Int = {
-        if let raw = environment["CBV2_MID_TRUNK_FLUSH"], let v = Int(raw) { return v }
-        return 16
-    }()
-    static let nvfp4GroupedQKVGMode: Int =
-        environment["CBV2_NVFP4_QKVG_GROUPED"].flatMap(Int.init) ?? 1
-    static let nvfp4AllEnabled: Bool =
-        environment["CBV2_NVFP4_ALL"] != "0"
-    static let nvfp4LMHeadEnabled: Bool =
-        environment["CBV2_NVFP4_LMHEAD"] == "1"
-    static let denseGroupedEnabled: Bool =
-        environment["CBV2_DENSE_GROUPED"] != "0"
-    static let fp8DownSmallEnabled: Bool = {
-        if let raw = environment["CBV2_FP8_DOWN_SMALL"] { return raw != "0" }
-        return CBv2SmallProjection.fp8RowGroups >= 2
-    }()
+    static let midTrunkFlushLayer = 16
+    static let nvfp4GroupedQKVGMode = 1
+    static let nvfp4AllEnabled = true
+    static let nvfp4LMHeadEnabled = false
+    static let denseGroupedEnabled = true
+    static let fp8DownSmallEnabled: Bool = CBv2SmallProjection.fp8RowGroups >= 2
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var checkedOutputs = 0
@@ -1137,10 +1189,11 @@ extension MuseGlimmerTextModel {
             }
         }
         if lmHead is ModelOptWeightOnlyNVFP4Linear, let width = inputs(lmHead) {
-            eval(
-                (1 ... MuseGlimmerVerifyProjections.maximumRows).map {
-                    verifyOutputLogits(MLXArray.zeros([1, $0, width], dtype: dtype))
-                })
+            // Evaluate one row count at a time so `[1, r, vocab]` warmup logits
+            // do not accumulate across all 8 widths in flight simultaneously.
+            for r in 1 ... MuseGlimmerVerifyProjections.maximumRows {
+                eval(verifyOutputLogits(MLXArray.zeros([1, r, width], dtype: dtype)))
+            }
             if CBv2VerifyScales.fusedLMHeadEnabled {
                 var fusedWarm = [MLXArray]()
                 for r in 1 ... MuseGlimmerVerifyProjections.maximumRows {
