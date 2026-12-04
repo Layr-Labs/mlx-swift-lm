@@ -229,13 +229,13 @@ public enum CBv2VerifyScales {
         nvfp4Header + """
 
             inline bfloat16_t cbv2_lm_readout(
-                bfloat16_t raw, bfloat16_t mult, bfloat16_t cap, bool has_cap
+                bfloat16_t raw, float mult, float cap, bool has_cap
             ) {
-                bfloat16_t scaled = raw * mult;
+                bfloat16_t scaled = bfloat16_t(float(raw) * mult);
                 if (has_cap) {
-                    bfloat16_t q = scaled / cap;
+                    bfloat16_t q = bfloat16_t(float(scaled) / cap);
                     bfloat16_t t = bfloat16_t(metal::precise::tanh(float(q)));
-                    scaled = t * cap;
+                    scaled = bfloat16_t(float(t) * cap);
                 }
                 return scaled;
             }
@@ -319,10 +319,10 @@ public enum CBv2VerifyScales {
         const device T* xr0 = x + size_t(min(int(fn), V - 1)) * K + 4 * fm;
         const device T* xr1 = x + size_t(min(int(fn + 1), V - 1)) * K + 4 * fm;
 
-        const bfloat16_t mult = bfloat16_t(rparams[0]);
-        const bfloat16_t cap = bfloat16_t(rparams[1]);
-        const bool has_cap = rparams[1] > 0.0f;
-        const float fmult = float(mult);
+        const float mult = rparams[0];
+        const float cap = rparams[1];
+        const bool has_cap = rparams[2] > 0.0f;
+        const float fmult = mult;
         const bool can_skip = has_cap && fmult > 1e-6f && fmult < 1e6f;
         const float inv_mult = can_skip ? (1.0f / fmult) : 0.0f;
         const float ts = tensor_scale[0];

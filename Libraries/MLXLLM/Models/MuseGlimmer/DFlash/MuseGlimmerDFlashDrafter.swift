@@ -3051,9 +3051,9 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
             const int start = int(chunk) * chunk_size;
             const int end = min(V, start + chunk_size);
             const device bfloat16_t* row_ptr = logits + size_t(row) * size_t(V);
-            const bfloat16_t b_mult = bfloat16_t(params[0]);
-            const bfloat16_t b_cap = bfloat16_t(params[1]);
-            const bool has_cap = params[1] > 0.0f;
+            const float f_mult = params[0];
+            const float f_cap = params[1];
+            const bool has_cap = params[2] > 0.0f;
 
             float best_raw = -INFINITY;
             int best_idx = V;
@@ -3066,9 +3066,11 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
                 best_raw = raw_f;
                 best_idx = i;
               }
-              bfloat16_t s_bf = raw_bf * b_mult;
+              bfloat16_t s_bf = bfloat16_t(float(raw_bf) * f_mult);
               if (has_cap) {
-                s_bf = bfloat16_t(metal::precise::tanh(float(s_bf / b_cap))) * b_cap;
+                const bfloat16_t q_bf = bfloat16_t(float(s_bf) / f_cap);
+                const bfloat16_t t_bf = bfloat16_t(metal::precise::tanh(float(q_bf)));
+                s_bf = bfloat16_t(float(t_bf) * f_cap);
               }
               const float sc = float(s_bf);
               if (sc > best_sc) {
@@ -3178,7 +3180,7 @@ public final class MuseGlimmerDFlashDrafter: CBv2MTPAdvisoryHistoryDrafter,
         let rows = logits.dim(0)
         let vocab = logits.dim(1)
         let chunks = 64
-        let params = MLXArray([outputMultiplier, softcap])
+        let params = cbv2CachedReadoutParams(outputMultiplier: outputMultiplier, softcap: softcap)
         let partials = argMaxConfStage1(
             [logits, params],
             template: [("V_", vocab)],

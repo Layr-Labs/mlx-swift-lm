@@ -794,10 +794,83 @@ public enum VerifyFusedQK {
     }
 
     public static var isEnabled: Bool {
-        enabledOverrideForTesting ?? enabled
+        guard enabledOverrideForTesting ?? enabled else { return false }
+        return ropeCalibration.valid
     }
 
     public static var fusedWriteEnabled: Bool { isEnabled }
+
+    /// Calibrates `RX2_FMA_X1_` once against the live `MLXFast.RoPE` kernel on
+    /// this GPU + metallib. `rope.metal` writes `rx2 = x1 * sin + x2 * cos`
+    /// without explicit `fma`, which AGX lowers differently across GPU
+    /// generations (e.g., `fma(x2, cos, x1 * sin)` on M4 vs `fma(x1, sin, x2 * cos)`
+    /// on M5). Fails closed (`valid: false`) if neither FMA order is bit-exact.
+    private static let ropeCalibration: (valid: Bool, rx2FmaX1: Bool) = {
+        Device.withDefaultDevice(.gpu) {
+            let heads = 32
+            let kvHeads = 2
+            let headDim = 128
+            let length = 8
+            let eps: Float = 1e-5
+            let qScale: Float = 0.75
+            let theta: Float = 500_000.0
+            let qRaw = (MLXRandom.normal(
+                [1, length, heads * headDim], key: MLXRandom.key(0x524F_5045)) * 4.0)
+                .asType(.bfloat16)
+            let kRaw = (MLXRandom.normal(
+                [1, length, kvHeads * headDim], key: MLXRandom.key(0x524F_5046)) * 4.0)
+                .asType(.bfloat16)
+            let ones = MLXArray.ones([headDim], dtype: .bfloat16)
+            let params = cachedQKParams(
+                eps: eps, queryScale: qScale, ropeBase: theta, ropeScale: 1.0)
+            let testOffsets: [Int32] = [64, 70, 512, 1025]
+            var refs: [(MLXArray, MLXArray, MLXArray)] = []
+            for off in testOffsets {
+                let offsets = MLXArray([off])
+                var refQ = MLXFast.rmsNorm(
+                    qRaw.reshaped(1, length, heads, headDim), weight: ones, eps: eps)
+                refQ = (refQ.asType(.float32) * qScale).asType(.bfloat16).transposed(0, 2, 1, 3)
+                refQ = MLXFast.RoPE(
+                    refQ, dimensions: headDim, traditional: false, base: theta, scale: 1.0,
+                    offset: offsets)
+                var refK = MLXFast.rmsNorm(
+                    kRaw.reshaped(1, length, kvHeads, headDim), weight: ones, eps: eps
+                ).transposed(0, 2, 1, 3)
+                refK = MLXFast.RoPE(
+                    refK, dimensions: headDim, traditional: false, base: theta, scale: 1.0,
+                    offset: offsets)
+                refs.append((offsets, refQ, refK))
+            }
+            eval(refs.flatMap { [$0.0, $0.1, $0.2] } + [qRaw, kRaw, params])
+
+            for rx2FmaX1 in [false, true] {
+                var totalDiff = 0
+                for (offsets, refQ, refK) in refs {
+                    let out = kernel(
+                        [qRaw, kRaw, offsets, params, dummyTreeMeta],
+                        template: [
+                            ("H_", heads), ("KVH_", kvHeads), ("D_", headDim), ("L_", length),
+                            ("ROPE_", true), ("OFFB_", 0), ("TREE_POS_", Int(0x7654_3210)),
+                            ("DYN_TREE_", false), ("RX2_FMA_X1_", rx2FmaX1),
+                        ],
+                        grid: (32, length * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
+                        outputShapes: [[1, length, heads, headDim], [1, length, kvHeads, headDim]],
+                        outputDTypes: [.bfloat16, .bfloat16])
+                    let gotQ = out[0].transposed(0, 2, 1, 3)
+                    let gotK = out[1].transposed(0, 2, 1, 3)
+                    let qDiff = sum(gotQ.view(dtype: .uint16) .!= refQ.view(dtype: .uint16))
+                    let kDiff = sum(gotK.view(dtype: .uint16) .!= refK.view(dtype: .uint16))
+                    eval(qDiff, kDiff)
+                    totalDiff += qDiff.item(Int.self) + kDiff.item(Int.self)
+                    if totalDiff > 0 { break }
+                }
+                if totalDiff == 0 {
+                    return (true, rx2FmaX1)
+                }
+            }
+            return (false, false)
+        }
+    }()
 
     static let source = """
         uint lane = thread_position_in_threadgroup.x;
@@ -859,13 +932,12 @@ public enum VerifyFusedQK {
             float sintheta = metal::fast::sin(theta);
             float x1 = low ? v[i] : other;
             float x2 = low ? other : v[i];
-            // Match MLX `rope.metal` FMA contraction order on both halves:
-            // without explicit `fma`, LLVM folds `low ? rx1 : rx2` into
-            // `v[i] * cos +/- other * sin`, flipping the FMA operand on the
-            // upper half (`low == false`) and introducing 1-ULP BF16 diffs.
+            // Match live MLX `rope.metal` FMA contraction order on both halves.
             float res = low
                 ? metal::fma(x1, costheta, -(x2 * sintheta))
-                : metal::fma(x2, costheta, x1 * sintheta);
+                : (RX2_FMA_X1_
+                    ? metal::fma(x1, sintheta, x2 * costheta)
+                    : metal::fma(x2, costheta, x1 * sintheta));
             dst[i] = static_cast<bfloat16_t>(res);
           }
         } else {
@@ -938,7 +1010,9 @@ public enum VerifyFusedQK {
             float x2 = low ? other : v[i];
             float res = low
                 ? metal::fma(x1, costheta, -(x2 * sintheta))
-                : metal::fma(x2, costheta, x1 * sintheta);
+                : (RX2_FMA_X1_
+                    ? metal::fma(x1, sintheta, x2 * costheta)
+                    : metal::fma(x2, costheta, x1 * sintheta));
             out4[i] = static_cast<bfloat16_t>(res);
           }
         } else {
@@ -1034,7 +1108,7 @@ public enum VerifyFusedQK {
                     ("H_", heads), ("KVH_", kvHeads), ("D_", headDim), ("L_", l),
                     ("S_", target.pageSize), ("ROPE_", ropeBase != nil), ("OFFB_", 0),
                     ("TREE_POS_", Int(dynTree ? 0x7654_3210 : posDeltas)),
-                    ("DYN_TREE_", dynTree),
+                    ("DYN_TREE_", dynTree), ("RX2_FMA_X1_", ropeCalibration.rx2FmaX1),
                 ],
                 grid: (32, l * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
                 outputShapes: [[1, l, heads, headDim], [1]],
@@ -1085,6 +1159,7 @@ public enum VerifyFusedQK {
                             ("H_", heads), ("KVH_", kvHeads), ("D_", headDim), ("L_", l),
                             ("S_", pageSize), ("ROPE_", base != nil), ("OFFB_", 0),
                             ("TREE_POS_", Int(0x7654_3210)), ("DYN_TREE_", false),
+                            ("RX2_FMA_X1_", ropeCalibration.rx2FmaX1),
                         ],
                         grid: (32, l * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
                         outputShapes: [[1, l, heads, headDim], [1]],
@@ -1109,6 +1184,7 @@ public enum VerifyFusedQK {
                                 ("H_", heads), ("KVH_", kvHeads), ("D_", headDim), ("L_", l),
                                 ("S_", pageSize), ("ROPE_", base != nil), ("OFFB_", 0),
                                 ("TREE_POS_", Int(0x7654_3210)), ("DYN_TREE_", true),
+                                ("RX2_FMA_X1_", ropeCalibration.rx2FmaX1),
                             ],
                             grid: (32, l * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
                             outputShapes: [[1, l, heads, headDim], [1]],
@@ -1210,7 +1286,7 @@ public enum VerifyFusedQK {
                     ("H_", heads), ("KVH_", kvHeads), ("D_", headDim), ("L_", l),
                     ("ROPE_", ropeBase != nil), ("OFFB_", offB),
                     ("TREE_POS_", Int(dynTree ? 0x7654_3210 : posDeltas)),
-                    ("DYN_TREE_", dynTree),
+                    ("DYN_TREE_", dynTree), ("RX2_FMA_X1_", ropeCalibration.rx2FmaX1),
                 ],
                 grid: (32, b * l * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
                 outputShapes: [[b, l, heads, headDim], [b, l, kvHeads, headDim]],

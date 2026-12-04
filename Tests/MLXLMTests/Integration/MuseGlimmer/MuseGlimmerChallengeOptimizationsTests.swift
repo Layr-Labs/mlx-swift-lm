@@ -859,16 +859,18 @@ struct MuseGlimmerChallengeOptimizationsTests {
         let theta: Float = 500_000.0
         let qkNorm = MuseGlimmerUnitRMSNorm(eps: eps)
         let rope = RoPE(dimensions: headDim, traditional: false, base: theta, scale: 1.0)
-        for qkScaleFactor: Float in [1.0, 0.75] {
+        for qkScaleFactor: Float in [1.0, 0.75, 3.87] {
             for length in [1, 2, 4, 8] {
                 for off in [0, 48, 63, 64, 70, 512, 1025] {
                     let qRaw =
-                        (MuseGlimmerFixture.hostTensor(
-                            [1, length, heads * headDim], seed: UInt64(100 + off + length)) * 2.5)
+                        (MLXRandom.normal(
+                            [1, length, heads * headDim],
+                            key: MLXRandom.key(UInt64(1000 + off * 17 + length))) * 4.0)
                         .asType(.bfloat16)
                     let kRaw =
-                        (MuseGlimmerFixture.hostTensor(
-                            [1, length, kvHeads * headDim], seed: UInt64(200 + off + length)) * 2.5)
+                        (MLXRandom.normal(
+                            [1, length, kvHeads * headDim],
+                            key: MLXRandom.key(UInt64(2000 + off * 17 + length))) * 4.0)
                         .asType(.bfloat16)
                     let offsets = MLXArray([Int32(off)])
                     eval(qRaw, kRaw, offsets)
@@ -1183,5 +1185,94 @@ struct MuseGlimmerChallengeOptimizationsTests {
         let treeKilled = try await run(drafter: drafter, id: 3)
         #expect(treeKilled.dynTreeCalls == 0, "CBV2_TREE_LOW=0 must disable dynamic tree verify")
         #expect(treeKilled.tokens == serial.tokens)
+    }
+
+    @Test("VerifyFusedNorms bit-exactness at 30B width=6656 against MuseGlimmerFusion")
+    func verifyFusedNormsWidth6656BitExactness() throws {
+        let width = 6656
+        let eps1: Float = 1e-8
+        let eps2: Float = 1e-5
+        let key = MLXRandom.key(777)
+        let keys = MLXRandom.split(key: key, into: 6)
+        let w1 = (MLXRandom.normal([width], key: keys[0]) * 0.25).asType(.bfloat16)
+        let w2 = (MLXRandom.normal([width], key: keys[1]) * 0.25).asType(.bfloat16)
+        let eps1Arr = MLXArray(eps1)
+        let eps2Arr = MLXArray(eps2)
+        eval(w1, w2, eps1Arr, eps2Arr)
+
+        for scale in [Float(1e-4), 1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1000.0] {
+            for rows in [1, 4, 8] {
+                let residual = (MLXRandom.normal([1, rows, width], key: keys[2]) * scale).asType(.bfloat16)
+                let x = (MLXRandom.normal([1, rows, width], key: keys[3]) * scale).asType(.bfloat16)
+                eval(residual, x)
+
+                let refH = MuseGlimmerFusion.addCenteredRMSNorm([residual, x, w1, eps1Arr])[0]
+                let refY = MuseGlimmerFusion.centeredRMSNorm([refH, w2, eps2Arr])[0]
+                let (fastH, fastY) = VerifyFusedNorms.fusedAddNormNorm(
+                    residual: residual, x: x, w1: w1, eps1: eps1, w2: w2, eps2: eps2, fastVec: true)
+                let (slowH, slowY) = VerifyFusedNorms.fusedAddNormNorm(
+                    residual: residual, x: x, w1: w1, eps1: eps1, w2: w2, eps2: eps2, fastVec: false)
+                eval(refH, refY, fastH, fastY, slowH, slowY)
+
+                let diffFastH = sum(fastH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(Int.self)
+                let diffFastY = sum(fastY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(Int.self)
+                let diffSlowH = sum(slowH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(Int.self)
+                let diffSlowY = sum(slowY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(Int.self)
+
+                #expect(
+                    diffFastH == 0 && diffFastY == 0 && diffSlowH == 0 && diffSlowY == 0,
+                    "scale=\(scale) rows=\(rows): diffFastH=\(diffFastH) diffFastY=\(diffFastY) diffSlowH=\(diffSlowH) diffSlowY=\(diffSlowY)"
+                )
+            }
+        }
+    }
+
+    @Test("cbv2FusedReadoutTopTwoAndNonFinite matches BF16 softcapped readout on saturation ties")
+    func fusedReadoutTopTwoSoftcapTieExactness() throws {
+        let vocab = 202_048
+        let mult: Float = 0.19611613513818404
+        for cap: Float in [20.0, 1.0, 0.0] {
+            var rawVals = [Float](repeating: -10.0, count: vocab)
+            rawVals[1161] = 116.0
+            rawVals[4440] = 118.0
+            rawVals[38] = 123.0
+            rawVals[1574] = 124.0
+            let raw = MLXArray(rawVals, [1, 1, vocab]).asType(.bfloat16)
+            eval(raw)
+
+            var refLogits = raw * mult
+            if cap > 0 {
+                refLogits = tanh(refLogits / cap) * cap
+            }
+            let refTop = cbv2TopTwoRows(refLogits)
+            let got = cbv2FusedReadoutTopTwoAndNonFinite(raw, outputMultiplier: mult, softcap: cap)
+            eval(refTop.ids, refTop.values, got.ids, got.values, got.nonFinite)
+
+            let refIDs = refTop.ids.asArray(Int32.self)
+            let gotIDs = got.ids.asArray(Int32.self)
+            let refV = refTop.values.asArray(Float.self)
+            let gotV = got.values.asArray(Float.self)
+            #expect(
+                gotIDs == refIDs && gotV.map(\.bitPattern) == refV.map(\.bitPattern),
+                "cap=\(cap): refIDs=\(refIDs) gotIDs=\(gotIDs) refV=\(refV) gotV=\(gotV)")
+        }
+
+        // Also sweep all 65,536 finite/non-finite BF16 bit patterns in chunks of 4,096
+        // through `cbv2FusedReadoutTopTwoAndNonFinite` vs MLX `outputLogits` + `cbv2TopTwoRows`.
+        let allBits = MLXArray((0 ..< 65_536).map(UInt16.init)).view(dtype: .bfloat16)
+            .reshaped([1, 16, 4_096])
+        let cap: Float = 20.0
+        var refAll = allBits * mult
+        refAll = tanh(refAll / cap) * cap
+        let refTopAll = cbv2TopTwoRows(refAll)
+        let refNF = isNaN(sum(refAll - refAll, axes: [2])).asType(.int32)
+        let gotAll = cbv2FusedReadoutTopTwoAndNonFinite(
+            allBits, outputMultiplier: mult, softcap: cap)
+        eval(refTopAll.ids, refTopAll.values, refNF, gotAll.ids, gotAll.values, gotAll.nonFinite)
+        #expect(gotAll.ids.asArray(Int32.self) == refTopAll.ids.asArray(Int32.self))
+        #expect(
+            gotAll.values.asArray(Float.self).map(\.bitPattern)
+                == refTopAll.values.asArray(Float.self).map(\.bitPattern))
+        #expect(gotAll.nonFinite.asArray(Int32.self) == refNF.asArray(Int32.self))
     }
 }

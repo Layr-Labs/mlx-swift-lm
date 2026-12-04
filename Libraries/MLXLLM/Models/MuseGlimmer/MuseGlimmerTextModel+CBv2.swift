@@ -385,17 +385,20 @@ extension MuseGlimmerTextModel {
             outputMultiplier: configuration.outputMultiplier,
             softcap: configuration.finalLogitSoftcapping)
         {
-            if MuseGlimmerVerifyProjections.selfTest,
-                let product = CBv2VerifyScales.product(lmHead, trunk.normed),
-                product.ndim == 3, product.dtype == .bfloat16
-            {
-                let ref = cbv2FusedReadoutTopTwoAndNonFinite(
-                    product,
-                    outputMultiplier: configuration.outputMultiplier,
-                    softcap: configuration.finalLogitSoftcapping)
+            if MuseGlimmerVerifyProjections.selfTest {
+                let refLogits = outputLogits(trunk.normed)
+                let batch = refLogits.dim(0)
+                let width = refLogits.dim(1)
+                let vocabulary = refLogits.dim(2)
+                let refTopTwo = cbv2TopTwoRows(refLogits.reshaped([1, batch * width, vocabulary]))
+                let refNF = isNaN(sum(refLogits - refLogits, axes: [2])).asType(.int32)
                 MuseGlimmerVerifyProjections.requireEqualBits(
                     [fused.ids, fused.values, fused.nonFinite],
-                    [ref.ids, ref.values, ref.nonFinite],
+                    [
+                        refTopTwo.ids.reshaped([batch, width, 2]).asType(.int32),
+                        refTopTwo.values.reshaped([batch, width, 2]).asType(.float32),
+                        refNF,
+                    ],
                     kind: "nvfp4.lm_head.fused_top2",
                     rows: MuseGlimmerNumerics.rows(trunk.normed))
             }
@@ -1027,18 +1030,18 @@ extension MuseGlimmerTextModel {
             const uint idx = thread_position_in_grid.x;
             const uint n4 = uint(N4_);
             if (idx >= n4) { return; }
-            const bfloat16_t mult = bfloat16_t(params[0]);
-            const bfloat16_t cap = bfloat16_t(params[1]);
+            const float mult = params[0];
+            const float cap = params[1];
             const device vec<bfloat16_t, 4>* src = (const device vec<bfloat16_t, 4>*)x;
             device vec<bfloat16_t, 4>* dst = (device vec<bfloat16_t, 4>*)y;
             const vec<bfloat16_t, 4> v = src[idx];
             vec<bfloat16_t, 4> o;
             #pragma unroll
             for (short i = 0; i < 4; i++) {
-              const bfloat16_t s = v[i] * mult;
-              const bfloat16_t q = s / cap;
+              const bfloat16_t s = bfloat16_t(float(v[i]) * mult);
+              const bfloat16_t q = bfloat16_t(float(s) / cap);
               const bfloat16_t t = bfloat16_t(metal::precise::tanh(float(q)));
-              o[i] = t * cap;
+              o[i] = bfloat16_t(float(t) * cap);
             }
             dst[idx] = o;
             """)
@@ -1056,7 +1059,8 @@ extension MuseGlimmerTextModel {
             let n4 = product.size / 4
             let tg = 256
             let gridX = ((n4 + tg - 1) / tg) * tg
-            let params = MLXArray([configuration.outputMultiplier, cap])
+            let params = cbv2CachedReadoutParams(
+                outputMultiplier: configuration.outputMultiplier, softcap: cap)
             return Self.readoutKernel(
                 [product, params],
                 template: [("N4_", n4)],
