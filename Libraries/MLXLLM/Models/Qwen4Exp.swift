@@ -1061,13 +1061,15 @@ final class Qwen4ExpAttention: Module {
         outputs.reserveCapacity(B)
         for (row, view) in scope.caches.enumerated() {
             let slice = row ..< row + 1
-            let (ready, _) = updateIndexer(
+            // Dense attention does not read the index history. A row without
+            // committed history (for example an assistant head that replayed
+            // only K/V) clears its side-state exactly as its one-row call does.
+            _ = updateIndexer(
                 hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
                 textPositions: nil, length: L,
                 prepared: {
                     (window.queries[slice], window.rawKeys[slice], window.positions[slice])
                 })
-            precondition(ready, "Qwen4 batched QSA is missing the row's committed index history")
             Qwen4ExpQSAInvocation.recordDense()
             if bankAttends {
                 if !view.qwen4HasWriteFault, let layer = view as? PagedLayerCache,

@@ -173,10 +173,12 @@ enum Qwen4ExpBatchedQSA {
         // request from its original offset-based RoPE to explicit M-RoPE.
         // Never infer absence by comparing plane values: genuine media
         // decode positions may also have three identical planes.
+        // No positions: offset-based RoPE whatever the scope says (a cohort's
+        // draft step runs outside the target's position scope).
+        guard let positions else { return nil }
         if CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch) == false {
             return nil
         }
-        guard let positions else { return nil }
         precondition(row >= 0 && row < batch)
         if positions.ndim == 2, positions.shape == [batch, length] {
             return positions[row ..< row + 1, 0...]
