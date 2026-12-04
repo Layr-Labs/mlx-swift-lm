@@ -2296,16 +2296,26 @@ extension Qwen4ExpTextModel: CBv2RecurrentLanguageModelPrefillForwardable {
             }
             return attending
         }
+        typealias P = Qwen4ExpDecodeProfile
+        let sample = P.beginPrefill(
+            inputs: inputs, contextTokens: (attending.first as? KVCache)?.offset ?? 0)
+        let totalStart = P.now()
         let hidden = model.cbv2Forward(
             inputs, inputEmbeddings: inputEmbedding, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds)
+        let result: MLXArray
         switch requirement {
         case .evaluationOnly:
-            return hidden[0..., -1, 0 ..< 1]
+            result = hidden[0..., -1, 0 ..< 1]
         case .lastPositionLogits:
             let last = hidden[0..., -1, 0...]
-            return headLogits(last)
+            result = headLogits(last)
         }
+        if let sample {
+            sample.modelNs = P.now() &- totalStart
+            P.endFine(sample, logits: result, totalStart: totalStart)
+        }
+        return result
     }
 }
 

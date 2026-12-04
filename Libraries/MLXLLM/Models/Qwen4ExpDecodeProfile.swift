@@ -184,6 +184,23 @@ enum Qwen4ExpDecodeProfile {
         return sample
     }
 
+    /// `DARKBLOOM_QWEN4_PREFILL_PROFILE=1`: a synchronized per-stage sample of
+    /// every B1 prefill chunk (diagnostic; the stage syncs add a little time).
+    static let prefillProfileEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_PROFILE"] == "1"
+
+    static func beginPrefill(inputs: MLXArray, contextTokens: Int) -> Sample? {
+        guard prefillProfileEnabled, inputs.ndim == 2, inputs.dim(0) == 1 else { return nil }
+        lock.lock()
+        fineCalls += 1
+        let sample = Sample(
+            callIndex: fineCalls, contextTokens: contextTokens, width: inputs.dim(1),
+            mode: .synchronized)
+        activeSample = sample
+        lock.unlock()
+        return sample
+    }
+
     /// In build-only mode `graphBuildNs` is the un-forced construction time
     /// of the whole call; the final eval is then timed separately so the
     /// line reads like `[qwen4-decode-coarse]` with a per-stage breakdown.
