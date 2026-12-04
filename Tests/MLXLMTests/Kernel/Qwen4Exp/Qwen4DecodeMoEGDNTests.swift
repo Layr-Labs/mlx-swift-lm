@@ -1391,7 +1391,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         // B rows (multirow decode [8, 1, C], cohort windows [4, 2, C]): every
         // row's SiLU is MLX's too.
         for (rows, columns) in [(8, 1), (4, 2)] {
-            let xr = x.reshaped(rows, columns * (steps / (rows * columns)) * 0 + columns, -1)
+            let xr = x.reshaped(rows, columns, -1)
             let stateR = MLXArray.zeros([rows, 3, xr.dim(2)], dtype: .bfloat16)
             var tapsR = [Float](repeating: 0, count: xr.dim(2) * 4)
             for c in 0 ..< xr.dim(2) { tapsR[c * 4 + 3] = 1 }
