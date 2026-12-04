@@ -445,18 +445,42 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInputPermanentlyIneligible = true
             return nil
         }
-        // No trainable parameter under the four projections: each one's
-        // arrays (`weight`, `scales`, `biases`; the guards above exclude
-        // `bias` and a global scale) are in its own `noGrad` set, which is
-        // what `trainableParameters()` filters on. Checked on every forward
-        // without walking and flattening the layer's parameter tree.
+        // Qwen4 reads the projections' noGrad sets; Qwen 3.5/3.6 keeps the
+        // tree walk. The two can differ once a projection's module has been
+        // explicitly frozen and then unfrozen (see
+        // `testFrozenCheckMatchesTheTreeWalk`); inference never does that.
+        guard
+            Qwen35GDNFrozenCheck.usesNoGrad(qwen4: qkNormalization == .qwen4L2)
+                ? inputProjectionsFrozenByNoGrad(qkv, z, b, a)
+                : inputProjectionsFrozenByTreeWalk()
+        else { return nil }
+        return (qkv, z, b, a)
+    }
+
+    /// No trainable parameter under the four projections: each one's arrays
+    /// (`weight`, `scales`, `biases`; the guards before exclude `bias` and a
+    /// global scale) are in its own `noGrad` set, which is what
+    /// `trainableParameters()` filters on. Checked on every forward without
+    /// walking and flattening the layer's parameter tree.
+    func inputProjectionsFrozenByNoGrad(
+        _ qkv: QuantizedLinear, _ z: QuantizedLinear, _ b: QuantizedLinear,
+        _ a: QuantizedLinear
+    ) -> Bool {
         func frozen(_ projection: QuantizedLinear) -> Bool {
             let keys = projection.noGrad()
             return keys.contains("weight") && keys.contains("scales")
                 && (projection.biases == nil || keys.contains("biases"))
         }
-        guard frozen(qkv), frozen(z), frozen(b), frozen(a) else { return nil }
-        return (qkv, z, b, a)
+        return frozen(qkv) && frozen(z) && frozen(b) && frozen(a)
+    }
+
+    /// The original check: no key of the layer's flattened trainable
+    /// parameters lies under an input projection.
+    func inputProjectionsFrozenByTreeWalk() -> Bool {
+        let prefixes = ["in_proj_qkv.", "in_proj_z.", "in_proj_b.", "in_proj_a."]
+        return !trainableParameters().flattened().contains(where: { key, _ in
+            prefixes.contains(where: key.hasPrefix)
+        })
     }
 
     @discardableResult
@@ -3776,4 +3800,24 @@ final class Qwen4GDNRowBatch {
         convRows = []
         ssmRows = []
     }
+}
+
+
+/// The Gated DeltaNet fused input projection's frozen-state check. Qwen 3.5
+/// and 3.6 walk the layer's flattened trainable parameters (the original
+/// check). Qwen4 (`qwen4L2`) reads each input projection's own `noGrad` set,
+/// which avoids the walk on every decode forward.
+/// `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK=1` (read once) gives Qwen4 the walk
+/// too.
+enum Qwen35GDNFrozenCheck {
+    static func usesNoGrad(qwen4: Bool) -> Bool { qwen4 && !treeWalk }
+
+    static let treeWalkByEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var treeWalkOverride: Bool?
+    static var treeWalk: Bool { treeWalkOverride ?? treeWalkByEnvironment }
 }
