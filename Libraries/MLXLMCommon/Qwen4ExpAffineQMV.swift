@@ -780,6 +780,21 @@ public enum Qwen4ExpAffineQMV: Sendable {
         return (front.swiglu, front.gateLogit, front.routed, ids, scores)
     }
 
+    /// `DARKBLOOM_QWEN4_MULTIROW_MOE_EXPERT_ORDER=1`: multirow fronts with
+    /// their ids routed in their own launch dispatch each routed tile's
+    /// assignments in expert order (`moeFrontExpertOrderKernel`). Experimental,
+    /// off: it measured no faster (the per-row cost is not repeated reads).
+    /// Read once.
+    public static let multirowExpertOrder: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_MOE_EXPERT_ORDER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var expertOrderOverride: Bool?
+    /// Tests: the expert-order source was built (its routed lines matched).
+    public static var hasExpertOrderKernel: Bool { moeFrontExpertOrderKernel != nil }
+
     private static func moeFront(
         x: MLXArray,
         gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
@@ -857,6 +872,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let adjacentKernel = routerLogits == nil ? moeFrontRowsKernel : moeFrontRoutedRowsKernel
         let adjacent = rowsAdjacent && rows > 1 && adjacentKernel != nil
         if adjacent { kernel = adjacentKernel! }
+        let expertOrder =
+            adjacent && routerLogits == nil && (expertOrderOverride ?? multirowExpertOrder)
+            && moeFrontExpertOrderKernel != nil
+        if expertOrder { kernel = moeFrontExpertOrderKernel! }
         let tileRows = split ? 4 : blockN
         let sharedTiles = (sharedN + tileRows - 1) / tileRows
         let routedTiles = intermediate / tileRows
@@ -891,7 +910,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("I_SIZE", intermediate),
                 ("R_TILES", routedTiles),
                 ("TOPK", topK),
-            ],
+            ] + (expertOrder ? [("ROWS", rows)] : []),
             grid: adjacent
                 ? (simdWidth, simdgroups * rows, sharedTiles + 1 + topK * routedTiles)
                 : (simdWidth, simdgroups * (sharedTiles + 1 + topK * routedTiles), rows),
@@ -1773,6 +1792,52 @@ private let moeFrontRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
         tile: "n_tile"),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
+
+/// `moeFrontRowsKernel` with each routed tile's assignments (every row's
+/// `TOPK` experts) dispatched in order of expert id, then assignment: the
+/// assignments of an expert several rows chose read its tile back to back
+/// (one read from memory, the rest from cache) instead of at their rows'
+/// slot ranks. Threadgroup (tile, position p) finds the assignment of rank p
+/// by counting; each assignment's arithmetic and output slot are unchanged.
+private let qwen4MoEFrontExpertOrderSource = qwen4RowsAdjacent(
+    qwen4MoEFrontSourceTemplate
+        .replacingOccurrences(
+            of: "  const int t = int(n_tile) - N_TILES - 1;\n"
+                + "  const int k = t / R_TILES;\n"
+                + "  const int out_row = (t % R_TILES) * BN + (SPLIT ? 0 : int(sg) * 4);\n"
+                + "  const int slot = int(b_idx) * TOPK + k;",
+            with: """
+                          const int t = int(n_tile) - N_TILES - 1;
+                          const int position = (t % TOPK) * ROWS + int(b_idx);
+                          int found = 0;
+                          for (int j = int(lane); j < ROWS * TOPK; j += 32) {
+                            const uint e = idx[j];
+                            int rank = 0;
+                            for (int i = 0; i < ROWS * TOPK; ++i) {
+                              const uint f = idx[i];
+                              rank += (f < e || (f == e && i < j)) ? 1 : 0;
+                            }
+                            if (rank == position) {
+                              found = j + 1;
+                            }
+                          }
+                          const int slot = simd_max(found) - 1;
+                          const int out_row = (t / TOPK) * BN + (SPLIT ? 0 : int(sg) * 4);
+                          const device T* x_row = x + (slot / TOPK) * K_SIZE;
+                """)
+        .replacingOccurrences(of: "/*EXPERT*/", with: "          const uint expert = idx[slot];"),
+    tile: "n_tile")
+
+private let moeFrontExpertOrderKernel: MLXFast.MLXFastKernel? =
+    qwen4MoEFrontExpertOrderSource.contains("const int position = ")
+    ? MLXFast.metalKernel(
+        name: "qwen4_moe_front_expert_order",
+        inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+            "w_r", "s_r", "b_r", "idx"],
+        outputNames: ["y", "yl", "yr"],
+        source: qwen4MoEFrontExpertOrderSource,
+        header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
+        ensureRowContiguous: true) : nil
 
 private let moeFrontRoutedRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_front_routed_rows",
