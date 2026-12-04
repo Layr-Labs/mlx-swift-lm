@@ -77,8 +77,11 @@ enum Qwen4ExpMoEDecodeFolds {
         multirow && (rowsAdjacentOverride ?? multirowRowsAdjacent)
     }
 
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var routerLaunchOverride: Bool?
     static func routesInOwnLaunch(multirow: Bool, tokenRows: Int) -> Bool {
-        multirow && multirowFolds && multirowRouterLaunch && tokenRows >= routerLaunchRows
+        multirow && multirowFolds && (routerLaunchOverride ?? multirowRouterLaunch)
+            && tokenRows >= routerLaunchRows
     }
 
     /// Rows the folds serve for this call: `multirowRows` for exact multirow
