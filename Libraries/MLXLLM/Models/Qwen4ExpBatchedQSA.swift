@@ -107,6 +107,10 @@ final class Qwen4ExpBatchedQSAPolicyState {
 /// Qwen4 target (read once per process).
 public enum Qwen4ExpMultirow {
     public static let environmentKey = "DARKBLOOM_QWEN4_MULTIROW"
+    /// Tests only: harvest bank rows' index history before the bank call
+    /// writes their K/V (the ordering that lost the history), to exercise
+    /// the refusal of a batched window that has no history to select from.
+    nonisolated(unsafe) static var harvestsBankRowsBeforeTheWriteForTesting = false
     /// Rows one exact multirow forward accepts.
     public static let maximumRows = 8
 

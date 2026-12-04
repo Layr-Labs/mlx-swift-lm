@@ -20,6 +20,11 @@ public protocol CBv2Qwen4GatheredCache: AnyObject {
     /// QSA must preserve canonical per-token dispatch when a window crosses
     /// the dense/sparse boundary, not treat that window as ordinary prefill.
     var qwen4SerializesRectangularAttention: Bool { get }
+    /// Record a typed fault for a window this cache cannot serve exactly
+    /// (`reason`), so the engine rejects the graph and retires its rows with
+    /// an error instead of the process trapping. False when the cache has no
+    /// fault latch (the caller then keeps its precondition).
+    func qwen4RefuseWindow(_ reason: String) -> Bool
 
     func updateKVAndAdvanceOffsets(
         keys: MLXArray, values: MLXArray
@@ -42,6 +47,7 @@ extension CBv2Qwen4GatheredCache {
     public func qwen4ValidateProjectedKV(keys: MLXArray, values: MLXArray) -> Bool {
         !qwen4HasWriteFault
     }
+    public func qwen4RefuseWindow(_ reason: String) -> Bool { false }
 
     public func clearQwen4IndexerState() {
         qwen4IndexKeys = nil

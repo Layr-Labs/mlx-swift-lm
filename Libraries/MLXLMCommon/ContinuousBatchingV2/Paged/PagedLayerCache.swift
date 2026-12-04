@@ -2124,6 +2124,11 @@ extension PagedLayerCache: CBv2Qwen4GatheredCache {
             layerIndex: layerIndex)
     }
     public var qwen4SerializesRectangularAttention: Bool { mtpSerializesRectangularAttention }
+    public func qwen4RefuseWindow(_ reason: String) -> Bool {
+        pool.writeValidation.refuse(
+            reason, expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+        return true
+    }
 }
 
 extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
