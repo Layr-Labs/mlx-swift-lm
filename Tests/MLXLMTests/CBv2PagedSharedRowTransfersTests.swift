@@ -105,4 +105,71 @@ struct CBv2PagedSharedRowTransfersTests {
             #expect(bits(a.values) == bits(b.values))
         }
     }
+
+    /// MTP cohort verify windows (rectangular, serialized per column) share
+    /// the write and read passes too: every column of every row equals the
+    /// row's window verified alone.
+    @Test func sharedRowTransfersMatchVerifyWindowsAlone() throws {
+        let prompts = [59, 200, 31]
+        let width = 5
+        let shared = try backend()
+        let alone = try backend()
+        let sharedRows = try prompts.map {
+            try #require(
+                shared.makeSequenceState(layerKinds: [layer], promptLength: $0, maxLength: 512)[0]
+                    as? PagedSequenceKV)
+        }
+        let aloneRows = try prompts.map {
+            try #require(
+                alone.makeSequenceState(layerKinds: [layer], promptLength: $0, maxLength: 512)[0]
+                    as? PagedSequenceKV)
+        }
+        defer {
+            for row in sharedRows { shared.release([row]) }
+            for row in aloneRows { alone.release([row]) }
+        }
+        let sharedCache = shared.makeLayerCaches()[0]
+        let aloneCache = alone.makeLayerCaches()[0]
+        for (index, prompt) in prompts.enumerated() {
+            let q = input([1, queryHeads, prompt, headDim], seed: UInt64(400 + index))
+            let k = input([1, kvHeads, prompt, headDim], seed: UInt64(500 + index))
+            let v = input([1, kvHeads, prompt, headDim], seed: UInt64(600 + index))
+            for (cache, row) in [(sharedCache, sharedRows[index]), (aloneCache, aloneRows[index])] {
+                cache.setRows([row])
+                eval(cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, sinks: nil))
+                eval(cache.innerState())
+            }
+        }
+        sharedCache.mtpSerializesRectangularAttention = true
+        aloneCache.mtpSerializesRectangularAttention = true
+        let before = PagedSharedRowTransfersInvocation.snapshot()
+        for round in 0 ..< 3 {
+            let rows = prompts.count
+            let q = input([rows, queryHeads, width, headDim], seed: UInt64(4000 + round))
+            let k = input([rows, kvHeads, width, headDim], seed: UInt64(5000 + round))
+            let v = input([rows, kvHeads, width, headDim], seed: UInt64(6000 + round))
+            sharedCache.setRows(sharedRows)
+            let together = sharedCache.updateAndAttend(
+                queries: q, keys: k, values: v, scale: scale, sinks: nil)
+            eval(together)
+            eval(sharedCache.innerState())
+            for row in 0 ..< rows {
+                let r = row ..< row + 1
+                aloneCache.setRows([aloneRows[row]])
+                let one = aloneCache.updateAndAttend(
+                    queries: q[r], keys: k[r], values: v[r], scale: scale, sinks: nil)
+                eval(one)
+                eval(aloneCache.innerState())
+                #expect(bits(together[r]) == bits(one), "round=\(round) row=\(row)")
+            }
+        }
+        #expect(PagedSharedRowTransfersInvocation.snapshot().calls - before.calls == 3)
+        for (sharedRow, aloneRow) in zip(sharedRows, aloneRows) {
+            let a = sharedRow.gatherRange(start: 0, count: sharedRow.absoluteOffset)
+            let b = aloneRow.gatherRange(start: 0, count: aloneRow.absoluteOffset)
+            eval(a.keys, a.values, b.keys, b.values)
+            #expect(bits(a.keys) == bits(b.keys))
+            #expect(bits(a.values) == bits(b.values))
+        }
+    }
 }
