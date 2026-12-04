@@ -1,6 +1,7 @@
+import Foundation
 import MLX
 import MLXNN
-import XCTest
+import Testing
 
 @testable import MLXLLM
 @testable import MLXLMCommon
@@ -8,13 +9,13 @@ import XCTest
 /// Exact multirow serving of a native miniature `qwen4_moe` target through
 /// EngineV2 on a segmented paged backend: concurrent greedy requests (plain
 /// decode and MTP cohorts) emit exactly the tokens each request emits alone.
-final class Qwen4MultirowEngineTests: XCTestCase {
+/// Swift Testing: XCTest under `swift test` drops assertions recorded after an
+/// `await` in an async test, and every check here follows one.
+@Suite(
+    .serialized,
+    .enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
+struct Qwen4MultirowEngineTests {
     private var chunk: Int { max(32, CBv2AttentionV1.queryBlockSize) }
-
-    override func setUpWithError() throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
-    }
 
     private func model(budget: Int = 16) -> Qwen4ExpTextModel {
         var c = Qwen4ExpTextConfiguration()
@@ -101,15 +102,15 @@ final class Qwen4MultirowEngineTests: XCTestCase {
     /// sparse attention); 256 keeps every row dense (shared rotary/index
     /// math, one paged bank call with shared K/V transfers).
     private func check(mtp: Bool, budget: Int = 16) async throws {
-        XCTAssertTrue(Qwen4ExpMultirow.isEnabled(modelType: "qwen4_moe_text"))
+        #expect(Qwen4ExpMultirow.isEnabled(modelType: "qwen4_moe_text"))
         let target = model(budget: budget)
-        XCTAssertEqual(target.cbv2Qwen4MaximumBatchRows, Qwen4ExpMultirow.maximumRows)
-        XCTAssertTrue(target.cbv2Qwen4BatchesByDefault)
+        #expect(target.cbv2Qwen4MaximumBatchRows == Qwen4ExpMultirow.maximumRows)
+        #expect(target.cbv2Qwen4BatchesByDefault)
         let alone = try engine(target: target, rows: 1, mtp: mtp)
         var expected: [CBv2RequestID: [Int]] = [:]
         for request in requests() {
             let out = await cbv2SchedCollect(try alone.submit(request), timeoutSeconds: 60)
-            XCTAssertEqual(out.finishReason, .length)
+            #expect(out.finishReason == .length)
             expected[request.id] = out.tokens
         }
         await alone.shutdown()
@@ -125,38 +126,105 @@ final class Qwen4MultirowEngineTests: XCTestCase {
                 group.addTask { (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60)) }
             }
             for await (id, out) in group {
-                XCTAssertEqual(out.finishReason, .length, "\(id)")
+                #expect(out.finishReason == .length, "\(id)")
                 actual[id] = out.tokens
             }
         }
         for request in requests() {
-            XCTAssertEqual(actual[request.id], expected[request.id], "mtp=\(mtp) \(request.id)")
+            #expect(actual[request.id] == expected[request.id], "mtp=\(mtp) \(request.id)")
         }
-        XCTAssertGreaterThanOrEqual(Qwen4ExpBatchedQSAInvocation.snapshot().maximumBatch, 2)
+        #expect(Qwen4ExpBatchedQSAInvocation.snapshot().maximumBatch >= 2)
         if budget > 128 {
-            XCTAssertGreaterThan(PagedSharedRowTransfersInvocation.snapshot().calls, sharedBefore)
+            #expect(PagedSharedRowTransfersInvocation.snapshot().calls > sharedBefore)
         }
         if mtp {
-            let metrics = try XCTUnwrap(together.mtpMetricsSnapshot())
-            XCTAssertGreaterThan(metrics.draftedTokens, 0)
-            XCTAssertGreaterThan(Qwen4ExpMTPCohortDraftInvocation.snapshot().calls, draftsBefore)
+            let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(metrics.draftedTokens > 0)
+            #expect(Qwen4ExpMTPCohortDraftInvocation.snapshot().calls > draftsBefore)
         }
         await together.shutdown()
     }
 
-    func testConcurrentPlainRowsMatchRowsAlone() async throws {
+    @Test func testConcurrentPlainRowsMatchRowsAlone() async throws {
         try await check(mtp: false)
     }
 
-    func testConcurrentMTPCohortRowsMatchRowsAlone() async throws {
+    @Test func testConcurrentMTPCohortRowsMatchRowsAlone() async throws {
         try await check(mtp: true)
     }
 
-    func testConcurrentDensePlainRowsMatchRowsAlone() async throws {
+    @Test func testConcurrentDensePlainRowsMatchRowsAlone() async throws {
         try await check(mtp: false, budget: 256)
     }
 
-    func testConcurrentDenseMTPCohortRowsMatchRowsAlone() async throws {
+    @Test func testConcurrentDenseMTPCohortRowsMatchRowsAlone() async throws {
         try await check(mtp: true, budget: 256)
+    }
+
+    /// Rounds in even 4-token blocks of the shortest row, depth zero in odd
+    /// ones and from 12 tokens on (the tail stays round-free, as in
+    /// `Inkling2DSparkDepthZeroChainedTests`).
+    private static let schedule: @Sendable ([Int]) -> Int? = { counts in
+        let count = counts.min() ?? 0
+        return count >= 12 || (count / 4) % 2 == 1 ? 0 : nil
+    }
+
+    private func cohortRun(
+        _ target: Qwen4ExpTextModel, chaining: Bool
+    ) async throws -> (tokens: [CBv2RequestID: [Int]], metrics: CBv2MTPMetrics, chained: Int) {
+        let engine = try engine(target: target, rows: 4, mtp: true)
+        let driver = try #require(engine.loopForTesting.mtp)
+        driver.depthZeroChaining = chaining
+        driver.planDepthLimitForTesting = Self.schedule
+        let streams = try requests().map { (id: $0.id, stream: try engine.submit($0)) }
+        var tokens: [CBv2RequestID: [Int]] = [:]
+        for item in streams {
+            let out = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+            #expect(out.finishReason == .length, "\(item.id)")
+            tokens[item.id] = out.tokens
+        }
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        let chained = engine.chainedStepCount
+        await engine.shutdown()
+        return (tokens, metrics, chained)
+    }
+
+    /// The Qwen4 drafter takes ordinary-decode history on an exact multirow
+    /// target, so a cohort plan held at depth zero runs as ordinary chained
+    /// decode instead of a seed step: the same tokens as every row alone and as
+    /// the seed-step run, the same rounds and accepted drafts, more chained
+    /// steps and fewer seed steps.
+    @Test func testDepthZeroCohortPlansChainWithTheSameTokensAndRounds() async throws {
+        let target = model(budget: 256)
+        let probe = try Qwen4ExpInlineMTPAssistant(
+            configuration: target.configuration, blockSize: 3, target: target,
+            verificationMode: .rectangular)
+        #expect(probe.supportsOrdinaryDecodeHistory)
+        #expect(probe.supportsDepthZeroChaining)
+
+        let alone = try engine(target: target, rows: 1, mtp: false)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests() {
+            expected[request.id] =
+                await cbv2SchedCollect(try alone.submit(request), timeoutSeconds: 60).tokens
+        }
+        await alone.shutdown()
+
+        let seeded = try await cohortRun(target, chaining: false)
+        let chained = try await cohortRun(target, chaining: true)
+        for request in requests() {
+            #expect(seeded.tokens[request.id] == expected[request.id], "seeded \(request.id)")
+            #expect(chained.tokens[request.id] == expected[request.id], "chained \(request.id)")
+        }
+        print(
+            "qwen4 depth-zero cohort: rounds \(seeded.metrics.rounds)/\(chained.metrics.rounds) "
+                + "seed steps \(seeded.metrics.seedSteps) -> \(chained.metrics.seedSteps), "
+                + "chained steps \(seeded.chained) -> \(chained.chained)")
+        #expect(chained.metrics.rounds > 0)
+        #expect(chained.metrics.rounds == seeded.metrics.rounds)
+        #expect(chained.metrics.draftedTokens == seeded.metrics.draftedTokens)
+        #expect(chained.metrics.acceptedTokens == seeded.metrics.acceptedTokens)
+        #expect(chained.metrics.seedSteps < seeded.metrics.seedSteps)
+        #expect(chained.chained > seeded.chained)
     }
 }

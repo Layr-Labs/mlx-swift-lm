@@ -474,4 +474,51 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             }
         }
     }
+
+    /// Chained multirow decode steps whose rows hand back the previous step's
+    /// staged views reuse the batched states: every output and state stays
+    /// bit-identical to concatenating the rows each step.
+    func testQwen4UnchangedCohortReusesBatchedStatesWithTheSameBytes() throws {
+        let gdn = try qwen4GDN(seed: 29)
+        let batch = 3
+        let steps = 4
+        let initial = withRandomState(MLXRandom.RandomState(seed: 700)) {
+            (0 ..< batch).map { _ in
+                CBv2RecurrentLayerState(
+                    conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                        .asType(.bfloat16),
+                    ssm: (MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                        .asType(.float32)) as CBv2RecurrentLayerState?
+            }
+        }
+        let inputs = (0 ..< steps).map { step in
+            withRandomState(MLXRandom.RandomState(seed: UInt64(710 + step))) {
+                (MLXRandom.normal([batch, 1, 256]) * 0.5).asType(.bfloat16)
+            }
+        }
+        for state in initial { eval(state!.conv!, state!.ssm!) }
+        for input in inputs { eval(input) }
+        func run(reuse: Bool) -> [(MLXArray, [CBv2RecurrentLayerState])] {
+            Qwen4GDNRowBatch.$enabledOverride.withValue(reuse) {
+                var states = initial
+                var results: [(MLXArray, [CBv2RecurrentLayerState])] = []
+                for input in inputs {
+                    let step = gdn.cbv2Recurrent(input, states: states)
+                    eval([step.output] + step.states.flatMap { [$0.conv!, $0.ssm!] })
+                    results.append((step.output, step.states))
+                    states = step.states.map { $0 as CBv2RecurrentLayerState? }
+                }
+                return results
+            }
+        }
+        let reference = run(reuse: false)
+        let reused = run(reuse: true)
+        for (step, (expected, actual)) in zip(reference, reused).enumerated() {
+            assertBitIdentical(actual.0, expected.0, "output step \(step)")
+            for row in 0 ..< batch {
+                assertBitIdentical(actual.1[row].conv!, expected.1[row].conv!, "conv \(step)/\(row)")
+                assertBitIdentical(actual.1[row].ssm!, expected.1[row].ssm!, "ssm \(step)/\(row)")
+            }
+        }
+    }
 }
