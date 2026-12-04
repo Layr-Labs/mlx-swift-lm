@@ -118,6 +118,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
     let capturesPositions: Bool
     var capturesConvPositions: Bool { capturesPositions }
     private var inputs: [Int: [MLXArray]] = [:]
+    private var stridedInputs: [Int: (conv: [MLXArray], ssm: [MLXArray])] = [:]
+    private var zeroConv: MLXArray?
+    private var zeroSSM: MLXArray?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
 
     init(
@@ -180,6 +183,51 @@ final class Inkling2EngineStepState: Inkling2StepState {
         ]
         inputs[slot] = split
         return split
+    }
+
+    /// Per-row packed states (`conv`: `[1, k, 2*kv]`, `ssm`: `[1, k, 2*hidden]`)
+    /// for multi-slot (`B = 2..8`) layer kernels without launching `rowStateGatherKernel`.
+    func stridedStates(slot: Int) -> (conv: [MLXArray], ssm: [MLXArray])? {
+        guard Inkling2Kernels.stateStridedActive,
+            recurrentState.count >= 2, recurrentState.count <= 8
+        else { return nil }
+        if let cached = stridedInputs[slot] { return cached }
+        let k = configuration.convKernelSize - 1
+        guard k > 0 else { return nil }
+        let kv = channels(.key)
+        let hidden = channels(.postAttention)
+        let convShape = [1, k, 2 * kv]
+        let ssmShape = [1, k, 2 * hidden]
+        var convRows: [MLXArray] = []
+        var ssmRows: [MLXArray] = []
+        convRows.reserveCapacity(recurrentState.count)
+        ssmRows.reserveCapacity(recurrentState.count)
+        for evaluation in recurrentState {
+            let state = evaluation.inputState(modelLayerIndex: slot)
+            let c: MLXArray
+            if let existing = state?.conv {
+                c = existing
+            } else {
+                let z = zeroConv ?? MLXArray.zeros(convShape, dtype: dtype)
+                zeroConv = z
+                c = z
+            }
+            let s: MLXArray
+            if let existing = state?.ssm {
+                s = existing
+            } else {
+                let z = zeroSSM ?? MLXArray.zeros(ssmShape, dtype: dtype)
+                zeroSSM = z
+                s = z
+            }
+            guard c.shape == convShape, c.dtype == dtype, s.shape == ssmShape, s.dtype == dtype
+            else { return nil }
+            convRows.append(contiguous(c))
+            ssmRows.append(contiguous(s))
+        }
+        let result = (conv: convRows, ssm: ssmRows)
+        stridedInputs[slot] = result
+        return result
     }
 
     func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? {

@@ -602,6 +602,198 @@ struct Inkling2DSparkTests {
         drafter.releaseRequestState(state)
     }
 
+    @Test func fusedProjectionsMatchSeparateProjections() throws {
+        let f = try Self.fixture()
+        Inkling2DSparkModel.$fuseProjOverride.withValue(true) {
+            if f.model.layers.contains(where: {
+                $0.attention.qkvProjWeight == nil || $0.attention.kvContextProjWeight == nil
+                    || $0.mlp.gateUpProjWeight == nil
+            }) {
+                f.model.prepareDerivedWeights()
+            }
+        }
+        let depth = f.model.configuration.draftTokens
+        for index in 0 ..< f.cases {
+            let features = try #require(f.arrays["case\(index).features"])
+            let anchor = try #require(f.arrays["case\(index).anchor"]).item(Int32.self)
+            for layer in 0 ..< f.model.configuration.numHiddenLayers {
+                let (kFused, vFused) = Inkling2DSparkModel.$fuseProjOverride.withValue(true) {
+                    f.model.contextKV(layer: layer, features: features, start: 0)
+                }
+                let (kSeparate, vSeparate) = Inkling2DSparkModel.$fuseProjOverride.withValue(false)
+                {
+                    f.model.contextKV(layer: layer, features: features, start: 0)
+                }
+                eval(kFused, vFused, kSeparate, vSeparate)
+                #expect(Self.maxAbs(kFused, kSeparate) <= 0.02, "case \(index) layer \(layer) k")
+                #expect(Self.maxAbs(vFused, vSeparate) <= 0.02, "case \(index) layer \(layer) v")
+            }
+            let fused = Inkling2DSparkModel.$fuseProjOverride.withValue(true) {
+                Self.directProposal(f, features: features, anchor: anchor, depth: depth)
+            }
+            let separate = Inkling2DSparkModel.$fuseProjOverride.withValue(false) {
+                Self.directProposal(f, features: features, anchor: anchor, depth: depth)
+            }
+            #expect(fused.drafts == separate.drafts, "case \(index) drafts")
+            #expect(Self.cosine(fused.hidden, separate.hidden) > 0.9999, "case \(index) cosine")
+        }
+
+        let drafter = Self.makeDrafter(f)
+        func batchedDrafts(fused: Bool) throws -> [Int32] {
+            try Inkling2DSparkModel.$fuseProjOverride.withValue(fused) {
+                var states: [any CBv2MTPRequestState] = []
+                var tokens: [MLXArray] = []
+                var seeds: [MLXArray] = []
+                for index in 0 ..< f.cases {
+                    let features = try #require(f.arrays["case\(index).features"])
+                    let anchor = try #require(f.arrays["case\(index).anchor"]).item(Int32.self)
+                    let n = features.dim(0)
+                    let state = drafter.makeRequestState()
+                    try drafter.configureRequestState(state, maximumSequenceLength: n + 64)
+                    drafter.observeCommittedTarget(
+                        .init(
+                            tokens: MLXArray.zeros([1, n], dtype: .int32),
+                            hidden: features.reshaped(1, n, -1)),
+                        requestState: state)
+                    states.append(state)
+                    tokens.append(MLXArray([anchor]).reshaped(1, 1))
+                    seeds.append(features[(n - 1)...].reshaped(1, 1, -1))
+                }
+                let out = drafter.draftBlock(
+                    tokens: tokens, hidden: seeds, requestStates: states, depth: depth)
+                eval([out] + states.flatMap { drafter.evaluationTargets(for: $0) })
+                for state in states { drafter.releaseRequestState(state) }
+                return out.asArray(Int32.self)
+            }
+        }
+        #expect(try batchedDrafts(fused: true) == batchedDrafts(fused: false))
+    }
+
+    @Test func packedRowContextsMatchPaddedBatchedBlock() throws {
+        let f = try Self.fixture()
+        let drafter = Self.makeDrafter(f)
+        let depth = f.model.configuration.draftTokens
+        for trimRows in [false, true] {
+            func run(packContext: Bool) throws -> [Int32] {
+                try Inkling2DSparkModel.$packContextOverride.withValue(packContext) {
+                    var states: [any CBv2MTPRequestState] = []
+                    var tokens: [MLXArray] = []
+                    var seeds: [MLXArray] = []
+                    for index in 0 ..< f.cases {
+                        let full = try #require(f.arrays["case\(index).features"])
+                        let trim = trimRows ? min(index * 3, max(0, full.dim(0) - 4)) : 0
+                        let features = full[0 ..< (full.dim(0) - trim)]
+                        let anchor = try #require(f.arrays["case\(index).anchor"])
+                            .item(Int32.self)
+                        let n = features.dim(0)
+                        let state = drafter.makeRequestState()
+                        try drafter.configureRequestState(state, maximumSequenceLength: n + 64)
+                        drafter.observeCommittedTarget(
+                            .init(
+                                tokens: MLXArray.zeros([1, n], dtype: .int32),
+                                hidden: features.reshaped(1, n, -1)),
+                            requestState: state)
+                        states.append(state)
+                        tokens.append(MLXArray([anchor]).reshaped(1, 1))
+                        seeds.append(features[(n - 1)...].reshaped(1, 1, -1))
+                    }
+                    let out = drafter.draftBlock(
+                        tokens: tokens, hidden: seeds, requestStates: states, depth: depth)
+                    eval([out] + states.flatMap { drafter.evaluationTargets(for: $0) })
+                    for state in states { drafter.releaseRequestState(state) }
+                    return out.asArray(Int32.self)
+                }
+            }
+            let packed = try run(packContext: true)
+            let padded = try run(packContext: false)
+            #expect(packed == padded, "trimRows=\(trimRows)")
+        }
+    }
+
+    @Test func eagerFlushMatchesDeferredFlush() throws {
+        let f = try Self.fixture()
+        let drafter = Self.makeDrafter(f)
+        let c = f.model.configuration
+        let features = try #require(f.arrays["case4.features"])
+        let n = features.dim(0)
+        #expect(n >= 36)
+
+        func rows(_ range: Range<Int>) -> MLXArray {
+            features[range].reshaped(1, range.count, features.dim(1))
+        }
+
+        func runSequence(eager: Bool) throws -> [[Int32]] {
+            try Inkling2DSparkDrafter.$eagerFlushOverride.withValue(eager) {
+                let state = drafter.makeRequestState()
+                let internalState = try #require(state as? Inkling2DSparkDrafter.State)
+                try drafter.configureRequestState(state, maximumSequenceLength: n + 64)
+                func observe(_ range: Range<Int>) {
+                    drafter.observeCommittedTarget(
+                        .init(
+                            tokens: MLXArray.zeros([1, range.count], dtype: .int32),
+                            hidden: rows(range)),
+                        requestState: state)
+                }
+                func stepRound(anchor: Int32, position: Int, depth: Int) -> [Int32] {
+                    let seed = rows((position - 1) ..< position)
+                    let out = drafter.draftBlock(
+                        tokens: [MLXArray([anchor]).reshaped(1, 1)], hidden: [seed],
+                        requestStates: [state], depth: depth)
+                    eval([out] + drafter.evaluationTargets(for: state))
+                    return out.asArray(Int32.self)
+                }
+
+                var rounds: [[Int32]] = []
+                observe(0 ..< 12)
+                let d0 = stepRound(anchor: 7, position: 12, depth: c.draftTokens)
+                rounds.append(d0)
+                let writtenBeforeFinalize = internalState.paged?.written ?? 0
+                drafter.finalizeRound(
+                    requestState: state, confirmedInputTokens: 4,
+                    committedDraftTokens: MLXArray(Array(d0.prefix(3))).reshaped(1, 3),
+                    committedTargetHidden: rows(12 ..< 15))
+                if eager {
+                    #expect(internalState.pending.isEmpty)
+                    #expect(internalState.paged?.written == writtenBeforeFinalize + 3)
+                } else {
+                    #expect(internalState.pendingRows == 3)
+                    #expect(internalState.paged?.written == writtenBeforeFinalize)
+                }
+
+                let d1 = stepRound(anchor: 11, position: 16, depth: 2)
+                rounds.append(d1)
+                drafter.finalizeRound(
+                    requestState: state, confirmedInputTokens: 1,
+                    committedDraftTokens: MLXArray.zeros([1, 0], dtype: .int32),
+                    committedTargetHidden: rows(16 ..< 16))
+                #expect(internalState.pending.isEmpty)
+
+                observe(16 ..< 17)
+                observe(17 ..< 18)
+                let d2 = stepRound(anchor: 3, position: 18, depth: c.draftTokens)
+                rounds.append(d2)
+                drafter.finalizeRound(
+                    requestState: state, confirmedInputTokens: 8,
+                    committedDraftTokens: MLXArray(d2).reshaped(1, -1),
+                    committedTargetHidden: rows(18 ..< 25))
+                if eager {
+                    #expect(internalState.pending.isEmpty)
+                } else {
+                    #expect(internalState.pendingRows == 7)
+                }
+
+                let d3 = stepRound(anchor: 9, position: 26, depth: 1)
+                rounds.append(d3)
+                drafter.releaseRequestState(state)
+                return rounds
+            }
+        }
+
+        let eagerRounds = try runSequence(eager: true)
+        let deferredRounds = try runSequence(eager: false)
+        #expect(eagerRounds == deferredRounds)
+    }
+
     /// Real checkpoint drafter against the CPU reference
     /// (`B/fixtures/sdk-mtp/real-*.safetensors`). Runs only when
     /// `INKLING2_DSPARK_WEIGHTS` (checkpoint dir) and `INKLING2_DSPARK_FIXTURE`

@@ -46,6 +46,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }
 
+    /// Flush accepted context K/V immediately on `finalizeRound` so
+    /// `contextKV` + paged append run before the next round's `draftBlock`.
+    /// On by default; `DARKBLOOM_INKLING2_DSPARK_EAGER_FLUSH=0` defers
+    /// flushing to `beginRound`.
+    @TaskLocal static var eagerFlushOverride: Bool? = nil
+    static let eagerFlushFromEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_EAGER_FLUSH"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static var eagerFlushEnabled: Bool { eagerFlushOverride ?? eagerFlushFromEnvironment }
+
     /// Submit the round's context writes, block forward and base-logit bounds
     /// before building the Markov chain, so the GPU starts them while the host
     /// builds the rest. Values are unchanged; only submission order moves.
@@ -512,6 +524,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             (keys: $0.keys, values: $0.values, mask: nil)
                         })
                 }, axis: 0)
+        } else if batch > 1, model.canPackRowContexts(rowContexts) {
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, rowContexts: rowContexts)
         } else {
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
                 Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
@@ -598,10 +613,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let values = concatenated(
             zip(rows, lengths).map { pad($0.0.values, $0.1) }, axis: 0)
         guard lengths.contains(where: { $0 != longest }) else { return (keys, values, nil) }
-        let columns = MLXArray(Int32(0) ..< Int32(longest + block)).reshaped(1, -1)
-        let limits = MLXArray(lengths.map { Int32($0) }).reshaped(-1, 1)
-        let visible = (columns .< limits) .|| (columns .>= Int32(longest))
-        return (keys, values, visible.reshaped(rows.count, 1, 1, longest + block))
+        return (
+            keys, values,
+            Inkling2DSparkModel.contextMask(lengths: lengths, longest: longest, block: block)
+        )
     }
 
     public func evaluationTargets(for requestState: any CBv2MTPRequestState) -> [MLXArray] {
@@ -625,6 +640,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if n > 0 { s.pending.append(committedTargetHidden) }
         s.committedInputCount += confirmedInputTokens
         clearRound(s)
+        if Self.eagerFlushEnabled, !s.pending.isEmpty, s.paged != nil {
+            flushContext(s)
+            let targets = s.arrays
+            if !targets.isEmpty {
+                asyncEval(targets)
+            }
+        }
     }
 
     /// Context writes are committed target truth and stay; the seed row they

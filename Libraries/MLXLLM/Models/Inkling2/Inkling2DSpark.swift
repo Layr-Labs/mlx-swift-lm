@@ -27,6 +27,13 @@ final class Inkling2DSparkAttention: Module {
     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ModuleInfo(key: "k_norm_ctx") var kNormContext: RMSNorm
 
+    /// Derived concatenated `[q_proj; k_proj; v_proj]` weight (`[q + 2*kv, hidden]`),
+    /// populated by `prepareDerivedWeights()`.
+    var qkvProjWeight: MLXArray?
+    /// Derived concatenated `[k_proj_ctx; v_proj_ctx]` weight (`[2*kv, hidden]`),
+    /// populated by `prepareDerivedWeights()`.
+    var kvContextProjWeight: MLXArray?
+
     init(_ c: Inkling2DSparkConfiguration) {
         let q = c.numAttentionHeads * c.headDim
         let kv = c.numKeyValueHeads * c.headDim
@@ -47,6 +54,10 @@ final class Inkling2DSparkMLP: Module {
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
+    /// Derived concatenated `[gate_proj; up_proj]` weight (`[2*intermediate, hidden]`),
+    /// populated by `prepareDerivedWeights()`.
+    var gateUpProjWeight: MLXArray?
+
     init(_ c: Inkling2DSparkConfiguration) {
         _gateProj.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
         _upProj.wrappedValue = Linear(c.hiddenSize, c.intermediateSize, bias: false)
@@ -54,8 +65,17 @@ final class Inkling2DSparkMLP: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gate = gateProj(x).asType(.float32)
-        let up = upProj(x).asType(.float32)
+        let gate: MLXArray
+        let up: MLXArray
+        if Inkling2DSparkModel.fuseProjActive, let gateUpProjWeight {
+            let intermediate = gateProj.weight.dim(0)
+            let gateUp = matmul(x, gateUpProjWeight.transposed())
+            gate = gateUp[.ellipsis, 0 ..< intermediate].asType(.float32)
+            up = gateUp[.ellipsis, intermediate...].asType(.float32)
+        } else {
+            gate = gateProj(x).asType(.float32)
+            up = upProj(x).asType(.float32)
+        }
         // silu(gate) * up in fp32, rounded once.
         return downProj((gate / (1 + exp(-gate)) * up).asType(x.dtype))
     }
@@ -348,6 +368,17 @@ public final class Inkling2DSparkModel: Module {
     var eps: Float { configuration.rmsNormEps }
     var dtype: DType { maskEmbedding.dtype }
 
+    /// `DARKBLOOM_INKLING2_DSPARK_FUSE_PROJ=0` keeps separate `q_proj/k_proj/v_proj`,
+    /// `k_proj_ctx/v_proj_ctx`, and `gate_proj/up_proj` projections.
+    static let fuseProjEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_PROJ"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    @TaskLocal static var fuseProjOverride: Bool? = nil
+    static var fuseProjActive: Bool { fuseProjOverride ?? fuseProjEnabled }
+
     /// Weights derived from loaded parameters. Call after every weight update.
     public func prepareDerivedWeights() {
         let c = configuration
@@ -361,7 +392,48 @@ public final class Inkling2DSparkModel: Module {
         rnnStateWeight = weight[0..., 0 ..< (2 * r)].transposed()
         rnnContextWeight = weight[0..., (2 * r)...].transposed()
         rnnBias = markovHead.rnnProjection.bias!.asType(.float32)
-        eval(fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnContextWeight!, rnnBias!)
+        var evalList: [MLXArray] = [
+            fuseAlpha!, ropeFrequencies!, rnnStateWeight!, rnnContextWeight!, rnnBias!,
+        ]
+        for layer in layers {
+            let attn = layer.attention
+            if Self.fuseProjActive,
+                attn.qProj.bias == nil, attn.kProj.bias == nil, attn.vProj.bias == nil,
+                attn.qProj.weight.dtype == attn.kProj.weight.dtype,
+                attn.qProj.weight.dtype == attn.vProj.weight.dtype
+            {
+                let qkv = concatenated(
+                    [attn.qProj.weight, attn.kProj.weight, attn.vProj.weight], axis: 0)
+                attn.qkvProjWeight = qkv
+                evalList.append(qkv)
+            } else {
+                attn.qkvProjWeight = nil
+            }
+            if Self.fuseProjActive,
+                attn.kProjContext.bias == nil, attn.vProjContext.bias == nil,
+                attn.kProjContext.weight.dtype == attn.vProjContext.weight.dtype
+            {
+                let kvCtx = concatenated(
+                    [attn.kProjContext.weight, attn.vProjContext.weight], axis: 0)
+                attn.kvContextProjWeight = kvCtx
+                evalList.append(kvCtx)
+            } else {
+                attn.kvContextProjWeight = nil
+            }
+            let mlp = layer.mlp
+            if Self.fuseProjActive,
+                mlp.gateProj.bias == nil, mlp.upProj.bias == nil,
+                mlp.gateProj.weight.dtype == mlp.upProj.weight.dtype
+            {
+                let gateUp = concatenated(
+                    [mlp.gateProj.weight, mlp.upProj.weight], axis: 0)
+                mlp.gateUpProjWeight = gateUp
+                evalList.append(gateUp)
+            } else {
+                mlp.gateUpProjWeight = nil
+            }
+        }
+        eval(evalList)
     }
 
     /// Folds `hidden_out` into the unembedding in fp32 chunks (the reference
@@ -428,16 +500,141 @@ public final class Inkling2DSparkModel: Module {
         let layer = layers[index]
         let n = features.dim(0)
         let context = mixFeatures(features, row: index, weight: layer.featureNorm.weight)
-        var keys = layer.attention.kProjContext(context)
-            .reshaped(1, n, c.numKeyValueHeads, c.headDim)
-        let values = layer.attention.vProjContext(context)
-            .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        var keys: MLXArray
+        let values: MLXArray
+        if Self.fuseProjActive, let kvContextWeight = layer.attention.kvContextProjWeight {
+            let kvDim = c.numKeyValueHeads * c.headDim
+            let kv = matmul(context, kvContextWeight.transposed())
+            keys = kv[0..., 0 ..< kvDim].reshaped(1, n, c.numKeyValueHeads, c.headDim)
+            values = kv[0..., kvDim...]
+                .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        } else {
+            keys = layer.attention.kProjContext(context)
+                .reshaped(1, n, c.numKeyValueHeads, c.headDim)
+            values = layer.attention.vProjContext(context)
+                .reshaped(1, n, c.numKeyValueHeads, c.headDim).transposed(0, 2, 1, 3)
+        }
         keys = inkling2DSparkRMS(keys, layer.attention.kNormContext.weight, eps: eps)
             .asType(dtype).transposed(0, 2, 1, 3)
         return (rope(keys, offset: start), values)
     }
 
     // MARK: Block
+
+    /// `DARKBLOOM_INKLING2_DSPARK_PACK_CTX=0` falls back to `padded(_:block:)`
+    /// + per-layer concatenation on multi-row rounds.
+    static let packContextEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_PACK_CTX"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    @TaskLocal static var packContextOverride: Bool? = nil
+    static var packContextActive: Bool { packContextOverride ?? packContextEnabled }
+
+    private static let packContextKernels = Dictionary(
+        uniqueKeysWithValues: (2 ... 8).map { batch in
+            let inputNames =
+                ["blockK", "blockV", "lengths"]
+                + (0 ..< batch).flatMap { ["k\($0)", "v\($0)"] }
+            let cases = (0 ..< batch).map {
+                "case \($0): kv = k\($0)[src]; vv = v\($0)[src]; break;"
+            }.joined(separator: "\n                        ")
+            let kernel = MLXFast.metalKernel(
+                name: "inkling2_dspark_pack_ctx_\(batch)",
+                inputNames: inputNames,
+                outputNames: ["outK", "outV"],
+                source: """
+                    const uint idx = thread_position_in_grid.x;
+                    if (idx >= uint(TOTAL)) return;
+                    const uint d = idx % uint(D);
+                    uint tmp = idx / uint(D);
+                    const uint t = tmp % uint(T_OUT);
+                    tmp /= uint(T_OUT);
+                    const uint h = tmp % uint(KVH);
+                    const uint b = tmp / uint(KVH);
+                    const uint len = uint(lengths[b]);
+                    T kv = static_cast<T>(0);
+                    T vv = static_cast<T>(0);
+                    if (t < len) {
+                        const size_t src = (size_t(h) * len + t) * uint(D) + d;
+                        switch (b) {
+                        \(cases)
+                        }
+                    } else if (t >= uint(LONGEST)) {
+                        const size_t src = ((size_t(b) * uint(KVH) + h) * uint(BLOCK) + (t - uint(LONGEST))) * uint(D) + d;
+                        kv = blockK[src];
+                        vv = blockV[src];
+                    }
+                    outK[idx] = kv;
+                    outV[idx] = vv;
+                    """,
+                ensureRowContiguous: true)
+            return (batch, kernel)
+        })
+
+    private enum LayerContext {
+        case prepared(keys: MLXArray, values: MLXArray, mask: MLXArray?)
+        case perRow(
+            rows: [(keys: MLXArray, values: MLXArray)], lengths: MLXArray, longest: Int,
+            mask: MLXArray?)
+    }
+
+    static func contextMask(lengths: [Int], longest: Int, block: Int) -> MLXArray? {
+        guard lengths.contains(where: { $0 != longest }) else { return nil }
+        let columns = MLXArray(Int32(0) ..< Int32(longest + block)).reshaped(1, -1)
+        let limits = MLXArray(lengths.map { Int32($0) }).reshaped(-1, 1)
+        let visible = (columns .< limits) .|| (columns .>= Int32(longest))
+        return visible.reshaped(lengths.count, 1, 1, longest + block)
+    }
+
+    func canPackRowContexts(_ rowContexts: [[(keys: MLXArray, values: MLXArray)]]) -> Bool {
+        let c = configuration
+        guard Self.packContextActive, (2 ... 8).contains(rowContexts.count),
+            rowContexts.allSatisfy({ $0.count == c.numHiddenLayers })
+        else { return false }
+        for row in rowContexts {
+            for entry in row {
+                guard entry.keys.ndim == 4, entry.values.shape == entry.keys.shape,
+                    entry.keys.dim(0) == 1, entry.keys.dim(1) == c.numKeyValueHeads,
+                    entry.keys.dim(2) > 0, entry.keys.dim(3) == c.headDim,
+                    entry.keys.dtype == dtype, entry.values.dtype == dtype
+                else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func packContextAndBlock(
+        rows: [(keys: MLXArray, values: MLXArray)], lengths: MLXArray, longest: Int,
+        blockK: MLXArray, blockV: MLXArray
+    ) -> (keys: MLXArray, values: MLXArray) {
+        let batch = rows.count
+        let kvHeads = blockK.dim(1)
+        let block = blockK.dim(2)
+        let headDim = blockK.dim(3)
+        let totalOut = longest + block
+        let total = batch * kvHeads * totalOut * headDim
+        var inputs: [MLXArray] = [blockK, blockV, lengths]
+        inputs.reserveCapacity(3 + 2 * batch)
+        for row in rows {
+            inputs.append(row.keys)
+            inputs.append(row.values)
+        }
+        let outputs = packContextKernels[batch]!(
+            inputs,
+            template: [
+                ("T", blockK.dtype), ("KVH", kvHeads), ("LONGEST", longest),
+                ("BLOCK", block), ("T_OUT", totalOut), ("D", headDim), ("TOTAL", total),
+            ],
+            grid: ((total + 255) / 256 * 256, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [
+                [batch, kvHeads, totalOut, headDim], [batch, kvHeads, totalOut, headDim],
+            ],
+            outputDTypes: [blockK.dtype, blockV.dtype])
+        return (outputs[0], outputs[1])
+    }
 
     private func addNorm(_ x: MLXArray, _ residual: MLXArray, _ weight: MLXArray) -> (
         MLXArray, MLXArray
@@ -455,6 +652,45 @@ public final class Inkling2DSparkModel: Module {
         anchors: MLXArray, positions: [Int],
         contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)]
     ) -> MLXArray {
+        blockHidden(
+            anchors: anchors, positions: positions,
+            layerContexts: contexts.map {
+                .prepared(keys: $0.keys, values: $0.values, mask: $0.mask)
+            })
+    }
+
+    /// Multi-row `blockHidden` that packs per-row contexts and the new block K/V
+    /// in a single pass, avoiding intermediate zero-padded full-context copies.
+    func blockHidden(
+        anchors: MLXArray, positions: [Int],
+        rowContexts: [[(keys: MLXArray, values: MLXArray)]]
+    ) -> MLXArray {
+        let c = configuration
+        var cachedByLengths: [[Int]: (lengthsArray: MLXArray, mask: MLXArray?)] = [:]
+        let layerContexts: [LayerContext] = (0 ..< c.numHiddenLayers).map { layer in
+            let rows = rowContexts.map { $0[layer] }
+            let lengths = rows.map { $0.keys.dim(2) }
+            let longest = lengths.max() ?? 0
+            let cached =
+                cachedByLengths[lengths]
+                ?? {
+                    let entry = (
+                        lengthsArray: MLXArray(lengths.map { Int32($0) }),
+                        mask: Self.contextMask(
+                            lengths: lengths, longest: longest, block: c.blockSize)
+                    )
+                    cachedByLengths[lengths] = entry
+                    return entry
+                }()
+            return .perRow(
+                rows: rows, lengths: cached.lengthsArray, longest: longest, mask: cached.mask)
+        }
+        return blockHidden(anchors: anchors, positions: positions, layerContexts: layerContexts)
+    }
+
+    private func blockHidden(
+        anchors: MLXArray, positions: [Int], layerContexts: [LayerContext]
+    ) -> MLXArray {
         let c = configuration
         let batch = anchors.dim(0)
         let block = c.blockSize
@@ -467,15 +703,31 @@ public final class Inkling2DSparkModel: Module {
         var h = inkling2DSparkRMS(x, layers[0].inputNorm.weight, eps: eps).asType(dtype)
         let offsets = MLXArray(positions.map { Int32($0) })
         let scale = 1 / Float(c.headDim).squareRoot()
+        let qDim = c.numAttentionHeads * c.headDim
+        let kvDim = c.numKeyValueHeads * c.headDim
         for (index, layer) in layers.enumerated() {
             if index > 0 {
                 (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
             }
             let attention = layer.attention
-            var q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
-            var k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-            let v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-                .transposed(0, 2, 1, 3)
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if Self.fuseProjActive, let qkvWeight = attention.qkvProjWeight {
+                let qkv = matmul(h, qkvWeight.transposed())
+                q = qkv[0..., 0..., 0 ..< qDim]
+                    .reshaped(batch, block, c.numAttentionHeads, c.headDim)
+                k = qkv[0..., 0..., qDim ..< (qDim + kvDim)]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = qkv[0..., 0..., (qDim + kvDim)...]
+                    .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            } else {
+                q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
+                k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            }
             q = inkling2DSparkRMS(q, attention.qNorm.weight, eps: eps).asType(dtype)
                 .transposed(0, 2, 1, 3)
             k = inkling2DSparkRMS(k, attention.kNorm.weight, eps: eps).asType(dtype)
@@ -487,11 +739,21 @@ public final class Inkling2DSparkModel: Module {
                 q = rope(q, offsets: offsets)
                 k = rope(k, offsets: offsets)
             }
-            let context = contexts[index]
-            let keys = concatenated([context.keys, k], axis: 2)
-            let values = concatenated([context.values, v], axis: 2)
+            let keys: MLXArray
+            let values: MLXArray
+            let mask: MLXArray?
+            switch layerContexts[index] {
+            case .prepared(let ctxKeys, let ctxValues, let ctxMask):
+                keys = concatenated([ctxKeys, k], axis: 2)
+                values = concatenated([ctxValues, v], axis: 2)
+                mask = ctxMask
+            case .perRow(let rows, let lengths, let longest, let ctxMask):
+                (keys, values) = Self.packContextAndBlock(
+                    rows: rows, lengths: lengths, longest: longest, blockK: k, blockV: v)
+                mask = ctxMask
+            }
             let output = MLXFast.scaledDotProductAttention(
-                queries: q, keys: keys, values: values, scale: scale, mask: context.mask)
+                queries: q, keys: keys, values: values, scale: scale, mask: mask)
             let attended = attention.oProj(
                 output.transposed(0, 2, 1, 3).reshaped(batch, block, -1))
             (h, residual) = addNorm(attended, residual, layer.postAttentionNorm.weight)

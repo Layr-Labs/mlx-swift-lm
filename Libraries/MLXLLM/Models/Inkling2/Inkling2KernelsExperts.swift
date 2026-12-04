@@ -2059,66 +2059,161 @@ extension Inkling2Kernels {
             """,
         header: header)
 
-    /// The select of `selectKernel` on simdgroup 0 for one row whose FP32
-    /// logits are `lg[e]` (same code, same bits).
-    private static func selectRowBody(rowExpr: String, recordSharedIndex: Bool) -> String {
-        """
-            constexpr int EPL = (E + 31) / 32;
-            const int row = \(rowExpr);
-            const int lane = int(thread_index_in_simdgroup);
-            float score[EPL];
-            float sel[EPL];
-            for (int j = 0; j < EPL; j++) {
-                const int e = lane + 32 * j;
-                if (e < E) {
-                    const float x = SELECT_LOGIT(e);
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    score[j] = x < 0.0f ? y : 1.0f - y;
-                    sel[j] = score[j] + bias[e];
-                    if (EMIT_SEL) {
-                        selection[size_t(row) * E + e] = sel[j];
+    /// The select of `selectKernel` on one simdgroup for one row whose FP32
+    /// logits are `SELECT_LOGIT(e)`. With `allowRank` and `RANK_SELECT`,
+    /// runs a 1-pass simdgroup rank-select (bit-identical to the 8-round
+    /// sequential loop, falling back to it when fewer than `TOPK` experts
+    /// exceed `-INFINITY`).
+    private static func selectRowBody(
+        rowExpr: String, recordSharedIndex: Bool, allowRank: Bool = false
+    ) -> String {
+        let sharedWrite =
+            recordSharedIndex
+            ? "\n                        tg_idx[row * TOPK + k] = uint(winner);" : ""
+        let sharedRankWrite =
+            recordSharedIndex
+            ? "\n                            tg_idx[row * TOPK + k] = uint(e);" : ""
+        let rankFastPath =
+            allowRank
+            ? """
+                bool useRank = false;
+                if constexpr (RANK_SELECT) {
+                    int myValid = 0;
+                    for (int j = 0; j < EPL; j++) {
+                        const int e = lane + 32 * j;
+                        if (e < E && !metal::isnan(sel[j]) && sel[j] > -INFINITY) {
+                            myValid++;
+                        }
                     }
-                } else {
-                    score[j] = 0.0f;
-                    sel[j] = -INFINITY;
+                    useRank = simd_sum(myValid) >= TOPK;
                 }
-            }
-            float picked[TOPK];
-            for (int k = 0; k < TOPK; k++) {
-                float best = -INFINITY;
-                int bestE = E;
+                if (useRank) {
+                    int rank[EPL];
+                    float rsel[EPL];
+                    for (int j = 0; j < EPL; j++) {
+                        rank[j] = 0;
+                        rsel[j] = metal::isnan(sel[j]) ? -INFINITY : sel[j];
+                    }
+                    for (int j2 = 0; j2 < EPL; j2++) {
+                        const float sj2 = rsel[j2];
+                        const int pEnd = min(32, E - 32 * j2);
+                        for (int p = 0; p < pEnd; p++) {
+                            const float u = simd_shuffle(sj2, ushort(p));
+                            const int peerE = p + 32 * j2;
+                            for (int j = 0; j < EPL; j++) {
+                                const int e = lane + 32 * j;
+                                rank[j] += (u > rsel[j] || (u == rsel[j] && peerE < e)) ? 1 : 0;
+                            }
+                        }
+                    }
+                    if constexpr (TOPK <= 32) {
+                        threadgroup float* rowPick = tg_pick + sg * TOPK;
+                        for (int j = 0; j < EPL; j++) {
+                            const int e = lane + 32 * j;
+                            if (e < E && rank[j] < TOPK) {
+                                const int k = rank[j];
+                                indices[row * TOPK + k] = uint(e);\(sharedRankWrite)
+                                rowPick[k] = score[j];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        if (lane == 0) {
+                            float total = 0.0f;
+                            for (int k = 0; k < TOPK; k++) {
+                                total += rowPick[k];
+                            }
+                            total += params[1];
+                            for (int k = 0; k < TOPK; k++) {
+                                weights[row * TOPK + k] = rowPick[k] / total * params[0];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    } else {
+                        float picked[TOPK];
+                        for (int k = 0; k < TOPK; k++) {
+                            float s = 0.0f;
+                            for (int j = 0; j < EPL; j++) {
+                                const int e = lane + 32 * j;
+                                if (e < E && rank[j] == k) {
+                                    s = score[j];
+                                    indices[row * TOPK + k] = uint(e);\(sharedRankWrite)
+                                }
+                            }
+                            picked[k] = simd_sum(s);
+                        }
+                        if (lane == 0) {
+                            float total = 0.0f;
+                            for (int k = 0; k < TOPK; k++) {
+                                total += picked[k];
+                            }
+                            total += params[1];
+                            for (int k = 0; k < TOPK; k++) {
+                                weights[row * TOPK + k] = picked[k] / total * params[0];
+                            }
+                        }
+                    }
+                } else
+            """
+            : ""
+        return """
+                constexpr int EPL = (E + 31) / 32;
+                const int row = \(rowExpr);
+                const int lane = int(thread_index_in_simdgroup);
+                float score[EPL];
+                float sel[EPL];
                 for (int j = 0; j < EPL; j++) {
                     const int e = lane + 32 * j;
-                    if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
-                        best = sel[j];
-                        bestE = e;
-                    }
-                }
-                const float top = simd_max(best);
-                const int winner = simd_min(best == top ? bestE : E);
-                float s = 0.0f;
-                for (int j = 0; j < EPL; j++) {
-                    if (lane + 32 * j == winner) {
-                        s = score[j];
+                    if (e < E) {
+                        const float x = SELECT_LOGIT(e);
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                        score[j] = x < 0.0f ? y : 1.0f - y;
+                        sel[j] = score[j] + bias[e];
+                        if (EMIT_SEL) {
+                            selection[size_t(row) * E + e] = sel[j];
+                        }
+                    } else {
+                        score[j] = 0.0f;
                         sel[j] = -INFINITY;
                     }
                 }
-                picked[k] = simd_sum(s);
-                if (lane == 0) {
-                    indices[row * TOPK + k] = uint(winner);\(recordSharedIndex ? "\n                    tg_idx[row * TOPK + k] = uint(winner);" : "")
+                \(rankFastPath) {
+                    float picked[TOPK];
+                    for (int k = 0; k < TOPK; k++) {
+                        float best = -INFINITY;
+                        int bestE = E;
+                        for (int j = 0; j < EPL; j++) {
+                            const int e = lane + 32 * j;
+                            if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
+                                best = sel[j];
+                                bestE = e;
+                            }
+                        }
+                        const float top = simd_max(best);
+                        const int winner = simd_min(best == top ? bestE : E);
+                        float s = 0.0f;
+                        for (int j = 0; j < EPL; j++) {
+                            if (lane + 32 * j == winner) {
+                                s = score[j];
+                                sel[j] = -INFINITY;
+                            }
+                        }
+                        picked[k] = simd_sum(s);
+                        if (lane == 0) {
+                            indices[row * TOPK + k] = uint(winner);\(sharedWrite)
+                        }
+                    }
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (int k = 0; k < TOPK; k++) {
+                            total += picked[k];
+                        }
+                        total += params[1];
+                        for (int k = 0; k < TOPK; k++) {
+                            weights[row * TOPK + k] = picked[k] / total * params[0];
+                        }
+                    }
                 }
-            }
-            if (lane == 0) {
-                float total = 0.0f;
-                for (int k = 0; k < TOPK; k++) {
-                    total += picked[k];
-                }
-                total += params[1];
-                for (int k = 0; k < TOPK; k++) {
-                    weights[row * TOPK + k] = picked[k] / total * params[0];
-                }
-            }
-        """
+            """
     }
 
     private static let selectBody = """
@@ -2446,11 +2541,14 @@ extension Inkling2Kernels {
         inputNames: ["logits", "bias", "params"],
         outputNames: ["indices", "weights", "selection"],
         source: """
+            const int sg = 0;
+            threadgroup float tg_pick[(RANK_SELECT && TOPK <= 32) ? TOPK : 1];
             #define SELECT_LOGIT(e) logits[size_t(row) * E + (e)]
             {
             """
                 + selectRowBody(
-                    rowExpr: "int(threadgroup_position_in_grid.x)", recordSharedIndex: false)
+                    rowExpr: "int(threadgroup_position_in_grid.x)", recordSharedIndex: false,
+                    allowRank: true)
                     + """
                     }
                     #undef SELECT_LOGIT
@@ -2465,11 +2563,13 @@ extension Inkling2Kernels {
         outputNames: ["indices", "weights", "selection", "items", "order"],
         source: """
             constexpr int NSG = NT / 32;
+            constexpr int ACTIVE_SG = NSG < R ? NSG : R;
             threadgroup uint tg_idx[R * TOPK];
+            threadgroup float tg_pick[(RANK_SELECT && TOPK <= 32) ? (ACTIVE_SG * TOPK) : 1];
             const int sg = int(simdgroup_index_in_threadgroup);
             #define SELECT_LOGIT(e) logits[size_t(row) * E + (e)]
             for (int r_idx = sg; r_idx < R; r_idx += NSG) {
-            """ + selectRowBody(rowExpr: "r_idx", recordSharedIndex: true)
+            """ + selectRowBody(rowExpr: "r_idx", recordSharedIndex: true, allowRank: true)
                 + """
                 }
                 #undef SELECT_LOGIT
@@ -2480,6 +2580,21 @@ extension Inkling2Kernels {
                     + """
                     }
                     """)
+
+    /// `DARKBLOOM_INKLING2_ROUTER_RANK_SELECT=0` restores the 8-round
+    /// sequential `simd_max`/`simd_min`/`simd_sum` loop in `selectRowBody`.
+    static let routerRankSelectEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_RANK_SELECT"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Test hook: overrides `routerRankSelectEnabled` for the current task.
+    @TaskLocal static var routerRankSelectOverride: Bool? = nil
+
+    static var routerRankSelectActive: Bool {
+        active && (routerRankSelectOverride ?? routerRankSelectEnabled)
+    }
 
     /// `DARKBLOOM_INKLING2_SELECT_PLAN=0` keeps separate `select` and `plan` launches.
     static let selectAndPlanEnabled: Bool = {
@@ -2507,12 +2622,16 @@ extension Inkling2Kernels {
         _ router: Inkling2Router, logits: MLXArray, emitSelection: Bool = true
     ) -> (MLXArray, MLXArray, MLXArray) {
         let (rows, experts, topK) = (logits.dim(0), router.weight.dim(0), router.topK)
+        let rankSelect = routerRankSelectActive
         let key = LaunchKey(
             kernel: 9, dtype: .float32, a: experts, b: topK, c: rows,
-            d: emitSelection ? 1 : 0)
+            d: (emitSelection ? 1 : 0) + (rankSelect ? 2 : 0))
         let launch = launches.launch(key) {
             selectKernel.prepare(
-                template: [("E", experts), ("TOPK", topK), ("EMIT_SEL", emitSelection)],
+                template: [
+                    ("E", experts), ("TOPK", topK), ("EMIT_SEL", emitSelection),
+                    ("RANK_SELECT", rankSelect),
+                ],
                 grid: (32 * rows, 1, 1),
                 threadGroup: (32, 1, 1),
                 outputShapes: [
@@ -2540,14 +2659,15 @@ extension Inkling2Kernels {
         else { return nil }
         let slots = min(experts, pairs) + pairs / pairsPerChunk
         let threads = min(1024, (max(rows * 32, experts) + 31) / 32 * 32)
+        let rankSelect = routerRankSelectActive
         let key = LaunchKey(
             kernel: 10, dtype: .float32, a: experts, b: topK, c: rows, d: slots,
-            e: threads, f: emitSelection ? 1 : 0)
+            e: threads, f: (emitSelection ? 1 : 0) + (rankSelect ? 2 : 0))
         let launch = launches.launch(key) {
             selectAndPlanKernel.prepare(
                 template: [
                     ("E", experts), ("TOPK", topK), ("R", rows), ("ITEMS", slots),
-                    ("NT", threads), ("EMIT_SEL", emitSelection),
+                    ("NT", threads), ("EMIT_SEL", emitSelection), ("RANK_SELECT", rankSelect),
                 ],
                 grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [

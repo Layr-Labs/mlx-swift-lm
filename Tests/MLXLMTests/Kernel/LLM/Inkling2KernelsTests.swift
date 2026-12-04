@@ -1310,6 +1310,305 @@ extension KernelTests {
                 }
             }
         }
+
+        /// Multi-row 1-pass parallel rank-select (`DARKBLOOM_INKLING2_ROUTER_RANK_SELECT`)
+        /// produces bit-exact `indices`, `weights`, `selection`, `items`, and `order` vs
+        /// the 8-round sequential `selectRowBody` across `rows = 1, 2, 4, 8`, including
+        /// adversarial exact-tie scores and non-finite/edge values.
+        @Test func routerRankSelectIsBitExact() throws {
+            let cases: [(experts: Int, topK: Int)] = [
+                (8, 2), (40, 4), (48, 36), (128, 8), (256, 8),
+            ]
+            for (experts, topK) in cases {
+                let router = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                SyntheticModel.randomize(router, seed: UInt64(experts * 37 + topK))
+                eval(router)
+
+                // Inject adversarial bias edge cases (exact ties, signed zero, infinities).
+                var biasArray = router.bias.asType(.float32).asArray(Float.self)
+                if experts >= 4 {
+                    biasArray[0] = -0.0
+                    biasArray[1] = 0.0
+                }
+                let advBiasRouter = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                try advBiasRouter.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("weight", router.weight),
+                        ("bias", MLXArray(biasArray, [experts])),
+                    ]), verify: [.all])
+                eval(advBiasRouter)
+
+                for rows in [1, 2, 4, 8] {
+                    var hostLogits = MLXRandom.normal(
+                        [rows, experts], key: MLXRandom.key(UInt64(rows * 1009 + experts))
+                    ).asArray(Float.self)
+
+                    // Row 0: adversarial exact ties (including signed zeros and large values).
+                    for e in 0 ..< min(experts, 10) {
+                        hostLogits[e] = e % 2 == 0 ? 0.0 : -0.0
+                    }
+                    if experts > 12 {
+                        for e in 10 ..< min(experts, 18) {
+                            hostLogits[e] = 0.375
+                        }
+                    }
+                    // Row 1+: non-finite & extreme values (+inf, -inf, +/-greatestFinite, NaN).
+                    if rows >= 2 {
+                        let base = experts
+                        hostLogits[base + 0] = Float.infinity
+                        hostLogits[base + 1] = -Float.infinity
+                        if experts > 2 { hostLogits[base + 2] = Float.greatestFiniteMagnitude }
+                        if experts > 3 { hostLogits[base + 3] = -Float.greatestFiniteMagnitude }
+                        if experts > 4 && experts - topK >= 2 {
+                            hostLogits[base + 4] = Float.nan
+                            hostLogits[base + 5] = Float.nan
+                        }
+                    }
+                    // Row 2+: all exact ties across every expert.
+                    if rows >= 3 {
+                        let base = 2 * experts
+                        for e in 0 ..< experts { hostLogits[base + e] = -0.25 }
+                    }
+                    // Row 3+: fewer than topK valid (> -inf) experts (exercises fallback).
+                    if rows >= 4 {
+                        let base = 3 * experts
+                        for e in 0 ..< experts { hostLogits[base + e] = Float.nan }
+                        hostLogits[base + 0] = 0.5
+                    }
+
+                    let logits = MLXArray(hostLogits, [rows, experts])
+                    eval(logits)
+
+                    let (offIdx, offWts, offSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$routerRankSelectOverride.withValue(false) {
+                            Inkling2Kernels.select(advBiasRouter, logits: logits)
+                        }
+                    }
+                    let (onIdx, onWts, onSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$routerRankSelectOverride.withValue(true) {
+                            Inkling2Kernels.select(advBiasRouter, logits: logits)
+                        }
+                    }
+                    eval(offIdx, offWts, offSel, onIdx, onWts, onSel)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onIdx, offIdx),
+                        "select indices mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onWts, offWts),
+                        "select weights mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onSel, offSel),
+                        "select selection mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+
+                    if rows >= 2 && rows * topK <= 2048 {
+                        let offPlan = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                                Inkling2Kernels.$routerRankSelectOverride.withValue(false) {
+                                    Inkling2Kernels.selectAndPlan(advBiasRouter, logits: logits)
+                                }
+                            }
+                        }
+                        let onPlan = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                                Inkling2Kernels.$routerRankSelectOverride.withValue(true) {
+                                    Inkling2Kernels.selectAndPlan(advBiasRouter, logits: logits)
+                                }
+                            }
+                        }
+                        let offP = try #require(offPlan)
+                        let onP = try #require(onPlan)
+                        eval(
+                            offP.indices, offP.weights, offP.selection, offP.plan[0], offP.plan[1],
+                            onP.indices, onP.weights, onP.selection, onP.plan[0], onP.plan[1])
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.indices, offP.indices),
+                            "selectAndPlan indices mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.weights, offP.weights),
+                            "selectAndPlan weights mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.selection, offP.selection),
+                            "selectAndPlan selection mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.plan[0], offP.plan[0]),
+                            "selectAndPlan items mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.plan[1], offP.plan[1]),
+                            "selectAndPlan order mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                    }
+                }
+            }
+        }
+
+        /// Strided per-slot conv/SSM state (`DARKBLOOM_INKLING2_STATE_STRIDED`) in
+        /// multi-slot CBv2 decode (`B = 2, 4, 8`) produces bit-exact logits and
+        /// committed conv/SSM states across all slots vs `rowStateGatherKernel`.
+        @Test(arguments: [2, 4, 8])
+        func stateStridedMultiSlotDecodeIsBitExact(batchSize: Int) throws {
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = 128
+            text["head_dim"] = 128
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["d_rel"] = 16
+            text["sliding_window_size"] = 24
+            text["rel_extent"] = 32
+            text["log_scaling_n_floor"] = 16
+            base["text_config"] = text
+            let model = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, base))
+            SyntheticModel.randomize(model, seed: UInt64(700 + batchSize))
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try model.prepare()
+            eval(model)
+
+            let kinds = model.cbv2LayerKinds
+            let slotCount = kinds.count
+            let vocab = model.vocabularySize
+
+            func runMultiSlot(stateStrided: Bool) throws -> (
+                logits: [MLXArray], convStates: [MLXArray], ssmStates: [MLXArray]
+            ) {
+                let backend = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: PagedKVPoolConfig(
+                        capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                        nominalMaxSequenceLength: 64, segmentSizeBytes: 8 << 20,
+                        layerDTypes: Array(repeating: .bfloat16, count: slotCount)))
+                let caches = backend.makeLayerCaches()
+                let kvCaches: [KVCache] = caches.map { $0 as KVCache }
+                var seqRows: [[CBv2SequenceKV]] = []
+                var reqStates: [CBv2RecurrentRequestState] = []
+                for r in 0 ..< batchSize {
+                    // Leave the last row unprefilled so decode step 0 mixes fresh and prefilled slots.
+                    let promptLen = r == batchSize - 1 ? 0 : 4 + r * 2
+                    let rows = try backend.makeSequenceState(
+                        layerKinds: kinds, promptLength: promptLen, maxLength: 48
+                    ).map { $0! }
+                    seqRows.append(rows)
+                    let reqState = try CBv2RecurrentRequestState(spec: model.cbv2RecurrentStateSpec)
+                    reqStates.append(reqState)
+                    if promptLen > 0 {
+                        for slot in 0 ..< slotCount {
+                            caches[slot].setRows([rows[slot]])
+                        }
+                        let prompt = MLXArray(
+                            (0 ..< promptLen).map { Int32(($0 * 5 + r * 11 + 1) % vocab) },
+                            [1, promptLen])
+                        let evalR = try reqState.bind()
+                        _ = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                                model.cbv2RecurrentPrefill(
+                                    prompt, inputEmbedding: nil, cache: kvCaches,
+                                    recurrentState: [evalR], positionIds: nil,
+                                    requirement: .evaluationOnly)
+                            }
+                        }
+                        eval(try evalR.evaluate())
+                        try evalR.commit()
+                    }
+                }
+
+                var stepLogits: [MLXArray] = []
+                for step in 0 ..< 4 {
+                    for slot in 0 ..< slotCount {
+                        caches[slot].setRows((0 ..< batchSize).map { seqRows[$0][slot] })
+                    }
+                    let stepTokens = MLXArray(
+                        (0 ..< batchSize).map { Int32(($0 * 13 + step * 7 + 3) % vocab) },
+                        [batchSize, 1])
+                    let evals = try reqStates.map { try $0.bind() }
+                    let logits = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                            Inkling2Kernels.$stateStridedOverride.withValue(stateStrided) {
+                                model.cbv2Forward(
+                                    stepTokens, caches: kvCaches, recurrentState: evals,
+                                    positionIds: nil)
+                            }
+                        }
+                    }
+                    let evalTargets = try evals.flatMap { try $0.evaluate() } + [logits]
+                    eval(evalTargets)
+                    for e in evals { try e.commit() }
+                    stepLogits.append(logits)
+                }
+
+                // Also verify multi-token captured step (`capturesPositions: true`) under stateStrided.
+                for slot in 0 ..< slotCount {
+                    caches[slot].setRows((0 ..< batchSize).map { seqRows[$0][slot] })
+                }
+                let verifyTokens = MLXArray(
+                    (0 ..< (batchSize * 3)).map { Int32(($0 * 3 + 9) % vocab) },
+                    [batchSize, 3])
+                let capEvals = try reqStates.map { try $0.bind() }
+                let (capLogits, _) = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                        Inkling2Kernels.$stateStridedOverride.withValue(stateStrided) {
+                            model.cbv2ForwardCapturing(
+                                verifyTokens, caches: kvCaches, recurrentState: capEvals,
+                                positionIds: nil, captureVisits: [], capturesPositions: true)
+                        }
+                    }
+                }
+                let capTargets = try capEvals.flatMap { try $0.evaluate() } + [capLogits]
+                eval(capTargets)
+                for e in capEvals { try e.commit(keepPositions: 2) }
+                stepLogits.append(capLogits)
+
+                var convStates: [MLXArray] = []
+                var ssmStates: [MLXArray] = []
+                convStates.reserveCapacity(batchSize * slotCount)
+                ssmStates.reserveCapacity(batchSize * slotCount)
+                for reqState in reqStates {
+                    for slot in 0 ..< slotCount {
+                        let layerState = try #require(reqState.state(modelLayerIndex: slot))
+                        convStates.append(try #require(layerState.conv))
+                        ssmStates.append(try #require(layerState.ssm))
+                    }
+                }
+                eval(convStates + ssmStates)
+
+                for rows in seqRows { backend.release(rows.map { Optional($0) }) }
+                for reqState in reqStates { try reqState.release() }
+                return (stepLogits, convStates, ssmStates)
+            }
+
+            let off = try runMultiSlot(stateStrided: false)
+            let on = try runMultiSlot(stateStrided: true)
+
+            #expect(on.logits.count == off.logits.count)
+            for (step, (g, r)) in zip(on.logits, off.logits).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) logits mismatch at step \(step)")
+            }
+            for (idx, (g, r)) in zip(on.convStates, off.convStates).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) conv state mismatch at entry \(idx)")
+            }
+            for (idx, (g, r)) in zip(on.ssmStates, off.ssmStates).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) ssm state mismatch at entry \(idx)")
+            }
+        }
     }
 }
 
