@@ -614,7 +614,8 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
         draftedDepth: Int,
         acceptedDepth: Int,
         rejectionObserved: Bool,
-        endedByTruncation: Bool = false
+        endedByTruncation: Bool = false,
+        optimismLimit: Int? = nil
     ) {
         let drafted = min(max(draftedDepth, 0), Self.maximumDepth)
         let accepted = min(max(acceptedDepth, 0), drafted)
@@ -626,6 +627,7 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
             probabilities[accepted] += Self.alpha * (0.0 - probabilities[accepted])
         } else if !rejectionObserved, !endedByTruncation,
             drafted > 0, accepted == drafted, drafted < Self.maximumDepth,
+            drafted < (optimismLimit ?? Self.maximumDepth),
             probabilities[drafted] < 0.95
         {
             // A fully accepted round is bounded evidence that the hot chain
@@ -683,6 +685,30 @@ struct CBv2MTPRawCostEstimator {
         self.refreshesColdEstimates = refreshesColdEstimates
     }
 
+    /// Commit-to-commit interval of chained target-only decode for this
+    /// bucket's cohort (`observeChainedBaseline`), the plain step a round
+    /// actually displaces when depth-zero plans chain.
+    private var chainedBaseline = Cost()
+    static let chainedBaselineMinimumSamples = 3
+
+    /// Record one steady chained depth-zero commit interval. Once it has
+    /// `chainedBaselineMinimumSamples` samples it replaces the isolated
+    /// depth-zero probe as the plain-step cost of `headStepCostRatio` and
+    /// `costRatios` (round costs stay isolated round intervals).
+    mutating func observeChainedBaseline(nanos: Double) {
+        guard nanos.isFinite, nanos > 0 else { return }
+        chainedBaseline.observe(nanos)
+    }
+
+    var chainedBaselineSamples: Int { chainedBaseline.samples }
+
+    /// The plain step's cost: the chained interval once it is established,
+    /// else the isolated depth-zero probe.
+    private var baseline: Cost? {
+        chainedBaseline.samples >= Self.chainedBaselineMinimumSamples
+            ? chainedBaseline : costs[0]
+    }
+
     /// Returns whether the raw sample entered the steady-state estimate.
     /// The first isolated sample at each positive depth is a compile/JIT
     /// warm-up: remember that it occurred, but never anchor the clamped EWMA
@@ -736,7 +762,7 @@ struct CBv2MTPRawCostEstimator {
     /// Sample-count-weighted h_k = max(0, (Ck/C0 - 1)/k). Until both C0 and
     /// at least one positive-depth Ck exist, use the measured bootstrap.
     var headStepCostRatio: Double {
-        guard let baseline = costs[0], baseline.ewmaNanos.isFinite,
+        guard let baseline, baseline.ewmaNanos.isFinite,
             baseline.ewmaNanos > 0
         else { return Self.bootstrapHeadStepCostRatio }
 
@@ -790,7 +816,7 @@ struct CBv2MTPRawCostEstimator {
     func costRatios(upTo cap: Int) -> [Double] {
         let cap = max(0, min(cap, Self.maximumDepth))
         let linear = { (h: Double) in (0 ... cap).map { 1.0 + Double($0) * h } }
-        guard let baseline = costs[0], baseline.ewmaNanos.isFinite, baseline.ewmaNanos > 0
+        guard let baseline, baseline.ewmaNanos.isFinite, baseline.ewmaNanos > 0
         else { return linear(Self.bootstrapHeadStepCostRatio) }
         var measured: [(depth: Int, nanos: Double)] = []
         var plain = baseline.ewmaNanos

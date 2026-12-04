@@ -932,6 +932,8 @@ final class Qwen4ExpAttention: Module {
     /// `rope`'s rotary width and base (`MLXNN.RoPE`, non-traditional, scale 1).
     let ropeDims: Int
     let ropeBase: Float
+    /// Exact multirow dense rows' index history, one bank per layer.
+    private let indexRowBatch = Qwen4ExpIndexRowBatch()
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -1037,8 +1039,15 @@ final class Qwen4ExpAttention: Module {
                 kWeight: kNorm.weight, eps: qNorm.eps, offsets: cache.positionOffsets,
                 rotaryDim: ropeDims, base: ropeBase)?.queries ?? split[0]
         }
+        // Exact multirow rows (decode rows or MTP cohort verify windows) take
+        // the same one-request folds: every token row of the fold and of the
+        // q/k kernel keeps its one-token arithmetic, each row rotating from its
+        // own offset (`Qwen4ExpMultirow.qsaFolds`).
+        let rowFolds =
+            B > 1 && Qwen4ExpMultirow.qsaFolds
+            && maximumBatchRows == Qwen4ExpMultirow.maximumRows
         let folded =
-            B == 1
+            B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(
                 projectionInput, [qProj, kProj, vProj, indexer.indexQKProj])
             : nil
@@ -1051,7 +1060,7 @@ final class Qwen4ExpAttention: Module {
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
         let prepared =
-            B == 1 && positionIds == nil && qsaType == x.dtype && rope is RoPE
+            (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
             ? Qwen4ExpQSAQKKernel.apply(
                 q: qSplit[0], k: keyProjection, qWeight: qNorm.weight, kWeight: kNorm.weight,
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
@@ -1078,14 +1087,15 @@ final class Qwen4ExpAttention: Module {
             }
             let scope = rowProvider.qwen4BeginBatchScope()
             precondition(scope.caches.count == B, "Qwen4 QSA batch/cache row mismatch")
-            let indexProjection = qwen4Linear(indexer.indexQKProj, x).reshaped(
+            let indexProjection = (folded?[3] ?? qwen4Linear(indexer.indexQKProj, x)).reshaped(
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
             var bankAttended = false
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
-                positionIds: positionIds, indexProjection: indexProjection)
+                positionIds: positionIds, indexProjection: indexProjection,
+                roped: prepared != nil)
             {
                 rows = dense.rows
                 bankAttended = dense.bankAttended
@@ -1098,7 +1108,8 @@ final class Qwen4ExpAttention: Module {
                         cache: scope.caches[row],
                         positionIds: Qwen4ExpBatchedQSA.positions(
                             positionIds, row: row, batch: B, length: L),
-                        indexProjection: indexProjection[slice], batchedRow: true))
+                        indexProjection: indexProjection[slice], batchedRow: true,
+                        roped: prepared != nil))
             }
             }
             if bankAttended ? scope.finishAfterBankAttention(length: L) : scope.finish(length: L) {
@@ -1131,7 +1142,7 @@ final class Qwen4ExpAttention: Module {
     private func attendRowsDense(
         _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
         bank: any CBv2AttendingLayerCache, scope: CBv2Qwen4BatchScope,
-        positionIds: MLXArray?, indexProjection: MLXArray
+        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool = false
     ) -> (rows: [MLXArray], bankAttended: Bool)? {
         guard maximumBatchRows == Qwen4ExpMultirow.maximumRows, Qwen4ExpMultirow.denseRows else {
             return nil
@@ -1155,8 +1166,9 @@ final class Qwen4ExpAttention: Module {
             offsets.append(offset)
         }
         let rowOffsets = bank.positionOffsets + 0
-        let rotatedQueries = rope(queries, offset: rowOffsets)
-        let rotatedKeys = rope(keys, offset: rowOffsets)
+        // `roped`: the q/k kernel already applied each row's rotary.
+        let rotatedQueries = roped ? queries : rope(queries, offset: rowOffsets)
+        let rotatedKeys = roped ? keys : rope(keys, offset: rowOffsets)
         var ramps: [Int32] = []
         ramps.reserveCapacity(B * L)
         for offset in offsets {
@@ -1168,6 +1180,13 @@ final class Qwen4ExpAttention: Module {
         // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
         // views then only carry each row's index side-state.
         let bankAttends = Qwen4ExpMultirow.bankAttention && bank is PagedLayerCache
+        // Every row's index window in one write per array where each row has
+        // committed history (`Qwen4ExpIndexRowBatch`), else row by row.
+        let indexedTogether =
+            Qwen4ExpMultirow.indexRowBatch
+            && indexRowBatch.append(
+                views: scope.caches, offsets: offsets, length: L, rawKeys: window.rawKeys,
+                positions: window.positions, compressRatio: indexer.compressRatio)
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(B)
         for (row, view) in scope.caches.enumerated() {
@@ -1175,12 +1194,14 @@ final class Qwen4ExpAttention: Module {
             // Dense attention does not read the index history. A row without
             // committed history (for example an assistant head that replayed
             // only K/V) clears its side-state exactly as its one-row call does.
-            _ = updateIndexer(
-                hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
-                textPositions: nil, length: L,
-                prepared: {
-                    (window.queries[slice], window.rawKeys[slice], window.positions[slice])
-                })
+            if !indexedTogether {
+                _ = updateIndexer(
+                    hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
+                    textPositions: nil, length: L,
+                    prepared: {
+                        (window.queries[slice], window.rawKeys[slice], window.positions[slice])
+                    })
+            }
             Qwen4ExpQSAInvocation.recordDense()
             // Bank rows are harvested after the bank call below.
             if bankAttends { continue }

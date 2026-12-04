@@ -794,6 +794,163 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Exact multirow decode rows (`[B, 1, H]`, each with its own state) take
+    /// the fused one-token GDN step: every row's output and states equal its
+    /// own one-row step, over chained steps (the second reuses the batched
+    /// states), and equal the separate launches'.
+    func testQwen4MultirowRowsTakeTheFusedGDNStepWithTheirOneRowBytes() throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 93)
+        let rows = 5
+        var batchedStates: [CBv2RecurrentLayerState?] = withRandomState(
+            MLXRandom.RandomState(seed: 95)
+        ) {
+            (0 ..< rows).map { _ in
+                CBv2RecurrentLayerState(
+                    conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                        .asType(.bfloat16),
+                    ssm: (MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                        .asType(.float32))
+            }
+        }
+        var rowStates = batchedStates.map { [$0] }
+        var separateStates = batchedStates
+        for step in 0 ..< 3 {
+            let input = withRandomState(MLXRandom.RandomState(seed: UInt64(2_900 + step))) {
+                (MLXRandom.normal([rows, 1, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(input)
+            let projected = gdn.projectInputs(input, B: rows, S: 1)
+            XCTAssertNotNil(
+                Qwen4ExpGDNFusedStep.apply(
+                    qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                    convState: concatenated(batchedStates.map { $0!.conv! }, axis: 0),
+                    convWeight: gdn.conv1d.weight,
+                    ssm: concatenated(batchedStates.map { $0!.ssm! }, axis: 0),
+                    aLog: gdn.aLog, dtBias: gdn.dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                    normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                    valueHeads: 32), "fused GDN step not eligible for \(rows) rows")
+            let batched = Qwen4GDNRowBatch.$fusedStepOverride.withValue(true) {
+                gdn.cbv2Recurrent(input, states: batchedStates)
+            }
+            let separate = Qwen4GDNRowBatch.$fusedStepOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: separateStates)
+            }
+            eval(batched.output, separate.output)
+            assertBitIdentical(batched.output, separate.output, "fused vs separate step \(step)")
+            for row in 0 ..< rows {
+                let one = gdn.cbv2Recurrent(input[row ..< row + 1], states: rowStates[row])
+                eval(one.output, one.states[0].conv!, one.states[0].ssm!)
+                assertBitIdentical(
+                    batched.output[row ..< row + 1], one.output, "output row \(row) step \(step)")
+                assertBitIdentical(
+                    batched.states[row].conv!, one.states[0].conv!, "conv row \(row) step \(step)")
+                assertBitIdentical(
+                    batched.states[row].ssm!, one.states[0].ssm!, "ssm row \(row) step \(step)")
+                rowStates[row] = [one.states[0]]
+            }
+            batchedStates = batched.states
+            separateStates = separate.states
+        }
+    }
+
+    /// Exact multirow decode rows take the two-launch MoE block (router
+    /// folded into the front, tail) up to eight rows: every row equals its
+    /// own one-row block, at five and eight rows; one-request windows keep
+    /// their seven-row bound. Inside the multirow sort scope, as
+    /// `Qwen4ExpDecoderLayer.routedMLP` runs it.
+    func testQwen4MultirowMoEFoldsKeepEachRowsOneRowBytes() throws {
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            try multirowMoEFoldsKeepEachRowsOneRowBytes()
+        }
+    }
+
+    private func multirowMoEFoldsKeepEachRowsOneRowBytes() throws {
+        let block = try qwen4A3BMoE(seed: 101)
+        for rows in [5, 8] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_100 + rows))) {
+                (MLXRandom.normal([rows, 1, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let logits = block.gate(x)
+            let folded = Qwen4ExpMoEDecodeFolds.routedBlock(
+                x, routerLogits: logits, gate: block.sharedExpert.gateProj,
+                up: block.sharedExpert.upProj, sharedGate: block.sharedExpertGate,
+                sharedDown: block.sharedExpert.downProj, switchMLP: block.switchMLP,
+                outputShape: x.shape, multirow: true)
+            XCTAssertNotNil(folded, "multirow MoE fold not eligible at \(rows) rows")
+            if rows == 8 {
+                XCTAssertNil(
+                    Qwen4ExpMoEDecodeFolds.routedBlock(
+                        x.reshaped(1, rows, 2048), routerLogits: logits.reshaped(1, rows, 256),
+                        gate: block.sharedExpert.gateProj, up: block.sharedExpert.upProj,
+                        sharedGate: block.sharedExpertGate,
+                        sharedDown: block.sharedExpert.downProj, switchMLP: block.switchMLP,
+                        outputShape: [1, rows, 2048]))
+            }
+            let batched = block(x)
+            eval(batched)
+            for row in 0 ..< rows {
+                let one = block(x[row ..< row + 1])
+                eval(one)
+                assertBitIdentical(batched[row ..< row + 1], one, "rows=\(rows) row \(row)")
+            }
+        }
+        // MTP cohort verify windows (B rows of T tokens, up to 16 token rows):
+        // every row equals its own one-request window.
+        for (rows, columns) in [(5, 2), (4, 3), (8, 2)] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_200 + rows * columns))) {
+                (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let logits = block.gate(x)
+            XCTAssertNotNil(
+                Qwen4ExpMoEDecodeFolds.routedBlock(
+                    x, routerLogits: logits, gate: block.sharedExpert.gateProj,
+                    up: block.sharedExpert.upProj, sharedGate: block.sharedExpertGate,
+                    sharedDown: block.sharedExpert.downProj, switchMLP: block.switchMLP,
+                    outputShape: x.shape, multirow: true),
+                "cohort fold not eligible at \(rows)x\(columns)")
+            let batched = block(x)
+            eval(batched)
+            for row in 0 ..< rows {
+                let one = block(x[row ..< row + 1])
+                eval(one)
+                assertBitIdentical(
+                    batched[row ..< row + 1], one, "cohort \(rows)x\(columns) row \(row)")
+            }
+        }
+    }
+
+    /// The QSA projection fold over exact multirow rows `[B, 1, 2048]`: every
+    /// row equals its own one-row fold.
+    func testQwen4MultirowQSAProjectionFoldKeepsEachRowsBytes() throws {
+        let linears: [Linear] = withRandomState(MLXRandom.RandomState(seed: 103)) {
+            [8_192, 512, 512, 640].map { Linear(2_048, $0, bias: false) }
+        }
+        for linear in linears {
+            linear.update(parameters: linear.parameters().mapValues { ($0 * 0.5).asType(.bfloat16) })
+        }
+        let quantized = linears.map { QuantizedLinear($0, groupSize: 64, bits: 8) as Linear }
+        for projection in quantized { eval(projection) }
+        for rows in [2, 5, 8] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_300 + rows))) {
+                MLXRandom.normal([rows, 1, 2_048]).asType(.bfloat16)
+            }
+            eval(x)
+            let batched = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
+            for row in 0 ..< rows {
+                let one = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x[row ..< row + 1], quantized))
+                for index in 0 ..< 4 {
+                    eval(batched[index], one[index])
+                    assertBitIdentical(
+                        batched[index][row ..< row + 1], one[index],
+                        "projection \(index) rows=\(rows) row \(row)")
+                }
+            }
+        }
+    }
+
     /// A GDN mixer at the A3B head layout (16 key heads, 32 value heads of
     /// 128; hidden 512), BF16, 8-bit projections.
     private func qwen4A3BHeadGDN(seed: UInt64) throws -> Qwen35GatedDeltaNet {
@@ -885,6 +1042,88 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 assertBitIdentical(results[1].output, results[0].output, "output " + label)
                 assertBitIdentical(results[1].conv, results[0].conv, "conv " + label)
                 assertBitIdentical(results[1].ssm, results[0].ssm, "ssm " + label)
+            }
+        }
+    }
+
+    /// An MTP cohort's verify windows (B rows of S tokens, each row with its
+    /// own history) through the one fused verify launch: every row's output
+    /// and committed conv/FP32 states equal its own one-row fused window, for
+    /// a rejection, a partial and a full acceptance.
+    func testQwen4CohortVerifyWindowsTakeTheFusedGDNLaunchWithTheirOneRowBytes() throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 107)
+        let spec = CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0, convShape: [1, gdn.convKernelSize - 1, gdn.convDim],
+                convDType: .bfloat16,
+                ssmShape: [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], ssmDType: .float32)
+        ])
+        let rows = 3
+        func freshState(_ row: Int) throws -> CBv2RecurrentRequestState {
+            let history = withRandomState(MLXRandom.RandomState(seed: UInt64(109 + row))) {
+                (MLXRandom.normal([1, 3 + row, 512]) * 0.5).asType(.bfloat16)
+            }
+            let state = try CBv2RecurrentRequestState(spec: spec)
+            let warm = try state.bind()
+            _ = gdn.cbv2Forward(history, modelLayerIndex: 0, recurrentState: [warm])
+            _ = try warm.evaluate()
+            try warm.commit()
+            return state
+        }
+        for steps in [1, 2] {
+            let window = withRandomState(MLXRandom.RandomState(seed: UInt64(3_400 + steps))) {
+                (MLXRandom.normal([rows, steps, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(window)
+            for keep in Array(Set([1, steps])).sorted() {
+                let label = "S=\(steps) keep=\(keep)"
+                let states = try (0 ..< rows).map { try freshState($0) }
+                // The fused launch takes the cohort (not a silent fallback).
+                let starts = try states.map { try XCTUnwrap($0.state(modelLayerIndex: 0)) }
+                let projected = gdn.projectInputs(window, B: rows, S: steps)
+                XCTAssertNotNil(
+                    Qwen4ExpGDNFusedStep.apply(
+                        qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                        convState: concatenated(starts.map { $0.conv! }, axis: 0),
+                        convWeight: gdn.conv1d.weight,
+                        ssm: concatenated(starts.map { $0.ssm! }, axis: 0),
+                        aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                        valueHeads: 32), "fused cohort window not eligible " + label)
+                let evaluations = try states.map { try $0.bind() }
+                let before = Qwen4ExpGDNStackedVerify.snapshot().stacked
+                let output = Qwen4GDNRowBatch.$fusedStepOverride.withValue(true) {
+                    gdn.cbv2ForwardCaptured(
+                        window, modelLayerIndex: 0, recurrentState: evaluations,
+                        preferCapturedStacks: true)
+                }
+                XCTAssertEqual(Qwen4ExpGDNStackedVerify.snapshot().stacked, before + 1, label)
+                for evaluation in evaluations {
+                    XCTAssertTrue(evaluation.isCaptured)
+                    _ = try evaluation.evaluate()
+                }
+                eval(output)
+                for (row, evaluation) in evaluations.enumerated() {
+                    try evaluation.commit(keepPositions: keep)
+                    let committed = try XCTUnwrap(states[row].state(modelLayerIndex: 0))
+                    let one = try freshState(row)
+                    let oneEvaluation = try one.bind()
+                    let oneOutput = gdn.cbv2ForwardCaptured(
+                        window[row ..< row + 1], modelLayerIndex: 0,
+                        recurrentState: [oneEvaluation], preferCapturedStacks: true)
+                    _ = try oneEvaluation.evaluate()
+                    eval(oneOutput)
+                    try oneEvaluation.commit(keepPositions: keep)
+                    let oneCommitted = try XCTUnwrap(one.state(modelLayerIndex: 0))
+                    let (conv, ssm, oneConv, oneSSM) = (
+                        committed.conv! + 0, committed.ssm! + 0, oneCommitted.conv! + 0,
+                        oneCommitted.ssm! + 0)
+                    eval(conv, ssm, oneConv, oneSSM)
+                    assertBitIdentical(output[row ..< row + 1], oneOutput, "output row \(row) " + label)
+                    assertBitIdentical(conv, oneConv, "conv row \(row) " + label)
+                    assertBitIdentical(ssm, oneSSM, "ssm row \(row) " + label)
+                }
             }
         }
     }
@@ -1149,6 +1388,23 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             compiled.asType(.float32).asArray(Float.self)
         ).filter { $0.bitPattern != $1.bitPattern }.count
         print("qwen4-conv-silu: metal::exp kernel differs from MLX silu on \(fastMismatches) of 65536 BF16 values")
+        // B rows (multirow decode [8, 1, C], cohort windows [4, 2, C]): every
+        // row's SiLU is MLX's too.
+        for (rows, columns) in [(8, 1), (4, 2)] {
+            let xr = x.reshaped(rows, columns * (steps / (rows * columns)) * 0 + columns, -1)
+            let stateR = MLXArray.zeros([rows, 3, xr.dim(2)], dtype: .bfloat16)
+            var tapsR = [Float](repeating: 0, count: xr.dim(2) * 4)
+            for c in 0 ..< xr.dim(2) { tapsR[c * 4 + 3] = 1 }
+            let weightR = MLXArray(tapsR, [xr.dim(2), 4, 1]).asType(.bfloat16)
+            let rowsOut = try XCTUnwrap(
+                GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                    GatedDeltaConvolution.apply(
+                        state: stateR, inputs: xr, weight: weightR, preciseSigmoid: true)
+                })
+            let expected = Qwen4ExpFusions.silu(xr)
+            eval(rowsOut.output, expected)
+            assertBitIdentical(rowsOut.output, expected, "B=\(rows) S=\(columns) conv SiLU")
+        }
     }
 
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
