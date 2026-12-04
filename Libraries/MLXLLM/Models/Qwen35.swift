@@ -1063,8 +1063,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         modelLayerIndex: Int,
         recurrentState: [CBv2RecurrentStateEvaluation]
     ) -> MLXArray {
-        let (output, rows) = cbv2Recurrent(
-            inputs, states: recurrentState.map { $0.inputState(modelLayerIndex: modelLayerIndex) })
+        let states = recurrentState.map { $0.inputState(modelLayerIndex: modelLayerIndex) }
+        let (output, rows) =
+            qwen4CompiledDecodeStep(inputs, states: states)
+            ?? cbv2Recurrent(inputs, states: states)
         for (row, evaluation) in recurrentState.enumerated() {
             do {
                 try evaluation.stage(
@@ -1075,6 +1077,54 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             }
         }
         return output
+    }
+
+    private let compiledQwen4StepLock = NSLock()
+    private var compiledQwen4Step: (@Sendable ([MLXArray]) -> [MLXArray])?
+
+    /// Tests: whether a compiled Qwen4 decode step was built.
+    var hasCompiledQwen4DecodeStep: Bool {
+        compiledQwen4StepLock.withLock { compiledQwen4Step != nil }
+    }
+
+    /// The Qwen4 one-token decode step (`[1, 1, H]`, BF16, a carried conv and
+    /// SSM state) through one `compile` trace of `cbv2Recurrent`: the host
+    /// replays the traced graph instead of rebuilding it in Swift per layer.
+    /// The traced nodes are the uncompiled step's (MLX fuses only elementwise
+    /// chains, each op at its own dtype), so the output and both new states
+    /// are bit-identical (`Qwen4DecodeMoEGDNTests`). Taken only once the
+    /// fused input projection and the cached q/k scale exist (both evaluate
+    /// on first use) and outside the routing overrides tests scope.
+    func qwen4CompiledDecodeStep(
+        _ inputs: MLXArray, states: [CBv2RecurrentLayerState?]
+    ) -> (output: MLXArray, states: [CBv2RecurrentLayerState])? {
+        guard qkNormalization == .qwen4L2, Qwen4ExpCompiledGDN.isEnabled,
+            inputs.ndim == 3, inputs.dim(0) == 1, inputs.dim(1) == 1,
+            inputs.dtype == .bfloat16, states.count == 1,
+            let conv = states[0]?.conv, let ssm = states[0]?.ssm,
+            conv.dtype == .bfloat16, ssm.dtype == .float32,
+            GatedDeltaConvolution.enabledOverride == nil,
+            Qwen4ExpGDNL2QK.enabledOverride == nil,
+            Qwen35DecodeFusions.v2Override == nil,
+            !CBv2ForwardShapeObservation.isActive,
+            prepareFusedInputProjection()
+        else { return nil }
+        _ = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16)
+        let step = compiledQwen4StepLock.withLock { () -> @Sendable ([MLXArray]) -> [MLXArray] in
+            if let compiledQwen4Step { return compiledQwen4Step }
+            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
+                [unowned self] (args: [MLXArray]) -> [MLXArray] in
+                let (output, rows) = self.cbv2Recurrent(
+                    args[0], states: [CBv2RecurrentLayerState(conv: args[1], ssm: args[2])])
+                return [output, rows[0].conv!, rows[0].ssm!]
+            }
+            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            compiledQwen4Step = fn
+            return fn
+        }
+        let out = step([inputs, conv, ssm])
+        guard out.count == 3 else { return nil }
+        return (out[0], [CBv2RecurrentLayerState(conv: out[1], ssm: out[2])])
     }
 
     /// `cbv2Forward` for given input states (nil: zeros); the caller stages the new states.
@@ -1703,6 +1753,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     let topK: Int
     private let useQwen4AffineQMM: Bool
     private let routerFinalizer: Qwen35A3BRouterFinalizer
+    private let compiledQwen4DecodeLock = NSLock()
+    private var compiledQwen4Decode: (@Sendable ([MLXArray]) -> [MLXArray])?
 
     @ModuleInfo(key: "gate") var gate: Linear
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
@@ -1784,6 +1836,48 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 self.callAsFunction($0, exactTargetVerify: exactTargetVerify)
             }
         }
+        if !exactTargetVerify, qwen4CompiledDecodeEligible(x) {
+            let out = qwen4CompiledDecode()([x])
+            if out.count == 1 { return out[0] }
+        }
+        return forwardBody(x, exactTargetVerify: exactTargetVerify)
+    }
+
+    /// Qwen4 decode and short verify columns (`[1, S, H]`, S ≤ 7, BF16)
+    /// run the block's own graph through one `compile` trace per width, so
+    /// the host replays the traced graph instead of rebuilding ~25 nodes in
+    /// Swift per layer. Every traced node is the uncompiled graph's (MLX
+    /// fuses only elementwise chains, keeping each op's dtype), so the
+    /// output is bit-identical (`Qwen4DecodeMoEGDNTests`). The width bound
+    /// keeps every column below the 64-assignment sort threshold, and the
+    /// trace is used only outside any scope that moves that threshold.
+    /// The trace holds the checkpoint banks as constants; weights are final
+    /// before the first decode.
+    private func qwen4CompiledDecodeEligible(_ x: MLXArray) -> Bool {
+        useQwen4AffineQMM && x.ndim == 3 && x.dim(0) == 1
+            && x.dim(1) >= 1 && x.dim(1) * topK < 64
+            && x.dtype == .bfloat16 && SwitchGLUSortScope.minimumAssignments == nil
+            && !CBv2ForwardShapeObservation.isActive
+            && Qwen4ExpCompiledMoE.isEnabled
+    }
+
+    private func qwen4CompiledDecode() -> @Sendable ([MLXArray]) -> [MLXArray] {
+        compiledQwen4DecodeLock.withLock {
+            if let compiledQwen4Decode { return compiledQwen4Decode }
+            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
+                [unowned self] (args: [MLXArray]) -> [MLXArray] in
+                [self.forwardBody(args[0], exactTargetVerify: false)]
+            }
+            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            compiledQwen4Decode = fn
+            return fn
+        }
+    }
+
+    /// Tests: whether a compiled Qwen4 decode trace was built.
+    var hasCompiledQwen4Decode: Bool { compiledQwen4DecodeLock.withLock { compiledQwen4Decode != nil } }
+
+    private func forwardBody(_ x: MLXArray, exactTargetVerify: Bool) -> MLXArray {
         let qwen4BatchedDecode =
             useQwen4AffineQMM && x.ndim == 3
             && x.dim(0) > 1 && x.dim(1) == 1

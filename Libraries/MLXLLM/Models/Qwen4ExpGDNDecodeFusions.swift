@@ -98,3 +98,22 @@ enum Qwen4ExpGDNL2QK {
         }
         """
 }
+
+/// The Qwen4 Gated DeltaNet's one-token decode step replays one `compile`
+/// trace (`Qwen35GatedDeltaNet.qwen4CompiledDecodeStep`). Diagnostic only:
+/// `DARKBLOOM_QWEN4_COMPILED_GDN=0` builds the step node by node (the same
+/// values).
+enum Qwen4ExpCompiledGDN {
+    static let flag = "DARKBLOOM_QWEN4_COMPILED_GDN"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}

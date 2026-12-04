@@ -42,3 +42,22 @@ func qwen4ExpRouterFinalizer(
         return stock(probabilities)
     }
 }
+
+/// Qwen4 sparse MoE blocks replay one `compile` trace per decode / short
+/// verify width (`Qwen35SparseMoeBlock.qwen4CompiledDecodeEligible`).
+/// Diagnostic only: `DARKBLOOM_QWEN4_COMPILED_MOE=0` builds the graph
+/// node by node each call (the same values).
+enum Qwen4ExpCompiledMoE {
+    static let flag = "DARKBLOOM_QWEN4_COMPILED_MOE"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        guard MLXHardwareInfo.isCompiledDecodeSupported else { return false }
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}

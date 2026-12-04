@@ -98,6 +98,59 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    // MARK: Compiled MoE decode
+
+    /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production
+    /// packing: 4-bit g64 routed experts, 8-bit g128 shared expert, 8-bit g64
+    /// shared gate, BF16 router.
+    private func qwen4A3BMoE(seed: UInt64) throws -> Qwen35SparseMoeBlock {
+        let json = """
+            {
+                "model_type": "qwen3_5_text", "hidden_size": 2048, "num_hidden_layers": 4,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 64, "full_attention_interval": 4,
+                "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512, "norm_topk_prob": true
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let block = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let block = Qwen35SparseMoeBlock(
+                config, fuseGateUp: true, weightedReductionProfile: .qwen4ProductionSwiGLU)
+            block.update(
+                parameters: ModuleParameters.unflattened(
+                    block.parameters().flattened().map { ($0.0, ($0.1 * 0.5).asType(.bfloat16)) }))
+            return block
+        }
+        quantize(model: block) { path, _ -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+            if path == "gate" { return nil }
+            if path.hasPrefix("switch_mlp") { return (64, 4, .affine) }
+            if path.hasPrefix("shared_expert.") { return (128, 8, .affine) }
+            return (64, 8, .affine)
+        }
+        eval(block)
+        return block
+    }
+
+    func testQwen4CompiledMoEDecodeKeepsBytes() throws {
+        XCTAssertTrue(Qwen4ExpCompiledMoE.enabled(environment: [:]) == MLXHardwareInfo.isCompiledDecodeSupported)
+        XCTAssertFalse(Qwen4ExpCompiledMoE.enabled(environment: [Qwen4ExpCompiledMoE.flag: "0"]))
+        let block = try qwen4A3BMoE(seed: 61)
+        for steps in [1, 2, 6, 1] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(700 + steps))) {
+                (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let reference = Qwen4ExpCompiledMoE.$enabledOverride.withValue(false) { block(x) }
+            let compiled = Qwen4ExpCompiledMoE.$enabledOverride.withValue(true) { block(x) }
+            eval(reference, compiled)
+            assertBitIdentical(compiled, reference, "S=\(steps)")
+        }
+        XCTAssertEqual(block.hasCompiledQwen4Decode, MLXHardwareInfo.isCompiledDecodeSupported)
+    }
+
     // MARK: Shared expert SwiGLU
 
     /// `Qwen35DecodeFusions.siluMultiply` (the compiled product the shared
@@ -224,6 +277,40 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             assertBitIdentical(fused.output, reference.output, "output S=\(steps)")
             assertBitIdentical(fused.states[0].ssm!, reference.states[0].ssm!, "ssm S=\(steps)")
         }
+    }
+
+    func testQwen4CompiledGDNDecodeStepKeepsBytes() throws {
+        XCTAssertFalse(Qwen4ExpCompiledGDN.enabled(environment: [Qwen4ExpCompiledGDN.flag: "0"]))
+        let gdn = try qwen4GDN(seed: 29)
+        var states: [CBv2RecurrentLayerState?] = withRandomState(MLXRandom.RandomState(seed: 31)) {
+            [
+                CBv2RecurrentLayerState(
+                    conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                        .asType(.bfloat16),
+                    ssm: (MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                        .asType(.float32))
+            ]
+        }
+        for step in 0 ..< 4 {
+            let input = withRandomState(MLXRandom.RandomState(seed: UInt64(900 + step))) {
+                (MLXRandom.normal([1, 1, 256]) * 0.5).asType(.bfloat16)
+            }
+            eval(input, states[0]!.conv!, states[0]!.ssm!)
+            let reference = Qwen4ExpCompiledGDN.$enabledOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: states)
+            }
+            let compiled = try XCTUnwrap(Qwen4ExpCompiledGDN.$enabledOverride.withValue(true) {
+                gdn.qwen4CompiledDecodeStep(input, states: states)
+            })
+            eval(reference.output, compiled.output)
+            assertBitIdentical(compiled.output, reference.output, "output step \(step)")
+            assertBitIdentical(
+                compiled.states[0].conv!, reference.states[0].conv!, "conv step \(step)")
+            assertBitIdentical(
+                compiled.states[0].ssm!, reference.states[0].ssm!, "ssm step \(step)")
+            states = [compiled.states[0]]
+        }
+        XCTAssertTrue(gdn.hasCompiledQwen4DecodeStep)
     }
 
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
