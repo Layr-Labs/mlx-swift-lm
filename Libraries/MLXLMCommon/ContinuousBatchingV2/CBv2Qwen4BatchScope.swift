@@ -16,8 +16,12 @@ public enum CBv2Qwen4BatchPolicyError: Error, Equatable {
 }
 
 public enum CBv2Qwen4BatchPolicy {
-    /// B7/B8 cross a separate MoE dispatch threshold on the real K=10
-    /// artifact. They are outside the bounded candidate's qualification.
+    /// Each decode row adds top-k expert assignments. At 64 (the SwitchGLU
+    /// sort threshold) a step sorts its rows by expert and the fused gate/up
+    /// leaves the per-row path: B7 at top-10 (Flash-Next), B8 at top-8
+    /// (A3B), outside the bounded candidate's qualification. Four rows stay
+    /// below it for both (40 and 32 assignments), and four six-token verify
+    /// windows stay within the indexed QMV's 256 (240 and 192).
     public static let maximumCandidateRows = 4
 }
 
@@ -63,8 +67,9 @@ public final class CBv2Qwen4BatchScope {
         // Leave the parent offsets unchanged and retain the original fault;
         // checkedModelForward will reject the graph and retire the cohort.
         guard !caches.contains(where: { $0.qwen4HasWriteFault }) else { return false }
-        precondition(zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
-                     "Qwen4 row scope did not advance every KV owner exactly once")
+        precondition(
+            zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
+            "Qwen4 row scope did not advance every KV owner exactly once")
         commit(length)
         return true
     }
@@ -76,7 +81,8 @@ public final class CBv2Qwen4BatchScope {
 public enum CBv2Qwen4IndexerFrontier {
     static func evaluationState(_ row: CBv2SequenceKV) -> [MLXArray] {
         guard let row = row as? any CBv2Qwen4IndexerRow else { return [] }
-        return [row.qwen4IndexKeys, row.qwen4IndexPositionIds, row.qwen4PooledIndexKeys].compactMap { $0 }
+        return [row.qwen4IndexKeys, row.qwen4IndexPositionIds, row.qwen4PooledIndexKeys].compactMap
+        { $0 }
     }
 
     public static func covers(
@@ -85,7 +91,7 @@ public enum CBv2Qwen4IndexerFrontier {
         guard tokens >= 0 else { return false }
         if tokens == 0 { return true }
         guard let keys, let positions,
-            keys.ndim == 3, (positions.ndim == 2 || positions.ndim == 3),
+            keys.ndim == 3, positions.ndim == 2 || positions.ndim == 3,
             keys.dim(1) >= tokens, positions.dim(-1) >= tokens
         else { return false }
         if let count {

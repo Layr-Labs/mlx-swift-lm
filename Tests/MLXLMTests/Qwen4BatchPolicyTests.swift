@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+
 @testable import MLXLLM
 @testable import MLXLMCommon
 
@@ -36,10 +37,27 @@ final class Qwen4BatchPolicyTests: XCTestCase {
         XCTAssertEqual(fixture.refused, 8)
         XCTAssertTrue(fixture.installed.allSatisfy { $0 == fixture.enabled })
         let writes = fixture.writes
-        for _ in 0..<8 { try fixture.install(fixture.enabled) }
+        for _ in 0 ..< 8 { try fixture.install(fixture.enabled) }
         XCTAssertEqual(fixture.writes, writes)
         XCTAssertThrowsError(try fixture.install(!fixture.enabled))
         XCTAssertEqual(fixture.writes, writes)
+    }
+
+    /// The candidate's rows stay below the expert-sort threshold at both
+    /// qualified top-k values, so each row keeps its singleton dispatch.
+    func testCandidateRowsStayBelowTheExpertSortThresholdAtBothTopK() {
+        let rows = CBv2Qwen4BatchPolicy.maximumCandidateRows
+        XCTAssertEqual(rows, 4)
+        var firstSorting: [Int: Int] = [:]
+        for geometry in Qwen4ExpExpertGeometry.qualified {
+            XCTAssertLessThan(rows * geometry.topK, switchSortMinimumAssignments, "\(geometry)")
+            XCTAssertLessThanOrEqual(
+                rows * Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens * geometry.topK,
+                Qwen4ExpAffineQMV.maxAssignments, "\(geometry)")
+            firstSorting[geometry.topK] =
+                (switchSortMinimumAssignments + geometry.topK - 1) / geometry.topK
+        }
+        XCTAssertEqual(firstSorting, [10: 7, 8: 8])
     }
 
     func testFirstForwardSealsCurrentChoiceWithoutMutation() throws {
