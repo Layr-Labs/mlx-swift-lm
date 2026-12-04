@@ -223,6 +223,32 @@ public class MediaProcesingTests: XCTestCase {
         XCTAssertTrue(source.ranges.allSatisfy { $0.count <= 8 << 20 })
     }
 
+    func testFailedSourceReadFailsEveryUseOfTheAsset() async throws {
+        guard let fileURL = Bundle.module.url(forResource: "1080p_30", withExtension: "mov") else {
+            XCTFail("Missing file: 1080p_30.mov")
+            return
+        }
+        // The movie keeps `moov` after `mdat`, so the middle is sample data.
+        let data = try Data(contentsOf: fileURL)
+        let source = RecordingVideoSource(
+            data: data, failing: data.count * 3 / 10 ..< data.count * 7 / 10)
+        let owner = try MemoryBackedVideoAsset(source: source)
+        _ = try await MediaProcessing.metadata(for: owner)
+
+        do {
+            _ = try await MediaProcessing.asProcessedSequence(
+                .memoryBacked(owner), samplesPerSecond: 1)
+            XCTFail("frames read past a failed read")
+        } catch {}
+        do {
+            _ = try await MediaProcessing.metadata(for: owner)
+            XCTFail("the asset was used after a failed read")
+        } catch let failure as VideoReaderFailure {
+            XCTAssertEqual(failure.status, AVAssetReader.Status.failed.rawValue)
+            XCTAssertFalse(failure.isTransient)
+        }
+    }
+
     func testLazySourceRejectsEmptyOrForeignMovies() {
         let empty = RecordingVideoSource(data: Data())
         XCTAssertThrowsError(try MemoryBackedVideoAsset(source: empty)) {
@@ -269,7 +295,7 @@ public class MediaProcesingTests: XCTestCase {
         ])
         for (data, expected) in [(quickTime, "mov"), (legacyQuickTime, "mov"), (mp4, "mp4")] {
             let owner = try MemoryBackedVideoAsset(videoData: data)
-            let url = await owner.withAsset { $0.url }
+            let url = try await owner.withAsset { $0.url }
             XCTAssertEqual(url.pathExtension, expected)
             XCTAssertEqual(url.scheme, "darkbloom-memory-video")
             XCTAssertFalse(url.isFileURL, "the type hint must not introduce a disk-backed fallback")
@@ -790,17 +816,23 @@ public class MediaProcesingTests: XCTestCase {
 }
 
 /// Serves a movie's bytes on demand and records each range AVFoundation reads.
+/// Reads that touch `failing` throw.
 private final class RecordingVideoSource: MemoryVideoSource, @unchecked Sendable {
     let data: Data
     let contentType: AVFileType
     let encodedByteCount: Int
+    private let failing: Range<Int>?
     private let lock = NSLock()
     private var recorded: [Range<Int>] = []
 
-    init(data: Data, contentType: AVFileType = .mov, encodedByteCount: Int? = nil) {
+    init(
+        data: Data, contentType: AVFileType = .mov, encodedByteCount: Int? = nil,
+        failing: Range<Int>? = nil
+    ) {
         self.data = data
         self.contentType = contentType
         self.encodedByteCount = encodedByteCount ?? data.count
+        self.failing = failing
     }
 
     var byteCount: Int { data.count }
@@ -808,6 +840,7 @@ private final class RecordingVideoSource: MemoryVideoSource, @unchecked Sendable
 
     func bytes(in range: Range<Int>) throws -> Data {
         lock.withLock { recorded.append(range) }
+        if let failing, range.overlaps(failing) { throw MemoryBackedVideoAssetError.invalidRange }
         return data.subdata(in: range)
     }
 }
