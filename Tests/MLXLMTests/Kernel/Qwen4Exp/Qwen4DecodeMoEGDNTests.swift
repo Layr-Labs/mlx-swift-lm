@@ -857,8 +857,15 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// Exact multirow decode rows take the two-launch MoE block (router
     /// folded into the front, tail) up to eight rows: every row equals its
     /// own one-row block, at five and eight rows; one-request windows keep
-    /// their seven-row bound.
+    /// their seven-row bound. Inside the multirow sort scope, as
+    /// `Qwen4ExpDecoderLayer.routedMLP` runs it.
     func testQwen4MultirowMoEFoldsKeepEachRowsOneRowBytes() throws {
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            try multirowMoEFoldsKeepEachRowsOneRowBytes()
+        }
+    }
+
+    private func multirowMoEFoldsKeepEachRowsOneRowBytes() throws {
         let block = try qwen4A3BMoE(seed: 101)
         for rows in [5, 8] {
             let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_100 + rows))) {
