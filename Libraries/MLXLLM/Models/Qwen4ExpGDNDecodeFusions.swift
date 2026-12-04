@@ -441,14 +441,20 @@ enum Qwen4ExpGDNFusedStep {
               }
             }
 
-            if (sg < 3) {
-              const bool is_q = sg == 0;
-              const bool is_k = sg == 1;
+            // The prework of every (position, q/k/v) pair is its own task, one
+            // SIMD group each (a position's q, k and v in SIMD groups 3s,
+            // 3s + 1, 3s + 2), so a verify window's positions run in parallel;
+            // SIMD group 31 computes the gates.
+            for (uint task = sg; task < 3 * uint(S); task += 32) {
+              const int s = int(task / 3);
+              const uint which = task % 3;
+              const bool is_q = which == 0;
+              const bool is_k = which == 1;
               const uint channel_base = is_q ? hk * uint(D)
                   : (is_k ? uint(HK) * uint(D) + hk * uint(D)
                           : 2 * uint(HK) * uint(D) + hv * uint(D));
               const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-              for (int s = 0; s < S; ++s) {
+              {
                 T x[N_READS];
                 for (int i = 0; i < N_READS; i++) {
                   const uint c = channel_base + lane * N_READS + uint(i);
@@ -504,7 +510,8 @@ enum Qwen4ExpGDNFusedStep {
                   }
                 }
               }
-            } else if (sg == 3 && lane < uint(S)) {
+            }
+            if (sg == 31 && lane < uint(S)) {
               // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
               const uint s = lane;
               const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
@@ -518,52 +525,67 @@ enum Qwen4ExpGDNFusedStep {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // gated_delta_step over the positions, four value rows per SIMD group.
+            // gated_delta_step over the positions, four value rows per SIMD
+            // group, the rows interleaved (each row's operations unchanged,
+            // so their simd_sums overlap).
             {
               const uint dk_idx = lane;
+              float state[4][n_per_t];
               for (int r = 0; r < 4; ++r) {
-                const uint dv_idx = sg + 32 * uint(r);
-                float state[n_per_t];
                 for (int i = 0; i < n_per_t; ++i) {
-                  state[i] = state_rows[r][i];
+                  state[r][i] = state_rows[r][i];
                 }
-                for (int s = 0; s < S; ++s) {
-                  const float g_v = tg_g[s];
-                  const float beta_v = tg_beta[s];
-                  const threadgroup T* k_ = tk + s * D;
-                  const threadgroup T* q_ = tq + s * D;
-                  float kv_mem = 0.0f;
+              }
+              for (int s = 0; s < S; ++s) {
+                const float g_v = tg_g[s];
+                const float beta_v = tg_beta[s];
+                const threadgroup T* k_ = tk + s * D;
+                const threadgroup T* q_ = tq + s * D;
+                float kv_mem[4];
+                for (int r = 0; r < 4; ++r) {
+                  kv_mem[r] = 0.0f;
                   {
                     #pragma clang fp reassociate(off)
                     #pragma clang fp contract(off)
                     float kv_compensation = 0.0f;
                     for (int i = 0; i < n_per_t; ++i) {
                       auto s_idx = n_per_t * dk_idx + i;
-                      state[i] = state[i] * g_v;
-                      auto product = state[i] * k_[s_idx];
+                      state[r][i] = state[r][i] * g_v;
+                      auto product = state[r][i] * k_[s_idx];
                       auto corrected = product - kv_compensation;
-                      auto next_sum = kv_mem + corrected;
-                      kv_compensation = (next_sum - kv_mem) - corrected;
-                      kv_mem = next_sum;
+                      auto next_sum = kv_mem[r] + corrected;
+                      kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                      kv_mem[r] = next_sum;
                     }
                   }
-                  kv_mem = simd_sum(kv_mem);
-                  auto delta = (tv[s * D + dv_idx] - kv_mem) * beta_v;
-                  float out = 0.0f;
+                }
+                for (int r = 0; r < 4; ++r) {
+                  kv_mem[r] = simd_sum(kv_mem[r]);
+                }
+                float out[4];
+                for (int r = 0; r < 4; ++r) {
+                  const uint dv_idx = sg + 32 * uint(r);
+                  auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;
+                  out[r] = 0.0f;
                   for (int i = 0; i < n_per_t; ++i) {
                     auto s_idx = n_per_t * dk_idx + i;
-                    state[i] = state[i] + k_[s_idx] * delta;
-                    out += state[i] * q_[s_idx];
+                    state[r][i] = state[r][i] + k_[s_idx] * delta;
+                    out[r] += state[r][i] * q_[s_idx];
                   }
-                  out = simd_sum(out);
+                }
+                for (int r = 0; r < 4; ++r) {
+                  out[r] = simd_sum(out[r]);
+                }
+                for (int r = 0; r < 4; ++r) {
+                  const uint dv_idx = sg + 32 * uint(r);
                   if (lane == 0) {
-                    ty[s * D + dv_idx] = static_cast<T>(out);
+                    ty[s * D + dv_idx] = static_cast<T>(out[r]);
                   }
                   device float* o_state = state_stack
                       + ((size_t(bb) * S + s) * HV + hv) * D * D + size_t(dv_idx) * D;
                   for (int i = 0; i < n_per_t; ++i) {
                     auto s_idx = n_per_t * dk_idx + i;
-                    o_state[s_idx] = static_cast<float>(state[i]);
+                    o_state[s_idx] = static_cast<float>(state[r][i]);
                   }
                 }
               }

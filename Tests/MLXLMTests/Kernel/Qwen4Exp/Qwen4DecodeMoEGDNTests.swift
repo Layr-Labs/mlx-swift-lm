@@ -953,12 +953,12 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
 
     /// A GDN mixer at the A3B head layout (16 key heads, 32 value heads of
     /// 128; hidden 512), BF16, 8-bit projections.
-    private func qwen4A3BHeadGDN(seed: UInt64) throws -> Qwen35GatedDeltaNet {
+    private func qwen4A3BHeadGDN(seed: UInt64, valueHeads: Int = 32) throws -> Qwen35GatedDeltaNet {
         let json = """
             {
                 "model_type": "qwen3_5_text", "hidden_size": 512, "num_hidden_layers": 2,
                 "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
-                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_num_value_heads": \(valueHeads), "linear_num_key_heads": 16,
                 "linear_key_head_dim": 128, "linear_value_head_dim": 128,
                 "linear_conv_kernel_dim": 4, "vocab_size": 32, "full_attention_interval": 2,
                 "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
@@ -983,7 +983,16 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// window output and the committed conv and FP32 states after a
     /// rejection (keep 1), a partial and a full acceptance, at S = 1...7.
     func testQwen4FusedGDNVerifyWindowKeepsCapturedBytes() throws {
-        let gdn = try qwen4A3BHeadGDN(seed: 91)
+        try fusedVerifyWindowKeepsCapturedBytes(valueHeads: 32)
+    }
+
+    /// The same at the Flash-Next head layout (16 key, 48 value heads).
+    func testQwen4FusedGDNVerifyWindowKeepsCapturedBytesFlashNextHeads() throws {
+        try fusedVerifyWindowKeepsCapturedBytes(valueHeads: 48)
+    }
+
+    private func fusedVerifyWindowKeepsCapturedBytes(valueHeads: Int) throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 91, valueHeads: valueHeads)
         let spec = CBv2RecurrentStateSpec(layers: [
             CBv2RecurrentLayerStateSpec(
                 modelLayerIndex: 0, convShape: [1, gdn.convKernelSize - 1, gdn.convDim],
@@ -1017,7 +1026,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                     aLog: gdn.aLog, dtBias: gdn.dtBias,
                     qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
                     normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
-                    valueHeads: 32), "fused GDN window not eligible at S=\(steps)")
+                    valueHeads: valueHeads), "fused GDN window not eligible at S=\(steps)")
             for keep in Array(Set([1, (steps + 1) / 2, steps])).sorted() {
                 var results: [(output: MLXArray, conv: MLXArray, ssm: MLXArray)] = []
                 for fused in [false, true] {
@@ -1038,10 +1047,32 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                     eval(conv, ssm)
                     results.append((output, conv, ssm))
                 }
-                let label = "S=\(steps) keep=\(keep)"
+                let label = "HV=\(valueHeads) S=\(steps) keep=\(keep)"
                 assertBitIdentical(results[1].output, results[0].output, "output " + label)
                 assertBitIdentical(results[1].conv, results[0].conv, "conv " + label)
                 assertBitIdentical(results[1].ssm, results[0].ssm, "ssm " + label)
+                if keep == steps {
+                    // Plain decode of the same tokens, one step at a time:
+                    // every window output row and the final states.
+                    let serialState = try freshState()
+                    var rows: [MLXArray] = []
+                    for position in 0 ..< steps {
+                        let evaluation = try serialState.bind()
+                        let y = gdn.cbv2Forward(
+                            window[0..., position ..< position + 1, 0...], modelLayerIndex: 0,
+                            recurrentState: [evaluation])
+                        _ = try evaluation.evaluate()
+                        eval(y)
+                        try evaluation.commit()
+                        rows.append(y)
+                    }
+                    let serial = try XCTUnwrap(serialState.state(modelLayerIndex: 0))
+                    let serialOut = concatenated(rows, axis: 1)
+                    eval(serialOut, serial.conv!, serial.ssm!)
+                    assertBitIdentical(results[1].output, serialOut, "serial output " + label)
+                    assertBitIdentical(results[1].conv, serial.conv!, "serial conv " + label)
+                    assertBitIdentical(results[1].ssm, serial.ssm!, "serial ssm " + label)
+                }
             }
         }
     }
