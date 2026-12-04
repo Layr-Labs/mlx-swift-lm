@@ -512,6 +512,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
         return y
     }
 
+    /// `DARKBLOOM_QWEN4_MOE_FRONT_SPLIT=0`: each front SIMD group runs both the
+    /// gate and the up rows of its quad (the previous layout).
+    public static let frontSplitEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FRONT_SPLIT"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var frontSplitOverride: Bool?
+
     /// `DARKBLOOM_QWEN4_MOE_TAIL_PARALLEL=0`: the tail's experts run one after
     /// another in each SIMD group (the previous kernel).
     public static let tailParallelEnabled =
@@ -704,8 +711,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 groupSize: gateLogit.groupSize)
         else { return nil }
         let leading = Array(x.shape.dropLast())
-        let sharedTiles = (sharedN + blockN - 1) / blockN
-        let routedTiles = intermediate / blockN
+        // `frontSplit`: one 4-row quad a threadgroup, its gate and up rows
+        // in the two SIMD groups.
+        let split = frontSplitOverride ?? frontSplitEnabled
+        let tileRows = split ? 4 : blockN
+        let sharedTiles = (sharedN + tileRows - 1) / tileRows
+        let routedTiles = intermediate / tileRows
         let outputs = kernel(
             [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
@@ -725,6 +736,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("PACKS_PER_THREAD2",
                     packsPerThread(inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)),
                 ("N_TILES", sharedTiles),
+                ("SPLIT", split),
                 ("BITS_R", rBits),
                 ("GS_R", rGroup),
                 ("I_SIZE", intermediate),
@@ -1157,27 +1169,50 @@ private let qwen4StockQMVHeader = """
     """
 
 private let qwen4MoEFrontSourceTemplate = """
-        constexpr int BN = 8;
+        // SPLIT: one 4-row quad a threadgroup, SIMD group 0 its gate rows and
+        // SIMD group 1 its up rows (the up values meet the gate's in
+        // threadgroup memory); else two quads a threadgroup, each SIMD group
+        // both projections of its quad.
+        constexpr int BN = SPLIT ? 4 : 8;
+        threadgroup T split_up[4];
         uint n_tile = threadgroup_position_in_grid.y;
         uint b_idx = threadgroup_position_in_grid.z;
         uint sg = simdgroup_index_in_threadgroup;
         uint lane = thread_index_in_simdgroup;
         const device T* x_row = x + int(b_idx) * K_SIZE;
         if (int(n_tile) < N_TILES) {
-          int out_row = int(n_tile) * BN + int(sg) * 4;
+          int out_row = int(n_tile) * BN + (SPLIT ? 0 : int(sg) * 4);
           if (out_row >= N_SIZE) {
             return;
           }
           float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
-              x_row, w_g, s_g, b_g, out_row, lane, gate);
           float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
-              x_row, w_u, s_u, b_u, out_row, lane, up);
+          if (!SPLIT || sg == 0) {
+            qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+                x_row, w_g, s_g, b_g, out_row, lane, gate);
+          }
+          if (!SPLIT || sg == 1) {
+            qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+                x_row, w_u, s_u, b_u, out_row, lane, up);
+          }
+          if (SPLIT) {
+            if (sg == 1) {
+              for (int row = 0; row < 4; ++row) {
+                T u = T(simd_sum(up[row]));
+                if (lane == 0) {
+                  split_up[row] = u;
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 1) {
+              return;
+            }
+          }
           for (int row = 0; row < 4; ++row) {
             int n = out_row + row;
             T g = T(simd_sum(gate[row]));
-            T u = T(simd_sum(up[row]));
+            T u = SPLIT ? split_up[row] : T(simd_sum(up[row]));
             if (lane == 0 && n < N_SIZE) {
               const T s = Qwen4SharedSigmoid()(g);
               const T a = g * s;
@@ -1202,7 +1237,7 @@ private let qwen4MoEFrontSourceTemplate = """
         } else {
           const int t = int(n_tile) - N_TILES - 1;
           const int k = t / R_TILES;
-          const int out_row = (t % R_TILES) * BN + int(sg) * 4;
+          const int out_row = (t % R_TILES) * BN + (SPLIT ? 0 : int(sg) * 4);
           const int slot = int(b_idx) * TOPK + k;
         /*EXPERT*/
           constexpr int PF_R = qmv_pack_factor<BITS_R>();
@@ -1215,15 +1250,33 @@ private let qwen4MoEFrontSourceTemplate = """
           const device T* se = s_r + size_t(expert) * expert_rows * row_g;
           const device T* be = b_r + size_t(expert) * expert_rows * row_g;
           float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-              x_row, we, se, be, out_row, lane, gate);
           float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-              x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
-              se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+          if (!SPLIT || sg == 0) {
+            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                x_row, we, se, be, out_row, lane, gate);
+          }
+          if (!SPLIT || sg == 1) {
+            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+                se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+          }
+          if (SPLIT) {
+            if (sg == 1) {
+              for (int row = 0; row < 4; ++row) {
+                T u = T(simd_sum(up[row]));
+                if (lane == 0) {
+                  split_up[row] = u;
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 1) {
+              return;
+            }
+          }
           for (int row = 0; row < 4; ++row) {
             T g = T(simd_sum(gate[row]));
-            T u = T(simd_sum(up[row]));
+            T u = SPLIT ? split_up[row] : T(simd_sum(up[row]));
             if (lane == 0) {
               const T s = Qwen4SharedSigmoid()(g);
               const T a = g * s;
