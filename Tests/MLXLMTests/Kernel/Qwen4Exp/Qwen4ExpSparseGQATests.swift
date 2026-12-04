@@ -273,6 +273,49 @@ extension KernelTests {
             }
         }
 
+        /// The opt-in tensor-unit kernel (GPUs with Neural Accelerators):
+        /// within bfloat16 rounding of the Steel kernel and of the float32
+        /// reference, on a capacity view, at GQA 8 and 12. Off by default.
+        @Test func naxPrefillKernelIsWithinRoundingOfSteel() throws {
+            #expect(!Qwen4ExpQSANax.isEnabled(environment: [:]))
+            try Support.withEnvironment([Qwen4ExpQSANax.envFlag: "1"]) {
+                guard Qwen4ExpQSANax.available else { return }
+                for (width, keyTokens) in [(64, 2101), (300, 4103)] {
+                    let w = Self.window(
+                        width: width, keyTokens: keyTokens, dtype: .bfloat16,
+                        seed: UInt64(9270 + width))
+                    let spareKeys = concatenated(
+                        [w.keys, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
+                    let spareValues = concatenated(
+                        [w.values, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
+                    eval(spareKeys, spareValues)
+                    for queries in [w.queries16, w.queries24] {
+                        let label = "S=\(width) H=\(queries.dim(1))"
+                        let steel = try Self.attend(queries, w, preserveKVStrides: false)
+                        let before = Qwen4ExpQSANaxInvocation.snapshot()
+                        let nax = try #require(
+                            Qwen4ExpQSANax.attend(
+                                queries: queries,
+                                keys: spareKeys[0..., 0..., 0 ..< keyTokens, 0...],
+                                values: spareValues[0..., 0..., 0 ..< keyTokens, 0...],
+                                selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
+                        eval(nax)
+                        #expect(Qwen4ExpQSANaxInvocation.snapshot() == before + 1, "\(label)")
+                        #expect(nax.shape == steel.shape, "\(label)")
+                        #expect(
+                            Support.isClose(nax, steel, atol: 1e-2, rtol: 1e-2),
+                            "\(label) \(Support.maxAbsDifference(nax, steel))")
+                    }
+                    let expected = Self.reference(w)
+                    let nax16 = try #require(
+                        Qwen4ExpQSANax.attend(
+                            queries: w.queries16, keys: w.keys, values: w.values,
+                            selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
+                    #expect(Support.isClose(nax16, expected, atol: 2e-2, rtol: 2e-2))
+                }
+            }
+        }
+
         /// With Steel switched off the scalar c8s kernel runs. Its GQA 8
         /// instance equals the GQA 12 instance on the shared rows.
         @Test func scalarGQA8MatchesTheGQA12KernelRows() throws {

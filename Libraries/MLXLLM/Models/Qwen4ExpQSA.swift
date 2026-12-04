@@ -369,6 +369,23 @@ enum Qwen4ExpGatheredQSA {
                     }
                     return sorted(selectedBlockRows, axis: -1).asType(.int32)
                 }
+                if selectedWidth == Qwen4ExpQSANax.topK,
+                    chunkTokens > optimizedVerifyMaxQueryTokens,
+                    let nax = Qwen4ExpDecodeProfile.substage(
+                        "qsa.sparse",
+                        {
+                            Qwen4ExpQSANax.attend(
+                                queries: queries[0..., 0..., start ..< stop, 0...],
+                                keys: keys, values: values, selectedBlocks: selectedBlockRows,
+                                qOffset: queryStart + start,
+                                scale: 1 / Float(headDim).squareRoot())
+                        }, arrays: { $0.map { [$0] } ?? [] })
+                {
+                    Qwen4ExpQSAInvocation.recordNative()
+                    outputs.append(nax)
+                    start = stop
+                    continue
+                }
                 if nativeEligible, selectedWidth == Qwen4ExpNativeSparseGQA.blockBudget,
                     let native = Qwen4ExpDecodeProfile.substage(
                         "qsa.sparse",
