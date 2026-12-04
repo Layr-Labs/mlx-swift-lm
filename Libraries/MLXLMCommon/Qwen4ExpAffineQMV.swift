@@ -262,12 +262,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
         else { return nil }
 
         let leading = Array(xCompute.shape.dropLast())
-        let x2d = xCompute.ndim == 2 ? xCompute : xCompute.reshaped([assignments, inputDim])
-        let idx =
-            indices.dtype == .uint32 ? indices.flattened() : indices.asType(.uint32).flattened()
+        // Row-contiguous x and indices are read as flat rows and the output
+        // is declared with the caller's leading shape: no reshape nodes.
+        let idx = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
         let nTiles = (outputDim + blockN - 1) / blockN
         let outputs = kernel(
-            [x2d, idx, weight, scales, biases],
+            [xCompute, idx, weight, scales, biases],
             template: [
                 ("T", compute),
                 ("BITS", bits),
@@ -278,12 +278,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ],
             grid: (simdWidth, simdgroups * nTiles, assignments),
             threadGroup: (simdWidth, simdgroups, 1),
-            outputShapes: [[assignments, outputDim]],
+            outputShapes: [leading + [outputDim]],
             outputDTypes: [compute])
         guard var y = outputs.first else { return nil }
-        if leading.count != 1 {
-            y = y.reshaped(leading + [outputDim])
-        }
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordGatherNative()
         return y
