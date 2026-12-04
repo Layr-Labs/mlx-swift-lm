@@ -92,7 +92,7 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     var requestStateBytesPerToken: Int { 8 }
     var requestStateTokenGranularity: Int { 256 }
     var requestStateTokenAllocationPadding: Int { 1 }
-    var discardsColdBaselineCostSample: Bool { coldBaselineWarmup }
+    var refreshesColdCostEstimates: Bool { coldBaselineWarmup }
 
     func makeRequestState() -> any CBv2MTPRequestState {
         created += 1
@@ -497,6 +497,60 @@ struct CBv2QwenMTPIntegrationTests {
             wallTimeNanos: 12_000_000, finalizedPlainWork: true,
             finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
         #expect(driver.metricsSnapshot().costInputs.first { $0.depth == 0 }?.samples == 2)
+    }
+
+    @Test("a cold positive-depth cost is re-measured instead of parking the policy at zero")
+    func coldRoundCostIsRemeasured() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        drafter.coldBaselineWarmup = true
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        let id = CBv2RequestID(7)
+        func record(depth: Int, nanos: UInt64) {
+            let decision = CBv2MTPDepthDecision(
+                depth: depth, decodeRowBucket: 1, reason: "marginal_policy", isExploration: false)
+            driver.recordStepCost(
+                .init(
+                    decision: decision, actualDepth: depth, costEligible: true,
+                    chained: false, seedOnly: false),
+                wallTimeNanos: nanos, finalizedPlainWork: depth == 0,
+                finalizedSeedIDs: [], finalizedVerification: depth > 0,
+                claimedSeedCostNanos: 0)
+        }
+        func depth() -> Int {
+            driver.marginalDepth(
+                for: id, offeredDepth: 4, remainingTokens: 400, verificationLimit: 7,
+                decodeRowBucket: 1)
+        }
+        // Warm-ups, then a warm plain step and depth 1, then a cold depth-2
+        // sample (that width's first kernel compiles): the slope says never draft.
+        record(depth: 0, nanos: 120_000_000)
+        record(depth: 0, nanos: 12_000_000)
+        record(depth: 1, nanos: 90_000_000)
+        record(depth: 1, nanos: 15_000_000)
+        record(depth: 2, nanos: 90_000_000)
+        record(depth: 2, nanos: 56_000_000)
+        #expect(depth() == 0)
+        // Plain steps age the measured depths; the stalest is probed once due.
+        // Depth 1 was last run two isolated samples before depth 2.
+        let interval = CBv2MTPRawCostEstimator.staleProbeInterval
+        for _ in 0 ..< interval - 3 { record(depth: 0, nanos: 12_000_000) }
+        #expect(depth() == 0)
+        record(depth: 0, nanos: 12_000_000)
+        #expect(depth() == 1)
+        record(depth: 1, nanos: 15_000_000)
+        #expect(depth() == 0)
+        record(depth: 0, nanos: 12_000_000)
+        #expect(depth() == 2)
+        // The warm re-measurement replaces the cold estimate outright.
+        record(depth: 2, nanos: 18_000_000)
+        #expect(depth() > 0)
     }
 
     @Test("without the opt-in the first plain-step sample is the baseline")

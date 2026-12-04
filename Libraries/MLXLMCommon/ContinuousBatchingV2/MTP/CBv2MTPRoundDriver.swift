@@ -916,7 +916,9 @@ final class CBv2MTPRoundDriver {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
         }
         let acceptance = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
-        let cost = rawCostEstimators[decodeRowBucket] ?? CBv2MTPRawCostEstimator()
+        let cost =
+            rawCostEstimators[decodeRowBucket]
+            ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
         let cappedOffer = min(
             offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
         if cost.needsSteadyStateProbe(depth: 1) {
@@ -925,24 +927,41 @@ final class CBv2MTPRoundDriver {
                 remainingTokens: remainingTokens,
                 verificationLimit: verificationLimit)
         }
+        let selected: Int
         if Self.costCurveDepthSelection(
             configured: config.costCurveDepthSelection, environment: Self.costCurveEnvironment)
         {
-            return CBv2MTPMarginalDepthPolicy.selectDepthByCost(
+            selected = CBv2MTPMarginalDepthPolicy.selectDepthByCost(
                 offeredDepth: cappedOffer,
                 remainingTokens: remainingTokens,
                 verificationLimit: verificationLimit,
                 acceptanceProbabilities: acceptance.probabilities,
                 previousTargetTopTwoMargin: carries[id]?.previousTopTwoMargin,
                 costRatios: cost.costRatios(upTo: cappedOffer))
+        } else {
+            selected = CBv2MTPMarginalDepthPolicy.selectDepth(
+                offeredDepth: cappedOffer,
+                remainingTokens: remainingTokens,
+                verificationLimit: verificationLimit,
+                acceptanceProbabilities: acceptance.probabilities,
+                previousTargetTopTwoMargin: carries[id]?.previousTopTwoMargin,
+                headStepCostRatio: cost.headStepCostRatio)
         }
-        return CBv2MTPMarginalDepthPolicy.selectDepth(
-            offeredDepth: cappedOffer,
-            remainingTokens: remainingTokens,
-            verificationLimit: verificationLimit,
-            acceptanceProbabilities: acceptance.probabilities,
-            previousTargetTopTwoMargin: carries[id]?.previousTopTwoMargin,
-            headStepCostRatio: cost.headStepCostRatio)
+        return Self.refreshingStaleCost(
+            selected, cost: cost,
+            cap: min(cappedOffer, min(remainingTokens - 1, verificationLimit)))
+    }
+
+    /// A refreshing estimator's due re-measurement
+    /// (`CBv2MTPRawCostEstimator.staleProbeDepth`) when it is deeper than the
+    /// policy's choice; otherwise the choice. Tokens are unaffected.
+    static func refreshingStaleCost(
+        _ selected: Int, cost: CBv2MTPRawCostEstimator, cap: Int
+    ) -> Int {
+        guard let probe = cost.staleProbeDepth(upTo: cap), probe > selected else {
+            return selected
+        }
+        return probe
     }
 
     /// `DARKBLOOM_CBV2_MTP_BATCH_DEPTH=0/false/no/off` keeps the minimum of
@@ -986,7 +1005,9 @@ final class CBv2MTPRoundDriver {
         guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
         }
-        let cost = rawCostEstimators[decodeRowBucket] ?? CBv2MTPRawCostEstimator()
+        let cost =
+            rawCostEstimators[decodeRowBucket]
+            ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
         let cappedOffer = min(offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
         if cost.needsSteadyStateProbe(depth: 1) {
             return rows.map {
@@ -1000,7 +1021,8 @@ final class CBv2MTPRoundDriver {
                 configured: config.costCurveDepthSelection, environment: Self.costCurveEnvironment)
             ? cost.costRatios(upTo: cappedOffer)
             : (0 ... max(0, cappedOffer)).map { 1 + Double($0) * cost.headStepCostRatio }
-        return CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
+        let shortest = rows.map(\.remainingTokens).min() ?? 0
+        let selected = CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
             offeredDepth: cappedOffer,
             verificationLimit: verificationLimit,
             rows: rows.map { row in
@@ -1013,6 +1035,9 @@ final class CBv2MTPRoundDriver {
             },
             fixedTokenRows: fixedTokenRows,
             costRatios: costRatios)
+        return Self.refreshingStaleCost(
+            selected, cost: cost,
+            cap: min(cappedOffer, min(shortest - 1, verificationLimit)))
     }
 
     /// One target-only decode step finalized for a row that can draft: its
@@ -1390,14 +1415,14 @@ final class CBv2MTPRoundDriver {
             var estimator =
                 rawCostEstimators[decision.decodeRowBucket]
                 ?? CBv2MTPRawCostEstimator(
-                    depthZeroWarmup: drafter.discardsColdBaselineCostSample)
+                    refreshesColdEstimates: drafter.refreshesColdCostEstimates)
             steadyRawCostRecorded = estimator.observe(
                 depth: measurement.actualDepth,
                 rawWallTimeNanos: Double(wallTimeNanos),
                 chained: false)
             rawCostEstimators[decision.decodeRowBucket] = estimator
         }
-        if rawCostEligible, measurement.actualDepth > 0 || drafter.discardsColdBaselineCostSample,
+        if rawCostEligible, measurement.actualDepth > 0 || drafter.refreshesColdCostEstimates,
             !steadyRawCostRecorded
         {
             // Keep the controller depth unsampled too: its next selection is

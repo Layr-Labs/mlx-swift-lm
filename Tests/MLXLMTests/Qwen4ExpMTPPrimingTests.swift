@@ -58,13 +58,13 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
-    @Test func warmBaselineDefaultsToTheMoEFamilyAndHonorsItsSwitch() {
+    @Test func costRefreshDefaultsToTheMoEFamilyAndHonorsItsSwitch() {
         typealias A = Qwen4ExpInlineMTPAssistant
-        #expect(A.resolvedWarmBaseline(modelType: "qwen4_moe_text", override: nil))
-        #expect(A.resolvedWarmBaseline(modelType: "qwen4_moe", override: nil))
-        #expect(!A.resolvedWarmBaseline(modelType: "qwen4_exp_text", override: nil))
-        #expect(!A.resolvedWarmBaseline(modelType: "qwen4_moe_text", override: false))
-        #expect(A.resolvedWarmBaseline(modelType: "qwen4_exp_text", override: true))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: nil))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: true))
         for raw in ["0", "false", " NO ", "off"] { #expect(A.parseSwitch(raw) == false) }
         for raw in ["1", "true", "Yes", " on "] { #expect(A.parseSwitch(raw) == true) }
         for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }

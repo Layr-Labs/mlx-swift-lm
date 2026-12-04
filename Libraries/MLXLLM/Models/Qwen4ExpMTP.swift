@@ -832,17 +832,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         Self.forceDoubleForward ? nil : Self.shortlistSize
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_WARM_BASELINE`: whether the depth policy discards
-    /// the engine's first isolated plain-step cost as a warm-up and measures
-    /// the plain step again (`discardsColdBaselineCostSample`). That first
-    /// sample is the engine's first decode, measured cold (92-120 ms against
-    /// a warm 12 ms for Qwen4-35B-A3B on an M5 Ultra), after which the marginal
-    /// policy drafts at the maximum depth for the engine's life. Unset: on
-    /// for `qwen4_moe` targets, off (the previous behavior) for `qwen4_exp`;
-    /// `1/true/yes/on` or `0/false/no/off` sets it for every Qwen4 target.
-    /// Read once per process; tokens are unaffected.
-    static let warmBaselineOverride: Bool? = parseSwitch(
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WARM_BASELINE"])
+    /// `DARKBLOOM_QWEN4_MTP_COST_REFRESH`: whether the depth policy keeps
+    /// its measured round costs fresh (`refreshesColdCostEstimates`). Without
+    /// it one cold sample decides the depth for the engine's life: the first
+    /// isolated plain step is the engine's first decode (92-120 ms against a
+    /// warm 12 ms for Qwen4-35B-A3B on an M5 Ultra), so every round looked
+    /// cheap and the policy drafted at the maximum depth; and a window
+    /// width's first kernel compiles (56 ms against a warm 18 ms) can leave
+    /// it never drafting. Unset: on for `qwen4_moe` targets, off (the previous
+    /// behavior) for `qwen4_exp`; `1/true/yes/on` or `0/false/no/off` sets it
+    /// for every Qwen4 target. Read once per process; tokens are unaffected.
+    static let costRefreshOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COST_REFRESH"])
 
     static func parseSwitch(_ raw: String?) -> Bool? {
         guard let raw else { return nil }
@@ -858,13 +859,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         modelType.hasPrefix("qwen4_moe")
     }
 
-    static func resolvedWarmBaseline(modelType: String, override: Bool?) -> Bool {
+    static func resolvedCostRefresh(modelType: String, override: Bool?) -> Bool {
         override ?? isMoETarget(modelType: modelType)
     }
 
-    public var discardsColdBaselineCostSample: Bool {
-        Self.resolvedWarmBaseline(
-            modelType: target.configuration.modelType, override: Self.warmBaselineOverride)
+    public var refreshesColdCostEstimates: Bool {
+        Self.resolvedCostRefresh(
+            modelType: target.configuration.modelType, override: Self.costRefreshOverride)
     }
     public var requestStateBytesPerToken: Int {
         Self.stateBytesPerToken(

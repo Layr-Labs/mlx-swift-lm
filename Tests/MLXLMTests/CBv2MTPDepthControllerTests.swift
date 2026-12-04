@@ -689,7 +689,7 @@ struct CBv2MTPDepthControllerTests {
     }
 
     @Test func rawCostEstimatorCanTreatTheFirstPlainStepAsAWarmup() {
-        var estimator = CBv2MTPRawCostEstimator(depthZeroWarmup: true)
+        var estimator = CBv2MTPRawCostEstimator(refreshesColdEstimates: true)
         let cold = estimator.observe(depth: 0, rawWallTimeNanos: 120)
         #expect(!cold)
         // No baseline yet: no steady-state probe, bootstrap slope and curve.
@@ -710,6 +710,32 @@ struct CBv2MTPDepthControllerTests {
         var defaultEstimator = CBv2MTPRawCostEstimator()
         #expect(defaultEstimator.observe(depth: 0, rawWallTimeNanos: 120))
         #expect(defaultEstimator.sampleCount(depth: 0) == 1)
+        #expect(defaultEstimator.staleProbeDepth(upTo: 4, interval: 0) == nil)
+    }
+
+    @Test func refreshingEstimatorSnapsDownAndNamesStaleDepths() {
+        var estimator = CBv2MTPRawCostEstimator(refreshesColdEstimates: true)
+        estimator.observe(depth: 0, rawWallTimeNanos: 100)
+        estimator.observe(depth: 0, rawWallTimeNanos: 10)
+        estimator.observe(depth: 1, rawWallTimeNanos: 99)
+        estimator.observe(depth: 1, rawWallTimeNanos: 13)
+        estimator.observe(depth: 2, rawWallTimeNanos: 99)
+        estimator.observe(depth: 2, rawWallTimeNanos: 50)
+        // Clamped noise above, an outright replacement below half.
+        estimator.observe(depth: 2, rawWallTimeNanos: 60)
+        #expect(abs(estimator.costRatios(upTo: 2)[2] - 5.3) < 1e-9)
+        estimator.observe(depth: 2, rawWallTimeNanos: 16)
+        #expect(abs(estimator.costRatios(upTo: 2)[2] - 1.6) < 1e-9)
+        // Ages count isolated samples at any depth since a depth's own last
+        // one: depth 1 is four samples old, depth 2 none.
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 5) == nil)
+        estimator.observe(depth: 0, rawWallTimeNanos: 10)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 5) == 1)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 1) == 1)
+        #expect(estimator.staleProbeDepth(upTo: 0, interval: 1) == nil)
+        estimator.observe(depth: 1, rawWallTimeNanos: 13)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 2) == 2)
+        #expect(estimator.staleProbeDepth(upTo: 1, interval: 2) == nil)
     }
 
     @Test func steadyStateProbeStillRejectsGenuinelyExpensiveHeads() {
