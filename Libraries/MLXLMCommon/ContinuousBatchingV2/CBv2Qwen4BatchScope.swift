@@ -49,18 +49,37 @@ public final class CBv2Qwen4BatchScope {
     private let rows: [CBv2SequenceKV]
     private let offsets: [Int]
     private let commit: (Int) -> Void
+    private let release: () -> Void
     private var finished = false
 
     init(
         rows: [CBv2SequenceKV],
         caches: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
-        commit: @escaping (Int) -> Void
+        commit: @escaping (Int) -> Void,
+        release: @escaping () -> Void = {}
     ) {
         precondition(rows.count > 1 && rows.count == caches.count)
         self.rows = rows
         self.offsets = rows.map(\.absoluteOffset)
         self.caches = caches
         self.commit = commit
+        self.release = release
+    }
+
+    /// The bank itself attended every row (one multirow `updateAndAttend`,
+    /// which advanced its own offsets); the views only carried each row's
+    /// index side-state. Check every row advanced exactly once and drop the
+    /// bank's transient index state without advancing it again.
+    @discardableResult
+    public func finishAfterBankAttention(length: Int) -> Bool {
+        precondition(!finished && length > 0)
+        finished = true
+        guard !caches.contains(where: { $0.qwen4HasWriteFault }) else { return false }
+        precondition(
+            zip(rows, offsets).allSatisfy { $0.absoluteOffset == $1 + length },
+            "Qwen4 bank attention did not advance every KV owner exactly once")
+        release()
+        return true
     }
 
     /// The original bank remains bound to its entire cohort. Advance its

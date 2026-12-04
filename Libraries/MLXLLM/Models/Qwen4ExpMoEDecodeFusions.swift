@@ -1,0 +1,157 @@
+// Copyright © 2026 Eigen Labs / Darkbloom.
+//
+// Qwen4 MoE decode launches folded with exact arithmetic (B1 decode and
+// short verify columns). Each fold reproduces the unfused launches' values:
+//
+// - shared expert front: gate, up, the compiled SwiGLU and the N=1 shared
+//   gate logit in one launch (`Qwen4ExpAffineQMV.trySharedExpertFront`);
+// - expert combine: the routed rows' BF16 weighted sum (MLX's sequential
+//   reduction order over the 8 slots, `qwen35_a3b_combine_bf16_exact`) and
+//   the shared-expert combine `combined + sigmoid(gate) * shared` in one
+//   launch, for one or two token rows at the A3B geometry.
+//
+// Diagnostic only: `DARKBLOOM_QWEN4_MOE_DECODE_FOLDS=0` keeps the separate
+// launches.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+enum Qwen4ExpMoEDecodeFolds {
+    static let flag = "DARKBLOOM_QWEN4_MOE_DECODE_FOLDS"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// Per-fold diagnostic switches under the main one:
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_FRONT=0`, `DARKBLOOM_QWEN4_MOE_FOLD_COMBINE=0`.
+    static let frontEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_FRONT"] != "0"
+    static let combineEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_COMBINE"] != "0"
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_TAIL=0`: keep the down projections and the
+    /// combine as separate launches.
+    static let tailEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_TAIL"] != "0"
+
+    /// The shared down projection, the routed down projections, the weighted
+    /// sum and the shared combine in one launch (`tryMoETail`) for one or two
+    /// token rows; nil otherwise.
+    static func tail(
+        swiglu: MLXArray, sharedDown: Linear, switchMLP: SwitchGLU, flatX: MLXArray,
+        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
+            flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
+        else { return nil }
+        let rows = flatIndices.dim(0)
+        guard rows == 1 || rows == 2, let shared = qmvPacking(sharedDown, rows: rows),
+            let routed = switchMLP.qwen4UnsortedActivatedRows(flatX, flatIndices),
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: swiglu, shared: shared, routedX: routed.activated,
+                indices: flatIndices, routed: routed.down, scores: weights, gate: gateLogit,
+                rows: rows, topK: 8)
+        else { return nil }
+        return y.reshaped(outputShape)
+    }
+
+    private typealias Packed = (
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+    )
+
+    /// The projection's packing when `Qwen4ExpAffineQMM.apply` would take
+    /// the dense QMV for `rows` vectors (exact `QuantizedLinear`, affine, no
+    /// bias, below the QMM token floor); nil otherwise.
+    private static func qmvPacking(_ linear: Linear, rows: Int) -> Packed? {
+        guard let quantized = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
+            quantized.bias == nil, quantized.mode == .affine,
+            let biases = quantized.biases,
+            Qwen4ExpAffineQMM.isEnabled(),
+            rows < Qwen4ExpAffineQMM.tokenFloor(bits: quantized.bits)
+        else { return nil }
+        return (quantized.weight, quantized.scales, biases, quantized.bits, quantized.groupSize)
+    }
+
+    /// `(silu(x Wg^T) * x Wu^T, x Wsg^T)` in one launch, or nil.
+    static func sharedExpertFront(
+        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray)? {
+        guard isEnabled, frontEnabled, x.ndim >= 2 else { return nil }
+        let rows = x.size / x.dim(-1)
+        guard let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
+            let l = qmvPacking(sharedGate, rows: rows),
+            let front = Qwen4ExpAffineQMV.trySharedExpertFront(
+                x: x, gate: g, up: u, gateLogit: l),
+            let logit = front.gateLogit
+        else { return nil }
+        return (front.swiglu, logit)
+    }
+
+    /// `sharedExpertCombine(weightedExpertSum(routed, scores), gate, shared)`
+    /// in one launch for `routed [rows, 8, 2048]`, rows 1 or 2; nil otherwise.
+    static func combine(
+        routed: MLXArray, scores: MLXArray, sharedGate: MLXArray, shared: MLXArray,
+        outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, combineEnabled, routed.ndim == 3, routed.dim(1) == 8,
+            routed.dim(2) == 2_048,
+            routed.dtype == .bfloat16, scores.dtype == .bfloat16,
+            sharedGate.dtype == .bfloat16, shared.dtype == .bfloat16
+        else { return nil }
+        let rows = routed.dim(0)
+        guard rows == 1 || rows == 2, scores.size == rows * 8, sharedGate.size == rows,
+            shared.size == rows * 2_048
+        else { return nil }
+        let output = combineKernel(
+            [routed, scores, sharedGate, shared],
+            grid: (rows * 2_048, 1, 1),
+            threadGroup: (rows == 1 ? 128 : 64, 1, 1),
+            outputShapes: [[rows, 2_048]],
+            outputDTypes: [.bfloat16])[0]
+        return output.reshaped(outputShape)
+    }
+
+    private static let combineKernel = MLXFast.metalKernel(
+        name: "qwen4_a3b_combine_shared_bf16_exact",
+        inputNames: ["routed", "scores", "gate", "shared"],
+        outputNames: ["combined"],
+        source: """
+            constexpr int TOPK = 8;
+            constexpr int HIDDEN = 2048;
+            uint output_index = thread_position_in_grid.x;
+            uint row = output_index / HIDDEN;
+            uint column = output_index - row * HIDDEN;
+            bfloat accumulator = bfloat(0.0f);
+            _Pragma("unroll")
+            for (int expert = 0; expert < TOPK; ++expert) {
+                uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
+                uint score_index = row * TOPK + uint(expert);
+                bfloat product = bfloat(
+                    float(routed[routed_index]) * float(scores[score_index]));
+                accumulator = bfloat(float(accumulator) + float(product));
+            }
+            const bfloat g = gate[row];
+            const bfloat s = Qwen4CombineSigmoid()(g);
+            const bfloat weighted = s * shared[output_index];
+            combined[output_index] = accumulator + weighted;
+            """,
+        header: """
+            struct Qwen4CombineSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            """,
+        ensureRowContiguous: true)
+}

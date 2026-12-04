@@ -265,10 +265,6 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // contiguous inputs), so both keep the caller's leading shape: no
         // reshape nodes on the decode path.
         let nTiles = (outputDim + blockN - 1) / blockN
-        // Token-minor order (`tokenMinor`): the window's rows of one output
-        // tile are consecutive threadgroups, so the tile's weights are read
-        // once for every verify column instead of once per column. Each
-        // threadgroup's arithmetic is the token-major kernel's, unchanged.
         let template: [(String, any KernelTemplateArg)] = [
             ("T", compute),
             ("BITS", bits),
@@ -277,6 +273,11 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ("N_SIZE", outputDim),
             ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
         ]
+        // Several requests' rows: the same per-vector code with the rows on
+        // grid y and the output tiles on grid z, so the rows of one weight
+        // tile run back to back and share its reads (rows on z stream the
+        // whole matrix once per row).
+        let interleaved = multirow && Self.interleavesRows(environment: environment) && qmvRowsKernel != nil
         let outputs: [MLXArray]
         if (multiToken ?? Self.multiToken), !multirow, (2 ... maxMultiTokens).contains(rows),
             let multiKernel = qmvMultiTokenKernel
@@ -303,13 +304,19 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 outputShapes: [leading + [outputDim]],
                 outputDTypes: [compute])
         } else {
-            let tokenMinorKernel = (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
-            outputs = (tokenMinorKernel ?? kernel)(
+            // Token-minor order (`tokenMinor`) for one request's verify window:
+            // the window's rows of one output tile are consecutive
+            // threadgroups. Each threadgroup's arithmetic is unchanged.
+            let tokenMinorKernel =
+                !interleaved && (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
+            outputs = (interleaved ? qmvRowsKernel! : (tokenMinorKernel ?? kernel))(
                 [xCompute, weight, scales, biases],
                 template: template,
-                grid: tokenMinorKernel == nil
-                    ? (simdWidth, simdgroups * nTiles, rows)
-                    : (simdWidth * rows, simdgroups * nTiles, 1),
+                grid: interleaved
+                    ? (simdWidth, simdgroups * rows, nTiles)
+                    : tokenMinorKernel == nil
+                        ? (simdWidth, simdgroups * nTiles, rows)
+                        : (simdWidth * rows, simdgroups * nTiles, 1),
                 threadGroup: (simdWidth, simdgroups, 1),
                 outputShapes: [leading + [outputDim]],
                 outputDTypes: [compute])
@@ -317,6 +324,183 @@ public enum Qwen4ExpAffineQMV: Sendable {
         guard var y = outputs.first else { return nil }
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordNative()
+        return y
+    }
+
+    /// `DARKBLOOM_QWEN4_QMV_INTERLEAVE=0` keeps multirow calls on the row-major
+    /// grid (one full matrix pass per row).
+    static func interleavesRows(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_QMV_INTERLEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    /// The shared expert's front half in ONE launch for `rows` ≤ `maxTokens`
+    /// decode/verify vectors: `silu(x Wg^T) * (x Wu^T)` (`[..., N]`) and, when
+    /// `gateWeight` is given, the N=1 shared-expert gate logit `x Wsg^T`
+    /// (`[..., 1]`). Each gate, up and gate-logit row runs the dense QMV
+    /// kernel's own per-row loop (same packs per lane as `tryMatmul` picks
+    /// for that projection, same order, its own pass over K), so every
+    /// projection value equals the separate `tryMatmul` launch; the SwiGLU
+    /// then applies the compiled `x * sigmoid(x) * up` with MLX's `Sigmoid`
+    /// functor, each op rounded to the activation dtype. Three or four
+    /// launches become one. Nil where any projection would not take
+    /// `tryMatmul` (the caller keeps the separate launches).
+    public static func trySharedExpertFront(
+        x: MLXArray,
+        gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)?,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray?)? {
+        lock.lock()
+        let dead = disabled || !isEnabled(environment: environment)
+        lock.unlock()
+        if dead { return nil }
+        guard let kernel = sharedFrontKernel else { return nil }
+        let compute = gate.scales.dtype
+        guard compute == .bfloat16, x.dtype == compute, x.ndim >= 2,
+            gate.weight.ndim == 2, up.weight.ndim == 2,
+            gate.weight.shape == up.weight.shape, gate.scales.shape == up.scales.shape,
+            gate.biases.shape == gate.scales.shape, up.biases.shape == up.scales.shape,
+            up.scales.dtype == compute, gate.biases.dtype == compute, up.biases.dtype == compute,
+            gate.bits == up.bits, gate.groupSize == up.groupSize,
+            gate.weight.dtype == .uint32, up.weight.dtype == .uint32
+        else { return nil }
+        let inputDim = x.dim(-1)
+        let rows = x.size / inputDim
+        let outputDim = gate.weight.dim(0)
+        guard rows >= 1, rows <= maxTokens,
+            matchesDecodeGeometry(
+                tokens: rows, inputDim: inputDim, outputDim: outputDim, bits: gate.bits,
+                groupSize: gate.groupSize),
+            gate.weight.dim(1) == inputDim * gate.bits / 32,
+            gate.scales.dim(0) == outputDim, gate.scales.dim(1) == inputDim / gate.groupSize
+        else { return nil }
+        var logitBits = 8
+        var logitGroup = 64
+        var logitN = 0
+        if let gl = gateLogit {
+            guard gl.scales.dtype == compute, gl.biases.dtype == compute,
+                gl.weight.dtype == .uint32, gl.weight.ndim == 2,
+                gl.weight.dim(1) == inputDim * gl.bits / 32,
+                gl.scales.dim(0) == gl.weight.dim(0), gl.scales.dim(1) == inputDim / gl.groupSize,
+                gl.biases.shape == gl.scales.shape, gl.weight.dim(0) <= blockN,
+                matchesDecodeGeometry(
+                    tokens: rows, inputDim: inputDim, outputDim: gl.weight.dim(0), bits: gl.bits,
+                    groupSize: gl.groupSize)
+            else { return nil }
+            logitBits = gl.bits
+            logitGroup = gl.groupSize
+            logitN = gl.weight.dim(0)
+        }
+        let leading = Array(x.shape.dropLast())
+        let nTiles = (outputDim + blockN - 1) / blockN
+        let logit = gateLogit ?? gate
+        let outputs = kernel(
+            [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+                logit.weight, logit.scales, logit.biases],
+            template: [
+                ("T", compute),
+                ("BITS", gate.bits),
+                ("GS", gate.groupSize),
+                ("K_SIZE", inputDim),
+                ("N_SIZE", outputDim),
+                ("PACKS_PER_THREAD",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: gate.bits)),
+                ("BITS2", logitBits),
+                ("GS2", logitGroup),
+                ("N2_SIZE", max(1, logitN)),
+                ("PACKS_PER_THREAD2",
+                    packsPerThread(inputDim: inputDim, outputDim: max(1, logitN), bits: logitBits)),
+                ("N_TILES", nTiles),
+            ],
+            grid: (simdWidth, simdgroups * (nTiles + (logitN > 0 ? 1 : 0)), rows),
+            threadGroup: (simdWidth, simdgroups, 1),
+            outputShapes: [leading + [outputDim], leading + [max(1, logitN)]],
+            outputDTypes: [compute, compute])
+        guard outputs.count == 2 else { return nil }
+        Qwen4ExpAffineQMVInvocation.recordNative()
+        return (outputs[0], logitN > 0 ? outputs[1] : nil)
+    }
+
+    /// The Qwen4 MoE tail for one or two token rows in ONE launch: the shared
+    /// expert's down projection (dense QMV rows), the routed experts' down
+    /// projections (indexed QMV rows, `tryGather`'s per-assignment rows), the
+    /// BF16 weighted sum over the K slots in order (MLX's sequential
+    /// reduction, `qwen35_a3b_combine_bf16_exact`) and the shared combine
+    /// `sum + sigmoid(gate) * shared`. Every projection row runs the dense
+    /// kernel's own per-row loop, so each value equals its separate launch.
+    /// `sharedX [rows, K]`, `routedX [rows * topK, K]`, `indices`, `scores`
+    /// `[rows * topK]`, `gate [rows]`; nil where either projection would not
+    /// take the QMV or the shapes do not match.
+    public static func tryMoETail(
+        sharedX: MLXArray,
+        shared: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        routedX: MLXArray,
+        indices: MLXArray,
+        routed: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        scores: MLXArray,
+        gate: MLXArray,
+        rows: Int,
+        topK: Int,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> MLXArray? {
+        lock.lock()
+        let dead = disabled || !isEnabled(environment: environment)
+        lock.unlock()
+        if dead { return nil }
+        guard let kernel = moeTailKernel, rows == 1 || rows == 2, topK == 8 else { return nil }
+        let compute = MLX.DType.bfloat16
+        guard sharedX.dtype == compute, routedX.dtype == compute, scores.dtype == compute,
+            gate.dtype == compute, indices.dtype == .uint32,
+            shared.scales.dtype == compute, shared.biases.dtype == compute,
+            routed.scales.dtype == compute, routed.biases.dtype == compute,
+            shared.weight.dtype == .uint32, routed.weight.dtype == .uint32,
+            shared.weight.ndim == 2, routed.weight.ndim == 3
+        else { return nil }
+        let inputDim = sharedX.dim(-1)
+        let outputDim = shared.weight.dim(0)
+        guard sharedX.size == rows * inputDim, routedX.size == rows * topK * inputDim,
+            indices.size == rows * topK, scores.size == rows * topK, gate.size == rows,
+            routed.weight.dim(1) == outputDim,
+            shared.weight.dim(1) == inputDim * shared.bits / 32,
+            routed.weight.dim(2) == inputDim * routed.bits / 32,
+            shared.scales.shape == [outputDim, inputDim / shared.groupSize],
+            shared.biases.shape == shared.scales.shape,
+            routed.scales.shape == [routed.weight.dim(0), outputDim, inputDim / routed.groupSize],
+            routed.biases.shape == routed.scales.shape,
+            matchesDecodeGeometry(
+                tokens: rows, inputDim: inputDim, outputDim: outputDim, bits: shared.bits,
+                groupSize: shared.groupSize),
+            matchesDecodeGeometry(
+                tokens: 1, inputDim: inputDim, outputDim: outputDim, bits: routed.bits,
+                groupSize: routed.groupSize)
+        else { return nil }
+        let nTiles = (outputDim + blockN - 1) / blockN
+        let outputs = kernel(
+            [sharedX, shared.weight, shared.scales, shared.biases,
+                routedX, indices, routed.weight, routed.scales, routed.biases, scores, gate],
+            template: [
+                ("T", compute),
+                ("K_SIZE", inputDim),
+                ("N_SIZE", outputDim),
+                ("TOPK", topK),
+                ("BITS_S", shared.bits),
+                ("GS_S", shared.groupSize),
+                ("PPT_S",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: shared.bits)),
+                ("BITS_R", routed.bits),
+                ("GS_R", routed.groupSize),
+                ("PPT_R",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)),
+            ],
+            grid: (simdWidth, simdgroups * nTiles, rows),
+            threadGroup: (simdWidth, simdgroups, 1),
+            outputShapes: [[rows, outputDim]],
+            outputDTypes: [compute])
+        guard let y = outputs.first else { return nil }
+        Qwen4ExpAffineQMVInvocation.recordGatherNative()
         return y
     }
 
@@ -641,6 +825,22 @@ private let qwen4AffineQMVMultiTokenSource = """
     }
     """
 
+/// `qwen4AffineQMVSource` with the grid axes swapped: rows on y, output
+/// tiles on z. The per-vector arithmetic is the same source text.
+private let qmvRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_rows",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVSource
+        .replacingOccurrences(
+            of: "uint n_tile = threadgroup_position_in_grid.y;",
+            with: "uint n_tile = threadgroup_position_in_grid.z;")
+        .replacingOccurrences(
+            of: "uint b_idx = threadgroup_position_in_grid.z;",
+            with: "uint b_idx = threadgroup_position_in_grid.y;"),
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
+
 private let gatherQmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_gather_qmv",
     inputNames: ["x", "indices", "w", "scales", "biases"],
@@ -648,6 +848,178 @@ private let gatherQmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     source: qwen4GatherQMVSource,
     header: qwen4AffineQMVHeader,
     ensureRowContiguous: true)
+
+private let sharedFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_shared_front",
+    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
+    outputNames: ["y", "yl"],
+    source: qwen4SharedFrontSource,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+private let moeTailKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_tail_qmv_combine",
+    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
+    outputNames: ["y"],
+    source: qwen4MoETailSource,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+private let qwen4MoETailSource = """
+    constexpr int BN = 8;
+    constexpr int PF_R = qmv_pack_factor<BITS_R>();
+    constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    int out_row = int(n_tile) * BN + int(sg) * 4;
+    if (out_row >= N_SIZE) {
+      return;
+    }
+    float sh[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    qwen4_qmv_rows<T, BITS_S, GS_S, PPT_S, K_SIZE, N_SIZE>(
+        xs + int(b_idx) * K_SIZE, w_s, s_s, b_s, out_row, lane, sh);
+    T shared_v[4];
+    for (int row = 0; row < 4; ++row) {
+      shared_v[row] = T(simd_sum(sh[row]));
+    }
+    const size_t expert_w_bytes = size_t(N_SIZE) * size_t(K_SIZE * BP_R / PF_R);
+    const size_t expert_g = size_t(N_SIZE) * size_t(K_SIZE / GS_R);
+    T acc[4] = {T(0.0f), T(0.0f), T(0.0f), T(0.0f)};
+    for (int k = 0; k < TOPK; ++k) {
+      const int slot = int(b_idx) * TOPK + k;
+      const uint expert = idx[slot];
+      const device uint32_t* we = (const device uint32_t*)(
+          (const device uint8_t*)w_r + size_t(expert) * expert_w_bytes);
+      float rr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS_R, GS_R, PPT_R, K_SIZE, N_SIZE>(
+          xr + slot * K_SIZE, we, s_r + size_t(expert) * expert_g,
+          b_r + size_t(expert) * expert_g, out_row, lane, rr);
+      const T score = scores[slot];
+      for (int row = 0; row < 4; ++row) {
+        const T routed_v = T(simd_sum(rr[row]));
+        const T product = T(float(routed_v) * float(score));
+        acc[row] = T(float(acc[row]) + float(product));
+      }
+    }
+    if (lane == 0) {
+      const T g = gate[b_idx];
+      const T s = Qwen4SharedSigmoid()(g);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        if (n < N_SIZE) {
+          const T weighted = s * shared_v[row];
+          y[int(b_idx) * N_SIZE + n] = acc[row] + weighted;
+        }
+      }
+    }
+    """
+
+// MLX's `Sigmoid` functor (mlx/backend/metal/kernels/unary_ops.h) and the
+// dense kernel's per-row loop, so the fused launch reproduces each separate
+// projection and the compiled SwiGLU.
+private let qwen4SharedFrontHeader = """
+
+    struct Qwen4SharedSigmoid {
+      template <typename U>
+      U operator()(U x) thread {
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+        return (x < 0) ? y : 1 - y;
+      }
+    };
+
+    template <typename T, int BITS, int GS, int PPT, int K, int N>
+    inline void qwen4_qmv_rows(
+        const device T* x_row, const device uint32_t* w, const device T* scales,
+        const device T* biases, int out_row, uint lane, thread float* result) {
+      constexpr int PF = qmv_pack_factor<BITS>();
+      constexpr int BP = qmv_bytes_per_pack<BITS>();
+      constexpr int VPT = PF * PPT;
+      constexpr int BLOCK = VPT * 32;
+      constexpr int SCALE_STEP = GS / VPT;
+      int in_vec_size_w = K * BP / PF;
+      int in_vec_size_g = K / GS;
+      const device uint8_t* ws = (const device uint8_t*)w
+          + out_row * in_vec_size_w + int(lane) * PPT * BP;
+      auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      const device T* xp = x_row + int(lane) * VPT;
+      float xv[VPT];
+      int k = 0;
+      for (; k + BLOCK <= K; k += BLOCK) {
+        float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
+        for (int row = 0; row < 4; ++row) {
+          if (out_row + row >= N) break;
+          result[row] += qmv_qdot<VPT, BITS>(
+              ws + row * in_vec_size_w, xv,
+              float(sc[row * in_vec_size_g]), float(bs[row * in_vec_size_g]), sum);
+        }
+        ws += BLOCK * BP / PF;
+        sc += BLOCK / GS;
+        bs += BLOCK / GS;
+        xp += BLOCK;
+      }
+      if (k < K) {
+        const int col = k + int(lane) * VPT;
+        if (col < K) {
+          float sum = qmv_load_vector_bounded<T, VPT, BITS>(x_row, col, K, xv);
+          for (int row = 0; row < 4; ++row) {
+            if (out_row + row >= N) break;
+            result[row] += qmv_qdot<VPT, BITS>(
+                ws + row * in_vec_size_w, xv,
+                float(sc[row * in_vec_size_g]), float(bs[row * in_vec_size_g]), sum);
+          }
+        }
+      }
+    }
+    """
+
+private let qwen4SharedFrontSource = """
+    constexpr int BN = 8;
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    const device T* x_row = x + int(b_idx) * K_SIZE;
+    if (int(n_tile) < N_TILES) {
+      int out_row = int(n_tile) * BN + int(sg) * 4;
+      if (out_row >= N_SIZE) {
+        return;
+      }
+      float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+          x_row, w_g, s_g, b_g, out_row, lane, gate);
+      float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+          x_row, w_u, s_u, b_u, out_row, lane, up);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        T g = T(simd_sum(gate[row]));
+        T u = T(simd_sum(up[row]));
+        if (lane == 0 && n < N_SIZE) {
+          const T s = Qwen4SharedSigmoid()(g);
+          const T a = g * s;
+          y[int(b_idx) * N_SIZE + n] = a * u;
+        }
+      }
+    } else {
+      int out_row = int(sg) * 4;
+      if (out_row >= N2_SIZE) {
+        return;
+      }
+      float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS2, GS2, PACKS_PER_THREAD2, K_SIZE, N2_SIZE>(
+          x_row, w_l, s_l, b_l, out_row, lane, logit);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(logit[row]);
+        if (lane == 0 && n < N2_SIZE) {
+          yl[int(b_idx) * N2_SIZE + n] = T(r);
+        }
+      }
+    }
+    """
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
 // Transcribed from mlx/backend/metal/kernels/quantized.h (qmv / qdot)

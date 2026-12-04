@@ -179,15 +179,23 @@ extension KernelTests {
         }
 
         /// Affine projections of several rows' short windows keep each
-        /// vector on the per-vector QMV past the one-request limit.
+        /// vector on the per-vector QMV past the one-request limit, on the
+        /// row-interleaved grid, at the A3B projection geometries (attention,
+        /// GDN, shared expert, hyper-connection, indexer, head) and bit widths.
         @Test func multirowProjectionVectorsKeepTheirOneRequestBits() throws {
-            for (outputs, inputs, bits) in [(4096, 2048, 8), (2048, 4096, 8), (248, 2048, 6)] {
+            for (outputs, inputs, bits, group) in [
+                (8192, 2048, 8, 64), (512, 2048, 8, 64), (2048, 4096, 8, 64),
+                (12288, 2048, 8, 64), (512, 2048, 8, 128), (2048, 512, 8, 128),
+                (256, 8192, 8, 64), (8192, 256, 4, 64), (4, 8192, 5, 64), (640, 2048, 8, 64),
+                (4096, 2048, 6, 64), (248, 2048, 6, 64), (1000, 2048, 4, 64),
+            ] {
                 let packed = Support.packed(
-                    [outputs, inputs], bits: bits, groupSize: 64, seed: UInt64(9800 + bits))
+                    [outputs, inputs], bits: bits, groupSize: group,
+                    seed: UInt64(9800 + bits + outputs))
                 let linear = QuantizedLinear(
                     weight: packed.weight, scales: packed.scales, biases: packed.biases,
-                    groupSize: 64, bits: bits)
-                for (rows, columns) in [(8, 1), (8, 5), (6, 6)] {
+                    groupSize: group, bits: bits)
+                for (rows, columns) in [(2, 1), (8, 1), (8, 5), (6, 6)] {
                     let x = Support.input([rows, columns, inputs], seed: UInt64(9810 + rows + columns))
                     let before = Qwen4ExpAffineQMVInvocation.snapshot().native
                     let y = Qwen4ExpAffineQMM.apply(linear, x)
@@ -198,7 +206,7 @@ extension KernelTests {
                         eval(one)
                         #expect(
                             Support.bitPatterns(y[row ..< row + 1]) == Support.bitPatterns(one),
-                            "N=\(outputs) K=\(inputs) B=\(rows) T=\(columns) row=\(row)")
+                            "N=\(outputs) K=\(inputs) bits=\(bits) g=\(group) B=\(rows) T=\(columns) row=\(row)")
                     }
                 }
             }
@@ -223,6 +231,104 @@ extension KernelTests {
                     eval(one)
                     #expect(
                         Support.bitPatterns(window[r]) == Support.bitPatterns(one), "row=\(row)")
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// Router rows as one gathered GEMV keep each vector's M = 1
+        /// GEMV bits, at A3B and Flash-Next geometry, for decode rows,
+        /// one-request verify windows and cohort verify windows.
+        @Test func routerRowsAsOneGatheredGEMVKeepTheirOneVectorBits() throws {
+            for (hidden, experts) in [(2048, 256), (2560, 512)] {
+                let gate = Linear(hidden, experts, bias: false)
+                let w = (MLXRandom.normal([experts, hidden], key: MLXRandom.key(UInt64(9850 + experts)))
+                    * 0.02).asType(.bfloat16)
+                gate.update(parameters: ModuleParameters.unflattened([("weight", w)]))
+                eval(gate)
+                for (rows, columns) in [(1, 2), (1, 6), (2, 1), (5, 1), (8, 1), (2, 6), (3, 5), (8, 5), (8, 6)] {
+                    let x = Support.input(
+                        [rows, columns, hidden], seed: UInt64(9860 + rows * 10 + columns))
+                    let projected = try #require(qwen4RowExactRouterProjection(gate, x))
+                    eval(projected)
+                    #expect(projected.shape == [rows, columns, experts])
+                    for row in 0 ..< rows {
+                        for column in 0 ..< columns {
+                            let one = gate(x[row ..< row + 1, column ..< column + 1])
+                            eval(one)
+                            #expect(
+                                Support.bitPatterns(
+                                    projected[row ..< row + 1, column ..< column + 1])
+                                    == Support.bitPatterns(one),
+                                "H=\(hidden) B=\(rows) T=\(columns) row=\(row) col=\(column)")
+                        }
+                    }
+                }
+                Support.withEnvironment([Qwen4ExpRouterWide.flag: "0"]) {
+                    #expect(qwen4RowExactRouterProjection(gate, Support.input([2, 1, hidden], seed: 9870)) == nil)
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// Dense multirow attention shares the rotary embeddings (per-row
+        /// offsets) and the index-query math across rows: each row equals its
+        /// one-request call, for decode rows and verify windows.
+        @Test func denseRowsShareRotaryAndIndexMathWithOneRequestBits() throws {
+            var config = Qwen4ExpTextConfiguration()
+            config.modelType = "qwen4_moe_text"
+            config.hiddenSize = 2048
+            config.attentionHeads = 16
+            config.kvHeads = 2
+            config.headDim = 256
+            let attention = Qwen4ExpAttention(config)
+            let normWeight = (MLXRandom.normal([128], key: MLXRandom.key(9890)) * 0.1)
+                .asType(.bfloat16)
+            attention.update(parameters: ModuleParameters.unflattened([
+                ("indexer.q_layernorm.weight", normWeight)
+            ]))
+            eval(attention)
+            let bits = Support.bitPatterns
+            for (offsets, columns) in [
+                ([59, 60, 1023, 7, 2040, 300, 1, 1500], 1), ([59, 600, 31], 5), ([2, 1000], 6),
+            ] {
+                let rows = offsets.count
+                let label = "B=\(rows) T=\(columns)"
+                let queries = Support.input([rows, 16, columns, 256], seed: UInt64(9891 + rows))
+                let keys = Support.input([rows, 2, columns, 256], seed: UInt64(9892 + rows))
+                let offsetArray = MLXArray(offsets.map { Int32($0) })
+                let q = attention.rope(queries, offset: offsetArray)
+                let k = attention.rope(keys, offset: offsetArray)
+                let projected = Support.input([rows, columns, 5, 128], seed: UInt64(9893 + rows))
+                var ramps: [Int32] = []
+                for offset in offsets {
+                    for position in offset ..< offset + columns { ramps.append(Int32(position)) }
+                }
+                let window = attention.indexerWindow(
+                    projected: projected, positions: MLXArray(ramps, [rows, columns]))
+                eval(q, k, window.queries, window.rawKeys, window.positions)
+                for row in 0 ..< rows {
+                    let r = row ..< row + 1
+                    let one = MLXArray([Int32(offsets[row])])
+                    let oneQ = attention.rope(queries[r], offset: one + 0)
+                    let oneK = attention.rope(keys[r], offset: one + 0)
+                    let oneWindow = attention.indexerWindow(
+                        projected: projected[r],
+                        positions: Qwen4ExpTextPositions.synthesized(
+                            offset: offsets[row], length: columns))
+                    eval(oneQ, oneK, oneWindow.queries, oneWindow.rawKeys, oneWindow.positions)
+                    #expect(bits(q[r]) == bits(oneQ), "\(label) row=\(row) q rope")
+                    #expect(bits(k[r]) == bits(oneK), "\(label) row=\(row) k rope")
+                    #expect(
+                        bits(window.queries[r]) == bits(oneWindow.queries),
+                        "\(label) row=\(row) index queries")
+                    #expect(
+                        bits(window.rawKeys[r]) == bits(oneWindow.rawKeys),
+                        "\(label) row=\(row) raw index keys")
+                    #expect(
+                        window.positions[r].asArray(Int32.self)
+                            == oneWindow.positions.asArray(Int32.self),
+                        "\(label) row=\(row) positions")
                 }
             }
             Memory.clearCache()

@@ -61,3 +61,166 @@ enum Qwen4ExpCompiledMoE {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 }
+
+/// The E256/K8 router's precise softmax and the row-owned top-8 finalizer in
+/// one launch for 1...16 BF16 logit rows. The softmax is MLX's
+/// `block_softmax_precise` for a 256-wide row (64 threads, four values a
+/// lane in float, `fast::exp`, two SIMD reductions, `T(e * (1 / sum))`),
+/// written to threadgroup memory at the activation dtype; the selection
+/// then takes the 8 largest probabilities (ties to the larger expert id,
+/// MLX argPartition's stable order) and the BF16 denominator and scores of
+/// `qwen35A3BRowOwnedRoute`. Two launches become one, the same ids, order
+/// and scores. Diagnostic only: `DARKBLOOM_QWEN4_FUSED_ROUTER=0`.
+enum Qwen4ExpFusedRouter {
+    static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
+    /// not covered.
+    static func apply(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
+        guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
+        else { return nil }
+        let rows = logits.size / 256
+        guard rows >= 1, rows <= 16 else { return nil }
+        let outputs = kernel(
+            [logits],
+            grid: (rows * 64, 1, 1),
+            threadGroup: (64, 1, 1),
+            outputShapes: [[rows, 8], [rows, 8]],
+            outputDTypes: [.uint32, .bfloat16])
+        let shape = Array(logits.shape.dropLast()) + [8]
+        return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_a3b_softmax_top8_bf16_exact",
+        inputNames: ["logits"],
+        outputNames: ["expert_ids", "route_scores"],
+        source: """
+            constexpr int N = 256;
+            constexpr int N_READS = 4;
+            constexpr int TOPK = 8;
+            uint row = threadgroup_position_in_grid.x;
+            uint lid = thread_position_in_threadgroup.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
+
+            threadgroup float local_max[32];
+            threadgroup float local_normalizer[32];
+            threadgroup float probs[N];
+
+            // block_softmax_precise (AccT = float), axis 256, 64 threads.
+            float ld[N_READS];
+            const device bfloat* in = logits + size_t(row) * N + lid * N_READS;
+            for (int i = 0; i < N_READS; i++) {
+              ld[i] = float(in[i]);
+            }
+            if (simd_gid == 0) {
+              local_max[lane] = -metal::numeric_limits<float>::infinity();
+              local_normalizer[lane] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float maxval = -metal::numeric_limits<float>::max();
+            for (int i = 0; i < N_READS; i++) {
+              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+            }
+            maxval = simd_max(maxval);
+            if (lane == 0) {
+              local_max[simd_gid] = maxval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              maxval = simd_max(local_max[lane]);
+              if (lane == 0) {
+                local_max[0] = maxval;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            maxval = local_max[0];
+            float normalizer = 0;
+            for (int i = 0; i < N_READS; i++) {
+              float exp_x = metal::fast::exp(ld[i] - maxval);
+              ld[i] = exp_x;
+              normalizer += exp_x;
+            }
+            normalizer = simd_sum(normalizer);
+            if (lane == 0) {
+              local_normalizer[simd_gid] = normalizer;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_gid == 0) {
+              normalizer = simd_sum(local_normalizer[lane]);
+              if (lane == 0) {
+                local_normalizer[0] = normalizer;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            normalizer = 1 / local_normalizer[0];
+            for (int i = 0; i < N_READS; i++) {
+              probs[lid * N_READS + i] = float(bfloat(ld[i] * normalizer));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // Top-8 by (probability desc, expert id desc), one SIMD group.
+            if (simd_gid == 0) {
+              float cand[8];
+              _Pragma("unroll")
+              for (int j = 0; j < 8; ++j) {
+                cand[j] = probs[j * 32 + int(lane)];
+              }
+              float merged_probabilities[TOPK];
+              int merged_indices[TOPK];
+              _Pragma("unroll")
+              for (int rank = 0; rank < TOPK; ++rank) {
+                float best = -INFINITY;
+                int best_index = -1;
+                _Pragma("unroll")
+                for (int j = 0; j < 8; ++j) {
+                  int index = j * 32 + int(lane);
+                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                    best = cand[j];
+                    best_index = index;
+                  }
+                }
+                float winner_probability = simd_max(best);
+                float winner_index_value = simd_max(
+                    best == winner_probability ? float(best_index) : -1.0f);
+                int winner_index = int(winner_index_value);
+                merged_probabilities[rank] = winner_probability;
+                merged_indices[rank] = winner_index;
+                if (best_index == winner_index) {
+                  _Pragma("unroll")
+                  for (int j = 0; j < 8; ++j) {
+                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                  }
+                }
+              }
+              if (lane == 0) {
+                bfloat rounded_denominator = bfloat(0.0f);
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  rounded_denominator = bfloat(
+                      float(rounded_denominator) + merged_probabilities[TOPK - 1 - output]);
+                }
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                  int source = TOPK - 1 - output;
+                  int destination = int(row) * TOPK + output;
+                  expert_ids[destination] = uint(merged_indices[source]);
+                  route_scores[destination] = bfloat(
+                      merged_probabilities[source] / float(rounded_denominator));
+                }
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+}

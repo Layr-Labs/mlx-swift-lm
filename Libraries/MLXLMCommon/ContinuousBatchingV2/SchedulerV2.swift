@@ -290,6 +290,11 @@ public final class SchedulerV2 {
     /// chunk, even past the step budget. Requests with multimodal blocks keep
     /// the block snapping (not covered by the grid).
     public var fixedPrefillChunkGrid: Int?
+    /// Set with `fixedPrefillChunkGrid` for models whose prompt partition must
+    /// not depend on company (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`):
+    /// no solo stripe arms, and every text prompt row may take a whole grid
+    /// chunk (the grid is the stripe a lone request took).
+    public var disarmsSoloStripe = false
 
     /// Whether a text prompt that finishes in this step may be admitted past
     /// a full complement of partial prefills
@@ -392,7 +397,7 @@ public final class SchedulerV2 {
         // and it is not itself paused. Solo also means raising the step
         // budget to the stripe cannot starve a decode row — there is none.
         let soloStripe: (tokens: Int, id: CBv2RequestID)? = {
-            guard let stripe = config.soloPrefillStripeTokens,
+            guard !disarmsSoloStripe, let stripe = config.soloPrefillStripeTokens,
                 stripe > config.prefillChunkSize
             else { return nil }
             let liveRunning = running.filter {
@@ -435,12 +440,17 @@ public final class SchedulerV2 {
         // chunk delays the striped row's own sample — defeating the very
         // TTFT the stripe exists for.
         func prefillChunkCap(for rec: CBv2ScheduledRequest) -> Int {
-            let cap =
+            var cap =
                 rec.prefixReusePlan?.recurrentChunkSize
                 ?? (soloStripe?.id == rec.id
                     ? soloStripe!.tokens
                     : config.plainPrefillChunkSize(
                         hasBidirectionalBlocks: !rec.multimodalBlocks.isEmpty))
+            if disarmsSoloStripe, let grid = fixedPrefillChunkGrid,
+                rec.prefixReusePlan?.recurrentChunkSize == nil, rec.multimodalBlocks.isEmpty
+            {
+                cap = max(cap, grid)
+            }
             rec.plannedPrefillChunkSize = cap
             return cap
         }
