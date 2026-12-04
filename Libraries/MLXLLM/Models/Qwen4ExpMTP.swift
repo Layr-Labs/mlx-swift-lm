@@ -1198,7 +1198,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 }
                 let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
                 let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-                let draft = draftToken(hidden: lastMixed, shortlist: shortlist)
+                let draft = draftToken(
+                    hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep)
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
                 state.roundDraftSteps += 1
                 return (draft, lastResidual)
@@ -1265,14 +1266,50 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             && state.backlogInputCount > 0
     }
 
-    private func draftToken(hidden: MLXArray, shortlist: MLXArray?) -> MLXArray {
+    private func draftToken(
+        hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false
+    ) -> MLXArray {
         if let shortlist {
             let logits = shortlistLogits(hidden: hidden, ids: shortlist)
             return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
                 .asType(.int32)
         }
+        if let rows = Self.draftVocabulary,
+            chained || Self.draftVocabularyEveryStep,
+            let logits = leadingRowLogits(hidden: hidden, rows: rows)
+        {
+            return argMax(logits[0..., -1, 0...], axis: -1).asType(.int32)
+        }
         return argMax(headLogits(hidden)[0..., -1, 0...], axis: -1)
             .asType(.int32)
+    }
+
+    /// EXPERIMENT (off unless set): `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB=<n>`
+    /// scores a round's chained draft steps against only the head's first `n`
+    /// rows (a contiguous view of the quantized head: `n / vocab` of its
+    /// bytes). Token ids past `n` cannot be drafted there; committed tokens
+    /// remain target tokens. `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL=1` applies it
+    /// to the first draft step too. Read once.
+    static let draftVocabulary: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+            value >= 1024
+        else { return nil }
+        return value
+    }()
+    static let draftVocabularyEveryStep: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"] == "1"
+
+    private func leadingRowLogits(hidden: MLXArray, rows: Int) -> MLXArray? {
+        guard !target.configuration.tieWordEmbeddings,
+            let head = target.lmHead as? QuantizedLinear,
+            head.bias == nil, rows < head.weight.dim(0)
+        else { return nil }
+        return quantizedMM(
+            hidden, head.weight[0 ..< rows],
+            scales: head.scales[0 ..< rows],
+            biases: head.biases.map { $0[0 ..< rows] },
+            transpose: true, groupSize: head.groupSize, bits: head.bits, mode: head.mode)
     }
 
     private func legacyDoubleForwardDraftStep(
