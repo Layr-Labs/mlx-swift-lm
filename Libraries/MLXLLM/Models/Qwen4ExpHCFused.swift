@@ -1,0 +1,429 @@
+// Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
+//
+// Hyper-connection mixer for decode and short MTP verify windows in three
+// launches instead of the compiled trace's ~10 graph nodes. Decode is bound
+// by host graph construction, so the node count is the cost.
+//
+// 1. `qwen4_hc_norm`: the pending injection keep(hyper + branch ⊗ inject)
+//    and the grouped RMS norm. The sum of squares repeats MLX's
+//    `row_reduce_looped` order: H/4 threads read 4 values each, then
+//    simd_sum, threadgroup memory, simd_sum. MLX takes that kernel while
+//    the reduction has fewer than 32 rows, so this path serves T ≤ 7.
+// 2. `Qwen4ExpHCHybrid`: the low-rank down rows and the inject rows.
+// 3. `qwen4_hc_upmix`: the up projection with the canonical per-row QMV
+//    arithmetic (`Qwen4ExpAffineQMV`). Each simdgroup computes rows c, c+H,
+//    c+2H and c+3H on x = silu(mix / hc) built in bfloat16, then
+//    sigmoid × streams and MLX's `col_reduce_small` bfloat16 sum order
+//    × 1/hc. One more threadgroup writes the injection 2·σ(raw / hc).
+//
+// Every rounding step and order is the compiled trace's, so the outputs
+// are bit-identical to it (`Qwen4ExpHCFusedTests`).
+// Kill: DARKBLOOM_QWEN4_HC_FUSED=0.
+
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+public enum Qwen4ExpHCFusedInvocation: Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+
+    static func record() { lock.withLock { calls += 1 } }
+    public static func snapshot() -> Int { lock.withLock { calls } }
+}
+
+enum Qwen4ExpHCFused {
+    static let envFlag = "DARKBLOOM_QWEN4_HC_FUSED"
+    /// MLX reduces the norm with `row_reduce_looped` below 32 rows (T·hc).
+    static let maxTokens = 7
+
+    static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+
+    /// The banks and shapes these kernels reproduce exactly; nil otherwise.
+    static func plan(
+        hyper: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear,
+        hcCount: Int, hiddenSize: Int
+    ) -> Plan? {
+        guard isEnabled(), hcCount == 4, let injection,
+            hyper.ndim == 3, hyper.dim(0) == 1, (1 ... maxTokens).contains(hyper.dim(1)),
+            hyper.dtype == .bfloat16, hyper.dim(2) == hcCount * hiddenSize,
+            hiddenSize > 1024, hiddenSize <= 4096, hiddenSize.isMultiple(of: 128),
+            norm.groupSize == hiddenSize, norm.dimensions == hcCount * hiddenSize,
+            norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32,
+            let bank = Qwen4ExpHCHybrid.compatible(down: down, injection: injection),
+            bank.width == hcCount * hiddenSize,
+            let upBank = up as? QuantizedLinear,
+            ObjectIdentifier(type(of: upBank)) == ObjectIdentifier(QuantizedLinear.self),
+            upBank.bias == nil, upBank.mode == .affine, let upBiases = upBank.biases,
+            upBank.scales.dtype == .bfloat16, upBiases.dtype == .bfloat16,
+            upBank.weight.dtype == .uint32
+        else { return nil }
+        let rows = bank.rows
+        let outputs = hcCount * hiddenSize
+        guard
+            Qwen4ExpAffineQMV.matchesDecodeGeometry(
+                tokens: 1, inputDim: rows, outputDim: outputs, bits: upBank.bits,
+                groupSize: upBank.groupSize),
+            upBank.weight.shape == [outputs, rows * upBank.bits / 32],
+            upBank.scales.shape == [outputs, rows / upBank.groupSize],
+            upBiases.shape == upBank.scales.shape
+        else { return nil }
+        return Plan(
+            rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
+            packsPerThread: Qwen4ExpAffineQMV.packsPerThread(
+                inputDim: rows, outputDim: outputs, bits: upBank.bits))
+    }
+
+    struct Plan {
+        let rows: Int
+        let hidden: Int
+        let hcCount: Int
+        let up: QuantizedLinear
+        let packsPerThread: Int
+    }
+
+    /// Single-precision normalizer as MLX's `NumberOfElements` computes it.
+    private static let scalarLock = NSLock()
+    nonisolated(unsafe) private static var scalars: [String: MLXArray] = [:]
+
+    private static func scalar(_ value: Float, key: String) -> MLXArray {
+        scalarLock.withLock {
+            if let cached = scalars[key] { return cached }
+            let array = MLXArray([value])
+            eval(array)
+            scalars[key] = array
+            return array
+        }
+    }
+
+    /// `(hidden, mixed, injection)`. `pending` is the previous branch's
+    /// injection; without it `hyper` is the stream itself.
+    static func apply(
+        _ plan: Plan, hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?,
+        norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        let tokens = hyper.dim(1)
+        let width = plan.hcCount * plan.hidden
+        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let residual = pending != nil
+        let branch = pending?.branch ?? hyper
+        let inject = pending?.injection ?? hyper
+        let normOutputs = normKernel(
+            [hyper, branch, inject, norm.weight, eps, inverse],
+            template: [
+                ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
+                ("RESIDUAL", residual),
+            ],
+            grid: (plan.hidden / 4, plan.hcCount, tokens),
+            threadGroup: (plan.hidden / 4, 1, 1),
+            outputShapes: [[1, tokens, width], [1, tokens, width]],
+            outputDTypes: [hyper.dtype, hyper.dtype])
+        let hidden = residual ? normOutputs[0] : hyper
+        let normed = normOutputs[1]
+        guard
+            let combined = Qwen4ExpHCHybrid.apply(normed, down: down, injection: injection)
+        else { return nil }
+        guard let upBiases = plan.up.biases else { return nil }
+        let mixed = upmixKernel(
+            [combined, plan.up.weight, plan.up.scales, upBiases, normed],
+            template: [
+                ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
+                ("K_SIZE", plan.rows), ("H", plan.hidden),
+                ("PACKS_PER_THREAD", plan.packsPerThread),
+            ],
+            grid: (32, 2 * (plan.hidden / 2 + 1), tokens),
+            threadGroup: (32, 2, 1),
+            outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
+            outputDTypes: [hyper.dtype, hyper.dtype])
+        Qwen4ExpHCFusedInvocation.record()
+        return (hidden, mixed[0], mixed[1])
+    }
+
+    private static let normKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_norm",
+        inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv"],
+        outputNames: ["hidden", "normed"],
+        source: normSource,
+        header: "",
+        ensureRowContiguous: true)
+
+    private static let upmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix",
+        inputNames: ["combined", "w", "scales", "biases", "normed"],
+        outputNames: ["mixed", "injection"],
+        source: upmixSource,
+        header: upmixHeader,
+        ensureRowContiguous: true)
+}
+
+// One threadgroup per (token, stream); thread t owns values [4t, 4t + 4).
+private let normSource = """
+    const uint lid = thread_position_in_threadgroup.x;
+    const uint nthreads = threads_per_threadgroup.x;
+    const uint stream = threadgroup_position_in_grid.y;
+    const uint tok = threadgroup_position_in_grid.z;
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint nsimd = nthreads / 32;
+    const size_t base = (size_t(tok) * 4 + stream) * H + lid * 4;
+    const size_t branch_base = size_t(tok) * H + lid * 4;
+    float xs[4];
+    float total = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        T h;
+        if (RESIDUAL) {
+            T b = branch[branch_base + i];
+            T g = inject[tok * 4 + stream];
+            T weighted = b * g;
+            h = hyper[base + i] + weighted;
+            hidden[base + i] = h;
+        } else {
+            h = hyper[base + i];
+        }
+        float y = static_cast<float>(h);
+        xs[i] = y;
+        float sq = y * y;
+        total = sq + total;
+    }
+    threadgroup float shared[32];
+    threadgroup float row_sum[1];
+    float partial = simd_sum(total);
+    if (lane == 0) {
+        shared[simd_gid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float value = (lid < nsimd) ? shared[lid] : 0.0f;
+    float sum = simd_sum(value);
+    if (lid == 0) {
+        row_sum[0] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = row_sum[0] * inv[0];
+    float shifted = mean + eps[0];
+    float r = metal::precise::rsqrt(shifted);
+    for (int i = 0; i < 4; ++i) {
+        float scaled = xs[i] * r;
+        float factor = 1.0f + static_cast<float>(weight[stream * H + lid * 4 + i]);
+        float out = scaled * factor;
+        normed[base + i] = static_cast<T>(out);
+    }
+    """
+
+// MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License.
+// The QMV helpers are `Qwen4ExpAffineQMV`'s, reading x from registers.
+private let upmixHeader = """
+    using namespace metal;
+
+    template <int bits>
+    inline constexpr short hcu_pack_factor() {
+        return bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
+    }
+
+    template <int bits>
+    inline constexpr short hcu_bytes_per_pack() {
+        constexpr int power_of_2_bits = (bits & (bits - 1)) == 0;
+        return power_of_2_bits ? 4 : (bits == 5 ? 5 : 3);
+    }
+
+    template <typename T>
+    inline T hcu_sigmoid(T x) {
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+        return (x < 0) ? y : 1 - y;
+    }
+
+    template <typename T, int N, int bits>
+    inline float hcu_load_vector(const thread T* x, thread float* xt) {
+        float sum = 0.0f;
+        if (bits == 4) {
+            for (int i = 0; i < N; i += 4) {
+                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+                xt[i] = x[i];
+                xt[i + 1] = x[i + 1] / 16.0f;
+                xt[i + 2] = x[i + 2] / 256.0f;
+                xt[i + 3] = x[i + 3] / 4096.0f;
+            }
+        } else if (bits == 5) {
+            for (int i = 0; i < N; i += 8) {
+                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3]
+                    + x[i + 4] + x[i + 5] + x[i + 6] + x[i + 7];
+                xt[i] = x[i];
+                xt[i + 1] = x[i + 1] / 32.0f;
+                xt[i + 2] = x[i + 2] / 4.0f;
+                xt[i + 3] = x[i + 3] / 128.0f;
+                xt[i + 4] = x[i + 4] / 16.0f;
+                xt[i + 5] = x[i + 5] / 2.0f;
+                xt[i + 6] = x[i + 6] / 64.0f;
+                xt[i + 7] = x[i + 7] / 8.0f;
+            }
+        } else if (bits == 6) {
+            for (int i = 0; i < N; i += 4) {
+                sum += x[i] + x[i + 1] + x[i + 2] + x[i + 3];
+                xt[i] = x[i];
+                xt[i + 1] = x[i + 1] / 64.0f;
+                xt[i + 2] = x[i + 2] / 16.0f;
+                xt[i + 3] = x[i + 3] / 4.0f;
+            }
+        } else if (bits == 8) {
+            for (int i = 0; i < N; ++i) {
+                sum += x[i];
+                xt[i] = x[i];
+            }
+        }
+        return sum;
+    }
+
+    template <int N, int bits>
+    inline float hcu_qdot(
+        const device uint8_t* w,
+        const thread float* xt,
+        float scale,
+        float bias,
+        float sum) {
+        float accum = 0.0f;
+        if (bits == 4) {
+            const device uint16_t* ws = (const device uint16_t*)w;
+            for (int i = 0; i < N / 4; ++i) {
+                accum +=
+                    (xt[4 * i] * (ws[i] & 0x000f)
+                     + xt[4 * i + 1] * (ws[i] & 0x00f0)
+                     + xt[4 * i + 2] * (ws[i] & 0x0f00)
+                     + xt[4 * i + 3] * (ws[i] & 0xf000));
+            }
+        } else if (bits == 5) {
+            for (int i = 0; i < N / 8; ++i) {
+                const thread float* x8 = xt + 8 * i;
+                const device uint8_t* wb = w + 5 * i;
+                accum += (wb[0] & 0x1f) * x8[0];
+                accum += (wb[0] & 0xe0) * x8[1];
+                accum += (wb[1] & 0x3) * (x8[1] * 256.0f);
+                accum += (wb[1] & 0x7c) * x8[2];
+                accum += (wb[1] & 0x80) * x8[3];
+                accum += (wb[2] & 0xf) * (x8[3] * 256.0f);
+                accum += (wb[2] & 0xf0) * x8[4];
+                accum += (wb[3] & 0x1) * (x8[4] * 256.0f);
+                accum += (wb[3] & 0x3e) * x8[5];
+                accum += (wb[3] & 0xc0) * x8[6];
+                accum += (wb[4] & 0x7) * (x8[6] * 256.0f);
+                accum += (wb[4] & 0xf8) * x8[7];
+            }
+        } else if (bits == 6) {
+            for (int i = 0; i < N / 4; ++i) {
+                const thread float* x4 = xt + 4 * i;
+                const device uint8_t* wb = w + 3 * i;
+                accum += (wb[0] & 0x3f) * x4[0];
+                accum += (wb[0] & 0xc0) * x4[1];
+                accum += (wb[1] & 0x0f) * (x4[1] * 256.0f);
+                accum += (wb[1] & 0xf0) * x4[2];
+                accum += (wb[2] & 0x03) * (x4[2] * 256.0f);
+                accum += (wb[2] & 0xfc) * x4[3];
+            }
+        } else if (bits == 8) {
+            for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
+        }
+        return scale * accum + sum * bias;
+    }
+
+    /// x = silu(mix / hc) in T, exactly as the trace's elementwise ops.
+    template <typename T>
+    inline T hcu_input(const device T* mix, int index) {
+        T scaled = mix[index] / T(4.0f);
+        T gate = hcu_sigmoid(scaled);
+        T activated = scaled * gate;
+        return activated;
+    }
+    """
+
+// Simdgroup (tg, sg) owns column c = 2·tg + sg: up rows c + s·H, s < 4.
+// Threadgroup H/2 writes the injection tail.
+private let upmixSource = """
+    constexpr int PF = hcu_pack_factor<BITS>();
+    constexpr int BP = hcu_bytes_per_pack<BITS>();
+    constexpr int PPT = PACKS_PER_THREAD;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SCALE_STEP = GS / VPT;
+    constexpr int ROWS_OUT = 4 * H;
+    const uint tg = threadgroup_position_in_grid.y;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tok = threadgroup_position_in_grid.z;
+    const device T* mix = combined + size_t(tok) * (K_SIZE + 4);
+
+    if (tg == uint(H / 2)) {
+        if (sg == 0 && lane < 4) {
+            T raw = mix[K_SIZE + lane];
+            T scaled = raw / T(4.0f);
+            T gate = hcu_sigmoid(scaled);
+            T doubled = T(2.0f) * gate;
+            injection[tok * 4 + lane] = doubled;
+        }
+        return;
+    }
+
+    const int column = int(tg) * 2 + int(sg);
+    const int in_vec_size_w = K_SIZE * BP / PF;
+    const int in_vec_size_g = K_SIZE / GS;
+    const device uint8_t* ws[4];
+    const device T* sc[4];
+    const device T* bs[4];
+    for (int s = 0; s < 4; ++s) {
+        const int n = column + s * H;
+        ws[s] = (const device uint8_t*)w + n * in_vec_size_w + int(lane) * PPT * BP;
+        sc[s] = scales + n * in_vec_size_g + int(lane) / SCALE_STEP;
+        bs[s] = biases + n * in_vec_size_g + int(lane) / SCALE_STEP;
+    }
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float xv[VPT];
+    T xb[VPT];
+    int k = 0;
+    for (; k + BLOCK <= K_SIZE; k += BLOCK) {
+        const int col = k + int(lane) * VPT;
+        for (int i = 0; i < VPT; ++i) {
+            xb[i] = hcu_input(mix, col + i);
+        }
+        float sum = hcu_load_vector<T, VPT, BITS>(xb, xv);
+        for (int s = 0; s < 4; ++s) {
+            result[s] += hcu_qdot<VPT, BITS>(
+                ws[s], xv, float(sc[s][0]), float(bs[s][0]), sum);
+            ws[s] += BLOCK * BP / PF;
+            sc[s] += BLOCK / GS;
+            bs[s] += BLOCK / GS;
+        }
+    }
+    if (k < K_SIZE) {
+        const int col = k + int(lane) * VPT;
+        if (col < K_SIZE) {
+            for (int i = 0; i < VPT; ++i) {
+                xb[i] = (col + i < K_SIZE) ? hcu_input(mix, col + i) : T(0);
+            }
+            float sum = hcu_load_vector<T, VPT, BITS>(xb, xv);
+            for (int s = 0; s < 4; ++s) {
+                result[s] += hcu_qdot<VPT, BITS>(
+                    ws[s], xv, float(sc[s][0]), float(bs[s][0]), sum);
+            }
+        }
+    }
+    T up[4];
+    for (int s = 0; s < 4; ++s) {
+        up[s] = T(simd_sum(result[s]));
+    }
+    if (lane == 0) {
+        const device T* streams = normed + size_t(tok) * ROWS_OUT;
+        T zero = T(0);
+        T total = zero;
+        for (int s = 0; s < 4; ++s) {
+            T gate = hcu_sigmoid(up[s]);
+            T product = gate * streams[column + s * H];
+            T lifted = product + zero;
+            total = s == 0 ? lifted : lifted + total;
+        }
+        T mean = total * T(0.25f);
+        mixed[size_t(tok) * H + column] = mean;
+    }
+    """
