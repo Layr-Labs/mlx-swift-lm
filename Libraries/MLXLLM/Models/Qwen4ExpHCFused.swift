@@ -45,12 +45,18 @@ enum Qwen4ExpHCFused {
     }
 
     /// The banks and shapes these kernels reproduce exactly; nil otherwise.
+    /// `foldedRows`: the window holds independent decode rows (exact
+    /// multirow), not one request's verify columns. Every kernel here is per
+    /// token, so each row equals its own T = 1 launch at any window up to the
+    /// hybrid projection's limit; `maxTokens` only bounds where a verify
+    /// window still equals the compiled trace.
     static func plan(
         hyper: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear,
-        hcCount: Int, hiddenSize: Int
+        hcCount: Int, hiddenSize: Int, foldedRows: Bool = false
     ) -> Plan? {
+        let widest = foldedRows ? Qwen4ExpHCHybrid.maxFoldedTokens : maxTokens
         guard isEnabled(), hcCount == 4, let injection,
-            hyper.ndim == 3, hyper.dim(0) == 1, (1 ... maxTokens).contains(hyper.dim(1)),
+            hyper.ndim == 3, hyper.dim(0) == 1, (1 ... widest).contains(hyper.dim(1)),
             hyper.dtype == .bfloat16, hyper.dim(2) == hcCount * hiddenSize,
             hiddenSize > 1024, hiddenSize <= 4096, hiddenSize.isMultiple(of: 128),
             norm.groupSize == hiddenSize, norm.dimensions == hcCount * hiddenSize,
@@ -76,7 +82,8 @@ enum Qwen4ExpHCFused {
         return Plan(
             rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
             packsPerThread: Qwen4ExpAffineQMV.packsPerThread(
-                inputDim: rows, outputDim: outputs, bits: upBank.bits))
+                inputDim: rows, outputDim: outputs, bits: upBank.bits),
+            windowLimit: widest)
     }
 
     struct Plan {
@@ -85,6 +92,8 @@ enum Qwen4ExpHCFused {
         let hcCount: Int
         let up: QuantizedLinear
         let packsPerThread: Int
+        /// Widest window this plan launches (folded rows go past `maxTokens`).
+        var windowLimit: Int = Qwen4ExpHCFused.maxTokens
     }
 
     /// Single-precision normalizer as MLX's `NumberOfElements` computes it.
@@ -127,7 +136,9 @@ enum Qwen4ExpHCFused {
         let hidden = residual ? normOutputs[0] : hyper
         let normed = normOutputs[1]
         guard
-            let combined = Qwen4ExpHCHybrid.apply(normed, down: down, injection: injection)
+            let combined = Qwen4ExpHCHybrid.apply(
+                normed, down: down, injection: injection,
+                maxTokens: max(plan.windowLimit, Qwen4ExpHCHybrid.maxTokens))
         else { return nil }
         guard let upBiases = plan.up.biases else { return nil }
         let mixed = upmixKernel(

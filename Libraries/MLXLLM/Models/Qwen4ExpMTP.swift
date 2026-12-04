@@ -803,7 +803,31 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             forceDoubleForward: Self.forceDoubleForward,
             maxDraftOverride: Self.maxDraftOverride)
     }
-    public var maximumSpeculativeBatch: Int? { 1 }
+    /// Cohorts: on an exact multirow target (`Qwen4ExpMultirow`) up to eight
+    /// decode rows speculate together. Each row drafts on its own history
+    /// and one captured `[B, 1 + k]` verification scores every row's window
+    /// with the bits of that row's own window, so each row commits its own
+    /// accepted prefix. `DARKBLOOM_QWEN4_MTP_COHORTS=0` keeps one speculating
+    /// row (any multirow plan then decodes target-only, as before);
+    /// `DARKBLOOM_QWEN4_MTP_ROW_WIDTHS=0` keeps one common committed width.
+    /// Flash-Next keeps one row.
+    public var maximumSpeculativeBatch: Int? {
+        target.model.exactMultirow && Self.cohorts ? Qwen4ExpMultirow.maximumRows : 1
+    }
+    public var commitsAcceptedPrefixPerRow: Bool {
+        Self.rowWidths && (maximumSpeculativeBatch ?? 1) > 1
+    }
+    static let cohorts = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORTS")
+    static let rowWidths = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ROW_WIDTHS")
+
+    static func enabledUnlessOff(
+        _ key: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw.lowercased())
+    }
     public var supportsTargetPrefixAcceptance: Bool { true }
 
     static let forceSerialVerification: Bool = {

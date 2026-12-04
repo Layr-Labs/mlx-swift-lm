@@ -51,6 +51,17 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// the BM=64 / BM=32 tiles.
     public static let maxTokens = 16
     static let maxAssignments = 256
+    /// Vectors of one call made of several requests' rows (`[B, T, K]`,
+    /// B > 1, T ≤ `maxTokens`): Qwen4 exact multirow decode and MTP cohort
+    /// verify. Every vector is its own grid slice, so each row keeps the bits
+    /// of its one-request call at any count. One-request calls keep
+    /// `maxTokens` (wider prompt chunks stay on the QMM tiles).
+    public static let maxMultirowVectors = 128
+    /// Unsorted expert assignments of a multirow call (each assignment is
+    /// its own grid slice). Unsorted calls past 256 assignments exist only
+    /// under a `SwitchGLUSortScope` (Qwen4 exact multirow); sorted calls keep
+    /// `maxAssignments`.
+    static let maxUnsortedAssignments = 2048
     static let simdWidth = 32
     static let resultsPerSimdgroup = 4
     static let simdgroups = 2
@@ -192,7 +203,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
 
         let leading = Array(xCompute.shape.dropLast())
         let rows = xCompute.size / inputDim
-        guard rows >= 1, rows <= maxTokens else { return nil }
+        let multirow = xCompute.ndim == 3 && xCompute.dim(0) > 1
+        guard rows >= 1, rows <= (multirow ? maxMultirowVectors : maxTokens) else { return nil }
         if Self.logShapes {
             Self.logShapeOnce(
                 "qmv T=\(rows) K=\(inputDim) N=\(outputDim) bits=\(bits) gs=\(groupSize)")
@@ -229,6 +241,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         biases: MLXArray,
         bits: Int,
         groupSize: Int,
+        maximumAssignments: Int? = nil,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         lock.lock()
@@ -247,7 +260,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let outputDim = weight.dim(1)
         let experts = weight.dim(0)
         let assignments = xCompute.size / inputDim
-        guard assignments >= 1, assignments <= maxAssignments else { return nil }
+        guard assignments >= 1, assignments <= (maximumAssignments ?? maxAssignments) else { return nil }
         guard matchesDecodeGeometry(
             tokens: 1, inputDim: inputDim, outputDim: outputDim, bits: bits,
             groupSize: groupSize)

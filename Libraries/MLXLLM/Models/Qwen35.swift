@@ -1882,9 +1882,21 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             useQwen4AffineQMM && x.ndim == 3
             && x.dim(0) > 1 && x.dim(1) == 1
             && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
+        // Qwen4 MTP cohort verify `[B, S, H]` (exact multirow only; no other
+        // caller sends several rows of a verify window): each row routes as
+        // its own window does, one M = 1 projection per column.
+        let qwen4CohortVerify =
+            useQwen4AffineQMM && x.ndim == 3 && x.dim(0) > 1
+            && (2 ... Qwen4ExpAffineQMV.maxTokens).contains(x.dim(1))
+            && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
         var gates: MLXArray
         if qwen4BatchedDecode {
             gates = qwen4CanonicalBatchedRouterProjection(gate, x)
+        } else if qwen4CohortVerify {
+            gates = concatenated(
+                (0 ..< x.dim(0)).map { row in
+                    qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
+                }, axis: 0)
         } else {
             gates =
                 exactTargetVerify || qwen4RoutesTimewise(x)
