@@ -685,7 +685,11 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 convState.dtype == .bfloat16, qkv.dtype == .bfloat16
             else { return nil }
         }
-        return GatedDeltaConvolution.apply(state: convState, inputs: qkv, weight: conv1d.weight)
+        // Qwen4 takes MLX's precise sigmoid (its unfused ops' bits); Qwen
+        // 3.5/3.6 keep the canonical kernel's.
+        return GatedDeltaConvolution.apply(
+            state: convState, inputs: qkv, weight: conv1d.weight,
+            preciseSigmoid: qkNormalization == .qwen4L2)
     }
 
     /// `normalizedQK` of the convolution output's q and k heads in one

@@ -1106,6 +1106,51 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The fused conv's SiLU on EVERY finite BF16 value against MLX's silu
+    /// (compiled `Qwen4ExpFusions.silu` and the uncompiled `x * sigmoid(x)`):
+    /// with the last tap's weight 1 and zero state, the conv output is the
+    /// input value exactly, so the kernel's output is its SiLU of it. The
+    /// Qwen4 kernel (`preciseSigmoid`, MLX's `Sigmoid` functor) must match bit
+    /// for bit; the canonical Qwen 3.5 kernel's `metal::exp` may not (printed).
+    /// The one-launch GDN step's conv SiLU is the same functor; its chained
+    /// test compares it with this kernel.
+    func testQwen4ConvSiLUMatchesMLXSiluOnEveryBF16Value() throws {
+        // All 65536 BF16 bit patterns; NaN and infinity replaced by zero.
+        var patterns = [UInt16](repeating: 0, count: 65_536)
+        for bits in 0 ..< 65_536 {
+            let exponent = (bits >> 7) & 0xFF
+            patterns[bits] = exponent == 0xFF ? 0 : UInt16(bits)
+        }
+        let channels = 8_192
+        let steps = 8
+        let x = MLXArray(patterns, [1, steps, channels]).view(dtype: .bfloat16)
+        let state = MLXArray.zeros([1, 3, channels], dtype: .bfloat16)
+        var taps = [Float](repeating: 0, count: channels * 4)
+        for c in 0 ..< channels { taps[c * 4 + 3] = 1 }
+        let weight = MLXArray(taps, [channels, 4, 1]).asType(.bfloat16)
+        eval(x, state, weight)
+        let compiled = Qwen4ExpFusions.silu(x)
+        let uncompiled = x * sigmoid(x)
+        eval(compiled, uncompiled)
+        assertBitIdentical(compiled, uncompiled, "compiled vs uncompiled silu")
+        let precise = try XCTUnwrap(
+            GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                GatedDeltaConvolution.apply(
+                    state: state, inputs: x, weight: weight, preciseSigmoid: true)
+            })
+        let canonical = try XCTUnwrap(
+            GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                GatedDeltaConvolution.apply(state: state, inputs: x, weight: weight)
+            })
+        eval(precise.output, canonical.output)
+        assertBitIdentical(precise.output, compiled, "Qwen4 conv SiLU vs MLX silu")
+        let fastMismatches = zip(
+            canonical.output.asType(.float32).asArray(Float.self),
+            compiled.asType(.float32).asArray(Float.self)
+        ).filter { $0.bitPattern != $1.bitPattern }.count
+        print("qwen4-conv-silu: metal::exp kernel differs from MLX silu on \(fastMismatches) of 65536 BF16 values")
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {
