@@ -1138,6 +1138,9 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA long-context text prefill cannot fall back to dense SDPA \(detail)")
             }
+            // Paged rows read their history from a contiguous mirror instead of
+            // gathering it out of the pages for every chunk.
+            Qwen4ExpPrefillMirror.arm(cache, keys: keys)
             let views = Qwen4ExpDecodeProfile.substage(
                 "qsa.kv_write",
                 { gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values) },
