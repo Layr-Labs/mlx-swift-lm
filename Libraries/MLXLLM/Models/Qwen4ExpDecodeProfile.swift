@@ -29,7 +29,8 @@ enum Qwen4ExpDecodeProfile {
     /// Fusion stage keys, in log order.
     static let stageOrder = [
         "embed+mask", "ple", "attn_hc", "gdn", "qsa", "attn_residual",
-        "mlp_hc", "attn_residual+mlp_hc", "moe", "mlp_residual", "final_hc",
+        "mlp_hc", "attn_residual+mlp_hc", "moe", "mlp_residual", "mlp_residual+attn_hc",
+        "final_hc",
     ]
 
     enum Mode {

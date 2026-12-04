@@ -1415,19 +1415,77 @@ final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
         // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
-        typealias P = Qwen4ExpDecodeProfile
-        var hiddenStates = Qwen4ExpActivation.keep(x)
-        if let ple {
-            hiddenStates = P.stage("ple") {
-                hiddenStates
-                    + ple.cbv2Forward(
-                        hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
-                        captureRecurrentWindow: captureRecurrentWindow)
+        let output = cbv2ForwardDeferred(
+            .hidden(x), inputIds: inputIds, modelLayerIndex: modelLayerIndex,
+            attentionCache: attentionCache, recurrentState: recurrentState,
+            positionIds: positionIds, captureRecurrentWindow: captureRecurrentWindow)
+        let out = materialize(output)
+        Qwen4ExpDecodeProfile.dumpStage("mlp_residual", layer: modelLayerIndex, out)
+        return out
+    }
+
+    /// A layer's output stream, or its MLP branch before injection so the
+    /// next mixer can inject it inside its own compiled call.
+    enum Residual {
+        case hidden(MLXArray)
+        case pending(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+    }
+
+    func materialize(_ residual: Residual) -> MLXArray {
+        switch residual {
+        case .hidden(let hidden):
+            return hidden
+        case .pending(let branch, let hyper, let injection):
+            return Qwen4ExpDecodeProfile.stage("mlp_residual") {
+                applyHyperInjection(branch: branch, hyper: hyper, injection: injection)
             }
         }
-        P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
-        let (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
-            attnHyperConnection(hiddenStates)
+    }
+
+    /// `cbv2Forward` that takes and returns a `Residual`: a pending
+    /// injection from the previous layer runs inside this layer's attention
+    /// mixer call where `canInjectThenProject` holds (no PLE). Bit-identical
+    /// to materializing it first.
+    func cbv2ForwardDeferred(
+        _ input: Residual,
+        inputIds: MLXArray,
+        modelLayerIndex: Int,
+        attentionCache: (any CBv2AttendingLayerCache)?,
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray?,
+        captureRecurrentWindow: Bool = false
+    ) -> Residual {
+        // Stage keys mirror Fusion's `_profile_stage` boundaries; no-ops
+        // unless DARKBLOOM_QWEN4_DECODE_PROFILE=1 sampled this call.
+        typealias P = Qwen4ExpDecodeProfile
+        var hiddenStates: MLXArray
+        let attnMixed: MLXArray
+        let attnHyper: MLXArray
+        let attnInject: MLXArray
+        if ple == nil, case .pending(let branch, let hyper, let injection) = input,
+            attnHyperConnection.canInjectThenProject(
+                branch: branch, hyper: hyper, injection: injection)
+        {
+            (attnHyper, attnMixed, attnInject) = P.stage3("mlp_residual+attn_hc") {
+                attnHyperConnection.injectThenProject(
+                    branch: branch, hyper: hyper, injection: injection)
+            }
+            hiddenStates = attnHyper
+            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
+        } else {
+            hiddenStates = Qwen4ExpActivation.keep(materialize(input))
+            if let ple {
+                hiddenStates = P.stage("ple") {
+                    hiddenStates
+                        + ple.cbv2Forward(
+                            hiddenStates, inputIds: inputIds, recurrentState: recurrentState,
+                            captureRecurrentWindow: captureRecurrentWindow)
+                }
+            }
+            P.dumpStage("input", layer: modelLayerIndex, hiddenStates)
+            (attnMixed, attnHyper, attnInject) = P.stage3("attn_hc") {
+                attnHyperConnection(hiddenStates)
+            }
         }
         P.dumpStage("attn_hc.mixed", layer: modelLayerIndex, attnMixed)
         P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
@@ -1479,11 +1537,7 @@ final class Qwen4ExpDecoderLayer: Module {
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
         let mlpBranch = P.stage("moe") { mlp(mlpMixed) }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
-        let out = P.stage("mlp_residual") {
-            applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
-        }
-        P.dumpStage("mlp_residual", layer: modelLayerIndex, out)
-        return out
+        return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
     private func applyHyperInjection(
@@ -1584,6 +1638,13 @@ final class Qwen4ExpTextModelInner: Module {
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
             caches: caches)
         var attentionIndex = 0
+        // A layer's MLP injection runs inside the next layer's attention mixer
+        // call unless each layer's stream is needed on its own.
+        let deferInjection =
+            layerSubmission == nil
+            && (Qwen4ExpDecodeProfile.dumpDirectory == nil
+                || Qwen4ExpDecodeProfile.dumpStagesPosition == nil)
+        var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
         for (modelLayerIndex, layer) in layers.enumerated() {
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
@@ -1596,17 +1657,30 @@ final class Qwen4ExpTextModelInner: Module {
                     "Qwen4 CBv2 attention cache mapped to the wrong model layer")
                 attentionIndex += 1
             }
-            hiddenStates = layer.cbv2Forward(
-                hiddenStates,
-                inputIds: inputs,
-                modelLayerIndex: modelLayerIndex,
-                attentionCache: attentionCache,
-                recurrentState: recurrentState,
-                positionIds: positionIds,
-                captureRecurrentWindow: captureRecurrentWindow)
-            layerSubmission?.submit(hiddenStates)
+            if deferInjection {
+                residual = layer.cbv2ForwardDeferred(
+                    residual,
+                    inputIds: inputs,
+                    modelLayerIndex: modelLayerIndex,
+                    attentionCache: attentionCache,
+                    recurrentState: recurrentState,
+                    positionIds: positionIds,
+                    captureRecurrentWindow: captureRecurrentWindow)
+            } else {
+                hiddenStates = layer.cbv2Forward(
+                    layer.materialize(residual),
+                    inputIds: inputs,
+                    modelLayerIndex: modelLayerIndex,
+                    attentionCache: attentionCache,
+                    recurrentState: recurrentState,
+                    positionIds: positionIds,
+                    captureRecurrentWindow: captureRecurrentWindow)
+                layerSubmission?.submit(hiddenStates)
+                residual = .hidden(hiddenStates)
+            }
         }
-        return hiddenStates
+        guard let last = layers.last else { return hiddenStates }
+        return last.materialize(residual)
     }
 
     func cbv2Forward(
