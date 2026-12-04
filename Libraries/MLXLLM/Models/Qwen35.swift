@@ -2108,10 +2108,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
         var gates: MLXArray
         if qwen4BatchedDecode {
-            gates = qwen4CanonicalBatchedRouterProjection(gate, x)
+            gates =
+                Qwen4ExpRouterGEMV.applyRows(gate, x)
+                ?? qwen4CanonicalBatchedRouterProjection(gate, x)
         } else if qwen4CohortVerify {
             gates =
-                qwen4RowExactRouterProjection(gate, x)
+                Qwen4ExpRouterGEMV.applyRows(gate, x)
+                ?? qwen4RowExactRouterProjection(gate, x)
                 ?? concatenated(
                     (0 ..< x.dim(0)).map { row in
                         qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])

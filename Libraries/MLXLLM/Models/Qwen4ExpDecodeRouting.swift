@@ -242,6 +242,29 @@ enum Qwen4ExpRouterGEMV {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 
+    /// Exact multirow router rows (several requests' decode rows `[B, 1, K]`
+    /// or cohort verify windows `[B, S, K]`, at most 16 vectors) take this
+    /// launch as one request's rows: every vector keeps its one-row GEMV bits
+    /// (the bits one request's decode gets here), with each expert's weight
+    /// row read once for all vectors instead of one gathered GEMV slice per
+    /// vector. `DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV=0` keeps the gathered GEMV.
+    static let multirowByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var multirowOverride: Bool?
+
+    /// `linear(x)` for exact multirow `x [B, S, K]` as `[B, S, N]`, or nil.
+    static func applyRows(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
+        guard multirowOverride ?? multirowByEnvironment, x.ndim == 3 else { return nil }
+        let vectors = x.dim(0) * x.dim(1)
+        guard vectors <= 16 else { return nil }
+        return apply(linear, x.reshaped(1, vectors, x.dim(2)))?
+            .reshaped(x.dim(0), x.dim(1), -1)
+    }
+
     /// `linear(x)` for `x [1, S, K]` (each row as its own one-row call), or
     /// nil where MLX's one-row kernel is not the `bm4/tm4/tn4` gemv.
     static func apply(_ linear: Linear, _ x: MLXArray) -> MLXArray? {
