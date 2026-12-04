@@ -369,6 +369,17 @@ extension Qwen4Exp: CBv2PositionAxisProviding {
     public var cbv2PositionAxisCount: Int? { languageModel.cbv2PositionAxisCount }
 }
 
+/// Plain decode steps and short MTP rounds take the text model's command-buffer
+/// limits (`Qwen4ExpDecodeCommandBuffers`); results never depend on them.
+extension Qwen4Exp: CBv2DecodeCommandBufferLimitsProviding {
+    public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.decodeCommandBufferLimits
+    }
+    public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.speculativeCommandBufferLimits
+    }
+}
+
 extension Qwen4Exp: CBv2PositionedRecurrentLanguageModelForwardable,
     CBv2PositionedRecurrentEmbeddingForwardable
 {
