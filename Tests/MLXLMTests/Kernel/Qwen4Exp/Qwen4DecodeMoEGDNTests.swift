@@ -788,6 +788,10 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             Case(heads: 4, dim: 128, lead: [1, 9], dtype: .bfloat16),
             Case(heads: 16, dim: 256, lead: [8, 1], dtype: .bfloat16),
             Case(heads: 2, dim: 512, lead: [1, 3], dtype: .float32),
+            Case(heads: 1, dim: 1_024, lead: [1, 2], dtype: .bfloat16),
+            Case(heads: 1, dim: 2_048, lead: [1, 1], dtype: .bfloat16),
+            Case(heads: 1, dim: 2_048, lead: [1, 40], dtype: .bfloat16),
+            Case(heads: 1, dim: 4_096, lead: [2, 1], dtype: .bfloat16),
         ]
         for (index, c) in cases.enumerated() {
             for magnitude in [Float(1e-3), 1, 60] {

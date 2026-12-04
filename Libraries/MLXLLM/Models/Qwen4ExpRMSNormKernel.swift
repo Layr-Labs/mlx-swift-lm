@@ -5,15 +5,19 @@ import MLX
 import MLXLMCommon
 
 /// `Qwen4ExpRMSNorm` (zero-centred weight, no groups) in ONE launch for rows
-/// of 128, 256 or 512 values: the QSA q/k norms, the indexer's q/k layer
-/// norms and other per-head norms of decode, verify and multirow rows. The
+/// of 128 to 4096 values (QSA q/k norms, the indexer's layer norms, the MTP
+/// head's hidden-width norms) of decode, verify and multirow rows. The
 /// uncompiled expression is about ten launches (the casts, the square, the
 /// row sum, the mean multiply, `+ eps`, `rsqrt`, two multiplies, `1 + w`).
 /// Every value takes that expression's FP32 arithmetic in the same order:
-///   - the row sum is MLX's `row_reduce_looped` / `row_reduce_simple` for a
-///     row of at most 512 values (one SIMD group: each lane adds its four
-///     consecutive squares of every 128-wide block in order into a total
-///     from zero, then `simd_sum`);
+///   - the row sum is MLX's `row_reduce_looped` / `row_reduce_simple` with
+///     its threadgroup for the row size (`threadgroup_size_from_row_size`):
+///     thread t adds the squares of values [4t, 4t + 4) of every
+///     4·TG-wide block in order into a total from zero, each 32 threads
+///     `simd_sum`, and with several SIMD groups one more `simd_sum` of
+///     their partials (the lanes past them add zero). The launch's one SIMD
+///     group plays each virtual SIMD group's 32 threads in turn, so every
+///     `simd_sum` sees MLX's values in its lane order;
 ///   - the mean multiplies by MLX's `1 / D` (exact for these widths);
 ///   - `metal::precise::rsqrt` (MLX's `Rsqrt`), then `y * r`, `1 + w` and
 ///     `(y * r) * (1 + w)`, each rounded to FP32, and one cast to the
@@ -31,13 +35,28 @@ enum Qwen4ExpRMSNormKernel {
     /// multirow decode (prompt chunks keep the expression).
     static let maxRows = 2_048
 
+    /// MLX's `threadgroup_size_from_row_size` (N_READS = 4).
+    static func reduceThreads(rowSize: Int) -> Int {
+        if rowSize <= 512 { return 32 }
+        if rowSize <= 1024 { return 128 }
+        return min(1024, ((rowSize + 3) / 4 + 31) / 32 * 32)
+    }
+
+    /// Row widths whose reduction this launch reproduces: powers of two from
+    /// 128 to 4096 (whole 4·TG blocks, an exact `1 / D`).
+    static func covers(_ dimensions: Int) -> Bool {
+        guard dimensions >= 128, dimensions <= 4_096, dimensions & (dimensions - 1) == 0
+        else { return false }
+        return dimensions % (4 * reduceThreads(rowSize: dimensions)) == 0
+    }
+
     /// `Qwen4ExpRMSNorm(x)` for `weight [D]`, or nil where not covered.
     static func apply(_ x: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu, x.ndim >= 1 else {
             return nil
         }
         let dimensions = x.dim(-1)
-        guard [128, 256, 512].contains(dimensions), weight.shape == [dimensions],
+        guard covers(dimensions), weight.shape == [dimensions],
             [.bfloat16, .float16, .float32].contains(x.dtype),
             [.bfloat16, .float16, .float32].contains(weight.dtype)
         else { return nil }
@@ -45,7 +64,8 @@ enum Qwen4ExpRMSNormKernel {
         guard rows >= 1, rows <= maxRows else { return nil }
         let outputs = kernel(
             [x, weight, MLXArray([eps])],
-            template: [("T", x.dtype), ("D", dimensions)],
+            template: [("T", x.dtype), ("D", dimensions),
+                ("TG", reduceThreads(rowSize: dimensions))],
             grid: (32, 1, rows), threadGroup: (32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
         return outputs[0]
@@ -57,46 +77,64 @@ enum Qwen4ExpRMSNormKernel {
         outputNames: ["y"],
         source: """
             constexpr int N_READS = 4;
-            constexpr int BLOCKS = D / (32 * N_READS);
+            constexpr int NS = TG / 32;
+            constexpr int BLOCKS = D / (TG * N_READS);
+            constexpr int PER_LANE = NS * BLOCKS * N_READS;
             const uint lane = thread_index_in_simdgroup;
             const uint row = threadgroup_position_in_grid.z;
             const int64_t base = elem_to_loc(int64_t(row) * D, x_shape, x_strides, x_ndim);
             const int64_t step = x_strides[x_ndim - 1];
-            float values[BLOCKS * N_READS];
-            float total = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  const float v = static_cast<float>(x[base + idx * step]);
-                  values[blk * N_READS + i] = v;
-                  const float squared = v * v;
-                  total = squared + total;
+            float values[PER_LANE];
+            float mine = 0.0f;
+            float sum = 0.0f;
+            for (int v = 0; v < NS; ++v) {
+              const int t = v * 32 + int(lane);
+              float total = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i = 0; i < N_READS; ++i) {
+                    const int idx = blk * TG * N_READS + t * N_READS + i;
+                    const float xv = static_cast<float>(x[base + idx * step]);
+                    values[(v * BLOCKS + blk) * N_READS + i] = xv;
+                    const float squared = xv * xv;
+                    total = squared + total;
+                  }
                 }
+                // `row_reduce_looped`'s aggregation over its one row.
+                total = 0.0f + total;
               }
-              // `row_reduce_looped`'s aggregation over its one row.
-              total = 0.0f + total;
+              const float partial = simd_sum(total);
+              if (NS == 1) {
+                sum = partial;
+              } else if (int(lane) == v) {
+                mine = partial;
+              }
             }
-            total = simd_sum(total);
+            if (NS > 1) {
+              sum = simd_sum(int(lane) < NS ? mine : 0.0f);
+            }
             float inv;
             {
               #pragma clang fp reassociate(off)
               #pragma clang fp contract(off)
-              const float mean = total * (1.0f / float(D));
+              const float mean = sum * (1.0f / float(D));
               const float shifted = mean + eps[0];
               inv = metal::precise::rsqrt(shifted);
             }
             {
               #pragma clang fp reassociate(off)
               #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int idx = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  const float normed = values[blk * N_READS + i] * inv;
-                  const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
-                  y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
+              for (int v = 0; v < NS; ++v) {
+                const int t = v * 32 + int(lane);
+                for (int blk = 0; blk < BLOCKS; ++blk) {
+                  for (int i = 0; i < N_READS; ++i) {
+                    const int idx = blk * TG * N_READS + t * N_READS + i;
+                    const float normed = values[(v * BLOCKS + blk) * N_READS + i] * inv;
+                    const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
+                    y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
+                  }
                 }
               }
             }
