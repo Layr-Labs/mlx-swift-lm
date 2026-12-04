@@ -1240,8 +1240,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             ?? (ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0))
         // Qwen4 one-token step: conv, q/k norm, gates, recurrence and gated
         // norm in one launch (`Qwen4ExpGDNFusedStep`, the same values).
+        // Rows whose batched states were not reused hand the launch their own
+        // FP32 state arrays (no concatenation copy; that concatenation above
+        // is then never evaluated).
         func fusedStep(_ qkv: MLXArray) -> Qwen4ExpGDNFusedStep.Output? {
-            Qwen4ExpGDNFusedStep.apply(
+            (reused == nil && B > 1
+                ? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssmRows: ssmRows, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads) : nil)
+            ?? Qwen4ExpGDNFusedStep.apply(
                 qkv: qkv, z: z, a: a, b: b, convState: convState,
                 convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
                 qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
@@ -1361,8 +1371,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         // An exact multirow cohort's rows take the same launch, each row's
         // threadgroups with its own state, and each row stages its own stacks
         // (`Qwen4GDNRowBatch.fusedStep`).
+        // A cohort's rows hand the launch their own committed FP32 states (no
+        // concatenation copy; that concatenation above is then never
+        // evaluated).
         func windowStep(_ qkv: MLXArray) -> Qwen4ExpGDNFusedStep.Output? {
-            Qwen4ExpGDNFusedStep.apply(
+            (B > 1
+                ? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssmRows: ssmRows, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads) : nil)
+            ?? Qwen4ExpGDNFusedStep.apply(
                 qkv: qkv, z: z, a: a, b: b, convState: convState,
                 convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
                 qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
