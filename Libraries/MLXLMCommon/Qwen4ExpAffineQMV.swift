@@ -1330,7 +1330,12 @@ private let qwen4MoEFrontSourceTemplate = """
           for (int row = 0; row < 4; ++row) {
             int n = out_row + row;
             T g = T(simd_sum(gate[row]));
-            T u = SPLIT ? split_up[row] : T(simd_sum(up[row]));
+            T u;
+            if (SPLIT) {
+              u = split_up[row];
+            } else {
+              u = T(simd_sum(up[row]));
+            }
             if (lane == 0 && n < N_SIZE) {
               const T s = Qwen4SharedSigmoid()(g);
               const T a = g * s;
@@ -1394,7 +1399,12 @@ private let qwen4MoEFrontSourceTemplate = """
           }
           for (int row = 0; row < 4; ++row) {
             T g = T(simd_sum(gate[row]));
-            T u = SPLIT ? split_up[row] : T(simd_sum(up[row]));
+            T u;
+            if (SPLIT) {
+              u = split_up[row];
+            } else {
+              u = T(simd_sum(up[row]));
+            }
             if (lane == 0) {
               const T s = Qwen4SharedSigmoid()(g);
               const T a = g * s;
