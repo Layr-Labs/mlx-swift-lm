@@ -9,11 +9,12 @@ extension KernelTests {
     /// Tests of the Qwen4 routed-expert dispatcher in
     /// `Qwen4ExpGatherQMM.swift`.
     ///
-    /// The dispatcher accepts only the Flash-Next expert bank: 512 experts,
-    /// 4 bits, group size 64, bfloat16 scales. Up to 256 assignments go to
-    /// the expert-indexed QMV kernel. 2048 or more sorted assignments with
-    /// one of three projection shapes go to the expert-tile kernel. All
-    /// other inputs return nil, so the caller keeps `gatherQuantizedMM`.
+    /// The dispatcher accepts 4-bit, group-64 banks with bfloat16 scales.
+    /// Up to 256 assignments with one input row each go to the
+    /// expert-indexed QMV kernel, whatever the expert count. 2048 or more
+    /// sorted assignments with one of the Flash-Next projection shapes over
+    /// 512 experts go to the expert-tile kernel. All other inputs return
+    /// nil, so the caller keeps `gatherQuantizedMM`.
     @Suite(.serialized)
     struct Qwen4ExpGatherQMMTests {
         typealias Support = Qwen4ExpKernelSupport
@@ -58,6 +59,41 @@ extension KernelTests {
                 "max difference \(Support.maxAbsDifference(y, expected))")
         }
 
+        /// The QMV kernel does not depend on the expert count: the A3B bank
+        /// (256 experts, top-8) and a 4-expert bank take it too. Sorted and
+        /// unsorted rows give the same bits for the same (row, expert) pair.
+        @Test func indexedQMVServesEveryExpertCount() throws {
+            for (experts, topK) in [(256, 8), (4, 2)] {
+                let packed = Support.packed(
+                    [experts, 16, 128], bits: 4, groupSize: 64, seed: UInt64(6130 + experts))
+                let rows: [Int32] = (0 ..< topK).map { Int32(($0 * 37 + 5) % experts) }
+                let indices = MLXArray(rows, [topK])
+                let x = Support.input([topK, 1, 128], seed: UInt64(6131 + experts))
+                let before = Qwen4ExpGatherQMMInvocation.snapshot()
+                let unsorted = try #require(Self.call(x, indices, packed, sorted: false))
+                let order = rows.indices.sorted { rows[$0] < rows[$1] }
+                let sortedRows = MLXArray(order.map { rows[$0] }, [topK])
+                let sortedX = x[MLXArray(order.map(Int32.init))]
+                let sorted = try #require(Self.call(sortedX, sortedRows, packed, sorted: true))
+                #expect(Qwen4ExpGatherQMMInvocation.snapshot().native == before.native + 2)
+                let w = Support.dequantizedFloat32(
+                    packed.weight, scales: packed.scales, biases: packed.biases, bits: 4,
+                    groupSize: 64)
+                let expected = (w[indices] * x.asType(.float32)).sum(axis: -1)
+                    .reshaped([topK, 1, 16])
+                eval(unsorted, sorted, expected)
+                #expect(unsorted.dtype == .bfloat16)
+                #expect(
+                    Support.isClose(unsorted, expected, atol: 5e-2, rtol: 2e-2),
+                    "E=\(experts) max difference \(Support.maxAbsDifference(unsorted, expected))")
+                for (slot, row) in order.enumerated() {
+                    #expect(
+                        Support.bitPatterns(sorted[slot]) == Support.bitPatterns(unsorted[row]),
+                        "E=\(experts) slot \(slot)")
+                }
+            }
+        }
+
         /// The misses are counted by kind and return nil.
         @Test func ineligibleInputsAreCountedAndReturnNil() {
             let packed = Support.packed(
@@ -66,14 +102,8 @@ extension KernelTests {
             let x = Support.input([2, 1, 96], seed: 6111)
             let before = Qwen4ExpGatherQMMInvocation.snapshot()
 
-            // Group size 32 is not the Flash-Next bank.
+            // Group size 32 is not a Qwen4 expert bank.
             #expect(Support.isNil(Self.call(x, indices, packed, sorted: false, groupSize: 32)))
-            // A bank without 512 experts is not checked further.
-            let small = Support.packed([4, 16, 128], bits: 4, groupSize: 64, seed: 6112)
-            #expect(
-                Support.isNil(
-                    Self.call(Support.input([2, 1, 128], seed: 6113), indices, small, sorted: true))
-            )
 
             let bank = Support.packed(
                 [Self.experts, 16, 128], bits: 4, groupSize: 64, seed: 6114)

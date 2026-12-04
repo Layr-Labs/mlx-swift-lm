@@ -1693,8 +1693,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     ///   `Qwen35InlineMTPAssistant` whose per-path quantization table is
     ///   keyed on the split `gate_proj`/`up_proj` module paths.
     /// - Parameter weightedReductionProfile: Gemma/Qwen3.5 keep their existing
-    ///   profiles. Flash-Next passes `.qwen4ProductionSwiGLU` so top-10 MoE
-    ///   prefill hits fused `weightedExpertUnsort`.
+    ///   profiles. Qwen4 passes `.qwen4ProductionSwiGLU` so qualified Qwen4
+    ///   MoE prefill (top-10 and top-8) hits fused `weightedExpertUnsort`.
     init(
         _ args: Qwen35TextConfiguration,
         fuseGateUp: Bool = true,

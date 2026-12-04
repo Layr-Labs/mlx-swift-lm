@@ -31,6 +31,31 @@ enum Qwen4ExpKernelSupport {
         return (weight, scales, offsets)
     }
 
+    /// A packed 4-bit, group-64 expert bank `[experts, outputs, inputs]` with
+    /// bfloat16 scales and offsets, without a dense float copy. Eight random
+    /// experts repeat over the bank (`experts` is a multiple of 8); the
+    /// scales differ for every expert. Each weight is `scale * (q - 8)`.
+    static func expertBank(
+        experts: Int, outputs: Int, inputs: Int, seed: UInt64
+    ) -> (weight: MLXArray, scales: MLXArray, biases: MLXArray) {
+        let base = MLXRandom.randInt(
+            0 ..< Int32(1 << 30), [8, outputs, inputs / 8], key: MLXRandom.key(seed)
+        ).asType(.uint32)
+        let weight = tiled(base, repetitions: [experts / 8, 1, 1])
+        let scales =
+            (abs(MLXRandom.normal([experts, outputs, inputs / 64], key: MLXRandom.key(seed + 1)))
+            * Float(0.004) + Float(0.008)).asType(.bfloat16)
+        let biases = (scales.asType(.float32) * Float(-8)).asType(.bfloat16)
+        eval(weight, scales, biases)
+        return (weight, scales, biases)
+    }
+
+    /// The exact bits of `value`, widened to float32 (bfloat16 and float16
+    /// widen exactly).
+    static func bitPatterns(_ value: MLXArray) -> [UInt32] {
+        value.asType(.float32).asArray(Float.self).map(\.bitPattern)
+    }
+
     /// The packed weight as float32 values, with float32 scales and biases.
     static func dequantizedFloat32(
         _ weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int

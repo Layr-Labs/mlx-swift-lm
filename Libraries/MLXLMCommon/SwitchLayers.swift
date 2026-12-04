@@ -143,7 +143,8 @@ private let weightedExpertUnsortKernel: MLXFast.MLXFastKernel = MLXFast.metalKer
 /// Accepted layouts are bfloat16 `[tokens * K, hidden]` with `hidden % 64 == 0`,
 /// uint32 inverse order, and bfloat16 `[tokens, K]` with `K >= 1` and at least
 /// 64 assignments (the SwitchGLU sorted-prefill threshold). Gemma 4 uses
-/// `K = 8` / hidden 2816; Flash-Next Qwen4 uses `K = 10` / hidden 2560.
+/// `K = 8` / hidden 2816; Qwen4 uses `K = 10` / hidden 2560 (Flash-Next) and
+/// `K = 8` / hidden 2048 (A3B).
 /// Callers must use the legacy scatter + weighted sum for every other dtype,
 /// shape, or layout.
 public func weightedExpertUnsort(
@@ -308,7 +309,8 @@ public enum SwitchGLUWeightedReductionProfile: Sendable {
     case mimoV26FP32
     case gemma4ProductionGeGLU
     case qwen35ProductionSwiGLU
-    /// Flash-Next oQ4e: hidden 2560, expert width 640, 512 experts, top-10.
+    /// Qwen4 checkpoints in `Qwen4ExpExpertGeometry.qualified`: Flash-Next
+    /// (2560/640, 512 experts, top-10) and A3B (2048/512, 256 experts, top-8).
     case qwen4ProductionSwiGLU
 }
 
@@ -980,16 +982,15 @@ open class SwitchGLU: Module {
                 && indices.size >= 64
         case .qwen4ProductionSwiGLU:
             return Qwen4WeightedExpertUnsort.isEnabled()
-                && inputDims == 2560
-                && hiddenDims == 640
-                && numExperts == 512
+                && indices.ndim == 2
+                && Qwen4ExpExpertGeometry.matching(
+                    hidden: inputDims, intermediate: hiddenDims, experts: numExperts,
+                    topK: indices.dim(1)) != nil
                 && isSiluActivation
                 && x.ndim == 2
-                && x.dim(1) == 2560
+                && x.dim(1) == inputDims
                 && x.dtype == .bfloat16
-                && indices.ndim == 2
                 && indices.dim(0) == x.dim(0)
-                && indices.dim(1) == 10
                 && (indices.dtype == .uint32 || indices.dtype == .int32)
                 && weights.ndim == 2
                 && weights.shape == indices.shape
@@ -1244,7 +1245,7 @@ open class SwitchGLU: Module {
     /// Always-called expert projection + weighted reduction entry point.
     ///
     /// When the experiment is enabled, only the exact sorted production Gemma
-    /// (`K=8`) or Flash-Next Qwen4 (`K=10`) prefill contract reduces directly
+    /// (`K=8`) or qualified Qwen4 (`K=10`, `K=8`) prefill contract reduces directly
     /// to `[tokens, hidden]`. Disabled, decode/small-assignment, generic,
     /// custom-activation, dtype/layout, and near-geometry calls retain
     /// scatter/unsort followed by ``weightedExpertSum``.
@@ -1634,8 +1635,10 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         {
             result = tiled
         } else {
-            if nativeQwen4, sortedIndices,
-                weight.ndim == 3, weight.dim(0) == Qwen4ExpGatherQMM.expertCount,
+            let qualifiedQwen4Bank =
+                nativeQwen4 && weight.ndim == 3
+                && Qwen4ExpExpertGeometry.isQualifiedBank(experts: weight.dim(0))
+            if qualifiedQwen4Bank, sortedIndices,
                 x.ndim >= 2, x.size / max(x.dim(-1), 1) >= Qwen4ExpGatherQMM.minAssignments
             {
                 Qwen4ExpGatherQMMInvocation.recordFallback()
@@ -1652,7 +1655,7 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
                 bits: self.bits,
                 mode: mode,
                 sortedIndices: sortedIndices && indexAligned)
-            if nativeQwen4, weight.dim(0) == Qwen4ExpGatherQMM.expertCount {
+            if qualifiedQwen4Bank {
                 result = Qwen4ExpActivation.keep(result)
             }
         }
