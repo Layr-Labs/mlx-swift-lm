@@ -379,6 +379,13 @@ public final class MuseGlimmerTextModel: Module, LLMModel, KVCacheDimensionProvi
         super.init()
     }
 
+    deinit {
+        let key = ObjectIdentifier(self)
+        CBv2ParameterResidency.release(key: key)
+        Self.releaseWarmTracking(for: key)
+        releaseVerifyCaches()
+    }
+
     /// The published drafter's five layers when the model is deep enough.
     static func defaultHiddenLayers(_ c: MuseGlimmerTextModelConfiguration) -> [Int] {
         [1, 13, 25, 37, 49].filter { $0 < c.hiddenLayers }

@@ -797,7 +797,7 @@ extension EngineLoopV2 {
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
                     freeSpan: mtpFreeSpan(row.rec)))
             if let assistantState = rowMetadata.last?.assistantState,
-                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+                mtp.drafter is any CBv2MTPRequestStatefulDrafter
             {
                 retainNativeWork([], owners: [assistantState])
                 try mtp.configureAssistantState(
@@ -817,184 +817,237 @@ extension EngineLoopV2 {
         var draftSteps: [MLXArray] = []
         draftSteps.reserveCapacity(k)
         var assistantEvalTargets: [MLXArray] = []
-        if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
-            let states = rowMetadata.map { row -> any CBv2MTPRequestState in
-                guard let state = row.assistantState else {
-                    preconditionFailure("CBv2 block MTP assistant state missing for \(row.id)")
+        // Dynamic-tree verification is ONLY eligible when the target forward is
+        // guaranteed to run the fused trunk with both fused norms and fused QK/RoPE
+        // active and paged columns-as-rows attention backing every layer.
+        // Paged columns-as-rows / direct-verify attention both require fixed PTOK
+        // (`partitionTargetThreadgroups == 0`); when adaptive PTOK is enabled,
+        // those kernels return nil and fall back to linear column decode, so tree
+        // verification MUST stay disabled.
+        let pagedTreeReady =
+            batch == 1
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
+            && mtp.drafter.batchesVerifyColumnsAsDecodeRows
+            && !rowMetadata[0].storageRows.isEmpty
+            && rowMetadata[0].storageRows.allSatisfy { $0 is PagedSequenceKV }
+        let targetSupportsTree =
+            pagedTreeReady
+            && ((mtp.model as? any CBv2FusedVerifyForwarding)?
+                .supportsDynamicTreeVerify(rows: k + 1) ?? false)
+        let treeEligible =
+            batch == 1 && targetSupportsTree && CBv2DraftRegime.verifyTreeMode != 0
+            && mtp.shouldUseVerifyTree(for: verifyRows[0].rec.id)
+            && mtp.config.verificationMode != .serialTarget
+            && Self.supportsFusedTopTwoReadout(verifyRows[0].rec.request.sampling)
+            && verifyRows[0].rec.request.tokenConstraint == nil
+            && rowMetadata[0].freeSpan == nil
+            && CBv2DraftRegime.dynamicTreeMinWidth <= CBv2DraftRegime.dynamicTreeMaxWidth
+            && (CBv2DraftRegime.dynamicTreeMinWidth ... CBv2DraftRegime.dynamicTreeMaxWidth)
+                .contains(k)
+        let useDynamicTree = treeEligible && CBv2DraftRegime.dynamicTreeEnabled
+        // Scope per-round draft/verify regime and tree state to this thread/round
+        // so concurrent EngineV2 instances and parallel test suites never share it.
+        let roundContext = CBv2DraftRegime.RoundContext(
+            lowAcceptance: batch == 1 && mtp.inLowAcceptanceRegime(verifyRows[0].rec.id),
+            xnorDraftHeadEligible: batch == 1
+                && mtp.inDeepLowAcceptanceRegime(verifyRows[0].rec.id),
+            activeDynamicTreeK: useDynamicTree ? k : 0,
+            activeDynamicTreeMeta: nil)
+        return try CBv2DraftRegime.withRoundContext(roundContext) {
+            if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
+                let states = rowMetadata.map { row -> any CBv2MTPRequestState in
+                    guard let state = row.assistantState else {
+                        preconditionFailure("CBv2 block MTP assistant state missing for \(row.id)")
+                    }
+                    return state
                 }
-                return state
-            }
-            let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
-            let ids: MLXArray
-            if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
-                let selection = mtpCoupledBlockSelection(
-                    verifyRows, rowMetadata: rowMetadata, driver: mtp)
-            {
-                ids = coupled.draftBlock(
-                    tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
-                    selection: selection)
+                let seeds = (0 ..< batch).map { seedColumn[$0 ..< $0 + 1, 0...] }
+                let ids: MLXArray
+                if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
+                    let selection = mtpCoupledBlockSelection(
+                        verifyRows, rowMetadata: rowMetadata, driver: mtp)
+                {
+                    ids = coupled.draftBlock(
+                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
+                        selection: selection)
+                } else {
+                    ids = blockDrafter.draftBlock(
+                        tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
+                }
+                let evalTargets =
+                    [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
+                retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
+                try requireNativeWork()
+                asyncEval(evalTargets)
+                try nativeWorkSubmitted()
+                mtp.recordEarlyDraftSubmission()
+                assistantEvalTargets.append(contentsOf: evalTargets)
+                for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
+            } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
+                var currentTokens = (0 ..< batch).map {
+                    seedColumn[$0 ..< $0 + 1, 0...]
+                }
+                var currentHidden = carryHiddens
+                for draftIndex in 0 ..< k {
+                    var nextRows: [MLXArray] = []
+                    var nextHiddens: [MLXArray] = []
+                    var stepEvalTargets: [MLXArray] = []
+                    nextRows.reserveCapacity(batch)
+                    nextHiddens.reserveCapacity(batch)
+                    let requestStates = verifyRows.enumerated().map {
+                        index, row -> any CBv2MTPRequestState in
+                        guard let requestState = rowMetadata[index].assistantState else {
+                            preconditionFailure(
+                                "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)"
+                            )
+                        }
+                        return requestState
+                    }
+                    let shortlists = verifyRows.map { draftIndex == 0 ? $0.carry!.shortlist : nil }
+                    // A cohort drafts its rows together when the drafter batches
+                    // them (shared launches); otherwise, and for one row, per row.
+                    let rowsStep =
+                        batch > 1
+                        ? stateful.draftRowsStep(
+                            tokens: currentTokens, hiddens: currentHidden,
+                            shortlists: shortlists, requestStates: requestStates)
+                        : nil
+                    for index in 0 ..< batch {
+                        let result: (tokens: MLXArray, hidden: MLXArray)
+                        if let rowsStep {
+                            result = (rowsStep.tokens[index], rowsStep.hiddens[index])
+                        } else {
+                            result = stateful.draftStep(
+                                tokens: currentTokens[index],
+                                hidden: currentHidden[index],
+                                shortlist: shortlists[index],
+                                requestState: requestStates[index])
+                        }
+                        let next = result.tokens.reshaped([1])
+                        nextRows.append(next)
+                        nextHiddens.append(result.hidden)
+                        stepEvalTargets.append(next)
+                        // Block drafters (DFlash) return memo slices for later indices whose
+                        // hidden values are not inputs to any subsequent proposal or target
+                        // verify; skip rooting them when `requiresDraftHiddenEvaluation` is false.
+                        if stateful.requiresDraftHiddenEvaluation {
+                            stepEvalTargets.append(result.hidden)
+                        }
+                        stepEvalTargets.append(
+                            contentsOf: stateful.evaluationTargets(for: requestStates[index]))
+                    }
+                    if rowsStep != nil { mtp.recordBatchedDraftStep() }
+                    // Publish the first mutable head-cache generation before
+                    // constructing a deeper generation, and every generation for a
+                    // drafter that opts in, so its steps run while the target graph
+                    // is built. This is nonblocking and joins the round's sole
+                    // finalize fence.
+                    if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
+                        retainNativeWork(
+                            stepEvalTargets,
+                            owners: rowMetadata.compactMap {
+                                $0.assistantState.map { $0 as AnyObject }
+                            }
+                        )
+                        try requireNativeWork()
+                        asyncEval(stepEvalTargets)
+                        try nativeWorkSubmitted()
+                        mtp.recordEarlyDraftSubmission()
+                    }
+                    assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                    let stepTokens = concatenated(nextRows, axis: 0)
+                    draftSteps.append(stepTokens)
+                    currentTokens = nextRows.map { $0.reshaped([1, 1]) }
+                    currentHidden = nextHiddens
+                }
             } else {
-                ids = blockDrafter.draftBlock(
-                    tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
-            }
-            let evalTargets =
-                [ids] + states.flatMap { blockDrafter.evaluationTargets(for: $0) }
-            retainNativeWork(evalTargets, owners: states.map { $0 as AnyObject })
-            try requireNativeWork()
-            asyncEval(evalTargets)
-            try nativeWorkSubmitted()
-            mtp.recordEarlyDraftSubmission()
-            assistantEvalTargets.append(contentsOf: evalTargets)
-            for column in 0 ..< k { draftSteps.append(ids[0..., column]) }
-        } else if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
-            var currentTokens = (0 ..< batch).map {
-                seedColumn[$0 ..< $0 + 1, 0...]
-            }
-            var currentHidden = carryHiddens
-            for draftIndex in 0 ..< k {
-                var nextRows: [MLXArray] = []
-                var nextHiddens: [MLXArray] = []
-                var stepEvalTargets: [MLXArray] = []
-                nextRows.reserveCapacity(batch)
-                nextHiddens.reserveCapacity(batch)
-                let requestStates = verifyRows.enumerated().map {
-                    index, row -> any CBv2MTPRequestState in
-                    guard let requestState = rowMetadata[index].assistantState else {
-                        preconditionFailure(
-                            "CBv2 request-stateful MTP assistant state missing for \(row.rec.id)")
+                let prepared = mtp.drafter.prepare(rows: captures)
+                let coupled = (mtp.drafter as? any CBv2MTPCoupledStepDrafter).flatMap { drafter in
+                    mtpCoupledBlockSelection(verifyRows, rowMetadata: rowMetadata, driver: mtp)
+                        .map { (drafter, $0) }
+                }
+                var draftInput = seedColumn
+                var draftHidden = concatenated(carryHiddens, axis: 0)
+                for draftIndex in 0 ..< k {
+                    let (next, nextHidden) =
+                        coupled.map { drafter, selection in
+                            drafter.draftStep(
+                                tokens: draftInput, hidden: draftHidden, prepared: prepared,
+                                step: draftIndex, selection: selection)
+                        }
+                        ?? mtp.drafter.draftStep(
+                            tokens: draftInput, hidden: draftHidden, prepared: prepared)
+                    // Captures are already fenced. Overlap the read-only draft
+                    // with target graph construction; finalization still joins
+                    // this token through the acceptance packet. At depth one,
+                    // nextHidden is unused and need not be materialized.
+                    if draftIndex == 0 && mtp.drafter.supportsEarlyDraftSubmission {
+                        retainNativeWork([next, nextHidden])
+                        try requireNativeWork()
+                        asyncEval(next)
+                        try nativeWorkSubmitted()
+                        mtp.recordEarlyDraftSubmission()
                     }
-                    return requestState
+                    draftSteps.append(next)
+                    draftInput = next.reshaped([batch, 1])
+                    draftHidden = nextHidden
                 }
-                let shortlists = verifyRows.map { draftIndex == 0 ? $0.carry!.shortlist : nil }
-                // A cohort drafts its rows together when the drafter batches
-                // them (shared launches); otherwise, and for one row, per row.
-                let rowsStep =
-                    batch > 1
-                    ? stateful.draftRowsStep(
-                        tokens: currentTokens, hiddens: currentHidden,
-                        shortlists: shortlists, requestStates: requestStates)
-                    : nil
-                for index in 0 ..< batch {
-                    let result: (tokens: MLXArray, hidden: MLXArray)
-                    if let rowsStep {
-                        result = (rowsStep.tokens[index], rowsStep.hiddens[index])
-                    } else {
-                        result = stateful.draftStep(
-                            tokens: currentTokens[index],
-                            hidden: currentHidden[index],
-                            shortlist: shortlists[index],
-                            requestState: requestStates[index])
-                    }
-                    let next = result.tokens.reshaped([1])
-                    nextRows.append(next)
-                    nextHiddens.append(result.hidden)
-                    stepEvalTargets.append(next)
-                    stepEvalTargets.append(result.hidden)
-                    stepEvalTargets.append(
-                        contentsOf: stateful.evaluationTargets(for: requestStates[index]))
-                }
-                if rowsStep != nil { mtp.recordBatchedDraftStep() }
-                // Publish the first mutable head-cache generation before
-                // constructing a deeper generation, and every generation for a
-                // drafter that opts in, so its steps run while the target graph
-                // is built. This is nonblocking and joins the round's sole
-                // finalize fence.
-                if draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
-                    retainNativeWork(
-                        stepEvalTargets,
-                        owners: rowMetadata.compactMap { $0.assistantState.map { $0 as AnyObject } }
-                    )
-                    try requireNativeWork()
-                    asyncEval(stepEvalTargets)
-                    try nativeWorkSubmitted()
-                    mtp.recordEarlyDraftSubmission()
-                }
-                assistantEvalTargets.append(contentsOf: stepEvalTargets)
-                let stepTokens = concatenated(nextRows, axis: 0)
-                draftSteps.append(stepTokens)
-                currentTokens = nextRows.map { $0.reshaped([1, 1]) }
-                currentHidden = nextHiddens
             }
-        } else {
-            let prepared = mtp.drafter.prepare(rows: captures)
-            let coupled = (mtp.drafter as? any CBv2MTPCoupledStepDrafter).flatMap { drafter in
-                mtpCoupledBlockSelection(verifyRows, rowMetadata: rowMetadata, driver: mtp)
-                    .map { (drafter, $0) }
+            let draftIDs = stacked(draftSteps, axis: 1)
+            if CBv2StepProfiler.enabled {
+                CBv2StepProfiler.record(
+                    "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
             }
-            var draftInput = seedColumn
-            var draftHidden = concatenated(carryHiddens, axis: 0)
-            for draftIndex in 0 ..< k {
-                let (next, nextHidden) =
-                    coupled.map { drafter, selection in
-                        drafter.draftStep(
-                            tokens: draftInput, hidden: draftHidden, prepared: prepared,
-                            step: draftIndex, selection: selection)
-                    }
-                    ?? mtp.drafter.draftStep(
-                        tokens: draftInput, hidden: draftHidden, prepared: prepared)
-                // Captures are already fenced. Overlap the read-only draft
-                // with target graph construction; finalization still joins
-                // this token through the acceptance packet. At depth one,
-                // nextHidden is unused and need not be materialized.
-                if draftIndex == 0 && mtp.drafter.supportsEarlyDraftSubmission {
-                    retainNativeWork([next, nextHidden])
-                    try requireNativeWork()
-                    asyncEval(next)
-                    try nativeWorkSubmitted()
-                    mtp.recordEarlyDraftSubmission()
-                }
-                draftSteps.append(next)
-                draftInput = next.reshaped([batch, 1])
-                draftHidden = nextHidden
-            }
-        }
-        let draftIDs = stacked(draftSteps, axis: 1)
-        if CBv2StepProfiler.enabled {
-            CBv2StepProfiler.record(
-                "v2.mtp.draft.build", seconds: CFAbsoluteTimeGetCurrent() - draftStart)
-        }
 
-        // Windowed rows stage provisional writes; other supported storage
-        // backends implement the transaction hooks as exact no-ops/rollback.
-        let verifyStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-        try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: k)
-        for metadata in rowMetadata {
-            for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
-        }
-        let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
+            // Windowed rows stage provisional writes; other supported storage
+            // backends implement the transaction hooks as exact no-ops/rollback.
+            let verifyStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+            try CBv2NativePagedMTPWork.current?.beginVerification(rowMetadata, depth: k)
+            for metadata in rowMetadata {
+                for sequence in metadata.storageRows { sequence.beginSpeculativeWrite() }
+            }
+            let targetColumns = [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) }
 
-        let target = try mtpBuildTargetVerification(
-            columns: targetColumns, rows: verifyRows, driver: mtp)
-        cacheInnerState.append(contentsOf: target.cacheInnerState)
-        cacheInnerState.append(contentsOf: assistantEvalTargets)
-        if CBv2StepProfiler.enabled {
-            CBv2StepProfiler.record(
-                "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
+            let target = try mtpBuildTargetVerification(
+                columns: targetColumns, rows: verifyRows, driver: mtp)
+            cacheInnerState.append(contentsOf: target.cacheInnerState)
+            cacheInnerState.append(contentsOf: assistantEvalTargets)
+            if CBv2StepProfiler.enabled {
+                CBv2StepProfiler.record(
+                    "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
+            }
+            let dynTreeMeta = roundContext.activeDynamicTreeMeta
+            var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
+            if let shortlist = target.shortlist {
+                packetParts.append(shortlist.massScaled.reshaped([-1]))
+            }
+            if let accept = target.accept {
+                packetParts.append(accept.asType(.int32).reshaped([-1]))
+            }
+            if let dynTreeMeta {
+                packetParts.append(dynTreeMeta[17 ..< 18])
+            }
+            let acceptancePacket = concatenated(packetParts, axis: 0)
+            assistantOwnersTransferred = true
+            var result = CBv2MTPRoundInFlight.Verify(
+                k: k,
+                rows: rowMetadata,
+                acceptancePacket: acceptancePacket,
+                draftIDs: draftIDs,
+                lastHidden: target.hidden,
+                shortlistIDs: target.shortlist?.ids,
+                recurrentEvaluations: target.recurrent,
+                policyTopTwoValues: target.policyTopTwo?.values,
+                hasAcceptMask: target.accept != nil)
+            result.constraintLogits = target.constraintLogits
+            result.logprobs = target.logprobs
+            result.diagnostics = target.diagnostics
+            result.includesAssistantPrefill = includesAssistantPrefill
+            result.verifyTree = nil
+            result.hasDynamicTree = dynTreeMeta != nil
+            result.dynTreeMeta = dynTreeMeta
+            return result
         }
-        var packetParts = [draftIDs.reshaped([-1]), target.scores.reshaped([-1])]
-        if let shortlist = target.shortlist {
-            packetParts.append(shortlist.massScaled.reshaped([-1]))
-        }
-        if let accept = target.accept {
-            packetParts.append(accept.asType(.int32).reshaped([-1]))
-        }
-        let acceptancePacket = concatenated(packetParts, axis: 0)
-        assistantOwnersTransferred = true
-        var result = CBv2MTPRoundInFlight.Verify(
-            k: k,
-            rows: rowMetadata,
-            acceptancePacket: acceptancePacket,
-            draftIDs: draftIDs,
-            lastHidden: target.hidden,
-            shortlistIDs: target.shortlist?.ids,
-            recurrentEvaluations: target.recurrent,
-            policyTopTwoValues: target.policyTopTwo?.values,
-            hasAcceptMask: target.accept != nil)
-        result.constraintLogits = target.constraintLogits
-        result.logprobs = target.logprobs
-        result.diagnostics = target.diagnostics
-        result.includesAssistantPrefill = includesAssistantPrefill
-        return result
     }
 
     /// Freeze the round's pre-write KV captures against the in-place writes

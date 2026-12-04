@@ -111,6 +111,7 @@ def:
         - "Libraries/MLXVLM/Models/MuseGlimmerVideo.swift"
         - "Tests/MLXLMTests/Integration/MuseGlimmer/**"
         - "docs/muse-glimmer.md"
+        - "changelog.d/muse-glimmer-challenge-optimizations.md"
     - title: "ContinuousBatchingV2 engine"
       description: |
         The heart of the fork (`Libraries/MLXLMCommon/ContinuousBatchingV2/`). Every production-visible

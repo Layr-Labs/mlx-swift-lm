@@ -339,6 +339,7 @@ let package = Package(
             ],
             path: "benchmarks",
             exclude: [
+                "muse-glimmer-30b",
                 "mtp-2026-05-09-130614.md",
                 "mtp-2026-05-09-142113.md",
                 "mtp-2026-05-09-183133.md",
@@ -346,6 +347,28 @@ let package = Package(
                 "mtp-2026-05-09-203007.md",
             ],
             sources: ["CBv2Benchmark.swift"]
+        ),
+        // Real-weights parity & throughput driver for Muse Glimmer 30B NVFP4 +
+        // DFlash speculative decoding (greedy, sampled, prefix-cache, kill-switch,
+        // single-stream, and concurrency sweeps). Standalone executable — nothing
+        // depends on it.
+        .executableTarget(
+            name: "MuseGlimmerParityBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                "MLXVLM",
+                "MLXHuggingFace",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "benchmarks/muse-glimmer-30b",
+            exclude: [
+                "README.md",
+                "m5-max-128g-results",
+            ],
+            sources: ["MuseGlimmerParityBench.swift"]
         ),
         // Build-time git-revision stamp for BenchCBv2. The bench report must
         // name the revision the binary was compiled from, not whatever HEAD
