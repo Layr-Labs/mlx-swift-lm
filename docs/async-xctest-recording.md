@@ -8,23 +8,27 @@ build systems, `--no-parallel` and `--parallel`, debug and release) and with
 
 An async XCTest method records a failure raised after an `await`: after
 `Task.yield`, `Task.sleep`, an actor hop, a continuation resumed from GCD or a
-`Thread`, `fulfillment(of:)`, a task group, inside an awaited
-`Task {}` or `Task.detached {}`, in an async helper, and in `@MainActor` test
-methods. `XCTFail`, `XCTUnwrap` and thrown errors behave the same way. The
-first failure of a test is always recorded, so a test with a failing assertion
+`Thread`, `fulfillment(of:)`, a task group, an MLX eval, an EngineV2 run (the
+scripted harness and a miniature Qwen4 target), inside an awaited `Task {}` or
+`Task.detached {}`, in an async helper, and in `@MainActor` test methods.
+`XCTFail`, `XCTUnwrap` and thrown errors behave the same way. The first
+failure of a test is always recorded, so a test with a failing assertion
 fails.
 
 ## Failure lists can be incomplete
 
 An async test body runs off the main thread from its first line. XCTest hands
 each of its failures to the main thread, which records them one at a time and
-symbolicates each call stack while doing so. In a large debug test bundle that
-takes seconds per failure. A failure that reaches the main thread while an
-earlier failure of the same test is still being recorded is attached to the
-earlier one and is not reported (XCTest's internal diagnostic for this case
-reads "recordIssue invoked while already handling an issue"). The test still
-fails, but the log can show only
-its first failures. Fix them and run again to see the rest.
+symbolicates each call stack while doing so. The first failure of a test
+process takes seconds (4-5 s in this package's debug test bundle, while the
+symbols load); later ones are fast. A failure that reaches the main thread
+while an earlier failure of the same test is still being recorded is attached
+to the earlier one and is not reported (XCTest's internal diagnostic for this
+case reads "recordIssue invoked while already handling an issue"). The test
+still fails, but the log can show only its first failures. On this package's
+test bundle, a test that failed two checks before its first `await` reported
+only those two; the three checks that failed after the engine runs were not
+printed. Fix the reported failures and run again to see the rest.
 
 ## Rules for tests in this package
 

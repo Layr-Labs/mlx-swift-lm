@@ -13,9 +13,9 @@ import XCTest
 /// `testCanaryLaterFailuresCanBeAttachedToTheFirst` raises three failures and
 /// may report only the first: XCTest records the failures of an async test on
 /// the primary thread, and a failure that arrives while an earlier one is
-/// still being recorded (call stack symbolication takes seconds in a large
-/// test bundle) is attached to the earlier one and not reported. The test
-/// still fails on its first failure.
+/// still being recorded is attached to the earlier one and not reported. The
+/// window is widest for the first failure of a test process, whose call stack
+/// symbolication takes seconds. The test still fails on its first failure.
 final class XCTestAwaitRecordingCanaryTests: XCTestCase {
     override func setUpWithError() throws {
         try XCTSkipUnless(
