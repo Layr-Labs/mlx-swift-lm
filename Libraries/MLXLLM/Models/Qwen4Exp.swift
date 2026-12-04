@@ -1070,7 +1070,7 @@ final class Qwen4ExpAttention: Module {
             }
             output = rows.count == 1 ? rows[0] : concatenated(rows, axis: 0)
         }
-        return P.substage("qsa.out") { qwen4Linear(oProj, output * sigmoid(gate)) }
+        return Qwen4ExpDecodeProfile.substage("qsa.out") { qwen4Linear(oProj, output * sigmoid(gate)) }
     }
 
     /// Exact multirow rows that all attend densely (below the QSA budget, text
