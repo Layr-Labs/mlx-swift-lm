@@ -1378,13 +1378,22 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 Qwen4ExpStageRepeat.chained("gdn.vstep", qkv) { windowStep($0)?.normed ?? $0 })
         {
             Qwen4ExpGDNStackedVerify.recordStacked()
+            // Each row's stacks as views of the launch's outputs (a range
+            // slice; an integer subscript would gather a copy of every stack).
             let convStacks = fused.convStack.reshaped(B, S, convKernelSize - 1, convDim)
             let ssmStacks = fused.stateStack.reshaped(B, S, numVHeads, headVDim, headKDim)
             for (row, evaluation) in recurrentState.enumerated() {
+                let conv =
+                    B == 1
+                    ? fused.convStack.reshaped(S, convKernelSize - 1, convDim)
+                    : convStacks[row ..< row + 1].reshaped(S, convKernelSize - 1, convDim)
+                let ssm =
+                    B == 1
+                    ? fused.stateStack.reshaped(S, numVHeads, headVDim, headKDim)
+                    : ssmStacks[row ..< row + 1].reshaped(S, numVHeads, headVDim, headKDim)
                 do {
                     try evaluation.stageCaptured(
-                        modelLayerIndex: modelLayerIndex,
-                        conv: convStacks[row], ssm: ssmStacks[row], positions: S)
+                        modelLayerIndex: modelLayerIndex, conv: conv, ssm: ssm, positions: S)
                 } catch {
                     preconditionFailure(
                         "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
