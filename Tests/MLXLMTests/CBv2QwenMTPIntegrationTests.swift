@@ -609,6 +609,7 @@ struct CBv2QwenMTPIntegrationTests {
             id: id, token: 9, hidden: MLXArray.zeros([1, 1, 1]), tokensCount: 5, kvOffset: 4)
         #expect(depth() == 3)
         #expect(drafter.hostTokens[4] == 9)
+        #expect(driver.metricsSnapshot().controllerFallbacks["context_copy", default: 0] == 1)
         // Every ordinary limit still bounds the copy.
         #expect(depth(remaining: 3) == 2)
         drafter.copiedDrafts = 0

@@ -960,7 +960,8 @@ final class CBv2MTPRoundDriver {
     /// The drafter's context-copy proposal for this row's next round
     /// (`CBv2MTPRequestStatefulDrafter.copiedDraftCount`), with the row's
     /// carry token recorded first so the proposal sees the round's newest
-    /// committed token. nil when there is none.
+    /// committed token. nil when there is none. Counted as the controller
+    /// reason `context_copy`.
     func copiedDraftDepth(for id: CBv2RequestID, limit: Int) -> Int? {
         guard limit > 0, let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
             let state = assistantStates[id], let carry = carries[id]
@@ -968,7 +969,9 @@ final class CBv2MTPRoundDriver {
         stateful.observeCommittedHostTokens(
             [carry.token][...], startingAt: carry.kvOffset, requestState: state)
         let copied = stateful.copiedDraftCount(requestState: state, limit: limit)
-        return copied > 0 ? min(copied, limit) : nil
+        guard copied > 0 else { return nil }
+        recordControllerFallback("context_copy")
+        return min(copied, limit)
     }
 
     /// A refreshing estimator's due re-measurement
