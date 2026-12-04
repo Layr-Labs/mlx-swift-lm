@@ -125,6 +125,143 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    func testMultiQMVMatchesSeparateProjections() throws {
+        // Four 8-bit g64 projections of one input (the QSA layout's widths).
+        let linears: [Linear] = withRandomState(MLXRandom.RandomState(seed: 75)) {
+            [8_192, 512, 512, 640].map { Linear(2_048, $0, bias: false) }
+        }
+        for linear in linears {
+            linear.update(parameters: linear.parameters().mapValues { ($0 * 0.5).asType(.bfloat16) })
+        }
+        let quantized = linears.map {
+            QuantizedLinear($0, groupSize: 64, bits: 8) as Linear
+        }
+        for projection in quantized { eval(projection) }
+        for rows in [1, 2, 6] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_700 + rows))) {
+                MLXRandom.normal([1, rows, 2_048]).asType(.bfloat16)
+            }
+            eval(x)
+            let fused = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
+            XCTAssertEqual(fused.count, 4)
+            for (index, linear) in quantized.enumerated() {
+                let reference = Qwen4ExpAffineQMM.apply(linear, x)
+                eval(fused[index], reference)
+                assertBitIdentical(fused[index], reference, "projection \(index) rows=\(rows)")
+            }
+        }
+    }
+
+    /// The routed experts' gate/up and SwiGLU from the MoE front launch
+    /// against the stock gather (`gather_qmv_fast`) and the compiled SwiGLU.
+    func testQwen4MoEFrontRoutedRowsMatchStockGather() throws {
+        let block = try qwen4A3BMoE(seed: 83)
+        let gateUp = try XCTUnwrap(block.switchMLP.gateUpProj as? QuantizedSwitchLinear)
+        let biases = try XCTUnwrap(gateUp.biases)
+        for rows in [1, 2] {
+            let (x, idx) = withRandomState(MLXRandom.RandomState(seed: UInt64(2_100 + rows))) {
+                (
+                    (MLXRandom.normal([1, rows, 2_048]) * 0.8).asType(.bfloat16),
+                    MLXRandom.randInt(0 ..< 256, [rows, 8]).asType(.uint32)
+                )
+            }
+            eval(x, idx)
+            let front = try XCTUnwrap(
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.$routedOverride.withValue(true) {
+                        Qwen4ExpMoEDecodeFolds.moeFront(
+                            x, gate: block.sharedExpert.gateProj, up: block.sharedExpert.upProj,
+                            sharedGate: block.sharedExpertGate, switchMLP: block.switchMLP,
+                            flatIndices: idx)
+                    }
+                })
+            let stock = gatherQuantizedMM(
+                x.reshaped(rows, 1, 1, 2_048), gateUp.weight, scales: gateUp.scales,
+                biases: biases, rhsIndices: idx, transpose: true,
+                groupSize: gateUp.groupSize, bits: gateUp.bits)
+            let gate = stock[.ellipsis, ..<512]
+            let up = stock[.ellipsis, 512...]
+            let reference = compiledSiluProduct(gate, up).reshaped(rows * 8, 512)
+            eval(front.routed, reference)
+            assertBitIdentical(front.routed, reference, "routed rows=\(rows)")
+            let g = Qwen4ExpAffineQMM.apply(block.sharedExpert.gateProj, x)
+            let u = Qwen4ExpAffineQMM.apply(block.sharedExpert.upProj, x)
+            let swiglu = Qwen35DecodeFusions.siluMultiply(g, u)
+            let logit = Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            eval(front.swiglu, front.gateLogit, swiglu, logit)
+            assertBitIdentical(front.swiglu, swiglu, "shared rows=\(rows)")
+            assertBitIdentical(front.gateLogit, logit, "gate logit rows=\(rows)")
+        }
+    }
+
+    /// The two-launch block (router folded into the front) against the
+    /// four-launch block (router launch, front, tail), with the fused router's
+    /// ids and scores checked directly.
+    func testQwen4MoERouterFoldKeepsBytes() throws {
+        let block = try qwen4A3BMoE(seed: 97)
+        for steps in [1, 2, 5, 7] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(2_500 + steps))) {
+                (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let (reference, folded) = Qwen4ExpCompiledMoE.$enabledOverride.withValue(false) {
+                (
+                    Qwen4ExpMoEDecodeFolds.$routerFoldOverride.withValue(false) { block(x) },
+                    Qwen4ExpMoEDecodeFolds.$routerFoldOverride.withValue(true) { block(x) }
+                )
+            }
+            eval(reference, folded)
+            assertBitIdentical(folded, reference, "S=\(steps)")
+            // The folded launch ran, with the fused router's selection.
+            let logits = block.gate(x)
+            let packed = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.gateProj, rows: steps))
+            let upPacked = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.upProj, rows: steps))
+            let logitPacked = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpertGate, rows: steps))
+            let banks = try XCTUnwrap(block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([steps, 8], dtype: .uint32)))
+            let front = try XCTUnwrap(
+                Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                    x: x, gate: packed, up: upPacked, gateLogit: logitPacked,
+                    routedGateUp: banks.gateUp, routerLogits: logits.reshaped(steps, 256)))
+            let router = try XCTUnwrap(Qwen4ExpFusedRouter.apply(logits))
+            eval(front.ids, front.scores, router.expertIDs, router.routeScores)
+            XCTAssertEqual(
+                front.ids.asType(.int32).asArray(Int32.self),
+                router.expertIDs.reshaped(steps, 8).asType(.int32).asArray(Int32.self))
+            assertBitIdentical(front.scores, router.routeScores.reshaped(steps, 8), "scores S=\(steps)")
+        }
+    }
+
+    /// The combine fold (MLX's slot-order BF16 weighted sum + gated shared)
+    /// against `weightedExpertSum` and `sharedExpertCombine` at every width
+    /// the folds serve.
+    func testQwen4CombineMatchesWeightedSumAtVerifyWidths() throws {
+        for rows in 1 ... Qwen4ExpMoEDecodeFolds.maxRows {
+            let (routed, scoresLogits, gate, shared) = withRandomState(
+                MLXRandom.RandomState(seed: UInt64(2_700 + rows))
+            ) {
+                (
+                    (MLXRandom.normal([rows, 8, 2_048]) * 2).asType(.bfloat16),
+                    MLXRandom.normal([rows, 8]),
+                    (MLXRandom.normal([rows, 1]) * 3).asType(.bfloat16),
+                    (MLXRandom.normal([rows, 2_048])).asType(.bfloat16)
+                )
+            }
+            let scores = softmax(scoresLogits, axis: -1).asType(.bfloat16)
+            eval(routed, scores, gate, shared)
+            let folded = try XCTUnwrap(
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.combine(
+                        routed: routed, scores: scores, sharedGate: gate, shared: shared,
+                        outputShape: [1, rows, 2_048])
+                })
+            let reference = Qwen4ExpFusions.sharedExpertCombine(
+                weightedExpertSum(routed, scores).reshaped(1, rows, 2_048),
+                gate.reshaped(1, rows, 1), shared.reshaped(1, rows, 2_048))
+            eval(folded, reference)
+            assertBitIdentical(folded, reference, "rows=\(rows)")
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production
@@ -183,7 +320,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         XCTAssertFalse(Qwen4ExpMoEDecodeFolds.enabled(environment: [Qwen4ExpMoEDecodeFolds.flag: "0"]))
         let block = try qwen4A3BMoE(seed: 67)
         for compiled in [false, true] {
-            for steps in [1, 2, 3, 6] {
+            for steps in [1, 2, 3, 6, 7, 8] {
                 let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_100 + steps))) {
                     (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
                 }
@@ -433,6 +570,112 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             }
             eval(reference.output, fused.output)
             assertBitIdentical(fused.output, reference.output, "output S=\(steps)")
+        }
+    }
+
+    func testQwen4FusedGatesMatchTheCompiledGates() throws {
+        let heads = 16
+        let dim = 128
+        let valueHeads = 32
+        let scale = MLXArray(pow(Float(dim), -0.5)).asType(.bfloat16)
+        let (aLog, dtBias) = withRandomState(MLXRandom.RandomState(seed: 51)) {
+            (
+                (MLXRandom.normal([valueHeads]) * 1.5).asType(.bfloat16),
+                (MLXRandom.normal([valueHeads]) * 2).asType(.bfloat16)
+            )
+        }
+        for steps in [1, 2, 6, 16] {
+            let (conv, ab) = withRandomState(MLXRandom.RandomState(seed: UInt64(1_500 + steps))) {
+                (
+                    (MLXRandom.normal([1, steps, 2 * heads * dim + 4096])).asType(.bfloat16),
+                    (MLXRandom.normal([1, steps, 2 * valueHeads + 64]) * 6).asType(.bfloat16)
+                )
+            }
+            let b = ab[0..., 0..., 0 ..< valueHeads]
+            let a = ab[0..., 0..., valueHeads ..< 2 * valueHeads]
+            eval(conv, ab, aLog, dtBias)
+            guard let fused = Qwen4ExpGDNL2QK.applyWithGates(
+                convOut: conv, heads: heads, dim: dim, scale: scale, a: a, b: b,
+                aLog: aLog, dtBias: dtBias)
+            else { throw XCTSkip("fused gates not verified on this GPU family") }
+            let qk = try XCTUnwrap(
+                Qwen4ExpGDNL2QK.apply(convOut: conv, heads: heads, dim: dim, scale: scale))
+            let gates = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+            eval(fused.q, fused.k, fused.g, fused.beta, qk.q, qk.k, gates.g, gates.beta)
+            assertBitIdentical(fused.q, qk.q, "q S=\(steps)")
+            assertBitIdentical(fused.k, qk.k, "k S=\(steps)")
+            assertBitIdentical(fused.g, gates.g, "g S=\(steps)")
+            assertBitIdentical(fused.beta, gates.beta, "beta S=\(steps)")
+        }
+    }
+
+    /// The one-launch GDN step against the four-launch path (conv, q/k norm
+    /// + gates, recurrence, gated norm) over chained steps, at the A3B head
+    /// layout (16 key heads, 32 value heads of 128).
+    func testQwen4FusedGDNStepKeepsRecurrentBytes() throws {
+        let json = """
+            {
+                "model_type": "qwen3_5_text", "hidden_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 32, "full_attention_interval": 2,
+                "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let gdn = withRandomState(MLXRandom.RandomState(seed: 87)) {
+            let gdn = Qwen35GatedDeltaNet(config, qkNormalization: .qwen4L2, outputGate: .sigmoid)
+            gdn.update(
+                parameters: ModuleParameters.unflattened(
+                    gdn.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+            return gdn
+        }
+        quantize(model: gdn, groupSize: 64, bits: 8)
+        eval(gdn)
+        var referenceStates: [CBv2RecurrentLayerState?] = withRandomState(
+            MLXRandom.RandomState(seed: 89)
+        ) {
+            [
+                CBv2RecurrentLayerState(
+                    conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                        .asType(.bfloat16),
+                    ssm: (MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                        .asType(.float32))
+            ]
+        }
+        var fusedStates = referenceStates
+        for step in 0 ..< 6 {
+            let input = withRandomState(MLXRandom.RandomState(seed: UInt64(2_300 + step))) {
+                (MLXRandom.normal([1, 1, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(input)
+            // The fused launch is taken (not a silent fallback).
+            let projected = gdn.projectInputs(input, B: 1, S: 1)
+            XCTAssertNotNil(
+                Qwen4ExpGDNFusedStep.$enabledOverride.withValue(true) {
+                    Qwen4ExpGDNFusedStep.apply(
+                        qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                        convState: fusedStates[0]!.conv!, convWeight: gdn.conv1d.weight,
+                        ssm: fusedStates[0]!.ssm!, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                        valueHeads: 32)
+                }, "fused GDN step not eligible at step \(step)")
+            let reference = Qwen4ExpGDNFusedStep.$enabledOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: referenceStates)
+            }
+            let fused = Qwen4ExpGDNFusedStep.$enabledOverride.withValue(true) {
+                gdn.cbv2Recurrent(input, states: fusedStates)
+            }
+            eval(reference.output, fused.output, reference.states[0].conv!, fused.states[0].conv!,
+                reference.states[0].ssm!, fused.states[0].ssm!)
+            assertBitIdentical(fused.output, reference.output, "output step \(step)")
+            assertBitIdentical(fused.states[0].conv!, reference.states[0].conv!, "conv step \(step)")
+            assertBitIdentical(fused.states[0].ssm!, reference.states[0].ssm!, "ssm step \(step)")
+            referenceStates = [reference.states[0]]
+            fusedStates = [fused.states[0]]
         }
     }
 

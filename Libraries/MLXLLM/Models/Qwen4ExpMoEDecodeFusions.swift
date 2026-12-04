@@ -31,6 +31,13 @@ enum Qwen4ExpMoEDecodeFolds {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 
+    /// Token rows the tail and combine folds serve: decode and MTP verify
+    /// windows below the 64-assignment sort threshold (top-8). Each row's
+    /// weighted sum keeps MLX's per-output sequential slot order
+    /// (`col_reduce_small` over the 8 slots) at every such width
+    /// (`testQwen4CombineMatchesWeightedSumAtVerifyWidths`).
+    static let maxRows = 7
+
     /// Per-fold diagnostic switches under the main one:
     /// `DARKBLOOM_QWEN4_MOE_FOLD_FRONT=0`, `DARKBLOOM_QWEN4_MOE_FOLD_COMBINE=0`.
     static let frontEnabled =
@@ -41,6 +48,89 @@ enum Qwen4ExpMoEDecodeFolds {
     /// combine as separate launches.
     static let tailEnabled =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_TAIL"] != "0"
+
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_ROUTED=0`: the routed gate/up and SwiGLU keep
+    /// the stock gather launch and the compiled SwiGLU.
+    static let routedEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_ROUTED"] != "0"
+    @TaskLocal static var routedOverride: Bool?
+
+    /// Shared front plus the routed experts' gate/up and SwiGLU in one launch
+    /// (`tryMoEFront`), or nil.
+    static func moeFront(
+        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        switchMLP: SwitchGLU, flatIndices: MLXArray
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int))?
+    {
+        guard isEnabled, frontEnabled, routedOverride ?? routedEnabled, x.ndim >= 2,
+            flatIndices.ndim == 2, flatIndices.dtype == .uint32
+        else { return nil }
+        let rows = x.size / x.dim(-1)
+        guard flatIndices.dim(0) == rows,
+            let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
+            let l = qmvPacking(sharedGate, rows: rows),
+            let banks = switchMLP.qwen4DecodeBanks(flatIndices),
+            let front = Qwen4ExpAffineQMV.tryMoEFront(
+                x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                indices: flatIndices, topK: flatIndices.dim(1))
+        else { return nil }
+        return (front.swiglu, front.gateLogit, front.routed, banks.down)
+    }
+
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_ROUTER=0`: keep the router's softmax/top-8 as
+    /// its own launch ahead of the front.
+    static let routerFoldEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_ROUTER"] != "0"
+    @TaskLocal static var routerFoldOverride: Bool?
+
+    /// The whole one/two-row MoE block after the router GEMV in two launches:
+    /// the front (router softmax/top-8 recomputed per routed threadgroup,
+    /// routed and shared gate/up/SwiGLU, shared gate logit) and the tail.
+    /// Nil where any part is not covered.
+    static func routedBlock(
+        _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, frontEnabled, routedOverride ?? routedEnabled,
+            routerFoldOverride ?? routerFoldEnabled, tailEnabled, combineEnabled,
+            x.ndim >= 2, routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256
+        else { return nil }
+        let rows = x.size / x.dim(-1)
+        guard (1 ... maxRows).contains(rows), routerLogits.size == rows * 256,
+            let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
+            let l = qmvPacking(sharedGate, rows: rows),
+            let shared = qmvPacking(sharedDown, rows: rows),
+            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32)),
+            let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256)),
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: front.swiglu, shared: shared, routedX: front.routed,
+                indices: front.ids, routed: banks.down, scores: front.scores,
+                gate: front.gateLogit, rows: rows, topK: 8)
+        else { return nil }
+        return y.reshaped(outputShape)
+    }
+
+    /// `tryMoETail` with routed activations from `moeFront`, or nil.
+    static func tail(
+        swiglu: MLXArray, sharedDown: Linear, routed: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
+            flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
+        else { return nil }
+        let rows = flatIndices.dim(0)
+        guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: swiglu, shared: shared, routedX: routed,
+                indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
+                rows: rows, topK: 8)
+        else { return nil }
+        return y.reshaped(outputShape)
+    }
 
     /// The shared down projection, the routed down projections, the weighted
     /// sum and the shared combine in one launch (`tryMoETail`) for one or two
@@ -53,7 +143,7 @@ enum Qwen4ExpMoEDecodeFolds {
             flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
         else { return nil }
         let rows = flatIndices.dim(0)
-        guard rows == 1 || rows == 2, let shared = qmvPacking(sharedDown, rows: rows),
+        guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
             let routed = switchMLP.qwen4UnsortedActivatedRows(flatX, flatIndices),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed.activated,
@@ -63,14 +153,14 @@ enum Qwen4ExpMoEDecodeFolds {
         return y.reshaped(outputShape)
     }
 
-    private typealias Packed = (
+    typealias Packed = (
         weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
     )
 
     /// The projection's packing when `Qwen4ExpAffineQMM.apply` would take
     /// the dense QMV for `rows` vectors (exact `QuantizedLinear`, affine, no
     /// bias, below the QMM token floor); nil otherwise.
-    private static func qmvPacking(_ linear: Linear, rows: Int) -> Packed? {
+    static func qmvPacking(_ linear: Linear, rows: Int) -> Packed? {
         guard let quantized = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
             quantized.bias == nil, quantized.mode == .affine,
@@ -108,7 +198,7 @@ enum Qwen4ExpMoEDecodeFolds {
             sharedGate.dtype == .bfloat16, shared.dtype == .bfloat16
         else { return nil }
         let rows = routed.dim(0)
-        guard rows == 1 || rows == 2, scores.size == rows * 8, sharedGate.size == rows,
+        guard (1 ... maxRows).contains(rows), scores.size == rows * 8, sharedGate.size == rows,
             shared.size == rows * 2_048
         else { return nil }
         let output = combineKernel(
@@ -154,4 +244,30 @@ enum Qwen4ExpMoEDecodeFolds {
             };
             """,
         ensureRowContiguous: true)
+}
+
+/// The Qwen4 sparse-attention layer's query, key, value and indexer
+/// projections of one decode / verify input in one launch
+/// (`Qwen4ExpAffineQMV.tryMulti`: each projection's rows run the dense QMV
+/// kernel's own per-row loop). Diagnostic only:
+/// `DARKBLOOM_QWEN4_QSA_PROJECTION_FOLD=0` keeps four launches.
+enum Qwen4ExpQSAProjectionFold {
+    static let enabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_PROJECTION_FOLD"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabled }
+
+    static func project(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
+        guard isEnabled, x.ndim >= 2, x.dtype == .bfloat16 else { return nil }
+        let rows = x.size / x.dim(-1)
+        var packed: [Qwen4ExpMoEDecodeFolds.Packed] = []
+        for linear in linears {
+            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows) else {
+                return nil
+            }
+            packed.append(p)
+        }
+        return Qwen4ExpAffineQMV.tryMulti(x: x, projections: packed)
+    }
 }

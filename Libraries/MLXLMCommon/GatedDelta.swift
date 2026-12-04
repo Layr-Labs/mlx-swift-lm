@@ -955,11 +955,15 @@ public func gatedDeltaUpdate(
     mask: MLXArray? = nil,
     useKernel: Bool = true,
     useBlockedSeq: Bool = false,
-    fuseQwen35Gates: Bool = false
+    fuseQwen35Gates: Bool = false,
+    precomputedGates: (g: MLXArray, beta: MLXArray)? = nil
 ) -> (MLXArray, MLXArray) {
     let g: MLXArray
     let beta: MLXArray
-    if useBlockedSeq, Qwen4ExpFusions.isEnabled {
+    if let precomputedGates {
+        // The caller's kernel already wrote this function's gates.
+        (g, beta) = precomputedGates
+    } else if useBlockedSeq, Qwen4ExpFusions.isEnabled {
         // qwen4: one compiled kernel for both gates (same ops and dtypes).
         (g, beta) = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
     } else if fuseQwen35Gates {
