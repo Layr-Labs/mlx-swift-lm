@@ -1108,9 +1108,14 @@ final class Qwen4ExpAttention: Module {
         }
         // The output gate as one compiled kernel (each op at its traced
         // dtype: the same values) where Qwen4's compiled chains are on.
+        // The compiled gate reads the gate half of the q projection in place
+        // (head layout, strided), so the reshape copy of `gate` is not made.
         let gated =
             Qwen4ExpFusions.isEnabled && output.dtype == gate.dtype
-            ? Qwen35DecodeFusions.sigmoidGate(output, gate) : output * sigmoid(gate)
+            ? Qwen35DecodeFusions.sigmoidGate(
+                output.reshaped(B, L, attentionHeads, -1), qSplit[1]
+            ).reshaped(B, L, -1)
+            : output * sigmoid(gate)
         let gatedInput = Qwen4ExpStageRepeat.chained("qsa.out", gated) { qwen4Linear(oProj, $0) }
         return Qwen4ExpDecodeProfile.substage("qsa.out") { qwen4Linear(oProj, gatedInput) }
     }
