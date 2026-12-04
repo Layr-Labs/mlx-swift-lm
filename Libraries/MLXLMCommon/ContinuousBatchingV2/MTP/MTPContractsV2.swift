@@ -294,6 +294,14 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// expert while it builds this drafter's verify windows
     /// (`SwitchGLUSortScope`). nil keeps the target's own threshold.
     var verifySortMinimumAssignments: Int? { get }
+    /// True when the marginal depth policy treats the first isolated plain
+    /// (depth-zero) step cost as a warm-up, like the first sample at each
+    /// positive depth, and probes the plain step again before it is used.
+    /// The first isolated plain step of a fresh engine is its first decode
+    /// (first kernel use); kept, it pins the plain-step cost far too high for
+    /// the engine's life and every round looks cheap (drafts too deep).
+    /// Tokens are unaffected. Default false.
+    var discardsColdBaselineCostSample: Bool { get }
     /// Variable request-owned residency outside target KV. Admission charges
     /// this conservatively for every reserved token when the drafter is active.
     var requestStateBytesPerToken: Int { get }
@@ -342,6 +350,7 @@ extension CBv2MTPDrafter {
     public var prefersBatchedRectangularAttention: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
+    public var discardsColdBaselineCostSample: Bool { false }
 }
 
 /// Opaque, request-owned assistant state. It is deliberately distinct from

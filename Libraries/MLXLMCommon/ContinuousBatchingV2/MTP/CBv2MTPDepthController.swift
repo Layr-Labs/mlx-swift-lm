@@ -661,13 +661,24 @@ struct CBv2MTPRawCostEstimator {
     }
 
     private var costs: [Int: Cost] = [:]
-    private var positiveDepthWarmups: Set<Int> = []
+    private var warmedDepths: Set<Int> = []
+    /// True when the first isolated depth-zero sample is a warm-up too
+    /// (`CBv2MTPDrafter.discardsColdBaselineCostSample`).
+    let depthZeroWarmup: Bool
+
+    init(depthZeroWarmup: Bool = false) {
+        self.depthZeroWarmup = depthZeroWarmup
+    }
 
     /// Returns whether the raw sample entered the steady-state estimate.
     /// The first isolated sample at each positive depth is a compile/JIT
     /// warm-up: remember that it occurred, but never anchor the clamped EWMA
     /// to it. Depth zero uses its first sample because the target is already
-    /// compiled before the nonchained baseline probe.
+    /// compiled before the nonchained baseline probe — unless
+    /// `depthZeroWarmup`: then the first depth-zero sample is a warm-up as
+    /// well. On a fresh engine the first isolated plain step is the engine's
+    /// first decode (first kernel use); clamped innovations then keep that
+    /// cold plain-step cost for the engine's life and every round looks cheap.
     @discardableResult
     mutating func observe(
         depth: Int,
@@ -678,7 +689,7 @@ struct CBv2MTPRawCostEstimator {
             !chained, rawWallTimeNanos.isFinite, rawWallTimeNanos > 0
         else { return false }
 
-        if depth > 0, positiveDepthWarmups.insert(depth).inserted {
+        if depth > 0 || depthZeroWarmup, warmedDepths.insert(depth).inserted {
             return false
         }
         var cost = costs[depth] ?? Cost()

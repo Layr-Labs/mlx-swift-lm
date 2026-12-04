@@ -688,6 +688,30 @@ struct CBv2MTPDepthControllerTests {
                 headStepCostRatio: extremeRatio) == 0)
     }
 
+    @Test func rawCostEstimatorCanTreatTheFirstPlainStepAsAWarmup() {
+        var estimator = CBv2MTPRawCostEstimator(depthZeroWarmup: true)
+        let cold = estimator.observe(depth: 0, rawWallTimeNanos: 120)
+        #expect(!cold)
+        // No baseline yet: no steady-state probe, bootstrap slope and curve.
+        #expect(!estimator.needsSteadyStateProbe(depth: 1))
+        #expect(
+            estimator.headStepCostRatio
+                == CBv2MTPRawCostEstimator.bootstrapHeadStepCostRatio)
+        #expect(estimator.sampleCount(depth: 0) == 0)
+        let warm = estimator.observe(depth: 0, rawWallTimeNanos: 12)
+        #expect(warm)
+        #expect(estimator.sampleCount(depth: 0) == 1)
+        #expect(estimator.needsSteadyStateProbe(depth: 1))
+        #expect(!estimator.observe(depth: 1, rawWallTimeNanos: 900))
+        #expect(estimator.observe(depth: 1, rawWallTimeNanos: 15))
+        #expect(abs(estimator.headStepCostRatio - 0.25) < 1e-12)
+        #expect(abs(estimator.costRatios(upTo: 1)[1] - 1.25) < 1e-12)
+
+        var defaultEstimator = CBv2MTPRawCostEstimator()
+        #expect(defaultEstimator.observe(depth: 0, rawWallTimeNanos: 120))
+        #expect(defaultEstimator.sampleCount(depth: 0) == 1)
+    }
+
     @Test func steadyStateProbeStillRejectsGenuinelyExpensiveHeads() {
         var estimator = CBv2MTPRawCostEstimator()
         #expect(!estimator.needsSteadyStateProbe(depth: 1))

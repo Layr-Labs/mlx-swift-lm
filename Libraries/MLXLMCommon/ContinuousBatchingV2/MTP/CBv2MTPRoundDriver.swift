@@ -1389,18 +1389,20 @@ final class CBv2MTPRoundDriver {
         if rawCostEligible {
             var estimator =
                 rawCostEstimators[decision.decodeRowBucket]
-                ?? CBv2MTPRawCostEstimator()
+                ?? CBv2MTPRawCostEstimator(
+                    depthZeroWarmup: drafter.discardsColdBaselineCostSample)
             steadyRawCostRecorded = estimator.observe(
                 depth: measurement.actualDepth,
                 rawWallTimeNanos: Double(wallTimeNanos),
                 chained: false)
             rawCostEstimators[decision.decodeRowBucket] = estimator
         }
-        if rawCostEligible, measurement.actualDepth > 0,
+        if rawCostEligible, measurement.actualDepth > 0 || drafter.discardsColdBaselineCostSample,
             !steadyRawCostRecorded
         {
             // Keep the controller depth unsampled too: its next selection is
-            // an immediate bounded retry that obtains steady-state C1.
+            // an immediate bounded retry that obtains steady-state C1 (for an
+            // opted-in drafter's depth zero, another `warmup_baseline` probe).
             return
         }
         let attributed = wallTimeNanos &+ claimedSeedCostNanos

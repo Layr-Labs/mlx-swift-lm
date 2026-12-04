@@ -192,7 +192,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             primeChunkTokens ?? Qwen4ExpMTPPriming.environmentChunkTokens())
         let replayPolicy = skipColdPromptReplay.map {
             $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
-        } ?? Qwen4ExpMTPPriming.replayPolicy()
+        } ?? Qwen4ExpMTPPriming.replayPolicy(
+            defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(
+                modelType: target.configuration.modelType))
         self.skipColdPromptReplay = replayPolicy != .full
         self.skipUnprimedRestoredReplay = replayPolicy == .unprimed
         self.installedVerificationMode = Self.resolvedVerificationMode(
@@ -828,6 +830,41 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     public var draftShortlistSize: Int? {
         Self.forceDoubleForward ? nil : Self.shortlistSize
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_WARM_BASELINE`: whether the depth policy discards
+    /// the engine's first isolated plain-step cost as a warm-up and measures
+    /// the plain step again (`discardsColdBaselineCostSample`). That first
+    /// sample is the engine's first decode, measured cold (92-120 ms against
+    /// a warm 12 ms for Qwen4-35B-A3B on an M5 Ultra), after which the marginal
+    /// policy drafts at the maximum depth for the engine's life. Unset: on
+    /// for `qwen4_moe` targets, off (the previous behavior) for `qwen4_exp`;
+    /// `1/true/yes/on` or `0/false/no/off` sets it for every Qwen4 target.
+    /// Read once per process; tokens are unaffected.
+    static let warmBaselineOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_WARM_BASELINE"])
+
+    static func parseSwitch(_ raw: String?) -> Bool? {
+        guard let raw else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["1", "true", "yes", "on"].contains(value) { return true }
+        if ["0", "false", "no", "off"].contains(value) { return false }
+        return nil
+    }
+
+    /// The Qwen4 MoE family (`qwen4_moe`, `qwen4_moe_text`) whose serving
+    /// defaults this assistant may differ in from Flash-Next (`qwen4_exp`).
+    static func isMoETarget(modelType: String) -> Bool {
+        modelType.hasPrefix("qwen4_moe")
+    }
+
+    static func resolvedWarmBaseline(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public var discardsColdBaselineCostSample: Bool {
+        Self.resolvedWarmBaseline(
+            modelType: target.configuration.modelType, override: Self.warmBaselineOverride)
     }
     public var requestStateBytesPerToken: Int {
         Self.stateBytesPerToken(
