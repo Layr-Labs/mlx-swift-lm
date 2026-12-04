@@ -804,11 +804,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         installedVerificationMode
     }
     /// Five-step-capable Lightning chain. Production stays at the measured
-    /// four-draft ceiling; `DARKBLOOM_QWEN_MTP_MAX_DRAFT=1...5` is the
-    /// explicit qualification/rollback control. Verify columns past the
-    /// accepted prefix are pure GPU cost on low-acceptance prose.
+    /// four-draft ceiling, three for `qwen4_moe` targets (the reference
+    /// runtime's Lightning MTP default depth for Qwen4);
+    /// `DARKBLOOM_QWEN_MTP_MAX_DRAFT=1...5` is the explicit
+    /// qualification/rollback control. Verify columns past the accepted
+    /// prefix are pure GPU cost on low-acceptance prose.
     static let maximumChainedDraftTokens = 5
     static let defaultMaximumDraftTokens = 4
+    static let qwen4MoEMaximumDraftTokens = 3
 
     static func validatedMaxDraftOverride(
         environment: [String: String]
@@ -825,15 +828,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }()
 
     static func resolvedMaximumDraftTokens(
-        forceDoubleForward: Bool, maxDraftOverride: Int?
+        forceDoubleForward: Bool, maxDraftOverride: Int?, modelType: String = ""
     ) -> Int {
-        forceDoubleForward ? 1 : (maxDraftOverride ?? defaultMaximumDraftTokens)
+        if forceDoubleForward { return 1 }
+        if let maxDraftOverride { return maxDraftOverride }
+        return isMoETarget(modelType: modelType)
+            ? qwen4MoEMaximumDraftTokens : defaultMaximumDraftTokens
     }
 
     public var maximumDraftTokens: Int? {
         Self.resolvedMaximumDraftTokens(
             forceDoubleForward: Self.forceDoubleForward,
-            maxDraftOverride: Self.maxDraftOverride)
+            maxDraftOverride: Self.maxDraftOverride,
+            modelType: target.configuration.modelType)
     }
     /// Cohorts: on an exact multirow target (`Qwen4ExpMultirow`) up to eight
     /// decode rows speculate together. Each row drafts on its own history
@@ -1185,7 +1192,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         requestState: any CBv2MTPRequestState
     ) {
         guard let state = requestState as? RequestState, !state.isReleased else { return }
-        if let maximum = tokens.max() {
+        if let maximum = tokens.lazy.filter({ $0 < Self.qwen4ControlTokenStart }).max() {
             state.maximumHostToken = max(state.maximumHostToken, maximum)
         }
         state.contextCopy?.record(tokens, startingAt: start)
@@ -1475,7 +1482,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// score only the first rows of the quantized head (a contiguous view:
     /// that share of the bytes a full-head draft reads) while every committed
     /// target token of the request so far is below that row count. A request
-    /// that commits a later id moves to a larger prefix, then the whole head.
+    /// that commits a later id moves to a larger prefix, then the whole head
+    /// (control tokens, `qwen4ControlTokenStart...`, do not count).
     /// Committed tokens remain target tokens; only which drafts are proposed
     /// can change. Unset: the smallest of `qwen4MoEDraftVocabularyTiers`
     /// above every committed token, for `qwen4_moe` targets (token ids follow
@@ -1496,6 +1504,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"] == "1"
     /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
     static let qwen4MoEDraftVocabularyTiers = [65_536, 131_072, 151_680]
+    /// First control-token id of the Qwen3.5/Qwen4 tokenizer (248,044
+    /// `<|endoftext|>` ... 248,076; ordinary BPE ids end at 248,043). Chat
+    /// templates put `<|im_start|>` and friends in every prompt, so control
+    /// tokens never select a head-row prefix (a chained draft then cannot
+    /// propose one; the first draft step scores the whole head).
+    static let qwen4ControlTokenStart = 248_044
 
     static func resolvedDraftVocabularyRows(
         modelType: String, override: Int??, maximumHostToken: Int

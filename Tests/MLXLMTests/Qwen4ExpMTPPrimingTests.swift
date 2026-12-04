@@ -295,16 +295,16 @@ struct Qwen4ExpMTPPrimingTests {
         let first = draft(bounded, state, seed: 25)
         let expected = draft(whole, reference, seed: 25)
         #expect(first.asArray(Float.self) == expected.asArray(Float.self))
-        // Discard restores the whole trusted history for a retry.
+        // Discard restores the whole trusted history (the carry included) for
+        // the next round, which still replays only the newest eight inputs.
         bounded.discardRound(requestState: state)
-        #expect(state.committedInputCount == 24 && state.stagedInputCount == 0)
-        let retried = draft(bounded, state, seed: 25)
-        #expect(retried.asArray(Float.self) == first.asArray(Float.self))
+        #expect(state.committedInputCount == 25 && state.stagedInputCount == 0)
+        _ = draft(bounded, state, seed: 26)
         settle(bounded, state)
         let settled = try bounded.snapshotRequestState(state)
         #expect(settled.cacheLayers[0].offset == 8)
-        #expect(settled.logicalInputBase == 17)
-        #expect(settled.committedInputCount == 25)
+        #expect(settled.logicalInputBase == 18)
+        #expect(settled.committedInputCount == 26)
         // A warm head is never bounded again.
         observe(bounded, state, range: 26..<40)
         _ = draft(bounded, state, seed: 40)

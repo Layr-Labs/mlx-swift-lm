@@ -17,7 +17,8 @@ struct Qwen4ExpMTPContextCopyTests {
         copy.record(Self.history[...], startingAt: 0)
         #expect(copy.count == Self.history.count)
         #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
-        #expect(copy.propose(limit: 10) == Array(114 ..< 120))
+        // The copy runs on past the repeated stretch into what followed it.
+        #expect(copy.propose(limit: 10) == Array(114 ..< 120) + [7, 7, 8, 8])
         #expect(copy.propose(limit: 1).isEmpty)
         // The same state proposes the same tokens.
         #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
@@ -131,6 +132,18 @@ struct Qwen4ExpMTPContextCopyTests {
         // The tail now repeats the first stretch through 116: 117, 118, 119
         // and the first filler followed it.
         #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 4)
+    }
+
+    @Test func controlTokensDoNotSelectTheDraftVocabulary() throws {
+        let assistant = try assistant(contextCopy: true)
+        let state = assistant.makeRequestState()
+        defer { assistant.releaseRequestState(state) }
+        let typed = try #require(state as? Qwen4ExpInlineMTPAssistant.RequestState)
+        assistant.observeCommittedHostTokens(
+            [248_045, 12, 248_046, 7][...], startingAt: 0, requestState: state)
+        #expect(typed.maximumHostToken == 12)
+        assistant.observeCommittedHostTokens([70_000][...], startingAt: 4, requestState: state)
+        #expect(typed.maximumHostToken == 70_000)
     }
 
     @Test func flashNextKeepsTheHeadChain() throws {
