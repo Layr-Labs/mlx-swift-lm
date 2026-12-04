@@ -1313,7 +1313,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             a = exact.3
         } else {
             // Preserve main's fused GDN projection construction and graph.
-            (qkv, z, b, a) = projectInputs(inputs, B: B, S: S)
+            let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
+                self.projectInputs($0, B: B, S: S).qkv
+            }
+            (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
         }
 
         var convRows: [MLXArray] = []
@@ -1337,17 +1340,21 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         // Qwen4 verify window of one row: conv, q/k norm, gates, the stacked
         // recurrence (state after every position) and the gated norm in one
         // launch (`Qwen4ExpGDNFusedStep`): the values of the launches below.
-        if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1,
-            qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
-            Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
-            case .sigmoid = norm.gateActivation, conv1d.bias == nil,
-            !(inProjQKV is HadamardQuantizedLinear),
-            let fused = Qwen4ExpGDNFusedStep.apply(
+        func windowStep(_ qkv: MLXArray) -> Qwen4ExpGDNFusedStep.Output? {
+            Qwen4ExpGDNFusedStep.apply(
                 qkv: qkv, z: z, a: a, b: b, convState: convState,
                 convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
                 qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
                 normWeight: norm.weight, eps: norm.eps,
                 keyHeads: numKHeads, valueHeads: numVHeads)
+        }
+        if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1,
+            qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
+            Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
+            case .sigmoid = norm.gateActivation, conv1d.bias == nil,
+            !(inProjQKV is HadamardQuantizedLinear),
+            let fused = windowStep(
+                Qwen4ExpStageRepeat.chained("gdn.vstep", qkv) { windowStep($0)?.normed ?? $0 })
         {
             Qwen4ExpGDNStackedVerify.recordStacked()
             do {
@@ -1360,7 +1367,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 preconditionFailure(
                     "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
             }
-            return qwen4Linear(outProj, fused.normed.reshaped(B, S, -1))
+            let projectionOutInput = Qwen4ExpStageRepeat.chained(
+                "gdn.vout", fused.normed.reshaped(B, S, -1)
+            ) { self.qwen4Linear(self.outProj, $0) }
+            return qwen4Linear(outProj, projectionOutInput)
         }
 
         // Conv over the whole window in one call (same as processChunk); the
