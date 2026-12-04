@@ -48,6 +48,22 @@ package enum Qwen4ExpGDNBlockedSeq: Sendable {
     package static func blockT(for dtype: DType) -> Int {
         dtype == .float32 ? 16 : 32
     }
+
+    /// Value rows per threadgroup (`DB`): 32 (four per simdgroup) by
+    /// default. `DARKBLOOM_QWEN4_GDN_VALUE_BLOCK=8|16` spreads the rows over
+    /// four or two times as many threadgroups (one or two per simdgroup).
+    /// Every row keeps its own lanes, order and reductions, so the bits are
+    /// the same; only the parallelism changes.
+    package static let valueBlockEnvFlag = "DARKBLOOM_QWEN4_GDN_VALUE_BLOCK"
+
+    package static func resolvedValueBlock(
+        valueHeadDim: Int, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
+        guard let raw = environment[valueBlockEnvFlag].flatMap({ Int($0) }),
+            [8, 16].contains(raw), valueHeadDim % raw == 0
+        else { return valueBlock }
+        return raw
+    }
 }
 
 private let gdnBlockedHeader = """
@@ -55,10 +71,10 @@ private let gdnBlockedHeader = """
     using namespace metal;
     """
 
-private func gdnBlockedSeqSource(blockT: Int) -> String {
+private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
         constexpr int TB = \(blockT);
-        constexpr int DB = 32;
+        constexpr int DB = \(valueBlock);
         const int tid = thread_position_in_threadgroup.x;
         const int blk = threadgroup_position_in_grid.x;
         const int hv  = threadgroup_position_in_grid.y;
@@ -172,17 +188,22 @@ private final class Qwen4ExpGDNBlockedKernelManager: Sendable {
     private let lock = NSLock()
     nonisolated(unsafe) private var kernels: [Int: MLXFast.MLXFastKernel] = [:]
 
-    func kernel(blockT: Int) -> MLXFast.MLXFastKernel {
+    func kernel(blockT: Int, valueBlock: Int = 32) -> MLXFast.MLXFastKernel {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = kernels[blockT] { return existing }
+        let key = blockT * 1000 + valueBlock
+        if let existing = kernels[key] { return existing }
         let built = MLXFast.metalKernel(
-            name: "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)",
+            name: valueBlock == 32
+                ? "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)"
+                : "darkbloom_qwen4_gdn_blocked_seq_tb\(blockT)_db\(valueBlock)",
             inputNames: ["q", "k", "v", "g", "beta", "state_in", "T"],
             outputNames: ["y", "state_out"],
-            source: gdnBlockedSeqSource(blockT: blockT),
+            source: valueBlock == 32
+                ? gdnBlockedSeqSource(blockT: blockT)
+                : gdnBlockedSeqSource(blockT: blockT, valueBlock: valueBlock),
             header: gdnBlockedHeader)
-        kernels[blockT] = built
+        kernels[key] = built
         return built
     }
 }
@@ -202,8 +223,11 @@ package func gatedDeltaBlockedSeq(
     let Hv = v.dim(2)
     let Dv = v.dim(3)
     let blockT = Qwen4ExpGDNBlockedSeq.blockT(for: q.dtype)
-    let dvBlocks = Dv / Qwen4ExpGDNBlockedSeq.valueBlock
-    let outputs = Qwen4ExpGDNBlockedKernelManager.shared.kernel(blockT: blockT)(
+    let valueBlock = Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: Dv)
+    let dvBlocks = Dv / valueBlock
+    let kernel = Qwen4ExpGDNBlockedKernelManager.shared.kernel(
+        blockT: blockT, valueBlock: valueBlock)
+    let outputs = kernel(
         [q, k, v, g, beta, state, MLXArray(T)],
         template: [
             ("InT", q.dtype),

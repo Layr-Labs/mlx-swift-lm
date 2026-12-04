@@ -15,6 +15,32 @@ enum Qwen4ExpStridedQSA {
             environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
     }
 
+    /// Prefill query tiles (wider than verify) read the KV in place by
+    /// default: the paged backend's prefill mirror hands out a capacity view,
+    /// which MLX's row-contiguous packing would copy whole (the layer's
+    /// logical KV, linear in the context) for every tile. The strided
+    /// kernel loads the same values, so the output bits are the same.
+    /// Kill: DARKBLOOM_QWEN4_QSA_PREFILL_STRIDED_KV=0.
+    static let prefillEnvFlag = "DARKBLOOM_QWEN4_QSA_PREFILL_STRIDED_KV"
+
+    static func prefillEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        !["0", "false", "no", "off"].contains(
+            environment[prefillEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? "")
+    }
+
+    static func prefillEligible(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, compactLogicalKeyTokens: Int?
+    ) -> Bool {
+        compactLogicalKeyTokens == nil && queries.ndim == 4 && queries.dim(0) == 1
+            && queries.dim(2) > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
+            && Qwen4ExpNativeSparseGQA.canAttend(
+                queries: queries, keys: keys, values: values, selectedWidth: 512)
+            && Qwen4ExpNativeSparseGQA.steelEnabled()
+    }
+
     static func eligible(queries: MLXArray, keys: MLXArray, values: MLXArray,
                          compactLogicalKeyTokens: Int?) -> Bool {
         compactLogicalKeyTokens == nil && queries.ndim == 4 && queries.dim(0) == 1

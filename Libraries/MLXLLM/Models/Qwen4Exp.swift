@@ -628,6 +628,9 @@ final class Qwen4ExpGatedResidual: Module {
                 return (out[0], out[1])
             }
         }
+        if let out = projectPrefill(hyperInput, pending: nil) {
+            return (out.1, out.2)
+        }
         Qwen4ExpHyperConnectionCompile.recordCanonical()
         #if DEBUG
         testPathLock.withLock { testCanonicalCalls += 1 }
@@ -640,10 +643,11 @@ final class Qwen4ExpGatedResidual: Module {
     /// `(hidden, mixed, injection)`. The ops and dtypes are those of
     /// `applyHyperInjection` then `project`, so the outputs are bit-identical
     /// to the two calls; MLX fuses the injection into the norm's first kernel
-    /// and the host builds one call, not two. Applies only where both calls
-    /// would run compiled (`canInjectThenProject`).
+    /// and the host builds one call, not two. Applies where both calls would
+    /// run compiled, and to prefill chunks, whose norm kernel applies the
+    /// injection (`canInjectThenProject`).
     func canInjectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray) -> Bool {
-        guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(), Qwen4ExpFusions.isEnabled,
+        guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(),
             useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
             injection.dtype == .bfloat16
         else { return false }
@@ -656,7 +660,7 @@ final class Qwen4ExpGatedResidual: Module {
             // projects row by row (`projectRows`), the same bits.
             return foldedPlan(hyper) != nil
         }
-        return Qwen4ExpHyperConnectionCompile.eligible(hyper)
+        return Qwen4ExpHyperConnectionCompile.eligible(hyper) || prefillPlan(hyper) != nil
     }
 
     /// Call only where `canInjectThenProject` holds.
@@ -690,6 +694,10 @@ final class Qwen4ExpGatedResidual: Module {
                 plan, hyper: hyper, pending: (branch, injection), norm: hcNorm,
                 down: inputMixWeightDown, injection: blockInjectWeight)
         {
+            Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+            return out
+        }
+        if let out = projectPrefill(hyper, pending: (branch, injection)) {
             Qwen4ExpHyperConnectionCompile.recordFusedResidual()
             return out
         }
@@ -755,6 +763,68 @@ final class Qwen4ExpGatedResidual: Module {
         return (concatenated(mixed, axis: 0), concatenated(injections, axis: 0))
     }
 
+    /// The prefill mixer (`Qwen4ExpHCFused.prefillPlan`) for chunks wider
+    /// than the compiled trace.
+    func prefillPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.PrefillPlan? {
+        Qwen4ExpHCFused.prefillPlan(
+            hyper: hyper, norm: hcNorm, hcCount: hcCount, hiddenSize: hiddenSize)
+    }
+
+    /// `(hidden, mixed, injection)` of a prefill chunk: the norm kernel (with
+    /// the pending injection), the canonical projections and the tail
+    /// kernel; the canonical graph's bits. Nil where `prefillPlan` is.
+    func projectPrefill(
+        _ hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard let plan = prefillPlan(hyper) else { return nil }
+        let (hidden, normed) = Qwen4ExpHCFused.normalize(
+            plan, hyper: hyper, pending: pending, norm: hcNorm)
+        let projected = lowRankProjections(normed)
+        let mix = silu(projected.mix / Float(hcCount))
+        if let upBank = Qwen4ExpHCPrefillNax.bank(
+            inputMixWeightUp, tokens: hyper.dim(1), rows: hcLowrank, hidden: hiddenSize,
+            hcCount: hcCount)
+        {
+            // MLX's NAX up projection and the tail in one launch, same bits.
+            let (mixed, injection) = Qwen4ExpHCPrefillNax.upTail(
+                mix, up: upBank, normed: normed, injectRaw: projected.injectRaw,
+                hidden: hiddenSize)
+            Qwen4ExpHCFusedInvocation.recordPrefill()
+            return (hidden, mixed, injection)
+        }
+        let up = Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix)
+        let (mixed, injection) = Qwen4ExpHCFused.tail(
+            plan, up: up, normed: normed, injectRaw: projected.injectRaw)
+        return (hidden, mixed, injection)
+    }
+
+    /// The down rows and (decoder mixers) the raw inject rows of the normed
+    /// streams, as the canonical graph computes them.
+    private func lowRankProjections(_ normed: MLXArray) -> (mix: MLXArray, injectRaw: MLXArray?) {
+        // Fusion `hybrid_projection`: at the decode shape the raw `down` and
+        // `inject` banks come out of one dispatch (bit-identical to the two
+        // stock qmv calls). Slices of `combined` are views, no copy kernel.
+        if let blockInjectWeight,
+            let combined = Qwen4ExpHCHybrid.apply(
+                normed, down: inputMixWeightDown, injection: blockInjectWeight)
+        {
+            return (combined[.ellipsis, 0 ..< hcLowrank], combined[.ellipsis, hcLowrank...])
+        }
+        if let blockInjectWeight, Qwen4ExpAffineQMV.logShapes {
+            let d = inputMixWeightDown as? QuantizedLinear
+            let i = blockInjectWeight as? QuantizedLinear
+            Qwen4ExpAffineQMV.logShapeOnce(
+                "hc-hybrid-declined x=\(normed.shape) \(normed.dtype) "
+                    + "down=\(d.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense") "
+                    + "inject=\(i.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense")"
+            )
+        }
+        return (
+            Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed),
+            blockInjectWeight.map { Qwen4ExpAffineQMM.apply($0, normed) }
+        )
+    }
+
     /// `Qwen4ExpFusions.hyperInjection`'s graph, uncompiled.
     static func hyperInjectionGraph(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
         -> MLXArray
@@ -803,38 +873,15 @@ final class Qwen4ExpGatedResidual: Module {
     func projectCanonical(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
         let normed = hcNorm(hyperInput)
         let hc = Float(hcCount)
-        // Fusion `hybrid_projection`: at the decode shape the raw `down` and
-        // `inject` banks come out of one dispatch (bit-identical to the two
-        // stock qmv calls). Slices of `combined` are views, no copy kernel.
-        var mix: MLXArray
-        var injectRaw: MLXArray? = nil
-        if let blockInjectWeight,
-            let combined = Qwen4ExpHCHybrid.apply(
-                normed, down: inputMixWeightDown, injection: blockInjectWeight)
-        {
-            mix = combined[.ellipsis, 0 ..< hcLowrank]
-            injectRaw = combined[.ellipsis, hcLowrank...]
-        } else {
-            if let blockInjectWeight, Qwen4ExpAffineQMV.logShapes {
-                let d = inputMixWeightDown as? QuantizedLinear
-                let i = blockInjectWeight as? QuantizedLinear
-                Qwen4ExpAffineQMV.logShapeOnce(
-                    "hc-hybrid-declined x=\(normed.shape) \(normed.dtype) hyper=\(hyperInput.dtype) "
-                        + "down=\(d.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense") "
-                        + "inject=\(i.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense")"
-                )
-            }
-            mix = Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed)
-        }
-        mix = silu(mix / hc)
+        let projected = lowRankProjections(normed)
+        var mix = silu(projected.mix / hc)
         mix = sigmoid(Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix))
         let streamShape = Array(normed.shape.dropLast()) + [hcCount, hiddenSize]
         mix = mix.reshaped(streamShape)
         let streams = normed.reshaped(streamShape)
         let mixed = Qwen4ExpActivation.keep((mix * streams).mean(axis: -2))
         let injection: MLXArray
-        if let blockInjectWeight {
-            let raw = injectRaw ?? Qwen4ExpAffineQMM.apply(blockInjectWeight, normed)
+        if let raw = projected.injectRaw {
             injection = Qwen4ExpActivation.keep(2.0 * sigmoid(raw / hc))
         } else {
             injection = MLXArray.ones(
@@ -1053,7 +1100,7 @@ final class Qwen4ExpAttention: Module {
         let gated =
             Qwen4ExpFusions.isEnabled && output.dtype == gate.dtype
             ? Qwen35DecodeFusions.sigmoidGate(output, gate) : output * sigmoid(gate)
-        return qwen4Linear(oProj, gated)
+        return Qwen4ExpDecodeProfile.substage("qsa.out") { qwen4Linear(oProj, gated) }
     }
 
     /// Exact multirow rows that all attend densely (below the QSA budget, text
@@ -1200,10 +1247,14 @@ final class Qwen4ExpAttention: Module {
                 }
             }
         }
-        let (indexerReady, indexQueries) = updateIndexer(
-            hidden: x, cache: gatheredCache, offset: offset,
-            positionIds: positionIds, textPositions: textPositions, length: L,
-            indexProjection: indexProjection)
+        let (indexerReady, indexQueries) = Qwen4ExpDecodeProfile.substage(
+            "qsa.index",
+            {
+                updateIndexer(
+                    hidden: x, cache: gatheredCache, offset: offset,
+                    positionIds: positionIds, textPositions: textPositions, length: L,
+                    indexProjection: indexProjection)
+            }, arrays: { [$0.1].compactMap { $0 } + [queries, keys] })
         precondition(
             !batchedRow || (indexerReady && indexQueries != nil),
             "Qwen4 batched QSA is missing the row's committed index history")
@@ -1323,19 +1374,29 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA long-context text prefill cannot fall back to dense SDPA \(detail)")
             }
-            let views = gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+            // Paged rows read their history from a contiguous mirror instead of
+            // gathering it out of the pages for every chunk.
+            Qwen4ExpPrefillMirror.arm(cache, keys: keys)
+            let views = Qwen4ExpDecodeProfile.substage(
+                "qsa.kv_write",
+                { gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values) },
+                arrays: { $0.flatMap { [$0.keys, $0.values] } })
             precondition(views.count == 1, "Qwen4 gathered QSA is B1-only")
             let indexKeyNorm: (MLXArray) -> MLXArray = { self.indexer.kLayerNorm($0) }
             let applyIndexRope: (MLXArray, MLXArray) -> MLXArray = { states, positions in
                 self.applyIndexRope(states, positions: positions)
             }
             let kvLen = views[0].keys.dim(2)
-            let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
-                cache: gatheredCache,
-                compressRatio: indexer.compressRatio,
-                logicalTokens: kvLen,
-                indexKeyNorm: indexKeyNorm,
-                applyIndexRope: applyIndexRope)
+            let pooled = Qwen4ExpDecodeProfile.substage(
+                "qsa.pool",
+                {
+                    Qwen4ExpPooledIndex.reuseOrCompute(
+                        cache: gatheredCache,
+                        compressRatio: indexer.compressRatio,
+                        logicalTokens: kvLen,
+                        indexKeyNorm: indexKeyNorm,
+                        applyIndexRope: applyIndexRope)
+                }, arrays: { [$0] })
             guard
                 let indexKeys = Qwen4ExpIndexCapacity.logicalTokens(
                     gatheredCache.qwen4IndexKeys, length: kvLen),
@@ -1418,14 +1479,15 @@ final class Qwen4ExpAttention: Module {
                 "Qwen4 batched long-context attention cannot fall back to dense SDPA")
         }
         Qwen4ExpQSAInvocation.recordDense()
-        let output = cache.updateAndAttend(
-            queries: queries, keys: keys, values: values,
-            scale: scale, sinks: nil
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
-        .asType(x.dtype)
-        return output
+        return Qwen4ExpDecodeProfile.substage("qsa.dense") {
+            cache.updateAndAttend(
+                queries: queries, keys: keys, values: values,
+                scale: scale, sinks: nil
+            )
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, -1)
+            .asType(x.dtype)
+        }
     }
 
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
