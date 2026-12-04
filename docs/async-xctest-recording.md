@@ -27,8 +27,9 @@ to the earlier one and is not reported (XCTest's internal diagnostic for this
 case reads "recordIssue invoked while already handling an issue"). The test
 still fails, but the log can show only its first failures. On this package's
 test bundle, a test that failed two checks before its first `await` reported
-only those two; the three checks that failed after the engine runs were not
-printed. Fix the reported failures and run again to see the rest.
+only those two; the four that failed after the engine runs (two real checks
+and two deliberate probes) were not printed. Fix the reported failures and run
+again to see the rest.
 
 ## Rules for tests in this package
 
