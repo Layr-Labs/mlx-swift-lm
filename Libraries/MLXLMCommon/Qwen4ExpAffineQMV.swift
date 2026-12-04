@@ -492,13 +492,17 @@ public enum Qwen4ExpAffineQMV: Sendable {
         gate: MLXArray,
         rows: Int,
         topK: Int,
+        maxRows: Int = 7,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
         if dead { return nil }
-        guard let kernel = moeTailKernel, (1 ... 7).contains(rows), topK == 8 else { return nil }
+        // Each row is its own grid slice; `maxRows` 8 serves exact multirow
+        // decode rows (`Qwen4ExpMoEDecodeFolds.multirowRows`).
+        guard let kernel = moeTailKernel, (1 ... min(maxRows, 8)).contains(rows), topK == 8
+        else { return nil }
         let compute = MLX.DType.bfloat16
         guard sharedX.dtype == compute, routedX.dtype == compute, scores.dtype == compute,
             gate.dtype == compute, indices.dtype == .uint32,

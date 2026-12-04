@@ -37,6 +37,23 @@ enum Qwen4ExpMoEDecodeFolds {
     /// (`col_reduce_small` over the 8 slots) at every such width
     /// (`testQwen4CombineMatchesWeightedSumAtVerifyWidths`).
     static let maxRows = 7
+    /// Exact multirow decode (`[B, 1, H]`, one token per request): every
+    /// fold launch runs each row on its own grid slice with the one-row
+    /// arithmetic, so eight rows keep each row's one-row bits (the sort
+    /// threshold that bounds `maxRows` is a one-request window's).
+    /// `DARKBLOOM_QWEN4_MULTIROW_MOE_FOLDS=0` keeps `maxRows`.
+    static let multirowRows = 8
+    static let multirowFolds: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_MOE_FOLDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Rows the folds serve for this call: `multirowRows` for exact multirow
+    /// decode rows, `maxRows` otherwise.
+    static func rowLimit(multirow: Bool) -> Int {
+        multirow && multirowFolds ? multirowRows : maxRows
+    }
 
     /// Per-fold diagnostic switches under the main one:
     /// `DARKBLOOM_QWEN4_MOE_FOLD_FRONT=0`, `DARKBLOOM_QWEN4_MOE_FOLD_COMBINE=0`.
@@ -90,14 +107,15 @@ enum Qwen4ExpMoEDecodeFolds {
     /// Nil where any part is not covered.
     static func routedBlock(
         _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
-        sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int]
+        sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int], multirow: Bool = false
     ) -> MLXArray? {
         guard isEnabled, frontEnabled, routedOverride ?? routedEnabled,
             routerFoldOverride ?? routerFoldEnabled, tailEnabled, combineEnabled,
             x.ndim >= 2, routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256
         else { return nil }
         let rows = x.size / x.dim(-1)
-        guard (1 ... maxRows).contains(rows), routerLogits.size == rows * 256,
+        let limit = rowLimit(multirow: multirow)
+        guard (1 ... limit).contains(rows), routerLogits.size == rows * 256,
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
             let shared = qmvPacking(sharedDown, rows: rows),
@@ -117,13 +135,13 @@ enum Qwen4ExpMoEDecodeFolds {
             Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: $0, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
-                gate: front.gateLogit, rows: rows, topK: 8) ?? $0
+                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit) ?? $0
         }
         guard
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: tailInput, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
-                gate: front.gateLogit, rows: rows, topK: 8)
+                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit)
         else { return nil }
         return y.reshaped(outputShape)
     }

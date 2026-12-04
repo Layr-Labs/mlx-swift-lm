@@ -1220,18 +1220,32 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 normWeight: norm.weight, eps: norm.eps,
                 keyHeads: numKHeads, valueHeads: numVHeads)
         }
-        if qkNormalization == .qwen4L2, B == 1, S == 1, Qwen4ExpFusions.isEnabled,
+        // Exact multirow decode rows take the same launch: one threadgroup per
+        // (row, value head), each row with its own state and the one-row
+        // arithmetic (`Qwen4GDNRowBatch.fusedStep`).
+        if qkNormalization == .qwen4L2, S == 1, B == 1 || Qwen4GDNRowBatch.fusedStep,
+            Qwen4ExpFusions.isEnabled,
             case .sigmoid = norm.gateActivation, conv1d.bias == nil,
             !(inProjQKV is HadamardQuantizedLinear),
             let fused = fusedStep(
                 Qwen4ExpStageRepeat.chained("gdn.step", qkv) { fusedStep($0)?.normed ?? $0 })
         {
-            qwen4RowBatch.clear()
-            let rows = [
-                CBv2RecurrentLayerState(
-                    conv: fused.convStack.reshaped(B, convKernelSize - 1, convDim),
-                    ssm: fused.stateStack.reshaped(B, numVHeads, headVDim, headKDim))
-            ]
+            let conv = fused.convStack.reshaped(B, convKernelSize - 1, convDim)
+            let ssm = fused.stateStack.reshaped(B, numVHeads, headVDim, headKDim)
+            let rows: [CBv2RecurrentLayerState]
+            if B == 1 {
+                qwen4RowBatch.clear()
+                rows = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
+            } else {
+                rows = (0 ..< B).map { row in
+                    CBv2RecurrentLayerState(conv: conv[row ..< row + 1], ssm: ssm[row ..< row + 1])
+                }
+                if Qwen4GDNRowBatch.enabled {
+                    qwen4RowBatch.record(conv: conv, ssm: ssm, rows: rows)
+                } else {
+                    qwen4RowBatch.clear()
+                }
+            }
             let projectionInput = Qwen4ExpStageRepeat.chained(
                 "gdn.out", fused.normed.reshaped(B, S, -1)
             ) { self.qwen4Linear(self.outProj, $0) }
@@ -2050,11 +2064,12 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
-            x.dim(0) * x.dim(1) <= Qwen4ExpMoEDecodeFolds.maxRows,
+            x.dim(0) * x.dim(1)
+                <= Qwen4ExpMoEDecodeFolds.rowLimit(multirow: qwen4BatchedDecode),
             let block = Qwen4ExpMoEDecodeFolds.routedBlock(
                 x, routerLogits: gates, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
                 sharedGate: sharedExpertGate, sharedDown: sharedExpert.downProj,
-                switchMLP: switchMLP, outputShape: x.shape)
+                switchMLP: switchMLP, outputShape: x.shape, multirow: qwen4BatchedDecode)
         {
             return block
         }
@@ -3718,6 +3733,19 @@ final class Qwen4GDNRowBatch {
     }()
     @TaskLocal static var enabledOverride: Bool?
     static var enabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// Exact multirow decode rows take the fused one-token GDN step
+    /// (`Qwen4ExpGDNFusedStep`, one threadgroup per row and value head with
+    /// the one-row arithmetic) instead of the separate conv, norm, gate,
+    /// recurrence and gated-norm launches. `DARKBLOOM_QWEN4_MULTIROW_GDN_STEP=0`
+    /// keeps the separate launches for several rows.
+    static let fusedStepByEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MULTIROW_GDN_STEP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var fusedStepOverride: Bool?
+    static var fusedStep: Bool { fusedStepOverride ?? fusedStepByEnvironment }
 
     private var conv: MLXArray?
     private var ssm: MLXArray?

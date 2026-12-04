@@ -160,6 +160,17 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Exact multirow decode rows take the one-request QSA folds: the q, k,
+    /// v and indexer projections in one launch and the q/k norms with each
+    /// row's rotary in one launch (`Qwen4ExpQSAProjectionFold`,
+    /// `Qwen4ExpQSAQKKernel`), every row a token row with its one-row bits.
+    /// `DARKBLOOM_QWEN4_MULTIROW_QSA_FOLDS=0` keeps the separate launches.
+    static let qsaFolds: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_QSA_FOLDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     static let denseRows: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

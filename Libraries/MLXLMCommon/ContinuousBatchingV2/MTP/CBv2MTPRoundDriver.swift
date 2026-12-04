@@ -1022,7 +1022,8 @@ final class CBv2MTPRoundDriver {
         fixedTokenRows: Int,
         offeredDepth: Int,
         verificationLimit: Int,
-        decodeRowBucket: Int
+        decodeRowBucket: Int,
+        advancesProbe: Bool = true
     ) -> Int {
         guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else {
             return min(max(offeredDepth, 0), config.maxDraftTokens)
@@ -1030,6 +1031,9 @@ final class CBv2MTPRoundDriver {
         let cost =
             rawCostEstimators[decodeRowBucket]
             ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
+        if chainedProbe(decodeRowBucket: decodeRowBucket, cost: cost, advances: advancesProbe) {
+            return 0
+        }
         let cappedOffer = min(offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
         if cost.needsSteadyStateProbe(depth: 1) {
             return rows.map {
@@ -1408,7 +1412,58 @@ final class CBv2MTPRoundDriver {
             ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
         estimator.observeChainedBaseline(nanos: Double(elapsed))
         rawCostEstimators[bucket] = estimator
+        plansSinceChainedSample[bucket] = 0
     }
+
+    /// `DARKBLOOM_CBV2_MTP_CHAINED_PROBE=0/false/no/off` turns the cohort
+    /// chained-plain probes off. Read once.
+    static let envChainedProbe: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_CHAINED_PROBE"]
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw.lowercased())
+    }()
+    /// Plans a cohort bucket goes without a chained-plain sample before it
+    /// probes again: sooner while the estimate is not yet established.
+    static let chainedProbeInterval = 64
+    static let chainedProbeColdInterval = 16
+    /// Depth-zero plans per probe: the first chained step only anchors the
+    /// commit clock, the following ones each give an interval.
+    static let chainedProbeSteps = 5
+    private var chainedProbeRemaining: [Int: Int] = [:]
+    private var plansSinceChainedSample: [Int: Int] = [:]
+
+    /// Whether this cohort plan runs at depth zero to measure the chained
+    /// plain step (`pricesCohortPlainStepsAsChained`): its cadence is only
+    /// seen during depth-zero stretches, so a bucket whose estimate is missing
+    /// or stale runs a short stretch (`chainedProbeSteps`) every
+    /// `chainedProbeColdInterval` / `chainedProbeInterval` plans. Tokens are
+    /// the target's at any depth. `advances` is false for a preview of the
+    /// same plan (no state changes, the same answer).
+    private func chainedProbe(
+        decodeRowBucket bucket: Int, cost: CBv2MTPRawCostEstimator, advances: Bool
+    ) -> Bool {
+        guard pricesCohortPlainStepsAsChained, Self.envChainedProbe, bucket > 1 else {
+            return false
+        }
+        if let remaining = chainedProbeRemaining[bucket], remaining > 0 {
+            if advances { chainedProbeRemaining[bucket] = remaining - 1 }
+            return true
+        }
+        let age = (plansSinceChainedSample[bucket] ?? 0) + 1
+        let interval =
+            cost.chainedBaselineSamples < CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples
+            ? Self.chainedProbeColdInterval : Self.chainedProbeInterval
+        let starts = age >= interval
+        if advances {
+            plansSinceChainedSample[bucket] = starts ? 0 : age
+            if starts { chainedProbeRemaining[bucket] = Self.chainedProbeSteps - 1 }
+            if starts { chainedProbes &+= 1 }
+        }
+        return starts
+    }
+
+    /// Cohort chained-plain probes started (tests and diagnostics).
+    private(set) var chainedProbes = 0
 
     func chainedBaselineSamplesForTesting(decodeRowBucket: Int) -> Int {
         rawCostEstimators[decodeRowBucket]?.chainedBaselineSamples ?? 0

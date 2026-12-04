@@ -1039,8 +1039,14 @@ final class Qwen4ExpAttention: Module {
                 kWeight: kNorm.weight, eps: qNorm.eps, offsets: cache.positionOffsets,
                 rotaryDim: ropeDims, base: ropeBase)?.queries ?? split[0]
         }
+        // Exact multirow rows take the same one-request folds: every row is a
+        // token row of the fold and of the q/k kernel, with its own offset
+        // (`Qwen4ExpMultirow.qsaFolds`).
+        let rowFolds =
+            B > 1 && Qwen4ExpMultirow.qsaFolds
+            && maximumBatchRows == Qwen4ExpMultirow.maximumRows && L == 1
         let folded =
-            B == 1
+            B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(
                 projectionInput, [qProj, kProj, vProj, indexer.indexQKProj])
             : nil
@@ -1053,7 +1059,7 @@ final class Qwen4ExpAttention: Module {
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
         let prepared =
-            B == 1 && positionIds == nil && qsaType == x.dtype && rope is RoPE
+            (B == 1 || rowFolds) && positionIds == nil && qsaType == x.dtype && rope is RoPE
             ? Qwen4ExpQSAQKKernel.apply(
                 q: qSplit[0], k: keyProjection, qWeight: qNorm.weight, kWeight: kNorm.weight,
                 eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
@@ -1080,14 +1086,15 @@ final class Qwen4ExpAttention: Module {
             }
             let scope = rowProvider.qwen4BeginBatchScope()
             precondition(scope.caches.count == B, "Qwen4 QSA batch/cache row mismatch")
-            let indexProjection = qwen4Linear(indexer.indexQKProj, x).reshaped(
+            let indexProjection = (folded?[3] ?? qwen4Linear(indexer.indexQKProj, x)).reshaped(
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
             var bankAttended = false
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
-                positionIds: positionIds, indexProjection: indexProjection)
+                positionIds: positionIds, indexProjection: indexProjection,
+                roped: prepared != nil)
             {
                 rows = dense.rows
                 bankAttended = dense.bankAttended
@@ -1100,7 +1107,8 @@ final class Qwen4ExpAttention: Module {
                         cache: scope.caches[row],
                         positionIds: Qwen4ExpBatchedQSA.positions(
                             positionIds, row: row, batch: B, length: L),
-                        indexProjection: indexProjection[slice], batchedRow: true))
+                        indexProjection: indexProjection[slice], batchedRow: true,
+                        roped: prepared != nil))
             }
             }
             if bankAttended ? scope.finishAfterBankAttention(length: L) : scope.finish(length: L) {
@@ -1128,7 +1136,7 @@ final class Qwen4ExpAttention: Module {
     private func attendRowsDense(
         _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
         bank: any CBv2AttendingLayerCache, scope: CBv2Qwen4BatchScope,
-        positionIds: MLXArray?, indexProjection: MLXArray
+        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool = false
     ) -> (rows: [MLXArray], bankAttended: Bool)? {
         guard maximumBatchRows == Qwen4ExpMultirow.maximumRows, Qwen4ExpMultirow.denseRows else {
             return nil
@@ -1152,8 +1160,9 @@ final class Qwen4ExpAttention: Module {
             offsets.append(offset)
         }
         let rowOffsets = bank.positionOffsets + 0
-        let rotatedQueries = rope(queries, offset: rowOffsets)
-        let rotatedKeys = rope(keys, offset: rowOffsets)
+        // `roped`: the q/k kernel already applied each row's rotary.
+        let rotatedQueries = roped ? queries : rope(queries, offset: rowOffsets)
+        let rotatedKeys = roped ? keys : rope(keys, offset: rowOffsets)
         var ramps: [Int32] = []
         ramps.reserveCapacity(B * L)
         for offset in offsets {
