@@ -442,12 +442,17 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInputPermanentlyIneligible = true
             return nil
         }
-        let prefixes = ["in_proj_qkv.", "in_proj_z.", "in_proj_b.", "in_proj_a."]
-        guard
-            !trainableParameters().flattened().contains(where: { key, _ in
-                prefixes.contains(where: key.hasPrefix)
-            })
-        else { return nil }
+        // No trainable parameter under the four projections: each one's
+        // arrays (`weight`, `scales`, `biases`; the guards above exclude
+        // `bias` and a global scale) are in its own `noGrad` set, which is
+        // what `trainableParameters()` filters on. Checked on every forward
+        // without walking and flattening the layer's parameter tree.
+        func frozen(_ projection: QuantizedLinear) -> Bool {
+            let keys = projection.noGrad()
+            return keys.contains("weight") && keys.contains("scales")
+                && (projection.biases == nil || keys.contains("biases"))
+        }
+        guard frozen(qkv), frozen(z), frozen(b), frozen(a) else { return nil }
         return (qkv, z, b, a)
     }
 
