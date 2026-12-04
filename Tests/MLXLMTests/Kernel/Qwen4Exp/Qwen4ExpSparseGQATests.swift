@@ -1,0 +1,265 @@
+import Foundation
+import MLX
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+extension KernelTests {
+
+    /// Tests of the native sparse-GQA attention kernels at both Qwen4
+    /// geometries: Flash-Next 24 query heads (GQA 12) and A3B 16 query heads
+    /// (GQA 8), each over 2 KV heads of dimension 256 with 512 selected
+    /// 4-token blocks.
+    ///
+    /// The Steel kernel stages one KV head's query group as rows of a
+    /// 16-row tile, and each row's scores, softmax and output depend only on
+    /// that row. So the GQA 8 kernel must reproduce, bit for bit, the GQA 12
+    /// kernel's rows for the same eight queries. The scalar, parallel,
+    /// strided and compact variants are checked the same way, and the
+    /// result against a float32 masked reference.
+    ///
+    /// The dispatch counters are process-wide, so run this suite alone.
+    @Suite(.serialized)
+    struct Qwen4ExpSparseGQATests {
+        typealias Support = Qwen4ExpKernelSupport
+
+        /// Flash-Next keeps its kernel names and its exact source text. The
+        /// checksums are those of the sources before GQA became a parameter.
+        @Test func flashNextKernelSourcesAreUnchanged() {
+            #expect(
+                qwen4SparseGQASteelKernelName(preserveKVStrides: false, gqa: 12)
+                    == "darkbloom_qwen4_qsa_sparse_gqa_s64")
+            #expect(
+                qwen4SparseGQASteelKernelName(preserveKVStrides: true, gqa: 12)
+                    == "darkbloom_qwen4_qsa_sparse_gqa_s64_strided")
+            #expect(
+                qwen4SparseGQASteelKernelName(preserveKVStrides: false, gqa: 8)
+                    == "darkbloom_qwen4_qsa_sparse_gqa_s64_gqa8")
+            let steel = qwen4SparseGQASteelSource(gqa: 12)
+            #expect(steel.utf8.count == 10727)
+            #expect(Support.fnv1a64(steel) == 0x0E1B_19DF_D6A1_9164)
+            #expect(qwen4SparseGQASteelSource(gqa: 8).contains("constexpr int GQA = 8;"))
+
+            let scalarHeader = qwen4SparseGQAScalarHeader(gqa: 12)
+            let scalarSource = qwen4SparseGQAScalarSource(gqa: 12)
+            #expect(scalarHeader.utf8.count == 6215)
+            #expect(Support.fnv1a64(scalarHeader) == 0x4868_DF4B_621E_FB39)
+            #expect(scalarSource.utf8.count == 3342)
+            #expect(Support.fnv1a64(scalarSource) == 0x7814_3B6D_5086_13A3)
+            #expect(qwen4SparseGQAScalarSource(gqa: 8).contains("float acc[8][8];"))
+
+            let scores = Qwen4ExpParallelQSA.scoresSource(gqa: 12)
+            let values = Qwen4ExpParallelQSA.valuesSource(gqa: 12)
+            #expect(scores.utf8.count == 7406)
+            #expect(Support.fnv1a64(scores) == 0x4811_C636_0D15_C784)
+            #expect(values.utf8.count == 8013)
+            #expect(Support.fnv1a64(values) == 0xA9F1_3CDB_D9E5_3B9E)
+        }
+
+        @Test func geometryAcceptsBothQueryHeadCounts() {
+            for heads in [16, 24] {
+                #expect(
+                    Qwen4ExpNativeSparseGQA.matchesGeometry(
+                        queryHeads: heads, kvHeads: 2, headDim: 256, selectedWidth: 512))
+            }
+            for heads in [8, 12, 32, 48] {
+                #expect(
+                    !Qwen4ExpNativeSparseGQA.matchesGeometry(
+                        queryHeads: heads, kvHeads: 2, headDim: 256, selectedWidth: 512))
+            }
+            let queries = MLXArray.zeros([1, 16, 1, 256], dtype: .bfloat16)
+            let keys = MLXArray.zeros([1, 2, 8, 256], dtype: .bfloat16)
+            #expect(
+                Qwen4ExpNativeSparseGQA.canAttend(
+                    queries: queries, keys: keys, values: keys, selectedWidth: 512))
+        }
+
+        struct Window {
+            let queries16: MLXArray
+            /// The same queries as 24 heads: heads 0..<8 of each 12-head
+            /// group are the 16-head queries, heads 8..<12 are filler.
+            let queries24: MLXArray
+            let keys: MLXArray
+            let values: MLXArray
+            let blocks: MLXArray
+            let offset: Int
+        }
+
+        static func window(width: Int, keyTokens: Int, dtype: DType, seed: UInt64) -> Window {
+            let q16 = MLXRandom.normal([1, 2, 8, width, 256], key: MLXRandom.key(seed))
+                .asType(dtype)
+            let filler = MLXRandom.normal([1, 2, 4, width, 256], key: MLXRandom.key(seed + 1))
+                .asType(dtype)
+            let queries16 = q16.reshaped([1, 16, width, 256])
+            let queries24 = concatenated([q16, filler], axis: 2).reshaped([1, 24, width, 256])
+            let keys = MLXRandom.normal([1, 2, keyTokens, 256], key: MLXRandom.key(seed + 2))
+                .asType(dtype)
+            let values = MLXRandom.normal([1, 2, keyTokens, 256], key: MLXRandom.key(seed + 3))
+                .asType(dtype)
+            let offset = keyTokens - width
+            // Distinct ascending blocks in every slot the query may read.
+            let selected = (0 ..< width).flatMap { column -> [Int32] in
+                let complete = (offset + column + 1) / 4
+                return (0 ..< 512).map {
+                    Int32(complete >= 512 ? $0 * complete / 512 : Swift.min($0, complete - 1))
+                }
+            }
+            let blocks = MLXArray(selected, [1, width, 512])
+            eval(queries16, queries24, keys, values, blocks)
+            return Window(
+                queries16: queries16, queries24: queries24, keys: keys, values: values,
+                blocks: blocks, offset: offset)
+        }
+
+        /// Heads `kv * 12 + h` of a 24-head output for `h < 8`, as 16 heads.
+        /// Outputs are `[1, qL, H, 256]`.
+        static func sharedRows(_ output24: MLXArray) -> MLXArray {
+            let width = output24.dim(1)
+            return output24.reshaped([1, width, 2, 12, 256])[0..., 0..., 0..., 0 ..< 8, 0...]
+                .reshaped([1, width, 16, 256])
+        }
+
+        /// Float32 reference: each query attends its selected blocks' four
+        /// tokens plus the causal tail after its last complete block.
+        static func reference(_ w: Window) -> MLXArray {
+            let width = w.queries16.dim(2)
+            let keyTokens = w.keys.dim(2)
+            let blocks = w.blocks.asArray(Int32.self)
+            var mask = [Float](repeating: -Float.infinity, count: width * keyTokens)
+            for column in 0 ..< width {
+                let position = w.offset + column
+                let complete = (position + 1) / 4
+                for slot in 0 ..< Swift.min(complete, 512) {
+                    let block = Int(blocks[column * 512 + slot])
+                    for t in 0 ..< 4 where block * 4 + t <= position {
+                        mask[column * keyTokens + block * 4 + t] = 0
+                    }
+                }
+                for t in 0 ..< 3 where complete * 4 + t <= position {
+                    mask[column * keyTokens + complete * 4 + t] = 0
+                }
+            }
+            let q = w.queries16.asType(.float32).reshaped([1, 2, 8, width, 256])
+            let k = w.keys.asType(.float32).reshaped([1, 2, 1, keyTokens, 256])
+            let v = w.values.asType(.float32).reshaped([1, 2, 1, keyTokens, 256])
+            let scores =
+                matmul(q, k.swappedAxes(-1, -2)) / 16
+                + MLXArray(mask, [1, 1, 1, width, keyTokens])
+            let output = matmul(softmax(scores, axis: -1), v)
+            return output.reshaped([1, 16, width, 256]).transposed(0, 2, 1, 3)
+        }
+
+        static func attend(
+            _ queries: MLXArray, _ w: Window, keys: MLXArray? = nil, values: MLXArray? = nil,
+            preserveKVStrides: Bool = false, parallelFullKV: Bool = false,
+            compactLogicalKeyTokens: Int? = nil
+        ) throws -> MLXArray {
+            let output = try #require(
+                Qwen4ExpNativeSparseGQA.attend(
+                    queries: queries, keys: keys ?? w.keys, values: values ?? w.values,
+                    selectedBlocks: w.blocks, qOffset: w.offset,
+                    compactLogicalKeyTokens: compactLogicalKeyTokens,
+                    preserveKVStrides: preserveKVStrides, parallelScores: parallelFullKV,
+                    parallelFullKV: parallelFullKV))
+            eval(output)
+            return output
+        }
+
+        /// The default Steel kernel at GQA 8 equals the GQA 12 kernel on the
+        /// shared rows and the float32 reference within bfloat16 rounding.
+        @Test(arguments: [DType.bfloat16, .float16])
+        func steelGQA8MatchesTheGQA12KernelRows(_ dtype: DType) throws {
+            for (width, keyTokens) in [(1, 2053), (6, 2053), (3, 4103), (64, 2101)] {
+                let w = Self.window(
+                    width: width, keyTokens: keyTokens, dtype: dtype,
+                    seed: UInt64(9100 + width + keyTokens))
+                let gqa8 = try Self.attend(w.queries16, w)
+                let gqa12 = try Self.attend(w.queries24, w)
+                #expect(gqa8.shape == [1, width, 16, 256])
+                #expect(gqa12.shape == [1, width, 24, 256])
+                #expect(
+                    Support.bitPatterns(gqa8) == Support.bitPatterns(Self.sharedRows(gqa12)),
+                    "\(dtype) S=\(width) keys=\(keyTokens)")
+                let expected = Self.reference(w)
+                #expect(
+                    Support.isClose(gqa8, expected, atol: 2e-2, rtol: 2e-2),
+                    "\(dtype) S=\(width) reference \(Support.maxAbsDifference(gqa8, expected))")
+            }
+        }
+
+        /// Parallel full-KV scores (the decode and verify default), the
+        /// strided capacity view and the compact selected-row bank keep the
+        /// ordered Steel bits at GQA 8, as they do at GQA 12.
+        @Test func decodeAndVerifyVariantsKeepTheSteelBitsAtGQA8() throws {
+            for width in [1, 2, 6] {
+                let keyTokens = 4103
+                let w = Self.window(
+                    width: width, keyTokens: keyTokens, dtype: .bfloat16,
+                    seed: UInt64(9200 + width))
+                let steel = try Self.attend(w.queries16, w)
+                let steelBits = Support.bitPatterns(steel)
+
+                let priorParallel = Qwen4ExpParallelQSAInvocation.snapshot()
+                let parallel8 = try Self.attend(w.queries16, w, parallelFullKV: true)
+                let parallel12 = try Self.attend(w.queries24, w, parallelFullKV: true)
+                #expect(Qwen4ExpParallelQSAInvocation.snapshot() - priorParallel == 2)
+                #expect(Support.bitPatterns(parallel8) == steelBits, "parallel S=\(width)")
+                #expect(
+                    Support.bitPatterns(parallel8)
+                        == Support.bitPatterns(Self.sharedRows(parallel12)),
+                    "parallel GQA 12 rows S=\(width)")
+
+                // A capacity view: 16 spare rows past the logical keys.
+                let spareKeys = concatenated(
+                    [w.keys, MLXArray.zeros([1, 2, 16, 256], dtype: .bfloat16)], axis: 2)
+                let spareValues = concatenated(
+                    [w.values, MLXArray.zeros([1, 2, 16, 256], dtype: .bfloat16)], axis: 2)
+                eval(spareKeys, spareValues)
+                let strided = try Self.attend(
+                    w.queries16, w, keys: spareKeys[0..., 0..., 0 ..< keyTokens, 0...],
+                    values: spareValues[0..., 0..., 0 ..< keyTokens, 0...],
+                    preserveKVStrides: true)
+                #expect(Support.bitPatterns(strided) == steelBits, "strided S=\(width)")
+
+                // The compact bank holds each query's 2051 selected rows.
+                let rows = Qwen4ExpCompactQSA.tokenIndices(
+                    selected: w.blocks, offset: w.offset, keyTokens: keyTokens)
+                let valid = (rows .>= 0).reshaped([1, 1, -1, 1])
+                let safe = maximum(rows, MLXArray(Int32(0)))
+                let compactKeys = MLX.where(valid, w.keys[0..., 0..., safe, 0...], MLXArray(0))
+                    .asType(.bfloat16)
+                let compactValues = MLX.where(
+                    valid, w.values[0..., 0..., safe, 0...], MLXArray(0)
+                ).asType(.bfloat16)
+                eval(compactKeys, compactValues)
+                let compact = try Self.attend(
+                    w.queries16, w, keys: compactKeys, values: compactValues,
+                    compactLogicalKeyTokens: keyTokens)
+                #expect(Support.bitPatterns(compact) == steelBits, "compact S=\(width)")
+            }
+        }
+
+        /// With Steel switched off the scalar c8s kernel runs. Its GQA 8
+        /// instance equals the GQA 12 instance on the shared rows.
+        @Test func scalarGQA8MatchesTheGQA12KernelRows() throws {
+            try Support.withEnvironment([Qwen4ExpNativeSparseGQA.steelEnvFlag: "0"]) {
+                #expect(!Qwen4ExpNativeSparseGQA.steelEnabled())
+                for width in [1, 5] {
+                    let w = Self.window(
+                        width: width, keyTokens: 2061, dtype: .bfloat16,
+                        seed: UInt64(9300 + width))
+                    let gqa8 = try Self.attend(w.queries16, w)
+                    let gqa12 = try Self.attend(w.queries24, w)
+                    #expect(
+                        Support.bitPatterns(gqa8) == Support.bitPatterns(Self.sharedRows(gqa12)),
+                        "scalar S=\(width)")
+                    let expected = Self.reference(w)
+                    #expect(
+                        Support.isClose(gqa8, expected, atol: 2e-2, rtol: 2e-2),
+                        "scalar S=\(width) reference \(Support.maxAbsDifference(gqa8, expected))")
+                }
+            }
+        }
+    }
+}

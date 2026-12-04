@@ -98,9 +98,16 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertTrue(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 24, kvHeads: 2, headDim: 256, selectedWidth: 512))
-        XCTAssertFalse(
+        // A3B: 16 query heads over 2 KV heads (GQA 8).
+        XCTAssertTrue(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 16, kvHeads: 2, headDim: 256, selectedWidth: 512))
+        XCTAssertFalse(
+            Qwen4ExpNativeSparseGQA.matchesGeometry(
+                queryHeads: 32, kvHeads: 2, headDim: 256, selectedWidth: 512))
+        XCTAssertFalse(
+            Qwen4ExpNativeSparseGQA.matchesGeometry(
+                queryHeads: 16, kvHeads: 1, headDim: 256, selectedWidth: 512))
         XCTAssertFalse(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 24, kvHeads: 2, headDim: 128, selectedWidth: 512))

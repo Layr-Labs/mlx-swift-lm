@@ -4,7 +4,9 @@
 // `MLXFast.metalKernel`. Steel headers cannot be `#include`d from JIT, so
 // this copies the 8×8 MMA fragment / tile helpers Fusion uses and the
 // sparse-GQA body (uint4 T staging, float accumulate, exp2 softmax).
-// BK/DC are kernel template ints. Lab 128/32:
+// GQA is 12 (Flash-Next, 24q/2kv) or 8 (A3B, 16q/2kv), both in one
+// 16-row tile as oMLX #5921 instantiates them. BK/DC are kernel template
+// ints. Lab 128/32:
 // `DARKBLOOM_QWEN4_QSA_STEEL_BK128=1`. Kill with
 // `DARKBLOOM_QWEN4_QSA_STEEL=0` to keep scalar c8s.
 //
@@ -60,249 +62,260 @@ extension Qwen4ExpNativeSparseGQA {
 
 /// Minimal Steel 8×8 MMA (Fusion `steel/attn/mma.h` subset).
 let qwen4SparseGQASteelHeader = """
-    #include <metal_stdlib>
-    #include <metal_simdgroup>
-    #include <metal_simdgroup_matrix>
-    using namespace metal;
+        #include <metal_stdlib>
+        #include <metal_simdgroup>
+        #include <metal_simdgroup_matrix>
+        using namespace metal;
 
-    #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
-    #define STEEL_CONST static constant constexpr const
+        #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
+        #define STEEL_CONST static constant constexpr const
 
-    struct QsaMaxOp {
-        template <typename U>
-        METAL_FUNC static U apply(U x, U y) { return metal::max(x, y); }
-    };
-    struct QsaSumOp {
-        template <typename U>
-        METAL_FUNC static U apply(U x, U y) { return x + y; }
-    };
-    struct QsaMulOp {
-        template <typename U>
-        METAL_FUNC static U apply(U x, U y) { return x * y; }
-    };
-    struct QsaExpSubOp {
-        template <typename U>
-        METAL_FUNC static U apply(U x, U y) { return metal::fast::exp2(x - y); }
-    };
-    struct QsaDivOp {
-        template <typename U>
-        METAL_FUNC static U apply(U x, U y) { return x / y; }
-    };
+        struct QsaMaxOp {
+            template <typename U>
+            METAL_FUNC static U apply(U x, U y) { return metal::max(x, y); }
+        };
+        struct QsaSumOp {
+            template <typename U>
+            METAL_FUNC static U apply(U x, U y) { return x + y; }
+        };
+        struct QsaMulOp {
+            template <typename U>
+            METAL_FUNC static U apply(U x, U y) { return x * y; }
+        };
+        struct QsaExpSubOp {
+            template <typename U>
+            METAL_FUNC static U apply(U x, U y) { return metal::fast::exp2(x - y); }
+        };
+        struct QsaDivOp {
+            template <typename U>
+            METAL_FUNC static U apply(U x, U y) { return x / y; }
+        };
 
-    template <typename Acc>
-    struct QsaBaseMMAFrag {
-        STEEL_CONST int kFragRows = 8;
-        STEEL_CONST int kFragCols = 8;
-        STEEL_CONST int kElemsPerFrag = 2;
-        STEEL_CONST int kElemRows = 1;
-        STEEL_CONST int kElemCols = 2;
-        typedef metal::simdgroup_matrix<Acc, 8, 8> mat_type;
-        typedef metal::vec<Acc, 2> frag_type;
+        template <typename Acc>
+        struct QsaBaseMMAFrag {
+            STEEL_CONST int kFragRows = 8;
+            STEEL_CONST int kFragCols = 8;
+            STEEL_CONST int kElemsPerFrag = 2;
+            STEEL_CONST int kElemRows = 1;
+            STEEL_CONST int kElemCols = 2;
+            typedef metal::simdgroup_matrix<Acc, 8, 8> mat_type;
+            typedef metal::vec<Acc, 2> frag_type;
 
-        METAL_FUNC static short2 get_coord(ushort simd_lane_id) {
-            const short qid = simd_lane_id / 4;
-            const short fm = (qid & 4) + ((simd_lane_id / 2) % 4);
-            const short fn = (qid & 2) * 2 + (simd_lane_id % 2) * 2;
-            return short2{fn, fm};
-        }
+            METAL_FUNC static short2 get_coord(ushort simd_lane_id) {
+                const short qid = simd_lane_id / 4;
+                const short fm = (qid & 4) + ((simd_lane_id / 2) % 4);
+                const short fn = (qid & 2) * 2 + (simd_lane_id % 2) * 2;
+                return short2{fn, fm};
+            }
 
-        template <typename SrcPtrType>
-        METAL_FUNC static void load(
-            thread frag_type& dst, SrcPtrType src, int str_x, int str_y
-        ) {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kElemRows; i++) {
+            template <typename SrcPtrType>
+            METAL_FUNC static void load(
+                thread frag_type& dst, SrcPtrType src, int str_x, int str_y
+            ) {
                 STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < kElemCols; j++) {
-                    dst[i * kElemCols + j] =
-                        static_cast<Acc>(src[i * str_x + j * str_y]);
+                for (short i = 0; i < kElemRows; i++) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < kElemCols; j++) {
+                        dst[i * kElemCols + j] =
+                            static_cast<Acc>(src[i * str_x + j * str_y]);
+                    }
                 }
             }
-        }
 
-        template <typename U>
-        METAL_FUNC static void store_safe(
-            const thread frag_type& src,
-            device U* dst,
-            int str_x,
-            int str_y,
-            short lim_x,
-            short lim_y,
-            int off_x,
-            int off_y
+            template <typename U>
+            METAL_FUNC static void store_safe(
+                const thread frag_type& src,
+                device U* dst,
+                int str_x,
+                int str_y,
+                short lim_x,
+                short lim_y,
+                int off_x,
+                int off_y
+            ) {
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < kElemRows; i++) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < kElemCols; j++) {
+                        if ((off_x + i) < lim_x && (off_y + j) < lim_y) {
+                            dst[(off_x + i) * str_x + (off_y + j) * str_y] =
+                                static_cast<U>(src[i * kElemCols + j]);
+                        }
+                    }
+                }
+            }
+
+            METAL_FUNC static void mma(
+                thread frag_type& D,
+                thread frag_type& A,
+                thread frag_type& B,
+                thread frag_type& C
+            ) {
+                mat_type D_mat;
+                mat_type A_mat;
+                mat_type B_mat;
+                mat_type C_mat;
+                A_mat.thread_elements()[0] = A[0];
+                A_mat.thread_elements()[1] = A[1];
+                B_mat.thread_elements()[0] = B[0];
+                B_mat.thread_elements()[1] = B[1];
+                C_mat.thread_elements()[0] = C[0];
+                C_mat.thread_elements()[1] = C[1];
+                simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+                D[0] = D_mat.thread_elements()[0];
+                D[1] = D_mat.thread_elements()[1];
+            }
+
+            template <typename Op>
+            METAL_FUNC static void row_reduce(
+                thread const frag_type& inp, thread Acc* reduced
+            ) {
+                Acc thr = Op::apply(inp.x, inp.y);
+                Acc qgr = simd_shuffle_xor(thr, ushort(1));
+                qgr = Op::apply(thr, qgr);
+                Acc sgr = simd_shuffle_xor(qgr, ushort(8));
+                sgr = Op::apply(qgr, sgr);
+                reduced[0] = Op::apply(reduced[0], sgr);
+            }
+
+            template <typename Op>
+            METAL_FUNC static void row_bin_op(
+                thread frag_type& inp, thread Acc* row_vals
+            ) {
+                inp[0] = Op::apply(inp[0], row_vals[0]);
+                inp[1] = Op::apply(inp[1], row_vals[0]);
+            }
+        };
+
+        template <typename Acc, int kTileRows_, int kTileCols_>
+        struct QsaMMATile {
+            using Frag = QsaBaseMMAFrag<Acc>;
+            using frag_type = typename Frag::frag_type;
+            STEEL_CONST int kFragRows = 8;
+            STEEL_CONST int kFragCols = 8;
+            STEEL_CONST int kTileRows = kTileRows_;
+            STEEL_CONST int kTileCols = kTileCols_;
+            STEEL_CONST int kNumFrags = kTileRows_ * kTileCols_;
+            STEEL_CONST int kElemsPerTile = kNumFrags * 2;
+            STEEL_CONST int kRowsPerThread = kTileRows_;
+            using MMAFrag_t = Frag;
+            using elem_type = Acc;
+            frag_type val_frags[kNumFrags];
+
+            METAL_FUNC void clear() thread {
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < kNumFrags; ++i) {
+                    val_frags[i] = frag_type(0);
+                }
+            }
+
+            METAL_FUNC thread frag_type& frag_at(short i, short j) thread {
+                return val_frags[i * kTileCols + j];
+            }
+
+            METAL_FUNC thread Acc* elems() thread {
+                return reinterpret_cast<thread Acc*>(val_frags);
+            }
+
+            template <typename Op>
+            METAL_FUNC void row_reduce(thread Acc vals[kRowsPerThread]) const thread {
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < kTileRows; ++i) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < kTileCols; ++j) {
+                        Frag::template row_reduce<Op>(
+                            val_frags[i * kTileCols + j], &vals[i]);
+                    }
+                }
+            }
+
+            template <typename Op>
+            METAL_FUNC void row_bin_op(thread Acc vals[kRowsPerThread]) thread {
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < kTileRows; ++i) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < kTileCols; ++j) {
+                        Frag::template row_bin_op<Op>(
+                            val_frags[i * kTileCols + j], &vals[i]);
+                    }
+                }
+            }
+
+            template <typename U, int w_x, int w_y, int str_x, int str_y>
+            METAL_FUNC void load(const threadgroup U* src) thread {
+                STEEL_PRAGMA_UNROLL
+                for (short i = 0; i < kTileRows; ++i) {
+                    STEEL_PRAGMA_UNROLL
+                    for (short j = 0; j < kTileCols; ++j) {
+                        Frag::load(
+                            frag_at(i, j),
+                            &(src[(i * kFragRows) * w_x * str_x
+                                + (j * kFragCols) * w_y * str_y]),
+                            str_x,
+                            str_y);
+                    }
+                }
+            }
+
+            template <typename U, int w_x, int w_y>
+            METAL_FUNC void store_safe(
+                device U* dst, int ld, short2 dims
+            ) const thread {
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < kTileRows; ++i) {
+                    STEEL_PRAGMA_UNROLL
+                    for (int j = 0; j < kTileCols; ++j) {
+                        Frag::store_safe(
+                            val_frags[i * kTileCols + j],
+                            dst,
+                            ld,
+                            1,
+                            dims.y,
+                            dims.x,
+                            (i * kFragRows) * w_x,
+                            (j * kFragCols) * w_y);
+                    }
+                }
+            }
+        };
+
+        template <typename Acc, int M, int N, int K>
+        METAL_FUNC void qsa_tile_matmad(
+            thread QsaMMATile<Acc, M, N>& D,
+            thread QsaMMATile<Acc, M, K>& A,
+            thread QsaMMATile<Acc, K, N>& B,
+            thread QsaMMATile<Acc, M, N>& C
         ) {
             STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kElemRows; i++) {
+            for (short m = 0; m < M; ++m) {
                 STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < kElemCols; j++) {
-                    if ((off_x + i) < lim_x && (off_y + j) < lim_y) {
-                        dst[(off_x + i) * str_x + (off_y + j) * str_y] =
-                            static_cast<U>(src[i * kElemCols + j]);
+                for (short n = 0; n < N; ++n) {
+                    short n_serp = (m % 2) ? (N - 1 - n) : n;
+                    STEEL_PRAGMA_UNROLL
+                    for (short k = 0; k < K; ++k) {
+                        QsaBaseMMAFrag<Acc>::mma(
+                            D.frag_at(m, n_serp),
+                            A.frag_at(m, k),
+                            B.frag_at(k, n_serp),
+                            C.frag_at(m, n_serp));
                     }
                 }
             }
         }
+    """
 
-        METAL_FUNC static void mma(
-            thread frag_type& D,
-            thread frag_type& A,
-            thread frag_type& B,
-            thread frag_type& C
-        ) {
-            mat_type D_mat;
-            mat_type A_mat;
-            mat_type B_mat;
-            mat_type C_mat;
-            A_mat.thread_elements()[0] = A[0];
-            A_mat.thread_elements()[1] = A[1];
-            B_mat.thread_elements()[0] = B[0];
-            B_mat.thread_elements()[1] = B[1];
-            C_mat.thread_elements()[0] = C[0];
-            C_mat.thread_elements()[1] = C[1];
-            simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
-            D[0] = D_mat.thread_elements()[0];
-            D[1] = D_mat.thread_elements()[1];
-        }
+/// Query heads per KV head with native sparse-GQA kernels (oMLX gqa8 and
+/// gqa12, hp16): A3B 16q/2kv is 8, Flash-Next 24q/2kv is 12. Both stage the
+/// group as rows of one 16-row tile; rows past GQA stay zero and unstored.
+let qwen4SparseGQAGroups = [8, 12]
 
-        template <typename Op>
-        METAL_FUNC static void row_reduce(
-            thread const frag_type& inp, thread Acc* reduced
-        ) {
-            Acc thr = Op::apply(inp.x, inp.y);
-            Acc qgr = simd_shuffle_xor(thr, ushort(1));
-            qgr = Op::apply(thr, qgr);
-            Acc sgr = simd_shuffle_xor(qgr, ushort(8));
-            sgr = Op::apply(qgr, sgr);
-            reduced[0] = Op::apply(reduced[0], sgr);
-        }
+/// Flash-Next (GQA 12) keeps its kernel names and source text; any other
+/// group gets a suffix because MLX caches compiled kernels by name.
+func qwen4SparseGQAKernelName(_ base: String, gqa: Int) -> String {
+    gqa == 12 ? base : "\(base)_gqa\(gqa)"
+}
 
-        template <typename Op>
-        METAL_FUNC static void row_bin_op(
-            thread frag_type& inp, thread Acc* row_vals
-        ) {
-            inp[0] = Op::apply(inp[0], row_vals[0]);
-            inp[1] = Op::apply(inp[1], row_vals[0]);
-        }
-    };
-
-    template <typename Acc, int kTileRows_, int kTileCols_>
-    struct QsaMMATile {
-        using Frag = QsaBaseMMAFrag<Acc>;
-        using frag_type = typename Frag::frag_type;
-        STEEL_CONST int kFragRows = 8;
-        STEEL_CONST int kFragCols = 8;
-        STEEL_CONST int kTileRows = kTileRows_;
-        STEEL_CONST int kTileCols = kTileCols_;
-        STEEL_CONST int kNumFrags = kTileRows_ * kTileCols_;
-        STEEL_CONST int kElemsPerTile = kNumFrags * 2;
-        STEEL_CONST int kRowsPerThread = kTileRows_;
-        using MMAFrag_t = Frag;
-        using elem_type = Acc;
-        frag_type val_frags[kNumFrags];
-
-        METAL_FUNC void clear() thread {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kNumFrags; ++i) {
-                val_frags[i] = frag_type(0);
-            }
-        }
-
-        METAL_FUNC thread frag_type& frag_at(short i, short j) thread {
-            return val_frags[i * kTileCols + j];
-        }
-
-        METAL_FUNC thread Acc* elems() thread {
-            return reinterpret_cast<thread Acc*>(val_frags);
-        }
-
-        template <typename Op>
-        METAL_FUNC void row_reduce(thread Acc vals[kRowsPerThread]) const thread {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kTileRows; ++i) {
-                STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < kTileCols; ++j) {
-                    Frag::template row_reduce<Op>(
-                        val_frags[i * kTileCols + j], &vals[i]);
-                }
-            }
-        }
-
-        template <typename Op>
-        METAL_FUNC void row_bin_op(thread Acc vals[kRowsPerThread]) thread {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kTileRows; ++i) {
-                STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < kTileCols; ++j) {
-                    Frag::template row_bin_op<Op>(
-                        val_frags[i * kTileCols + j], &vals[i]);
-                }
-            }
-        }
-
-        template <typename U, int w_x, int w_y, int str_x, int str_y>
-        METAL_FUNC void load(const threadgroup U* src) thread {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < kTileRows; ++i) {
-                STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < kTileCols; ++j) {
-                    Frag::load(
-                        frag_at(i, j),
-                        &(src[(i * kFragRows) * w_x * str_x
-                            + (j * kFragCols) * w_y * str_y]),
-                        str_x,
-                        str_y);
-                }
-            }
-        }
-
-        template <typename U, int w_x, int w_y>
-        METAL_FUNC void store_safe(
-            device U* dst, int ld, short2 dims
-        ) const thread {
-            STEEL_PRAGMA_UNROLL
-            for (int i = 0; i < kTileRows; ++i) {
-                STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < kTileCols; ++j) {
-                    Frag::store_safe(
-                        val_frags[i * kTileCols + j],
-                        dst,
-                        ld,
-                        1,
-                        dims.y,
-                        dims.x,
-                        (i * kFragRows) * w_x,
-                        (j * kFragCols) * w_y);
-                }
-            }
-        }
-    };
-
-    template <typename Acc, int M, int N, int K>
-    METAL_FUNC void qsa_tile_matmad(
-        thread QsaMMATile<Acc, M, N>& D,
-        thread QsaMMATile<Acc, M, K>& A,
-        thread QsaMMATile<Acc, K, N>& B,
-        thread QsaMMATile<Acc, M, N>& C
-    ) {
-        STEEL_PRAGMA_UNROLL
-        for (short m = 0; m < M; ++m) {
-            STEEL_PRAGMA_UNROLL
-            for (short n = 0; n < N; ++n) {
-                short n_serp = (m % 2) ? (N - 1 - n) : n;
-                STEEL_PRAGMA_UNROLL
-                for (short k = 0; k < K; ++k) {
-                    QsaBaseMMAFrag<Acc>::mma(
-                        D.frag_at(m, n_serp),
-                        A.frag_at(m, k),
-                        B.frag_at(k, n_serp),
-                        C.frag_at(m, n_serp));
-                }
-            }
-        }
-    }
-"""
-
-func qwen4SparseGQASteelPrefix(qkOnly: Bool = false) -> String {
+func qwen4SparseGQASteelPrefix(qkOnly: Bool = false, gqa: Int = 12) -> String {
     """
         uint simd_lane_id = thread_index_in_simdgroup;
         uint simd_group_id = simdgroup_index_in_threadgroup;
@@ -314,7 +327,7 @@ func qwen4SparseGQASteelPrefix(qkOnly: Bool = false) -> String {
         }
 
         // BK and DC are MLX kernel template ints (default 64/64).
-        constexpr int GQA = 12;
+        constexpr int GQA = \(gqa);
         constexpr int H_PAD = 16;
         constexpr int D = 256;
         constexpr int WM = 2;
@@ -564,8 +577,10 @@ let qwen4SparseGQASteelValueSource = """
         }
     """
 
-private let qwen4SparseGQASteelSource = qwen4SparseGQASteelPrefix()
-    + qwen4SparseGQASteelDotSource + qwen4SparseGQASteelValueSource
+func qwen4SparseGQASteelSource(gqa: Int) -> String {
+    qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSource
+        + qwen4SparseGQASteelValueSource
+}
 
 /// Raw loads preserve FP16/BF16 payload bits at arbitrary element alignment.
 /// Apple MSL specification (2026-06-04), section 2.2.3/table 2.4, p34:
@@ -597,14 +612,40 @@ let qwen4SparseGQAStridedLoadHeader = """
     }
     """
 
-private func makeQwen4SparseGQASteelKernel(preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {
+func qwen4SparseGQASteelKernelName(preserveKVStrides: Bool, gqa: Int) -> String {
+    qwen4SparseGQAKernelName(
+        preserveKVStrides
+            ? "darkbloom_qwen4_qsa_sparse_gqa_s64_strided" : "darkbloom_qwen4_qsa_sparse_gqa_s64",
+        gqa: gqa)
+}
+
+private func makeQwen4SparseGQASteelKernel(preserveKVStrides: Bool, gqa: Int)
+    -> MLXFast.MLXFastKernel
+{
     MLXFast.metalKernel(
-        name: preserveKVStrides ? "darkbloom_qwen4_qsa_sparse_gqa_s64_strided" : "darkbloom_qwen4_qsa_sparse_gqa_s64",
+        name: qwen4SparseGQASteelKernelName(preserveKVStrides: preserveKVStrides, gqa: gqa),
         inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-        outputNames: ["output"], source: qwen4SparseGQASteelSource,
+        outputNames: ["output"], source: qwen4SparseGQASteelSource(gqa: gqa),
         header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
         ensureRowContiguous: !preserveKVStrides)
 }
 
-let qwen4SparseGQASteelKernel = makeQwen4SparseGQASteelKernel(preserveKVStrides: false)
-let qwen4SparseGQASteelStridedKernel = makeQwen4SparseGQASteelKernel(preserveKVStrides: true)
+private let qwen4SparseGQASteelGQA12 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: false, gqa: 12)
+private let qwen4SparseGQASteelStridedGQA12 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: true, gqa: 12)
+private let qwen4SparseGQASteelGQA8 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: false, gqa: 8)
+private let qwen4SparseGQASteelStridedGQA8 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: true, gqa: 8)
+
+/// The Steel kernel for `gqa` query heads per KV head (8 or 12).
+func qwen4SparseGQASteel(gqa: Int, preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {
+    switch (gqa, preserveKVStrides) {
+    case (8, false): return qwen4SparseGQASteelGQA8
+    case (8, true): return qwen4SparseGQASteelStridedGQA8
+    case (12, false): return qwen4SparseGQASteelGQA12
+    case (12, true): return qwen4SparseGQASteelStridedGQA12
+    default: preconditionFailure("Qwen4 sparse GQA has no Steel kernel for GQA \(gqa)")
+    }
+}
