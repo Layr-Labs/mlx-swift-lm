@@ -28,6 +28,11 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     var restoreHook: (() -> Void)?
     var failsConfiguration = false
     var coldBaselineWarmup = false
+    /// `copiedDraftCount` result, capped by the caller's limit.
+    var copiedDrafts = 0
+    func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
+        min(copiedDrafts, limit)
+    }
 
     func capturePrefixCheckpoint(
         requestState: any CBv2MTPRequestState, targetInputCount: Int
@@ -93,10 +98,20 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     var requestStateTokenGranularity: Int { 256 }
     var requestStateTokenAllocationPadding: Int { 1 }
     var refreshesColdCostEstimates: Bool { coldBaselineWarmup }
-    /// Every `observeCommittedHostTokens` maximum, in call order.
-    private(set) var hostTokenMaxima: [Int] = []
-    func observeCommittedHostTokens(maximum: Int, requestState: any CBv2MTPRequestState) {
-        hostTokenMaxima.append(maximum)
+    /// Every token `observeCommittedHostTokens` reported, by position, and
+    /// whether any position was reported with two different tokens.
+    private(set) var hostTokens: [Int: Int] = [:]
+    private(set) var hostTokenConflict = false
+    func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState
+    ) {
+        for (offset, token) in tokens.enumerated() {
+            if let previous = hostTokens[start + offset], previous != token {
+                hostTokenConflict = true
+            }
+            hostTokens[start + offset] = token
+        }
     }
 
     func makeRequestState() -> any CBv2MTPRequestState {
@@ -559,6 +574,47 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(depth() > 0)
     }
 
+    @Test("a context-copy proposal sets the round depth and sees the carry token")
+    func copiedDraftsSetTheRoundDepth() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        let id = CBv2RequestID(11)
+        func depth(remaining: Int = 400) -> Int {
+            driver.marginalDepth(
+                for: id, offeredDepth: 4, remainingTokens: remaining, verificationLimit: 7,
+                decodeRowBucket: 1)
+        }
+        // A probe-first policy: with no costs measured it asks for depth 1.
+        driver.recordStepCost(
+            .init(
+                decision: CBv2MTPDepthDecision(
+                    depth: 0, decodeRowBucket: 1, reason: "warmup_baseline", isExploration: true),
+                actualDepth: 0, costEligible: true, chained: false, seedOnly: false),
+            wallTimeNanos: 12_000_000, finalizedPlainWork: true,
+            finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
+        #expect(depth() == 1)
+        // No assistant state or carry: no copy.
+        drafter.copiedDrafts = 3
+        #expect(depth() == 1)
+        let state = try #require(try driver.takeOrMakeAssistantState(for: id, maximumSequenceLength: 64))
+        driver.restoreAssistantState(state, for: id)
+        driver.storeCarry(
+            id: id, token: 9, hidden: MLXArray.zeros([1, 1, 1]), tokensCount: 5, kvOffset: 4)
+        #expect(depth() == 3)
+        #expect(drafter.hostTokens[4] == 9)
+        // Every ordinary limit still bounds the copy.
+        #expect(depth(remaining: 3) == 2)
+        drafter.copiedDrafts = 0
+        #expect(depth() == 1)
+    }
+
     @Test("without the opt-in the first plain-step sample is the baseline")
     func coldBaselineSampleIsKeptByDefault() throws {
         let model = QwenMTPFixtureModel()
@@ -912,12 +968,16 @@ struct CBv2QwenMTPIntegrationTests {
             await mtp.shutdown()
 
             #expect(actual.tokens == expected.tokens)
-            // Host token ids reach the drafter: the prompt, every round's
-            // seed and kept tokens, never a value the request did not commit.
-            let committed = Set([2, 4, 6] + actual.tokens)
-            #expect(drafter.hostTokenMaxima.contains(6))
-            #expect(drafter.hostTokenMaxima.allSatisfy { committed.contains($0) })
-            #expect(drafter.hostTokenMaxima.count > 2)
+            // Host tokens reach the drafter at their positions: the prompt,
+            // every round's seed and kept tokens, exactly as committed.
+            let committed = [2, 4, 6] + actual.tokens
+            #expect(!drafter.hostTokenConflict)
+            #expect((0 ..< 3).allSatisfy { drafter.hostTokens[$0] == committed[$0] })
+            #expect(drafter.hostTokens.count > 3)
+            #expect(
+                drafter.hostTokens.allSatisfy {
+                    $0.key < committed.count && committed[$0.key] == $0.value
+                })
             #expect(metrics.rectangularVerificationRounds == 0)
             #expect(metrics.serialVerificationRounds > 0)
             #expect(drafter.created > 0)

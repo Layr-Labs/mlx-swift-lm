@@ -1,0 +1,144 @@
+import MLX
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+@Suite("Qwen4 Lightning MTP context copy", .serialized)
+struct Qwen4ExpMTPContextCopyTests {
+    /// 20 distinct tokens, 6 fillers, then the first 14 again: the tail
+    /// matches 14 tokens and the 6 that followed are proposed.
+    static let stretch = Array(100 ..< 120)
+    static let history = stretch + [7, 7, 8, 8, 9, 9] + Array(stretch.prefix(14))
+
+    @Test func proposesTheTokensThatFollowedTheLongestMatch() {
+        let copy = Qwen4ExpMTPContextCopy()
+        copy.record(Self.history[...], startingAt: 0)
+        #expect(copy.count == Self.history.count)
+        #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
+        #expect(copy.propose(limit: 10) == Array(114 ..< 120))
+        #expect(copy.propose(limit: 1).isEmpty)
+        // The same state proposes the same tokens.
+        #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
+    }
+
+    @Test func needsATwelveTokenMatch() {
+        let copy = Qwen4ExpMTPContextCopy()
+        copy.record((Self.stretch + [7, 7] + Array(Self.stretch.prefix(11)))[...], startingAt: 0)
+        #expect(copy.propose(limit: 4).isEmpty)
+        copy.record([111][...], startingAt: copy.count)
+        #expect(copy.propose(limit: 4) == [112, 113, 114, 115])
+    }
+
+    @Test func positionsAreIdempotentAndGapsAreIgnored() {
+        let copy = Qwen4ExpMTPContextCopy()
+        copy.record(Self.history.prefix(10), startingAt: 0)
+        copy.record(Self.history[5 ..< 10], startingAt: 5)
+        #expect(copy.count == 10)
+        copy.record([1, 2][...], startingAt: 20)
+        #expect(copy.count == 10)
+        copy.record(Self.history[10...], startingAt: 10)
+        #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
+        // A different token at a recorded position rebuilds from there.
+        copy.record([5][...], startingAt: Self.history.count - 1)
+        #expect(copy.count == Self.history.count)
+        #expect(copy.propose(limit: 4).isEmpty)
+    }
+
+    @Test func pausesAfterRepeatedMisses() {
+        let copy = Qwen4ExpMTPContextCopy()
+        copy.record(Self.history[...], startingAt: 0)
+        for _ in 0 ..< Qwen4ExpMTPContextCopy.missesBeforeQuiet - 1 { copy.observe(accepted: 0) }
+        #expect(!copy.isPaused)
+        copy.observe(accepted: 2)
+        for _ in 0 ..< Qwen4ExpMTPContextCopy.missesBeforeQuiet { copy.observe(accepted: 0) }
+        #expect(copy.isPaused)
+        #expect(copy.propose(limit: 4).isEmpty)
+        for _ in 0 ..< Qwen4ExpMTPContextCopy.quietProposals { copy.notePausedProposal() }
+        #expect(!copy.isPaused)
+        #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
+    }
+
+    private func assistant(contextCopy: Bool) throws -> Qwen4ExpInlineMTPAssistant {
+        var c = Qwen4ExpTextConfiguration()
+        c.modelType = contextCopy ? "qwen4_moe_text" : "qwen4_exp_text"
+        c.hiddenSize = 32; c.hiddenLayers = 1; c.attentionHeads = 2; c.kvHeads = 1; c.headDim = 16
+        c.vocabularySize = 128; c.maxPositionEmbeddings = 256
+        c.fullAttentionInterval = 1; c.layerTypes = ["qwen_sparse_attention"]
+        c.hcCount = 2; c.hcLowrank = 8; c.pleLayerIds = []; c.pleEmbedDim = 32
+        c.indexerNHeads = 2; c.indexerKVHeads = 1; c.indexerHeadDim = 8
+        c.indexerBudget = 16; c.indexerCompressRatio = 4
+        c.numExperts = 1; c.numExpertsPerTok = 1
+        c.sharedExpertIntermediateSize = 16; c.moeIntermediateSize = 16
+        c.mropeSection = [2, 1, 1]; c.partialRotaryFactor = 0.25; c.mtpNumHiddenLayers = 1
+        MLXRandom.seed(8422)
+        let target = Qwen4ExpTextModel(c)
+        let assistant = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false)
+        eval(target.parameters(), assistant.parameters())
+        return assistant
+    }
+
+    /// Committed target tokens with their hidden rows, as the engine reports
+    /// them: device observation plus host token ids at their positions.
+    private func commit(
+        _ assistant: Qwen4ExpInlineMTPAssistant, _ state: any CBv2MTPRequestState,
+        _ tokens: [Int], at start: Int
+    ) {
+        let ids = MLXArray(tokens.map { Int32($0 % 128) }).reshaped([1, tokens.count])
+        let hidden = (MLXArray.ones([1, tokens.count, 64]) * 0.1).asType(.bfloat16)
+        assistant.observeCommittedTarget(.init(tokens: ids, hidden: hidden), requestState: state)
+        assistant.observeCommittedHostTokens(tokens[...], startingAt: start, requestState: state)
+    }
+
+    @Test func assistantDraftsTheCopyAndLearnsItsOutcome() throws {
+        let assistant = try assistant(contextCopy: true)
+        #expect(assistant.usesContextCopy)
+        let state = assistant.makeRequestState()
+        defer { assistant.releaseRequestState(state) }
+        let history = Self.history
+        commit(assistant, state, Array(history.dropLast()), at: 0)
+        // The round's seed (carry) completes the matched tail.
+        assistant.observeCommittedHostTokens(
+            [history.last!][...], startingAt: history.count - 1, requestState: state)
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 4)
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 2) == 2)
+
+        var token = MLXArray([Int32(history.last!)]).reshaped([1, 1])
+        var hidden = (MLXArray.ones([1, 1, 64]) * 0.2).asType(.bfloat16)
+        var drafted: [Int32] = []
+        for _ in 0 ..< 3 {
+            let step = assistant.draftStep(
+                tokens: token, hidden: hidden, shortlist: nil, requestState: state)
+            eval([step.tokens, step.hidden] + assistant.evaluationTargets(for: state))
+            drafted.append(step.tokens.item(Int32.self))
+            token = step.tokens.reshaped([1, 1])
+            hidden = step.hidden
+            #expect(assistant.roundUsesCopiedDrafts(state))
+        }
+        #expect(drafted == [114, 115, 116])
+        // Two copied drafts were accepted: the copy keeps proposing.
+        assistant.finalizeRound(
+            requestState: state, confirmedInputTokens: 3,
+            committedDraftTokens: MLXArray([Int32(114), 115]).reshaped([1, 2]),
+            committedTargetHidden: (MLXArray.ones([1, 2, 64]) * 0.3).asType(.bfloat16))
+        #expect(!assistant.roundUsesCopiedDrafts(state))
+        assistant.observeCommittedHostTokens(
+            [114, 115, 116][...], startingAt: history.count, requestState: state)
+        // The tail now repeats the first stretch through 116: 117, 118, 119
+        // and the first filler followed it.
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 4)
+    }
+
+    @Test func flashNextKeepsTheHeadChain() throws {
+        let assistant = try assistant(contextCopy: false)
+        #expect(!assistant.usesContextCopy)
+        let state = assistant.makeRequestState()
+        defer { assistant.releaseRequestState(state) }
+        commit(assistant, state, Self.history, at: 0)
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 0)
+    }
+}

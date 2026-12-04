@@ -921,6 +921,11 @@ final class CBv2MTPRoundDriver {
             ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
         let cappedOffer = min(
             offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
+        if let copied = copiedDraftDepth(
+            for: id, limit: min(cappedOffer, min(remainingTokens - 1, verificationLimit)))
+        {
+            return copied
+        }
         if cost.needsSteadyStateProbe(depth: 1) {
             return CBv2MTPMarginalDepthPolicy.boundedProbeDepth(
                 offeredDepth: cappedOffer,
@@ -950,6 +955,20 @@ final class CBv2MTPRoundDriver {
         return Self.refreshingStaleCost(
             selected, cost: cost,
             cap: min(cappedOffer, min(remainingTokens - 1, verificationLimit)))
+    }
+
+    /// The drafter's context-copy proposal for this row's next round
+    /// (`CBv2MTPRequestStatefulDrafter.copiedDraftCount`), with the row's
+    /// carry token recorded first so the proposal sees the round's newest
+    /// committed token. nil when there is none.
+    func copiedDraftDepth(for id: CBv2RequestID, limit: Int) -> Int? {
+        guard limit > 0, let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let state = assistantStates[id], let carry = carries[id]
+        else { return nil }
+        stateful.observeCommittedHostTokens(
+            [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        let copied = stateful.copiedDraftCount(requestState: state, limit: limit)
+        return copied > 0 ? min(copied, limit) : nil
     }
 
     /// A refreshing estimator's due re-measurement
