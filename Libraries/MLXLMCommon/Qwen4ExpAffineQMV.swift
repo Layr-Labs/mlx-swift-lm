@@ -983,6 +983,10 @@ private let qwen4AffineQMVMultiTokenSource = """
     if (out_row >= N_SIZE) {
       return;
     }
+    // Every loop below has a compile-time trip count (MAX_TOKENS, 4) and a
+    // uniform predicate instead of an early exit, so the window unrolls and
+    // its accumulators stay in registers.
+    const int rows_here = min(4, N_SIZE - out_row);
     int in_vec_size_w = K_SIZE * BP / PF;
     int in_vec_size_g = K_SIZE / GS;
     const device uint8_t* ws = (const device uint8_t*)w
@@ -990,7 +994,9 @@ private let qwen4AffineQMVMultiTokenSource = """
     auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
     auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
     float result[MAX_TOKENS][4];
+    #pragma unroll
     for (int t = 0; t < MAX_TOKENS; ++t) {
+      #pragma unroll
       for (int row = 0; row < 4; ++row) result[t][row] = 0.0f;
     }
     float xv[VPT];
@@ -999,20 +1005,26 @@ private let qwen4AffineQMVMultiTokenSource = """
     float row_bias[4];
     int k = 0;
     for (; k + BLOCK <= K_SIZE; k += BLOCK) {
+      #pragma unroll
       for (int row = 0; row < 4; ++row) {
-        if (out_row + row >= N_SIZE) break;
-        qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
-        row_scale[row] = float(sc[row * in_vec_size_g]);
-        row_bias[row] = float(bs[row * in_vec_size_g]);
+        if (row < rows_here) {
+          qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
+          row_scale[row] = float(sc[row * in_vec_size_g]);
+          row_bias[row] = float(bs[row * in_vec_size_g]);
+        }
       }
+      #pragma unroll
       for (int t = 0; t < MAX_TOKENS; ++t) {
-        if (t >= token_count) break;
-        const device T* xp = x + t * K_SIZE + k + int(lane) * VPT;
-        float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
-        for (int row = 0; row < 4; ++row) {
-          if (out_row + row >= N_SIZE) break;
-          result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
-              wf[row], xv, row_scale[row], row_bias[row], sum);
+        if (t < token_count) {
+          const device T* xp = x + t * K_SIZE + k + int(lane) * VPT;
+          float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
+          #pragma unroll
+          for (int row = 0; row < 4; ++row) {
+            if (row < rows_here) {
+              result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
+                  wf[row], xv, row_scale[row], row_bias[row], sum);
+            }
+          }
         }
       }
       ws += BLOCK * BP / PF;
@@ -1022,30 +1034,39 @@ private let qwen4AffineQMVMultiTokenSource = """
     if (k < K_SIZE) {
       const int col = k + int(lane) * VPT;
       if (col < K_SIZE) {
+        #pragma unroll
         for (int row = 0; row < 4; ++row) {
-          if (out_row + row >= N_SIZE) break;
-          qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
-          row_scale[row] = float(sc[row * in_vec_size_g]);
-          row_bias[row] = float(bs[row * in_vec_size_g]);
+          if (row < rows_here) {
+            qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
+            row_scale[row] = float(sc[row * in_vec_size_g]);
+            row_bias[row] = float(bs[row * in_vec_size_g]);
+          }
         }
+        #pragma unroll
         for (int t = 0; t < MAX_TOKENS; ++t) {
-          if (t >= token_count) break;
-          float sum = qmv_load_vector_bounded<T, VPT, BITS>(x + t * K_SIZE, col, K_SIZE, xv);
-          for (int row = 0; row < 4; ++row) {
-            if (out_row + row >= N_SIZE) break;
-            result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
-                wf[row], xv, row_scale[row], row_bias[row], sum);
+          if (t < token_count) {
+            float sum = qmv_load_vector_bounded<T, VPT, BITS>(x + t * K_SIZE, col, K_SIZE, xv);
+            #pragma unroll
+            for (int row = 0; row < 4; ++row) {
+              if (row < rows_here) {
+                result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
+                    wf[row], xv, row_scale[row], row_bias[row], sum);
+              }
+            }
           }
         }
       }
     }
+    #pragma unroll
     for (int t = 0; t < MAX_TOKENS; ++t) {
-      if (t >= token_count) break;
-      for (int row = 0; row < 4; ++row) {
-        int n = out_row + row;
-        float r = simd_sum(result[t][row]);
-        if (lane == 0 && n < N_SIZE) {
-          y[t * N_SIZE + n] = T(r);
+      if (t < token_count) {
+        #pragma unroll
+        for (int row = 0; row < 4; ++row) {
+          int n = out_row + row;
+          float r = simd_sum(result[t][row]);
+          if (lane == 0 && n < N_SIZE) {
+            y[t * N_SIZE + n] = T(r);
+          }
         }
       }
     }
