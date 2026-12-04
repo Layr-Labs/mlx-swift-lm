@@ -162,6 +162,14 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
     private let mtp: Qwen4ExpMTPModule
     private let target: Qwen4ExpTextModel
+    /// The draft-only low-bit head rows (`draftHeadBits`) and whether making
+    /// them was refused; guarded by `draftHeadLock`.
+    private final class DraftHeadStorage: @unchecked Sendable {
+        var rows: DraftHeadRows?
+        var refused = false
+    }
+    private let draftHeadStorage = DraftHeadStorage()
+    private let draftHeadLock = NSLock()
     private let installedVerificationMode: CBv2MTPVerificationMode
     private let primeChunkTokens: Int
     /// Newest trusted pairs a cold head replays (0 = whole history).
@@ -923,6 +931,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         Self.forceDoubleForward ? nil : Self.shortlistSize
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS=1`: submit every chained draft
+    /// step's graph as soon as it is built (`submitsEveryDraftStepEarly`),
+    /// not only the first, so the GPU runs step k while the host builds step
+    /// k + 1 and the target window. The graphs are the same; outputs and
+    /// drafts are unchanged. Unset/`0`: only the first step (the old timing).
+    /// Read once.
+    static let earlyDrafts: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS"])
+        ?? false
+
+    public var submitsEveryDraftStepEarly: Bool { Self.earlyDrafts }
+
     /// `DARKBLOOM_QWEN4_MTP_COST_REFRESH`: whether the depth policy keeps
     /// its measured round costs fresh (`refreshesColdCostEstimates`). Without
     /// it one cold sample decides the depth for the engine's life: the first
@@ -1672,8 +1692,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// cannot propose one; the target still commits it).
     static let qwen4ControlTokenStart = 248_044
 
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP=1`: once a `qwen4_moe` request
+    /// commits an id past the last tier (151,680: the Qwen2-era vocabulary),
+    /// its drafts keep scoring that tier instead of all 248,320 head rows, so
+    /// one rare token does not double every later draft step's head read for
+    /// the rest of the request. Drafts cannot propose those later ids; the
+    /// target still commits them. Unset/`0`: the whole head (the old rule).
+    /// Read once.
+    static let draftVocabularyCap: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP"])
+        ?? false
+
     static func resolvedDraftVocabularyRows(
-        modelType: String, override: Int??, maximumHostToken: Int
+        modelType: String, override: Int??, maximumHostToken: Int, capped: Bool = false
     ) -> Int? {
         if let override {
             guard let rows = override, maximumHostToken < rows else { return nil }
@@ -1681,12 +1712,93 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         guard isMoETarget(modelType: modelType) else { return nil }
         return qwen4MoEDraftVocabularyTiers.first { maximumHostToken < $0 }
+            ?? (capped ? qwen4MoEDraftVocabularyTiers.last : nil)
     }
 
     private func draftVocabularyRows(maximumHostToken: Int) -> Int? {
         Self.resolvedDraftVocabularyRows(
             modelType: target.configuration.modelType, override: Self.draftVocabularyOverride,
-            maximumHostToken: maximumHostToken)
+            maximumHostToken: maximumHostToken, capped: Self.draftVocabularyCap)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS=4`: draft steps that score a
+    /// head-row prefix read a 4-bit (affine, group 64) copy of the head's
+    /// first `qwen4MoEDraftVocabularyTiers.last` rows, made once from the
+    /// quantized head (dequantize, requantize), instead of the head's own
+    /// (8-bit) rows: half the bytes per draft step. Only drafts read it; the
+    /// target verifies with its own head, so outputs are unchanged and only
+    /// which drafts are proposed can change. Unset/other: the head's rows.
+    /// Read once.
+    static let draftHeadBits: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS"],
+            let bits = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), bits == 4
+        else { return nil }
+        return bits
+    }()
+    static let draftHeadGroupSize = 64
+
+    /// The draft-only low-bit head rows (`draftHeadBits`), made on first use.
+    final class DraftHeadRows: @unchecked Sendable {
+        let rows: Int
+        let weight: MLXArray
+        let scales: MLXArray
+        let biases: MLXArray?
+        init(rows: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
+            self.rows = rows
+            self.weight = weight
+            self.scales = scales
+            self.biases = biases
+        }
+    }
+
+    /// Requantizes the head's first rows to `bits` once (chunked, evaluated
+    /// before returning); nil when the head cannot be requantized (it is not
+    /// affine-quantized, its width is not a multiple of the group).
+    static func makeDraftHeadRows(_ head: QuantizedLinear, rows requested: Int, bits: Int)
+        -> DraftHeadRows?
+    {
+        let rows = min(requested, head.weight.dim(0))
+        let width = head.weight.dim(1) * 32 / head.bits
+        guard rows > 0, head.mode == .affine, head.bias == nil, bits < head.bits,
+            width % draftHeadGroupSize == 0
+        else { return nil }
+        var weights: [MLXArray] = []
+        var scales: [MLXArray] = []
+        var biases: [MLXArray] = []
+        let chunk = 16_384
+        var start = 0
+        while start < rows {
+            let end = min(start + chunk, rows)
+            let dense = dequantized(
+                head.weight[start ..< end], scales: head.scales[start ..< end],
+                biases: head.biases.map { $0[start ..< end] },
+                groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+            let q = quantized(dense, groupSize: draftHeadGroupSize, bits: bits, mode: .affine)
+            guard let b = q.biases else { return nil }
+            eval(q.wq, q.scales, b)
+            weights.append(q.wq)
+            scales.append(q.scales)
+            biases.append(b)
+            start = end
+        }
+        let w = concatenated(weights, axis: 0)
+        let sc = concatenated(scales, axis: 0)
+        let bi = concatenated(biases, axis: 0)
+        eval(w, sc, bi)
+        return DraftHeadRows(rows: rows, weight: w, scales: sc, biases: bi)
+    }
+
+    private func draftHeadRows(_ head: QuantizedLinear) -> DraftHeadRows? {
+        guard let bits = Self.draftHeadBits else { return nil }
+        draftHeadLock.lock()
+        defer { draftHeadLock.unlock() }
+        if let made = draftHeadStorage.rows { return made }
+        if draftHeadStorage.refused { return nil }
+        let made = Self.makeDraftHeadRows(
+            head, rows: Self.qwen4MoEDraftVocabularyTiers.last!, bits: bits)
+        draftHeadStorage.rows = made
+        draftHeadStorage.refused = made == nil
+        return made
     }
 
     private func leadingRowLogits(hidden: MLXArray, rows: Int) -> MLXArray? {
@@ -1694,6 +1806,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             let head = target.lmHead as? QuantizedLinear,
             head.bias == nil, rows < head.weight.dim(0)
         else { return nil }
+        if let low = draftHeadRows(head), rows <= low.rows {
+            return quantizedMM(
+                hidden, low.weight[0 ..< rows],
+                scales: low.scales[0 ..< rows],
+                biases: low.biases.map { $0[0 ..< rows] },
+                transpose: true, groupSize: Self.draftHeadGroupSize, bits: Self.draftHeadBits!,
+                mode: .affine)
+        }
         return quantizedMM(
             hidden, head.weight[0 ..< rows],
             scales: head.scales[0 ..< rows],

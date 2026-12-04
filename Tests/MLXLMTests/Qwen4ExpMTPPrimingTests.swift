@@ -90,6 +90,53 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_exp_text", override: true))
         #expect(A.qwen4MoEDraftVocabularyTiers.allSatisfy { $0 % 64 == 0 })
         #expect(A.qwen4MoEDraftVocabularyTiers.last! >= 151_643)
+        // The cap keeps the last tier past it instead of the whole head.
+        func capped(_ type: String, _ maximum: Int) -> Int? {
+            A.resolvedDraftVocabularyRows(
+                modelType: type, override: nil, maximumHostToken: maximum, capped: true)
+        }
+        #expect(capped("qwen4_moe_text", 65_535) == 65_536)
+        #expect(capped("qwen4_moe_text", 151_680) == 151_680)
+        #expect(capped("qwen4_moe_text", 248_043) == 151_680)
+        #expect(capped("qwen4_exp_text", 248_043) == nil)
+        #expect(
+            A.resolvedDraftVocabularyRows(
+                modelType: "qwen4_moe_text", override: .some(4096), maximumHostToken: 4096,
+                capped: true) == nil)
+    }
+
+    /// The draft-only 4-bit head rows are the head's first rows, dequantized
+    /// and requantized at group 64: the same bits as quantizing those rows'
+    /// values directly.
+    @Test func draftHeadRowsRequantizeTheHeadsLeadingRows() throws {
+        MLXRandom.seed(4141)
+        let linear = Linear(256, 1000, bias: false)
+        eval(linear)
+        let head = QuantizedLinear(linear, groupSize: 64, bits: 8)
+        eval(head)
+        let low = try #require(
+            Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 640, bits: 4))
+        #expect(low.rows == 640)
+        let dense = dequantized(
+            head.weight[0 ..< 640], scales: head.scales[0 ..< 640],
+            biases: head.biases.map { $0[0 ..< 640] }, groupSize: 64, bits: 8, mode: .affine)
+        let reference = quantized(dense, groupSize: 64, bits: 4, mode: .affine)
+        #expect(arrayEqual(low.weight, reference.wq).item(Bool.self))
+        #expect(arrayEqual(low.scales, reference.scales).item(Bool.self))
+        #expect(arrayEqual(try #require(low.biases), try #require(reference.biases)).item(Bool.self))
+        // More rows than the head has: all of them. Not a lower width: nil.
+        #expect(Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 5000, bits: 4)?.rows == 1000)
+        #expect(Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 640, bits: 8) == nil)
+        // The low-bit rows score close to the head's own rows.
+        let x = MLXRandom.normal([1, 1, 256]).asType(.float32)
+        let full = head(x)[0..., 0..., 0 ..< 640]
+        let approx = quantizedMM(
+            x, low.weight, scales: low.scales, biases: low.biases, transpose: true,
+            groupSize: 64, bits: 4, mode: .affine)
+        #expect(approx.shape == full.shape)
+        let error = abs(approx - full).max().item(Float.self)
+        let scale = abs(full).max().item(Float.self)
+        #expect(error < 0.1 * scale)
     }
 
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {
