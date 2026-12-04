@@ -1791,6 +1791,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         var gates: MLXArray
         if qwen4BatchedDecode {
             gates = qwen4CanonicalBatchedRouterProjection(gate, x)
+        } else if !exactTargetVerify, qwen4RoutesTimewise(x),
+            Qwen4ExpBatchedRowProjection.enabled,
+            let batched = Qwen4ExpBatchedRowProjection.apply(gate, x)
+        {
+            // Every verify column with its one-row GEMV arithmetic, in one
+            // dispatch instead of one per column.
+            gates = batched
         } else {
             gates =
                 exactTargetVerify || qwen4RoutesTimewise(x)
