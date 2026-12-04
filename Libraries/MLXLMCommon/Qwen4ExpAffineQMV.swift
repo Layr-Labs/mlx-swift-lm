@@ -526,6 +526,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         rows: Int,
         topK: Int,
         maxRows: Int = 7,
+        rowsAdjacent: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         lock.lock()
@@ -570,7 +571,16 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let parallel =
             (tailParallelOverride ?? tailParallelEnabled) && outputDim % 4 == 0
             && moeTailParallelKernel != nil
-        let outputs = (parallel ? moeTailParallelKernel! : kernel)(
+        // Several requests' rows (`rowsAdjacent`): rows on grid y, tiles on z,
+        // so every row's threadgroup of one weight tile runs back to back.
+        let adjacent =
+            rowsAdjacent && rows > 1 && moeTailParallelRowsKernel != nil
+            && moeTailRowsKernel != nil
+        let chosen =
+            adjacent
+            ? (parallel ? moeTailParallelRowsKernel! : moeTailRowsKernel!)
+            : (parallel ? moeTailParallelKernel! : kernel)
+        let outputs = chosen(
             [
                 sharedX, shared.weight, shared.scales, shared.biases,
                 routedX, indices, routed.weight, routed.scales, routed.biases, scores, gate,
@@ -593,9 +603,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
                     packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)
                 ),
             ],
-            grid: parallel
-                ? (simdWidth, (topK + 1) * (outputDim / 4), rows)
-                : (simdWidth, simdgroups * nTiles, rows),
+            grid: adjacent
+                ? (parallel
+                    ? (simdWidth, (topK + 1) * rows, outputDim / 4)
+                    : (simdWidth, simdgroups * rows, nTiles))
+                : (parallel
+                    ? (simdWidth, (topK + 1) * (outputDim / 4), rows)
+                    : (simdWidth, simdgroups * nTiles, rows)),
             threadGroup: parallel ? (simdWidth, topK + 1, 1) : (simdWidth, simdgroups, 1),
             outputShapes: [[rows, outputDim]],
             outputDTypes: [compute])
@@ -715,12 +729,14 @@ public enum Qwen4ExpAffineQMV: Sendable {
         ),
         indices: MLXArray,
         topK: Int,
+        rowsAdjacent: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray)? {
         guard
             let front = moeFront(
                 x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
-                indices: indices, routerLogits: nil, topK: topK, environment: environment)
+                indices: indices, routerLogits: nil, topK: topK, rowsAdjacent: rowsAdjacent,
+                environment: environment)
         else { return nil }
         return (front.swiglu, front.gateLogit, front.routed)
     }
@@ -740,6 +756,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
             weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
         ),
         routerLogits: MLXArray,
+        rowsAdjacent: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray, scores: MLXArray)?
     {
@@ -751,7 +768,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
             let front = moeFront(
                 x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
                 indices: MLXArray.zeros([rows, 8], dtype: .uint32), routerLogits: routerLogits,
-                topK: 8, environment: environment),
+                topK: 8, rowsAdjacent: rowsAdjacent, environment: environment),
             let ids = front.ids, let scores = front.scores
         else { return nil }
         return (front.swiglu, front.gateLogit, front.routed, ids, scores)
@@ -770,6 +787,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         indices: MLXArray,
         routerLogits: MLXArray?,
         topK: Int,
+        rowsAdjacent: Bool = false,
         environment: [String: String]
     ) -> (
         swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray?, scores: MLXArray?
@@ -778,7 +796,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
         if dead { return nil }
-        guard let kernel = routerLogits == nil ? moeFrontKernel : moeFrontRoutedKernel
+        guard var kernel = routerLogits == nil ? moeFrontKernel : moeFrontRoutedKernel
         else { return nil }
         let compute = MLX.DType.bfloat16
         guard x.dtype == compute, x.ndim >= 2,
@@ -829,6 +847,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // `frontSplit`: one 4-row quad a threadgroup, its gate and up rows
         // in the two SIMD groups.
         let split = frontSplitOverride ?? frontSplitEnabled
+        // Several requests' rows (`rowsAdjacent`): rows on grid y, tiles on z.
+        let adjacentKernel = routerLogits == nil ? moeFrontRowsKernel : moeFrontRoutedRowsKernel
+        let adjacent = rowsAdjacent && rows > 1 && adjacentKernel != nil
+        if adjacent { kernel = adjacentKernel! }
         let tileRows = split ? 4 : blockN
         let sharedTiles = (sharedN + tileRows - 1) / tileRows
         let routedTiles = intermediate / tileRows
@@ -864,7 +886,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("R_TILES", routedTiles),
                 ("TOPK", topK),
             ],
-            grid: (simdWidth, simdgroups * (sharedTiles + 1 + topK * routedTiles), rows),
+            grid: adjacent
+                ? (simdWidth, simdgroups * rows, sharedTiles + 1 + topK * routedTiles)
+                : (simdWidth, simdgroups * (sharedTiles + 1 + topK * routedTiles), rows),
             threadGroup: (simdWidth, simdgroups, 1),
             outputShapes: [leading + [sharedN], leading + [logitN], [rows * topK, intermediate]]
                 + (routerLogits == nil ? [] : [[rows, topK], [rows, topK]]),
@@ -1709,6 +1733,57 @@ private let multiKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
     ensureRowContiguous: true)
 
+/// A kernel source with its tile read from grid z and its row read from grid
+/// y (rows of one tile adjacent in dispatch order); the arithmetic is the
+/// source's own.
+private func qwen4RowsAdjacent(_ source: String, tile: String) -> String {
+    source
+        .replacingOccurrences(
+            of: "uint \(tile) = threadgroup_position_in_grid.y;",
+            with: "uint \(tile) = threadgroup_position_in_grid.z;")
+        .replacingOccurrences(
+            of: "uint b_idx = threadgroup_position_in_grid.z;",
+            with: "uint b_idx = threadgroup_position_in_grid.y;")
+}
+
+private let moeFrontRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_front_rows",
+    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "idx"],
+    outputNames: ["y", "yl", "yr"],
+    source: qwen4RowsAdjacent(
+        qwen4MoEFrontSourceTemplate.replacingOccurrences(
+            of: "/*EXPERT*/", with: "          const uint expert = idx[slot];"),
+        tile: "n_tile"),
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
+    ensureRowContiguous: true)
+
+private let moeFrontRoutedRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_front_routed_rows",
+    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "logits"],
+    outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+    source: qwen4RowsAdjacent(
+        """
+        threadgroup float r_local_max[32];
+        threadgroup float r_local_normalizer[32];
+        threadgroup float r_probs[256];
+        threadgroup uint r_ids[8];
+        threadgroup bfloat r_scores[8];
+        """ + qwen4MoEFrontSourceTemplate.replacingOccurrences(
+            of: "/*EXPERT*/", with: qwen4FrontRouteSource),
+        tile: "n_tile"),
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
+    ensureRowContiguous: true)
+
+private let moeTailRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_tail_qmv_combine_rows",
+    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
+    outputNames: ["y"],
+    source: qwen4RowsAdjacent(qwen4MoETailSource, tile: "n_tile"),
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
 private let moeTailKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_tail_qmv_combine",
     inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
@@ -1772,11 +1847,7 @@ private let qwen4MoETailSource = """
 // groups of one threadgroup per 4-row quad. Every projection runs the same
 // `qwen4_qmv_rows` and `simd_sum` as `qwen4MoETailSource`; the combine then
 // takes the rounded values in slot order, so the output is that kernel's.
-private let moeTailParallelKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-    name: "qwen4_moe_tail_parallel",
-    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
-    outputNames: ["y"],
-    source: """
+private let qwen4MoETailParallelSource = """
         constexpr int PF_R = qmv_pack_factor<BITS_R>();
         constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
         uint quad = threadgroup_position_in_grid.y;
@@ -1833,7 +1904,21 @@ private let moeTailParallelKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
           const T weighted = s * shared_tg[row];
           y[int(b_idx) * N_SIZE + out_row + row] = acc[row] + weighted;
         }
-        """,
+        """
+
+private let moeTailParallelKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_tail_parallel",
+    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
+    outputNames: ["y"],
+    source: qwen4MoETailParallelSource,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+private let moeTailParallelRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_tail_parallel_rows",
+    inputNames: ["xs", "w_s", "s_s", "b_s", "xr", "idx", "w_r", "s_r", "b_r", "scores", "gate"],
+    outputNames: ["y"],
+    source: qwen4RowsAdjacent(qwen4MoETailParallelSource, tile: "quad"),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
     ensureRowContiguous: true)
 
