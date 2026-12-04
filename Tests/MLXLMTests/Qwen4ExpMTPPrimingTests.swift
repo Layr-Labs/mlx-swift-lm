@@ -70,16 +70,22 @@ struct Qwen4ExpMTPPrimingTests {
         for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }
     }
 
-    @Test func draftVocabularyIsOffUnlessSet() {
+    @Test func draftVocabularyTiersFollowTheCommittedTokens() {
         typealias A = Qwen4ExpInlineMTPAssistant
-        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: nil) == nil)
-        #expect(
-            A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: .some(151_680))
-                == 151_680)
-        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_exp_text", override: nil) == nil)
-        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: .some(nil)) == nil)
-        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_exp_text", override: .some(4096)) == 4096)
-        #expect(A.qwen4MoEDraftVocabularyRows % 64 == 0 && A.qwen4MoEDraftVocabularyRows >= 151_643)
+        func rows(_ type: String, _ override: Int??, _ maximum: Int) -> Int? {
+            A.resolvedDraftVocabularyRows(modelType: type, override: override, maximumHostToken: maximum)
+        }
+        #expect(rows("qwen4_moe_text", nil, -1) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_535) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_536) == 131_072)
+        #expect(rows("qwen4_moe_text", nil, 151_643) == 151_680)
+        #expect(rows("qwen4_moe_text", nil, 151_680) == nil)
+        #expect(rows("qwen4_exp_text", nil, 10) == nil)
+        #expect(rows("qwen4_moe_text", .some(nil), 10) == nil)
+        #expect(rows("qwen4_exp_text", .some(4096), 10) == 4096)
+        #expect(rows("qwen4_moe_text", .some(4096), 4096) == nil)
+        #expect(A.qwen4MoEDraftVocabularyTiers.allSatisfy { $0 % 64 == 0 })
+        #expect(A.qwen4MoEDraftVocabularyTiers.last! >= 151_643)
     }
 
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {

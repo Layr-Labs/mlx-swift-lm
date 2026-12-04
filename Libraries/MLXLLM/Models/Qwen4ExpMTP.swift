@@ -1472,14 +1472,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
 
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB`: a round's chained draft steps
-    /// score only the first `n` rows of the quantized head (a contiguous view:
-    /// `n / vocab` of the bytes a full-head draft reads) while every
-    /// committed target token of the request so far is below `n`. A request
-    /// that commits a later id drafts against the whole head from then on.
+    /// score only the first rows of the quantized head (a contiguous view:
+    /// that share of the bytes a full-head draft reads) while every committed
+    /// target token of the request so far is below that row count. A request
+    /// that commits a later id moves to a larger prefix, then the whole head.
     /// Committed tokens remain target tokens; only which drafts are proposed
-    /// can change. `<n>` (>= 1024) sets the rows; `0/off` or unset disables
-    /// it. `qwen4MoEDraftVocabularyRows` is the Qwen4-35B-A3B candidate (ids
-    /// past it are the tokenizer's multilingual extension).
+    /// can change. Unset: the smallest of `qwen4MoEDraftVocabularyTiers`
+    /// above every committed token, for `qwen4_moe` targets (token ids follow
+    /// BPE merge order: the 151,643-id Qwen2-era vocabulary carries English,
+    /// code and CJK, later ids other scripts); off for Flash-Next. `<n>`
+    /// (>= 1024) sets one prefix; `0/off` disables it.
     /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL=1` applies it to the first draft
     /// step too. Read once.
     static let draftVocabularyOverride: Int?? = {
@@ -1492,21 +1494,24 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }()
     static let draftVocabularyEveryStep: Bool =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"] == "1"
-    /// The Qwen2-era BPE vocabulary (ids below 151,643: English, code, CJK)
-    /// rounded up to a 64-row multiple; later ids extend other scripts.
-    static let qwen4MoEDraftVocabularyRows = 151_680
+    /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
+    static let qwen4MoEDraftVocabularyTiers = [65_536, 131_072, 151_680]
 
-    static func resolvedDraftVocabularyRows(modelType: String, override: Int??) -> Int? {
-        if let override { return override }
-        return nil
+    static func resolvedDraftVocabularyRows(
+        modelType: String, override: Int??, maximumHostToken: Int
+    ) -> Int? {
+        if let override {
+            guard let rows = override, maximumHostToken < rows else { return nil }
+            return rows
+        }
+        guard isMoETarget(modelType: modelType) else { return nil }
+        return qwen4MoEDraftVocabularyTiers.first { maximumHostToken < $0 }
     }
 
     private func draftVocabularyRows(maximumHostToken: Int) -> Int? {
-        guard let rows = Self.resolvedDraftVocabularyRows(
-            modelType: target.configuration.modelType, override: Self.draftVocabularyOverride),
-            maximumHostToken < rows
-        else { return nil }
-        return rows
+        Self.resolvedDraftVocabularyRows(
+            modelType: target.configuration.modelType, override: Self.draftVocabularyOverride,
+            maximumHostToken: maximumHostToken)
     }
 
     private func leadingRowLogits(hidden: MLXArray, rows: Int) -> MLXArray? {
