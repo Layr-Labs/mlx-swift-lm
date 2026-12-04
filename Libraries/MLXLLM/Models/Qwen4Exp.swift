@@ -1668,7 +1668,7 @@ final class Qwen4ExpTextModelInner: Module {
                     positionIds: positionIds,
                     captureRecurrentWindow: captureRecurrentWindow)
                 if let layerSubmission, case .pending(let branch, _, _) = residual {
-                    layerSubmission.submit(branch)
+                    Qwen4ExpDecodeProfile.timed("submit") { layerSubmission.submit(branch) }
                 }
             } else {
                 hiddenStates = layer.cbv2Forward(
