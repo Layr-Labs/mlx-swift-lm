@@ -666,7 +666,12 @@ extension Qwen4ExpHCFused {
             hidden: plan.hidden, width: width, downBits: bank.down.bits,
             injectBits: bank.injection.bits), bank.rows % 4 == 0
         {
-            let outputs = normHybridWideKernel(rows: bank.rows)(
+            // Several tokens (exact multirow rows folded into one window, or a
+            // verify window): token-minor dispatch order, every token's
+            // threadgroup of one weight quad back to back, so the quad is read
+            // once for all of them. Each threadgroup's arithmetic is unchanged.
+            let minor = tokens > 1 && plan.windowLimit > maxTokens && tokenMinorEnabled
+            let outputs = normHybridWideKernel(rows: bank.rows, tokenMinor: minor)(
                 [
                     hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
                     bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
@@ -677,7 +682,7 @@ extension Qwen4ExpHCFused {
                     ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
                     ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
                 ],
-                grid: (512, bank.rows / 4 + 1, tokens),
+                grid: minor ? (512, tokens, bank.rows / 4 + 1) : (512, bank.rows / 4 + 1, tokens),
                 threadGroup: (512, 1, 1),
                 outputShapes: [
                     residual ? [1, tokens, width] : [1], [1, tokens, width],
@@ -738,23 +743,42 @@ extension Qwen4ExpHCFused {
         return staged * 32 * 4 <= 30 * 1024 ? staged : nil
     }
 
+    /// `DARKBLOOM_QWEN4_HC_TOKEN_MINOR=0`: several tokens keep the
+    /// token-major dispatch order of the sixteen-way split.
+    static let tokenMinorByEnvironment =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_TOKEN_MINOR"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var tokenMinorOverride: Bool?
+    static var tokenMinorEnabled: Bool { tokenMinorOverride ?? tokenMinorByEnvironment }
+
     private static let normHybridWideLock = NSLock()
     nonisolated(unsafe) private static var normHybridWideKernels: [Int: MLXFast.MLXFastKernel] = [:]
 
-    static func normHybridWideKernel(rows: Int) -> MLXFast.MLXFastKernel {
+    static func normHybridWideKernel(rows: Int, tokenMinor: Bool = false) -> MLXFast.MLXFastKernel {
         normHybridWideLock.withLock {
-            if let kernel = normHybridWideKernels[rows] { return kernel }
+            let key = rows * 2 + (tokenMinor ? 1 : 0)
+            if let kernel = normHybridWideKernels[key] { return kernel }
+            let source =
+                tokenMinor
+                ? qwen4HCNormHybridWideSource(rows: rows)
+                    .replacingOccurrences(
+                        of: "const uint tg = threadgroup_position_in_grid.y;",
+                        with: "const uint tg = threadgroup_position_in_grid.z;")
+                    .replacingOccurrences(
+                        of: "const uint tok = threadgroup_position_in_grid.z;",
+                        with: "const uint tok = threadgroup_position_in_grid.y;")
+                : qwen4HCNormHybridWideSource(rows: rows)
             let kernel = MLXFast.metalKernel(
-                name: "qwen4_hc_norm_hybrid_w16_r\(rows)",
+                name: "qwen4_hc_norm_hybrid_w16_r\(rows)\(tokenMinor ? "_tm" : "")",
                 inputNames: [
                     "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
                     "down_b", "inject_w", "inject_s", "inject_b",
                 ],
                 outputNames: ["hidden", "normed", "combined"],
-                source: qwen4HCNormHybridWideSource(rows: rows),
+                source: source,
                 header: qwen4HCHybridHeader + qwen4HCNormHybridHeader,
                 ensureRowContiguous: true)
-            normHybridWideKernels[rows] = kernel
+            normHybridWideKernels[key] = kernel
             return kernel
         }
     }
