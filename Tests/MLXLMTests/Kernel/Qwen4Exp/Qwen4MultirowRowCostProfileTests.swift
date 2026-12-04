@@ -25,12 +25,17 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
 
     /// Median wall time (ms) of evaluating `build()`'s graph; the graph is
     /// built before the clock starts (only encoding and the GPU are timed).
+    /// Command buffers commit by dispatch count, as Qwen4 decode steps do
+    /// (`Qwen4ExpDecodeCommandBuffers`): MLX's 50 MB input bound would end a
+    /// buffer at every launch that binds an expert bank.
     private func medianMillis(_ build: () -> [MLXArray]) -> Double {
         var samples: [Double] = []
         for iteration in 0 ..< (warmup + timed) {
             let outputs = build()
             let start = DispatchTime.now().uptimeNanoseconds
-            eval(outputs)
+            GPU.withCommandBufferLimits(
+                GPU.CommandBufferLimits(operations: 400, megabytes: 1 << 20)
+            ) { eval(outputs) }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
             if iteration >= warmup { samples.append(elapsed) }
         }
@@ -275,21 +280,28 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
     func testQwen4MultirowMoELayoutCosts() throws {
         try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
         let blocks = try (0 ..< 4).map { try a3bMoE(seed: UInt64(1_000 + $0)) }
-        for (split, parallel) in [(true, true), (false, true), (true, false)] {
+        for (split, paired, parallel) in [
+            (true, false, true), (true, true, true), (false, false, true), (true, false, false),
+            (true, false, true),
+        ] {
             var costs: [Int: Double] = [:]
             for rows in rowCounts {
                 let x0 = input(rows: rows, seed: UInt64(1_100 + rows))
                 costs[rows] = Qwen4ExpAffineQMV.$frontSplitOverride.withValue(split) {
-                    Qwen4ExpAffineQMV.$tailParallelOverride.withValue(parallel) {
-                        medianMillis {
-                            var x = x0
-                            for block in blocks { x = block(x) }
-                            return [x]
+                    Qwen4ExpAffineQMV.$frontPairedOverride.withValue(paired) {
+                        Qwen4ExpAffineQMV.$tailParallelOverride.withValue(parallel) {
+                            medianMillis {
+                                var x = x0
+                                for block in blocks { x = block(x) }
+                                return [x]
+                            }
                         }
                     }
                 }
             }
-            report("moe.block split=\(split) tailParallel=\(parallel)", layers: blocks.count, costs)
+            report(
+                "moe.block split=\(split) paired=\(paired) tailParallel=\(parallel)",
+                layers: blocks.count, costs)
         }
     }
 
