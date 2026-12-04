@@ -47,7 +47,8 @@ final class CBv2UnboundedReasonTests: XCTestCase {
         // A chained successor still carries a row its predecessor's
         // finalization finished (stop / EOS): no scheduler record remains.
         let scheduler = scheduler()
-        let finished = CBv2Request(id: CBv2RequestID(12_901), promptTokens: [1, 2, 3, 4], maxTokens: 8)
+        let finished = CBv2Request(
+            id: CBv2RequestID(12_901), promptTokens: [1, 2, 3, 4], maxTokens: 8)
         try scheduler.enqueue(finished)
         _ = scheduler.finish(id: finished.id, reason: .stop)
         let target = request()
@@ -75,9 +76,18 @@ final class CBv2UnboundedReasonTests: XCTestCase {
 
     func testRetiredInFlightSwitchParsing() {
         XCTAssertFalse(SchedulerV2.retiredInFlightSwitch(environment: [:]))
-        XCTAssertFalse(SchedulerV2.retiredInFlightSwitch(environment: ["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": "0"]))
-        XCTAssertTrue(SchedulerV2.retiredInFlightSwitch(environment: ["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": " On "]))
-        XCTAssertTrue(SchedulerV2.retiredInFlightSwitch(environment: ["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": "1"]))
+        XCTAssertFalse(
+            SchedulerV2.retiredInFlightSwitch(environment: [
+                "DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": "0"
+            ]))
+        XCTAssertTrue(
+            SchedulerV2.retiredInFlightSwitch(environment: [
+                "DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": " On "
+            ]))
+        XCTAssertTrue(
+            SchedulerV2.retiredInFlightSwitch(environment: [
+                "DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT": "1"
+            ]))
     }
 
     func testUnownedPendingSampleAndInvalidPrefixPreviewHaveSeparateReasons() throws {

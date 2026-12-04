@@ -7,6 +7,8 @@
 // EngineV2, where enqueue, prefix adoption, the verdict, and activation are
 // serialized against engine steps.
 
+import Foundation
+
 /// Caller-owned policy inputs for first-token deadline admission.
 ///
 /// `deadline` is an absolute `ContinuousClock` instant. The engine reads its
@@ -314,10 +316,14 @@ extension SchedulerV2 {
     @TaskLocal static var retiredInFlightOverride: Bool? = nil
     static let retiredInFlightFromEnvironment = retiredInFlightSwitch(
         environment: ProcessInfo.processInfo.environment)
-    static var retiredInFlightEnabled: Bool { retiredInFlightOverride ?? retiredInFlightFromEnvironment }
+    static var retiredInFlightEnabled: Bool {
+        retiredInFlightOverride ?? retiredInFlightFromEnvironment
+    }
 
     static func retiredInFlightSwitch(environment: [String: String]) -> Bool {
-        guard let raw = environment["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT"] else { return false }
+        guard let raw = environment["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT"] else {
+            return false
+        }
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
