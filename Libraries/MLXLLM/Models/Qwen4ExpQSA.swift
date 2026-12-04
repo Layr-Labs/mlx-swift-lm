@@ -326,15 +326,15 @@ enum Qwen4ExpGatheredQSA {
             if maxBlocks > 0, let pooled {
                 let chunkIndexQueries = indexQueries[0..., start ..< stop, 0..., 0...]
                 let qOffset = queryStart + start
-                var blockScores: MLXArray
-                if Qwen4ExpNativeIndexer.matchesScoreGeometry(
-                    queryHeads: chunkIndexQueries.dim(2), headDim: indexerHeadDim),
-                    let nativeScores = Qwen4ExpNativeIndexer.scores(
-                        queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset)
-                {
-                    blockScores = nativeScores
-                } else {
-                    blockScores = portableIndexerScores(
+                let blockScores = Qwen4ExpDecodeProfile.substage("qsa.score") {
+                    if Qwen4ExpNativeIndexer.matchesScoreGeometry(
+                        queryHeads: chunkIndexQueries.dim(2), headDim: indexerHeadDim),
+                        let nativeScores = Qwen4ExpNativeIndexer.scores(
+                            queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset)
+                    {
+                        return nativeScores
+                    }
+                    let blockScores = portableIndexerScores(
                         queries: chunkIndexQueries, pooledKeys: pooled, headDim: indexerHeadDim)
                     let blockIds = int32Range(maxBlocks).reshaped([
                         1, 1, maxBlocks,
@@ -342,37 +342,45 @@ enum Qwen4ExpGatheredQSA {
                     let validBlocks = broadcast(
                         blockIds, to: [batch, chunkTokens, maxBlocks])
                         .< completeCounts.reshaped([batch, chunkTokens, 1])
-                    blockScores = MLX.where(
+                    return MLX.where(
                         validBlocks, blockScores, MLXArray(-Float.greatestFiniteMagnitude))
                 }
                 let selectedWidth = min(maxBlocks, blockBudget)
-                var selectedBlockRows = broadcast(
-                    int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
-                    to: [batch, chunkTokens, selectedWidth])
-                if maxBlocks > blockBudget {
-                    let ranked: MLXArray
-                    if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores) {
-                        ranked = nativeTopK.asType(.int32)
-                    } else {
-                        let kth = maxBlocks - blockBudget
-                        ranked = argPartition(blockScores, kth: kth, axis: -1)[
-                            0..., 0..., kth...
-                        ].asType(.int32)
+                let selectedBlockRows = Qwen4ExpDecodeProfile.substage("qsa.topk") {
+                    var selectedBlockRows = broadcast(
+                        int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
+                        to: [batch, chunkTokens, selectedWidth])
+                    if maxBlocks > blockBudget {
+                        let ranked: MLXArray
+                        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores) {
+                            ranked = nativeTopK.asType(.int32)
+                        } else {
+                            let kth = maxBlocks - blockBudget
+                            ranked = argPartition(blockScores, kth: kth, axis: -1)[
+                                0..., 0..., kth...
+                            ].asType(.int32)
+                        }
+                        selectedBlockRows = MLX.where(
+                            (completeCounts .<= Int32(blockBudget)).reshaped([
+                                batch, chunkTokens, 1,
+                            ]),
+                            selectedBlockRows.asType(ranked.dtype),
+                            ranked)
                     }
-                    selectedBlockRows = MLX.where(
-                        (completeCounts .<= Int32(blockBudget)).reshaped([batch, chunkTokens, 1]),
-                        selectedBlockRows.asType(ranked.dtype),
-                        ranked)
+                    return sorted(selectedBlockRows, axis: -1).asType(.int32)
                 }
-                selectedBlockRows = sorted(selectedBlockRows, axis: -1).asType(.int32)
                 if nativeEligible, selectedWidth == Qwen4ExpNativeSparseGQA.blockBudget,
-                    let native = Qwen4ExpNativeSparseGQA.attend(
-                        queries: queries[0..., 0..., start ..< stop, 0...],
-                        keys: keys,
-                        values: values,
-                        selectedBlocks: selectedBlockRows,
-                        qOffset: queryStart + start,
-                        outputPartitions: verifyOutputPartitions(queryTokens: queryTokens))
+                    let native = Qwen4ExpDecodeProfile.substage(
+                        "qsa.sparse",
+                        {
+                            Qwen4ExpNativeSparseGQA.attend(
+                                queries: queries[0..., 0..., start ..< stop, 0...],
+                                keys: keys,
+                                values: values,
+                                selectedBlocks: selectedBlockRows,
+                                qOffset: queryStart + start,
+                                outputPartitions: verifyOutputPartitions(queryTokens: queryTokens))
+                        }, arrays: { $0.map { [$0] } ?? [] })
                 {
                     Qwen4ExpQSAInvocation.recordNative()
                     outputs.append(native)

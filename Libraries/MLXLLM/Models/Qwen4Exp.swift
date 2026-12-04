@@ -909,15 +909,21 @@ final class Qwen4ExpAttention: Module {
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
                     && B <= CBv2Qwen4BatchPolicy.maximumCandidateRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
-        let qSplit = qwen4Linear(qProj, x).reshaped(B, L, attentionHeads, -1).split(
-            parts: 2, axis: -1)
-        let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
-        let gate = qSplit[1].reshaped(B, L, -1)
-        let keys = kNorm(qwen4Linear(kProj, x).reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
-            .asType(qsaType)
-        let values = qwen4Linear(vProj, x).reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
-            .asType(qsaType)
+        typealias P = Qwen4ExpDecodeProfile
+        let (queries, gate, keys, values) = P.substage(
+            "qsa.proj",
+            {
+                let qSplit = qwen4Linear(qProj, x).reshaped(B, L, attentionHeads, -1).split(
+                    parts: 2, axis: -1)
+                let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
+                let queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
+                let gate = qSplit[1].reshaped(B, L, -1)
+                let keys = kNorm(qwen4Linear(kProj, x).reshaped(B, L, kvHeads, -1))
+                    .transposed(0, 2, 1, 3).asType(qsaType)
+                let values = qwen4Linear(vProj, x).reshaped(B, L, kvHeads, -1)
+                    .transposed(0, 2, 1, 3).asType(qsaType)
+                return (queries, gate, keys, values)
+            }, arrays: { [$0.0, $0.1, $0.2, $0.3] })
         let output: MLXArray
         if B == 1 {
             output = attendProjected(
@@ -948,7 +954,7 @@ final class Qwen4ExpAttention: Module {
             }
             output = concatenated(rows, axis: 0)
         }
-        return qwen4Linear(oProj, output * sigmoid(gate))
+        return P.substage("qsa.out") { qwen4Linear(oProj, output * sigmoid(gate)) }
     }
 
     /// The original singleton attention arithmetic, after projection. A
@@ -994,10 +1000,14 @@ final class Qwen4ExpAttention: Module {
                 }
             }
         }
-        let (indexerReady, indexQueries) = updateIndexer(
-            hidden: x, cache: gatheredCache, offset: offset,
-            positionIds: positionIds, textPositions: textPositions, length: L,
-            indexProjection: indexProjection)
+        let (indexerReady, indexQueries) = Qwen4ExpDecodeProfile.substage(
+            "qsa.index",
+            {
+                updateIndexer(
+                    hidden: x, cache: gatheredCache, offset: offset,
+                    positionIds: positionIds, textPositions: textPositions, length: L,
+                    indexProjection: indexProjection)
+            }, arrays: { [$0.1].compactMap { $0 } + [queries, keys] })
         precondition(
             !batchedRow || (indexerReady && indexQueries != nil),
             "Qwen4 batched QSA is missing the row's committed index history")
@@ -1117,19 +1127,26 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA long-context text prefill cannot fall back to dense SDPA \(detail)")
             }
-            let views = gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values)
+            let views = Qwen4ExpDecodeProfile.substage(
+                "qsa.kv_write",
+                { gatheredCache.updateKVAndAdvanceOffsets(keys: keys, values: values) },
+                arrays: { $0.flatMap { [$0.keys, $0.values] } })
             precondition(views.count == 1, "Qwen4 gathered QSA is B1-only")
             let indexKeyNorm: (MLXArray) -> MLXArray = { self.indexer.kLayerNorm($0) }
             let applyIndexRope: (MLXArray, MLXArray) -> MLXArray = { states, positions in
                 self.applyIndexRope(states, positions: positions)
             }
             let kvLen = views[0].keys.dim(2)
-            let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
-                cache: gatheredCache,
-                compressRatio: indexer.compressRatio,
-                logicalTokens: kvLen,
-                indexKeyNorm: indexKeyNorm,
-                applyIndexRope: applyIndexRope)
+            let pooled = Qwen4ExpDecodeProfile.substage(
+                "qsa.pool",
+                {
+                    Qwen4ExpPooledIndex.reuseOrCompute(
+                        cache: gatheredCache,
+                        compressRatio: indexer.compressRatio,
+                        logicalTokens: kvLen,
+                        indexKeyNorm: indexKeyNorm,
+                        applyIndexRope: applyIndexRope)
+                }, arrays: { [$0] })
             guard
                 let indexKeys = Qwen4ExpIndexCapacity.logicalTokens(
                     gatheredCache.qwen4IndexKeys, length: kvLen),
@@ -1212,14 +1229,15 @@ final class Qwen4ExpAttention: Module {
                 "Qwen4 batched long-context attention cannot fall back to dense SDPA")
         }
         Qwen4ExpQSAInvocation.recordDense()
-        let output = cache.updateAndAttend(
-            queries: queries, keys: keys, values: values,
-            scale: scale, sinks: nil
-        )
-        .transposed(0, 2, 1, 3)
-        .reshaped(B, L, -1)
-        .asType(x.dtype)
-        return output
+        return Qwen4ExpDecodeProfile.substage("qsa.dense") {
+            cache.updateAndAttend(
+                queries: queries, keys: keys, values: values,
+                scale: scale, sinks: nil
+            )
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, -1)
+            .asType(x.dtype)
+        }
     }
 
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {

@@ -236,6 +236,33 @@ enum Qwen4ExpDecodeProfile {
         return result
     }
 
+    /// A prefill profile sub-stage (`DARKBLOOM_QWEN4_PREFILL_PROFILE=1`):
+    /// timed and synchronized like `stage`, accumulated over the layers and
+    /// listed after the stages (its time is inside its stage's). The body
+    /// alone otherwise.
+    @inline(__always)
+    static func substage<Result>(
+        _ name: String, _ body: () -> Result, arrays: (Result) -> [MLXArray]
+    ) -> Result {
+        guard prefillProfileEnabled, let sample = current, sample.mode == .synchronized else {
+            return body()
+        }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        Stream().synchronize()
+        let started = now()
+        let result = body()
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(arrays(result))
+        Stream().synchronize()
+        sample.add(name, now() &- started)
+        return result
+    }
+
+    @inline(__always)
+    static func substage(_ name: String, _ body: () -> MLXArray) -> MLXArray {
+        substage(name, body, arrays: { [$0] })
+    }
+
     /// Times a side effect (the per-layer submission) in build-only mode.
     @inline(__always)
     static func timed(_ name: String, _ body: () -> Void) {
@@ -286,9 +313,10 @@ enum Qwen4ExpDecodeProfile {
         let totalMs = Double(totalNs) / 1_000_000
         let modelMs = Double(sample.modelNs) / 1_000_000
         let outerMs = max(0, totalMs - modelMs)
-        // Substages are included in qsa; never double-count them as model work.
+        // Substages (`stage.part`) are included in their stage; never
+        // double-count them as model work.
         let accountedMs =
-            Double(sample.stageNs.filter { !$0.key.hasPrefix("qsa.") }.values.reduce(0, +))
+            Double(sample.stageNs.filter { !$0.key.contains(".") }.values.reduce(0, +))
             / 1_000_000
         let unaccountedMs = max(0, modelMs - accountedMs)
         let stages = stageOrder.map { "\($0)=\(fmt(sample.milliseconds($0)))ms" }
@@ -317,10 +345,9 @@ enum Qwen4ExpDecodeProfile {
                 + "model_other=\(fmt(unaccountedMs))ms "
                 + "cpu: \(cpuStages)"
         }
-        let details = ["qsa.kv_read", "qsa.pool", "qsa.attend"]
-            .filter { sample.stageNs[$0] != nil }
+        let details = sample.stageNs.keys.filter { $0.contains(".") }.sorted()
             .map { "\($0)=\(fmt(sample.milliseconds($0)))ms" }.joined(separator: " ")
-        emit(line + (details.isEmpty ? "" : " included_in_qsa: " + details))
+        emit(line + (details.isEmpty ? "" : " included_in_stages: " + details))
     }
 
     // MARK: - Coarse (lazy build vs final eval) sampling
