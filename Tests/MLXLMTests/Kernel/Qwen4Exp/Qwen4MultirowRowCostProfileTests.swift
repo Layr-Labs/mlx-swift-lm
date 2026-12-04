@@ -269,6 +269,30 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
         }
     }
 
+    /// MoE block launch layouts: the front's split (one quad a threadgroup,
+    /// gate and up in its two SIMD groups) or two quads a threadgroup, and
+    /// the tail's experts in parallel or one after another.
+    func testQwen4MultirowMoELayoutCosts() throws {
+        try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
+        let blocks = try (0 ..< 4).map { try a3bMoE(seed: UInt64(1_000 + $0)) }
+        for (split, parallel) in [(true, true), (false, true), (true, false)] {
+            var costs: [Int: Double] = [:]
+            for rows in rowCounts {
+                let x0 = input(rows: rows, seed: UInt64(1_100 + rows))
+                costs[rows] = Qwen4ExpAffineQMV.$frontSplitOverride.withValue(split) {
+                    Qwen4ExpAffineQMV.$tailParallelOverride.withValue(parallel) {
+                        medianMillis {
+                            var x = x0
+                            for block in blocks { x = block(x) }
+                            return [x]
+                        }
+                    }
+                }
+            }
+            report("moe.block split=\(split) tailParallel=\(parallel)", layers: blocks.count, costs)
+        }
+    }
+
     func testQwen4MultirowQSAProjectionAndMoELaunchCosts() throws {
         try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
         // QSA q/k/v/indexer fold at its production packing, 12 layers.
