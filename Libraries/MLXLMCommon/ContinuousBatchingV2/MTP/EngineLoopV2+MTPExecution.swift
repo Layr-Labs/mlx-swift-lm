@@ -211,6 +211,9 @@ extension EngineLoopV2 {
                 observation: CBv2MTPCommittedTargetObservation(
                     tokens: tokens, hidden: hidden),
                 detachedState: state)
+            observationDrafter?.observeCommittedHostTokens(
+                row.rec.tokens[row.start ..< row.start + row.count], startingAt: row.start,
+                requestState: state)
             retainObservationFence()
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))
@@ -801,6 +804,8 @@ extension EngineLoopV2 {
                     assistantState, id: row.rec.id,
                     maximumSequenceLength: row.rec.request.promptTokens.count
                         + max(row.rec.request.maxTokens, 1))
+                stateful.observeCommittedHostTokens(
+                    [carry.token][...], startingAt: carry.kvOffset, requestState: assistantState)
             }
             seedTokens.append(Int32(carry.token))
             carryHiddens.append(carry.hidden)

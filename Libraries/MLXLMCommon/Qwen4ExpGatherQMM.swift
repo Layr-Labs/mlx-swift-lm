@@ -135,6 +135,15 @@ enum Qwen4ExpGatherQMM: Sendable {
     /// and source.
     static let expertCount = 512
     static let minAssignments = 2048
+    /// Banks whose sorted prefill takes the expert tiles. A3B's 256-expert
+    /// bank prefills faster on the stock sorted gather (`gather_qmm_rhs`,
+    /// NAX on M5), so it keeps that; its decode still takes the QMV.
+    /// `DARKBLOOM_QWEN4_A3B_PREFILL_TILES=1` restores the tiles for A3B.
+    static var tileGeometries: [Qwen4ExpExpertGeometry] {
+        a3bPrefillTiles ? [.flashNext, .a3b] : [.flashNext]
+    }
+    static let a3bPrefillTiles: Bool =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_A3B_PREFILL_TILES"] == "1"
     static let bits = 4
     static let groupSize = 64
     static let blockM = 32
@@ -165,9 +174,9 @@ enum Qwen4ExpGatherQMM: Sendable {
         guard inputDim > 0, outputDim > 0 else { return false }
         guard inputDim % groupSize == 0, inputDim % blockK == 0 else { return false }
         guard outputDim % blockN == 0 else { return false }
-        // Each qualified bank: fused gate_up [E, 2I, H], split gate/up
-        // [E, I, H], down [E, H, I] (Flash-Next 512/2560/640, A3B 256/2048/512).
-        return Qwen4ExpExpertGeometry.qualified.contains { g in
+        // Each tile bank: fused gate_up [E, 2I, H], split gate/up [E, I, H],
+        // down [E, H, I] (Flash-Next 512/2560/640).
+        return tileGeometries.contains { g in
             guard experts == g.experts else { return false }
             let fused = inputDim == g.hidden && outputDim == 2 * g.intermediate
             let split = inputDim == g.hidden && outputDim == g.intermediate

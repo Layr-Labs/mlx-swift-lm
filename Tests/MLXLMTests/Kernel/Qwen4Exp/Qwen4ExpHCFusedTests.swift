@@ -37,12 +37,14 @@ extension KernelTests {
             Case(hidden: 2560, lowRank: 320, downBits: 4, injectBits: 5, upBits: 4),
         ]
 
-        static func mixer(_ c: Case, seed: UInt64) -> Qwen4ExpGatedResidual {
+        static func mixer(_ c: Case, seed: UInt64, useCombine: Bool = true)
+            -> Qwen4ExpGatedResidual
+        {
             var config = Qwen4ExpTextConfiguration()
             config.hiddenSize = c.hidden
             config.hcCount = 4
             config.hcLowrank = c.lowRank
-            let mixer = Qwen4ExpGatedResidual(config)
+            let mixer = Qwen4ExpGatedResidual(config, useCombine: useCombine)
             let width = 4 * c.hidden
             func bank(_ rows: Int, _ inputs: Int, _ bits: Int, _ seed: UInt64) -> QuantizedLinear {
                 let packed = Support.packed([rows, inputs], bits: bits, groupSize: 64, seed: seed)
@@ -50,11 +52,13 @@ extension KernelTests {
                     weight: packed.weight, scales: packed.scales, biases: packed.biases,
                     groupSize: 64, bits: bits)
             }
-            let modules: [(String, Module)] = [
+            var modules: [(String, Module)] = [
                 ("input_mix_weight_down", bank(c.lowRank, width, c.downBits, seed)),
                 ("input_mix_weight_up", bank(width, c.lowRank, c.upBits, seed + 1)),
-                ("block_inject_weight", bank(4, width, c.injectBits, seed + 2)),
             ]
+            if useCombine {
+                modules.append(("block_inject_weight", bank(4, width, c.injectBits, seed + 2)))
+            }
             mixer.update(modules: ModuleChildren.unflattened(modules))
             let norm = (MLXRandom.normal([width], key: MLXRandom.key(seed + 3)) * 0.1)
                 .asType(.bfloat16)
@@ -106,6 +110,226 @@ extension KernelTests {
                 #expect(bits(fusedPlain.2) == bits(reference.1.2), "\(label) plain injection")
             }
             Memory.clearCache()
+        }
+
+        /// The two-launch mixer (norm folded into the hybrid projection)
+        /// against the three-launch mixer: hidden, mixed and injection bit
+        /// for bit, with and without a pending injection, every verify width
+        /// with the token-grouped kernels on and off, and a folded window of
+        /// multirow decode rows.
+        @Test(arguments: cases)
+        func twoLaunchMixerMatchesThreeLaunches(_ c: Case) throws {
+            let mixer = Self.mixer(c, seed: UInt64(9700 + c.hidden + c.downBits + c.upBits))
+            let bits = Support.bitPatterns
+            for (tokens, foldedRows) in (1 ... Qwen4ExpHCFused.maxTokens).map({ ($0, false) })
+                + [(12, true)]
+            {
+                let seed = UInt64(9800 + c.hidden + tokens)
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: seed)
+                let branch = Support.input([1, tokens, c.hidden], seed: seed + 1)
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.bfloat16)
+                eval(injection)
+                let plan = try #require(mixer.fusedPlan(hyper, foldedRows: foldedRows))
+                let inject = try #require(mixer.blockInjectWeight)
+                for grouped in [false, true] {
+                    for pending in [false, true] {
+                        let label = "\(c) T=\(tokens) grouped=\(grouped) pending=\(pending)"
+                        func run(_ two: Bool) throws -> (MLXArray, MLXArray, MLXArray) {
+                            try #require(
+                                Qwen4ExpHCFused.$twoLaunchOverride.withValue(two) {
+                                    Qwen4ExpHCFused.apply(
+                                        plan, hyper: hyper,
+                                        pending: pending ? (branch, injection) : nil,
+                                        norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                                        injection: inject, tokenGrouped: grouped)
+                                }, "\(label)")
+                        }
+                        let two = try run(true)
+                        let three = try run(false)
+                        eval(two.0, two.1, two.2, three.0, three.1, three.2)
+                        #expect(bits(two.0) == bits(three.0), "\(label) hidden")
+                        #expect(bits(two.1) == bits(three.1), "\(label) mixed")
+                        #expect(bits(two.2) == bits(three.2), "\(label) injection")
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// The split launch's float lane chains, without the final BF16
+        /// rounding that could hide a one-ulp difference: both paths run at
+        /// T = float32 (the projections' scales and biases widened exactly),
+        /// and the down/inject outputs and normed streams must match the
+        /// norm launch + hybrid launch bit for bit. Random inputs, mixed-sign
+        /// effective weights and per-group scales; with and without a pending
+        /// injection; one and three tokens.
+        @Test(arguments: cases)
+        func splitChainsKeepTheFloatChainBits(_ c: Case) throws {
+            let mixer = Self.mixer(c, seed: UInt64(9750 + c.hidden + c.downBits + c.injectBits))
+            let injectBank = try #require(mixer.blockInjectWeight)
+            let bank = try #require(
+                Qwen4ExpHCHybrid.compatible(down: mixer.inputMixWeightDown, injection: injectBank))
+            let width = 4 * c.hidden
+            // Geometries the split launch does not take keep three launches.
+            guard
+                let staged = Qwen4ExpHCFused.stagedBlocks(
+                    hidden: c.hidden, width: width, downBits: c.downBits,
+                    injectBits: c.injectBits)
+            else { return }
+            let f32 = { (a: MLXArray) in a.asType(.float32) }
+            let downS = f32(bank.down.scales)
+            let downB = f32(bank.down.biases!)
+            let injS = f32(bank.injection.scales)
+            let injB = f32(bank.injection.biases!)
+            let eps = MLXArray([mixer.hcNorm.eps])
+            let inverse = MLXArray([Float(1.0 / Double(c.hidden))])
+            let bits = Support.bitPatterns
+            for tokens in [1, 3] {
+                let seed = UInt64(9760 + c.hidden + tokens)
+                let hyper = (Support.input([1, tokens, width], seed: seed) * 3).asType(.float32)
+                let branch = (Support.input([1, tokens, c.hidden], seed: seed + 1) * 2)
+                    .asType(.float32)
+                let inject = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.float32)
+                eval(hyper, branch, inject)
+                for residual in [false, true] {
+                    let label = "\(c) T=\(tokens) residual=\(residual)"
+                    let norm = Qwen4ExpHCFused.normKernel(
+                        [hyper, branch, inject, mixer.hcNorm.weight, eps, inverse],
+                        template: [
+                            ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                            ("H", c.hidden), ("RESIDUAL", residual),
+                        ],
+                        grid: (c.hidden / 4, 4, tokens), threadGroup: (c.hidden / 4, 1, 1),
+                        outputShapes: [[1, tokens, width], [1, tokens, width]],
+                        outputDTypes: [.float32, .float32])
+                    let hybrid = Qwen4ExpHCHybrid.kernel(rows: bank.rows)(
+                        [norm[1], bank.down.weight, downS, downB, bank.injection.weight, injS, injB],
+                        template: [
+                            ("T", MLX.DType.float32), ("DOWN_BITS", c.downBits),
+                            ("INJECT_BITS", c.injectBits), ("K", width),
+                        ],
+                        grid: (32, 2 * (bank.rows / 8 + 1), tokens), threadGroup: (32, 2, 1),
+                        outputShapes: [[1, tokens, bank.rows + 4]], outputDTypes: [.float32])
+                    let split = Qwen4ExpHCFused.normHybridKernel(rows: bank.rows)(
+                        [
+                            hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                            bank.down.weight, downS, downB, bank.injection.weight, injS, injB,
+                        ],
+                        template: [
+                            ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                            ("H", c.hidden), ("RESIDUAL", residual), ("DOWN_BITS", c.downBits),
+                            ("INJECT_BITS", c.injectBits), ("K", width), ("STAGED", staged),
+                        ],
+                        grid: (256, bank.rows / 8 + 1, tokens), threadGroup: (256, 1, 1),
+                        outputShapes: [
+                            residual ? [1, tokens, width] : [1], [1, tokens, width],
+                            [1, tokens, bank.rows + 4],
+                        ],
+                        outputDTypes: [.float32, .float32, .float32])
+                    eval(norm[0], norm[1], hybrid[0], split[0], split[1], split[2])
+                    #expect(bits(split[1]) == bits(norm[1]), "\(label) normed")
+                    #expect(bits(split[2]) == bits(hybrid[0]), "\(label) down/inject chains")
+                    if residual {
+                        #expect(bits(split[0]) == bits(norm[0]), "\(label) hidden")
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// Prefill chunks wider than the compiled trace: the norm and tail
+        /// kernels around the canonical projections give the canonical
+        /// graph's bits for the plain call, the call with a pending injection
+        /// and the final mixer. 2048 tokens reach `Qwen4ExpAffineQMM` (4-bit
+        /// banks) and MLX's qmm (8-bit, below the W8 floor).
+        @Test(arguments: cases)
+        func prefillMixerMatchesTheCanonicalGraph(_ c: Case) throws {
+            let seed = UInt64(9700 + c.hidden + c.downBits + c.upBits)
+            let mixer = Self.mixer(c, seed: seed)
+            let final = Self.mixer(c, seed: seed, useCombine: false)
+            for tokens in [17, 40, 333, 2048] {
+                let seed = UInt64(9800 + c.hidden + tokens)
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: seed)
+                let branch = Support.input([1, tokens, c.hidden], seed: seed + 1)
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.bfloat16)
+                eval(injection)
+                let label = "\(c) T=\(tokens)"
+                try #require(mixer.prefillPlan(hyper) != nil, "\(label)")
+                #expect(
+                    mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
+
+                let before = Qwen4ExpHCFusedInvocation.prefillSnapshot()
+                let naxBefore = Qwen4ExpHCPrefillNaxInvocation.snapshot()
+                let folded = mixer.injectThenProject(
+                    branch: branch, hyper: hyper, injection: injection)
+                let plain = mixer(hyper)
+                let finalMixed = final.mix(hyper)
+                eval(folded.0, folded.1, folded.2, plain.0, plain.2, finalMixed)
+                #expect(Qwen4ExpHCFusedInvocation.prefillSnapshot() == before + 3, "\(label)")
+                // The tensor-unit up projection serves rows MLX gives its NAX qmm.
+                let nax =
+                    Qwen4ExpHCPrefillNax.available && tokens >= Qwen4ExpHCPrefillNax.minimumRows
+                    && !Qwen4ExpAffineQMM.matchesGeometry(
+                        tokens: tokens, inputDim: c.lowRank, outputDim: 4 * c.hidden,
+                        bits: c.upBits, groupSize: 64)
+                #expect(
+                    Qwen4ExpHCPrefillNaxInvocation.snapshot() - naxBefore == (nax ? 3 : 0),
+                    "\(label)")
+
+                let stream = Qwen4ExpGatedResidual.hyperInjectionGraph(
+                    branch: branch, hyper: hyper, injection: injection)
+                let canonicalFolded = mixer.projectCanonical(stream)
+                let canonicalPlain = mixer.projectCanonical(hyper)
+                let canonicalFinal = final.projectCanonical(hyper)
+                eval(
+                    stream, canonicalFolded.mixed, canonicalFolded.injection,
+                    canonicalPlain.mixed, canonicalPlain.injection, canonicalFinal.mixed)
+
+                let bits = Support.bitPatterns
+                #expect(bits(folded.0) == bits(stream), "\(label) hidden")
+                #expect(bits(folded.1) == bits(canonicalFolded.mixed), "\(label) mixed")
+                #expect(bits(folded.2) == bits(canonicalFolded.injection), "\(label) injection")
+                #expect(bits(plain.0) == bits(canonicalPlain.mixed), "\(label) plain mixed")
+                #expect(
+                    bits(plain.2) == bits(canonicalPlain.injection), "\(label) plain injection")
+                #expect(bits(finalMixed) == bits(canonicalFinal.mixed), "\(label) final mixed")
+            }
+            Memory.clearCache()
+        }
+
+        /// With the tensor-unit up projection off, the prefill mixer keeps the
+        /// same bits.
+        @Test func prefillNaxKillSwitchKeepsTheBits() throws {
+            let c = Self.cases[2]
+            let mixer = Self.mixer(c, seed: 9950)
+            let hyper = Support.input([1, 300, 4 * c.hidden], seed: 9951)
+            let on = mixer(hyper)
+            eval(on.0, on.2)
+            let off = Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: "0"]) {
+                #expect(!Qwen4ExpHCPrefillNax.isEnabled())
+                let off = mixer(hyper)
+                eval(off.0, off.2)
+                return off
+            }
+            #expect(Support.bitPatterns(on.0) == Support.bitPatterns(off.0))
+            #expect(Support.bitPatterns(on.2) == Support.bitPatterns(off.2))
+        }
+
+        /// Decode and verify widths, other dtypes, B > 1 and the kill switch
+        /// keep their paths.
+        @Test func prefillPlanCoversOnlyWideB1Chunks() {
+            let mixer = Self.mixer(Self.cases[0], seed: 9900)
+            #expect(mixer.prefillPlan(Support.input([1, 17, 8192], seed: 9901)) != nil)
+            #expect(mixer.prefillPlan(Support.input([1, 16, 8192], seed: 9902)) == nil)
+            #expect(mixer.prefillPlan(Support.input([2, 32, 8192], seed: 9903)) == nil)
+            #expect(
+                mixer.prefillPlan(Support.input([1, 32, 8192], dtype: .float16, seed: 9904)) == nil)
+            Support.withEnvironment([Qwen4ExpHCFused.prefillEnvFlag: "0"]) {
+                #expect(mixer.prefillPlan(Support.input([1, 32, 8192], seed: 9905)) == nil)
+            }
         }
 
         /// Widths past MLX's looped norm reduction, other dtypes, B > 1 and

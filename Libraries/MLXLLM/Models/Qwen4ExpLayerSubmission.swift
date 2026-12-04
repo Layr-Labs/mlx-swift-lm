@@ -19,6 +19,19 @@ enum Qwen4ExpLayerSubmission {
         environment[flag, default: "1"] == "1"
     }
 
+    /// `DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY=<n>`: submit after every n-th layer
+    /// instead of every layer (default 1). Each submission is one MLX
+    /// evaluation with its own fixed host cost (events, commit, graph walk);
+    /// evaluation order only, never the arithmetic.
+    static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
+
+    static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
+        guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), value >= 1
+        else { return 1 }
+        return value
+    }
+
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
     /// enqueue points move.
@@ -35,18 +48,33 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        return Plan(batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native)
+        return Plan(
+            batchSize: batchSize, sequenceWidth: sequenceWidth, caches: native,
+            every: every(environment: environment))
     }
 
-    struct Plan {
-        var batchSize: Int = 1
+    final class Plan {
+        let batchSize: Int
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
+        let every: Int
+        private var layersSinceSubmit = 0
 
-        /// Enqueue only the current valid layer. The engine continues to own
-        /// final evaluation roots, recurrent commit, page fences and retirement.
+        init(batchSize: Int = 1, sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1) {
+            self.batchSize = batchSize
+            self.sequenceWidth = sequenceWidth
+            self.caches = caches
+            self.every = max(1, every)
+        }
+
+        /// Enqueue only the current valid layer (every `every`-th call). The
+        /// engine continues to own final evaluation roots, recurrent commit,
+        /// page fences and retirement.
         @discardableResult
         func submit(_ hidden: MLXArray) -> Bool {
+            layersSinceSubmit += 1
+            guard layersSinceSubmit >= every else { return false }
+            layersSinceSubmit = 0
             guard hidden.ndim == 3, hidden.dim(0) == batchSize, hidden.dim(1) == sequenceWidth,
                 caches.allSatisfy({ !$0.qwen4HasWriteFault })
             else { return false }

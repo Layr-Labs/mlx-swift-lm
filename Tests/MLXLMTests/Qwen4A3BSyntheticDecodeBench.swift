@@ -81,7 +81,7 @@ final class Qwen4A3BSyntheticDecodeBench: XCTestCase {
         let backend = try PagedKVBackend(
             layerKinds: kinds,
             config: .init(
-                capacityBytes: 512 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 4096,
+                capacityBytes: 4 << 30, maxPrefillChunk: chunk, nominalMaxSequenceLength: 4096,
                 segmentSizeBytes: 1 << 20, layerDTypes: observed.layerDTypes))
         let engine = EngineV2(
             model: adapter, layerKinds: kinds, backend: backend,

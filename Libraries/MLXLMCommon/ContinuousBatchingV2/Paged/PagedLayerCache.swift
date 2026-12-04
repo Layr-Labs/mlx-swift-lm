@@ -1068,7 +1068,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// windows can move `start` per column, so those stay on the per-column
     /// gather. Same terminal as `decodeExactSDPA`; only the gather is shared.
     /// One symbolic-`.causal` SDPA on the rectangle failed frozen 1K
-    /// (`c3040910…` vs `54e2a1f5…`); do not reopen that path.
+    /// (`c3040910…` vs `54e2a1f5…`): at 1,024+ keys MLX takes its two-pass
+    /// kernel, whose blocking depends on the key count. Below that threshold
+    /// Qwen4 QSA windows take one causal call (`PagedCausalVectorVerify`,
+    /// which states why each column keeps its bits there).
     private func decodeExactRectangularSDPA(
         queries: MLXArray, keys: MLXArray?, values: MLXArray?,
         rows: [PagedSequenceKV], scale: Float, sinks: MLXArray?
@@ -1107,6 +1110,23 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 ?? row.gatherRange(start: finalRange.start, count: finalRange.length)
             let attnKeys = cast(gatheredKeys, to: queries.dtype)
             let attnValues = cast(gatheredValues, to: queries.dtype)
+            if PagedCausalVectorVerify.applies(
+                enabled: kind.qwen4IndexerCompressRatio != nil, width: width,
+                queryHeads: queries.dim(1), kvHeads: attnKeys.dim(1),
+                keysStart: finalRange.start, keys: finalRange.length,
+                columnLengths: (0 ..< width).map {
+                    attendRange(row: row, qPosFromEnd: width - 1 - $0)
+                })
+            {
+                // One causal vector-kernel call: column t visits exactly the
+                // keys of its own prefix, in the same per-simdgroup order.
+                outputs.append(
+                    MLXFast.scaledDotProductAttention(
+                        queries: queries[index ..< index + 1], keys: attnKeys, values: attnValues,
+                        scale: scale, mask: .causal, sinks: querySinks))
+                PagedCausalVectorVerify.record()
+                continue
+            }
             var columns: [MLXArray] = []
             columns.reserveCapacity(width)
             for t in 0 ..< width {

@@ -294,6 +294,17 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// expert while it builds this drafter's verify windows
     /// (`SwitchGLUSortScope`). nil keeps the target's own threshold.
     var verifySortMinimumAssignments: Int? { get }
+    /// True when the marginal depth policy keeps its measured round costs
+    /// fresh (`CBv2MTPRawCostEstimator.refreshesColdEstimates`): the first
+    /// isolated plain (depth-zero) step cost is a warm-up, like the first
+    /// sample at each positive depth, and the plain step is probed again
+    /// before it is used; a sample under half a depth's estimate replaces it;
+    /// and a measured depth the policy has not run for
+    /// `CBv2MTPRawCostEstimator.staleProbeInterval` isolated steps is run once.
+    /// Without it, one cold sample (a fresh engine's first decode, a window
+    /// width's first kernel compiles) holds the depth choice for the engine's
+    /// life: the deepest depth or none. Tokens are unaffected. Default false.
+    var refreshesColdCostEstimates: Bool { get }
     /// Variable request-owned residency outside target KV. Admission charges
     /// this conservatively for every reserved token when the drafter is active.
     var requestStateBytesPerToken: Int { get }
@@ -342,6 +353,7 @@ extension CBv2MTPDrafter {
     public var prefersBatchedRectangularAttention: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
+    public var refreshesColdCostEstimates: Bool { false }
 }
 
 /// Opaque, request-owned assistant state. It is deliberately distinct from
@@ -465,6 +477,26 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// Host values of trusted target tokens the request just committed, at
+    /// absolute positions `start...`: prompt and decode inputs, each round's
+    /// seed and each round's kept tokens (a position may repeat with the same
+    /// token). Host integers the engine already holds, never device work, so
+    /// a drafter may adapt its proposals to the request's text. Drafts only
+    /// decide how many target tokens a round accepts. Default no-op.
+    func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState)
+    /// Drafts the drafter will propose by copying from the request's own
+    /// context this round, at most `limit` (0: none, the depth policy
+    /// decides). Must be a pure function of the request state the drafter
+    /// will see when the round's first draft step runs. A positive count
+    /// sets the round's depth (bounded by every ordinary limit), and the
+    /// round's outcome does not train the policy's acceptance estimates.
+    /// Default 0.
+    func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int
+    /// True between a round's first draft step and its finalize/discard when
+    /// the round's drafts were copied from the context. Default false.
+    func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
     /// Opt-in observation-fenced assistants receive this after all current
     /// evaluationTargets have completed, before finalization/retirement. A
     /// model may drain its retained construction stream and reconcile measured
@@ -491,6 +523,12 @@ extension CBv2MTPRequestStatefulDrafter {
     public var supportsDepthZeroChaining: Bool { false }
     public var pricesCohortPlainStepsAsChained: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState
+    ) {}
+    public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
+    public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],

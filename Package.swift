@@ -239,6 +239,7 @@ let package = Package(
             resources: [
                 .process("Resources/1080p_30.mov"),
                 .copy("Resources/MiMoOpenRouter"),
+                .copy("Resources/Qwen4ChatEncoder"),
                 .process("Resources/audio_only.mov"),
                 .process("Resources/flint-oracle.json"),
                 .process("Resources/Gemma4MTPPrompts.json"),

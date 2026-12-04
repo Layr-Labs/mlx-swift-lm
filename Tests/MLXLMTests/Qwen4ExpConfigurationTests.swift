@@ -411,11 +411,11 @@ final class Qwen4ExpConfigurationTests: XCTestCase {
         XCTAssertTrue(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 640, outputDim: 2560, experts: 512))
-        // A3B fused gate_up [256, 1024, 2048] and down [256, 2048, 512].
-        XCTAssertTrue(
+        // A3B prefill keeps the stock sorted gather.
+        XCTAssertFalse(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 2048, outputDim: 1024, experts: 256))
-        XCTAssertTrue(
+        XCTAssertFalse(
             Qwen4ExpGatherQMM.matchesGeometry(
                 assignments: 81920, inputDim: 512, outputDim: 2048, experts: 256))
         // A shape of one checkpoint over the other's bank is not served.

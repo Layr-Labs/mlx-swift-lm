@@ -59,6 +59,8 @@ enum Qwen4ExpDecodeProfile {
         var stageCpuNs: [String: UInt64] = [:]
         var modelNs: UInt64 = 0
         var modelCpuNs: UInt64 = 0
+        /// Printed after the line's prefix when set (e.g. `mtp-draft`).
+        var tag = ""
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
 
         init(callIndex: Int, contextTokens: Int, width: Int = 1, rows: Int = 1, mode: Mode) {
@@ -202,6 +204,38 @@ enum Qwen4ExpDecodeProfile {
         return sample
     }
 
+    /// `DARKBLOOM_QWEN4_PREFILL_PROFILE=1`: a synchronized per-stage sample of
+    /// every B1 prefill chunk (diagnostic; the stage syncs add a little time).
+    static let prefillProfileEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_PROFILE"] == "1"
+
+    static func beginPrefill(inputs: MLXArray, contextTokens: Int) -> Sample? {
+        guard prefillProfileEnabled, inputs.ndim == 2, inputs.dim(0) == 1 else { return nil }
+        lock.lock()
+        fineCalls += 1
+        let sample = Sample(
+            callIndex: fineCalls, contextTokens: contextTokens, width: inputs.dim(1),
+            mode: .synchronized)
+        activeSample = sample
+        lock.unlock()
+        return sample
+    }
+
+    /// A synchronized sample of one Lightning MTP draft step
+    /// (`DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE=stages`); the caller ends it with
+    /// `endFine`. Diagnostic only.
+    static func beginDraft(width: Int, contextTokens: Int) -> Sample {
+        lock.lock()
+        fineCalls += 1
+        let sample = Sample(
+            callIndex: fineCalls, contextTokens: contextTokens, width: width,
+            mode: .synchronized)
+        sample.tag = "mtp-draft "
+        activeSample = sample
+        lock.unlock()
+        return sample
+    }
+
     /// In build-only mode `graphBuildNs` is the un-forced construction time
     /// of the whole call; the final eval is then timed separately so the
     /// line reads like `[qwen4-decode-coarse]` with a per-stage breakdown.
@@ -235,6 +269,33 @@ enum Qwen4ExpDecodeProfile {
         }
         sample.add(name, now() &- started, cpu: cpuNow() &- startedCpu)
         return result
+    }
+
+    /// A prefill profile sub-stage (`DARKBLOOM_QWEN4_PREFILL_PROFILE=1`):
+    /// timed and synchronized like `stage`, accumulated over the layers and
+    /// listed after the stages (its time is inside its stage's). The body
+    /// alone otherwise.
+    @inline(__always)
+    static func substage<Result>(
+        _ name: String, _ body: () -> Result, arrays: (Result) -> [MLXArray]
+    ) -> Result {
+        guard prefillProfileEnabled, let sample = current, sample.mode == .synchronized else {
+            return body()
+        }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        Stream().synchronize()
+        let started = now()
+        let result = body()
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(arrays(result))
+        Stream().synchronize()
+        sample.add(name, now() &- started)
+        return result
+    }
+
+    @inline(__always)
+    static func substage(_ name: String, _ body: () -> MLXArray) -> MLXArray {
+        substage(name, body, arrays: { [$0] })
     }
 
     /// Times a side effect (the per-layer submission) in build-only mode.
@@ -287,9 +348,10 @@ enum Qwen4ExpDecodeProfile {
         let totalMs = Double(totalNs) / 1_000_000
         let modelMs = Double(sample.modelNs) / 1_000_000
         let outerMs = max(0, totalMs - modelMs)
-        // Substages are included in qsa; never double-count them as model work.
+        // Substages (`stage.part`) are included in their stage; never
+        // double-count them as model work.
         let accountedMs =
-            Double(sample.stageNs.filter { !$0.key.hasPrefix("qsa.") }.values.reduce(0, +))
+            Double(sample.stageNs.filter { !$0.key.contains(".") }.values.reduce(0, +))
             / 1_000_000
         let unaccountedMs = max(0, modelMs - accountedMs)
         let stages = stageOrder.map { "\($0)=\(fmt(sample.milliseconds($0)))ms" }
@@ -298,7 +360,7 @@ enum Qwen4ExpDecodeProfile {
         switch sample.mode {
         case .synchronized:
             line =
-                "[qwen4-decode-profile] synchronized diagnostic call=\(sample.callIndex) "
+                "[qwen4-decode-profile] \(sample.tag)synchronized diagnostic call=\(sample.callIndex) "
                 + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "total=\(fmt(totalMs))ms model=\(fmt(modelMs))ms "
                 + "outer+logits=\(fmt(outerMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"
@@ -318,10 +380,9 @@ enum Qwen4ExpDecodeProfile {
                 + "model_other=\(fmt(unaccountedMs))ms "
                 + "cpu: \(cpuStages)"
         }
-        let details = ["qsa.kv_read", "qsa.pool", "qsa.attend"]
-            .filter { sample.stageNs[$0] != nil }
+        let details = sample.stageNs.keys.filter { $0.contains(".") }.sorted()
             .map { "\($0)=\(fmt(sample.milliseconds($0)))ms" }.joined(separator: " ")
-        emit(line + (details.isEmpty ? "" : " included_in_qsa: " + details))
+        emit(line + (details.isEmpty ? "" : " included_in_stages: " + details))
     }
 
     // MARK: - Coarse (lazy build vs final eval) sampling

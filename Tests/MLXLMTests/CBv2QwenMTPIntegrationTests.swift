@@ -27,6 +27,12 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     }
     var restoreHook: (() -> Void)?
     var failsConfiguration = false
+    var coldBaselineWarmup = false
+    /// `copiedDraftCount` result, capped by the caller's limit.
+    var copiedDrafts = 0
+    func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
+        min(copiedDrafts, limit)
+    }
 
     func capturePrefixCheckpoint(
         requestState: any CBv2MTPRequestState, targetInputCount: Int
@@ -91,6 +97,22 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     var requestStateBytesPerToken: Int { 8 }
     var requestStateTokenGranularity: Int { 256 }
     var requestStateTokenAllocationPadding: Int { 1 }
+    var refreshesColdCostEstimates: Bool { coldBaselineWarmup }
+    /// Every token `observeCommittedHostTokens` reported, by position, and
+    /// whether any position was reported with two different tokens.
+    private(set) var hostTokens: [Int: Int] = [:]
+    private(set) var hostTokenConflict = false
+    func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState
+    ) {
+        for (offset, token) in tokens.enumerated() {
+            if let previous = hostTokens[start + offset], previous != token {
+                hostTokenConflict = true
+            }
+            hostTokens[start + offset] = token
+        }
+    }
 
     func makeRequestState() -> any CBv2MTPRequestState {
         created += 1
@@ -454,6 +476,172 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(driver.controllerDecision.reason == "explore_cost")
     }
 
+    @Test("an opted-in drafter re-measures the plain step after a cold first sample")
+    func coldBaselineSampleIsAWarmup() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        drafter.coldBaselineWarmup = true
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        func isolatedPlainStep(_ nanos: UInt64) -> CBv2MTPDepthDecision {
+            driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+            let decision = driver.controllerDecision
+            driver.recordStepCost(
+                .init(
+                    decision: decision, actualDepth: 0, costEligible: true,
+                    chained: false, seedOnly: false),
+                wallTimeNanos: nanos, finalizedPlainWork: true,
+                finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
+            return decision
+        }
+        // The engine's first decode: cold kernels, ten times the steady cost.
+        #expect(isolatedPlainStep(120_000_000).reason == "warmup_baseline")
+        #expect(driver.metricsSnapshot().costInputs.allSatisfy { $0.depth != 0 })
+        // The warm-up left the baseline unmeasured, so the next plan probes again.
+        #expect(isolatedPlainStep(12_000_000).reason == "warmup_baseline")
+        let baseline = try #require(driver.metricsSnapshot().costInputs.first { $0.depth == 0 })
+        #expect(baseline.samples == 1 && baseline.ewmaWallTimeNanos == 12_000_000)
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        #expect(driver.controllerDecision.reason == "explore_cost")
+        // A third isolated plain step is an ordinary steady-state sample.
+        driver.recordStepCost(
+            .init(
+                decision: CBv2MTPDepthDecision(
+                    depth: 0, decodeRowBucket: 1, reason: "unprofitable", isExploration: false),
+                actualDepth: 0, costEligible: true, chained: false, seedOnly: false),
+            wallTimeNanos: 12_000_000, finalizedPlainWork: true,
+            finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
+        #expect(driver.metricsSnapshot().costInputs.first { $0.depth == 0 }?.samples == 2)
+    }
+
+    @Test("a cold positive-depth cost is re-measured instead of parking the policy at zero")
+    func coldRoundCostIsRemeasured() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        drafter.coldBaselineWarmup = true
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        let id = CBv2RequestID(7)
+        func record(depth: Int, nanos: UInt64) {
+            let decision = CBv2MTPDepthDecision(
+                depth: depth, decodeRowBucket: 1, reason: "marginal_policy", isExploration: false)
+            driver.recordStepCost(
+                .init(
+                    decision: decision, actualDepth: depth, costEligible: true,
+                    chained: false, seedOnly: false),
+                wallTimeNanos: nanos, finalizedPlainWork: depth == 0,
+                finalizedSeedIDs: [], finalizedVerification: depth > 0,
+                claimedSeedCostNanos: 0)
+        }
+        func depth() -> Int {
+            driver.marginalDepth(
+                for: id, offeredDepth: 4, remainingTokens: 400, verificationLimit: 7,
+                decodeRowBucket: 1)
+        }
+        // Warm-ups, then a warm plain step and depth 1, then a cold depth-2
+        // sample (that width's first kernel compiles): the slope says never draft.
+        record(depth: 0, nanos: 120_000_000)
+        record(depth: 0, nanos: 12_000_000)
+        record(depth: 1, nanos: 90_000_000)
+        record(depth: 1, nanos: 15_000_000)
+        record(depth: 2, nanos: 90_000_000)
+        record(depth: 2, nanos: 56_000_000)
+        #expect(depth() == 0)
+        // Plain steps age the measured depths; the stalest is probed once due.
+        // Depth 1 was last run two isolated samples before depth 2.
+        let interval = CBv2MTPRawCostEstimator.staleProbeInterval
+        for _ in 0 ..< interval - 3 { record(depth: 0, nanos: 12_000_000) }
+        #expect(depth() == 0)
+        record(depth: 0, nanos: 12_000_000)
+        #expect(depth() == 1)
+        // A second warm depth-1 sample outweighs the cold depth 2 in the slope.
+        record(depth: 1, nanos: 15_000_000)
+        #expect(depth() == 1)
+        record(depth: 0, nanos: 12_000_000)
+        #expect(depth() == 2)
+        // The warm re-measurement replaces the cold estimate outright.
+        record(depth: 2, nanos: 18_000_000)
+        #expect(depth() > 0)
+    }
+
+    @Test("a context-copy proposal sets the round depth and sees the carry token")
+    func copiedDraftsSetTheRoundDepth() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        let id = CBv2RequestID(11)
+        func depth(remaining: Int = 400) -> Int {
+            driver.marginalDepth(
+                for: id, offeredDepth: 4, remainingTokens: remaining, verificationLimit: 7,
+                decodeRowBucket: 1)
+        }
+        // A probe-first policy: with no costs measured it asks for depth 1.
+        driver.recordStepCost(
+            .init(
+                decision: CBv2MTPDepthDecision(
+                    depth: 0, decodeRowBucket: 1, reason: "warmup_baseline", isExploration: true),
+                actualDepth: 0, costEligible: true, chained: false, seedOnly: false),
+            wallTimeNanos: 12_000_000, finalizedPlainWork: true,
+            finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
+        #expect(depth() == 1)
+        // No assistant state or carry: no copy.
+        drafter.copiedDrafts = 3
+        #expect(depth() == 1)
+        let state = try #require(try driver.takeOrMakeAssistantState(for: id, maximumSequenceLength: 64))
+        driver.restoreAssistantState(state, for: id)
+        driver.storeCarry(
+            id: id, token: 9, hidden: MLXArray.zeros([1, 1, 1]), tokensCount: 5, kvOffset: 4)
+        #expect(depth() == 3)
+        #expect(drafter.hostTokens[4] == 9)
+        #expect(driver.metricsSnapshot().controllerFallbacks["context_copy", default: 0] == 1)
+        // Every ordinary limit still bounds the copy.
+        #expect(depth(remaining: 3) == 2)
+        drafter.copiedDrafts = 0
+        #expect(depth() == 1)
+    }
+
+    @Test("without the opt-in the first plain-step sample is the baseline")
+    func coldBaselineSampleIsKeptByDefault() throws {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        let decision = driver.controllerDecision
+        #expect(decision.reason == "warmup_baseline")
+        driver.recordStepCost(
+            .init(
+                decision: decision, actualDepth: 0, costEligible: true,
+                chained: false, seedOnly: false),
+            wallTimeNanos: 120_000_000, finalizedPlainWork: true,
+            finalizedSeedIDs: [], finalizedVerification: false, claimedSeedCostNanos: 0)
+        let baseline = try #require(driver.metricsSnapshot().costInputs.first { $0.depth == 0 })
+        #expect(baseline.samples == 1 && baseline.ewmaWallTimeNanos == 120_000_000)
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        #expect(driver.controllerDecision.reason == "explore_cost")
+    }
+
     @Test("assistant allocation refusal restores ownership for terminal cleanup")
     func assistantConfigurationFailureRestoresOwnership() throws {
         let model = QwenMTPFixtureModel()
@@ -781,6 +969,16 @@ struct CBv2QwenMTPIntegrationTests {
             await mtp.shutdown()
 
             #expect(actual.tokens == expected.tokens)
+            // Host tokens reach the drafter at their positions: the prompt,
+            // every round's seed and kept tokens, exactly as committed.
+            let committed = [2, 4, 6] + actual.tokens
+            #expect(!drafter.hostTokenConflict)
+            #expect((0 ..< 3).allSatisfy { drafter.hostTokens[$0] == committed[$0] })
+            #expect(drafter.hostTokens.count > 3)
+            #expect(
+                drafter.hostTokens.allSatisfy {
+                    $0.key < committed.count && committed[$0.key] == $0.value
+                })
             #expect(metrics.rectangularVerificationRounds == 0)
             #expect(metrics.serialVerificationRounds > 0)
             #expect(drafter.created > 0)

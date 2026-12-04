@@ -121,6 +121,43 @@ extension KernelTests {
             )
         }
 
+        /// Token-grouped threadgroups give every window width 2...8 the bits
+        /// of the per-token grid, and every column its single-token launch.
+        @Test(arguments: [8, 4])
+        func tokenGroupedWindowsKeepTheirBits(_ bits: Int) throws {
+            let width = 4 * 2048
+            let down = Self.bank(rows: 256, width: width, bits: bits, seed: UInt64(8500 + bits))
+            let inject = Self.bank(rows: 4, width: width, bits: 8, seed: UInt64(8510 + bits))
+            let x = Support.input([1, Qwen4ExpHCHybrid.maxGroupedTokens, width], seed: 8520)
+            let singles = try (0 ..< Qwen4ExpHCHybrid.maxGroupedTokens).map { column in
+                try #require(
+                    Qwen4ExpHCHybrid.apply(
+                        x[0..., column ..< column + 1], down: down, injection: inject,
+                        environment: [:]))
+            }
+            for tokens in 2 ... Qwen4ExpHCHybrid.maxGroupedTokens {
+                let window = x[0..., 0 ..< tokens]
+                let grouped = try #require(
+                    Qwen4ExpHCHybrid.apply(
+                        window, down: down, injection: inject, environment: [:],
+                        tokenGrouped: true))
+                let perToken = try #require(
+                    Qwen4ExpHCHybrid.apply(
+                        window, down: down, injection: inject, environment: [:],
+                        tokenGrouped: false))
+                eval(grouped, perToken)
+                #expect(
+                    Support.bitPatterns(grouped) == Support.bitPatterns(perToken),
+                    "bits=\(bits) T=\(tokens)")
+                for column in 0 ..< tokens {
+                    #expect(
+                        Support.bitPatterns(grouped[0..., column ..< column + 1, 0...])
+                            == Support.bitPatterns(singles[column]),
+                        "bits=\(bits) T=\(tokens) column \(column)")
+                }
+            }
+        }
+
         /// Banks and inputs outside the kernel contract return nil and count
         /// a fallback, so the caller keeps the two canonical dispatches.
         @Test func ineligibleBanksAndInputsFallBack() {

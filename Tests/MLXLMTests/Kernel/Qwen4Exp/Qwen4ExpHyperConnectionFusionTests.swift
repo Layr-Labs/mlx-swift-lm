@@ -111,11 +111,21 @@ extension KernelTests {
             #expect(
                 !mixer.canInjectThenProject(
                     branch: branch.asType(.float32), hyper: hyper, injection: injection))
+            // Wider chunks fold through the prefill mixer instead
+            // (`Qwen4ExpHCFusedTests`), unless it is off.
+            let wide = (
+                branch: Support.input([1, 17, 2048], seed: 8804),
+                hyper: Support.input([1, 17, 8192], seed: 8805),
+                injection: Support.input([1, 17, 4], seed: 8806)
+            )
             #expect(
-                !mixer.canInjectThenProject(
-                    branch: Support.input([1, 17, 2048], seed: 8804),
-                    hyper: Support.input([1, 17, 8192], seed: 8805),
-                    injection: Support.input([1, 17, 4], seed: 8806)))
+                mixer.canInjectThenProject(
+                    branch: wide.branch, hyper: wide.hyper, injection: wide.injection))
+            Support.withEnvironment([Qwen4ExpHCFused.prefillEnvFlag: "0"]) {
+                #expect(
+                    !mixer.canInjectThenProject(
+                        branch: wide.branch, hyper: wide.hyper, injection: wide.injection))
+            }
             #expect(
                 !mixer.canInjectThenProject(
                     branch: Support.input([2, 1, 2048], seed: 8807),

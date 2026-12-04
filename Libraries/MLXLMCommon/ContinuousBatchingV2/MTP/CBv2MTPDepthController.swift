@@ -648,8 +648,12 @@ struct CBv2MTPRawCostEstimator {
         var samples = 0
         var ewmaNanos = 0.0
 
-        mutating func observe(_ sample: Double) {
+        mutating func observe(_ sample: Double, snapsDown: Bool = false) {
             if samples == 0 {
+                ewmaNanos = sample
+            } else if snapsDown, sample < CBv2MTPRawCostEstimator.snapDownFraction * ewmaNanos {
+                // Wall time only inflates (cold kernels, stalls); a sample
+                // under half the estimate means the estimate itself is stale.
                 ewmaNanos = sample
             } else {
                 let limit = CBv2MTPRawCostEstimator.clampFraction * ewmaNanos
@@ -660,8 +664,25 @@ struct CBv2MTPRawCostEstimator {
         }
     }
 
+    /// Below this fraction of a refreshing estimate a sample replaces it.
+    static let snapDownFraction = 0.5
+    /// Isolated samples after which a refreshing estimator asks the policy to
+    /// re-measure the measured positive depth it has gone longest without.
+    static let staleProbeInterval = 64
+
     private var costs: [Int: Cost] = [:]
-    private var positiveDepthWarmups: Set<Int> = []
+    private var warmedDepths: Set<Int> = []
+    /// Isolated samples observed since each depth's own last sample.
+    private var ages: [Int: Int] = [:]
+    /// `CBv2MTPDrafter.refreshesColdCostEstimates`: the first isolated
+    /// depth-zero sample is a warm-up too, a sample under half an estimate
+    /// replaces it, and `staleProbeDepth` names depths due for re-measurement.
+    let refreshesColdEstimates: Bool
+
+    init(refreshesColdEstimates: Bool = false) {
+        self.refreshesColdEstimates = refreshesColdEstimates
+    }
+
     /// Commit-to-commit interval of chained target-only decode for this
     /// bucket's cohort (`observeChainedBaseline`), the plain step a round
     /// actually displaces when depth-zero plans chain.
@@ -690,7 +711,13 @@ struct CBv2MTPRawCostEstimator {
     /// The first isolated sample at each positive depth is a compile/JIT
     /// warm-up: remember that it occurred, but never anchor the clamped EWMA
     /// to it. Depth zero uses its first sample because the target is already
-    /// compiled before the nonchained baseline probe.
+    /// compiled before the nonchained baseline probe — unless
+    /// `refreshesColdEstimates`: then the first depth-zero sample is a warm-up
+    /// as well. On a fresh engine the first isolated plain step is the
+    /// engine's first decode (first kernel use); clamped innovations then keep
+    /// that cold plain-step cost for the engine's life and every round looks
+    /// cheap. A later cold sample at a positive depth (a window width's first
+    /// kernel compiles) is likewise only corrected by re-measuring it.
     @discardableResult
     mutating func observe(
         depth: Int,
@@ -701,13 +728,33 @@ struct CBv2MTPRawCostEstimator {
             !chained, rawWallTimeNanos.isFinite, rawWallTimeNanos > 0
         else { return false }
 
-        if depth > 0, positiveDepthWarmups.insert(depth).inserted {
+        if refreshesColdEstimates {
+            for key in ages.keys { ages[key, default: 0] += 1 }
+            ages[depth] = 0
+        }
+        if depth > 0 || refreshesColdEstimates, warmedDepths.insert(depth).inserted {
             return false
         }
         var cost = costs[depth] ?? Cost()
-        cost.observe(rawWallTimeNanos)
+        cost.observe(rawWallTimeNanos, snapsDown: refreshesColdEstimates)
         costs[depth] = cost
         return true
+    }
+
+    /// For a refreshing estimator: the measured depth in 1...cap that has gone
+    /// longest without a sample, once that is at least `interval` isolated
+    /// samples; nil otherwise. A policy parked below that depth probes it once,
+    /// so a cold or outdated estimate cannot hold the depth choice forever.
+    func staleProbeDepth(upTo cap: Int, interval: Int = staleProbeInterval) -> Int? {
+        guard refreshesColdEstimates, cap > 0 else { return nil }
+        var stalest: (depth: Int, age: Int)?
+        for depth in 1 ... min(cap, Self.maximumDepth) where costs[depth] != nil {
+            let age = ages[depth] ?? 0
+            if age >= interval, age > (stalest?.age ?? -1) {
+                stalest = (depth, age)
+            }
+        }
+        return stalest?.depth
     }
 
     /// Sample-count-weighted h_k = max(0, (Ck/C0 - 1)/k). Until both C0 and
