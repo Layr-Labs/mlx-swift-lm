@@ -62,12 +62,12 @@ struct ResponsesStreamWriter {
         response.usage = .init(
             inputTokens: info.promptTokens, outputTokens: info.completionTokens,
             cachedInputTokens: info.cachedPromptTokens)
-        finishReason = info.stopReason
+        finishReason = toolCallCount > 0 && !info.truncatedToolCall ? "tool_calls" : info.stopReason
     }
 
     mutating func finish() throws -> OpenAIResponse {
         try closeItem()
-        let incomplete = toolCallCount == 0 && ["length", "content_filter"].contains(finishReason)
+        let incomplete = ["length", "content_filter"].contains(finishReason)
         response.status = incomplete ? .incomplete : .completed
         if incomplete {
             response.incompleteDetails = .init(

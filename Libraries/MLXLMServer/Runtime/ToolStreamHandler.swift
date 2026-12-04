@@ -37,6 +37,14 @@ public final class BatchedToolStreamHandler: @unchecked Sendable {
         processor.processChunkSegments(chunk)
     }
 
+    public var supportsGemmaFrameAtLimit: Bool { processor.supportsGemmaFrameAtLimit }
+
+    /// Resolve a pending Gemma frame at a token limit before ordinary EOS.
+    /// Buffered calls remain available from finish(); streamed calls are segments.
+    public func finishGemmaFrameAtLimit() -> [ToolCallStreamSegment]? {
+        processor.finishGemmaFrameAtLimit()
+    }
+
     public func finish() -> [ToolCall] {
         residualText = processor.processEOS(returnBufferedText: true)
         return processor.toolCalls

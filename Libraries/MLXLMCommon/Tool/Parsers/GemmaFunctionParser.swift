@@ -111,7 +111,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         self.escapeMarker = nil
         self.strict = strict
         self.grammarOnly = grammarOnly
-        self.scanner = StructuredTextScanner(quotes: ["\""])
+        self.scanner = StructuredTextScanner(quotes: ["\""], escapeMarkers: quoteMarkers)
     }
 
     /// A parser for one Gemma dialect with explicit tags and escape marker.
@@ -163,6 +163,23 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         else { return nil }
 
         return ToolCall(function: .init(name: funcName, arguments: arguments))
+    }
+
+    /// A token limit may omit the closing tag, but cannot supply a missing argument brace.
+    func popCallAtLimit(_ frame: inout Substring, tools: [[String: any Sendable]]?) -> ToolCall? {
+        guard let start = acceptedStartTags.first(where: { frame.hasPrefix($0) }),
+            let open = frame.firstIndex(of: "{"),
+            !frame.dropFirst(start.count).prefix(upTo: open).contains("<"),
+            let close = scanner.endOfToolObject(in: frame, openedAt: open),
+            let call = parse(content: String(frame[...close]), tools: tools)
+        else { return nil }
+        frame = frame[frame.index(after: close)...].drop(while: \.isWhitespace)
+        // The close is one special token on the catalog model. A text stream
+        // may also stop partway through that tag after a whole argument body.
+        if acceptedEndTags.contains(where: { $0.hasPrefix(frame) }) {
+            frame = frame[frame.endIndex...]
+        }
+        return call
     }
 
     /// Shared with the incremental streamer so an exposed name is exactly the
@@ -219,16 +236,16 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
     ) -> [String: JSONValue]? {
         let schema = argumentSchema(funcName: funcName, tools: tools)
         let refusesUndeclared = !grammarOnly && !schema.allowsAdditional
+        let parameters = tools.flatMap {
+            ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: $0)
+        }
         var parser = GemmaArgumentValueParser(text, rejectDuplicates: strict)
-        if let parsed = parser.parseTopLevelArguments(),
+        if let parsed = parser.parseTopLevelArguments(schema: parameters),
             parser.isAtEnd,
             !refusesUndeclared || parsed.keys.allSatisfy(schema.names.contains)
         {
             // A bare scalar is read as its parameter's schema asks, so
             // `zip:01000` for a string parameter stays "01000".
-            let parameters = tools.flatMap {
-                ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: $0)
-            }
             return GemmaArgumentValueParser.Literal.values(parsed, schema: parameters)
         }
         if strict { return nil }
@@ -238,9 +255,6 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         // bearing bare strings). Required/named output never needs this path:
         // its sampler emits only the strict template language above.
         var arguments: [String: JSONValue] = [:]
-        let parameters = tools.flatMap {
-            ToolSchemaValidator.parametersSchema(ofToolNamed: funcName, in: $0)
-        }
         // Gemma occasionally omits its string markers. The schema lets us keep
         // a comma in `Boston, MA` while still splitting before `unit:`.
         for pair in splitTopLevel(text, separator: ",") {
@@ -653,13 +667,15 @@ struct GemmaArgumentValueParser {
         return copy.index == text.endIndex
     }
 
-    mutating func parseTopLevelArguments() -> [String: Literal]? {
+    mutating func parseTopLevelArguments(schema: [String: any Sendable]? = nil) -> [String:
+        Literal]?
+    {
         skipWhitespace()
         if index == text.endIndex { return [:] }
         var output: [String: Literal] = [:]
         while index < text.endIndex {
-            guard let key = parseKey(), consume(":"),
-                let value = parseValue()
+            guard let key = parseKey(schema: schema), consume(":"),
+                let value = parseValue(schema: Self.property(key, in: schema))
             else { return nil }
             if rejectDuplicates && output[key] != nil { return nil }
             output[key] = value
@@ -670,7 +686,7 @@ struct GemmaArgumentValueParser {
         return output
     }
 
-    private mutating func parseValue() -> Literal? {
+    private mutating func parseValue(schema: [String: any Sendable]? = nil) -> Literal? {
         skipWhitespace()
         for marker in ["<|\"|>", "<escape>"] where text[index...].hasPrefix(marker) {
             advance(marker.count)
@@ -682,12 +698,13 @@ struct GemmaArgumentValueParser {
             return .string(value)
         }
         if consume("{") {
+            let schema = Self.containerSchema("object", in: schema)
             var object: [String: Literal] = [:]
             skipWhitespace()
             if consume("}") { return .object(object) }
             while true {
-                guard let key = parseKey(), consume(":"),
-                    let value = parseValue()
+                guard let key = parseKey(schema: schema), consume(":"),
+                    let value = parseValue(schema: Self.property(key, in: schema))
                 else { return nil }
                 if rejectDuplicates && object[key] != nil { return nil }
                 object[key] = value
@@ -696,11 +713,13 @@ struct GemmaArgumentValueParser {
             }
         }
         if consume("[") {
+            let schema = Self.containerSchema("array", in: schema)
             var array: [Literal] = []
             skipWhitespace()
             if consume("]") { return .array(array) }
             while true {
-                guard let value = parseValue() else { return nil }
+                guard let value = parseValue(schema: schema?["items"] as? [String: any Sendable])
+                else { return nil }
                 array.append(value)
                 if consume("]") { return .array(array) }
                 guard consume(",") else { return nil }
@@ -715,14 +734,55 @@ struct GemmaArgumentValueParser {
         return parseNumber()
     }
 
-    private mutating func parseKey() -> String? {
+    // Bare keys can contain commas. Carry their declarations through a nullable
+    // container while parsing nested members, including objects inside arrays.
+    private static func containerSchema(_ type: String, in schema: [String: any Sendable]?)
+        -> [String: any Sendable]?
+    {
+        guard let schema, schema["properties"] == nil, schema["items"] == nil,
+            schema["allOf"] == nil, (schema["anyOf"] == nil) != (schema["oneOf"] == nil),
+            let branches = (schema["anyOf"] ?? schema["oneOf"]) as? [[String: any Sendable]]
+        else { return schema }
+        let nonNull = branches.filter { $0["type"] as? String != "null" }
+        guard nonNull.count == 1, nonNull[0]["type"] as? String == type else { return schema }
+        return nonNull[0]
+    }
+
+    private static func property(_ name: String, in schema: [String: any Sendable]?) -> [String:
+        any Sendable]?
+    {
+        let properties = schema?["properties"] as? [String: any Sendable]
+        return properties?[name] as? [String: any Sendable]
+    }
+
+    // The template writes object keys bare. A comma inside a declared key belongs
+    // to the name. Leave malformed fields on the existing fallback path.
+    private static func declares(_ key: String, in schema: [String: any Sendable]?) -> Bool {
+        guard let schema else { return false }
+        func hasKey(_ node: [String: any Sendable]) -> Bool {
+            (node["properties"] as? [String: any Sendable])?[key] != nil
+        }
+        if hasKey(schema) { return true }
+        for keyword in ["anyOf", "oneOf", "allOf"] {
+            if let branches = schema[keyword] as? [[String: any Sendable]],
+                branches.contains(where: hasKey)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private mutating func parseKey(schema: [String: any Sendable]?) -> String? {
         skipWhitespace()
         if text[index...].hasPrefix("\"") { return parseJSONString() }
         let start = index
+        var containsComma = false
         while index < text.endIndex {
             let character = text[index]
             if character == ":" { break }
-            if character == "," || character == "{" || character == "}" || character == "["
+            if character == "," { containsComma = true }
+            if character == "{" || character == "}" || character == "["
                 || character == "]"
             {
                 return nil
@@ -730,7 +790,8 @@ struct GemmaArgumentValueParser {
             index = text.index(after: index)
         }
         let key = text[start ..< index].trimmingCharacters(in: .whitespacesAndNewlines)
-        return key.isEmpty ? nil : key
+        guard !key.isEmpty, !containsComma || Self.declares(key, in: schema) else { return nil }
+        return key
     }
 
     private mutating func parseJSONString() -> String? {

@@ -489,6 +489,14 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// executing in the background; the process-level owner decides
     /// whether to exit.
     public var shutdownTimeout: TimeInterval
+    /// Early layer submission stride for steps that do not chain
+    /// (`CBv2LayerSubmission`): 0 is off, N > 0 submits at every N-th layer.
+    /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT` (unset: off).
+    public var layerSubmissionStride: Int? = nil
+    /// Whether early layer submission also runs in steps that carry prompt
+    /// work. false keeps it to decode work (MTP rounds, decode-only steps).
+    /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL` (unset: false; `1`: true).
+    public var layerSubmissionIncludesPrefill: Bool? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
@@ -1186,6 +1194,10 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     public private(set) var stepCount = 0
     public private(set) var chainedStepCount = 0
+    /// Unchained steps whose graph ran inside a layer-submission scope, and
+    /// steps with prompt work that decode-only submission kept whole-graph.
+    public internal(set) var layerSubmissionScopeSteps = 0
+    public internal(set) var layerSubmissionPromptStepsKept = 0
     /// Chained constrained successors redrawn because the predecessor's
     /// confirmed token changed a row's mask.
     public private(set) var constrainedChainRedrawCount = 0
@@ -3413,7 +3425,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         do {
             let speculative = mtpRoundNeeded(plan)
             let launched = try withDecodeCommandBuffers(plan, speculative: speculative) {
-                try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                try withLayerSubmission(promptWork: planCarriesPromptWork(plan)) {
+                    try (speculative ? executeMTPRound(plan) : executeMixed(plan))
+                }
             }
             if let launched, let handle = retainNativeWork([], owners: [launched]) {
                 launched.nativeRootIDs.append(handle)

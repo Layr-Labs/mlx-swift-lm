@@ -63,7 +63,8 @@ public enum Chat {
                 Self(storage: .result(id: id, name: name))
             }
 
-            package var calls: [ToolCall]? {
+            /// Structured calls for processors that render assistant history.
+            public var calls: [ToolCall]? {
                 guard case .calls(let calls) = storage else { return nil }
                 return calls
             }
@@ -169,15 +170,26 @@ extension MessageGenerator {
 
     /// Adds tool-call metadata from a structured message to a raw message dictionary.
     public func addToolMetadata(to dictionary: inout Message, for message: Chat.Message) {
+        addToolMetadata(to: &dictionary, for: message, preservingArgumentJSON: false)
+    }
+
+    /// Pair-aware history renderers may request the exact JSON alongside the dictionary view.
+    public func addToolMetadata(
+        to dictionary: inout Message, for message: Chat.Message, preservingArgumentJSON: Bool
+    ) {
         switch message.tool?.storage {
         case .calls(let calls):
             dictionary["tool_calls"] = calls.map { toolCall -> [String: any Sendable] in
+                var function: [String: any Sendable] = [
+                    "name": toolCall.function.name,
+                    "arguments": toolCall.function.argumentsObject,
+                ]
+                if preservingArgumentJSON, let json = toolCall.function.exactArgumentsJSON {
+                    function["arguments_json"] = json
+                }
                 var entry: [String: any Sendable] = [
                     "type": "function",
-                    "function": [
-                        "name": toolCall.function.name,
-                        "arguments": toolCall.function.argumentsObject,
-                    ] as [String: any Sendable],
+                    "function": function,
                 ]
                 if let id = toolCall.id {
                     entry["id"] = id

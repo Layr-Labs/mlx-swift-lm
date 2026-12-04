@@ -22,6 +22,28 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
     let pagedConfig: PagedKVPoolConfig?
     /// Lossy durable encoding, independent of the physical serving layout.
     let checkpointQuantization: PagedKVQuantizationConfig?
+    enum HistoricalPrefillPolicy: Equatable {
+        case ordinary
+        case fixed(Int)
+        case recompute
+
+        static func widthOneText(_ config: CBv2SchedulerConfig) -> Self {
+            // An optional stripe is selected anew every step. A younger waiter
+            // can change even the first cold forward that a restore would skip.
+            guard config.maxConcurrentRequests == 1,
+                config.resolvedSoloPrefillStripeTokens(isMultimodal: false) == nil,
+                config.demandedLatestCheckpointMinimumTokens == nil,
+                config.demandedCaptureBoundaryMinimumTokens == nil
+            else { return .recompute }
+            let grid = min(config.prefillChunkSize, config.maxBatchedTokensPerStep)
+            return grid > 1 ? .fixed(grid) : .recompute
+        }
+    }
+    let historicalPrefillPolicy: HistoricalPrefillPolicy
+    var historicalPrefillGrid: Int? {
+        guard case .fixed(let grid) = historicalPrefillPolicy else { return nil }
+        return grid
+    }
     let historicalLayout: CBv2HistoricalAttentionLayout?
     let contiguousLayout: CBv2HistoricalAttentionLayout?
     let glm5NextLayout: CBv2GLM5NextCompleteCheckpointLayout?
@@ -99,9 +121,11 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         nativePagedBinding: CBv2NativePagedModelBinding? = nil,
         contiguousHistorical: Bool = false,
         glm5NextBackend: PagedKVBackend? = nil,
-        historicalRecurrent: Bool = false
+        historicalRecurrent: Bool = false,
+        historicalPrefillPolicy: HistoricalPrefillPolicy = .ordinary
     ) {
         self.identity = identity
+        self.historicalPrefillPolicy = historicalPrefillPolicy
         self.layerKinds = layerKinds
         let asymmetric = layerKinds.contains { $0.valueHeadDim != $0.headDim }
         self.unsupportedAsymmetricGeometry = asymmetric
@@ -319,6 +343,14 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
                 || glm5NextLayout != nil
         else {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
+        guard historicalPrefillPolicy != .recompute,
+            manifest.historicalPrefillGrid == historicalPrefillGrid
+        else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
+        if let grid = historicalPrefillGrid {
+            guard grid > 1, manifest.position.isMultiple(of: grid) else {
+                throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+            }
         }
         _ = try manifest.validateStructure()
         let (maximumLength, overflow) = request.promptTokens.count.addingReportingOverflow(

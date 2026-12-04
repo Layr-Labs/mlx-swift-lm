@@ -63,6 +63,8 @@ public struct ServerGenerationInfo: Sendable, Equatable {
     public var completionTokens: Int
     public var promptTime: TimeInterval
     public var generationTime: TimeInterval
+    /// The output limit interrupted a tool frame after any preceding whole calls.
+    public var truncatedToolCall = false
     public var stopReason: String
     /// Request-owned engine accounting; nil means the engine did not report it.
     public var cachedPromptTokens: Int?

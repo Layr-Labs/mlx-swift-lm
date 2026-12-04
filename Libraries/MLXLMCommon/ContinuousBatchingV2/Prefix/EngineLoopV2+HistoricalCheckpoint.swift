@@ -188,7 +188,8 @@ extension CBv2CompleteCheckpointCapture {
             return historicalStagingAllowance(
                 requestID: requestID, retention: retention, role: role)
         }
-        let stride = retention.stride ?? historicalCheckpointStrideTokens
+        let stride =
+            codec.historicalPrefillGrid ?? retention.stride ?? historicalCheckpointStrideTokens
         var prepared: [CBv2CapturedCompleteCheckpoint] = []
         var latest: Int?
         for position in positions.reversed() {
@@ -261,7 +262,8 @@ extension CBv2CompleteCheckpointCapture {
         let retiring = stageHistorical(
             candidate, requestID: requestID,
             position: position,
-            stride: codec.historicalRecurrent ? nil : historicalCheckpointStrideTokens,
+            stride: codec.historicalRecurrent || codec.historicalPrefillGrid != nil
+                ? nil : historicalCheckpointStrideTokens,
             hintTokens: hintTokens, resumedAt: resumedAt)
         events.record(.staged, position: position)
         if !retiring.isEmpty {
@@ -316,6 +318,7 @@ extension EngineLoopV2 {
             recurrentGeometryObserverForTesting?(
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "historical")
+            guard capture.codec.historicalPrefillPolicy != .recompute else { continue }
             guard let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
                 rec.request.multimodal == nil, rec.request.positionState == nil,
                 rec.preemptionCount == 0,
@@ -454,16 +457,26 @@ extension EngineLoopV2 {
                 }
                 continue
             }
-            let positions = geometry.recordHistorical(
-                range: range,
-                promptLength: rec.request.promptTokens.count,
-                packed: step.packedPrefixRows.contains(id), stride: stride)
+            let positions: [Int]
+            if let grid = capture.codec.historicalPrefillGrid {
+                let complete = geometry.record(
+                    range: range, cap: grid, promptLength: rec.request.promptTokens.count,
+                    packed: step.packedPrefixRows.contains(id), chunkGrid: grid)
+                positions =
+                    complete && range.upperBound.isMultiple(of: CBv2BlockHasher.defaultBlockSize)
+                    ? [range.upperBound] : []
+            } else {
+                positions = geometry.recordHistorical(
+                    range: range, promptLength: rec.request.promptTokens.count,
+                    packed: step.packedPrefixRows.contains(id), stride: stride)
+            }
             recurrentCheckpointGeometry[id] = geometry
             if !geometry.isArmed { rec.shortCheckpointCaptureDisarmed = true }
             let capturable = positions.filter { $0 < rec.request.promptTokens.count }
             guard !capturable.isEmpty else { continue }
             let retention = capture.retention(
-                requestID: id, stride: stride, hintTokens: rec.request.prefixCheckpointTargetTokens,
+                requestID: id, stride: capture.codec.historicalPrefillGrid == nil ? stride : nil,
+                hintTokens: rec.request.prefixCheckpointTargetTokens,
                 resumedAt: rec.prefixReusePlan?.matchedBoundary ?? 0)
             let prepared = try capture.prepareHistorical(
                 positions: capturable, retention: retention, state: state, requestID: id,

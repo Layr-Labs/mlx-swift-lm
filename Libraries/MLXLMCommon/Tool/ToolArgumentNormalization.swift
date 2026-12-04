@@ -7,7 +7,7 @@ import Foundation
 /// values keep their original spelling so the caller can reject or inspect them.
 enum ToolArgumentNormalization {
     static func normalize(_ call: ToolCall, tools: [[String: any Sendable]]?) -> ToolCall {
-        guard !call.function.arguments.isEmpty, let tools,
+        guard call.function.argumentPairs == nil, !call.function.arguments.isEmpty, let tools,
             let schema = ToolSchemaValidator.parametersSchema(
                 ofToolNamed: call.function.name, in: tools),
             let properties = schema["properties"] as? [String: any Sendable]
@@ -615,22 +615,54 @@ enum ToolArgumentNormalization {
     private static func resolved(
         _ schema: [String: any Sendable], _ references: inout References
     ) -> [String: any Sendable]? {
-        guard let root = references.root, schema["$ref"] != nil else { return schema }
+        guard let root = references.root else { return schema }
+        // A nested resource can give fragment references a different meaning.
+        guard schema["$id"] == nil else { return nil }
+        guard schema["$ref"] != nil else { return schema }
         var node = schema
         var hops = 0
         while let reference = node["$ref"] {
             let pointer = reference as? String
             if let pointer, !references.follow(pointer) { return nil }
-            guard hops < maximumReferenceHops, let pointer,
-                let target = localTarget(pointer, in: root)
-            else {
+            let target =
+                hops < maximumReferenceHops
+                ? pointer.map { localTarget($0, in: root) } : nil
+            switch target {
+            case .resourceBoundary: return nil
+            case .schema(let target): node = target
+            case .missing, nil:
                 guard schema["type"] != nil else { return nil }
                 return schema.filter(keys: readKeywords)
             }
-            node = target
             hops += 1
         }
         return node
+    }
+
+    /// Follow a parameters schema made only of local references and definitions.
+    /// Sibling constraints or a new reference scope need a combined reading.
+    static func xmlParametersObject(_ root: [String: any Sendable]) -> [String: any Sendable]? {
+        var node = root
+        var hops = 0
+        while node["$ref"] != nil {
+            guard hops < maximumReferenceHops,
+                node.keys.allSatisfy({
+                    $0 == "$ref" || $0 == "$defs" || $0 == "definitions"
+                        || annotationKeywords.contains($0)
+                }),
+                let pointer = node["$ref"] as? String,
+                case .schema(let target) = localTarget(pointer, in: root)
+            else { return nil }
+            node = target
+            hops += 1
+        }
+        return node["$id"] == nil && node["$dynamicRef"] == nil ? node : nil
+    }
+
+    private enum LocalTarget {
+        case schema([String: any Sendable])
+        case missing
+        case resourceBoundary
     }
 
     /// The schema object a same-document JSON pointer (RFC 6901) names, read as
@@ -640,15 +672,18 @@ enum ToolArgumentNormalization {
     /// (`#/$defs/U/anyOf/0`).
     private static func localTarget(
         _ pointer: String, in root: [String: any Sendable]
-    ) -> [String: any Sendable]? {
-        guard pointer.hasPrefix("#"), pointer.utf8.count <= 1_024 else { return nil }
+    ) -> LocalTarget {
+        guard pointer.hasPrefix("#"), pointer.utf8.count <= 1_024 else { return .missing }
         let path = pointer.dropFirst()
-        guard path.isEmpty || path.hasPrefix("/") else { return nil }
+        guard path.isEmpty || path.hasPrefix("/") else { return .missing }
         let tokens = path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
-        guard tokens.count <= 32 else { return nil }
+        guard tokens.count <= 32 else { return .missing }
         var node: any Sendable = root
-        for raw in tokens {
-            guard let decoded = String(raw).removingPercentEncoding else { return nil }
+        for (index, raw) in tokens.enumerated() {
+            if index > 0, let object = node as? [String: any Sendable], object["$id"] is String {
+                return .resourceBoundary
+            }
+            guard let decoded = String(raw).removingPercentEncoding else { return .missing }
             let token = decoded.replacingOccurrences(of: "~1", with: "/")
                 .replacingOccurrences(of: "~0", with: "~")
             if let object = node as? [String: any Sendable], let next = object[token] {
@@ -658,10 +693,11 @@ enum ToolArgumentNormalization {
             {
                 node = array[index]
             } else {
-                return nil
+                return .missing
             }
         }
-        return node as? [String: any Sendable]
+        guard let schema = node as? [String: any Sendable] else { return .missing }
+        return schema["$id"] == nil ? .schema(schema) : .resourceBoundary
     }
 
     /// Reads an unquoted scalar the model wrote, such as Gemma's `zip:01000`,

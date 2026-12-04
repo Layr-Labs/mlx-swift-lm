@@ -225,6 +225,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
     public var chainedStepCount: Int { loop.chainedStepCount }
+    /// Early layer submission (`CBv2LayerSubmission`): unchained steps that
+    /// ran inside a scope, and steps with prompt work that decode-only
+    /// submission kept whole-graph. Read at quiescent points.
+    public var layerSubmissionScopeSteps: Int { loop.layerSubmissionScopeSteps }
+    public var layerSubmissionPromptStepsKept: Int { loop.layerSubmissionPromptStepsKept }
     public var preemptionCount: Int { loop.preemptionCount }
     /// Decode steps and rows whose tokens came through `CBv2CertifiedTokenRequest`.
     public var certifiedTokenSteps: Int { loop.certifiedTokenSteps }
@@ -1069,11 +1074,19 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         {
             // The caller explicitly supplied a durable store. Observed native
             // storage dtypes, including borrower rows, define this loaded codec.
+            let needsGrid =
+                (model as? any CBv2HistoricalAttentionCheckpointProviding)?
+                .cbv2RequiresHistoricalPrefillGrid == true
+            let guardedText =
+                needsGrid && schedulerConfig.maxConcurrentRequests == 1
+                && mtpDriver == nil && checkpointQuantization == nil
+                && pagedCheckpointConfig.quantization == nil
             let codec = CBv2CompleteCheckpointCodec(
                 identity: completePrefixCache.identity, layerKinds: layerKinds,
                 recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
                 assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
-                checkpointQuantization: checkpointQuantization)
+                checkpointQuantization: checkpointQuantization,
+                historicalPrefillPolicy: guardedText ? .widthOneText(schedulerConfig) : .ordinary)
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
