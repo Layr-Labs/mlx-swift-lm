@@ -12,4 +12,7 @@
   12): Steel, strided, parallel-score, compact and scalar kernels
   (`Qwen4ExpSparseGQATests`).
 - Flash-Next keeps every kernel name and source text; the tests pin the
-  sources by checksum. Kill switches are unchanged.
+  sources by checksum. The fast paths above run under Flash-Next's existing
+  switches; every switch the later Qwen4-35B-A3B work added (multirow, MTP
+  cohorts, decode, verify and prefill kernels) is listed with its default,
+  accepted values and reach in `docs/qwen4-kill-switches.md`.
