@@ -721,11 +721,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         /// Also true before a round whose drafts will be copied from the
         /// context: that round runs no head chain, so its wall time is not a
-        /// sample of an ordinary round at its depth.
+        /// sample of an ordinary round at its depth
+        /// (`DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES=1` counts them again).
         var hasPendingPrefillForCostAccounting: Bool {
             Qwen4ExpMTPPriming.isPrefillCost(
                 cacheTokens: cacheOffset, backlogTokens: backlogInputCount)
-                || (!roundInFlight && contextCopy.map {
+                || (!Qwen4ExpInlineMTPAssistant.copyRoundsAsSamples && !roundInFlight
+                    && contextCopy.map {
                     !$0.isPaused
                         && !$0.propose(limit: Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens)
                             .isEmpty
@@ -1255,6 +1257,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// repeat an earlier stretch (`Qwen4ExpMTPContextCopy`). Unset: on for
     /// `qwen4_moe` targets, off for Flash-Next; `1/true/yes/on` or
     /// `0/false/no/off` sets it for every Qwen4 target. Read once.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES=1`: rounds whose drafts
+    /// are copied from the context count as depth cost samples again (the
+    /// behaviour before they were excluded). Read once.
+    static let copyRoundsAsSamples: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES"])
+        ?? false
+
     static let contextCopyOverride: Bool? = parseSwitch(
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_CONTEXT_COPY"])
 
@@ -1762,13 +1771,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.logicalInputBase = logicalInputBase
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` (diagnostic): one stderr line per
-    /// finalized or discarded round with its carry token, its drafts and how
-    /// many drafts it kept, so drafting can be compared token by token with
-    /// another runtime on the same text. Reads only arrays the round already
-    /// evaluated. Read once.
-    static let roundLog =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROUND_LOG"] == "1"
+    /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` (diagnostic, DEBUG builds only): one
+    /// stderr line per finalized or discarded round with its carry token, its
+    /// drafts and how many drafts it kept, so drafting can be compared token by
+    /// token with another runtime on the same text. Reads only arrays the
+    /// round already evaluated. The lines carry generated token ids, so a
+    /// release build refuses the variable (one stderr line) and never logs.
+    /// Read once.
+    static let roundLog: Bool = {
+        let requested =
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROUND_LOG"] == "1"
+        #if DEBUG
+            return requested
+        #else
+            if requested {
+                FileHandle.standardError.write(
+                    Data(
+                        ("[qwen4-mtp-round] DARKBLOOM_QWEN4_MTP_ROUND_LOG refused: "
+                            + "DEBUG-only diagnostic (it logs generated token ids)\n").utf8))
+            }
+            return false
+        #endif
+    }()
 
     private func logRound(_ state: RequestState, kept: Int, outcome: String) {
         let ids = state.roundLogTokens.map { $0.asArray(Int32.self).map(String.init).joined(separator: ",") }
