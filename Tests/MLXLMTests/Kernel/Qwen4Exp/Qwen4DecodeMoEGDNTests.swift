@@ -125,6 +125,33 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    func testMultiQMVMatchesSeparateProjections() throws {
+        // Four 8-bit g64 projections of one input (the QSA layout's widths).
+        let linears: [Linear] = withRandomState(MLXRandom.RandomState(seed: 75)) {
+            [8_192, 512, 512, 640].map { Linear(2_048, $0, bias: false) }
+        }
+        for linear in linears {
+            linear.update(parameters: linear.parameters().mapValues { ($0 * 0.5).asType(.bfloat16) })
+        }
+        let quantized = linears.map {
+            QuantizedLinear($0, groupSize: 64, bits: 8) as Linear
+        }
+        for projection in quantized { eval(projection) }
+        for rows in [1, 2, 6] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_700 + rows))) {
+                MLXRandom.normal([1, rows, 2_048]).asType(.bfloat16)
+            }
+            eval(x)
+            let fused = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
+            XCTAssertEqual(fused.count, 4)
+            for (index, linear) in quantized.enumerated() {
+                let reference = Qwen4ExpAffineQMM.apply(linear, x)
+                eval(fused[index], reference)
+                assertBitIdentical(fused[index], reference, "projection \(index) rows=\(rows)")
+            }
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production
@@ -433,6 +460,42 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             }
             eval(reference.output, fused.output)
             assertBitIdentical(fused.output, reference.output, "output S=\(steps)")
+        }
+    }
+
+    func testQwen4FusedGatesMatchTheCompiledGates() throws {
+        let heads = 16
+        let dim = 128
+        let valueHeads = 32
+        let scale = MLXArray(pow(Float(dim), -0.5)).asType(.bfloat16)
+        let (aLog, dtBias) = withRandomState(MLXRandom.RandomState(seed: 51)) {
+            (
+                (MLXRandom.normal([valueHeads]) * 1.5).asType(.bfloat16),
+                (MLXRandom.normal([valueHeads]) * 2).asType(.bfloat16)
+            )
+        }
+        for steps in [1, 2, 6, 16] {
+            let (conv, ab) = withRandomState(MLXRandom.RandomState(seed: UInt64(1_500 + steps))) {
+                (
+                    (MLXRandom.normal([1, steps, 2 * heads * dim + 4096])).asType(.bfloat16),
+                    (MLXRandom.normal([1, steps, 2 * valueHeads + 64]) * 6).asType(.bfloat16)
+                )
+            }
+            let b = ab[0..., 0..., 0 ..< valueHeads]
+            let a = ab[0..., 0..., valueHeads ..< 2 * valueHeads]
+            eval(conv, ab, aLog, dtBias)
+            guard let fused = Qwen4ExpGDNL2QK.applyWithGates(
+                convOut: conv, heads: heads, dim: dim, scale: scale, a: a, b: b,
+                aLog: aLog, dtBias: dtBias)
+            else { throw XCTSkip("fused gates not verified on this GPU family") }
+            let qk = try XCTUnwrap(
+                Qwen4ExpGDNL2QK.apply(convOut: conv, heads: heads, dim: dim, scale: scale))
+            let gates = Qwen4ExpFusions.gdnGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
+            eval(fused.q, fused.k, fused.g, fused.beta, qk.q, qk.k, gates.g, gates.beta)
+            assertBitIdentical(fused.q, qk.q, "q S=\(steps)")
+            assertBitIdentical(fused.k, qk.k, "k S=\(steps)")
+            assertBitIdentical(fused.g, gates.g, "g S=\(steps)")
+            assertBitIdentical(fused.beta, gates.beta, "beta S=\(steps)")
         }
     }
 

@@ -958,20 +958,31 @@ final class Qwen4ExpAttention: Module {
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
                     && B <= maximumBatchRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
-        let qSplit = qwen4Linear(qProj, x).reshaped(B, L, attentionHeads, -1).split(
+        // B1: the q, k, v and indexer projections in one launch when all four
+        // take the dense QMV (`Qwen4ExpQSAProjectionFold`, the same values).
+        let folded =
+            B == 1
+            ? Qwen4ExpQSAProjectionFold.project(x, [qProj, kProj, vProj, indexer.indexQKProj])
+            : nil
+        let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
         let queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
         let gate = qSplit[1].reshaped(B, L, -1)
-        let keys = kNorm(qwen4Linear(kProj, x).reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+        let keys = kNorm((folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1))
+            .transposed(0, 2, 1, 3)
             .asType(qsaType)
-        let values = qwen4Linear(vProj, x).reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+        let values = (folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
+            .transposed(0, 2, 1, 3)
             .asType(qsaType)
         let output: MLXArray
         if B == 1 {
             output = attendProjected(
                 x, queries: queries, keys: keys, values: values,
-                cache: cache, positionIds: positionIds)
+                cache: cache, positionIds: positionIds,
+                indexProjection: folded.map {
+                    $0[3].reshaped(B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
+                })
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")

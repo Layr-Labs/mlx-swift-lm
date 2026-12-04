@@ -402,6 +402,79 @@ public enum Qwen4ExpAffineQMV: Sendable {
         return y
     }
 
+    /// Up to four dense QMV projections of the same `x` (same bits, group
+    /// size and packs per lane) in ONE launch: each projection's rows run
+    /// the dense kernel's own per-row loop in their own tiles, so every
+    /// output equals its separate `tryMatmul` launch. Nil where any
+    /// projection would not take `tryMatmul`'s QMV.
+    public static func tryMulti(
+        x: MLXArray,
+        projections: [(weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)],
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> [MLXArray]? {
+        lock.lock()
+        let dead = disabled || !isEnabled(environment: environment)
+        lock.unlock()
+        if dead { return nil }
+        guard let kernel = multiKernel, (2 ... 4).contains(projections.count), x.ndim >= 2,
+            x.dtype == .bfloat16
+        else { return nil }
+        let inputDim = x.dim(-1)
+        let rows = x.size / inputDim
+        let first = projections[0]
+        var sizes: [Int] = []
+        for p in projections {
+            guard p.bits == first.bits, p.groupSize == first.groupSize,
+                p.weight.dtype == .uint32, p.weight.ndim == 2,
+                p.scales.dtype == .bfloat16, p.biases.dtype == .bfloat16,
+                p.weight.dim(1) == inputDim * p.bits / 32,
+                p.scales.shape == [p.weight.dim(0), inputDim / p.groupSize],
+                p.biases.shape == p.scales.shape,
+                matchesDecodeGeometry(
+                    tokens: rows, inputDim: inputDim, outputDim: p.weight.dim(0), bits: p.bits,
+                    groupSize: p.groupSize),
+                packsPerThread(inputDim: inputDim, outputDim: p.weight.dim(0), bits: p.bits)
+                    == packsPerThread(
+                        inputDim: inputDim, outputDim: first.weight.dim(0), bits: first.bits)
+            else { return nil }
+            sizes.append(p.weight.dim(0))
+        }
+        guard rows >= 1, rows <= maxTokens else { return nil }
+        var padded = projections
+        var paddedSizes = sizes
+        while padded.count < 4 {
+            padded.append(first)
+            paddedSizes.append(sizes[0])
+        }
+        let tiles = paddedSizes.map { ($0 + blockN - 1) / blockN }
+        let used = projections.count
+        let totalTiles = tiles[0 ..< used].reduce(0, +)
+        let leading = Array(x.shape.dropLast())
+        var inputs: [MLXArray] = [x]
+        for p in padded { inputs += [p.weight, p.scales, p.biases] }
+        let outputs = kernel(
+            inputs,
+            template: [
+                ("T", MLX.DType.bfloat16),
+                ("BITS", first.bits),
+                ("GS", first.groupSize),
+                ("PACKS_PER_THREAD",
+                    packsPerThread(inputDim: inputDim, outputDim: sizes[0], bits: first.bits)),
+                ("K_SIZE", inputDim),
+                ("N0", paddedSizes[0]), ("N1", paddedSizes[1]),
+                ("N2", paddedSizes[2]), ("N3", paddedSizes[3]),
+                ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
+                ("T3", tiles[0] + tiles[1] + tiles[2]),
+            ],
+            grid: (simdWidth, simdgroups * totalTiles, rows),
+            threadGroup: (simdWidth, simdgroups, 1),
+            outputShapes: paddedSizes.map { leading + [$0] },
+            outputDTypes: Array(repeating: .bfloat16, count: 4))
+        guard outputs.count == 4 else { return nil }
+        for _ in 0 ..< used { Qwen4ExpAffineQMVInvocation.recordNative() }
+        return Array(outputs[0 ..< used])
+    }
+
     public static func tryGather(
         x: MLXArray,
         indices: MLXArray,
@@ -490,6 +563,63 @@ private let sharedFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l"],
     outputNames: ["y", "yl"],
     source: qwen4SharedFrontSource,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+private let multiKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_multi",
+    inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "w2", "s2", "b2", "w3", "s3", "b3"],
+    outputNames: ["y0", "y1", "y2", "y3"],
+    source: """
+        constexpr int BN = 8;
+        uint n_tile = threadgroup_position_in_grid.y;
+        uint b_idx = threadgroup_position_in_grid.z;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        const device T* x_row = x + int(b_idx) * K_SIZE;
+        float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (int(n_tile) < T1) {
+          int out_row = int(n_tile) * BN + int(sg) * 4;
+          if (out_row >= N0) { return; }
+          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N0>(
+              x_row, w0, s0, b0, out_row, lane, result);
+          for (int row = 0; row < 4; ++row) {
+            int n = out_row + row;
+            float r = simd_sum(result[row]);
+            if (lane == 0 && n < N0) { y0[int(b_idx) * N0 + n] = T(r); }
+          }
+        } else if (int(n_tile) < T2) {
+          int out_row = (int(n_tile) - T1) * BN + int(sg) * 4;
+          if (out_row >= N1) { return; }
+          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N1>(
+              x_row, w1, s1, b1, out_row, lane, result);
+          for (int row = 0; row < 4; ++row) {
+            int n = out_row + row;
+            float r = simd_sum(result[row]);
+            if (lane == 0 && n < N1) { y1[int(b_idx) * N1 + n] = T(r); }
+          }
+        } else if (int(n_tile) < T3) {
+          int out_row = (int(n_tile) - T2) * BN + int(sg) * 4;
+          if (out_row >= N2) { return; }
+          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N2>(
+              x_row, w2, s2, b2, out_row, lane, result);
+          for (int row = 0; row < 4; ++row) {
+            int n = out_row + row;
+            float r = simd_sum(result[row]);
+            if (lane == 0 && n < N2) { y2[int(b_idx) * N2 + n] = T(r); }
+          }
+        } else {
+          int out_row = (int(n_tile) - T3) * BN + int(sg) * 4;
+          if (out_row >= N3) { return; }
+          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N3>(
+              x_row, w3, s3, b3, out_row, lane, result);
+          for (int row = 0; row < 4; ++row) {
+            int n = out_row + row;
+            float r = simd_sum(result[row]);
+            if (lane == 0 && n < N3) { y3[int(b_idx) * N3 + n] = T(r); }
+          }
+        }
+        """,
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
     ensureRowContiguous: true)
 

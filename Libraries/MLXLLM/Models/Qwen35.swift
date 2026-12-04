@@ -735,6 +735,20 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let v = qwen4Keep(convSplit[2].reshaped(B, S, numVHeads, headVDim))
 
+        // Qwen4: the L2 q/k norm and the decay/beta gates in one launch.
+        if qkNormalization == .qwen4L2, mask == nil, Qwen4ExpFusions.isEnabled,
+            convOut.ndim == 3, convOut.dim(1) <= 16, convOut.dtype == .bfloat16,
+            let fused = Qwen4ExpGDNL2QK.applyWithGates(
+                convOut: convOut, heads: numKHeads, dim: headKDim,
+                scale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                a: a, b: b, aLog: aLog, dtBias: dtBias)
+        {
+            let (out, newSsmState) = applyGatedDelta(
+                q: fused.q, k: fused.k, v: v, a: a, b: b,
+                state: ssmState, mask: mask, gates: (fused.g, fused.beta))
+            return (out, newConvState, newSsmState)
+        }
+
         let (qNormed, kNormed) =
             fusedNormalizedQK(convOut)
             ?? normalizedQK(
@@ -773,14 +787,16 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         a: MLXArray,
         b: MLXArray,
         state: MLXArray?,
-        mask: MLXArray?
+        mask: MLXArray?,
+        gates: (g: MLXArray, beta: MLXArray)? = nil
     ) -> (MLXArray, MLXArray) {
         gatedDeltaUpdate(
             q: q, k: k, v: v, a: a, b: b,
             aLog: aLog, dtBias: dtBias,
             state: state, mask: mask,
             useBlockedSeq: qkNormalization == .qwen4L2,
-            fuseQwen35Gates: qkNormalization == .qwen35RMSScaled && Qwen35DecodeFusions.isEnabled)
+            fuseQwen35Gates: qkNormalization == .qwen35RMSScaled && Qwen35DecodeFusions.isEnabled,
+            precomputedGates: gates)
     }
 
     /// Run one legacy-cache verify chunk while retaining only the transformed
@@ -1111,6 +1127,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             GatedDeltaConvolution.enabledOverride == nil,
             Qwen4ExpGDNL2QK.enabledOverride == nil,
             Qwen4ExpGDNGatedNorm.enabledOverride == nil,
+            Qwen4ExpGDNL2QK.gatesOverride == nil,
             Qwen35DecodeFusions.v2Override == nil,
             !CBv2ForwardShapeObservation.isActive,
             prepareFusedInputProjection()

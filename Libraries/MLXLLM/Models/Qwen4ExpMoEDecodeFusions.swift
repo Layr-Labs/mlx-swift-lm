@@ -63,14 +63,14 @@ enum Qwen4ExpMoEDecodeFolds {
         return y.reshaped(outputShape)
     }
 
-    private typealias Packed = (
+    typealias Packed = (
         weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
     )
 
     /// The projection's packing when `Qwen4ExpAffineQMM.apply` would take
     /// the dense QMV for `rows` vectors (exact `QuantizedLinear`, affine, no
     /// bias, below the QMM token floor); nil otherwise.
-    private static func qmvPacking(_ linear: Linear, rows: Int) -> Packed? {
+    static func qmvPacking(_ linear: Linear, rows: Int) -> Packed? {
         guard let quantized = linear as? QuantizedLinear,
             ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
             quantized.bias == nil, quantized.mode == .affine,
@@ -154,4 +154,30 @@ enum Qwen4ExpMoEDecodeFolds {
             };
             """,
         ensureRowContiguous: true)
+}
+
+/// The Qwen4 sparse-attention layer's query, key, value and indexer
+/// projections of one decode / verify input in one launch
+/// (`Qwen4ExpAffineQMV.tryMulti`: each projection's rows run the dense QMV
+/// kernel's own per-row loop). Diagnostic only:
+/// `DARKBLOOM_QWEN4_QSA_PROJECTION_FOLD=0` keeps four launches.
+enum Qwen4ExpQSAProjectionFold {
+    static let enabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_PROJECTION_FOLD"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabled }
+
+    static func project(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
+        guard isEnabled, x.ndim >= 2, x.dtype == .bfloat16 else { return nil }
+        let rows = x.size / x.dim(-1)
+        var packed: [Qwen4ExpMoEDecodeFolds.Packed] = []
+        for linear in linears {
+            guard let p = Qwen4ExpMoEDecodeFolds.qmvPacking(linear, rows: rows) else {
+                return nil
+            }
+            packed.append(p)
+        }
+        return Qwen4ExpAffineQMV.tryMulti(x: x, projections: packed)
+    }
 }
