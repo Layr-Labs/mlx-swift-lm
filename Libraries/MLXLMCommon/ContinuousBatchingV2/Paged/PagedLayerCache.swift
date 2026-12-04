@@ -972,6 +972,19 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         case .fault:
             return faultOutput(queries)
         case .rows(let gathered):
+            // Qwen4 QSA rows below the two-pass threshold: one launch for every
+            // row (`PagedRowsVectorSDPA`, each row's own call's bits).
+            if kind.qwen4IndexerCompressRatio != nil, sinks == nil,
+                let combined = lastSharedGather,
+                let attended = PagedRowsVectorSDPA.attend(
+                    queries: queries, keys: combined.keys, values: combined.values,
+                    rows: combined.ranges, scale: scale)
+            {
+                lastSharedGather = nil
+                PagedSharedRowTransfersInvocation.record(rows: rows.count)
+                return attended
+            }
+            lastSharedGather = nil
             var outputs: [MLXArray] = []
             outputs.reserveCapacity(rows.count)
             for (index, kv) in gathered.enumerated() {
@@ -1048,14 +1061,21 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             readSlots.append(contentsOf: slots)
         }
         let combined = PagedSegmentTransfers.gatherCombined(group: group, slots: readSlots)
-        let allKeys = combined[0]
-        let allValues = combined[1]
+        // Views of the one gather (an integer subscript would copy it).
+        let allKeys = combined[0 ..< 1].squeezed(axis: 0)
+        let allValues = combined[1 ..< 2].squeezed(axis: 0)
+        lastSharedGather = (allKeys, allValues, ranges)
         return .rows(
             ranges.map { range in
                 let columns = range.start ..< range.start + range.count
                 return (allKeys[0..., 0..., columns, 0...], allValues[0..., 0..., columns, 0...])
             })
     }
+
+    /// The shared gather of the last `sharedRowWriteAndGather` (every row's
+    /// range in one `[1, kvHeads, total, D]` pair), for its caller only.
+    private var lastSharedGather:
+        (keys: MLXArray, values: MLXArray, ranges: [(start: Int, count: Int)])?
 
     static let sharedRowTransfers: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PAGED_SHARED_ROW_TRANSFERS"]?
@@ -1088,6 +1108,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             switch sharedRowWriteAndGather(keys: keys, values: values, rows: rows) {
             case .rows(let gathered):
                 shared = gathered
+                lastSharedGather = nil
                 PagedSharedRowTransfersInvocation.record(rows: rows.count)
             case .fault:
                 return faultOutput(queries)
