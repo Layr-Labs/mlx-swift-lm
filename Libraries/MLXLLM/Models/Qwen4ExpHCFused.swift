@@ -753,11 +753,11 @@ private let qwen4HCNormHybridHeader = """
     /// `hyper + branch * inject` in T.
     template <typename T, bool RES>
     inline T hc_stream_value(
-        const device T* hyper_row, const device T* branch_row, const device T* inject_row,
+        const device T* hyper_row, const device T* branch_row, const thread T* gates,
         int hidden, int s, int j) {
         if (RES) {
             T b = branch_row[j];
-            T g = inject_row[s];
+            T g = gates[s];
             T weighted = b * g;
             T h = hyper_row[s * hidden + j] + weighted;
             return h;
@@ -789,7 +789,12 @@ func qwen4HCNormHybridSource(rows: Int) -> String {
     constexpr int TILES = \(rows / 8);
     const device T* hyper_row = hyper + size_t(tok) * K;
     const device T* branch_row = branch + size_t(tok) * H;
-    const device T* inject_row = inject + size_t(tok) * 4;
+    // The four injection gates (a small input MLX may bind in constant
+    // memory), read once as the norm launch reads them.
+    T inject_row[4];
+    for (int s = 0; s < 4; ++s) {
+        inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
+    }
     threadgroup float hc_part[4 * NSIMD];
     threadgroup float staged_q[STAGED * 32];
 
