@@ -181,6 +181,101 @@ final class Qwen4ExpPLEResidencyTests: XCTestCase {
         XCTAssertNil(Qwen4ExpPLEResidency.modelDirectory)
     }
 
+    func testResidencyResolutionPrecedence() {
+        let residency = Qwen4ExpPLEResidency.self
+        let new = residency.residencyFlag
+        let legacy = residency.mmapFlag
+        func mode(
+            _ type: String?, _ environment: [String: String],
+            requested: Qwen4ExpPLEResidencyMode? = nil
+        ) -> Qwen4ExpPLEResidencyMode {
+            residency.resolveMode(modelType: type, requested: requested, environment: environment)
+        }
+        // Type defaults.
+        XCTAssertEqual(mode("qwen4_moe", [:]), .memory)
+        XCTAssertEqual(mode("qwen4_moe_text", [:]), .memory)
+        XCTAssertEqual(mode("qwen4_exp", [:]), .ssd)
+        XCTAssertEqual(mode("qwen4_exp_text", [:]), .ssd)
+        XCTAssertEqual(mode(nil, [:]), .ssd)
+        // The legacy switch keeps its meaning for every type.
+        XCTAssertEqual(mode("qwen4_moe", [legacy: "1"]), .ssd)
+        XCTAssertEqual(mode("qwen4_exp", [legacy: " off "]), .memory)
+        XCTAssertEqual(mode("qwen4_moe", [legacy: "maybe"]), .memory)
+        // The residency variable wins over the legacy switch.
+        XCTAssertEqual(mode("qwen4_exp", [new: "memory", legacy: "1"]), .memory)
+        XCTAssertEqual(mode("qwen4_moe", [new: "SSD", legacy: "0"]), .ssd)
+        XCTAssertEqual(mode("qwen4_exp", [new: "resident"]), .memory)
+        XCTAssertEqual(mode("qwen4_moe", [new: "mmap"]), .ssd)
+        XCTAssertEqual(mode("qwen4_moe", [new: "fast", legacy: "1"]), .ssd)
+        XCTAssertEqual(mode("qwen4_moe", [new: "fast"]), .memory)
+        // An explicit request wins over both variables.
+        XCTAssertEqual(mode("qwen4_moe", [new: "memory"], requested: .ssd), .ssd)
+        XCTAssertEqual(mode("qwen4_exp", [legacy: "1"], requested: .memory), .memory)
+    }
+
+    func testRequestedModeSelectsResidencyAndLease() throws {
+        let dir = try makeSnapshot(modelType: "qwen4_moe")
+        try Qwen4ExpPLEResidency.$requestedMode.withValue(.memory) {
+            XCTAssertEqual(Qwen4ExpPLEResidency.resolvedMode(forModelType: "qwen4_exp"), .memory)
+            XCTAssertFalse(Qwen4ExpPLEResidency.useMmap(forModelType: "qwen4_exp"))
+            XCTAssertNil(
+                try Qwen4ExpPLEResidency.acquireLoadLease(directory: dir, modelType: "qwen4_moe"))
+            XCTAssertNil(Qwen4ExpPLEResidency.modelDirectory)
+            XCTAssertEqual(Qwen4ExpPLEResidency.retainCount, 0)
+        }
+        try Qwen4ExpPLEResidency.$requestedMode.withValue(.ssd) {
+            XCTAssertEqual(Qwen4ExpPLEResidency.resolvedMode(forModelType: "qwen4_moe"), .ssd)
+            let lease = try XCTUnwrap(
+                Qwen4ExpPLEResidency.acquireLoadLease(directory: dir, modelType: "qwen4_moe"))
+            XCTAssertEqual(Qwen4ExpPLEResidency.retainCount, 1)
+            lease.release()
+            XCTAssertEqual(Qwen4ExpPLEResidency.retainCount, 0)
+            XCTAssertNil(
+                try Qwen4ExpPLEResidency.acquireLoadLease(directory: dir, modelType: "gemma4"))
+        }
+    }
+
+    /// A memory-resident model needs no directory: it takes no lease and
+    /// validates. An SSD model built without a bound directory fails
+    /// validation at load instead of at its first forward.
+    func testModelResidencyWithoutADirectory() throws {
+        let c = Qwen4FactoryFixture.configuration(splitNgramParts: 2)
+        let config = Qwen4ExpConfiguration(textConfig: c)
+        let resident = Qwen4ExpModel(config, pleResidency: .memory)
+        XCTAssertEqual(resident.pleResidency, .memory)
+        XCTAssertFalse(resident.languageModel.mmapPLE)
+        XCTAssertEqual(
+            resident.languageModel.model.layers[0].ple?.pleEmbedding.ngramEmbedding.shards.count,
+            2)
+        XCTAssertEqual(Qwen4ExpPLEResidency.retainCount, 0)
+        XCTAssertNoThrow(try resident.validateExternalPLEResources())
+        resident.releaseExternalPLEResources()
+
+        let ssd = Qwen4ExpModel(config, pleResidency: .ssd)
+        XCTAssertTrue(ssd.languageModel.mmapPLE)
+        XCTAssertEqual(
+            ssd.languageModel.model.layers[0].ple?.pleEmbedding.ngramEmbedding.shards.count, 0)
+        XCTAssertThrowsError(try ssd.validateExternalPLEResources()) { error in
+            XCTAssertTrue(String(describing: error).contains("no model directory"), "\(error)")
+        }
+
+        // The wrapper resolves from the top-level type, not the text type.
+        var moe = config
+        moe.modelType = "qwen4_moe"
+        XCTAssertEqual(moe.textConfig.modelType, "qwen4_exp_text")
+        Qwen4ExpPLEResidency.$requestedMode.withValue(.ssd) {
+            XCTAssertEqual(Qwen4ExpModel(moe).pleResidency, .ssd)
+        }
+        let environment = ProcessInfo.processInfo.environment
+        if environment[Qwen4ExpPLEResidency.residencyFlag] == nil,
+            environment[Qwen4ExpPLEResidency.mmapFlag] == nil
+        {
+            XCTAssertEqual(Qwen4ExpModel(moe).pleResidency, .memory)
+            XCTAssertEqual(Qwen4ExpModel(config).pleResidency, .ssd)
+        }
+        XCTAssertEqual(Qwen4ExpPLEResidency.retainCount, 0)
+    }
+
     private func makeSnapshot(modelType: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("qwen4-ple-residency-\(UUID().uuidString)", isDirectory: true)

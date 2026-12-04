@@ -120,10 +120,15 @@ public final class Qwen4Exp:
     @ModuleInfo(key: "language_model") var languageModel: Qwen4ExpTextModel
     @ModuleInfo(key: "vision_tower") var visionModel: Qwen3VLVision.VisionModel?
 
+    /// Resolves the n-gram residency from the top-level `model_type`, the
+    /// type the factory's directory lease used.
     public init(_ configuration: Qwen4ExpVLMConfiguration) {
         self.configuration = configuration.text
         self.vlmConfiguration = configuration
-        _languageModel.wrappedValue = Qwen4ExpTextModel(configuration.text.textConfig)
+        _languageModel.wrappedValue = Qwen4ExpTextModel(
+            configuration.text.textConfig,
+            pleResidency: Qwen4ExpPLEResidency.resolvedMode(
+                forModelType: configuration.text.modelType))
         if let vision = configuration.visionConfiguration, configuration.servesVision {
             precondition(
                 vision.deepstackVisualIndexes.isEmpty,
@@ -362,6 +367,14 @@ extension Qwen4Exp: Qwen4ExpExternalPLEReleasing {
 extension Qwen4Exp: Qwen4ExpExternalPLEValidating {
     public func validateExternalPLEResources() throws {
         try languageModel.validateExternalPLEResources()
+    }
+}
+
+extension Qwen4Exp: Qwen4ExpPLEResidencyReporting {
+    public var pleResidency: Qwen4ExpPLEResidencyMode { languageModel.pleResidency }
+
+    public func prepare() throws {
+        try languageModel.prepare()
     }
 }
 

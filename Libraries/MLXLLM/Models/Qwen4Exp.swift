@@ -1542,7 +1542,9 @@ public class Qwen4ExpTextModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpTextConfiguration
-    public let mmapPLE: Bool
+    /// Where the n-gram table lives, fixed at construction.
+    public let pleResidency: Qwen4ExpPLEResidencyMode
+    public var mmapPLE: Bool { pleResidency == .ssd }
     private let pleDirectoryLease: Qwen4ExpPLEDirectoryLease?
 
     @ModuleInfo(key: "model") var model: Qwen4ExpTextModelInner
@@ -1552,11 +1554,17 @@ public class Qwen4ExpTextModel:
     /// `switch_mlp.{gate,up}_proj` halves fuse only when they share a policy.
     public var checkpointPerLayerQuantization: BaseConfiguration.PerLayerQuantization?
 
-    public init(_ args: Qwen4ExpTextConfiguration) {
+    public convenience init(_ args: Qwen4ExpTextConfiguration) {
+        self.init(
+            args, pleResidency: Qwen4ExpPLEResidency.resolvedMode(forModelType: args.modelType))
+    }
+
+    public init(_ args: Qwen4ExpTextConfiguration, pleResidency: Qwen4ExpPLEResidencyMode) {
         self.configuration = args
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
-        self.mmapPLE = Qwen4ExpPLEResidency.useMmap(forModelType: args.modelType)
+        self.pleResidency = pleResidency
+        let mmapPLE = pleResidency == .ssd
         self.pleDirectoryLease = mmapPLE ? Qwen4ExpPLEResidency.retainCurrentDirectory() : nil
         do {
             _model.wrappedValue = try Qwen4ExpTextModelInner(args, mmapPLE: mmapPLE)
@@ -1658,8 +1666,15 @@ public class Qwen4ExpModel:
 
     @ModuleInfo(key: "language_model") var languageModel: Qwen4ExpTextModel
 
-    public init(_ args: Qwen4ExpConfiguration) {
-        let text = Qwen4ExpTextModel(args.textConfig)
+    /// Resolves the residency from the top-level `model_type`, the type the
+    /// factory's directory lease used.
+    public convenience init(_ args: Qwen4ExpConfiguration) {
+        self.init(
+            args, pleResidency: Qwen4ExpPLEResidency.resolvedMode(forModelType: args.modelType))
+    }
+
+    public init(_ args: Qwen4ExpConfiguration, pleResidency: Qwen4ExpPLEResidencyMode) {
+        let text = Qwen4ExpTextModel(args.textConfig, pleResidency: pleResidency)
         self.vocabularySize = text.vocabularySize
         self.kvHeads = text.kvHeads
         _languageModel.wrappedValue = text
@@ -1747,6 +1762,16 @@ extension Qwen4ExpTextModel: Qwen4ExpExternalPLEValidating {
     }
 }
 
+extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
+    /// Binds a resident table's shards for the GPU row gather after the
+    /// checkpoint loads, so the first forward does not evaluate them.
+    public func prepare() throws {
+        for layer in model.layers {
+            layer.ple?.prepareResidentGather()
+        }
+    }
+}
+
 extension Qwen4ExpModel: QuantizationPathAliasing {
     public func quantizationPathAliases(for path: String) -> [String] {
         qwen35GateUpQuantizationAliases(for: path)
@@ -1781,6 +1806,14 @@ extension Qwen4ExpModel: Qwen4ExpExternalPLEValidating {
     }
 }
 
+extension Qwen4ExpModel: Qwen4ExpPLEResidencyReporting {
+    public var pleResidency: Qwen4ExpPLEResidencyMode { languageModel.pleResidency }
+
+    public func prepare() throws {
+        try languageModel.prepare()
+    }
+}
+
 public enum Qwen4ExpPLEResidencyError: Error, LocalizedError, Equatable {
     case conflictingActiveModel
 
@@ -1793,6 +1826,8 @@ public enum Qwen4ExpPLEResidencyError: Error, LocalizedError, Equatable {
 }
 
 public enum Qwen4ExpPLEResidency {
+    /// Legacy switch: `1` selects `.ssd`, `0` selects `.memory`.
+    /// `residencyFlag` wins when both are set.
     public static let mmapFlag = "DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD"
     public static let qwen4ExpModelTypes: Set<String> = [
         "qwen4_exp",
@@ -1801,9 +1836,8 @@ public enum Qwen4ExpPLEResidency {
         "qwen4_moe_text",
     ]
 
-    /// Checkpoint types whose n-gram table is memory resident unless
-    /// `DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD` turns SSD rows on. Flash-Next
-    /// (`qwen4_exp*`) keeps SSD rows by default.
+    /// Checkpoint types whose n-gram table is memory resident by default.
+    /// Flash-Next (`qwen4_exp*`) keeps SSD rows by default.
     public static let residentByDefaultModelTypes: Set<String> = [
         "qwen4_moe",
         "qwen4_moe_text",
@@ -1849,21 +1883,9 @@ public enum Qwen4ExpPLEResidency {
 
     public static var useMmap: Bool { useMmap(forModelType: nil) }
 
-    /// An explicit `DARKBLOOM_QWEN4_PLE_SSD_OFFLOAD` value wins for every
-    /// type; unset, the checkpoint type's default applies.
+    /// Whether `resolvedMode(forModelType:)` is `.ssd`.
     public static func useMmap(forModelType modelType: String?) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[mmapFlag]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if raw == "0" || raw == "false" || raw == "no" || raw == "off" {
-            return false
-        }
-        if raw == "1" || raw == "true" || raw == "yes" || raw == "on" {
-            return true
-        }
-        if let modelType, residentByDefaultModelTypes.contains(modelType) {
-            return false
-        }
-        return true
+        resolvedMode(forModelType: modelType) == .ssd
     }
 
     public static func isQwen4ExpModelType(_ modelType: String?) -> Bool {
@@ -1874,10 +1896,12 @@ public enum Qwen4ExpPLEResidency {
     /// Temporary factory ownership. Construct the model while this lease is
     /// alive so its own lease is retained before the factory scope exits.
     /// Use the already decoded type rather than rereading a mutable config.
+    /// A memory-resident table reads no files, so it takes no lease.
     public static func acquireLoadLease(
         directory: URL, modelType: String?
     ) throws -> Qwen4ExpPLEDirectoryLease? {
-        guard useMmap(forModelType: modelType), isQwen4ExpModelType(modelType) else { return nil }
+        guard isQwen4ExpModelType(modelType), resolvedMode(forModelType: modelType) == .ssd
+        else { return nil }
         guard adopt(directory: directory) else {
             throw Qwen4ExpPLEResidencyError.conflictingActiveModel
         }

@@ -1,9 +1,11 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
-// Qwen4-Exp n-gram PLE: hashed IDs, oQ affine gather, mmap-first residency.
-// Source of truth: Fusion `mlx_vlm/models/qwen4_exp/language.py`.
-// Default mmap gather is Fusion #3372 (unique + concurrent shard copy +
-// one dequant). `DARKBLOOM_QWEN4_PLE_GATHER=0` restores serial dequant.
+// Qwen4-Exp n-gram PLE: hashed IDs, oQ affine gather, memory or SSD residency
+// (`Qwen4ExpPLEResidencyMode`). Source of truth: Fusion
+// `mlx_vlm/models/qwen4_exp/language.py`. The resident table gathers rows on
+// the GPU (`Qwen4ExpPLEShardGather`). The default SSD gather is Fusion #3372
+// (unique + concurrent shard copy + one dequant).
+// `DARKBLOOM_QWEN4_PLE_GATHER=0` restores the serial SSD dequant.
 
 import Cmlx
 import CoreFoundation
@@ -292,9 +294,11 @@ final class Qwen4ExpSafeTensorMMap {
     private let data: Data
     private let dataOrigin: Int
     private let tensors: [String: Tensor]
+    let advise: Bool
 
-    init(url: URL) throws {
+    init(url: URL, advise: Bool? = nil) throws {
         self.url = url
+        self.advise = advise ?? Qwen4ExpPLEMadvise.isEnabled()
         // `.mappedIfSafe` may silently fall back to a full heap copy.
         // Checkpoints are verified local regular files; require an actual
         // read-only VM mapping so load/reload residency cannot unexpectedly
@@ -357,6 +361,15 @@ final class Qwen4ExpSafeTensorMMap {
         self.dataOrigin = headerEnd
         self.tensors = parsed
         Qwen4ExpPLEResourceMetrics.adjustMappedFiles(by: 1)
+        if self.advise {
+            // Rows are read at random; read-ahead around each one is wasted I/O.
+            let advised = mapped.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return madvise(UnsafeMutableRawPointer(mutating: base), raw.count, MADV_RANDOM)
+                    == 0
+            }
+            if advised { Qwen4ExpPLEMadvise.recordRandomMapping() }
+        }
     }
 
     private static func nonnegativeInteger(_ value: Any) -> Int? {
@@ -406,6 +419,32 @@ final class Qwen4ExpSafeTensorMMap {
             }
         }
         return tensor
+    }
+
+    /// Start reading the pages of `rows` (`MADV_WILLNEED`). Copying the rows
+    /// faults missing pages in one at a time; advised first, the kernel
+    /// reads them concurrently. Resident pages cost one system call each.
+    func adviseRows(key: String, rows: [Int]) {
+        guard advise, !rows.isEmpty, let tensor = try? tensor(key), tensor.shape.count == 2,
+            tensor.shape[0] > 0
+        else { return }
+        let rowBytes = (tensor.dataEnd - tensor.dataStart) / tensor.shape[0]
+        let origin = dataOrigin + tensor.dataStart
+        let pageMask = UInt(getpagesize()) - 1
+        let advised = data.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var count = 0
+            for row in rows where row >= 0 && row < tensor.shape[0] {
+                let start = UInt(bitPattern: base + origin + row * rowBytes)
+                let page = start & ~pageMask
+                let length = Int(start - page) + rowBytes
+                if madvise(UnsafeMutableRawPointer(bitPattern: page), length, MADV_WILLNEED) == 0 {
+                    count += 1
+                }
+            }
+            return count
+        }
+        Qwen4ExpPLEMadvise.recordWillNeed(rows: advised)
     }
 
     func rowsUInt32(key: String, rows: [Int]) throws -> [UInt32] {
@@ -577,6 +616,63 @@ enum Qwen4ExpPLEGather: Sendable {
             }
         }
         return (unique, inverse)
+    }
+}
+
+/// oMLX #5225 page advice for SSD rows: `MADV_RANDOM` on every PLE file
+/// mapping, and `MADV_WILLNEED` on the rows of each small per-shard copy
+/// (decode, MTP verify) before any copy starts. Larger copies (prefill) are
+/// not advised row by row. `DARKBLOOM_QWEN4_PLE_MADVISE=0` turns both off.
+public enum Qwen4ExpPLEMadvise: Sendable {
+    public static let envFlag = "DARKBLOOM_QWEN4_PLE_MADVISE"
+    public static let rowLimit = 8
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var randomMappings = 0
+    nonisolated(unsafe) private static var willNeedRows = 0
+
+    public struct Snapshot: Sendable, Equatable {
+        public var randomMappings: Int
+        public var willNeedRows: Int
+
+        public init(randomMappings: Int, willNeedRows: Int) {
+            self.randomMappings = randomMappings
+            self.willNeedRows = willNeedRows
+        }
+    }
+
+    public static func isEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return !(raw == "0" || raw == "false" || raw == "no" || raw == "off")
+    }
+
+    static func recordRandomMapping() { lock.withLock { randomMappings += 1 } }
+    static func recordWillNeed(rows: Int) { lock.withLock { willNeedRows += rows } }
+
+    public static func snapshot() -> Snapshot {
+        lock.withLock { Snapshot(randomMappings: randomMappings, willNeedRows: willNeedRows) }
+    }
+}
+
+/// One shard's share of a batched SSD row copy.
+private struct Qwen4ExpPLEShardCopy: @unchecked Sendable {
+    let file: Qwen4ExpSafeTensorMMap
+    let weight: String
+    let scales: String
+    let biases: String
+    let sourceRows: [Int]
+    let destRows: [Int]
+
+    /// Advise every small copy's rows before any copy runs.
+    static func advise(_ copies: [Qwen4ExpPLEShardCopy]) {
+        for copy in copies where copy.sourceRows.count <= Qwen4ExpPLEMadvise.rowLimit {
+            for key in [copy.weight, copy.scales, copy.biases] {
+                copy.file.adviseRows(key: key, rows: copy.sourceRows)
+            }
+        }
     }
 }
 
@@ -756,13 +852,17 @@ final class Qwen4ExpNGramEmbedding: Module {
         [:]
     private var mmapReady = false
     private let deferredByteBudget: Int
+    /// The resident table's GPU row gather; nil for SSD rows or when
+    /// `DARKBLOOM_QWEN4_PLE_GPU_GATHER=0`.
+    private let shardGather: Qwen4ExpPLEShardGather?
 
     init(
         _ args: Qwen4ExpTextConfiguration,
         layerIndex: Int,
         pleIndex: Int,
         mmap: Bool,
-        deferredByteBudget: Int? = nil
+        deferredByteBudget: Int? = nil,
+        gpuGather: Bool? = nil
     ) {
         self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
         self.mmap = mmap
@@ -771,6 +871,9 @@ final class Qwen4ExpNGramEmbedding: Module {
             "language_model.model.layers.\(layerIndex).ple.ple_embedding.ngram_embedding"
         self.deferredByteBudget =
             deferredByteBudget ?? Qwen4ExpPLEDeferredBufferPolicy.byteBudget()
+        self.shardGather =
+            !mmap && (gpuGather ?? Qwen4ExpPLEGPUGather.isEnabled())
+            ? Qwen4ExpPLEShardGather(tables: tables) : nil
         _ngramEmbedding.wrappedValue = Qwen4ExpShardedEmbedding(
             mmap: mmap, shardSizes: tables.shardSizes, headEmbedDim: tables.headEmbedDim)
         super.init()
@@ -780,13 +883,32 @@ final class Qwen4ExpNGramEmbedding: Module {
         gatherFlat(ids.flatMap { $0 }, rows: ids.count)
     }
 
+    /// Rows for GPU ids `[..., ngramHeads]`. A resident table gathers them on
+    /// the GPU without reading the ids back; SSD rows (and the resident
+    /// fallback) evaluate the ids and copy on the host.
     func gather(_ ids: MLXArray) -> MLXArray {
         let heads = tables.ngramHeads
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
+        if !mmap {
+            if let values = shardGather?.values(ids, shards: ngramEmbedding.shards) {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return values.reshaped(rows, heads * tables.headEmbedDim)
+                    * ngramEmbedding.weightScale
+            }
+            Qwen4ExpPLEResidentGatherInvocation.recordHost()
+        }
         eval(ids)
         let flat = ids.asArray(Int64.self).map { Int($0) }
         return gatherFlat(flat, rows: rows)
+    }
+
+    /// Bind a resident table's shards for the GPU gather (load time).
+    /// Returns whether the GPU gather can serve this table.
+    @discardableResult
+    func prepareResidentGather() -> Bool {
+        guard !mmap, let shardGather else { return false }
+        return shardGather.prepare(shards: ngramEmbedding.shards)
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -857,15 +979,7 @@ final class Qwen4ExpNGramEmbedding: Module {
         var scaleBits = [UInt16](repeating: 0, count: unique.count * scaleCols)
         var biasBits = [UInt16](repeating: 0, count: unique.count * scaleCols)
 
-        struct ShardCopy: @unchecked Sendable {
-            let file: Qwen4ExpSafeTensorMMap
-            let weight: String
-            let scales: String
-            let biases: String
-            let sourceRows: [Int]
-            let destRows: [Int]
-        }
-        var copies: [ShardCopy] = []
+        var copies: [Qwen4ExpPLEShardCopy] = []
         copies.reserveCapacity(shardOrder.count)
         for shard in shardOrder {
             guard let spec = shardKeys[shard],
@@ -875,7 +989,7 @@ final class Qwen4ExpNGramEmbedding: Module {
                 throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
             }
             copies.append(
-                ShardCopy(
+                Qwen4ExpPLEShardCopy(
                     file: try file(named: spec.file),
                     weight: spec.weight,
                     scales: spec.scales,
@@ -883,6 +997,7 @@ final class Qwen4ExpNGramEmbedding: Module {
                     sourceRows: sourceRows,
                     destRows: destRows))
         }
+        Qwen4ExpPLEShardCopy.advise(copies)
 
         let failure = NSLock()
         nonisolated(unsafe) var captured: Error?
@@ -1088,8 +1203,9 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// primitive on the same bytes; only `values[inverse]` (a row copy) is
     /// gone because every row is written in place.
     ///
-    /// `nil` when the table is resident (no mmap rows to defer) or the mmap
-    /// catalog is unavailable; callers then take the eager path.
+    /// `nil` when the table is resident (its GPU gather reads the ids on the
+    /// device, so there is nothing to defer) or the mmap catalog is
+    /// unavailable; callers then take the eager path.
     func deferredGather(tokenRows: Int) -> (values: MLXArray, fill: ([Int]) -> Void)? {
         guard mmap, tokenRows > 0 else { return nil }
         let geometry: MmapGeometry
@@ -1137,15 +1253,7 @@ final class Qwen4ExpNGramEmbedding: Module {
             sourceByShard[shard, default: []].append(id - tables.shardOffsets[shard])
             destByShard[shard, default: []].append(dest)
         }
-        struct ShardCopy: @unchecked Sendable {
-            let file: Qwen4ExpSafeTensorMMap
-            let weight: String
-            let scales: String
-            let biases: String
-            let sourceRows: [Int]
-            let destRows: [Int]
-        }
-        var copies: [ShardCopy] = []
+        var copies: [Qwen4ExpPLEShardCopy] = []
         for shard in sourceByShard.keys.sorted() {
             guard let spec = shardKeys[shard], let sourceRows = sourceByShard[shard],
                 let destRows = destByShard[shard]
@@ -1153,11 +1261,12 @@ final class Qwen4ExpNGramEmbedding: Module {
                 throw Qwen4ExpPLEError.gather("no mmap spec for shard \(shard)")
             }
             copies.append(
-                ShardCopy(
+                Qwen4ExpPLEShardCopy(
                     file: try file(named: spec.file), weight: spec.weight,
                     scales: spec.scales, biases: spec.biases,
                     sourceRows: sourceRows, destRows: destRows))
         }
+        Qwen4ExpPLEShardCopy.advise(copies)
         let failure = NSLock()
         nonisolated(unsafe) var captured: Error?
         try slot.withMutableBytes(of: slot.packed) { packedBase in
@@ -1195,6 +1304,14 @@ final class Qwen4ExpNGramEmbedding: Module {
 
     private func mmapGatherSerial(_ ids: [Int]) throws -> MLXArray {
         let grouped = Dictionary(grouping: ids.enumerated()) { tables.shardIndex(for: $0.element) }
+        for (shard, items) in grouped where items.count <= Qwen4ExpPLEMadvise.rowLimit {
+            guard let spec = shardKeys[shard] else { continue }
+            let local = items.map { $0.element - tables.shardOffsets[shard] }
+            let mapped = try file(named: spec.file)
+            for key in [spec.weight, spec.scales, spec.biases] {
+                mapped.adviseRows(key: key, rows: local)
+            }
+        }
         var chunks: [MLXArray] = []
         var positions: [Int32] = []
         chunks.reserveCapacity(grouped.count)
@@ -1385,7 +1502,10 @@ final class Qwen4ExpPLELayer: Module {
     @ModuleInfo(key: "norm_conv") var normConv: Qwen4ExpRMSNorm
     @ModuleInfo(key: "conv1d") var conv1d: Conv1d
 
-    init(_ args: Qwen4ExpTextConfiguration, layerIndex: Int, pleIndex: Int, mmap: Bool) {
+    init(
+        _ args: Qwen4ExpTextConfiguration, layerIndex: Int, pleIndex: Int, mmap: Bool,
+        gpuGather: Bool? = nil
+    ) {
         self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
         self.hcCount = args.hcCount
         self.hiddenSize = args.hiddenSize
@@ -1394,7 +1514,7 @@ final class Qwen4ExpPLELayer: Module {
         self.modelLayerIndex = layerIndex
         let hcHidden = args.hcCount * args.hiddenSize
         _pleEmbedding.wrappedValue = Qwen4ExpNGramEmbedding(
-            args, layerIndex: layerIndex, pleIndex: pleIndex, mmap: mmap)
+            args, layerIndex: layerIndex, pleIndex: pleIndex, mmap: mmap, gpuGather: gpuGather)
         _keyProj.wrappedValue = Linear(args.pleEmbedDim, hcHidden, bias: false)
         _valueProj.wrappedValue = Linear(args.pleEmbedDim, args.hiddenSize, bias: false)
         _normKey.wrappedValue = Qwen4ExpRMSNorm(
@@ -1720,6 +1840,10 @@ final class Qwen4ExpPLELayer: Module {
 
     func validateExternalResources() throws {
         try pleEmbedding.validateExternalResources()
+    }
+
+    func prepareResidentGather() {
+        pleEmbedding.prepareResidentGather()
     }
 
     /// Called after the engine drains, before the model container is dropped.
