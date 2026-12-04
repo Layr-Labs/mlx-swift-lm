@@ -125,6 +125,15 @@ public enum Qwen4ExpMultirow {
     /// draft chain), with headroom.
     public static let maximumWindow = 8
 
+    /// Dense rows share their rotary embeddings and index-query math
+    /// (`Qwen4ExpAttention.attendRowsDense`); `DARKBLOOM_QWEN4_MULTIROW_DENSE=0`
+    /// keeps the per-row path.
+    static let denseRows: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
