@@ -188,6 +188,31 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 17).threads, 128)
     }
 
+    /// The rounding-change opt-ins: on only for an on value, and only in a
+    /// debug build or one compiled with -DDARKBLOOM_QWEN4_ALLOW_INEXACT.
+    func testInexactOptInsNeedADebugOrAllowBuild() {
+        #if DEBUG || DARKBLOOM_QWEN4_ALLOW_INEXACT
+        XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
+        #else
+        XCTAssertFalse(Qwen4ExpInexactOptIn.honoredInThisBuild)
+        #endif
+        for flag in [
+            Qwen4ExpQSANax.envFlag, Qwen4ExpQSAIndexerNax.envFlag, Qwen4ExpGDNPipelined.envFlag,
+        ] {
+            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [:]), flag)
+            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "0"]), flag)
+            XCTAssertEqual(
+                Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "1"]),
+                Qwen4ExpInexactOptIn.honoredInThisBuild, flag)
+        }
+        XCTAssertEqual(
+            Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: "on"]),
+            Qwen4ExpInexactOptIn.honoredInThisBuild)
+        XCTAssertEqual(
+            Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "1"]),
+            Qwen4ExpInexactOptIn.honoredInThisBuild)
+    }
+
     /// The opt-in tensor-unit indexer scores (prefill query tiles): off by
     /// default; within fp32 rounding of the JIT kernel, with the same masked
     /// blocks, and the same top-512 selection on a random problem.

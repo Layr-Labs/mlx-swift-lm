@@ -29,9 +29,7 @@ enum Qwen4ExpQSAIndexerNax {
     static let minimumQueries = 32
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        ["1", "true", "yes", "on"].contains(
-            environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                ?? "")
+        Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
 
     /// `[1, M, N]` fp32 for queries `[1, 4, M, 128]` and pooled keys

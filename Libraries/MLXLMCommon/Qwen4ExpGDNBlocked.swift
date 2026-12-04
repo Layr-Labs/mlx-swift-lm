@@ -408,9 +408,7 @@ package enum Qwen4ExpGDNPipelined: Sendable {
     package static func isEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
-        ["1", "true", "yes", "on"].contains(
-            environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                ?? "")
+        Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
 
     package static func matchesGeometry(keyHeadDim: Int, valueHeadDim: Int) -> Bool {
