@@ -37,12 +37,13 @@ enum Qwen4ExpMoEDecodeFolds {
     /// (`col_reduce_small` over the 8 slots) at every such width
     /// (`testQwen4CombineMatchesWeightedSumAtVerifyWidths`).
     static let maxRows = 7
-    /// Exact multirow decode (`[B, 1, H]`, one token per request): every
-    /// fold launch runs each row on its own grid slice with the one-row
-    /// arithmetic, so eight rows keep each row's one-row bits (the sort
-    /// threshold that bounds `maxRows` is a one-request window's).
+    /// Exact multirow calls (`[B, T, H]`, B > 1: decode rows or MTP cohort
+    /// verify windows): every fold launch runs each token row on its own
+    /// grid slice with the one-token arithmetic, so up to sixteen token rows
+    /// keep each request's one-request bits (the sort threshold that bounds
+    /// `maxRows` is a one-request window's).
     /// `DARKBLOOM_QWEN4_MULTIROW_MOE_FOLDS=0` keeps `maxRows`.
-    static let multirowRows = 8
+    static let multirowRows = 16
     static let multirowFolds: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_MOE_FOLDS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

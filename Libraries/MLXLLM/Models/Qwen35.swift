@@ -1351,7 +1351,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         // Qwen4 verify window of one row: conv, q/k norm, gates, the stacked
         // recurrence (state after every position) and the gated norm in one
         // launch (`Qwen4ExpGDNFusedStep`): the values of the launches below.
-        if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1,
+        // An exact multirow cohort's rows take the same launch, each row's
+        // threadgroups with its own state, and each row stages its own stacks
+        // (`Qwen4GDNRowBatch.fusedStep`).
+        if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1 || Qwen4GDNRowBatch.fusedStep,
             qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
             Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
             case .sigmoid = norm.gateActivation, conv1d.bias == nil,
@@ -1364,15 +1367,17 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 keyHeads: numKHeads, valueHeads: numVHeads)
         {
             Qwen4ExpGDNStackedVerify.recordStacked()
-            do {
-                try recurrentState[0].stageCaptured(
-                    modelLayerIndex: modelLayerIndex,
-                    conv: fused.convStack.reshaped(S, convKernelSize - 1, convDim),
-                    ssm: fused.stateStack.reshaped(S, numVHeads, headVDim, headKDim),
-                    positions: S)
-            } catch {
-                preconditionFailure(
-                    "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
+            let convStacks = fused.convStack.reshaped(B, S, convKernelSize - 1, convDim)
+            let ssmStacks = fused.stateStack.reshaped(B, S, numVHeads, headVDim, headKDim)
+            for (row, evaluation) in recurrentState.enumerated() {
+                do {
+                    try evaluation.stageCaptured(
+                        modelLayerIndex: modelLayerIndex,
+                        conv: convStacks[row], ssm: ssmStacks[row], positions: S)
+                } catch {
+                    preconditionFailure(
+                        "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
+                }
             }
             return qwen4Linear(outProj, fused.normed.reshaped(B, S, -1))
         }
@@ -2089,11 +2094,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
             x.dim(0) * x.dim(1)
-                <= Qwen4ExpMoEDecodeFolds.rowLimit(multirow: qwen4BatchedDecode),
+                <= Qwen4ExpMoEDecodeFolds.rowLimit(
+                    multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let block = Qwen4ExpMoEDecodeFolds.routedBlock(
                 x, routerLogits: gates, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
                 sharedGate: sharedExpertGate, sharedDown: sharedExpert.downProj,
-                switchMLP: switchMLP, outputShape: x.shape, multirow: qwen4BatchedDecode)
+                switchMLP: switchMLP, outputShape: x.shape,
+                multirow: qwen4BatchedDecode || qwen4CohortVerify)
         {
             return block
         }

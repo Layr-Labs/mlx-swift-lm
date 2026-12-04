@@ -1039,12 +1039,13 @@ final class Qwen4ExpAttention: Module {
                 kWeight: kNorm.weight, eps: qNorm.eps, offsets: cache.positionOffsets,
                 rotaryDim: ropeDims, base: ropeBase)?.queries ?? split[0]
         }
-        // Exact multirow rows take the same one-request folds: every row is a
-        // token row of the fold and of the q/k kernel, with its own offset
-        // (`Qwen4ExpMultirow.qsaFolds`).
+        // Exact multirow rows (decode rows or MTP cohort verify windows) take
+        // the same one-request folds: every token row of the fold and of the
+        // q/k kernel keeps its one-token arithmetic, each row rotating from its
+        // own offset (`Qwen4ExpMultirow.qsaFolds`).
         let rowFolds =
             B > 1 && Qwen4ExpMultirow.qsaFolds
-            && maximumBatchRows == Qwen4ExpMultirow.maximumRows && L == 1
+            && maximumBatchRows == Qwen4ExpMultirow.maximumRows
         let folded =
             B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(

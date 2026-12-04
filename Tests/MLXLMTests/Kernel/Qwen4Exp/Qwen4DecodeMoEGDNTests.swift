@@ -896,6 +896,30 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 assertBitIdentical(batched[row ..< row + 1], one, "rows=\(rows) row \(row)")
             }
         }
+        // MTP cohort verify windows (B rows of T tokens, up to 16 token rows):
+        // every row equals its own one-request window.
+        for (rows, columns) in [(5, 2), (4, 3), (8, 2)] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_200 + rows * columns))) {
+                (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let logits = block.gate(x)
+            XCTAssertNotNil(
+                Qwen4ExpMoEDecodeFolds.routedBlock(
+                    x, routerLogits: logits, gate: block.sharedExpert.gateProj,
+                    up: block.sharedExpert.upProj, sharedGate: block.sharedExpertGate,
+                    sharedDown: block.sharedExpert.downProj, switchMLP: block.switchMLP,
+                    outputShape: x.shape, multirow: true),
+                "cohort fold not eligible at \(rows)x\(columns)")
+            let batched = block(x)
+            eval(batched)
+            for row in 0 ..< rows {
+                let one = block(x[row ..< row + 1])
+                eval(one)
+                assertBitIdentical(
+                    batched[row ..< row + 1], one, "cohort \(rows)x\(columns) row \(row)")
+            }
+        }
     }
 
     /// The QSA projection fold over exact multirow rows `[B, 1, 2048]`: every
@@ -1018,6 +1042,88 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 assertBitIdentical(results[1].output, results[0].output, "output " + label)
                 assertBitIdentical(results[1].conv, results[0].conv, "conv " + label)
                 assertBitIdentical(results[1].ssm, results[0].ssm, "ssm " + label)
+            }
+        }
+    }
+
+    /// An MTP cohort's verify windows (B rows of S tokens, each row with its
+    /// own history) through the one fused verify launch: every row's output
+    /// and committed conv/FP32 states equal its own one-row fused window, for
+    /// a rejection, a partial and a full acceptance.
+    func testQwen4CohortVerifyWindowsTakeTheFusedGDNLaunchWithTheirOneRowBytes() throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 107)
+        let spec = CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0, convShape: [1, gdn.convKernelSize - 1, gdn.convDim],
+                convDType: .bfloat16,
+                ssmShape: [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], ssmDType: .float32)
+        ])
+        let rows = 3
+        func freshState(_ row: Int) throws -> CBv2RecurrentRequestState {
+            let history = withRandomState(MLXRandom.RandomState(seed: UInt64(109 + row))) {
+                (MLXRandom.normal([1, 3 + row, 512]) * 0.5).asType(.bfloat16)
+            }
+            let state = try CBv2RecurrentRequestState(spec: spec)
+            let warm = try state.bind()
+            _ = gdn.cbv2Forward(history, modelLayerIndex: 0, recurrentState: [warm])
+            _ = try warm.evaluate()
+            try warm.commit()
+            return state
+        }
+        for steps in [1, 2] {
+            let window = withRandomState(MLXRandom.RandomState(seed: UInt64(3_400 + steps))) {
+                (MLXRandom.normal([rows, steps, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(window)
+            for keep in Array(Set([1, steps])).sorted() {
+                let label = "S=\(steps) keep=\(keep)"
+                let states = try (0 ..< rows).map { try freshState($0) }
+                // The fused launch takes the cohort (not a silent fallback).
+                let starts = try states.map { try XCTUnwrap($0.state(modelLayerIndex: 0)) }
+                let projected = gdn.projectInputs(window, B: rows, S: steps)
+                XCTAssertNotNil(
+                    Qwen4ExpGDNFusedStep.apply(
+                        qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                        convState: concatenated(starts.map { $0.conv! }, axis: 0),
+                        convWeight: gdn.conv1d.weight,
+                        ssm: concatenated(starts.map { $0.ssm! }, axis: 0),
+                        aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                        valueHeads: 32), "fused cohort window not eligible " + label)
+                let evaluations = try states.map { try $0.bind() }
+                let before = Qwen4ExpGDNStackedVerify.snapshot().stacked
+                let output = Qwen4GDNRowBatch.$fusedStepOverride.withValue(true) {
+                    gdn.cbv2ForwardCaptured(
+                        window, modelLayerIndex: 0, recurrentState: evaluations,
+                        preferCapturedStacks: true)
+                }
+                XCTAssertEqual(Qwen4ExpGDNStackedVerify.snapshot().stacked, before + 1, label)
+                for evaluation in evaluations {
+                    XCTAssertTrue(evaluation.isCaptured)
+                    _ = try evaluation.evaluate()
+                }
+                eval(output)
+                for (row, evaluation) in evaluations.enumerated() {
+                    try evaluation.commit(keepPositions: keep)
+                    let committed = try XCTUnwrap(states[row].state(modelLayerIndex: 0))
+                    let one = try freshState(row)
+                    let oneEvaluation = try one.bind()
+                    let oneOutput = gdn.cbv2ForwardCaptured(
+                        window[row ..< row + 1], modelLayerIndex: 0,
+                        recurrentState: [oneEvaluation], preferCapturedStacks: true)
+                    _ = try oneEvaluation.evaluate()
+                    eval(oneOutput)
+                    try oneEvaluation.commit(keepPositions: keep)
+                    let oneCommitted = try XCTUnwrap(one.state(modelLayerIndex: 0))
+                    let (conv, ssm, oneConv, oneSSM) = (
+                        committed.conv! + 0, committed.ssm! + 0, oneCommitted.conv! + 0,
+                        oneCommitted.ssm! + 0)
+                    eval(conv, ssm, oneConv, oneSSM)
+                    assertBitIdentical(output[row ..< row + 1], oneOutput, "output row \(row) " + label)
+                    assertBitIdentical(conv, oneConv, "conv row \(row) " + label)
+                    assertBitIdentical(ssm, oneSSM, "ssm row \(row) " + label)
+                }
             }
         }
     }
