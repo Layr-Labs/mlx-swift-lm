@@ -469,8 +469,7 @@ extension EngineLoopV2 {
                 if logprobK > 0 { windowLogits = output.logits }
                 // Flag the model's logits before a host sampler sees them.
                 nonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
-                if mtp.usesMarginalPolicy || logitDiagnostic != nil, mtp.usesRequestStatefulDrafter
-                {
+                if mtp.usesRequestStatefulDrafter {
                     guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
                         preconditionFailure(
                             "CBv2 request-stateful rectangular MTP target lacks top-two provider")
