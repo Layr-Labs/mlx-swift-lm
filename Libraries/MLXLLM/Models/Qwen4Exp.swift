@@ -1814,8 +1814,8 @@ public class Qwen4ExpTextModel:
         return model.embedTokens.asLinear(hidden)
     }
 
-    /// Reserved special-token slots at `-inf` for `qwen4_moe`
-    /// (`Qwen4ExpReservedTokenMask`); other heads unchanged.
+    /// Reserved special-token slots at the dtype's lowest finite value for
+    /// `qwen4_moe` (`Qwen4ExpReservedTokenMask`); other heads unchanged.
     func maskReserved(_ logits: MLXArray) -> MLXArray {
         guard masksReservedTokens else { return logits }
         return Qwen4ExpReservedTokenMask.apply(logits, mask: Qwen4ExpReservedTokenMask.sharedMask)

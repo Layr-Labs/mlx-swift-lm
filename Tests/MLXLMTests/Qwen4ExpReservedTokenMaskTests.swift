@@ -7,8 +7,9 @@ import XCTest
 @testable import MLXLLM
 
 /// `Qwen4ExpReservedTokenMask`: Qwen4-35B-A3B's 243 reserved slots never win,
-/// every other logit is returned bit for bit, and only `qwen4_moe*` heads of
-/// the published vocabulary mask.
+/// the masked logits stay finite (CBv2's non-finite guard), every other logit
+/// is returned bit for bit, and only `qwen4_moe*` heads of the published
+/// vocabulary mask.
 final class Qwen4ExpReservedTokenMaskTests: XCTestCase {
 
     func testAppliesOnlyToQwen4MoEWithThePublishedVocabulary() {
@@ -49,7 +50,10 @@ final class Qwen4ExpReservedTokenMaskTests: XCTestCase {
             let same = MLX.where(keep, masked .== logits, MLXArray(true)).all().item(Bool.self)
             XCTAssertTrue(same, "non-reserved logits change (\(dtype))")
             let reserved = masked[0..., Qwen4ExpReservedTokenMask.reservedIDs.lowerBound...]
-            XCTAssertTrue((reserved .== MLXArray(-Float.infinity).asType(dtype)).all().item(Bool.self))
+            let lowest = try! XCTUnwrap(Qwen4ExpReservedTokenMask.lowestFinite(dtype))
+            XCTAssertTrue((reserved .== lowest).all().item(Bool.self))
+            // CBv2 fails a step on any non-finite model logit (CBv2NonFiniteLogits): the mask must stay finite.
+            XCTAssertFalse(isNaN(sum(masked - masked, axes: [1])).any().item(Bool.self), "masked logits must stay finite")
             let winners = argMax(masked, axis: -1).asArray(Int32.self).map(Int.init)
             XCTAssertFalse(winners.contains { Qwen4ExpReservedTokenMask.reservedIDs.contains($0) })
             XCTAssertEqual(winners[0], argMax(logits[0], axis: -1).item(Int.self), "row 0 had no reserved maximum")
