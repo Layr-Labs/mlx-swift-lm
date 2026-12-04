@@ -1692,16 +1692,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// cannot propose one; the target still commits it).
     static let qwen4ControlTokenStart = 248_044
 
-    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP=1`: once a `qwen4_moe` request
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP`: once a `qwen4_moe` request
     /// commits an id past the last tier (151,680: the Qwen2-era vocabulary),
     /// its drafts keep scoring that tier instead of all 248,320 head rows, so
-    /// one rare token does not double every later draft step's head read for
-    /// the rest of the request. Drafts cannot propose those later ids; the
-    /// target still commits them. Unset/`0`: the whole head (the old rule).
-    /// Read once.
+    /// one rare token does not raise every later draft step's head read from
+    /// 310 MB to 508 MB for the rest of the request. Drafts cannot propose
+    /// those later ids; the target still commits them. On unless
+    /// `0/false/no/off` (the whole head, the old rule). Read once.
     static let draftVocabularyCap: Bool =
         parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP"])
-        ?? false
+        ?? true
 
     static func resolvedDraftVocabularyRows(
         modelType: String, override: Int??, maximumHostToken: Int, capped: Bool = false
