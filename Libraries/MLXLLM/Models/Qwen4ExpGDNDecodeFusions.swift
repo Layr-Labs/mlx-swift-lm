@@ -328,6 +328,13 @@ enum Qwen4ExpGDNFusedStep {
     @TaskLocal static var verifyOverride: Bool?
     static var isVerifyEnabled: Bool { verifyOverride ?? verifyEnabledByEnvironment }
 
+    /// Value rows each SIMD group runs (4: 32 SIMD groups a head; 8: 16).
+    /// The same values either way. `DARKBLOOM_QWEN4_GDN_STEP_ROWS=8` (tuning).
+    static let rowsPerSimdgroupByEnvironment: Int =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_STEP_ROWS"] == "8" ? 8 : 4
+    @TaskLocal static var rowsOverride: Int?
+    static var rowsPerSimdgroup: Int { rowsOverride ?? rowsPerSimdgroupByEnvironment }
+
     struct Output {
         /// `[B, S, HV, 128]`: the gated-norm output.
         let normed: MLXArray
@@ -378,8 +385,9 @@ enum Qwen4ExpGDNFusedStep {
             [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
                 normWeight, epsilon],
             template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps)],
-            grid: (32, 32, batch * valueHeads), threadGroup: (32, 32, 1),
+                ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup)],
+            grid: (32, 128 / rowsPerSimdgroup, batch * valueHeads),
+            threadGroup: (32, 128 / rowsPerSimdgroup, 1),
             outputShapes: [
                 [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
                 [batch, steps, valueHeads, 128, 128],
@@ -403,6 +411,7 @@ enum Qwen4ExpGDNFusedStep {
             constexpr int N_READS = 4;
             constexpr int KEPT = 3;
             constexpr int n_per_t = D / 32;
+            constexpr uint NSG = uint(D / RPS);
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint n = threadgroup_position_in_grid.z;
@@ -430,9 +439,9 @@ enum Qwen4ExpGDNFusedStep {
             }
             // This SIMD group's four value rows of the FP32 state, loaded before
             // the conv prework so their latency overlaps it.
-            float state_rows[4][n_per_t];
-            for (int r = 0; r < 4; ++r) {
-              const uint dv_row = sg + 32 * uint(r);
+            float state_rows[RPS][n_per_t];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_row = sg + NSG * uint(r);
               for (int i = 0; i < n_per_t; ++i) {
                 auto s_idx = n_per_t * lane + i;
                 state_rows[r][i] = static_cast<float>(state_in[
@@ -445,7 +454,7 @@ enum Qwen4ExpGDNFusedStep {
             // SIMD group each (a position's q, k and v in SIMD groups 3s,
             // 3s + 1, 3s + 2), so a verify window's positions run in parallel;
             // SIMD group 31 computes the gates.
-            for (uint task = sg; task < 3 * uint(S); task += 32) {
+            for (uint task = sg; task < 3 * uint(S); task += NSG) {
               const int s = int(task / 3);
               const uint which = task % 3;
               const bool is_q = which == 0;
@@ -511,7 +520,7 @@ enum Qwen4ExpGDNFusedStep {
                 }
               }
             }
-            if (sg == 31 && lane < uint(S)) {
+            if (sg == NSG - 1 && lane < uint(S)) {
               // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
               const uint s = lane;
               const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
@@ -530,8 +539,8 @@ enum Qwen4ExpGDNFusedStep {
             // so their simd_sums overlap).
             {
               const uint dk_idx = lane;
-              float state[4][n_per_t];
-              for (int r = 0; r < 4; ++r) {
+              float state[RPS][n_per_t];
+              for (int r = 0; r < RPS; ++r) {
                 for (int i = 0; i < n_per_t; ++i) {
                   state[r][i] = state_rows[r][i];
                 }
@@ -541,8 +550,8 @@ enum Qwen4ExpGDNFusedStep {
                 const float beta_v = tg_beta[s];
                 const threadgroup T* k_ = tk + s * D;
                 const threadgroup T* q_ = tq + s * D;
-                float kv_mem[4];
-                for (int r = 0; r < 4; ++r) {
+                float kv_mem[RPS];
+                for (int r = 0; r < RPS; ++r) {
                   kv_mem[r] = 0.0f;
                   {
                     #pragma clang fp reassociate(off)
@@ -559,12 +568,12 @@ enum Qwen4ExpGDNFusedStep {
                     }
                   }
                 }
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < RPS; ++r) {
                   kv_mem[r] = simd_sum(kv_mem[r]);
                 }
-                float out[4];
-                for (int r = 0; r < 4; ++r) {
-                  const uint dv_idx = sg + 32 * uint(r);
+                float out[RPS];
+                for (int r = 0; r < RPS; ++r) {
+                  const uint dv_idx = sg + NSG * uint(r);
                   auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;
                   out[r] = 0.0f;
                   for (int i = 0; i < n_per_t; ++i) {
@@ -573,11 +582,11 @@ enum Qwen4ExpGDNFusedStep {
                     out[r] += state[r][i] * q_[s_idx];
                   }
                 }
-                for (int r = 0; r < 4; ++r) {
+                for (int r = 0; r < RPS; ++r) {
                   out[r] = simd_sum(out[r]);
                 }
-                for (int r = 0; r < 4; ++r) {
-                  const uint dv_idx = sg + 32 * uint(r);
+                for (int r = 0; r < RPS; ++r) {
+                  const uint dv_idx = sg + NSG * uint(r);
                   if (lane == 0) {
                     ty[s * D + dv_idx] = static_cast<T>(out[r]);
                   }

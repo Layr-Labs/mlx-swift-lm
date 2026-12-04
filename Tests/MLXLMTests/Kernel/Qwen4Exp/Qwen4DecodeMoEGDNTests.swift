@@ -991,6 +991,15 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         try fusedVerifyWindowKeepsCapturedBytes(valueHeads: 48)
     }
 
+    /// The step with eight value rows a SIMD group (16 SIMD groups a head):
+    /// the same bits as the separate launches and plain decode.
+    func testQwen4FusedGDNStepEightRowsPerSimdgroup() throws {
+        try Qwen4ExpGDNFusedStep.$rowsOverride.withValue(8) {
+            try fusedVerifyWindowKeepsCapturedBytes(valueHeads: 32)
+            try fusedVerifyWindowKeepsCapturedBytes(valueHeads: 48)
+        }
+    }
+
     private func fusedVerifyWindowKeepsCapturedBytes(valueHeads: Int) throws {
         let gdn = try qwen4A3BHeadGDN(seed: 91, valueHeads: valueHeads)
         let spec = CBv2RecurrentStateSpec(layers: [

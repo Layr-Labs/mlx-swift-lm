@@ -1486,105 +1486,89 @@ private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
 // of the front launch for its token row. The first routed threadgroup of a
 // row also writes the row's ids and scores for the tail launch.
 private let qwen4FrontRouteSource = """
+          // MLX's block_softmax_precise of the 256-wide row runs on 64
+          // threads (two SIMD groups, four values a thread). Each SIMD group
+          // here plays both: lane l holds thread l's values (v0) and thread
+          // 32 + l's (v1), so every simd_max / simd_sum sees MLX's values in
+          // its lane order, and the two partials meet in lanes 0 and 1 as in
+          // MLX's threadgroup step. No barrier, no threadgroup memory.
+          uint route_ids[8];
+          bfloat route_scores[8];
           {
-            const uint lid = sg * 32 + lane;
-            float ld[4];
-            const device T* in = logits + size_t(b_idx) * 256 + lid * 4;
+            float v0[4];
+            float v1[4];
+            const device T* in = logits + size_t(b_idx) * 256;
             for (int i = 0; i < 4; i++) {
-              ld[i] = float(in[i]);
+              v0[i] = float(in[int(lane) * 4 + i]);
+              v1[i] = float(in[(32 + int(lane)) * 4 + i]);
             }
-            if (sg == 0) {
-              r_local_max[lane] = -metal::numeric_limits<float>::infinity();
-              r_local_normalizer[lane] = 0;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float maxval = -metal::numeric_limits<float>::max();
+            float m0 = -metal::numeric_limits<float>::max();
+            float m1 = -metal::numeric_limits<float>::max();
             for (int i = 0; i < 4; i++) {
-              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+              m0 = (m0 < v0[i]) ? v0[i] : m0;
+              m1 = (m1 < v1[i]) ? v1[i] : m1;
             }
-            maxval = simd_max(maxval);
-            if (lane == 0) {
-              r_local_max[sg] = maxval;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              maxval = simd_max(r_local_max[lane]);
-              if (lane == 0) {
-                r_local_max[0] = maxval;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            maxval = r_local_max[0];
-            float normalizer = 0;
+            m0 = simd_max(m0);
+            m1 = simd_max(m1);
+            const float maxval = simd_max(
+                lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+            float n0 = 0;
+            float n1 = 0;
             for (int i = 0; i < 4; i++) {
-              float exp_x = metal::fast::exp(ld[i] - maxval);
-              ld[i] = exp_x;
-              normalizer += exp_x;
+              float e0 = metal::fast::exp(v0[i] - maxval);
+              v0[i] = e0;
+              n0 += e0;
+              float e1 = metal::fast::exp(v1[i] - maxval);
+              v1[i] = e1;
+              n1 += e1;
             }
-            normalizer = simd_sum(normalizer);
-            if (lane == 0) {
-              r_local_normalizer[sg] = normalizer;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              normalizer = simd_sum(r_local_normalizer[lane]);
-              if (lane == 0) {
-                r_local_normalizer[0] = normalizer;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            normalizer = 1 / r_local_normalizer[0];
+            n0 = simd_sum(n0);
+            n1 = simd_sum(n1);
+            const float normalizer = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+            // Packed keys (see the fused router): probability bits with the
+            // expert index, plus one; one simd_max a rank.
+            uint keys[8];
             for (int i = 0; i < 4; i++) {
-              r_probs[lid * 4 + i] = float(bfloat(ld[i] * normalizer));
+              const float p0 = float(bfloat(v0[i] * normalizer));
+              const float p1 = float(bfloat(v1[i] * normalizer));
+              keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
+              keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              // Each candidate as one key: the probability's bits (a
-              // non-negative BF16 value widened, so its low 16 bits are zero
-              // and integer order is value order) with the expert index in
-              // the low bits (ties go to the larger index), plus one so a
-              // removed key (0) ranks below every candidate. One simd_max a
-              // rank selects what the value-then-index comparison selects.
-              uint keys[8];
+            float merged_probabilities[8];
+            int merged_indices[8];
+            for (int rank = 0; rank < 8; ++rank) {
+              uint best = 0u;
               for (int j = 0; j < 8; ++j) {
-                const float pr = r_probs[j * 32 + int(lane)];
-                keys[j] = (as_type<uint>(pr) | uint(j * 32 + int(lane))) + 1u;
+                best = keys[j] > best ? keys[j] : best;
               }
-              float merged_probabilities[8];
-              int merged_indices[8];
-              for (int rank = 0; rank < 8; ++rank) {
-                uint best = 0u;
-                for (int j = 0; j < 8; ++j) {
-                  best = keys[j] > best ? keys[j] : best;
-                }
-                const uint winner = simd_max(best);
-                const uint w = winner - 1u;
-                merged_probabilities[rank] = as_type<float>(w & 0xFFFF0000u);
-                merged_indices[rank] = int(w & 0xFFFFu);
-                for (int j = 0; j < 8; ++j) {
-                  if (keys[j] == winner) { keys[j] = 0u; }
-                }
-              }
-              if (lane == 0) {
-                bfloat rounded_denominator = bfloat(0.0f);
-                for (int output = 0; output < 8; ++output) {
-                  rounded_denominator = bfloat(
-                      float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
-                }
-                for (int output = 0; output < 8; ++output) {
-                  int source = 8 - 1 - output;
-                  r_ids[output] = uint(merged_indices[source]);
-                  r_scores[output] = bfloat(
-                      merged_probabilities[source] / float(rounded_denominator));
-                }
+              const uint winner = simd_max(best);
+              const uint w = winner - 1u;
+              merged_probabilities[rank] = as_type<float>(w & 0xFFFF0000u);
+              merged_indices[rank] = int(w & 0xFFFFu);
+              for (int j = 0; j < 8; ++j) {
+                if (keys[j] == winner) { keys[j] = 0u; }
               }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bfloat rounded_denominator = bfloat(0.0f);
+            for (int output = 0; output < 8; ++output) {
+              rounded_denominator = bfloat(
+                  float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
+            }
+            for (int output = 0; output < 8; ++output) {
+              int source = 8 - 1 - output;
+              route_ids[output] = uint(merged_indices[source]);
+              route_scores[output] = bfloat(
+                  merged_probabilities[source] / float(rounded_denominator));
+            }
           }
-          const uint expert = r_ids[k];
+          const uint expert = route_ids[k];
           if (t == 0 && sg == 0 && lane < 8) {
-            ids_out[int(b_idx) * 8 + int(lane)] = r_ids[lane];
-            scores_out[int(b_idx) * 8 + int(lane)] = r_scores[lane];
+            for (int output = 0; output < 8; ++output) {
+              if (int(lane) == output) {
+                ids_out[int(b_idx) * 8 + output] = route_ids[output];
+                scores_out[int(b_idx) * 8 + output] = route_scores[output];
+              }
+            }
           }
 """
 
@@ -1594,11 +1578,6 @@ private let moeFrontRoutedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
         "w_r", "s_r", "b_r", "logits"],
     outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
     source: """
-        threadgroup float r_local_max[32];
-        threadgroup float r_local_normalizer[32];
-        threadgroup float r_probs[256];
-        threadgroup uint r_ids[8];
-        threadgroup bfloat r_scores[8];
         """ + qwen4MoEFrontSourceTemplate.replacingOccurrences(
             of: "/*EXPERT*/", with: qwen4FrontRouteSource),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
