@@ -1192,11 +1192,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                 normWeight: norm.weight, eps: norm.eps,
                 keyHeads: numKHeads, valueHeads: numVHeads)
         {
-            let nKeep = convKernelSize - 1
-            let newConvState = fused.convInput[0..., (fused.convInput.dim(1) - nKeep)...]
             let rows = [
                 CBv2RecurrentLayerState(
-                    conv: newConvState[0 ..< 1], ssm: fused.state[0 ..< 1])
+                    conv: fused.convStack.reshaped(B, convKernelSize - 1, convDim),
+                    ssm: fused.stateStack.reshaped(B, numVHeads, headVDim, headKDim))
             ]
             return (qwen4Linear(outProj, fused.normed.reshaped(B, S, -1)), rows)
         }
@@ -1262,6 +1261,35 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         }
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+
+        // Qwen4 verify window of one row: conv, q/k norm, gates, the stacked
+        // recurrence (state after every position) and the gated norm in one
+        // launch (`Qwen4ExpGDNFusedStep`): the values of the launches below.
+        if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1,
+            qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
+            Qwen4ExpGDNFusedStep.isVerifyEnabled, Qwen4ExpFusions.isEnabled,
+            case .sigmoid = norm.gateActivation, conv1d.bias == nil,
+            !(inProjQKV is HadamardQuantizedLinear),
+            let fused = Qwen4ExpGDNFusedStep.apply(
+                qkv: qkv, z: z, a: a, b: b, convState: convState,
+                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                normWeight: norm.weight, eps: norm.eps,
+                keyHeads: numKHeads, valueHeads: numVHeads)
+        {
+            Qwen4ExpGDNStackedVerify.recordStacked()
+            do {
+                try recurrentState[0].stageCaptured(
+                    modelLayerIndex: modelLayerIndex,
+                    conv: fused.convStack.reshaped(S, convKernelSize - 1, convDim),
+                    ssm: fused.stateStack.reshaped(S, numVHeads, headVDim, headKDim),
+                    positions: S)
+            } catch {
+                preconditionFailure(
+                    "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
+            }
+            return qwen4Linear(outProj, fused.normed.reshaped(B, S, -1))
+        }
 
         // Conv over the whole window in one call (same as processChunk); the
         // per-position conv tail is a free slice of the padded input: after

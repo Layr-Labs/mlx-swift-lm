@@ -295,36 +295,51 @@ enum Qwen4ExpGDNGatedNorm {
         """
 }
 
-/// The whole Qwen4 Gated DeltaNet one-token step between the two projections
-/// in ONE launch, one threadgroup (32 SIMD groups) per (row, value head):
+/// The whole Qwen4 Gated DeltaNet step between the two projections for a
+/// window of S = 1...16 positions of one row (decode S = 1, MTP verify
+/// S > 1) in ONE launch, one threadgroup (32 SIMD groups) per (row, value
+/// head):
 ///   1. SIMD groups 0/1/2 run the causal conv + SiLU of this head's q, k
-///      (key head hv / (HV / HK)) and v channels with `GatedDeltaConvolution`'s
-///      arithmetic, then the L2 q/k norm with `Qwen4ExpGDNL2QK`'s; one SIMD
-///      group the head's decay and beta with `applyWithGates`'. Results go to
-///      threadgroup memory at the types those launches write. The conv input
-///      (`[state; x]`) is written once per channel.
-///   2. `gated_delta_step` (T = 1): every SIMD group runs four value rows,
-///      each with the stock kernel's lane layout (32 lanes x Dk/32 keys), its
-///      Kahan `kv_mem` and its two `simd_sum`s.
-///   3. SIMD group 0 runs `Qwen4ExpGDNGatedNorm` on the head's 128 outputs.
-/// Every value takes the separate launches' arithmetic in the same order;
-/// only where the intermediates live changes. Four launches become one.
-/// Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_STEP=0`.
+///      (key head hv / (HV / HK)) and v channels at every position with
+///      `GatedDeltaConvolution`'s arithmetic, then the L2 q/k norm with
+///      `Qwen4ExpGDNL2QK`'s; lane s of SIMD group 3 the head's decay and beta
+///      at position s with `applyWithGates`'. Results go to threadgroup memory
+///      at the types those launches write.
+///   2. `gated_delta_step`: every SIMD group runs four value rows over the
+///      positions, each with the stock kernel's lane layout (32 lanes x
+///      Dk/32 keys), its Kahan `kv_mem` and its two `simd_sum`s, the state
+///      kept in registers between positions as the stock kernel does, and
+///      writes the FP32 state after every position (the stacked verify
+///      kernel's state stack).
+///   3. SIMD group s runs `Qwen4ExpGDNGatedNorm` on position s's outputs.
+/// It also writes the conv state after every position (`[state; x]` rows
+/// s+1 ..< s+4), written once per channel. Every value takes the separate
+/// launches' arithmetic in the same order; only where the intermediates
+/// live changes. Inputs are read through their strides (the projection
+/// views are not copied). Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_STEP=0`
+/// (decode and verify), `DARKBLOOM_QWEN4_GDN_FUSED_VERIFY=0` (verify only).
 enum Qwen4ExpGDNFusedStep {
     static let enabledByEnvironment =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FUSED_STEP"] != "0"
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+    static let verifyEnabledByEnvironment =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_FUSED_VERIFY"] != "0"
+    @TaskLocal static var verifyOverride: Bool?
+    static var isVerifyEnabled: Bool { verifyOverride ?? verifyEnabledByEnvironment }
 
     struct Output {
+        /// `[B, S, HV, 128]`: the gated-norm output.
         let normed: MLXArray
-        let convInput: MLXArray
-        let state: MLXArray
+        /// `[B, S, K-1, C]`: the conv state after each position.
+        let convStack: MLXArray
+        /// `[B, S, HV, 128, 128]` FP32: the recurrent state after each position.
+        let stateStack: MLXArray
     }
 
-    /// `qkv [B, 1, C]`, `z [B, 1, HV, 128]`, `a`, `b [B, 1, HV]` (views of the
-    /// fused input projection), `convState [B, K-1, C]`, `ssm [B, HV, 128,
-    /// 128]` FP32; nil where not covered.
+    /// `qkv [B, S, C]`, `z [B, S, HV, 128]`, `a`, `b [B, S, HV]` (views of
+    /// the fused input projection), `convState [B, K-1, C]`, `ssm [B, HV,
+    /// 128, 128]` FP32; nil where not covered.
     static func apply(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
         convState: MLXArray, convWeight: MLXArray, ssm: MLXArray,
@@ -337,7 +352,7 @@ enum Qwen4ExpGDNFusedStep {
             GatedDeltaConvolution.isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            qkv.ndim == 3, qkv.dim(1) == 1, qkv.dtype == .bfloat16,
+            qkv.ndim == 3, (1 ... 16).contains(qkv.dim(1)), qkv.dtype == .bfloat16,
             convState.ndim == 3, convState.dtype == .bfloat16,
             convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
             convState.dim(1) == 3, convWeight.ndim == 3, convWeight.dim(1) == 4,
@@ -345,9 +360,9 @@ enum Qwen4ExpGDNFusedStep {
             convWeight.dtype == .bfloat16,
             keyHeads >= 1, valueHeads % keyHeads == 0,
             qkv.dim(2) == (2 * keyHeads + valueHeads) * 128,
-            z.ndim == 4, z.dim(0) == qkv.dim(0), z.dim(1) == 1, z.dim(2) == valueHeads,
-            z.dim(3) == 128, z.dtype == .bfloat16,
-            a.ndim == 3, b.shape == a.shape, a.dim(0) == qkv.dim(0), a.dim(1) == 1,
+            z.ndim == 4, z.dim(0) == qkv.dim(0), z.dim(1) == qkv.dim(1),
+            z.dim(2) == valueHeads, z.dim(3) == 128, z.dtype == .bfloat16,
+            a.ndim == 3, b.shape == a.shape, a.dim(0) == qkv.dim(0), a.dim(1) == qkv.dim(1),
             a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
             aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
@@ -356,17 +371,21 @@ enum Qwen4ExpGDNFusedStep {
             qScale.dtype == .bfloat16, qScale.size == 1
         else { return nil }
         let batch = qkv.dim(0)
+        let steps = qkv.dim(1)
         let channels = qkv.dim(2)
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let outputs = kernel(
             [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
                 normWeight, epsilon],
             template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels)],
+                ("C", channels), ("S", steps)],
             grid: (32, 32, batch * valueHeads), threadGroup: (32, 32, 1),
-            outputShapes: [[batch, 1, valueHeads, 128], [batch, 4, channels], ssm.shape],
+            outputShapes: [
+                [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
+                [batch, steps, valueHeads, 128, 128],
+            ],
             outputDTypes: [.bfloat16, .bfloat16, .float32])
-        return Output(normed: outputs[0], convInput: outputs[1], state: outputs[2])
+        return Output(normed: outputs[0], convStack: outputs[1], stateStack: outputs[2])
     }
 
     /// Constants the launch reads; create them before any compile trace.
@@ -375,10 +394,10 @@ enum Qwen4ExpGDNFusedStep {
     }
 
     private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_gdn_decode_step",
+        name: "qwen4_gdn_window_step",
         inputNames: ["qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
             "nw", "eps"],
-        outputNames: ["y", "conv_input", "state_out"],
+        outputNames: ["y", "conv_stack", "state_stack"],
         source: """
             constexpr int D = 128;
             constexpr int N_READS = 4;
@@ -390,12 +409,12 @@ enum Qwen4ExpGDNFusedStep {
             const uint bb = n / uint(HV);
             const uint hv = n % uint(HV);
             const uint hk = hv / uint(HV / HK);
-            threadgroup T tq[D];
-            threadgroup T tk[D];
-            threadgroup T tv[D];
-            threadgroup T ty[D];
-            threadgroup float tg_g[1];
-            threadgroup float tg_beta[1];
+            threadgroup T tq[S * D];
+            threadgroup T tk[S * D];
+            threadgroup T tv[S * D];
+            threadgroup T ty[S * D];
+            threadgroup float tg_g[S];
+            threadgroup float tg_beta[S];
 
             if (sg < 3) {
               const bool is_q = sg == 0;
@@ -404,135 +423,151 @@ enum Qwen4ExpGDNFusedStep {
                   : (is_k ? uint(HK) * uint(D) + hk * uint(D)
                           : 2 * uint(HK) * uint(D) + hv * uint(D));
               const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-              T x[N_READS];
-              for (int i = 0; i < N_READS; i++) {
-                const uint c = channel_base + lane * N_READS + uint(i);
-                // GatedDeltaConvolution: [state; x] rows read through their
-                // strides, float accumulation over the taps, SiLU at T.
-                float acc = 0.0;
-                for (int tap = 0; tap < KEPT + 1; ++tap) {
-                  const T row_v = tap < KEPT
-                      ? st[bb * st_strides[0] + tap * st_strides[1] + c * st_strides[2]]
-                      : qkv[bb * qkv_strides[0] + c * qkv_strides[2]];
-                  acc += static_cast<float>(row_v) * cw[c * cw_strides[0] + tap * cw_strides[1]];
-                }
-                const T conv = static_cast<T>(acc);
-                const T sig = Qwen4StepConvSigmoid()(conv);
-                x[i] = conv * sig;
-                if (write_conv) {
-                  for (int r = 0; r < KEPT; ++r) {
-                    conv_input[(size_t(bb) * (KEPT + 1) + r) * C + c] =
-                        st[bb * st_strides[0] + r * st_strides[1] + c * st_strides[2]];
+              for (int s = 0; s < S; ++s) {
+                T x[N_READS];
+                for (int i = 0; i < N_READS; i++) {
+                  const uint c = channel_base + lane * N_READS + uint(i);
+                  // GatedDeltaConvolution: [state; x] rows read through their
+                  // strides, float accumulation over the taps, SiLU at T.
+                  float acc = 0.0;
+                  for (int tap = 0; tap < KEPT + 1; ++tap) {
+                    const int r = s + tap;
+                    const T row_v = r < KEPT
+                        ? st[bb * st_strides[0] + r * st_strides[1] + c * st_strides[2]]
+                        : qkv[bb * qkv_strides[0] + (r - KEPT) * qkv_strides[1]
+                              + c * qkv_strides[2]];
+                    acc += static_cast<float>(row_v) * cw[c * cw_strides[0] + tap * cw_strides[1]];
                   }
-                  conv_input[(size_t(bb) * (KEPT + 1) + KEPT) * C + c] =
-                      qkv[bb * qkv_strides[0] + c * qkv_strides[2]];
-                }
-              }
-              if (is_q || is_k) {
-                // Qwen4ExpGDNL2QK.
-                T total = static_cast<T>(0);
-                for (int i = 0; i < N_READS; i++) {
-                  const T squared = x[i] * x[i];
-                  total = squared + total;
-                }
-                total = static_cast<T>(simd_sum(static_cast<float>(total)));
-                total = static_cast<T>(0) + total;
-                const T shifted = total + static_cast<T>(1e-6f);
-                const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
-                const T scale = qs[0];
-                for (int i = 0; i < N_READS; i++) {
-                  T yv = x[i] * inv;
-                  if (is_q) {
-                    yv = yv * scale;
-                    tq[lane * N_READS + i] = yv;
-                  } else {
-                    tk[lane * N_READS + i] = yv;
+                  const T conv = static_cast<T>(acc);
+                  const T sig = Qwen4StepConvSigmoid()(conv);
+                  x[i] = conv * sig;
+                  if (write_conv) {
+                    // The conv state after position s: rows s+1 ..< s+1+KEPT.
+                    for (int r = 0; r < KEPT; ++r) {
+                      const int j = s + 1 + r;
+                      conv_stack[((size_t(bb) * S + s) * KEPT + r) * C + c] = j < KEPT
+                          ? st[bb * st_strides[0] + j * st_strides[1] + c * st_strides[2]]
+                          : qkv[bb * qkv_strides[0] + (j - KEPT) * qkv_strides[1]
+                                + c * qkv_strides[2]];
+                    }
                   }
                 }
-              } else {
-                for (int i = 0; i < N_READS; i++) {
-                  tv[lane * N_READS + i] = x[i];
+                if (is_q || is_k) {
+                  // Qwen4ExpGDNL2QK.
+                  T total = static_cast<T>(0);
+                  for (int i = 0; i < N_READS; i++) {
+                    const T squared = x[i] * x[i];
+                    total = squared + total;
+                  }
+                  total = static_cast<T>(simd_sum(static_cast<float>(total)));
+                  total = static_cast<T>(0) + total;
+                  const T shifted = total + static_cast<T>(1e-6f);
+                  const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+                  const T scale = qs[0];
+                  for (int i = 0; i < N_READS; i++) {
+                    T yv = x[i] * inv;
+                    if (is_q) {
+                      yv = yv * scale;
+                      tq[s * D + lane * N_READS + i] = yv;
+                    } else {
+                      tk[s * D + lane * N_READS + i] = yv;
+                    }
+                  }
+                } else {
+                  for (int i = 0; i < N_READS; i++) {
+                    tv[s * D + lane * N_READS + i] = x[i];
+                  }
                 }
               }
-            } else if (sg == 3 && lane == 0) {
-              // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups.
-              const T av = ga[bb * ga_strides[0] + hv * ga_strides[2]];
-              const T bv = gb[bb * gb_strides[0] + hv * gb_strides[2]];
+            } else if (sg == 3 && lane < uint(S)) {
+              // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
+              const uint s = lane;
+              const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
+              const T bv = gb[bb * gb_strides[0] + s * gb_strides[1] + hv * gb_strides[2]];
               const T sum = av + dtb[hv * dtb_strides[0]];
               const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
               const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
               const float scaled = decay * static_cast<float>(sp);
-              tg_g[0] = metal::precise::exp(scaled);
-              tg_beta[0] = static_cast<float>(Qwen4StepSigmoid()(bv));
+              tg_g[s] = metal::precise::exp(scaled);
+              tg_beta[s] = static_cast<float>(Qwen4StepSigmoid()(bv));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // gated_delta_step, T = 1, four value rows per SIMD group.
+            // gated_delta_step over the positions, four value rows per SIMD group.
             {
               const uint dk_idx = lane;
-              const float g_v = tg_g[0];
-              const float beta_v = tg_beta[0];
               for (int r = 0; r < 4; ++r) {
                 const uint dv_idx = sg + 32 * uint(r);
-                auto i_state = state_in + (n * D + dv_idx) * D;
-                auto o_state = state_out + (n * D + dv_idx) * D;
                 float state[n_per_t];
                 for (int i = 0; i < n_per_t; ++i) {
                   auto s_idx = n_per_t * dk_idx + i;
-                  state[i] = static_cast<float>(i_state[s_idx]);
+                  state[i] = static_cast<float>(state_in[
+                      bb * state_in_strides[0] + hv * state_in_strides[1]
+                      + dv_idx * state_in_strides[2] + s_idx * state_in_strides[3]]);
                 }
-                float kv_mem = 0.0f;
-                {
-                  #pragma clang fp reassociate(off)
-                  #pragma clang fp contract(off)
-                  float kv_compensation = 0.0f;
+                for (int s = 0; s < S; ++s) {
+                  const float g_v = tg_g[s];
+                  const float beta_v = tg_beta[s];
+                  const threadgroup T* k_ = tk + s * D;
+                  const threadgroup T* q_ = tq + s * D;
+                  float kv_mem = 0.0f;
+                  {
+                    #pragma clang fp reassociate(off)
+                    #pragma clang fp contract(off)
+                    float kv_compensation = 0.0f;
+                    for (int i = 0; i < n_per_t; ++i) {
+                      auto s_idx = n_per_t * dk_idx + i;
+                      state[i] = state[i] * g_v;
+                      auto product = state[i] * k_[s_idx];
+                      auto corrected = product - kv_compensation;
+                      auto next_sum = kv_mem + corrected;
+                      kv_compensation = (next_sum - kv_mem) - corrected;
+                      kv_mem = next_sum;
+                    }
+                  }
+                  kv_mem = simd_sum(kv_mem);
+                  auto delta = (tv[s * D + dv_idx] - kv_mem) * beta_v;
+                  float out = 0.0f;
                   for (int i = 0; i < n_per_t; ++i) {
                     auto s_idx = n_per_t * dk_idx + i;
-                    state[i] = state[i] * g_v;
-                    auto product = state[i] * tk[s_idx];
-                    auto corrected = product - kv_compensation;
-                    auto next_sum = kv_mem + corrected;
-                    kv_compensation = (next_sum - kv_mem) - corrected;
-                    kv_mem = next_sum;
+                    state[i] = state[i] + k_[s_idx] * delta;
+                    out += state[i] * q_[s_idx];
                   }
-                }
-                kv_mem = simd_sum(kv_mem);
-                auto delta = (tv[dv_idx] - kv_mem) * beta_v;
-                float out = 0.0f;
-                for (int i = 0; i < n_per_t; ++i) {
-                  auto s_idx = n_per_t * dk_idx + i;
-                  state[i] = state[i] + tk[s_idx] * delta;
-                  out += state[i] * tq[s_idx];
-                }
-                out = simd_sum(out);
-                if (lane == 0) {
-                  ty[dv_idx] = static_cast<T>(out);
-                }
-                for (int i = 0; i < n_per_t; ++i) {
-                  auto s_idx = n_per_t * dk_idx + i;
-                  o_state[s_idx] = static_cast<float>(state[i]);
+                  out = simd_sum(out);
+                  if (lane == 0) {
+                    ty[s * D + dv_idx] = static_cast<T>(out);
+                  }
+                  device float* o_state = state_stack
+                      + ((size_t(bb) * S + s) * HV + hv) * D * D + size_t(dv_idx) * D;
+                  for (int i = 0; i < n_per_t; ++i) {
+                    auto s_idx = n_per_t * dk_idx + i;
+                    o_state[s_idx] = static_cast<float>(state[i]);
+                  }
                 }
               }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (sg == 0) {
-              // Qwen4ExpGDNGatedNorm.
+            if (sg < uint(S)) {
+              // Qwen4ExpGDNGatedNorm, position sg.
+              const uint s = sg;
               const uint base = lane * N_READS;
               float thread_x[N_READS];
               float acc = 0;
               for (int i = 0; i < N_READS; i++) {
-                thread_x[i] = ty[base + i];
+                thread_x[i] = ty[s * D + base + i];
                 acc += thread_x[i] * thread_x[i];
               }
               acc = simd_sum(acc);
               acc = simd_sum(lane == 0 ? acc : 0.0f);
               const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
               for (int i = 0; i < N_READS; i++) {
-                const T normed = nw[base + i] * static_cast<T>(thread_x[i] * inv_mean);
-                const T zv = zg[bb * zg_strides[0] + hv * zg_strides[2] + (base + i) * zg_strides[3]];
+                const T normed = nw[(base + i) * nw_strides[0]] * static_cast<T>(thread_x[i] * inv_mean);
+                const T zv = zg[bb * zg_strides[0] + s * zg_strides[1] + hv * zg_strides[2]
+                    + (base + i) * zg_strides[3]];
                 const float g = Qwen4StepSigmoid()(static_cast<float>(zv));
-                y[size_t(n) * D + base + i] = static_cast<T>(g * static_cast<float>(normed));
+                y[((size_t(bb) * S + s) * HV + hv) * D + base + i] =
+                    static_cast<T>(g * static_cast<float>(normed));
               }
             }
             """,
@@ -566,5 +601,5 @@ enum Qwen4ExpGDNFusedStep {
               }
             };
             """,
-        ensureRowContiguous: true)
+        ensureRowContiguous: false)
 }

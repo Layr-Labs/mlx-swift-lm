@@ -679,6 +679,101 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// A GDN mixer at the A3B head layout (16 key heads, 32 value heads of
+    /// 128; hidden 512), BF16, 8-bit projections.
+    private func qwen4A3BHeadGDN(seed: UInt64) throws -> Qwen35GatedDeltaNet {
+        let json = """
+            {
+                "model_type": "qwen3_5_text", "hidden_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 32, "full_attention_interval": 2,
+                "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let gdn = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let gdn = Qwen35GatedDeltaNet(config, qkNormalization: .qwen4L2, outputGate: .sigmoid)
+            gdn.update(
+                parameters: ModuleParameters.unflattened(
+                    gdn.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+            return gdn
+        }
+        quantize(model: gdn, groupSize: 64, bits: 8)
+        eval(gdn)
+        return gdn
+    }
+
+    /// The one-launch verify window (conv, q/k norm, gates, stacked
+    /// recurrence, gated norm) against the captured path's launches: the
+    /// window output and the committed conv and FP32 states after a
+    /// rejection (keep 1), a partial and a full acceptance, at S = 1...7.
+    func testQwen4FusedGDNVerifyWindowKeepsCapturedBytes() throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 91)
+        let spec = CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0, convShape: [1, gdn.convKernelSize - 1, gdn.convDim],
+                convDType: .bfloat16,
+                ssmShape: [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], ssmDType: .float32)
+        ])
+        let history = withRandomState(MLXRandom.RandomState(seed: 93)) {
+            (MLXRandom.normal([1, 3, 512]) * 0.5).asType(.bfloat16)
+        }
+        func freshState() throws -> CBv2RecurrentRequestState {
+            let state = try CBv2RecurrentRequestState(spec: spec)
+            let warm = try state.bind()
+            _ = gdn.cbv2Forward(history, modelLayerIndex: 0, recurrentState: [warm])
+            _ = try warm.evaluate()
+            try warm.commit()
+            return state
+        }
+        for steps in [1, 2, 3, 4, 5, 7] {
+            let window = withRandomState(MLXRandom.RandomState(seed: UInt64(3_100 + steps))) {
+                (MLXRandom.normal([1, steps, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(window)
+            // The fused launch is taken (not a silent fallback).
+            let probe = try freshState()
+            let start = try XCTUnwrap(probe.state(modelLayerIndex: 0))
+            let projected = gdn.projectInputs(window, B: 1, S: steps)
+            XCTAssertNotNil(
+                Qwen4ExpGDNFusedStep.apply(
+                    qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                    convState: start.conv!, convWeight: gdn.conv1d.weight, ssm: start.ssm!,
+                    aLog: gdn.aLog, dtBias: gdn.dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                    normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                    valueHeads: 32), "fused GDN window not eligible at S=\(steps)")
+            for keep in Array(Set([1, (steps + 1) / 2, steps])).sorted() {
+                var results: [(output: MLXArray, conv: MLXArray, ssm: MLXArray)] = []
+                for fused in [false, true] {
+                    let state = try freshState()
+                    let evaluation = try state.bind()
+                    let output = Qwen4ExpGDNFusedStep.$verifyOverride.withValue(fused) {
+                        gdn.cbv2ForwardCaptured(
+                            window, modelLayerIndex: 0, recurrentState: [evaluation],
+                            preferCapturedStacks: true)
+                    }
+                    XCTAssertTrue(evaluation.isCaptured)
+                    _ = try evaluation.evaluate()
+                    eval(output)
+                    try evaluation.commit(keepPositions: keep)
+                    let committed = try XCTUnwrap(state.state(modelLayerIndex: 0))
+                    let conv = committed.conv! + 0
+                    let ssm = committed.ssm! + 0
+                    eval(conv, ssm)
+                    results.append((output, conv, ssm))
+                }
+                let label = "S=\(steps) keep=\(keep)"
+                assertBitIdentical(results[1].output, results[0].output, "output " + label)
+                assertBitIdentical(results[1].conv, results[0].conv, "conv " + label)
+                assertBitIdentical(results[1].ssm, results[0].ssm, "ssm " + label)
+            }
+        }
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {
