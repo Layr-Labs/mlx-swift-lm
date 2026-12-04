@@ -620,6 +620,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// the dense kernel's own per-row loop in their own tiles, so every
     /// output equals its separate `tryMatmul` launch. Nil where any
     /// projection would not take `tryMatmul`'s QMV.
+    /// Multirow folds take the rows-adjacent grid only above this many token
+    /// rows.
+    public static let adjacentFoldMinimumRows = 8
+
     public static func tryMulti(
         x: MLXArray,
         projections: [(weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)],
@@ -666,9 +670,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let leading = Array(x.shape.dropLast())
         var inputs: [MLXArray] = [x]
         for p in padded { inputs += [p.weight, p.scales, p.biases] }
-        // Several requests' rows (`rowsAdjacent`): rows on grid y, tiles on z,
-        // every row's threadgroup of one weight tile back to back.
-        let adjacent = rowsAdjacent && rows > 1 && multiRowsKernel != nil
+        // Several requests' rows (`rowsAdjacent`) of more than eight token
+        // rows (MTP cohort verify windows): rows on grid y, tiles on z, every
+        // row's threadgroup of one weight tile back to back. Two to eight
+        // rows belong to the grouped tile (one threadgroup holding every
+        // row's SIMD groups; QWEN4-DECODE's), not to this layout.
+        let adjacent = rowsAdjacent && rows > Self.adjacentFoldMinimumRows && multiRowsKernel != nil
         let outputs = (adjacent ? multiRowsKernel! : kernel)(
             inputs,
             template: [

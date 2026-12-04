@@ -1127,7 +1127,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
         let quantized = linears.map { QuantizedLinear($0, groupSize: 64, bits: 8) as Linear }
         for projection in quantized { eval(projection) }
-        for rows in [2, 5, 8] {
+        // Rows-adjacent only above eight token rows (12, 16: cohort windows).
+        XCTAssertEqual(Qwen4ExpAffineQMV.adjacentFoldMinimumRows, 8)
+        for rows in [2, 5, 8, 12, 16] {
             let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_300 + rows))) {
                 MLXRandom.normal([rows, 1, 2_048]).asType(.bfloat16)
             }

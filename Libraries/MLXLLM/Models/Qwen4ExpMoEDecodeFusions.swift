@@ -334,9 +334,10 @@ enum Qwen4ExpQSAProjectionFold {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabled }
 
-    /// `rowsAdjacent`: several requests' rows (exact multirow), every row's
-    /// threadgroup of one weight tile back to back
-    /// (`Qwen4ExpMoEDecodeFolds.rowsAdjacent`).
+    /// `rowsAdjacent`: several requests' rows (exact multirow); above eight
+    /// token rows (cohort verify windows) every row's threadgroup of one
+    /// weight tile runs back to back (`Qwen4ExpMoEDecodeFolds.rowsAdjacent`,
+    /// `Qwen4ExpAffineQMV.adjacentFoldMinimumRows`).
     static func project(_ x: MLXArray, _ linears: [Linear], rowsAdjacent: Bool = false)
         -> [MLXArray]?
     {
