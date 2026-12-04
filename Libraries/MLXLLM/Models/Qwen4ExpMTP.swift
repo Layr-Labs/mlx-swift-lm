@@ -1581,7 +1581,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 .asType(.int32)
         }
         if let rows = draftVocabularyRows(maximumHostToken: maximumHostToken),
-            chained || Self.draftVocabularyEveryStep,
+            chained || draftsEveryStepFromPrefix,
             let logits = leadingRowLogits(hidden: hidden, rows: rows)
         {
             return argMax(logits[0..., -1, 0...], axis: -1).asType(.int32)
@@ -1602,8 +1602,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// BPE merge order: the 151,643-id Qwen2-era vocabulary carries English,
     /// code and CJK, later ids other scripts); off for Flash-Next. `<n>`
     /// (>= 1024) sets one prefix; `0/off` disables it.
-    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL=1` applies it to the first draft
-    /// step too. Read once.
+    /// The first draft step of a round scores the same prefix for `qwen4_moe`
+    /// targets (`DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL=0` keeps the whole head
+    /// for it; `=1` applies the prefix to the first step of any target).
+    /// Read once.
     static let draftVocabularyOverride: Int?? = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB"]
         else { return nil }
@@ -1612,15 +1614,25 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         guard let rows = Int(value), rows >= 1024 else { return nil }
         return .some(rows)
     }()
-    static let draftVocabularyEveryStep: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"] == "1"
+    static let draftVocabularyEveryStepOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"])
+
+    static func resolvedDraftVocabularyEveryStep(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    var draftsEveryStepFromPrefix: Bool {
+        Self.resolvedDraftVocabularyEveryStep(
+            modelType: target.configuration.modelType,
+            override: Self.draftVocabularyEveryStepOverride)
+    }
     /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
     static let qwen4MoEDraftVocabularyTiers = [65_536, 131_072, 151_680]
     /// First control-token id of the Qwen3.5/Qwen4 tokenizer (248,044
     /// `<|endoftext|>` ... 248,076; ordinary BPE ids end at 248,043). Chat
     /// templates put `<|im_start|>` and friends in every prompt, so control
-    /// tokens never select a head-row prefix (a chained draft then cannot
-    /// propose one; the first draft step scores the whole head).
+    /// tokens never select a head-row prefix (a draft scored on a prefix then
+    /// cannot propose one; the target still commits it).
     static let qwen4ControlTokenStart = 248_044
 
     static func resolvedDraftVocabularyRows(
