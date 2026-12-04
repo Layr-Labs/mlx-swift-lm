@@ -2222,7 +2222,10 @@ public class Qwen4ExpTextModel:
     /// serial decode or MTP and non-MTP outputs diverge at temperature 0.
     /// The QMV equals stock qmv at T=1, so serial decode is unchanged.
     func headLogits(_ hidden: MLXArray) -> MLXArray {
-        maskReserved(unmaskedHeadLogits(hidden))
+        let headInput = Qwen4ExpStageRepeat.chained("head", hidden) {
+            self.maskReserved(self.unmaskedHeadLogits($0))
+        }
+        return maskReserved(unmaskedHeadLogits(headInput))
     }
 
     private func unmaskedHeadLogits(_ hidden: MLXArray) -> MLXArray {
@@ -3005,7 +3008,7 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
 /// the launches inside them: `moe.router`, `moe.front`, `moe.tail`, `gdn.in`,
 /// `gdn.step`, `gdn.out`, `hc.a` (norm + down/inject), `hc.b` (up-mix),
 /// `qsa.pre` (projections + q/k prework), `qsa.out` (gate + o_proj), `ple`
-/// (the PLE mix and short conv). Each extra
+/// (the PLE mix and short conv), `head` (LM head + reserved mask). Each extra
 /// call chained to the next through `x + y[..., :1] * 0` (one launch, the same
 /// input values), so a bench's step-time delta divided by (k - 1) x calls is
 /// the stage's pipelined per-call cost. The GDN extras run the step without
