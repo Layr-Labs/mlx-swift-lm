@@ -1753,6 +1753,9 @@ public class Qwen4ExpTextModel:
     public let pleResidency: Qwen4ExpPLEResidencyMode
     public var mmapPLE: Bool { pleResidency == .ssd }
     private let pleDirectoryLease: Qwen4ExpPLEDirectoryLease?
+    /// The head masks `Qwen4ExpReservedTokenMask.reservedIDs` (`qwen4_moe`).
+    /// A flag, not an array: a stored `MLXArray` would become a parameter.
+    let masksReservedTokens: Bool
 
     @ModuleInfo(key: "model") var model: Qwen4ExpTextModelInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear?
@@ -1773,6 +1776,8 @@ public class Qwen4ExpTextModel:
         self.pleResidency = pleResidency
         let mmapPLE = pleResidency == .ssd
         self.pleDirectoryLease = mmapPLE ? Qwen4ExpPLEResidency.retainCurrentDirectory() : nil
+        self.masksReservedTokens = Qwen4ExpReservedTokenMask.applies(
+            modelType: args.modelType, vocabularySize: args.vocabularySize)
         do {
             _model.wrappedValue = try Qwen4ExpTextModelInner(args, mmapPLE: mmapPLE)
         } catch {
@@ -1796,6 +1801,10 @@ public class Qwen4ExpTextModel:
     /// serial decode or MTP and non-MTP outputs diverge at temperature 0.
     /// The QMV equals stock qmv at T=1, so serial decode is unchanged.
     func headLogits(_ hidden: MLXArray) -> MLXArray {
+        maskReserved(unmaskedHeadLogits(hidden))
+    }
+
+    private func unmaskedHeadLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_HEAD"] == "0" {
                 return lmHead(hidden)
@@ -1803,6 +1812,13 @@ public class Qwen4ExpTextModel:
             return Qwen4ExpAffineQMM.apply(lmHead, hidden)
         }
         return model.embedTokens.asLinear(hidden)
+    }
+
+    /// Reserved special-token slots at `-inf` for `qwen4_moe`
+    /// (`Qwen4ExpReservedTokenMask`); other heads unchanged.
+    func maskReserved(_ logits: MLXArray) -> MLXArray {
+        guard masksReservedTokens else { return logits }
+        return Qwen4ExpReservedTokenMask.apply(logits, mask: Qwen4ExpReservedTokenMask.sharedMask)
     }
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] {

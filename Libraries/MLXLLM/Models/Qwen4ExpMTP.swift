@@ -238,10 +238,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     func headLogits(_ mixed: MLXArray) -> MLXArray {
+        // Draft rows see the target's reserved-token mask, so a draft never
+        // proposes a token the verifier can't sample.
         if target.configuration.tieWordEmbeddings {
-            return target.model.embedTokens.asLinear(mixed)
+            return target.maskReserved(target.model.embedTokens.asLinear(mixed))
         }
-        return target.lmHead!(mixed)
+        return target.maskReserved(target.lmHead!(mixed))
     }
 
     func moduleForward(
