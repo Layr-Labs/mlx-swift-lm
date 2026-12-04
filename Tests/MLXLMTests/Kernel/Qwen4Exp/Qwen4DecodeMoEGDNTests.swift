@@ -1345,14 +1345,15 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
-    /// The fused conv's SiLU on EVERY finite BF16 value against MLX's silu
-    /// (compiled `Qwen4ExpFusions.silu` and the uncompiled `x * sigmoid(x)`):
-    /// with the last tap's weight 1 and zero state, the conv output is the
-    /// input value exactly, so the kernel's output is its SiLU of it. The
-    /// Qwen4 kernel (`preciseSigmoid`, MLX's `Sigmoid` functor) must match bit
-    /// for bit; the canonical Qwen 3.5 kernel's `metal::exp` may not (printed).
-    /// The one-launch GDN step's conv SiLU is the same functor; its chained
-    /// test compares it with this kernel.
+    /// The fused conv + SiLU on EVERY finite BF16 value against the unfused
+    /// ops it replaces: `concatenated([state, x])`, MLX's depthwise `conv1d`
+    /// and the compiled `silu` (`Qwen4ExpFusions.silu`). With the last tap's
+    /// weight 1 and a zero state the conv passes each value through (as both
+    /// paths' float accumulators do: from +0, so -0 and the flushed negative
+    /// subnormals come out +0 in both), so every BF16 value reaches the
+    /// SiLU. The Qwen4 kernel (`preciseSigmoid`, MLX's `Sigmoid` functor)
+    /// must match bit for bit, at T = 8 and in B-row layouts. The canonical
+    /// Qwen 3.5 kernel's `metal::exp` mismatch count is printed.
     func testQwen4ConvSiLUMatchesMLXSiluOnEveryBF16Value() throws {
         // All 65536 BF16 bit patterns; NaN and infinity replaced by zero.
         var patterns = [UInt16](repeating: 0, count: 65_536)
@@ -1360,50 +1361,37 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             let exponent = (bits >> 7) & 0xFF
             patterns[bits] = exponent == 0xFF ? 0 : UInt16(bits)
         }
-        let channels = 8_192
-        let steps = 8
-        let x = MLXArray(patterns, [1, steps, channels]).view(dtype: .bfloat16)
-        let state = MLXArray.zeros([1, 3, channels], dtype: .bfloat16)
-        var taps = [Float](repeating: 0, count: channels * 4)
-        for c in 0 ..< channels { taps[c * 4 + 3] = 1 }
-        let weight = MLXArray(taps, [channels, 4, 1]).asType(.bfloat16)
-        eval(x, state, weight)
-        let compiled = Qwen4ExpFusions.silu(x)
-        let uncompiled = x * sigmoid(x)
-        eval(compiled, uncompiled)
-        assertBitIdentical(compiled, uncompiled, "compiled vs uncompiled silu")
-        let precise = try XCTUnwrap(
-            GatedDeltaConvolution.$enabledOverride.withValue(true) {
-                GatedDeltaConvolution.apply(
-                    state: state, inputs: x, weight: weight, preciseSigmoid: true)
-            })
-        let canonical = try XCTUnwrap(
-            GatedDeltaConvolution.$enabledOverride.withValue(true) {
-                GatedDeltaConvolution.apply(state: state, inputs: x, weight: weight)
-            })
-        eval(precise.output, canonical.output)
-        assertBitIdentical(precise.output, compiled, "Qwen4 conv SiLU vs MLX silu")
-        let fastMismatches = zip(
-            canonical.output.asType(.float32).asArray(Float.self),
-            compiled.asType(.float32).asArray(Float.self)
-        ).filter { $0.bitPattern != $1.bitPattern }.count
-        print("qwen4-conv-silu: metal::exp kernel differs from MLX silu on \(fastMismatches) of 65536 BF16 values")
-        // B rows (multirow decode [8, 1, C], cohort windows [4, 2, C]): every
-        // row's SiLU is MLX's too.
-        for (rows, columns) in [(8, 1), (4, 2)] {
-            let xr = x.reshaped(rows, columns, -1)
-            let stateR = MLXArray.zeros([rows, 3, xr.dim(2)], dtype: .bfloat16)
-            var tapsR = [Float](repeating: 0, count: xr.dim(2) * 4)
-            for c in 0 ..< xr.dim(2) { tapsR[c * 4 + 3] = 1 }
-            let weightR = MLXArray(tapsR, [xr.dim(2), 4, 1]).asType(.bfloat16)
-            let rowsOut = try XCTUnwrap(
+        let all = MLXArray(patterns, [65_536]).view(dtype: .bfloat16)
+        func unfused(_ state: MLXArray, _ x: MLXArray, _ weight: MLXArray) -> MLXArray {
+            Qwen4ExpFusions.silu(
+                conv1d(concatenated([state, x], axis: 1), weight, groups: x.dim(2)))
+        }
+        for (rows, columns) in [(1, 8), (8, 1), (4, 2)] {
+            let x = all.reshaped(rows, columns, -1)
+            let channels = x.dim(2)
+            let state = MLXArray.zeros([rows, 3, channels], dtype: .bfloat16)
+            var taps = [Float](repeating: 0, count: channels * 4)
+            for c in 0 ..< channels { taps[c * 4 + 3] = 1 }
+            let weight = MLXArray(taps, [channels, 4, 1]).asType(.bfloat16)
+            eval(x, state, weight)
+            let reference = unfused(state, x, weight)
+            let precise = try XCTUnwrap(
                 GatedDeltaConvolution.$enabledOverride.withValue(true) {
                     GatedDeltaConvolution.apply(
-                        state: stateR, inputs: xr, weight: weightR, preciseSigmoid: true)
+                        state: state, inputs: x, weight: weight, preciseSigmoid: true)
                 })
-            let expected = Qwen4ExpFusions.silu(xr)
-            eval(rowsOut.output, expected)
-            assertBitIdentical(rowsOut.output, expected, "B=\(rows) S=\(columns) conv SiLU")
+            let canonical = try XCTUnwrap(
+                GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                    GatedDeltaConvolution.apply(state: state, inputs: x, weight: weight)
+                })
+            eval(reference, precise.output, canonical.output)
+            assertBitIdentical(
+                precise.output, reference, "B=\(rows) S=\(columns) Qwen4 conv SiLU vs unfused ops")
+            let fastMismatches = zip(
+                canonical.output.asType(.float32).asArray(Float.self),
+                reference.asType(.float32).asArray(Float.self)
+            ).filter { $0.bitPattern != $1.bitPattern }.count
+            print("qwen4-conv-silu B=\(rows) S=\(columns): metal::exp kernel differs from the unfused ops on \(fastMismatches) of 65536 BF16 values")
         }
     }
 
