@@ -1316,6 +1316,85 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Grouped `Qwen4ExpRMSNorm` (the PLE norms, hc_norm: groups of 2048 over
+    /// 4 x 2048) through the kernel against the module's expression, decode,
+    /// verify and multirow rows, magnitudes 1e-3 to 60.
+    func testQwen4GroupedRMSNormKernelMatchesExpression() throws {
+        for (index, lead) in [[1, 1], [1, 3], [5, 1]].enumerated() {
+            for magnitude in [Float(1e-3), 1, 60] {
+                let norm = Qwen4ExpRMSNorm(dimensions: 8_192, eps: 1e-6, groupSize: 2_048)
+                let (x, weight) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_800 + index * 10) + UInt64(magnitude))
+                ) {
+                    (
+                        (MLXRandom.normal(lead + [8_192]) * magnitude).asType(.bfloat16),
+                        (MLXRandom.normal([8_192]) * 0.3).asType(.bfloat16)
+                    )
+                }
+                norm.update(parameters: ModuleParameters.unflattened([("weight", weight)]))
+                let routed = Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) { norm(x) }
+                XCTAssertNotNil(
+                    Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) {
+                        Qwen4ExpRMSNormKernel.apply(
+                            x, weight: norm.weight, eps: norm.eps, groupSize: 2_048)
+                    })
+                let reference = norm.expression(x)
+                eval(routed, reference)
+                assertBitIdentical(routed, reference, "lead \(lead) magnitude \(magnitude)")
+            }
+        }
+    }
+
+    /// The fused conv + SiLU on EVERY finite BF16 value against the unfused
+    /// ops it replaces: `concatenated([state, x])`, MLX's depthwise `conv1d`
+    /// and the compiled `silu` (`Qwen4ExpFusions.silu`). With the last tap's
+    /// weight 1 and a zero state the conv passes each value through (as both
+    /// paths' float accumulators do: from +0, so -0 and the flushed negative
+    /// subnormals come out +0 in both), so every BF16 value reaches the
+    /// SiLU. The Qwen4 kernel (`preciseSigmoid`, MLX's `Sigmoid` functor)
+    /// must match bit for bit, at T = 8 and in B-row layouts. The canonical
+    /// Qwen 3.5 kernel's `metal::exp` mismatch count is printed.
+    func testQwen4ConvSiLUMatchesMLXSiluOnEveryBF16Value() throws {
+        // All 65536 BF16 bit patterns; NaN and infinity replaced by zero.
+        var patterns = [UInt16](repeating: 0, count: 65_536)
+        for bits in 0 ..< 65_536 {
+            let exponent = (bits >> 7) & 0xFF
+            patterns[bits] = exponent == 0xFF ? 0 : UInt16(bits)
+        }
+        let all = MLXArray(patterns, [65_536]).view(dtype: .bfloat16)
+        func unfused(_ state: MLXArray, _ x: MLXArray, _ weight: MLXArray) -> MLXArray {
+            Qwen4ExpFusions.silu(
+                conv1d(concatenated([state, x], axis: 1), weight, groups: x.dim(2)))
+        }
+        for (rows, columns) in [(1, 8), (8, 1), (4, 2)] {
+            let x = all.reshaped(rows, columns, -1)
+            let channels = x.dim(2)
+            let state = MLXArray.zeros([rows, 3, channels], dtype: .bfloat16)
+            var taps = [Float](repeating: 0, count: channels * 4)
+            for c in 0 ..< channels { taps[c * 4 + 3] = 1 }
+            let weight = MLXArray(taps, [channels, 4, 1]).asType(.bfloat16)
+            eval(x, state, weight)
+            let reference = unfused(state, x, weight)
+            let precise = try XCTUnwrap(
+                GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                    GatedDeltaConvolution.apply(
+                        state: state, inputs: x, weight: weight, preciseSigmoid: true)
+                })
+            let canonical = try XCTUnwrap(
+                GatedDeltaConvolution.$enabledOverride.withValue(true) {
+                    GatedDeltaConvolution.apply(state: state, inputs: x, weight: weight)
+                })
+            eval(reference, precise.output, canonical.output)
+            assertBitIdentical(
+                precise.output, reference, "B=\(rows) S=\(columns) Qwen4 conv SiLU vs unfused ops")
+            let fastMismatches = zip(
+                canonical.output.asType(.float32).asArray(Float.self),
+                reference.asType(.float32).asArray(Float.self)
+            ).filter { $0.bitPattern != $1.bitPattern }.count
+            print("qwen4-conv-silu B=\(rows) S=\(columns): metal::exp kernel differs from the unfused ops on \(fastMismatches) of 65536 BF16 values")
+        }
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {

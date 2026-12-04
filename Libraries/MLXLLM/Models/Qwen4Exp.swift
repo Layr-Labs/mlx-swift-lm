@@ -427,7 +427,7 @@ final class Qwen4ExpRMSNorm: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // One launch, the same values (`Qwen4ExpRMSNormKernel`).
-        if groupSize == nil, let y = Qwen4ExpRMSNormKernel.apply(x, weight: weight, eps: eps) {
+        if let y = Qwen4ExpRMSNormKernel.apply(x, weight: weight, eps: eps, groupSize: groupSize) {
             return y
         }
         return expression(x)
@@ -3027,7 +3027,8 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
 /// Diagnostic only: `DARKBLOOM_QWEN4_STAGE_REPEAT=<stage>:<k>` runs every call
 /// of that decode stage k times. Stages: `moe`, `gdn`, `hc` (whole calls) and
 /// the launches inside them: `moe.router`, `moe.front`, `moe.tail`, `gdn.in`,
-/// `gdn.step`, `gdn.out`, `hc.a` (norm + down/inject), `hc.b` (up-mix),
+/// `gdn.step`, `gdn.out` (decode), `gdn.vin`, `gdn.vstep`, `gdn.vout` (one
+/// request's verify window), `hc.a` (norm + down/inject), `hc.b` (up-mix),
 /// `qsa.pre` (projections + q/k prework), `qsa.out` (gate + o_proj), `ple`
 /// (the PLE mix and short conv), `head` (LM head + reserved mask). Each extra
 /// call chained to the next through `x + y[..., :1] * 0` (one launch, the same

@@ -593,10 +593,12 @@ enum Qwen4ExpGDNFusedStep {
             }
             """,
         header: """
+            // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
+            // SiLU equals the unfused depthwise conv + compiled `silu`.
             struct Qwen4StepConvSigmoid {
               template <typename U>
               U operator()(U x) thread {
-                auto y = 1 / (1 + metal::exp(metal::abs(x)));
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
                 return (x < 0) ? y : 1 - y;
               }
             };
