@@ -543,6 +543,56 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         writtenHighWater = max(writtenHighWater, absoluteOffset)
     }
 
+    /// `write`'s bookkeeping for a write several rows share (Qwen4 exact
+    /// multirow attention): the same checks, page reservations and cursor
+    /// advance `write` performs for `count` tokens, returning the physical
+    /// slots instead of writing them; the caller writes every row's slots in
+    /// one `pool.writeTokens`. Only plain native rows qualify (no frozen
+    /// replay, window ring or quantized recent rows); nil, with nothing
+    /// changed, otherwise. The caller validated the tensors' dtype and shape.
+    func reserveNativeWriteSlots(count n: Int) -> [Int32]? {
+        guard n > 0, !released, groupKey.quantization == nil, !groupKey.isAsymmetric,
+            windowSize == nil, absoluteOffset >= frozenHighWater, !pool.usesStepOwnedAttention,
+            absoluteOffset + n <= maxLength
+        else { return nil }
+        guard pool.authorizeAttentionWrite(row: self, count: n) else { return nil }
+        guardSpeculativeSpan(adding: n)
+        do { try prepareImmutableWrite(count: n) } catch {
+            pool.writeValidation.record(error)
+            return nil
+        }
+        let s = pool.config.pageSize
+        var slots = [Int32]()
+        slots.reserveCapacity(n)
+        for i in 0 ..< n {
+            let pos = absoluteOffset + i
+            let physical = ensurePage(logicalPage: pos / s)
+            slots.append(physical * Int32(s) + Int32(pos % s))
+        }
+        absoluteOffset += n
+        writtenHighWater = max(writtenHighWater, absoluteOffset)
+        return slots
+    }
+
+    /// `gatherRange`'s physical slots for a gather several rows share: the
+    /// same checks and page walk, oldest to newest. Nil for rows `gatherRange`
+    /// serves another way (quantized recent rows, window rings).
+    func nativeGatherSlots(start: Int, count: Int) -> [Int32]? {
+        guard count > 0, groupKey.quantization == nil, !groupKey.isAsymmetric,
+            ringPages == nil, !pool.usesStepOwnedAttention,
+            pool.authorizeAttentionRead(row: self, start: start, count: count)
+        else { return nil }
+        precondition(start >= baseOffset && start + count <= absoluteOffset)
+        precondition(start >= oldestValidPosition, "gather of evicted range")
+        let s = pool.config.pageSize
+        var slots = [Int32]()
+        slots.reserveCapacity(count)
+        for position in start ..< start + count {
+            slots.append(table[position / s] * Int32(s) + Int32(position % s))
+        }
+        return slots
+    }
+
     /// Reserve the destination for ONE decode token and advance the
     /// frontier WITHOUT touching storage — the paged decode kernel writes
     /// the tile in place (fused write, see PagedAttentionKernel.decode).

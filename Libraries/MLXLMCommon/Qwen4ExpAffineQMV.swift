@@ -229,24 +229,33 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // contiguous inputs), so both keep the caller's leading shape: no
         // reshape nodes on the decode path.
         let nTiles = (outputDim + blockN - 1) / blockN
-        // Token-minor order (`tokenMinor`): the window's rows of one output
-        // tile are consecutive threadgroups, so the tile's weights are read
-        // once for every verify column instead of once per column. Each
-        // threadgroup's arithmetic is the token-major kernel's, unchanged.
-        let tokenMinorKernel = (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
-        let outputs = (tokenMinorKernel ?? kernel)(
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", compute),
+            ("BITS", bits),
+            ("GS", groupSize),
+            ("K_SIZE", inputDim),
+            ("N_SIZE", outputDim),
+            ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
+        ]
+        // Several requests' rows: the same per-vector code with the rows on
+        // grid y and the output tiles on grid z, so the rows of one weight
+        // tile run back to back and share its reads (rows on z stream the
+        // whole matrix once per row).
+        let interleaved = multirow && Self.interleavesRows(environment: environment) && qmvRowsKernel != nil
+        // Token-minor order (`tokenMinor`) for one request's verify window:
+        // the window's rows of one output tile are consecutive threadgroups,
+        // so the tile's weights are read once for every verify column instead
+        // of once per column. Each threadgroup's arithmetic is unchanged.
+        let tokenMinorKernel =
+            !interleaved && (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
+        let outputs = (interleaved ? qmvRowsKernel! : (tokenMinorKernel ?? kernel))(
             [xCompute, weight, scales, biases],
-            template: [
-                ("T", compute),
-                ("BITS", bits),
-                ("GS", groupSize),
-                ("K_SIZE", inputDim),
-                ("N_SIZE", outputDim),
-                ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
-            ],
-            grid: tokenMinorKernel == nil
-                ? (simdWidth, simdgroups * nTiles, rows)
-                : (simdWidth * rows, simdgroups * nTiles, 1),
+            template: template,
+            grid: interleaved
+                ? (simdWidth, simdgroups * rows, nTiles)
+                : tokenMinorKernel == nil
+                    ? (simdWidth, simdgroups * nTiles, rows)
+                    : (simdWidth * rows, simdgroups * nTiles, 1),
             threadGroup: (simdWidth, simdgroups, 1),
             outputShapes: [leading + [outputDim]],
             outputDTypes: [compute])
@@ -254,6 +263,14 @@ public enum Qwen4ExpAffineQMV: Sendable {
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordNative()
         return y
+    }
+
+    /// `DARKBLOOM_QWEN4_QMV_INTERLEAVE=0` keeps multirow calls on the row-major
+    /// grid (one full matrix pass per row).
+    static func interleavesRows(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_QMV_INTERLEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
     }
 
     public static func tryGather(
@@ -350,6 +367,22 @@ let qwen4AffineQMVTokenMinorSource: String = {
     return qwen4AffineQMVSource.replacingOccurrences(
         of: tokenMajor, with: "uint b_idx = threadgroup_position_in_grid.x;")
 }()
+
+/// `qwen4AffineQMVSource` with the grid axes swapped: rows on y, output
+/// tiles on z. The per-vector arithmetic is the same source text.
+private let qmvRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_rows",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVSource
+        .replacingOccurrences(
+            of: "uint n_tile = threadgroup_position_in_grid.y;",
+            with: "uint n_tile = threadgroup_position_in_grid.z;")
+        .replacingOccurrences(
+            of: "uint b_idx = threadgroup_position_in_grid.z;",
+            with: "uint b_idx = threadgroup_position_in_grid.y;"),
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
 
 private let gatherQmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_gather_qmv",

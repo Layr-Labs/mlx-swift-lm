@@ -125,6 +125,24 @@ public enum Qwen4ExpMultirow {
     /// draft chain), with headroom.
     public static let maximumWindow = 8
 
+    /// Dense rows share their rotary embeddings and index-query math
+    /// (`Qwen4ExpAttention.attendRowsDense`); `DARKBLOOM_QWEN4_MULTIROW_DENSE=0`
+    /// keeps the per-row path.
+    /// Dense rows of a paged bank attend in one bank call (shared K/V write
+    /// and read passes); `DARKBLOOM_QWEN4_MULTIROW_BANK=0` attends row by row
+    /// through the views.
+    static let bankAttention: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_BANK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static let denseRows: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
@@ -155,10 +173,12 @@ enum Qwen4ExpBatchedQSA {
         // request from its original offset-based RoPE to explicit M-RoPE.
         // Never infer absence by comparing plane values: genuine media
         // decode positions may also have three identical planes.
+        // No positions: offset-based RoPE whatever the scope says (a cohort's
+        // draft step runs outside the target's position scope).
+        guard let positions else { return nil }
         if CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch) == false {
             return nil
         }
-        guard let positions else { return nil }
         precondition(row >= 0 && row < batch)
         if positions.ndim == 2, positions.shape == [batch, length] {
             return positions[row ..< row + 1, 0...]

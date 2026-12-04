@@ -916,6 +916,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         let b = queries.dim(0)
         precondition(b == rows.count, "exact paged decode batch \(b) != rows \(rows.count)")
         let querySinks = prefillSinks(sinks, queryDType: queries.dtype)
+        if b > 1, qPosFromEnd == 0, let keys, let values,
+            let shared = decodeExactSharedTransfers(
+                queries: queries, keys: keys, values: values, rows: rows, scale: scale,
+                sinks: querySinks)
+        {
+            return shared
+        }
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(b)
         for index in 0 ..< b {
@@ -949,6 +956,113 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)
     }
 
+    /// `decodeExactSDPA` for several owning rows of a segmented native pool
+    /// with one write and one gather pass shared by the rows
+    /// (`sharedRowWriteAndGather`); each row runs the same SDPA on the same
+    /// values (its slice of the shared read). Nil, before any row changes,
+    /// where a row needs the per-row loop.
+    private func decodeExactSharedTransfers(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        rows: [PagedSequenceKV], scale: Float, sinks: MLXArray?
+    ) -> MLXArray? {
+        guard keys.ndim == 4, keys.dim(2) == 1 else { return nil }
+        switch sharedRowWriteAndGather(keys: keys, values: values, rows: rows) {
+        case .ineligible:
+            return nil
+        case .fault:
+            return faultOutput(queries)
+        case .rows(let gathered):
+            var outputs: [MLXArray] = []
+            outputs.reserveCapacity(rows.count)
+            for (index, kv) in gathered.enumerated() {
+                outputs.append(
+                    MLXFast.scaledDotProductAttention(
+                        queries: queries[index ..< index + 1],
+                        keys: cast(kv.keys, to: queries.dtype),
+                        values: cast(kv.values, to: queries.dtype),
+                        scale: scale, mask: .none, sinks: sinks))
+            }
+            PagedSharedRowTransfersInvocation.record(rows: rows.count)
+            return concatenated(outputs, axis: 0)
+        }
+    }
+
+    enum SharedRowTransfer {
+        case ineligible
+        case fault
+        /// Each row's final visible range `[1, kvHeads, count, D]`.
+        case rows([(keys: MLXArray, values: MLXArray)])
+    }
+
+    /// Several owning rows' `[B, kvHeads, L, D]` K/V written and read in
+    /// shared passes on a segmented native pool: every row's slots are
+    /// reserved exactly as its own `write` reserves them, the columns land
+    /// in the same pages, and each row's visible range is read in the same
+    /// order (one gather over the rows' concatenated slots). Ineligible,
+    /// before any row changes, where a row needs `write`/`gatherRange`'s
+    /// other branches (frozen replay, windows, quantized or asymmetric
+    /// groups, step-owned attention, soft caps).
+    /// `DARKBLOOM_CBV2_PAGED_SHARED_ROW_TRANSFERS=0` keeps one write and one
+    /// gather per row.
+    private func sharedRowWriteAndGather(
+        keys: MLXArray, values: MLXArray, rows: [PagedSequenceKV]
+    ) -> SharedRowTransfer {
+        let group = pool.group(pool.groupKey(forLayer: layerIndex))
+        guard keys.ndim == 4 else { return .ineligible }
+        let l = keys.dim(2)
+        guard Self.sharedRowTransfers, rows.count > 1, attentionSoftcap == nil, l >= 1,
+            group.segmentLayout != nil, group.key.quantization == nil,
+            !group.key.isAsymmetric, !pool.usesStepOwnedAttention,
+            values.shape == keys.shape, keys.dim(0) == rows.count,
+            rows.allSatisfy({
+                $0.pool === pool && !$0.isReleased && $0.windowSize == nil
+                    && $0.ringPages == nil && $0.groupKey == group.key
+                    && $0.absoluteOffset >= $0.frozenHighWater
+                    && $0.absoluteOffset + l <= $0.maxLength
+            }),
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: group.dtype, layerIndex: layerIndex)
+        else { return .ineligible }
+        var writeSlots: [Int32] = []
+        writeSlots.reserveCapacity(rows.count * l)
+        for row in rows {
+            // A refused reservation records its own fault; the engine
+            // rejects this graph and retires the cohort.
+            guard let slots = row.reserveNativeWriteSlots(count: l) else { return .fault }
+            writeSlots.append(contentsOf: slots)
+        }
+        let heads = group.key.kvHeads
+        pool.writeTokens(
+            group: group.key, slots: writeSlots,
+            keys: keys.transposed(1, 0, 2, 3).reshaped(heads, rows.count * l, -1),
+            values: values.transposed(1, 0, 2, 3).reshaped(heads, rows.count * l, -1))
+        guard !pool.writeValidation.isFaulted else { return .fault }
+        var readSlots: [Int32] = []
+        var ranges: [(start: Int, count: Int)] = []
+        ranges.reserveCapacity(rows.count)
+        for row in rows {
+            let range = row.decodeAttendRange
+            guard let slots = row.nativeGatherSlots(start: range.start, count: range.length)
+            else { return .fault }
+            ranges.append((readSlots.count, range.length))
+            readSlots.append(contentsOf: slots)
+        }
+        let combined = PagedSegmentTransfers.gatherCombined(group: group, slots: readSlots)
+        let allKeys = combined[0]
+        let allValues = combined[1]
+        return .rows(
+            ranges.map { range in
+                let columns = range.start ..< range.start + range.count
+                return (allKeys[0..., 0..., columns, 0...], allValues[0..., 0..., columns, 0...])
+            })
+    }
+
+    static let sharedRowTransfers: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PAGED_SHARED_ROW_TRANSFERS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     /// Write every owning column, gather the final visible range once, then
     /// mask-free SDPA each query against the prefix it already used. Sliding
     /// windows can move `start` per column, so those stay on the per-column
@@ -964,11 +1078,22 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         guard width > 1, rows.allSatisfy({ $0.windowSize == nil }) else { return nil }
         let b = queries.dim(0)
         precondition(b == rows.count, "exact rectangular batch \(b) != rows \(rows.count)")
+        // Several owning rows (an MTP cohort's verify windows) share one write
+        // and one read pass; each row keeps the same pages and values.
+        var shared: [(keys: MLXArray, values: MLXArray)]?
         if let keys, let values {
-            for index in 0 ..< b {
-                rows[index].write(
-                    keys: keys[index ..< index + 1].squeezed(axis: 0),
-                    values: values[index ..< index + 1].squeezed(axis: 0))
+            switch sharedRowWriteAndGather(keys: keys, values: values, rows: rows) {
+            case .rows(let gathered):
+                shared = gathered
+                PagedSharedRowTransfersInvocation.record(rows: rows.count)
+            case .fault:
+                return faultOutput(queries)
+            case .ineligible:
+                for index in 0 ..< b {
+                    rows[index].write(
+                        keys: keys[index ..< index + 1].squeezed(axis: 0),
+                        values: values[index ..< index + 1].squeezed(axis: 0))
+                }
             }
         }
         let querySinks = CBv2AttentionV1.sdpaSinks(sinks, queryDType: queries.dtype)
@@ -977,8 +1102,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         for index in 0 ..< b {
             let row = rows[index]
             let finalRange = row.decodeAttendRange
-            let (gatheredKeys, gatheredValues) = row.gatherRange(
-                start: finalRange.start, count: finalRange.length)
+            let (gatheredKeys, gatheredValues) =
+                shared?[index]
+                ?? row.gatherRange(start: finalRange.start, count: finalRange.length)
             let attnKeys = cast(gatheredKeys, to: queries.dtype)
             let attnValues = cast(gatheredValues, to: queries.dtype)
             var columns: [MLXArray] = []
@@ -1997,13 +2123,18 @@ extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
             _ = CBv2Qwen4IndexerBind.restore(view, from: row)
             return view
         }
-        return CBv2Qwen4BatchScope(rows: owners, caches: views) { [self] length in
-            precondition(
-                pagedRows.count == owners.count && zip(pagedRows, owners).allSatisfy { $0 === $1 })
-            advancePositionOffsets(by: length)
-            retainedPrefillKV = retainsChunkForBorrowers ? views.flatMap(\.retainedPrefillKV) : []
-            clearQwen4IndexerState()
-        }
+        return CBv2Qwen4BatchScope(
+            rows: owners, caches: views,
+            commit: { [self] length in
+                precondition(
+                    pagedRows.count == owners.count
+                        && zip(pagedRows, owners).allSatisfy { $0 === $1 })
+                advancePositionOffsets(by: length)
+                retainedPrefillKV =
+                    retainsChunkForBorrowers ? views.flatMap(\.retainedPrefillKV) : []
+                clearQwen4IndexerState()
+            },
+            release: { [self] in clearQwen4IndexerState() })
     }
 }
 
@@ -2694,4 +2825,14 @@ package final class CBv2ModelAttentionBucketCache {
 
     var rows: [UInt64: RowItems] = [:]
     var plan: Plan?
+}
+
+/// Calls that wrote and read several rows' K/V in shared passes
+/// (`decodeExactSharedTransfers`). Test and diagnostic witness only.
+public enum PagedSharedRowTransfersInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    nonisolated(unsafe) private static var rowCount = 0
+    static func record(rows: Int) { lock.withLock { calls += 1; rowCount += rows } }
+    public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
 }

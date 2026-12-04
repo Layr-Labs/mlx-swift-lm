@@ -982,6 +982,14 @@ final class Qwen4ExpAttention: Module {
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
+            var bankAttended = false
+            if let dense = attendRowsDense(
+                x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
+                positionIds: positionIds, indexProjection: indexProjection)
+            {
+                rows = dense.rows
+                bankAttended = dense.bankAttended
+            } else {
             for row in 0 ..< B {
                 let slice = row ..< row + 1
                 rows.append(
@@ -992,12 +1000,114 @@ final class Qwen4ExpAttention: Module {
                             positionIds, row: row, batch: B, length: L),
                         indexProjection: indexProjection[slice], batchedRow: true))
             }
-            if scope.finish(length: L) {
+            }
+            if bankAttended ? scope.finishAfterBankAttention(length: L) : scope.finish(length: L) {
                 Qwen4ExpBatchedQSAInvocation.record(batch: B)
             }
-            output = concatenated(rows, axis: 0)
+            output = rows.count == 1 ? rows[0] : concatenated(rows, axis: 0)
         }
         return qwen4Linear(oProj, output * sigmoid(gate))
+    }
+
+    /// Exact multirow rows that all attend densely (below the QSA budget, text
+    /// positions): the rotary embeddings and the index queries/keys run once
+    /// for every row, from the bank's per-row offsets (elementwise ops and
+    /// per-row reductions: each row's values are its own window's), then each
+    /// row appends its index history and attends its own pages exactly as
+    /// `attendProjected` does. Nil (before any state changes) where a row
+    /// needs another path. `DARKBLOOM_QWEN4_MULTIROW_DENSE=0` keeps the
+    /// per-row path.
+    private func attendRowsDense(
+        _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
+        bank: any CBv2AttendingLayerCache, scope: CBv2Qwen4BatchScope,
+        positionIds: MLXArray?, indexProjection: MLXArray
+    ) -> (rows: [MLXArray], bankAttended: Bool)? {
+        guard maximumBatchRows == Qwen4ExpMultirow.maximumRows, Qwen4ExpMultirow.denseRows else {
+            return nil
+        }
+        let B = x.dim(0)
+        let L = x.dim(1)
+        var offsets: [Int] = []
+        offsets.reserveCapacity(B)
+        for (row, view) in scope.caches.enumerated() {
+            // Text rows keep the offset-based rotary path (no explicit planes).
+            guard
+                Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
+                let offset = (view as? KVCache)?.offset,
+                !Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                    offset: offset, compressRatio: indexer.compressRatio,
+                    tokenBudget: indexer.tokenBudget),
+                L == 1 || offset + L <= indexer.tokenBudget,
+                // The per-row check is a dtype check; the rows share it.
+                view.qwen4ValidateProjectedKV(keys: keys, values: values)
+            else { return nil }
+            offsets.append(offset)
+        }
+        let rowOffsets = bank.positionOffsets + 0
+        let rotatedQueries = rope(queries, offset: rowOffsets)
+        let rotatedKeys = rope(keys, offset: rowOffsets)
+        var ramps: [Int32] = []
+        ramps.reserveCapacity(B * L)
+        for offset in offsets {
+            for position in offset ..< offset + L { ramps.append(Int32(position)) }
+        }
+        let window = indexerWindow(
+            projected: indexProjection, positions: MLXArray(ramps, [B, L]))
+        // A paged bank attends every row in one call (its rows share one K/V
+        // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
+        // views then only carry each row's index side-state.
+        let bankAttends = Qwen4ExpMultirow.bankAttention && bank is PagedLayerCache
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity(B)
+        for (row, view) in scope.caches.enumerated() {
+            let slice = row ..< row + 1
+            // Dense attention does not read the index history. A row without
+            // committed history (for example an assistant head that replayed
+            // only K/V) clears its side-state exactly as its one-row call does.
+            _ = updateIndexer(
+                hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
+                textPositions: nil, length: L,
+                prepared: {
+                    (window.queries[slice], window.rawKeys[slice], window.positions[slice])
+                })
+            Qwen4ExpQSAInvocation.recordDense()
+            if bankAttends {
+                if !view.qwen4HasWriteFault, let layer = view as? PagedLayerCache,
+                    layer.rows.count == 1
+                {
+                    CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+                }
+                continue
+            }
+            let output = view.updateAndAttend(
+                queries: rotatedQueries[slice], keys: rotatedKeys[slice], values: values[slice],
+                scale: scale, sinks: nil
+            )
+            .transposed(0, 2, 1, 3)
+            .reshaped(1, L, -1)
+            .asType(x.dtype)
+            if !view.qwen4HasWriteFault, let layer = view as? PagedLayerCache,
+                layer.rows.count == 1
+            {
+                CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+            } else if !view.qwen4HasWriteFault, let layer = view as? CBv2LayerCache,
+                layer.rows.count == 1
+            {
+                CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+            }
+            outputs.append(output)
+        }
+        if bankAttends {
+            let attended = bank.updateAndAttend(
+                queries: rotatedQueries, keys: rotatedKeys, values: values, scale: scale,
+                sinks: nil
+            )
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, -1)
+            .asType(x.dtype)
+            return ([attended], true)
+        }
+        return (outputs, false)
     }
 
     /// The original singleton attention arithmetic, after projection. A
@@ -1333,10 +1443,31 @@ final class Qwen4ExpAttention: Module {
         mrope.apply(queries: states, keys: states, positionIds: positions).0
     }
 
+    /// Fusion indexer `_apply_rope(x, position_ids)`: index queries and the
+    /// stored raw keys carry the same M-RoPE the attention path uses, so an
+    /// image window is roped with its genuine three planes, not a text ramp.
+    /// `projected` is `[B, L, nHeads + kvHeads, D]`; every op is per row
+    /// (elementwise or a per-row reduction), so a cohort's rows equal their
+    /// one-request windows.
+    func indexerWindow(projected: MLXArray, positions: MLXArray) -> IndexerWindow {
+        let queries = indexer.qLayerNorm(projected[0..., 0..., 0 ..< indexer.nHeads, 0...])
+            .transposed(0, 2, 1, 3)
+        let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
+        return (
+            applyIndexRope(queries, positions: positions).transposed(0, 2, 1, 3), rawKeys,
+            positions
+        )
+    }
+
+    /// One request's index queries, raw index keys and their positions for
+    /// this window (`updateIndexer` builds them after its frontier checks;
+    /// exact multirow rows pass their slice of the cohort's).
+    typealias IndexerWindow = (queries: MLXArray, rawKeys: MLXArray, positions: MLXArray)
+
     private func updateIndexer(
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
         positionIds: MLXArray?, textPositions: MLXArray?, length: Int,
-        indexProjection: MLXArray? = nil
+        indexProjection: MLXArray? = nil, prepared: (() -> IndexerWindow)? = nil
     ) -> (Bool, MLXArray?) {
         guard let cache else { return (false, nil) }
         let B = hidden.dim(0)
@@ -1360,20 +1491,18 @@ final class Qwen4ExpAttention: Module {
             cache: cache,
             committedTokens: offset,
             compressRatio: indexer.compressRatio)
-        let projected =
-            indexProjection
-            ?? qwen4Linear(indexer.indexQKProj, hidden).reshaped(
-                B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim)
-        var indexQueries = indexer.qLayerNorm(projected[0..., 0..., 0 ..< indexer.nHeads, 0...])
-            .transposed(0, 2, 1, 3)
-        let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
-        // Fusion indexer `_apply_rope(x, position_ids)`: index queries and the
-        // stored raw keys carry the same M-RoPE the attention path uses, so an
-        // image window is roped with its genuine three planes, not a text ramp.
-        let positions = Qwen4ExpTextPositions.indexerPositions(
-            positionIds: positionIds, textPositions: textPositions,
-            offset: offset, length: length)
-        indexQueries = applyIndexRope(indexQueries, positions: positions).transposed(0, 2, 1, 3)
+        let window =
+            prepared?()
+            ?? indexerWindow(
+                projected: indexProjection
+                    ?? qwen4Linear(indexer.indexQKProj, hidden).reshaped(
+                        B, length, indexer.nHeads + indexer.kvHeads, indexer.headDim),
+                positions: Qwen4ExpTextPositions.indexerPositions(
+                    positionIds: positionIds, textPositions: textPositions,
+                    offset: offset, length: length))
+        let indexQueries = window.queries
+        let rawKeys = window.rawKeys
+        let positions = window.positions
         let end = offset + length
         if Qwen4ExpIndexCapacity.isEnabled() {
             if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
