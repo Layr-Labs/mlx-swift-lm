@@ -989,6 +989,11 @@ public func gatedDeltaUpdate(
         Qwen4ExpGDNBlockedSeq.shouldDispatch(
             T: T, keyHeadDim: Dk, valueHeadDim: Dv, hasMask: mask != nil)
     {
+        if Qwen4ExpGDNPipelined.isEnabled(),
+            Qwen4ExpGDNPipelined.matchesGeometry(keyHeadDim: Dk, valueHeadDim: Dv)
+        {
+            return gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
+        }
         return gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
     }
 

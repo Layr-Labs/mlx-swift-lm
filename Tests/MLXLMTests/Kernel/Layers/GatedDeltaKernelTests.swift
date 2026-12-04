@@ -605,6 +605,31 @@ extension KernelTests {
                 Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64, environment: [:]) == 32)
         }
 
+        /// The opt-in software-pipelined prefill kernel (rounding change): off
+        /// by default, within fp32 rounding of the canonical blocked kernel.
+        @Test func pipelinedPrefillIsWithinRoundingOfTheBlockedKernel() throws {
+            #expect(!Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            let problem = GDNKernelProblem(
+                batch: 1, steps: 100, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
+                seed: 13)
+            let q = problem.qArray.asType(.bfloat16)
+            let k = problem.kArray.asType(.bfloat16)
+            let v = problem.vArray.asType(.bfloat16)
+            let (g, beta) = Qwen4ExpFusions.gdnGates(
+                a: problem.aArray.asType(.bfloat16), b: problem.bArray.asType(.bfloat16),
+                aLog: problem.aLogArray, dtBias: problem.dtBiasArray)
+            let state = problem.stateArray
+            let blocked = gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            let pipelined = gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            eval(blocked.0, blocked.1, pipelined.0, pipelined.1)
+            #expect(pipelined.0.shape == blocked.0.shape)
+            let dy = abs(pipelined.0.asType(.float32) - blocked.0.asType(.float32)).max()
+                .item(Float.self)
+            let ds = abs(pipelined.1 - blocked.1).max().item(Float.self)
+            #expect(dy <= 2e-2, "y \(dy)")
+            #expect(ds <= 1e-4, "state \(ds)")
+        }
+
         // MARK: - Stacked update
 
         @Test func stackedUpdateReturnsTheStateAfterEveryPosition() throws {
