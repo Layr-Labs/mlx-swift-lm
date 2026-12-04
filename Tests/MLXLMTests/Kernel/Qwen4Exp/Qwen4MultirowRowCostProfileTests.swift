@@ -194,6 +194,81 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
         report("gdn.fused step", layers: layers.count, step)
     }
 
+    /// The dense QMV kernels for several requests' rows at the GDN
+    /// projections' packing (8-bit g64): token-grouped (the multirow
+    /// default), rows adjacent on the grid, rows on z, and the multi-token
+    /// kernel (each weight converted once for every row), chained through 12
+    /// distinct matrices per shape. Also counts rows whose bits differ from
+    /// the token-grouped kernel's.
+    func testQwen4MultirowQMVKernelCosts() throws {
+        try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
+        for (inputs, outputs) in [(2048, 12_352), (4096, 2048), (2048, 8192)] {
+            let banks: [(MLXArray, MLXArray, MLXArray)] = (0 ..< 12).map { layer in
+                let w = withRandomState(MLXRandom.RandomState(seed: UInt64(1_200 + layer))) {
+                    (MLXRandom.normal([outputs, inputs]) * 0.05).asType(.bfloat16)
+                }
+                let (wq, scales, biases) = MLX.quantized(w, groupSize: 64, bits: 8)
+                eval(wq, scales, biases!)
+                return (wq, scales, biases!)
+            }
+            enum Variant: String, CaseIterable { case grouped, adjacent, rowsOnZ, multiToken }
+            var mismatches = 0
+            for variant in Variant.allCases {
+                var costs: [Int: Double] = [:]
+                for rows in rowCounts {
+                    let x0 = input(rows: rows, width: inputs, seed: UInt64(1_300 + rows))
+                    func run(_ x: MLXArray, _ bank: (MLXArray, MLXArray, MLXArray)) -> MLXArray? {
+                        let (w, s, b) = bank
+                        switch variant {
+                        case .grouped:
+                            return Qwen4ExpAffineQMV.tryMatmul(
+                                x: x, weight: w, scales: s, biases: b, bits: 8, groupSize: 64,
+                                environment: [:], multiToken: false, multirowGrouped: true)
+                        case .adjacent:
+                            return Qwen4ExpAffineQMV.tryMatmul(
+                                x: x, weight: w, scales: s, biases: b, bits: 8, groupSize: 64,
+                                environment: [:], multiToken: false, multirowGrouped: false)
+                        case .rowsOnZ:
+                            return Qwen4ExpAffineQMV.tryMatmul(
+                                x: x, weight: w, scales: s, biases: b, bits: 8, groupSize: 64,
+                                environment: ["DARKBLOOM_QWEN4_QMV_INTERLEAVE": "0"],
+                                multiToken: false, multirowGrouped: false)
+                        case .multiToken:
+                            return Qwen4ExpAffineQMV.tryMatmul(
+                                x: x.reshaped(1, rows, inputs), weight: w, scales: s, biases: b,
+                                bits: 8, groupSize: 64, environment: [:], tokenGrouped: false,
+                                multiToken: rows > 1)?.reshaped(rows, 1, outputs)
+                        }
+                    }
+                    if variant == .multiToken, rows > 1,
+                        let mine = run(x0, banks[0]),
+                        let grouped = Qwen4ExpAffineQMV.tryMatmul(
+                            x: x0, weight: banks[0].0, scales: banks[0].1, biases: banks[0].2,
+                            bits: 8, groupSize: 64, environment: [:], multiToken: false,
+                            multirowGrouped: true)
+                    {
+                        eval(mine, grouped)
+                        if !arrayEqual(mine, grouped).item(Bool.self) { mismatches += 1 }
+                    }
+                    costs[rows] = medianMillis {
+                        var x = x0
+                        for bank in banks {
+                            guard let y = run(x, bank) else { return [x] }
+                            // Next input: the first K outputs, or the
+                            // outputs twice when N = K / 2.
+                            x =
+                                outputs >= inputs
+                                ? y[0..., 0..., 0 ..< inputs] : concatenated([y, y], axis: -1)
+                        }
+                        return [x]
+                    }
+                }
+                report("qmv \(inputs)x\(outputs) \(variant.rawValue)", layers: banks.count, costs)
+            }
+            print("qwen4 row cost qmv \(inputs)x\(outputs): multi-token rows differing from grouped: \(mismatches)")
+        }
+    }
+
     func testQwen4MultirowQSAProjectionAndMoELaunchCosts() throws {
         try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
         // QSA q/k/v/indexer fold at its production packing, 12 layers.
