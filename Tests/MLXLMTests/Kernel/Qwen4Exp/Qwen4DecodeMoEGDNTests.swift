@@ -321,6 +321,62 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
       }
     }
 
+    /// The K-split dense QMV against the one-SIMD-group-per-quad QMV, at the
+    /// out-projection geometries (K 4096 8-bit, K 8192 4-bit): through
+    /// `tryMatmul` in BF16, and both kernels directly at T = float32 (scales
+    /// and biases widened exactly) so the raw float chains must match.
+    func testQwen4QMVKSplitMatchesDense() throws {
+        for (inputs, outputs, bits) in [(4_096, 2_048, 8), (8_192, 1_024, 4), (4_096, 256, 8)] {
+            let values = withRandomState(MLXRandom.RandomState(seed: UInt64(4_500 + bits))) {
+                MLXRandom.normal([outputs, inputs]) * 0.05
+            }
+            let (w, scales, biases) = MLX.quantized(values, groupSize: 64, bits: bits, mode: .affine)
+            let s16 = scales.asType(.bfloat16)
+            let b16 = biases!.asType(.bfloat16)
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(4_600 + bits))) {
+                (MLXRandom.normal([1, 1, inputs]) * 2).asType(.bfloat16)
+            }
+            eval(w, s16, b16, x)
+            XCTAssertTrue(
+                Qwen4ExpAffineQMV.$kSplitOverride.withValue(true) {
+                    Qwen4ExpAffineQMV.splitsRows(inputDim: inputs, outputDim: outputs, bits: bits)
+                }, "K=\(inputs) bits=\(bits) not split")
+            let split = try XCTUnwrap(
+                Qwen4ExpAffineQMV.$kSplitOverride.withValue(true) {
+                    Qwen4ExpAffineQMV.tryMatmul(
+                        x: x, weight: w, scales: s16, biases: b16, bits: bits, groupSize: 64)
+                })
+            let dense = try XCTUnwrap(
+                Qwen4ExpAffineQMV.$kSplitOverride.withValue(false) {
+                    Qwen4ExpAffineQMV.tryMatmul(
+                        x: x, weight: w, scales: s16, biases: b16, bits: bits, groupSize: 64)
+                })
+            eval(split, dense)
+            assertBitIdentical(split, dense, "bf16 K=\(inputs) N=\(outputs) bits=\(bits)")
+
+            let x32 = x.asType(.float32)
+            let s32 = s16.asType(.float32)
+            let b32 = b16.asType(.float32)
+            let template: [(String, any KernelTemplateArg)] = [
+                ("T", MLX.DType.float32), ("BITS", bits), ("GS", 64), ("K_SIZE", inputs),
+                ("N_SIZE", outputs),
+                ("PACKS_PER_THREAD",
+                    Qwen4ExpAffineQMV.packsPerThread(inputDim: inputs, outputDim: outputs, bits: bits)),
+            ]
+            let tiles = outputs / 8
+            let denseKernel = try XCTUnwrap(Qwen4ExpAffineQMVKernels.dense)
+            let splitKernel = try XCTUnwrap(Qwen4ExpAffineQMVKernels.split)
+            let d32 = denseKernel(
+                [x32, w, s32, b32], template: template, grid: (32, 2 * tiles, 1),
+                threadGroup: (32, 2, 1), outputShapes: [[1, 1, outputs]], outputDTypes: [.float32])
+            let k32 = splitKernel(
+                [x32, w, s32, b32], template: template, grid: (32, 8 * tiles, 1),
+                threadGroup: (32, 8, 1), outputShapes: [[1, 1, outputs]], outputDTypes: [.float32])
+            eval(d32[0], k32[0])
+            assertBitIdentical(k32[0], d32[0], "f32 chains K=\(inputs) N=\(outputs) bits=\(bits)")
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production

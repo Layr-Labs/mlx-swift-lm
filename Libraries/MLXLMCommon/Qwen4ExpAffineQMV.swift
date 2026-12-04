@@ -309,6 +309,22 @@ public enum Qwen4ExpAffineQMV: Sendable {
             // threadgroups. Each threadgroup's arithmetic is unchanged.
             let tokenMinorKernel =
                 !interleaved && (tokenMinor ?? Self.tokenMinor) ? qmvTokenMinorKernel : nil
+            if !interleaved, tokenMinorKernel == nil || rows == 1,
+                Self.splitsRows(inputDim: inputDim, outputDim: outputDim, bits: bits),
+                let splitKernel = qmvSplitKernel
+            {
+                outputs = splitKernel(
+                    [xCompute, weight, scales, biases],
+                    template: template,
+                    grid: (simdWidth, 4 * simdgroups * nTiles, rows),
+                    threadGroup: (simdWidth, 4 * simdgroups, 1),
+                    outputShapes: [leading + [outputDim]],
+                    outputDTypes: [compute])
+                guard var y = outputs.first else { return nil }
+                y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+                Qwen4ExpAffineQMVInvocation.recordNative()
+                return y
+            }
             outputs = (interleaved ? qmvRowsKernel! : (tokenMinorKernel ?? kernel))(
                 [xCompute, weight, scales, biases],
                 template: template,
@@ -325,6 +341,24 @@ public enum Qwen4ExpAffineQMV: Sendable {
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordNative()
         return y
+    }
+
+    /// `DARKBLOOM_QWEN4_QMV_KSPLIT=0`: long rows keep one SIMD group per quad
+    /// walking the whole row.
+    public static let kSplitEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_KSPLIT"] != "0"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var kSplitOverride: Bool?
+
+    /// Rows long enough that one SIMD group's block chain sets the launch
+    /// (16 or more whole blocks: K = 4096 at 8 bits, 8192 at 4 bits), with
+    /// whole 8-row tiles and staged values within 24 KB.
+    static func splitsRows(inputDim: Int, outputDim: Int, bits: Int) -> Bool {
+        guard kSplitOverride ?? kSplitEnabled, outputDim % blockN == 0 else { return false }
+        let block = packFactor(bits) * packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits) * simdWidth
+        guard inputDim % block == 0 else { return false }
+        let blocks = inputDim / block
+        return blocks >= 16 && blocks % 4 == 0 && 2 * 4 * (blocks - blocks / 4) * 32 * 4 <= 24 * 1024
     }
 
     /// `DARKBLOOM_QWEN4_QMV_INTERLEAVE=0` keeps multirow calls on the row-major
@@ -831,6 +865,90 @@ private let qmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     source: qwen4AffineQMVSource,
     header: qwen4AffineQMVHeader,
     ensureRowContiguous: true)
+
+/// `qmvKernel` for long rows with each 4-row quad's lane chains split across
+/// four SIMD groups (`Qwen4ExpAffineQMV.kSplit`): one 8-row tile per
+/// 256-thread threadgroup.
+private let qmvSplitKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_ks",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVSplitSource,
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
+
+/// Test access to the dense and K-split kernels (same inputs and template).
+enum Qwen4ExpAffineQMVKernels {
+    static var dense: MLXFast.MLXFastKernel? { qmvKernel }
+    static var split: MLXFast.MLXFastKernel? { qmvSplitKernel }
+}
+
+/// `qwen4AffineQMVSource` with the per-lane block chain of each 4-row quad
+/// split: SIMD group (rq, kq) computes blocks [kq·NB/4, (kq+1)·NB/4) of quad
+/// rq. Every block's `qmv_qdot` is the same value wherever it is computed,
+/// so SIMD group kq = 0 adds its own blocks in order and then the others'
+/// staged values in block order: the stock chain `((0 + q0) + q1) + ...`.
+/// Then the same `simd_sum` and rounding. Whole blocks and whole 8-row
+/// tiles only.
+private let qwen4AffineQMVSplitSource = """
+    constexpr int PF = qmv_pack_factor<BITS>();
+    constexpr int BP = qmv_bytes_per_pack<BITS>();
+    constexpr int PPT = PACKS_PER_THREAD;
+    constexpr int VPT = PF * PPT;
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SCALE_STEP = GS / VPT;
+    constexpr int BN = 8;
+    constexpr int NB = K_SIZE / BLOCK;
+    constexpr int NQ = NB / 4;
+    threadgroup float staged[2 * 4 * (NB - NQ) * 32];
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sgi = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    const int rq = int(sgi) / 4;
+    const int kq = int(sgi) % 4;
+    int out_row = int(n_tile) * BN + rq * 4;
+    int in_vec_size_w = K_SIZE * BP / PF;
+    int in_vec_size_g = K_SIZE / GS;
+    const device T* x_row = x + int(b_idx) * K_SIZE;
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float xv[VPT];
+    for (int b = kq * NQ; b < (kq + 1) * NQ; ++b) {
+      const int k = b * BLOCK;
+      const device uint8_t* ws = (const device uint8_t*)w
+          + out_row * in_vec_size_w + int(lane) * PPT * BP + k * BP / PF;
+      auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP + k / GS;
+      auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP + k / GS;
+      const device T* xp = x_row + int(lane) * VPT + k;
+      float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
+      for (int row = 0; row < 4; ++row) {
+        if (kq == 0) {
+          result[row] += qmv_qdot<VPT, BITS>(
+              ws + row * in_vec_size_w, xv,
+              float(sc[row * in_vec_size_g]), float(bs[row * in_vec_size_g]), sum);
+        } else {
+          staged[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)] =
+              qmv_qdot<VPT, BITS>(
+                  ws + row * in_vec_size_w, xv,
+                  float(sc[row * in_vec_size_g]), float(bs[row * in_vec_size_g]), sum);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kq != 0) {
+      return;
+    }
+    for (int row = 0; row < 4; ++row) {
+      for (int b = NQ; b < NB; ++b) {
+        result[row] += staged[((rq * 4 + row) * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+      }
+      int n = out_row + row;
+      float r = simd_sum(result[row]);
+      if (lane == 0) {
+        y[int(b_idx) * N_SIZE + n] = T(r);
+      }
+    }
+    """
 
 /// `qmvKernel` with the token index on the threadgroup x axis (fastest) and
 /// the output tile on y. The source is the token-major source with exactly
