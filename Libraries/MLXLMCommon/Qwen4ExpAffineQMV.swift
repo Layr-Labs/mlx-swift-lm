@@ -493,11 +493,56 @@ public enum Qwen4ExpAffineQMV: Sendable {
         topK: Int,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray)? {
+        guard let front = moeFront(
+            x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
+            indices: indices, routerLogits: nil, topK: topK, environment: environment)
+        else { return nil }
+        return (front.swiglu, front.gateLogit, front.routed)
+    }
+
+    /// `tryMoEFront` with the E256/K8 router's precise softmax and top-8
+    /// recomputed inside the launch from `routerLogits [rows, 256]` (BF16):
+    /// also returns the ids `[rows, 8]` and BF16 scores of
+    /// `Qwen4ExpFusedRouter`'s arithmetic.
+    public static func tryMoEFrontRouted(
+        x: MLXArray,
+        gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        routedGateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        routerLogits: MLXArray,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray, scores: MLXArray)? {
+        guard routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256,
+            routedGateUp.weight.ndim == 3, routedGateUp.weight.dim(0) == 256
+        else { return nil }
+        let rows = routerLogits.size / 256
+        guard let front = moeFront(
+            x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
+            indices: MLXArray.zeros([rows, 8], dtype: .uint32), routerLogits: routerLogits,
+            topK: 8, environment: environment),
+            let ids = front.ids, let scores = front.scores
+        else { return nil }
+        return (front.swiglu, front.gateLogit, front.routed, ids, scores)
+    }
+
+    private static func moeFront(
+        x: MLXArray,
+        gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        routedGateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        indices: MLXArray,
+        routerLogits: MLXArray?,
+        topK: Int,
+        environment: [String: String]
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray?, scores: MLXArray?)? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
         if dead { return nil }
-        guard let kernel = moeFrontKernel else { return nil }
+        guard let kernel = routerLogits == nil ? moeFrontKernel : moeFrontRoutedKernel
+        else { return nil }
         let compute = MLX.DType.bfloat16
         guard x.dtype == compute, x.ndim >= 2,
             gate.weight.shape == up.weight.shape, gate.bits == up.bits,
@@ -547,7 +592,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let outputs = kernel(
             [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
-                routedGateUp.weight, routedGateUp.scales, routedGateUp.biases, indices],
+                routedGateUp.weight, routedGateUp.scales, routedGateUp.biases,
+                routerLogits ?? indices],
             template: [
                 ("T", compute),
                 ("BITS", gate.bits),
@@ -570,11 +616,16 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ],
             grid: (simdWidth, simdgroups * (sharedTiles + 1 + topK * routedTiles), rows),
             threadGroup: (simdWidth, simdgroups, 1),
-            outputShapes: [leading + [sharedN], leading + [logitN], [rows * topK, intermediate]],
-            outputDTypes: [compute, compute, compute])
-        guard outputs.count == 3 else { return nil }
+            outputShapes: [leading + [sharedN], leading + [logitN], [rows * topK, intermediate]]
+                + (routerLogits == nil ? [] : [[rows, topK], [rows, topK]]),
+            outputDTypes: [compute, compute, compute]
+                + (routerLogits == nil ? [] : [.uint32, compute]))
+        guard outputs.count == (routerLogits == nil ? 3 : 5) else { return nil }
         Qwen4ExpAffineQMVInvocation.recordNative()
-        return (outputs[0], outputs[1], outputs[2])
+        return (
+            outputs[0], outputs[1], outputs[2],
+            routerLogits == nil ? nil : outputs[3], routerLogits == nil ? nil : outputs[4]
+        )
     }
 
     public static func tryGather(
@@ -726,12 +777,7 @@ private let qwen4StockQMVHeader = """
     }
     """
 
-private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-    name: "qwen4_moe_front",
-    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-        "w_r", "s_r", "b_r", "idx"],
-    outputNames: ["y", "yl", "yr"],
-    source: """
+private let qwen4MoEFrontSourceTemplate = """
         constexpr int BN = 8;
         uint n_tile = threadgroup_position_in_grid.y;
         uint b_idx = threadgroup_position_in_grid.z;
@@ -779,7 +825,7 @@ private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
           const int k = t / R_TILES;
           const int out_row = (t % R_TILES) * BN + int(sg) * 4;
           const int slot = int(b_idx) * TOPK + k;
-          const uint expert = idx[slot];
+        /*EXPERT*/
           constexpr int PF_R = qmv_pack_factor<BITS_R>();
           constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
           const size_t row_w = size_t(K_SIZE * BP_R / PF_R);
@@ -806,7 +852,141 @@ private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
             }
           }
         }
-        """,
+        """
+
+private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_front",
+    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "idx"],
+    outputNames: ["y", "yl", "yr"],
+    source: qwen4MoEFrontSourceTemplate.replacingOccurrences(
+        of: "/*EXPERT*/", with: "          const uint expert = idx[slot];"),
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
+    ensureRowContiguous: true)
+
+// The E256/K8 router's precise softmax and top-8 (`Qwen4ExpFusedRouter`'s
+// arithmetic: 64 threads, MLX's block_softmax_precise, the row-owned
+// selection order and BF16 scores), recomputed by every routed threadgroup
+// of the front launch for its token row. The first routed threadgroup of a
+// row also writes the row's ids and scores for the tail launch.
+private let qwen4FrontRouteSource = """
+          {
+            const uint lid = sg * 32 + lane;
+            float ld[4];
+            const device T* in = logits + size_t(b_idx) * 256 + lid * 4;
+            for (int i = 0; i < 4; i++) {
+              ld[i] = float(in[i]);
+            }
+            if (sg == 0) {
+              r_local_max[lane] = -metal::numeric_limits<float>::infinity();
+              r_local_normalizer[lane] = 0;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float maxval = -metal::numeric_limits<float>::max();
+            for (int i = 0; i < 4; i++) {
+              maxval = (maxval < ld[i]) ? ld[i] : maxval;
+            }
+            maxval = simd_max(maxval);
+            if (lane == 0) {
+              r_local_max[sg] = maxval;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+              maxval = simd_max(r_local_max[lane]);
+              if (lane == 0) {
+                r_local_max[0] = maxval;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            maxval = r_local_max[0];
+            float normalizer = 0;
+            for (int i = 0; i < 4; i++) {
+              float exp_x = metal::fast::exp(ld[i] - maxval);
+              ld[i] = exp_x;
+              normalizer += exp_x;
+            }
+            normalizer = simd_sum(normalizer);
+            if (lane == 0) {
+              r_local_normalizer[sg] = normalizer;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+              normalizer = simd_sum(r_local_normalizer[lane]);
+              if (lane == 0) {
+                r_local_normalizer[0] = normalizer;
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            normalizer = 1 / r_local_normalizer[0];
+            for (int i = 0; i < 4; i++) {
+              r_probs[lid * 4 + i] = float(bfloat(ld[i] * normalizer));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+              float cand[8];
+              for (int j = 0; j < 8; ++j) {
+                cand[j] = r_probs[j * 32 + int(lane)];
+              }
+              float merged_probabilities[8];
+              int merged_indices[8];
+              for (int rank = 0; rank < 8; ++rank) {
+                float best = -INFINITY;
+                int best_index = -1;
+                for (int j = 0; j < 8; ++j) {
+                  int index = j * 32 + int(lane);
+                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
+                    best = cand[j];
+                    best_index = index;
+                  }
+                }
+                float winner_probability = simd_max(best);
+                float winner_index_value = simd_max(
+                    best == winner_probability ? float(best_index) : -1.0f);
+                int winner_index = int(winner_index_value);
+                merged_probabilities[rank] = winner_probability;
+                merged_indices[rank] = winner_index;
+                if (best_index == winner_index) {
+                  for (int j = 0; j < 8; ++j) {
+                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
+                  }
+                }
+              }
+              if (lane == 0) {
+                bfloat rounded_denominator = bfloat(0.0f);
+                for (int output = 0; output < 8; ++output) {
+                  rounded_denominator = bfloat(
+                      float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
+                }
+                for (int output = 0; output < 8; ++output) {
+                  int source = 8 - 1 - output;
+                  r_ids[output] = uint(merged_indices[source]);
+                  r_scores[output] = bfloat(
+                      merged_probabilities[source] / float(rounded_denominator));
+                }
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          const uint expert = r_ids[k];
+          if (t == 0 && sg == 0 && lane < 8) {
+            ids_out[int(b_idx) * 8 + int(lane)] = r_ids[lane];
+            scores_out[int(b_idx) * 8 + int(lane)] = r_scores[lane];
+          }
+"""
+
+private let moeFrontRoutedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_moe_front_routed",
+    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "logits"],
+    outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
+    source: """
+        threadgroup float r_local_max[32];
+        threadgroup float r_local_normalizer[32];
+        threadgroup float r_probs[256];
+        threadgroup uint r_ids[8];
+        threadgroup bfloat r_scores[8];
+        """ + qwen4MoEFrontSourceTemplate.replacingOccurrences(
+            of: "/*EXPERT*/", with: qwen4FrontRouteSource),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
 

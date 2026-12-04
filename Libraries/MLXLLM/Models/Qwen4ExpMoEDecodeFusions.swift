@@ -71,6 +71,41 @@ enum Qwen4ExpMoEDecodeFolds {
         return (front.swiglu, front.gateLogit, front.routed, banks.down)
     }
 
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_ROUTER=0`: keep the router's softmax/top-8 as
+    /// its own launch ahead of the front.
+    static let routerFoldEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_ROUTER"] != "0"
+    @TaskLocal static var routerFoldOverride: Bool?
+
+    /// The whole one/two-row MoE block after the router GEMV in two launches:
+    /// the front (router softmax/top-8 recomputed per routed threadgroup,
+    /// routed and shared gate/up/SwiGLU, shared gate logit) and the tail.
+    /// Nil where any part is not covered.
+    static func routedBlock(
+        _ x: MLXArray, routerLogits: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        sharedDown: Linear, switchMLP: SwitchGLU, outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, frontEnabled, routedOverride ?? routedEnabled,
+            routerFoldOverride ?? routerFoldEnabled, tailEnabled, combineEnabled,
+            x.ndim >= 2, routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256
+        else { return nil }
+        let rows = x.size / x.dim(-1)
+        guard rows == 1 || rows == 2, routerLogits.size == rows * 256,
+            let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
+            let l = qmvPacking(sharedGate, rows: rows),
+            let shared = qmvPacking(sharedDown, rows: rows),
+            let banks = switchMLP.qwen4DecodeBanks(MLXArray.zeros([rows, 8], dtype: .uint32)),
+            let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                routerLogits: routerLogits.reshaped(rows, 256)),
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: front.swiglu, shared: shared, routedX: front.routed,
+                indices: front.ids, routed: banks.down, scores: front.scores,
+                gate: front.gateLogit, rows: rows, topK: 8)
+        else { return nil }
+        return y.reshaped(outputShape)
+    }
+
     /// `tryMoETail` with routed activations from `moeFront`, or nil.
     static func tail(
         swiglu: MLXArray, sharedDown: Linear, routed: MLXArray,

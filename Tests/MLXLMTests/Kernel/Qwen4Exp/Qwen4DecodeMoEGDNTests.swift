@@ -194,6 +194,43 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The two-launch block (router folded into the front) against the
+    /// four-launch block (router launch, front, tail), with the fused router's
+    /// ids and scores checked directly.
+    func testQwen4MoERouterFoldKeepsBytes() throws {
+        let block = try qwen4A3BMoE(seed: 97)
+        for steps in [1, 2, 1] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(2_500 + steps))) {
+                (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let (reference, folded) = Qwen4ExpCompiledMoE.$enabledOverride.withValue(false) {
+                (
+                    Qwen4ExpMoEDecodeFolds.$routerFoldOverride.withValue(false) { block(x) },
+                    Qwen4ExpMoEDecodeFolds.$routerFoldOverride.withValue(true) { block(x) }
+                )
+            }
+            eval(reference, folded)
+            assertBitIdentical(folded, reference, "S=\(steps)")
+            // The folded launch ran, with the fused router's selection.
+            let logits = block.gate(x)
+            let packed = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.gateProj, rows: steps))
+            let upPacked = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpert.upProj, rows: steps))
+            let logitPacked = try XCTUnwrap(Qwen4ExpMoEDecodeFolds.qmvPacking(block.sharedExpertGate, rows: steps))
+            let banks = try XCTUnwrap(block.switchMLP.qwen4DecodeBanks(MLXArray.zeros([steps, 8], dtype: .uint32)))
+            let front = try XCTUnwrap(
+                Qwen4ExpAffineQMV.tryMoEFrontRouted(
+                    x: x, gate: packed, up: upPacked, gateLogit: logitPacked,
+                    routedGateUp: banks.gateUp, routerLogits: logits.reshaped(steps, 256)))
+            let router = try XCTUnwrap(Qwen4ExpFusedRouter.apply(logits))
+            eval(front.ids, front.scores, router.expertIDs, router.routeScores)
+            XCTAssertEqual(
+                front.ids.asType(.int32).asArray(Int32.self),
+                router.expertIDs.reshaped(steps, 8).asType(.int32).asArray(Int32.self))
+            assertBitIdentical(front.scores, router.routeScores.reshaped(steps, 8), "scores S=\(steps)")
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production

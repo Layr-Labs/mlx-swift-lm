@@ -1948,6 +1948,20 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 exactTargetVerify || qwen4RoutesTimewise(x)
                 ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
         }
+        // Qwen4 decode, one or two rows: after the router GEMV, the whole
+        // block in two launches (router softmax/top-8 folded into the front).
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
+            Qwen4ExpFusedRouter.isEnabled, x.ndim == 3, x.dim(0) * x.dim(1) <= 2,
+            let block = Qwen4ExpMoEDecodeFolds.routedBlock(
+                x, routerLogits: gates, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate, sharedDown: sharedExpert.downProj,
+                switchMLP: switchMLP, outputShape: x.shape)
+        {
+            return block
+        }
+
         let inds: MLXArray
         let scores: MLXArray
         if useQwen4AffineQMM, numExperts == 256, topK == 8, normTopkProb,
