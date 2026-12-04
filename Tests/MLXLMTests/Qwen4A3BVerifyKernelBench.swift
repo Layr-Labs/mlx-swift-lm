@@ -121,6 +121,56 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
         report("gdn_stacked", values)
     }
 
+    /// One hyper-connection mixer call (pending injection + norm + low-rank
+    /// down/inject + up-mix), as each layer runs it twice, in each grid order.
+    func testHyperConnectionMixer() throws {
+        try skipUnlessEnabled()
+        var config = Qwen4ExpTextConfiguration()
+        config.hiddenSize = 2048
+        config.hcCount = 4
+        config.hcLowrank = 256
+        let width = 4 * 2048
+        func bank(_ rows: Int, _ inputs: Int, _ seed: UInt64) -> QuantizedLinear {
+            let packed = Support.packed([rows, inputs], bits: 8, groupSize: 64, seed: seed)
+            return QuantizedLinear(
+                weight: packed.weight, scales: packed.scales, biases: packed.biases,
+                groupSize: 64, bits: 8)
+        }
+        let mixer = Qwen4ExpGatedResidual(config)
+        mixer.update(
+            modules: ModuleChildren.unflattened([
+                ("input_mix_weight_down", bank(256, width, 7500)),
+                ("input_mix_weight_up", bank(width, 256, 7501)),
+                ("block_inject_weight", bank(4, width, 7502)),
+            ]))
+        mixer.update(
+            parameters: ModuleParameters.unflattened([
+                ("hc_norm.weight",
+                 (MLXRandom.normal([width], key: MLXRandom.key(7503)) * 0.1).asType(.bfloat16))
+            ]))
+        eval(mixer)
+        for grouped in [false, true] {
+            var values: [(Int, Double)] = []
+            for tokens in 1 ... 7 {
+                let hyper = Support.input([1, tokens, width], seed: UInt64(7510 + tokens)) * 0.1
+                let branch = Support.input([1, tokens, 2048], seed: UInt64(7520 + tokens)) * 0.1
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: UInt64(7530 + tokens))) * 2)
+                    .asType(.bfloat16)
+                eval(hyper, branch, injection)
+                let plan = try XCTUnwrap(mixer.fusedPlan(hyper))
+                let inject = try XCTUnwrap(mixer.blockInjectWeight)
+                let ms = chain(hyper) { h in
+                    Qwen4ExpHCFused.apply(
+                        plan, hyper: h, pending: (branch, injection), norm: mixer.hcNorm,
+                        down: mixer.inputMixWeightDown, injection: inject,
+                        tokenGrouped: grouped)!.0
+                }
+                values.append((tokens, ms / Double(Self.iterations)))
+            }
+            report("hc_mixer \(grouped ? "grouped" : "per-token")", values)
+        }
+    }
+
     func testMoEBlock() throws {
         try skipUnlessEnabled()
         let object: [String: Any] = [
