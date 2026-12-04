@@ -188,6 +188,48 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 17).threads, 128)
     }
 
+    /// The opt-in tensor-unit indexer scores (prefill query tiles): off by
+    /// default; within fp32 rounding of the JIT kernel, with the same masked
+    /// blocks, and the same top-512 selection on a random problem.
+    func testNaxIndexerScoresAreWithinRoundingOfTheJITKernel() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        XCTAssertFalse(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+        let queries = (MLXRandom.normal([1, 100, 4, 128], key: MLXRandom.key(71)) * 0.3)
+            .asType(.bfloat16)
+        let pooled = (MLXRandom.normal([1, 1003, 128], key: MLXRandom.key(72)) * 0.3)
+            .asType(.bfloat16)
+        eval(queries, pooled)
+        let offset = 3900
+        let jit = try XCTUnwrap(
+            Qwen4ExpNativeIndexer.scores(
+                queries: queries, pooledKeys: pooled, maskQOffset: offset))
+        eval(jit)
+        try Qwen4ExpKernelSupport.withEnvironment([Qwen4ExpQSAIndexerNax.envFlag: "1"]) {
+            guard Qwen4ExpHCPrefillNax.available else { return }
+            let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
+            let nax = try XCTUnwrap(
+                Qwen4ExpNativeIndexer.scores(
+                    queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            eval(nax)
+            XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
+            XCTAssertEqual(nax.shape, jit.shape)
+            let sentinel = -Float.greatestFiniteMagnitude
+            let masked = jit .== MLXArray(sentinel)
+            XCTAssertTrue(((nax .== MLXArray(sentinel)) .== masked).all().item(Bool.self))
+            let difference = MLX.where(masked, MLXArray(Float(0)), abs(nax - jit)).max()
+                .item(Float.self)
+            XCTAssertLessThanOrEqual(difference, 1e-4)
+            let jitTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(jit))
+            let naxTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(nax))
+            eval(jitTop, naxTop)
+            let agreement = (sorted(jitTop, axis: -1) .== sorted(naxTop, axis: -1)).asType(
+                .float32
+            ).mean().item(Float.self)
+            XCTAssertGreaterThanOrEqual(agreement, 0.99)
+        }
+    }
+
     func testNativeIndexerGeometryIsFusionContract() {
         XCTAssertTrue(
             Qwen4ExpNativeIndexer.matchesScoreGeometry(queryHeads: 4, headDim: 128))
