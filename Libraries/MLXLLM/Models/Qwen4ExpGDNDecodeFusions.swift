@@ -416,6 +416,31 @@ enum Qwen4ExpGDNFusedStep {
             threadgroup float tg_g[S];
             threadgroup float tg_beta[S];
 
+            // SIMD group s < S's gated-norm inputs (z gate and norm weight),
+            // loaded up front.
+            T z_pre[N_READS];
+            T w_pre[N_READS];
+            if (sg < uint(S)) {
+              for (int i = 0; i < N_READS; i++) {
+                const uint e = lane * N_READS + uint(i);
+                z_pre[i] = zg[bb * zg_strides[0] + sg * zg_strides[1] + hv * zg_strides[2]
+                    + e * zg_strides[3]];
+                w_pre[i] = nw[e * nw_strides[0]];
+              }
+            }
+            // This SIMD group's four value rows of the FP32 state, loaded before
+            // the conv prework so their latency overlaps it.
+            float state_rows[4][n_per_t];
+            for (int r = 0; r < 4; ++r) {
+              const uint dv_row = sg + 32 * uint(r);
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * lane + i;
+                state_rows[r][i] = static_cast<float>(state_in[
+                    bb * state_in_strides[0] + hv * state_in_strides[1]
+                    + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]);
+              }
+            }
+
             if (sg < 3) {
               const bool is_q = sg == 0;
               const bool is_k = sg == 1;
@@ -500,10 +525,7 @@ enum Qwen4ExpGDNFusedStep {
                 const uint dv_idx = sg + 32 * uint(r);
                 float state[n_per_t];
                 for (int i = 0; i < n_per_t; ++i) {
-                  auto s_idx = n_per_t * dk_idx + i;
-                  state[i] = static_cast<float>(state_in[
-                      bb * state_in_strides[0] + hv * state_in_strides[1]
-                      + dv_idx * state_in_strides[2] + s_idx * state_in_strides[3]]);
+                  state[i] = state_rows[r][i];
                 }
                 for (int s = 0; s < S; ++s) {
                   const float g_v = tg_g[s];
@@ -562,9 +584,8 @@ enum Qwen4ExpGDNFusedStep {
               acc = simd_sum(lane == 0 ? acc : 0.0f);
               const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
               for (int i = 0; i < N_READS; i++) {
-                const T normed = nw[(base + i) * nw_strides[0]] * static_cast<T>(thread_x[i] * inv_mean);
-                const T zv = zg[bb * zg_strides[0] + s * zg_strides[1] + hv * zg_strides[2]
-                    + (base + i) * zg_strides[3]];
+                const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+                const T zv = z_pre[i];
                 const float g = Qwen4StepSigmoid()(static_cast<float>(zv));
                 y[((size_t(bb) * S + s) * HV + hv) * D + base + i] =
                     static_cast<T>(g * static_cast<float>(normed));
