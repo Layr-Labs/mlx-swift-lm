@@ -53,6 +53,16 @@ public struct Qwen4ExpProcessor: UserInputProcessor {
         self.tokenizer = tokenizer
     }
 
+    /// The language-model tokens one still image of `height` x `width` px
+    /// renders between its vision delimiters, with the checkpoint's bounds or
+    /// `processing.minPixels` / `maxPixels`: what a caller's memory estimate
+    /// should charge for it instead of a flat allotment.
+    public func imageVisualTokens(
+        height: Int, width: Int, processing: UserInput.Processing? = nil
+    ) throws -> Int {
+        try imageProcessor.imageVisualTokens(height: height, width: width, processing: processing)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         guard !input.videos.isEmpty else { return try await imageProcessor.prepare(input: input) }
         guard let videoConfig else {
