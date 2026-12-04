@@ -62,7 +62,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private var selectedGatherPlanVersion = -1
     private var selectedGatherPlan: PagedSelectedGather.Plan?
 
-    public private(set) var absoluteOffset: Int = 0
+    public private(set) var absoluteOffset: Int = 0 {
+        didSet { mutationGeneration &+= 1 }
+    }
+    /// Advances on every change of `absoluteOffset` (each write, rollback,
+    /// fast-forward or restore), so a copy of the row's history taken at one
+    /// generation (`PagedLayerCache`'s prefill mirror) is known current only
+    /// while the generation is unchanged.
+    public private(set) var mutationGeneration: UInt64 = 0
     /// Qwen4 QSA indexer sidecar. Same lifecycle as `CBv2FullSequenceKV`.
     public var qwen4IndexKeys: MLXArray?
     public var qwen4IndexTokenCount: Int?

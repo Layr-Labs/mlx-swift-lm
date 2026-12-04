@@ -100,6 +100,80 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         )
     }
 
+    /// A mirrored window, a rollback, page-only writes that refill the row
+    /// to the mirror's length, then another window: the window attends the
+    /// refilled rows' K/V (the mirror is rebuilt), not the rolled-back ones.
+    /// Verification widths never arm the mirror.
+    func testMirrorIsRebuiltAfterRollbackAndPageOnlyWrites() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let model = model()
+        let backend = try PagedKVBackend(
+            layerKinds: model.cbv2LayerKinds,
+            config: .init(
+                capacityBytes: 8 << 20, maxPrefillChunk: 32, nominalMaxSequenceLength: 96,
+                segmentSizeBytes: 32768, layerDTypes: [.bfloat16, .bfloat16]))
+        let rows = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 96)
+        let caches = backend.makeLayerCaches()
+        for (cache, row) in zip(caches, rows) { cache.setRows([try XCTUnwrap(row)]) }
+        defer {
+            Stream.gpu.synchronize()
+            for cache in caches { cache.setRows([]) }
+            backend.release(rows)
+        }
+        let cache = caches[0]
+        let row = try XCTUnwrap(cache.rows.first as? PagedSequenceKV)
+        func kv(_ tokens: Int, _ seed: UInt64) -> (MLXArray, MLXArray) {
+            let k = MLXRandom.normal([1, 1, tokens, 64], key: MLXRandom.key(seed))
+                .asType(.bfloat16)
+            let v = MLXRandom.normal([1, 1, tokens, 64], key: MLXRandom.key(seed + 1))
+                .asType(.bfloat16)
+            eval(k, v)
+            return (k, v)
+        }
+        let prompt = kv(20, 1)
+        let rejected = kv(5, 3)
+        let refill = kv(3, 5)
+        let window = kv(5, 7)
+
+        // Prompt chunk: the mirror arms for prompt widths only.
+        Qwen4ExpPrefillMirror.arm(cache, keys: prompt.0, environment: [:])
+        XCTAssertTrue(cache.prefillMirrorAllowed)
+        Qwen4ExpPrefillMirror.arm(cache, keys: rejected.0, environment: [:])
+        XCTAssertFalse(cache.prefillMirrorAllowed)
+        Qwen4ExpPrefillMirror.arm(
+            cache, keys: rejected.0, environment: [Qwen4ExpPrefillMirror.envFlag: "1"])
+        XCTAssertFalse(cache.prefillMirrorAllowed)
+
+        // Force the mirror on for every window to exercise the cache's own
+        // reuse rule.
+        cache.prefillMirrorAllowed = true
+        _ = cache.updateKVAndAdvanceOffsets(keys: prompt.0, values: prompt.1)
+        _ = cache.updateKVAndAdvanceOffsets(keys: rejected.0, values: rejected.1)
+        XCTAssertEqual(cache.prefillMirrorChunks, 2)
+        row.rollback(3)
+        for t in 0 ..< 3 {
+            _ = cache.updateKVAndAdvanceOffsets(
+                keys: refill.0[0..., 0..., t ..< t + 1], values: refill.1[0..., 0..., t ..< t + 1])
+        }
+        XCTAssertEqual(row.absoluteOffset, 25)
+        let gathersBefore = cache.prefillHistoryGathers
+        let views = cache.updateKVAndAdvanceOffsets(keys: window.0, values: window.1)
+        XCTAssertEqual(cache.prefillHistoryGathers, gathersBefore + 1, "mirror rebuilt")
+        let expectedKeys = concatenated(
+            [prompt.0, rejected.0[0..., 0..., 0 ..< 2], refill.0, window.0], axis: 2)
+        let expectedValues = concatenated(
+            [prompt.1, rejected.1[0..., 0..., 0 ..< 2], refill.1, window.1], axis: 2)
+        eval(views[0].keys, views[0].values, expectedKeys, expectedValues)
+        XCTAssertEqual(
+            Qwen4ExpKernelSupport.bitPatterns(views[0].keys),
+            Qwen4ExpKernelSupport.bitPatterns(expectedKeys))
+        XCTAssertEqual(
+            Qwen4ExpKernelSupport.bitPatterns(views[0].values),
+            Qwen4ExpKernelSupport.bitPatterns(expectedValues))
+    }
+
     func testQSAPrefillReadsTheMirrorWithTheSameBits() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")

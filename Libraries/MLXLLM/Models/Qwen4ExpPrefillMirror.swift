@@ -12,7 +12,9 @@
 // not charge, dropped when the row leaves its prompt, so it is armed only
 // while one layer's mirror (K and V for the row's maximum length) fits
 // 1/80 of physical memory (the 10 QSA layers: 1/8).
-// DARKBLOOM_QWEN4_PREFILL_MIRROR=1 arms it regardless, =0 never.
+// Prompt chunks only (more than 16 rows): decode and verification windows
+// read the pages. DARKBLOOM_QWEN4_PREFILL_MIRROR=1 arms it for prompt chunks
+// regardless of the memory budget, =0 never.
 
 import Foundation
 import MLX
@@ -21,6 +23,10 @@ import MLXLMCommon
 enum Qwen4ExpPrefillMirror {
     static let envFlag = "DARKBLOOM_QWEN4_PREFILL_MIRROR"
     static let budgetDivisor: UInt64 = 80
+    /// Windows of at most this many rows (decode and MTP verification) read
+    /// the pages as before the mirror: they interleave with the compact
+    /// paths' page-only writes and rollbacks.
+    static let maximumVerifyRows = 16
 
     /// Arms or disarms `cache`'s mirror for its current row before a prefill
     /// chunk's K/V write.
@@ -38,13 +44,13 @@ enum Qwen4ExpPrefillMirror {
         _ paged: PagedLayerCache, keys: MLXArray, environment: [String: String],
         physicalMemory: UInt64
     ) -> Bool {
+        guard keys.ndim == 4, keys.dim(2) > maximumVerifyRows else { return false }
         switch environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased() {
         case "1", "true", "on", "yes": return true
         case "0", "false", "off", "no": return false
         default: break
         }
-        guard paged.rows.count == 1, let row = paged.rows.first as? PagedSequenceKV,
-            keys.ndim == 4
+        guard paged.rows.count == 1, let row = paged.rows.first as? PagedSequenceKV
         else { return false }
         let bytes =
             UInt64(2) * UInt64(keys.dim(1)) * UInt64(max(row.maxLength, 0))

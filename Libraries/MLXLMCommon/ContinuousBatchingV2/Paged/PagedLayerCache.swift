@@ -230,6 +230,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         var values: MLXArray
         /// Tokens held, starting at absolute position `start`.
         var count: Int
+        /// The row's `mutationGeneration` after the mirror's last write. Any
+        /// other write or rollback of the row since then advances the row's
+        /// generation, and the mirror is rebuilt rather than reused.
+        var generation: UInt64 = 0
         init(serial: UInt64, start: Int, keys: MLXArray, values: MLXArray, count: Int) {
             self.serial = serial
             self.start = start
@@ -1679,7 +1683,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             return nil
         }
         var mirror = prefillMirrors[row.serial]
-        if let existing = mirror, existing.start != start || existing.count != queryStart - start {
+        // Reuse only a mirror no other write or rollback has touched since its
+        // own write: a rolled-back row refilled to the same length through a
+        // path that writes the pages alone (decode, compact verification)
+        // would otherwise serve the rolled-back rows' K/V.
+        if let existing = mirror,
+            existing.start != start || existing.count != queryStart - start
+                || existing.generation != row.mutationGeneration
+        {
             mirror = nil
         }
         if mirror == nil {
@@ -1702,6 +1713,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         }
         guard let mirror else { return nil }
         row.write(keys: rowKeys, values: rowValues)
+        mirror.generation = row.mutationGeneration
         let lo = queryStart - start
         let hi = end - start
         mirror.keys[0..., 0..., lo ..< hi, 0...] = chunkKeys
