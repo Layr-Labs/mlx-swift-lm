@@ -901,6 +901,11 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     }
 
     private func multirowMoEFoldsKeepEachRowsOneRowBytes() throws {
+        // From four token rows the router runs as its own launch and the
+        // front takes the selected ids (the rows below compare that path).
+        XCTAssertTrue(Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(multirow: true, tokenRows: 5))
+        XCTAssertFalse(Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(multirow: true, tokenRows: 3))
+        XCTAssertFalse(Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(multirow: false, tokenRows: 5))
         let block = try qwen4A3BMoE(seed: 101)
         for rows in [5, 8] {
             let x = withRandomState(MLXRandom.RandomState(seed: UInt64(3_100 + rows))) {

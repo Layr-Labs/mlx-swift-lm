@@ -50,6 +50,22 @@ enum Qwen4ExpMoEDecodeFolds {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// From this many token rows a multirow call routes in its own launch
+    /// (`Qwen4ExpFusedRouter`) and runs the front with the selected ids,
+    /// instead of every routed threadgroup recomputing its row's softmax and
+    /// top-8 (the same ids and scores either way). Rows of one expert tile
+    /// then stay one launch. `DARKBLOOM_QWEN4_MULTIROW_MOE_ROUTER_LAUNCH=0`
+    /// keeps the router folded into the front at every row count.
+    static let routerLaunchRows = 4
+    static let multirowRouterLaunch: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_MOE_ROUTER_LAUNCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    static func routesInOwnLaunch(multirow: Bool, tokenRows: Int) -> Bool {
+        multirow && multirowFolds && multirowRouterLaunch && tokenRows >= routerLaunchRows
+    }
+
     /// Rows the folds serve for this call: `multirowRows` for exact multirow
     /// decode rows, `maxRows` otherwise.
     static func rowLimit(multirow: Bool) -> Int {
@@ -152,17 +168,19 @@ enum Qwen4ExpMoEDecodeFolds {
     static func tail(
         swiglu: MLXArray, sharedDown: Linear, routed: MLXArray,
         down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int]
+        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int],
+        multirow: Bool = false
     ) -> MLXArray? {
         guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
             flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
         else { return nil }
         let rows = flatIndices.dim(0)
-        guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
+        let limit = rowLimit(multirow: multirow)
+        guard (1 ... limit).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed,
                 indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
-                rows: rows, topK: 8)
+                rows: rows, topK: 8, maxRows: limit)
         else { return nil }
         return y.reshaped(outputShape)
     }
