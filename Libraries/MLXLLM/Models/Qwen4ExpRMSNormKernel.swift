@@ -44,7 +44,7 @@ enum Qwen4ExpRMSNormKernel {
         let rows = x.size / dimensions
         guard rows >= 1, rows <= maxRows else { return nil }
         let outputs = kernel(
-            [x, weight, MLXArray(eps)],
+            [x, weight, MLXArray([eps])],
             template: [("T", x.dtype), ("D", dimensions)],
             grid: (32, 1, rows), threadGroup: (32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
@@ -144,7 +144,7 @@ enum Qwen4ExpIndexQueryKernel {
             batch * length * heads <= Qwen4ExpRMSNormKernel.maxRows
         else { return nil }
         let outputs = kernel(
-            [projected, weight, MLXArray(eps), positions, invFreq],
+            [projected, weight, MLXArray([eps]), positions, invFreq],
             template: [("T", projected.dtype), ("D", dimensions), ("H", heads),
                 ("L", length), ("ROT", rotaryDim)],
             grid: (32, 1, batch * length * heads), threadGroup: (32, 1, 1),
@@ -239,8 +239,8 @@ enum Qwen4ExpIndexQueryKernel {
 /// `ROT` values of every head. The rope keeps `rope_single` / `rope`'s
 /// arithmetic: `inv_freq = exp2(-(i / (ROT / 2)) * log2(base))`, angle
 /// `float(offset + l) * inv_freq`, `fast::cos` / `fast::sin`, and
-/// `x1 * cos - x2 * sin`, `x1 * sin + x2 * cos` in FP32 (with the stock
-/// library's multiply-add contraction), each cast once. Values past `ROT`
+/// `x1 * cos - x2 * sin`, `x1 * sin + x2 * cos` in FP32 written as the stock
+/// source writes them, each cast once. Values past `ROT`
 /// pass through as the stock copy does. Two norms (one launch each), two
 /// copies, two ropes and the offset snapshot become one launch. Writes the
 /// `[B, H, L, D]` layouts the attention reads. Diagnostic only:
@@ -251,8 +251,9 @@ enum Qwen4ExpQSAQKKernel {
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
-    /// Tests only: 1 forms the rotation with `fma` (the stock library's
-    /// contraction), 0 with separate products.
+    /// Tests only: the rotation as the stock source writes it (2, the
+    /// default: the compiler contracts it as it does the library), with
+    /// explicit `fma` (1) or with contraction off (0).
     @TaskLocal static var contractOverride: Int?
 
     /// `q [B, L, HQ, D]`, `k [B, L, HK, D]` (projection views), `offsets
@@ -280,9 +281,9 @@ enum Qwen4ExpQSAQKKernel {
             batch * length * (queryHeads + keyHeads) <= Qwen4ExpRMSNormKernel.maxRows
         else { return nil }
         let outputs = kernel(
-            [q, k, qWeight, kWeight, MLXArray(eps), offsets, MLXArray(log2(base))],
+            [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
             template: [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
-                ("L", length), ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 1)],
+                ("L", length), ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2)],
             grid: (32, 1, batch * length * (queryHeads + keyHeads)), threadGroup: (32, 1, 1),
             outputShapes: [
                 [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],
@@ -351,38 +352,36 @@ enum Qwen4ExpQSAQKKernel {
             device T* out = (is_q ? yq : yk) + size_t(orow) * D;
             const int offset = int(offs[(offs_shape[0] == 1 ? 0 : b) * offs_strides[0]]);
             const float pos_l = static_cast<float>(int(l) + offset);
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              for (int blk = 0; blk < BLOCKS; ++blk) {
-                for (int i = 0; i < N_READS; ++i) {
-                  const int d = blk * 32 * N_READS + int(lane) * N_READS + i;
-                  if (d >= ROT) {
-                    out[d] = normed[d];
-                  } else if (d < HALF) {
-                    const float dd = static_cast<float>(d) / static_cast<float>(HALF);
-                    const float inv_freq = metal::precise::exp2(-dd * log_base[0]);
-                    const float theta = pos_l * inv_freq;
-                    const float costheta = metal::fast::cos(theta);
-                    const float sintheta = metal::fast::sin(theta);
-                    const float x1 = static_cast<float>(normed[d]);
-                    const float x2 = static_cast<float>(normed[d + HALF]);
-                    float rx1;
-                    float rx2;
-                    if (CONTRACT) {
-                      rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
-                      rx2 = metal::fma(x1, sintheta, x2 * costheta);
-                    } else {
-                      const float a1 = x1 * costheta;
-                      const float b1 = x2 * sintheta;
-                      rx1 = a1 - b1;
-                      const float a2 = x1 * sintheta;
-                      const float b2 = x2 * costheta;
-                      rx2 = a2 + b2;
-                    }
-                    out[d] = static_cast<T>(rx1);
-                    out[d + HALF] = static_cast<T>(rx2);
+            for (int blk = 0; blk < BLOCKS; ++blk) {
+              for (int i = 0; i < N_READS; ++i) {
+                const int d = blk * 32 * N_READS + int(lane) * N_READS + i;
+                if (d >= ROT) {
+                  out[d] = normed[d];
+                } else if (d < HALF) {
+                  // rope_single_impl / rope_impl, verbatim.
+                  float dd = static_cast<float>(d) / static_cast<float>(HALF);
+                  float inv_freq = metal::precise::exp2(-dd * log_base[0]);
+                  float L_ = 1.0f * pos_l;
+                  float theta = L_ * inv_freq;
+                  float costheta = metal::fast::cos(theta);
+                  float sintheta = metal::fast::sin(theta);
+                  float x1 = static_cast<float>(normed[d]);
+                  float x2 = static_cast<float>(normed[d + HALF]);
+                  float rx1;
+                  float rx2;
+                  if (CONTRACT == 1) {
+                    rx1 = metal::fma(x1, costheta, -(x2 * sintheta));
+                    rx2 = metal::fma(x1, sintheta, x2 * costheta);
+                  } else if (CONTRACT == 0) {
+                    #pragma clang fp contract(off)
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
+                  } else {
+                    rx1 = x1 * costheta - x2 * sintheta;
+                    rx2 = x1 * sintheta + x2 * costheta;
                   }
+                  out[d] = static_cast<T>(rx1);
+                  out[d + HALF] = static_cast<T>(rx2);
                 }
               }
             }

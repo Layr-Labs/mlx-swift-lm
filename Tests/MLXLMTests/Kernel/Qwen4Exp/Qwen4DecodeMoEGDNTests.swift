@@ -933,7 +933,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 attention.kNorm.expression(k).transposed(0, 2, 1, 3), offset: offsetArray + 0)
             eval(referenceQ, referenceK)
             let label = "B=\(rows) T=\(columns) offsets=\(offsets)"
-            for contract in [1, 0] {
+            for contract in [2, 1, 0] {
                 let fused = try XCTUnwrap(
                     Qwen4ExpQSAQKKernel.$enabledOverride.withValue(true) {
                         Qwen4ExpQSAQKKernel.$contractOverride.withValue(contract) {
@@ -945,14 +945,14 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                         }
                     })
                 eval(fused.queries, fused.keys)
-                if contract == 1 {
+                if contract == 2 {
                     assertBitIdentical(fused.queries, referenceQ, "queries " + label)
                     assertBitIdentical(fused.keys, referenceK, "keys " + label)
                 } else {
-                    // Diagnostic: whether separate products also match.
+                    // Diagnostic: whether explicit fma (1) / no contraction (0) match.
                     let same = fused.queries.asType(.float32).asArray(Float.self).map(\.bitPattern)
                         == referenceQ.asType(.float32).asArray(Float.self).map(\.bitPattern)
-                    print("qwen4-qsa-qk uncontracted rope matches stock: \(same) \(label)")
+                    print("qwen4-qsa-qk rope variant \(contract) matches stock: \(same) \(label)")
                 }
             }
         }
