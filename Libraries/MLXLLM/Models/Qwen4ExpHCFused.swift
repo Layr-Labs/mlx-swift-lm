@@ -520,6 +520,12 @@ private let upmixSource = """
     }
 
     const int column = int(tg) * 2 + int(sg);
+    // The stream values the mix reads at the end, loaded before the
+    // projection so their latency overlaps it.
+    T stream_pre[4];
+    for (int s = 0; s < 4; ++s) {
+        stream_pre[s] = normed[size_t(tok) * ROWS_OUT + column + s * H];
+    }
     const int in_vec_size_w = K_SIZE * BP / PF;
     const int in_vec_size_g = K_SIZE / GS;
     const device uint8_t* ws[4];
@@ -567,12 +573,11 @@ private let upmixSource = """
         up[s] = T(simd_sum(result[s]));
     }
     if (lane == 0) {
-        const device T* streams = normed + size_t(tok) * ROWS_OUT;
         T zero = T(0);
         T total = zero;
         for (int s = 0; s < 4; ++s) {
             T gate = hcu_sigmoid(up[s]);
-            T product = gate * streams[column + s * H];
+            T product = gate * stream_pre[s];
             T lifted = product + zero;
             total = s == 0 ? lifted : lifted + total;
         }
