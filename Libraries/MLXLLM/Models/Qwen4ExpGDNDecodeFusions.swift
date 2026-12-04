@@ -441,14 +441,20 @@ enum Qwen4ExpGDNFusedStep {
               }
             }
 
-            if (sg < 3) {
-              const bool is_q = sg == 0;
-              const bool is_k = sg == 1;
+            // The prework of every (position, q/k/v) pair is its own task, one
+            // SIMD group each (a position's q, k and v in SIMD groups 3s,
+            // 3s + 1, 3s + 2), so a verify window's positions run in parallel;
+            // SIMD group 31 computes the gates.
+            for (uint task = sg; task < 3 * uint(S); task += 32) {
+              const int s = int(task / 3);
+              const uint which = task % 3;
+              const bool is_q = which == 0;
+              const bool is_k = which == 1;
               const uint channel_base = is_q ? hk * uint(D)
                   : (is_k ? uint(HK) * uint(D) + hk * uint(D)
                           : 2 * uint(HK) * uint(D) + hv * uint(D));
               const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-              for (int s = 0; s < S; ++s) {
+              {
                 T x[N_READS];
                 for (int i = 0; i < N_READS; i++) {
                   const uint c = channel_base + lane * N_READS + uint(i);
@@ -504,7 +510,8 @@ enum Qwen4ExpGDNFusedStep {
                   }
                 }
               }
-            } else if (sg == 3 && lane < uint(S)) {
+            }
+            if (sg == 31 && lane < uint(S)) {
               // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
               const uint s = lane;
               const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
