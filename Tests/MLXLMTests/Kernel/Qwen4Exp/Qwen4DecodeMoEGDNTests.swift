@@ -1026,6 +1026,28 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The paired routed front (two gate and two up rows a SIMD group,
+    /// sharing x loads) against the split front: the same block bits at one
+    /// row, the router fold (2, 3 rows), the router launch (5, 8 rows) and a
+    /// 4x3 cohort window.
+    func testQwen4PairedMoEFrontKeepsBytes() throws {
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            let block = try qwen4A3BMoE(seed: 131)
+            for (rows, columns) in [(1, 1), (2, 1), (3, 1), (5, 1), (8, 1), (4, 3)] {
+                let x = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_100 + rows * 10 + columns))
+                ) {
+                    (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+                }
+                eval(x)
+                let paired = Qwen4ExpAffineQMV.$frontPairedOverride.withValue(true) { block(x) }
+                let split = Qwen4ExpAffineQMV.$frontPairedOverride.withValue(false) { block(x) }
+                eval(paired, split)
+                assertBitIdentical(paired, split, "paired vs split \(rows)x\(columns)")
+            }
+        }
+    }
+
     /// Multirow fronts whose ids were routed in their own launch dispatch
     /// each routed tile's assignments in expert order: the same bits as the
     /// rows' slot order and as tiles on y, with rows that share every expert

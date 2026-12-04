@@ -599,6 +599,15 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// Tests only (nil: the environment's choice).
     @TaskLocal public static var frontSplitOverride: Bool?
 
+    /// `DARKBLOOM_QWEN4_MOE_FRONT_PAIRED=1` (split fronts only): each routed
+    /// SIMD group runs two gate rows and their two up rows sharing the x
+    /// loads (oMLX's routed gate+up layout) instead of four gate or four up
+    /// rows meeting in threadgroup memory. Same values. Experimental, off.
+    public static let frontPairedEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FRONT_PAIRED"] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var frontPairedOverride: Bool?
+
     /// `DARKBLOOM_QWEN4_MOE_TAIL_PARALLEL=0`: the tail's experts run one after
     /// another in each SIMD group (the previous kernel).
     public static let tailParallelEnabled =
@@ -850,6 +859,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                     packsPerThread(inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)),
                 ("N_TILES", sharedTiles),
                 ("SPLIT", split),
+                ("PAIRED", split && (frontPairedOverride ?? frontPairedEnabled)),
                 ("BITS_R", rBits),
                 ("GS_R", rGroup),
                 ("I_SIZE", intermediate),
@@ -1388,6 +1398,44 @@ private let qwen4StockQMVHeader = """
         xp += BLOCK;
       }
     }
+
+    // `stock_qmv_fast_rows` over rows out_row, out_row + 1 (results 0, 1)
+    // and UP + out_row, UP + out_row + 1 (results 2, 3) of one bank: an
+    // expert's two gate rows and their two up rows share every x load. Each
+    // row's arithmetic is `stock_qmv_fast_rows`'.
+    template <typename T, int BITS, int GS, int K, int UP>
+    inline void stock_qmv_fast_rows_gate_up(
+        const device T* x_row, const device uint32_t* w, const device T* scales,
+        const device T* biases, int out_row, uint lane, thread float* result) {
+      constexpr int PPT = 2;
+      constexpr int PF = qmv_pack_factor<BITS>();
+      constexpr int BP = qmv_bytes_per_pack<BITS>();
+      constexpr int VPT = PF * PPT;
+      constexpr int BLOCK = VPT * 32;
+      constexpr int SCALE_STEP = GS / VPT;
+      const int in_vec_size_w = K * BP / PF;
+      const int in_vec_size_g = K / GS;
+      const device uint8_t* ws = (const device uint8_t*)w
+          + out_row * in_vec_size_w + int(lane) * PPT * BP;
+      const device T* sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      const device T* bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      const device T* xp = x_row + int(lane) * VPT;
+      float xv[VPT];
+      for (int k = 0; k < K; k += BLOCK) {
+        float sum = stock_load_vector<T, VPT, BITS>(xp, xv);
+        for (int row = 0; row < 4; row++) {
+          const int rr = row < 2 ? row : UP + row - 2;
+          const device uint8_t* wl = ws + rr * in_vec_size_w;
+          float s = sc[rr * in_vec_size_g];
+          float b = bs[rr * in_vec_size_g];
+          result[row] += qmv_qdot<VPT, BITS>(wl, xv, s, b, sum);
+        }
+        ws += BLOCK * BP / PF;
+        sc += BLOCK / GS;
+        bs += BLOCK / GS;
+        xp += BLOCK;
+      }
+    }
     """
 
 private let qwen4MoEFrontSourceTemplate = """
@@ -1476,6 +1524,24 @@ private let qwen4MoEFrontSourceTemplate = """
               (const device uint8_t*)w_r + size_t(expert) * expert_rows * row_w);
           const device T* se = s_r + size_t(expert) * expert_rows * row_g;
           const device T* be = b_r + size_t(expert) * expert_rows * row_g;
+          if (PAIRED) {
+            // Two gate and the two matching up rows a SIMD group, sharing
+            // the x loads; no exchange between SIMD groups.
+            const int pair_row = (t % R_TILES) * 4 + int(sg) * 2;
+            float gu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            stock_qmv_fast_rows_gate_up<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                x_row, we, se, be, pair_row, lane, gu);
+            for (int row = 0; row < 2; ++row) {
+              T g = T(simd_sum(gu[row]));
+              T u = T(simd_sum(gu[2 + row]));
+              if (lane == 0) {
+                const T s = Qwen4SharedSigmoid()(g);
+                const T a = g * s;
+                yr[size_t(slot) * I_SIZE + pair_row + row] = a * u;
+              }
+            }
+            return;
+          }
           float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           if (!SPLIT || sg == 0) {
