@@ -62,6 +62,21 @@ enum Qwen4ExpMoEDecodeFolds {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    /// Multirow calls run the front and tail with rows on grid y and weight
+    /// tiles on z, every row's threadgroup of one tile back to back (the
+    /// shared expert's and a common expert's tiles read once for the rows).
+    /// `DARKBLOOM_QWEN4_MULTIROW_MOE_ROWS_ADJACENT=0` keeps tiles on y.
+    static let multirowRowsAdjacent: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_MOE_ROWS_ADJACENT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var rowsAdjacentOverride: Bool?
+    static func rowsAdjacent(multirow: Bool) -> Bool {
+        multirow && (rowsAdjacentOverride ?? multirowRowsAdjacent)
+    }
+
     static func routesInOwnLaunch(multirow: Bool, tokenRows: Int) -> Bool {
         multirow && multirowFolds && multirowRouterLaunch && tokenRows >= routerLaunchRows
     }
@@ -93,7 +108,7 @@ enum Qwen4ExpMoEDecodeFolds {
     /// (`tryMoEFront`), or nil.
     static func moeFront(
         _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
-        switchMLP: SwitchGLU, flatIndices: MLXArray
+        switchMLP: SwitchGLU, flatIndices: MLXArray, multirow: Bool = false
     ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
         down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int))?
     {
@@ -107,7 +122,8 @@ enum Qwen4ExpMoEDecodeFolds {
             let banks = switchMLP.qwen4DecodeBanks(flatIndices),
             let front = Qwen4ExpAffineQMV.tryMoEFront(
                 x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                indices: flatIndices, topK: flatIndices.dim(1))
+                indices: flatIndices, topK: flatIndices.dim(1),
+                rowsAdjacent: rowsAdjacent(multirow: multirow))
         else { return nil }
         return (front.swiglu, front.gateLogit, front.routed, banks.down)
     }
@@ -141,24 +157,28 @@ enum Qwen4ExpMoEDecodeFolds {
         let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) {
             Qwen4ExpAffineQMV.tryMoEFrontRouted(
                 x: $0, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256))?.routed ?? $0
+                routerLogits: routerLogits.reshaped(rows, 256),
+                rowsAdjacent: rowsAdjacent(multirow: multirow))?.routed ?? $0
         }
         guard
             let front = Qwen4ExpAffineQMV.tryMoEFrontRouted(
                 x: frontInput, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                routerLogits: routerLogits.reshaped(rows, 256))
+                routerLogits: routerLogits.reshaped(rows, 256),
+                rowsAdjacent: rowsAdjacent(multirow: multirow))
         else { return nil }
         let tailInput = Qwen4ExpStageRepeat.chained("moe.tail", front.swiglu) {
             Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: $0, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
-                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit) ?? $0
+                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
+                rowsAdjacent: rowsAdjacent(multirow: multirow)) ?? $0
         }
         guard
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: tailInput, shared: shared, routedX: front.routed,
                 indices: front.ids, routed: banks.down, scores: front.scores,
-                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit)
+                gate: front.gateLogit, rows: rows, topK: 8, maxRows: limit,
+                rowsAdjacent: rowsAdjacent(multirow: multirow))
         else { return nil }
         return y.reshaped(outputShape)
     }
@@ -179,7 +199,8 @@ enum Qwen4ExpMoEDecodeFolds {
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed,
                 indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
-                rows: rows, topK: 8, maxRows: limit)
+                rows: rows, topK: 8, maxRows: limit,
+                rowsAdjacent: rowsAdjacent(multirow: multirow))
         else { return nil }
         return y.reshaped(outputShape)
     }
