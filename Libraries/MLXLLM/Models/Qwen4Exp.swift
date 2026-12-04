@@ -982,11 +982,13 @@ final class Qwen4ExpAttention: Module {
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
+            var bankAttended = false
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
                 positionIds: positionIds, indexProjection: indexProjection)
             {
-                rows = dense
+                rows = dense.rows
+                bankAttended = dense.bankAttended
             } else {
             for row in 0 ..< B {
                 let slice = row ..< row + 1
@@ -999,10 +1001,10 @@ final class Qwen4ExpAttention: Module {
                         indexProjection: indexProjection[slice], batchedRow: true))
             }
             }
-            if scope.finish(length: L) {
+            if bankAttended ? scope.finishAfterBankAttention(length: L) : scope.finish(length: L) {
                 Qwen4ExpBatchedQSAInvocation.record(batch: B)
             }
-            output = concatenated(rows, axis: 0)
+            output = rows.count == 1 ? rows[0] : concatenated(rows, axis: 0)
         }
         return qwen4Linear(oProj, output * sigmoid(gate))
     }
@@ -1019,7 +1021,7 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
         bank: any CBv2AttendingLayerCache, scope: CBv2Qwen4BatchScope,
         positionIds: MLXArray?, indexProjection: MLXArray
-    ) -> [MLXArray]? {
+    ) -> (rows: [MLXArray], bankAttended: Bool)? {
         guard maximumBatchRows == Qwen4ExpMultirow.maximumRows, Qwen4ExpMultirow.denseRows else {
             return nil
         }
@@ -1051,6 +1053,10 @@ final class Qwen4ExpAttention: Module {
         }
         let window = indexerWindow(
             projected: indexProjection, positions: MLXArray(ramps, [B, L]))
+        // A paged bank attends every row in one call (its rows share one K/V
+        // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
+        // views then only carry each row's index side-state.
+        let bankAttends = Qwen4ExpMultirow.bankAttention && bank is PagedLayerCache
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(B)
         for (row, view) in scope.caches.enumerated() {
@@ -1063,6 +1069,14 @@ final class Qwen4ExpAttention: Module {
                 })
             precondition(ready, "Qwen4 batched QSA is missing the row's committed index history")
             Qwen4ExpQSAInvocation.recordDense()
+            if bankAttends {
+                if !view.qwen4HasWriteFault, let layer = view as? PagedLayerCache,
+                    layer.rows.count == 1
+                {
+                    CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+                }
+                continue
+            }
             let output = view.updateAndAttend(
                 queries: rotatedQueries[slice], keys: rotatedKeys[slice], values: values[slice],
                 scale: scale, sinks: nil
@@ -1081,7 +1095,17 @@ final class Qwen4ExpAttention: Module {
             }
             outputs.append(output)
         }
-        return outputs
+        if bankAttends {
+            let attended = bank.updateAndAttend(
+                queries: rotatedQueries, keys: rotatedKeys, values: values, scale: scale,
+                sinks: nil
+            )
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, -1)
+            .asType(x.dtype)
+            return ([attended], true)
+        }
+        return (outputs, false)
     }
 
     /// The original singleton attention arithmetic, after projection. A

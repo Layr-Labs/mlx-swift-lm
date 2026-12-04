@@ -128,6 +128,15 @@ public enum Qwen4ExpMultirow {
     /// Dense rows share their rotary embeddings and index-query math
     /// (`Qwen4ExpAttention.attendRowsDense`); `DARKBLOOM_QWEN4_MULTIROW_DENSE=0`
     /// keeps the per-row path.
+    /// Dense rows of a paged bank attend in one bank call (shared K/V write
+    /// and read passes); `DARKBLOOM_QWEN4_MULTIROW_BANK=0` attends row by row
+    /// through the views.
+    static let bankAttention: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_BANK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     static let denseRows: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
