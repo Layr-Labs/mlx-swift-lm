@@ -1077,14 +1077,8 @@ final class Qwen4ExpAttention: Module {
                     (window.queries[slice], window.rawKeys[slice], window.positions[slice])
                 })
             Qwen4ExpQSAInvocation.recordDense()
-            if bankAttends {
-                if !view.qwen4HasWriteFault, let layer = view as? PagedLayerCache,
-                    layer.rows.count == 1
-                {
-                    CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
-                }
-                continue
-            }
+            // Bank rows are harvested after the bank call below.
+            if bankAttends { continue }
             let output = view.updateAndAttend(
                 queries: rotatedQueries[slice], keys: rotatedKeys[slice], values: values[slice],
                 scale: scale, sinks: nil
@@ -1111,6 +1105,16 @@ final class Qwen4ExpAttention: Module {
             .transposed(0, 2, 1, 3)
             .reshaped(B, L, -1)
             .asType(x.dtype)
+            // Harvest each row's index history only now that the bank call
+            // advanced its KV owner: `harvest` caps the history at the row's
+            // frontier, so before the write it dropped this window and, on
+            // the next step, the whole history (a row then crossing the
+            // budget had nothing to select from).
+            for view in scope.caches where !view.qwen4HasWriteFault {
+                if let layer = view as? PagedLayerCache, layer.rows.count == 1 {
+                    CBv2Qwen4IndexerBind.harvest(view, into: layer.rows[0])
+                }
+            }
             return ([attended], true)
         }
         return (outputs, false)
@@ -1163,9 +1167,16 @@ final class Qwen4ExpAttention: Module {
             hidden: x, cache: gatheredCache, offset: offset,
             positionIds: positionIds, textPositions: textPositions, length: L,
             indexProjection: indexProjection)
-        precondition(
-            !batchedRow || (indexerReady && indexQueries != nil),
-            "Qwen4 batched QSA is missing the row's committed index history")
+        // A batched row needs its index history exactly where its one-row
+        // call does: a window that must attend sparsely. A dense window
+        // attends densely without it, as alone.
+        if batchedRow, !(indexerReady && indexQueries != nil),
+            windowNeedsSparseAttention(offset: offset, length: L)
+        {
+            return refusedWindow(
+                cache: gatheredCache, batch: B, length: L, dtype: x.dtype,
+                reason: "Qwen4 batched row past the QSA budget lacks its committed index history")
+        }
         let longContextText = gatheredPrefillEligible(
             batch: B, length: L, offset: offset, positionIds: positionIds)
         if longContextText,
@@ -1365,16 +1376,10 @@ final class Qwen4ExpAttention: Module {
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
-        if batchedRow {
-            let sparseRequired =
-                L > 1
-                ? offset + L > indexer.tokenBudget
-                : Qwen4ExpGatheredQSA.decodeCrossesBudget(
-                    offset: offset, compressRatio: indexer.compressRatio,
-                    tokenBudget: indexer.tokenBudget)
-            precondition(
-                !sparseRequired,
-                "Qwen4 batched long-context attention cannot fall back to dense SDPA")
+        if batchedRow, windowNeedsSparseAttention(offset: offset, length: L) {
+            return refusedWindow(
+                cache: gatheredCache, batch: B, length: L, dtype: x.dtype,
+                reason: "Qwen4 batched long-context attention cannot fall back to dense SDPA")
         }
         Qwen4ExpQSAInvocation.recordDense()
         let output = cache.updateAndAttend(
@@ -1389,6 +1394,28 @@ final class Qwen4ExpAttention: Module {
 
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         Qwen4ExpAffineQMM.apply(linear, x)
+    }
+
+    /// Whether a one-request window attends sparsely past the QSA budget
+    /// (a verify/prompt window ending past it, or a decode token whose
+    /// completed blocks exceed it); below it QSA is exactly dense attention.
+    private func windowNeedsSparseAttention(offset: Int, length: Int) -> Bool {
+        length > 1
+            ? offset + length > indexer.tokenBudget
+            : Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                offset: offset, compressRatio: indexer.compressRatio,
+                tokenBudget: indexer.tokenBudget)
+    }
+
+    /// A batched row's window that no exact path can serve: record a typed
+    /// cache fault (the engine rejects the graph and retires its rows with an
+    /// error) and return a shape-only placeholder; trap only when the cache
+    /// has no fault latch.
+    private func refusedWindow(
+        cache: CBv2Qwen4GatheredCache?, batch: Int, length: Int, dtype: DType, reason: String
+    ) -> MLXArray {
+        guard let cache, cache.qwen4RefuseWindow(reason) else { preconditionFailure(reason) }
+        return MLXArray.zeros([batch, length, attentionHeads * headDim], dtype: dtype)
     }
 
     /// Fusion `_gathered_text_prefill_eligible` widened to B1 multimodal:

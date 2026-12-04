@@ -58,7 +58,54 @@ struct Qwen4MultirowEngineTests {
         return model
     }
 
-    private func engine(target: Qwen4ExpTextModel, rows: Int, mtp: Bool) throws -> EngineV2 {
+    /// The production attention and indexer geometry (16 query heads, 2 KV
+    /// heads, head dim 256, indexer 4 x 128 with a 2,048-token budget and
+    /// ratio 4: the native sparse, compact and crossover QSA paths), on a
+    /// miniature body, so a row can cross the budget during decode.
+    private func productionAttentionModel() -> Qwen4ExpTextModel {
+        var c = Qwen4ExpTextConfiguration()
+        c.modelType = "qwen4_moe_text"
+        c.hiddenSize = 64
+        c.hiddenLayers = 2
+        c.attentionHeads = 16
+        c.kvHeads = 2
+        c.headDim = 256
+        c.linearNumValueHeads = 2
+        c.linearNumKeyHeads = 1
+        c.linearKeyHeadDim = 64
+        c.linearValueHeadDim = 64
+        c.vocabularySize = 64
+        c.maxPositionEmbeddings = 8192
+        c.fullAttentionInterval = 2
+        c.layerTypes = ["linear_attention", "qwen_sparse_attention"]
+        c.hcCount = 2
+        c.hcLowrank = 8
+        c.pleLayerIds = []
+        c.pleEmbedDim = 64
+        c.indexerNHeads = 4
+        c.indexerKVHeads = 1
+        c.indexerHeadDim = 128
+        c.indexerBudget = 2048
+        c.indexerCompressRatio = 4
+        c.numExperts = 4
+        c.numExpertsPerTok = 2
+        c.sharedExpertIntermediateSize = 32
+        c.moeIntermediateSize = 32
+        c.mropeSection = [11, 11, 10]
+        c.partialRotaryFactor = 0.25
+        c.mtpNumHiddenLayers = 1
+        MLXRandom.seed(9431)
+        let model = Qwen4ExpTextModel(c)
+        model.update(
+            parameters: ModuleParameters.unflattened(
+                model.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+        eval(model)
+        return model
+    }
+
+    private func engine(
+        target: Qwen4ExpTextModel, rows: Int, mtp: Bool, maximumSequence: Int = 512
+    ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
         let observed = try CBv2NativeKVTypeProbe.run(
@@ -67,7 +114,8 @@ struct Qwen4MultirowEngineTests {
         let backend = try PagedKVBackend(
             layerKinds: kinds,
             config: .init(
-                capacityBytes: 256 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
+                capacityBytes: 256 << 20, maxPrefillChunk: chunk,
+                nominalMaxSequenceLength: maximumSequence,
                 segmentSizeBytes: 64 << 10, layerDTypes: observed.layerDTypes))
         let assistant =
             try mtp
@@ -227,4 +275,51 @@ struct Qwen4MultirowEngineTests {
         #expect(chained.metrics.seedSteps < seeded.metrics.seedSteps)
         #expect(chained.chained > seeded.chained)
     }
+
+    /// One row crosses the 2,048-token indexer budget while it decodes beside
+    /// a short dense row (QUAL's long+short case past the budget): plain
+    /// multirow decode and MTP cohort verify windows of width 2 and 3. Every
+    /// row emits exactly its tokens alone (dense rows dense, sparse rows
+    /// sparse).
+    @Test(arguments: [0, 1, 2])
+    func testRowCrossingTheIndexerBudgetBesideADenseRowMatchesRowsAlone(depth: Int)
+        async throws
+    {
+        let target = productionAttentionModel()
+        let mtp = depth > 0
+        let requests = [(2040, 60), (2, 500), (2030, 60)].enumerated().map {
+            index, shape in
+            CBv2Request(
+                id: .init(UInt64(950 + index)),
+                promptTokens: (0 ..< shape.0).map { 1 + ($0 * (5 + 2 * index) + index) % 61 },
+                sampling: .init(temperature: 0), maxTokens: shape.1)
+        }
+        func run(_ rows: Int, _ batch: [CBv2Request]) async throws -> [CBv2RequestID: [Int]] {
+            let engine = try engine(
+                target: target, rows: rows, mtp: mtp, maximumSequence: 2560)
+            if mtp, let driver = engine.loopForTesting.mtp {
+                driver.planDepthLimitForTesting = { _ in depth }
+            }
+            let streams = try batch.map { (id: $0.id, stream: try engine.submit($0)) }
+            var tokens: [CBv2RequestID: [Int]] = [:]
+            for item in streams {
+                let out = await cbv2SchedCollect(item.stream, timeoutSeconds: 300)
+                #expect(out.finishReason == .length, "\(item.id)")
+                tokens[item.id] = out.tokens
+            }
+            await engine.shutdown()
+            return tokens
+        }
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests {
+            expected.merge(try await run(1, [request])) { $1 }
+        }
+        Qwen4ExpBatchedQSAInvocation.reset()
+        let together = try await run(3, requests)
+        for request in requests {
+            #expect(together[request.id] == expected[request.id], "depth \(depth) \(request.id)")
+        }
+        #expect(Qwen4ExpBatchedQSAInvocation.snapshot().maximumBatch >= 2)
+    }
+
 }
