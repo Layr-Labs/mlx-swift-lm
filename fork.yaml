@@ -516,6 +516,14 @@ def:
             measured how MLX's prebuilt rope and softmax round; outputs keep their bits. The approximate-GELU
             products run as one kernel (`ExactGeGLU`, checked against `compiledGeGLU` on every bf16/f16 gate
             value), and the feed-forward tail forms the experts' weighted sum as `weightedExpertSum` does.
+            With DARKBLOOM_GEMMA4_FUSED_DECODE_QKV=1 as well (default off; `0` is the rollback), decode
+            steps of 2 to 7 rows (2 to 8 inside `Gemma4BatchDecodeScope`) project each layer's q, k and v
+            with one affine quantized matmul over the concatenated output rows (`Gemma4FusedDecodeQKV`, a
+            copy of the weights built on first use and dropped when the projections change), and the
+            prologue reads it at row offsets (`gemma4_attention_prologue_fused`). Only on GPU family 17,
+            where MLX runs the fused and separate matmuls on one kernel (`qmv_wide`, or batched `qmv` in
+            the scope) whose output rows do not depend on the matrix's other rows; outputs keep their bits
+            (`Gemma4FusedDecodeQKVTests`).
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
             - "changelog.d/gemma4-lattice-decode.md"
@@ -523,6 +531,7 @@ def:
             - "changelog.d/gemma4-width3-feedforward.md"
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
+            - "changelog.d/gemma4-fused-decode-qkv.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
             - "Tests/MLXLMTests/Integration/Gemma/**"
             - "docs/benchmarks/gemma4-lossless-dispatch-2026-10-25/README.md"

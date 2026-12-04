@@ -793,7 +793,7 @@ private func gemma4AttentionFallback(
 
 // MARK: - Attention
 
-class Gemma4Attention: Module {
+class Gemma4Attention: Module, ParameterUpdateObserving {
     let config: Gemma4TextConfiguration
     let layerIdx: Int
     let layerType: String
@@ -822,6 +822,8 @@ class Gemma4Attention: Module {
     let ropeBase: Float
     /// The fused prologue's measured rotation per activation dtype.
     let prologueRotations = Gemma4FusedNorms.RotationCache()
+    /// The fused decode q/k/v weights (`Gemma4FusedDecodeQKV`), built on first use.
+    let fusedDecodeWeights = Gemma4FusedDecodeQKV.Weights()
 
     init(_ config: Gemma4TextConfiguration, layerIdx: Int, forceSharedKV: Bool = false) {
         self.config = config
@@ -885,6 +887,33 @@ class Gemma4Attention: Module {
 
         super.init()
     }
+
+    // `fusedDecodeWeights` copies the q/k/v projections. An update that starts
+    // at an ancestor reaches this layer only through `updateModule`, or through
+    // `ancestorDidUpdateParameters` when the ancestor notifies.
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        defer { ancestorDidUpdateParameters(keys: parameters.flattened().map(\.0)) }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        defer { if Self.projectionKeys.contains(key) { fusedDecodeWeights.invalidate() } }
+        try super.updateModule(key: key, value)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        let prefixes = Self.projectionKeys.map { $0 + "." }
+        if keys.contains(where: { key in prefixes.contains(where: key.hasPrefix) }) {
+            fusedDecodeWeights.invalidate()
+        }
+    }
+
+    private static let projectionKeys = ["q_proj", "k_proj", "v_proj"]
 
     func callAsFunction(
         _ x: MLXArray,
@@ -1088,6 +1117,12 @@ class Gemma4Attention: Module {
                 "Gemma4 last-query prefill requires a final-row, non-shared, full-attention layer")
         }
 
+        if lastQueryCache == nil, outputStart == 0, !usesSharedKV,
+            let result = forwardV2FusedDecodeQKV(x, layerCache: layerCache)
+        {
+            return result
+        }
+
         let queryInput = lastQueryCache == nil ? x : x[0..., outputStart..., 0...]
         let queryLength = queryInput.dim(1)
 
@@ -1207,12 +1242,17 @@ class Gemma4Attention: Module {
     /// tokens per row) of a layer with its own K/V, plain norms and a rotation
     /// MLX's `rope` writes in one call; nil keeps the unfused ops.
     func fusedPrologueRotation(_ projectedQueries: MLXArray) -> Gemma4FusedNorms.Rotation? {
-        let dtype = projectedQueries.dtype
+        guard projectedQueries.ndim == 3,
+            projectedQueries.dim(2) == nHeads * effectiveHeadDim
+        else { return nil }
+        return fusedPrologueRotation(tokens: projectedQueries.dim(1), dtype: projectedQueries.dtype)
+    }
+
+    /// `fusedPrologueRotation(_:)` for queries of `tokens` per row in `dtype`.
+    func fusedPrologueRotation(tokens: Int, dtype: DType) -> Gemma4FusedNorms.Rotation? {
         guard Gemma4FusedNorms.isPrologueEnabled, !training, tensorParallel == nil,
             !usesSharedKV, kProj != nil, let kNorm, let vNorm,
-            projectedQueries.ndim == 3,
-            projectedQueries.dim(1) <= Gemma4DecoderLayer.fusedNormsMaximumWidth,
-            projectedQueries.dim(2) == nHeads * effectiveHeadDim,
+            tokens <= Gemma4DecoderLayer.fusedNormsMaximumWidth,
             type(of: qNorm) == RMSNorm.self, type(of: kNorm) == RMSNorm.self,
             type(of: vNorm) == RMSNormNoScale.self,
             qNorm.eps == config.rmsNormEps, kNorm.eps == config.rmsNormEps,
@@ -1261,7 +1301,56 @@ class Gemma4Attention: Module {
             queryHeads: nHeads, keyValueHeads: nKvHeads, headDim: effectiveHeadDim,
             queryWeight: qNorm.weight, keyWeight: kNorm.weight, offsets: capturedOffsets,
             rotation: rotation, eps: config.rmsNormEps)
+        return attendPrologueOutputs(
+            queries: queries, keys: k, values: v, layerCache: layerCache, batch: B, tokens: L,
+            outputStart: outputStart, captured: captured)
+    }
 
+    /// The q/k/v projections' modules and route for `Gemma4FusedDecodeQKV` on
+    /// `x`; nil keeps one projection each.
+    func fusedDecodeQKVPlan(_ x: MLXArray) -> Gemma4FusedDecodeQKV.Plan? {
+        guard Gemma4FusedDecodeQKV.isEnabled, !training, tensorParallel == nil, !usesSharedKV,
+            let kProj
+        else { return nil }
+        let rows = [nHeads, nKvHeads, nKvHeads].map { $0 * effectiveHeadDim }
+        let linears = [qProj, kProj] + (vProj.map { [$0] } ?? [])
+        return Gemma4FusedDecodeQKV.plan(
+            x, linears: linears, outputRows: Array(rows.prefix(linears.count)))
+    }
+
+    /// `forwardV2FusedPrologue` with q, k and v from one projection
+    /// (`Gemma4FusedDecodeQKV`): the same values, bit for bit. Nil keeps
+    /// today's path.
+    private func forwardV2FusedDecodeQKV(
+        _ x: MLXArray, layerCache: any CBv2AttendingLayerCache
+    ) -> (MLXArray, Gemma4SharedKVState, Gemma4.PositionOffset)? {
+        guard let plan = fusedDecodeQKVPlan(x),
+            let rotation = fusedPrologueRotation(tokens: x.dim(1), dtype: x.dtype),
+            let kNorm
+        else { return nil }
+        let (B, L) = (x.dim(0), x.dim(1))
+        // The pre-update snapshot, as in `forwardV2`.
+        let capturedOffsets = layerCache.positionOffsets + 0
+        let captured = Gemma4.PositionOffset.batch(capturedOffsets)
+        let projected = Gemma4FusedDecodeQKV.project(
+            x, fusedDecodeWeights.packed(plan.sources), route: plan.route)
+        // Values reuse the raw key projection on K-eq-V layers, as in `forwardV2`.
+        let (queries, k, v) = Gemma4FusedNorms.attentionPrologueFused(
+            projected: projected, queryHeads: nHeads, keyValueHeads: nKvHeads,
+            headDim: effectiveHeadDim, valuesAreKeys: vProj == nil, queryWeight: qNorm.weight,
+            keyWeight: kNorm.weight, offsets: capturedOffsets, rotation: rotation,
+            eps: config.rmsNormEps)
+        return attendPrologueOutputs(
+            queries: queries, keys: k, values: v, layerCache: layerCache, batch: B, tokens: L,
+            outputStart: 0, captured: captured)
+    }
+
+    /// The fused prologues' attention and output projection.
+    private func attendPrologueOutputs(
+        queries: MLXArray, keys k: MLXArray, values v: MLXArray,
+        layerCache: any CBv2AttendingLayerCache, batch B: Int, tokens L: Int, outputStart: Int,
+        captured: Gemma4.PositionOffset
+    ) -> (MLXArray, Gemma4SharedKVState, Gemma4.PositionOffset) {
         let outputDType = queries.dtype
         let attentionQueries =
             outputDType == .float16 ? queries.asType(.float32) : queries

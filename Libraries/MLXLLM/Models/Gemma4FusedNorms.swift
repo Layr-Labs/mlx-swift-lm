@@ -436,6 +436,114 @@ enum Gemma4FusedNorms {
                   }
                 """)
 
+    /// `attentionPrologue` on one fused q/k/v projection (`Gemma4FusedDecodeQKV`),
+    /// `[B, L, ROW_STRIDE]`: q in columns `0 ..< NQ * D`, then k, then v (or k
+    /// again where values reuse the raw keys). Each head row is read at its
+    /// offset, so the kernel reads the values it reads from the three
+    /// projections, and the outputs keep their bits.
+    static func attentionPrologueFused(
+        projected: MLXArray, queryHeads: Int, keyValueHeads: Int, headDim: Int,
+        valuesAreKeys: Bool, queryWeight: MLXArray, keyWeight: MLXArray, offsets: MLXArray,
+        rotation: Rotation, eps: Float
+    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
+        let (batch, tokens, rowStride) = (projected.dim(0), projected.dim(1), projected.dim(2))
+        let keyOffset = queryHeads * headDim
+        let valueOffset = valuesAreKeys ? keyOffset : keyOffset + keyValueHeads * headDim
+        precondition(
+            rowStride == valueOffset + keyValueHeads * headDim,
+            "Gemma4FusedNorms: fused q/k/v width \(rowStride)")
+        let dtype = projected.dtype
+        let threads = threads(headDim)
+        // The same buffer is the kernel's q, k and v; only `row` differs.
+        let outputs = attentionPrologueFusedKernel(
+            [
+                projected, projected, projected, queryWeight, keyWeight, offsets.asType(.int32),
+                rotation.baseArray, rotation.frequencyArray,
+                ResidualRMSNorm.Constants.shared.epsilon(eps),
+            ],
+            template: [
+                ("T", dtype), ("D", headDim), ("HALF", headDim / 2), ("TPG", threads),
+                ("NQ", queryHeads), ("NK", keyValueHeads), ("TOKENS", tokens),
+                ("MEAN_FORM", meanForm(headDim, dtype)),
+                ("ROPE_FREQS", rotation.usesFrequencies ? 1 : 0),
+                ("ROW_STRIDE", rowStride), ("Q_OFF", 0), ("K_OFF", keyOffset),
+                ("V_OFF", valueOffset),
+            ] + rotation.form.templates,
+            grid: ((queryHeads + 2 * keyValueHeads) * threads, batch * tokens, 1),
+            threadGroup: (threads, 1, 1),
+            outputShapes: [
+                [batch, queryHeads, tokens, headDim], [batch, keyValueHeads, tokens, headDim],
+                [batch, keyValueHeads, tokens, headDim],
+            ],
+            outputDTypes: [dtype, dtype, dtype])
+        return (outputs[0], outputs[1], outputs[2])
+    }
+
+    // `gemma4_attention_prologue` with one change: `row` (the head row's
+    // offset in the fused projection).
+    private static let attentionPrologueFusedKernel = MLXFast.metalKernel(
+        name: "gemma4_attention_prologue_fused",
+        inputNames: [
+            "q", "k", "v", "wq", "wk", "offsets", "rope_base", "rope_freqs", "eps",
+        ],
+        outputNames: ["qo", "ko", "vo"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int SIMD_SIZE = 32;
+            const uint slot = threadgroup_position_in_grid.x;
+            const uint r = threadgroup_position_in_grid.y;
+            const uint lid = thread_position_in_threadgroup.x;
+            const uint simd_lane_id = thread_index_in_simdgroup;
+            const uint simd_group_id = simdgroup_index_in_threadgroup;
+            const uint axis_size = D;
+            threadgroup float local_inv_mean[1];
+            threadgroup float local_sums[SIMD_SIZE];
+            threadgroup T normed[D];
+            const uint b = r / TOKENS;
+            const uint t = r % TOKENS;
+            const bool is_q = slot < NQ;
+            const bool is_k = !is_q && slot < NQ + NK;
+            const uint head = is_q ? slot : (is_k ? slot - NQ : slot - NQ - NK);
+            const uint heads = is_q ? NQ : NK;
+            const device T* src = is_q ? q : (is_k ? k : v);
+            const size_t row = size_t(r) * ROW_STRIDE
+              + (is_q ? Q_OFF : (is_k ? K_OFF : V_OFF)) + size_t(head) * axis_size;
+            const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
+            const uint base = lid * N_READS;
+            const bool full = base + N_READS <= axis_size;
+            float acc = 0;
+            float xv[N_READS];
+            for (int i = 0; i < N_READS; i++) {
+              xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
+            }
+
+            """ + squares("xv") + reduce("inv") + """
+                  if (is_q || is_k) {
+                    const device T* w = is_q ? wq : wk;
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+                      }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    device T* dst = is_q ? qo : ko;
+                    const float position = static_cast<float>(t + uint(offsets[b]));
+                    for (uint i = lid; i < HALF; i += TPG) {
+                      const float x1 = static_cast<float>(normed[i]);
+                      const float x2 = static_cast<float>(normed[i + HALF]);
+                      \(RoPEForm.rotationSource)
+                      dst[out_row + i] = static_cast<T>(rx1);
+                      dst[out_row + i + HALF] = static_cast<T>(rx2);
+                    }
+                  } else {
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
+                      }
+                    }
+                  }
+                """)
+
     // MARK: - Expert routing
 
     /// Diagnostic only: `DARKBLOOM_GEMMA4_FUSED_ROUTING=0` keeps the unfused
