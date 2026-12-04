@@ -408,6 +408,13 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// (`CBv2MTPRoundDriver.depthZeroChaining`). Opt in only after measuring
     /// it for the family. Default false.
     var supportsDepthZeroChaining: Bool { get }
+    /// Opt in, with `supportsDepthZeroChaining`, to price a cohort's plain
+    /// step (two or more decode rows) for the marginal depth policy at the
+    /// measured commit cadence of its chained depth-zero decode instead of
+    /// the isolated seed probe (`CBv2MTPRawCostEstimator.observeChainedBaseline`):
+    /// a round displaces chained steps, which pipeline graph construction.
+    /// Default false.
+    var pricesCohortPlainStepsAsChained: Bool { get }
     func makeRequestState() -> any CBv2MTPRequestState
     /// Bind the admitted request's complete logical bound before the state
     /// allocates request-owned storage. Stateful assistants whose allocator
@@ -482,6 +489,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
+    public var pricesCohortPlainStepsAsChained: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(

@@ -1298,6 +1298,13 @@ final class CBv2MTPRoundDriver {
         sampledRows: [CBv2RequestID], finalizedPlainRowCount: Int,
         hasChainedSuccessor: Bool
     ) {
+        if !depthController.usesCommittedDecodeBaseline, pricesCohortPlainStepsAsChained {
+            recordChainedCohortBaseline(
+                measurement: measurement, completedAtNanos: completedAtNanos,
+                sampledRows: sampledRows, finalizedPlainRowCount: finalizedPlainRowCount,
+                hasChainedSuccessor: hasChainedSuccessor)
+            return
+        }
         guard depthController.usesCommittedDecodeBaseline,
             acceptsWorkloadMeasurement(measurement)
         else { return }
@@ -1315,6 +1322,47 @@ final class CBv2MTPRoundDriver {
         else { return }
         depthController.observeCommittedDecodeInterval(
             decodeRowBucket: measurement.decision.decodeRowBucket, wallTimeNanos: elapsed)
+    }
+
+    /// The marginal policy prices a cohort's plain step at its chained
+    /// commit cadence (`CBv2MTPRequestStatefulDrafter.pricesCohortPlainStepsAsChained`):
+    /// only for a drafter whose depth-zero plans chain, and only for two or
+    /// more decode rows (one row keeps the isolated probe).
+    var pricesCohortPlainStepsAsChained: Bool {
+        usesMarginalPolicy && depthZeroChaining && feedsHistoryFromOrdinaryDecode
+            && (drafter as? any CBv2MTPRequestStatefulDrafter)?.pricesCohortPlainStepsAsChained
+                == true
+    }
+
+    /// Steady chained depth-zero commits of one unchanged cohort: the same
+    /// qualification as the committed-decode baseline, with the interval
+    /// going to the bucket's raw cost estimator.
+    private func recordChainedCohortBaseline(
+        measurement: CBv2MTPStepMeasurement?, completedAtNanos: UInt64,
+        sampledRows: [CBv2RequestID], finalizedPlainRowCount: Int,
+        hasChainedSuccessor: Bool
+    ) {
+        let eligible =
+            sampledRows.count > 1
+            && measurement.map {
+                $0.costEligible && $0.chained && !$0.seedOnly
+                    && $0.actualDepth == 0 && $0.decision.depth == 0
+                    && $0.decision.decodeRowBucket
+                        == CBv2MTPDepthController.decodeRowBucket(sampledRows.count)
+            } == true && hasChainedSuccessor && sampledRows.count == finalizedPlainRowCount
+        guard
+            let elapsed = committedDecodeClock.observe(
+                completedAtNanos: completedAtNanos, rowIDs: sampledRows, eligible: eligible),
+            let measurement
+        else { return }
+        let bucket = measurement.decision.decodeRowBucket
+        var estimator = rawCostEstimators[bucket] ?? CBv2MTPRawCostEstimator()
+        estimator.observeChainedBaseline(nanos: Double(elapsed))
+        rawCostEstimators[bucket] = estimator
+    }
+
+    func chainedBaselineSamplesForTesting(decodeRowBucket: Int) -> Int {
+        rawCostEstimators[decodeRowBucket]?.chainedBaselineSamples ?? 0
     }
 
     func recordStepCost(

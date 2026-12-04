@@ -104,7 +104,8 @@ struct Qwen4MultirowEngineTests {
     }
 
     private func engine(
-        target: Qwen4ExpTextModel, rows: Int, mtp: Bool, maximumSequence: Int = 512
+        target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
+        maximumSequence: Int = 512
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -133,7 +134,7 @@ struct Qwen4MultirowEngineTests {
             admissionConfig: .init(watermarkFraction: 0),
             mtpDrafter: assistant,
             mtpConfig: .init(
-                enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp ? 2 : nil,
+                enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp && !adaptive ? 2 : nil,
                 verificationMode: .rectangular))
     }
 
@@ -388,4 +389,33 @@ struct Qwen4MultirowEngineTests {
             })
     }
 
+    /// Adaptive depth: a cohort's chained depth-zero steps price its plain
+    /// step for the marginal policy (`pricesCohortPlainStepsAsChained`), and
+    /// the rows still emit their tokens alone.
+    @Test func testCohortPlainStepsArePricedAtTheChainedCadence() async throws {
+        let target = model(budget: 256)
+        let alone = try engine(target: target, rows: 1, mtp: false)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests() {
+            expected[request.id] =
+                await cbv2SchedCollect(try alone.submit(request), timeoutSeconds: 60).tokens
+        }
+        await alone.shutdown()
+
+        let engine = try engine(target: target, rows: 4, mtp: true, adaptive: true)
+        let driver = try #require(engine.loopForTesting.mtp)
+        #expect(driver.pricesCohortPlainStepsAsChained)
+        // Rounds while the shortest row has fewer than four tokens, then
+        // depth zero (chained) to the end.
+        driver.planDepthLimitForTesting = { counts in (counts.min() ?? 0) >= 4 ? 0 : nil }
+        let streams = try requests().map { (id: $0.id, stream: try engine.submit($0)) }
+        for item in streams {
+            let out = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+            #expect(out.tokens == expected[item.id], "\(item.id)")
+        }
+        let samples = driver.chainedBaselineSamplesForTesting(decodeRowBucket: 4)
+        print("qwen4 chained cohort baseline samples: \(samples), chained steps \(engine.chainedStepCount)")
+        #expect(samples >= CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples)
+        await engine.shutdown()
+    }
 }

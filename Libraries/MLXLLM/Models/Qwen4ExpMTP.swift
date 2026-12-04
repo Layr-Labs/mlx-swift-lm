@@ -833,6 +833,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
     public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
     static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
+    /// A cohort's plain step is priced at its chained commit cadence for the
+    /// marginal depth policy, so a cohort drafts only when a round beats the
+    /// chained target-only steps it displaces.
+    /// `DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE=0` keeps the isolated probe.
+    public var pricesCohortPlainStepsAsChained: Bool {
+        supportsDepthZeroChaining && Self.chainedBaseline
+    }
+    static let chainedBaseline = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE")
 
     static func enabledUnlessOff(
         _ key: String,
