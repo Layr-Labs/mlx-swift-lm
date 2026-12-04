@@ -774,6 +774,190 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The one-launch `Qwen4ExpRMSNorm` against its MLX expression at the QSA
+    /// q/k norm and indexer layer-norm shapes: split and sliced views of a
+    /// projection (decode, verify windows, multirow rows), contiguous FP32,
+    /// magnitudes from 1e-3 to 60, and zero rows.
+    func testQwen4RMSNormKernelMatchesExpression() throws {
+        struct Case { let heads: Int; let dim: Int; let lead: [Int]; let dtype: DType }
+        let cases = [
+            Case(heads: 16, dim: 256, lead: [1, 1], dtype: .bfloat16),
+            Case(heads: 2, dim: 256, lead: [1, 1], dtype: .bfloat16),
+            Case(heads: 4, dim: 128, lead: [1, 1], dtype: .bfloat16),
+            Case(heads: 16, dim: 256, lead: [1, 7], dtype: .bfloat16),
+            Case(heads: 4, dim: 128, lead: [1, 9], dtype: .bfloat16),
+            Case(heads: 16, dim: 256, lead: [8, 1], dtype: .bfloat16),
+            Case(heads: 2, dim: 512, lead: [1, 3], dtype: .float32),
+        ]
+        for (index, c) in cases.enumerated() {
+            for magnitude in [Float(1e-3), 1, 60] {
+                let norm = Qwen4ExpRMSNorm(dimensions: c.dim, eps: 1e-6)
+                let (projection, weight) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_000 + index * 10) + UInt64(magnitude))
+                ) {
+                    (
+                        (MLXRandom.normal(c.lead + [c.heads, 2 * c.dim + 3]) * magnitude)
+                            .asType(c.dtype),
+                        (MLXRandom.normal([c.dim]) * 0.3).asType(.bfloat16)
+                    )
+                }
+                norm.update(parameters: ModuleParameters.unflattened([("weight", weight)]))
+                // A split view (q of q/gate) and a head slice, as the QSA reads them.
+                var views = [
+                    projection[.ellipsis, 0 ..< c.dim],
+                    projection[.ellipsis, (c.dim + 3)...],
+                ]
+                if c.heads > 1 {
+                    views.append(projection[0..., 0..., 1..., 0 ..< c.dim])
+                }
+                views.append(MLXArray.zeros(c.lead + [c.heads, c.dim], dtype: c.dtype))
+                for (v, view) in views.enumerated() {
+                    let kernel = try XCTUnwrap(
+                        Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) {
+                            Qwen4ExpRMSNormKernel.apply(view, weight: norm.weight, eps: norm.eps)
+                        })
+                    let routed = Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) {
+                        norm(view)
+                    }
+                    let reference = norm.expression(view)
+                    eval(kernel, routed, reference)
+                    let label = "case \(index) magnitude \(magnitude) view \(v)"
+                    assertBitIdentical(kernel, reference, label)
+                    assertBitIdentical(routed, reference, label + " (module)")
+                }
+            }
+        }
+    }
+
+    /// The one-launch index-query prework (q layer norm + text M-RoPE)
+    /// against the module ops, for decode rows, verify windows and multirow
+    /// rows (one position row or one per batch row), positions across the
+    /// rope's range.
+    func testQwen4IndexQueryKernelMatchesModuleOps() throws {
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.attentionHeads = 16
+        config.kvHeads = 2
+        config.headDim = 256
+        let attention = Qwen4ExpAttention(config)
+        let normWeight = withRandomState(MLXRandom.RandomState(seed: 4_301)) {
+            (MLXRandom.normal([128]) * 0.1).asType(.bfloat16)
+        }
+        attention.update(parameters: ModuleParameters.unflattened([
+            ("indexer.q_layernorm.weight", normWeight)
+        ]))
+        eval(attention)
+        let heads = attention.indexer.nHeads
+        for (rows, columns, offsets) in [
+            (1, 1, [0]), (1, 1, [2_047]), (1, 1, [131_071]), (1, 5, [600]), (1, 7, [5]),
+            (4, 1, [3, 900, 70_000, 12]), (3, 4, [1, 2, 3]),
+        ] {
+            let projected = withRandomState(
+                MLXRandom.RandomState(seed: UInt64(4_310 + rows * 10 + columns))
+            ) {
+                (MLXRandom.normal([rows, columns, heads + 1, 128]) * 3).asType(.bfloat16)
+            }
+            var ramps: [Int32] = []
+            for row in 0 ..< offsets.count {
+                for position in offsets[row] ..< offsets[row] + columns {
+                    ramps.append(Int32(position))
+                }
+            }
+            let positions = MLXArray(ramps, [offsets.count, columns])
+            let fused = Qwen4ExpIndexQueryKernel.$enabledOverride.withValue(true) {
+                attention.indexerWindow(projected: projected, positions: positions)
+            }
+            let reference = Qwen4ExpRMSNormKernel.$enabledOverride.withValue(false) {
+                Qwen4ExpIndexQueryKernel.$enabledOverride.withValue(false) {
+                    attention.indexerWindow(projected: projected, positions: positions)
+                }
+            }
+            let rotation = try XCTUnwrap(attention.mrope.defaultRotation)
+            XCTAssertNotNil(
+                Qwen4ExpIndexQueryKernel.$enabledOverride.withValue(true) {
+                    Qwen4ExpIndexQueryKernel.apply(
+                        projected: projected, heads: heads,
+                        weight: attention.indexer.qLayerNorm.weight,
+                        eps: attention.indexer.qLayerNorm.eps, positions: positions,
+                        invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
+                }, "index query kernel not eligible B=\(rows) T=\(columns)")
+            eval(fused.queries, reference.queries, fused.rawKeys, reference.rawKeys)
+            let label = "B=\(rows) T=\(columns) offsets=\(offsets)"
+            assertBitIdentical(fused.queries, reference.queries, "queries " + label)
+            assertBitIdentical(fused.rawKeys, reference.rawKeys, "raw keys " + label)
+        }
+    }
+
+    /// The one-launch QSA q/k prework (q/k norms + MLX fast RoPE on the
+    /// first 64 values, array offsets) against `qNorm`/`kNorm` and the
+    /// attention's `rope`: decode rows across the offset range, a verify
+    /// window and several rows with their own offsets.
+    func testQwen4QSAQKKernelMatchesNormsAndRope() throws {
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.attentionHeads = 16
+        config.kvHeads = 2
+        config.headDim = 256
+        let attention = Qwen4ExpAttention(config)
+        let (qWeight, kWeight) = withRandomState(MLXRandom.RandomState(seed: 4_401)) {
+            (
+                (MLXRandom.normal([256]) * 0.2).asType(.bfloat16),
+                (MLXRandom.normal([256]) * 0.2).asType(.bfloat16)
+            )
+        }
+        attention.update(parameters: ModuleParameters.unflattened([
+            ("q_norm.weight", qWeight), ("k_norm.weight", kWeight),
+        ]))
+        eval(attention)
+        XCTAssertTrue(attention.rope is RoPE)
+        for (rows, columns, offsets) in [
+            (1, 1, [0]), (1, 1, [1]), (1, 1, [57]), (1, 1, [2_047]), (1, 1, [131_071]),
+            (1, 1, [1_000_003]), (1, 5, [600]), (1, 7, [9]), (3, 1, [3, 9_000, 70_001]),
+        ] {
+            let (qProjection, kProjection) = withRandomState(
+                MLXRandom.RandomState(seed: UInt64(4_410 + rows * 10 + columns + offsets[0] % 97))
+            ) {
+                (
+                    (MLXRandom.normal([rows, columns, 16 * 512]) * 2).asType(.bfloat16),
+                    (MLXRandom.normal([rows, columns, 2 * 256]) * 2).asType(.bfloat16)
+                )
+            }
+            let q = qProjection.reshaped(rows, columns, 16, -1).split(parts: 2, axis: -1)[0]
+            let k = kProjection.reshaped(rows, columns, 2, -1)
+            let offsetArray = MLXArray(offsets.map { Int32($0) })
+            let referenceQ = attention.rope(
+                attention.qNorm.expression(q).transposed(0, 2, 1, 3), offset: offsetArray + 0)
+            let referenceK = attention.rope(
+                attention.kNorm.expression(k).transposed(0, 2, 1, 3), offset: offsetArray + 0)
+            eval(referenceQ, referenceK)
+            let label = "B=\(rows) T=\(columns) offsets=\(offsets)"
+            for contract in [1, 0] {
+                let fused = try XCTUnwrap(
+                    Qwen4ExpQSAQKKernel.$enabledOverride.withValue(true) {
+                        Qwen4ExpQSAQKKernel.$contractOverride.withValue(contract) {
+                            Qwen4ExpQSAQKKernel.apply(
+                                q: q, k: k, qWeight: attention.qNorm.weight,
+                                kWeight: attention.kNorm.weight, eps: attention.qNorm.eps,
+                                offsets: offsetArray, rotaryDim: attention.ropeDims,
+                                base: attention.ropeBase)
+                        }
+                    })
+                eval(fused.queries, fused.keys)
+                if contract == 1 {
+                    assertBitIdentical(fused.queries, referenceQ, "queries " + label)
+                    assertBitIdentical(fused.keys, referenceK, "keys " + label)
+                } else {
+                    // Diagnostic: whether separate products also match.
+                    let same = fused.queries.asType(.float32).asArray(Float.self).map(\.bitPattern)
+                        == referenceQ.asType(.float32).asArray(Float.self).map(\.bitPattern)
+                    print("qwen4-qsa-qk uncontracted rope matches stock: \(same) \(label)")
+                }
+            }
+        }
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {

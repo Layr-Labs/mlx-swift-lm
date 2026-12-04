@@ -1752,6 +1752,13 @@ final class Qwen35MRoPE {
         self.mropeIndices = MLXArray(indices).reshaped(1, 1, 1, -1)
     }
 
+    /// The default rotation's inverse frequencies `[rotaryDim / 2]` (FP32)
+    /// and rotary width, for kernels that reproduce `apply` on text
+    /// positions (one plane); nil for other rope types.
+    var defaultRotation: (invFreq: MLXArray, rotaryDim: Int)? {
+        defaultInvFreq.map { ($0, rotaryDim) }
+    }
+
     private func axis(forFrequency index: Int, frequencyCount: Int) -> Int {
         for (axis, offset) in [(1, 1), (2, 2)] {
             let length = min(sections[axis] * 3, frequencyCount)

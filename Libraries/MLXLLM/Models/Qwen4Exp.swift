@@ -426,6 +426,15 @@ final class Qwen4ExpRMSNorm: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        // One launch, the same values (`Qwen4ExpRMSNormKernel`).
+        if groupSize == nil, let y = Qwen4ExpRMSNormKernel.apply(x, weight: weight, eps: eps) {
+            return y
+        }
+        return expression(x)
+    }
+
+    /// The norm as MLX ops (the kernel's reference).
+    func expression(_ x: MLXArray) -> MLXArray {
         let dtype = x.dtype
         var y = x.asType(.float32)
         var scale = weight.asType(.float32)
@@ -873,6 +882,9 @@ final class Qwen4ExpAttention: Module {
     let scale: Float
     let rope: RoPELayer
     let mrope: Qwen35MRoPE
+    /// `rope`'s rotary width and base (`MLXNN.RoPE`, non-traditional, scale 1).
+    let ropeDims: Int
+    let ropeBase: Float
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -903,6 +915,8 @@ final class Qwen4ExpAttention: Module {
         _kNorm.wrappedValue = Qwen4ExpRMSNorm(dimensions: args.headDim, eps: args.rmsNormEps)
         _indexer.wrappedValue = Qwen4ExpQSAIndexer(args)
         let ropeDims = max(1, Int(Float(args.headDim) * args.partialRotaryFactor))
+        self.ropeDims = ropeDims
+        self.ropeBase = args.ropeTheta
         self.rope = initializeRope(
             dims: ropeDims,
             base: args.ropeTheta,
@@ -973,11 +987,22 @@ final class Qwen4ExpAttention: Module {
         let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
-        let queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
         let gate = qSplit[1].reshaped(B, L, -1)
-        let keys = kNorm((folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1))
-            .transposed(0, 2, 1, 3)
-            .asType(qsaType)
+        let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
+        // B1 text positions: the q/k norms and the rope in one launch
+        // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
+        // skips its rope.
+        let prepared =
+            B == 1 && positionIds == nil && qsaType == x.dtype && rope is RoPE
+            ? Qwen4ExpQSAQKKernel.apply(
+                q: qSplit[0], k: keyProjection, qWeight: qNorm.weight, kWeight: kNorm.weight,
+                eps: qNorm.eps, offsets: cache.positionOffsets, rotaryDim: ropeDims,
+                base: ropeBase)
+            : nil
+        let queries =
+            prepared?.queries ?? qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
+        let keys =
+            prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
         let values = (folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
             .transposed(0, 2, 1, 3)
             .asType(qsaType)
@@ -988,7 +1013,7 @@ final class Qwen4ExpAttention: Module {
                 cache: cache, positionIds: positionIds,
                 indexProjection: folded.map {
                     $0[3].reshaped(B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
-                })
+                }, roped: prepared != nil)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
@@ -1023,7 +1048,12 @@ final class Qwen4ExpAttention: Module {
             }
             output = rows.count == 1 ? rows[0] : concatenated(rows, axis: 0)
         }
-        return qwen4Linear(oProj, output * sigmoid(gate))
+        // The output gate as one compiled kernel (each op at its traced
+        // dtype: the same values) where Qwen4's compiled chains are on.
+        let gated =
+            Qwen4ExpFusions.isEnabled && output.dtype == gate.dtype
+            ? Qwen35DecodeFusions.sigmoidGate(output, gate) : output * sigmoid(gate)
+        return qwen4Linear(oProj, gated)
     }
 
     /// Exact multirow rows that all attend densely (below the QSA budget, text
@@ -1134,7 +1164,7 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, queries inputQueries: MLXArray, keys inputKeys: MLXArray,
         values: MLXArray, cache: any CBv2AttendingLayerCache,
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
-        batchedRow: Bool = false
+        batchedRow: Bool = false, roped: Bool = false
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -1152,7 +1182,7 @@ final class Qwen4ExpAttention: Module {
         if let positionIds {
             (queries, keys) = mrope.apply(
                 queries: queries, keys: keys, positionIds: positionIds)
-        } else {
+        } else if !roped {
             let offsets = cache.positionOffsets + 0
             queries = rope(queries, offset: offsets)
             keys = rope(keys, offset: offsets)
@@ -1467,6 +1497,18 @@ final class Qwen4ExpAttention: Module {
     /// (elementwise or a per-row reduction), so a cohort's rows equal their
     /// one-request windows.
     func indexerWindow(projected: MLXArray, positions: MLXArray) -> IndexerWindow {
+        // Text positions: the norm and the rope in one launch (the same values).
+        if let rotation = mrope.defaultRotation,
+            let queries = Qwen4ExpIndexQueryKernel.apply(
+                projected: projected, heads: indexer.nHeads,
+                weight: indexer.qLayerNorm.weight, eps: indexer.qLayerNorm.eps,
+                positions: positions, invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
+        {
+            return (
+                queries, projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2),
+                positions
+            )
+        }
         let queries = indexer.qLayerNorm(projected[0..., 0..., 0 ..< indexer.nHeads, 0...])
             .transposed(0, 2, 1, 3)
         let rawKeys = projected[0..., 0..., indexer.nHeads..., 0...].squeezed(axis: 2)
