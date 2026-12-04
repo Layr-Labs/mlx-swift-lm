@@ -136,8 +136,10 @@ final class Qwen4ExpMTPModule: Module {
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache]
     ) -> (mixed: MLXArray, residual: MLXArray) {
-        var residual = fuseInputs(
-            tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        // Stage hooks are no-ops unless a draft-step profile sample is active.
+        var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
+            fuseInputs(tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
@@ -148,7 +150,8 @@ final class Qwen4ExpMTPModule: Module {
                 recurrentState: [],
                 positionIds: nil)
         }
-        return (hyperConnectionMixer.mix(residual), residual)
+        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
+        return (mixed, residual)
     }
 }
 
