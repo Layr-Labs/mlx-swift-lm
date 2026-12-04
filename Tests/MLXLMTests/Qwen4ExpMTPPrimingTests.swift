@@ -70,6 +70,18 @@ struct Qwen4ExpMTPPrimingTests {
         for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }
     }
 
+    @Test func draftVocabularyIsOffUnlessSet() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: nil) == nil)
+        #expect(
+            A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: .some(151_680))
+                == 151_680)
+        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_exp_text", override: nil) == nil)
+        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_moe_text", override: .some(nil)) == nil)
+        #expect(A.resolvedDraftVocabularyRows(modelType: "qwen4_exp_text", override: .some(4096)) == 4096)
+        #expect(A.qwen4MoEDraftVocabularyRows % 64 == 0 && A.qwen4MoEDraftVocabularyRows >= 151_643)
+    }
+
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {
         let tokens = [MLXArray([Int32(0), 1, 2]).reshaped([1, 3]),
                       MLXArray([Int32(3)]).reshaped([1, 1]),
@@ -246,6 +258,56 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(resumedSettled.logicalInputBase == 0)
         #expect(warmSettled.committedInputCount == coldSettled.committedInputCount)
         #expect(resumedSettled.committedInputCount == coldSettled.committedInputCount)
+    }
+
+    @Test func boundedPrimingReplaysOnlyTheNewestPairs() throws {
+        let c = configuration()
+        MLXRandom.seed(8421)
+        let target = Qwen4ExpTextModel(c)
+        let bounded = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 8)
+        let whole = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 0)
+        whole.update(parameters: bounded.parameters())
+        eval(target.parameters(), bounded.parameters(), whole.parameters())
+        #expect(bounded.primeTokenLimit == 8 && whole.primeTokenLimit == 0)
+
+        let state = bounded.makeRequestState()
+        let reference = whole.makeRequestState()
+        defer {
+            bounded.releaseRequestState(state)
+            whole.releaseRequestState(reference)
+        }
+        // 24 trusted pairs plus the carry: the bounded head replays the newest
+        // seven pairs and the carry; the reference sees only those pairs.
+        observe(bounded, state, range: 0..<25)
+        observe(whole, reference, range: 17..<25)
+        let first = draft(bounded, state, seed: 25)
+        let expected = draft(whole, reference, seed: 25)
+        #expect(first.asArray(Float.self) == expected.asArray(Float.self))
+        // Discard restores the whole trusted history for a retry.
+        bounded.discardRound(requestState: state)
+        #expect(state.committedInputCount == 24 && state.stagedInputCount == 0)
+        let retried = draft(bounded, state, seed: 25)
+        #expect(retried.asArray(Float.self) == first.asArray(Float.self))
+        settle(bounded, state)
+        let settled = try bounded.snapshotRequestState(state)
+        #expect(settled.cacheLayers[0].offset == 8)
+        #expect(settled.logicalInputBase == 17)
+        #expect(settled.committedInputCount == 25)
+        // A warm head is never bounded again.
+        observe(bounded, state, range: 26..<40)
+        _ = draft(bounded, state, seed: 40)
+        settle(bounded, state)
+        #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_moe_text", override: nil) == 4096)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_exp_text", override: nil) == 0)
     }
 
     @Test func coldSkipDiscardRestoresTrustedHistoryForRetry() throws {

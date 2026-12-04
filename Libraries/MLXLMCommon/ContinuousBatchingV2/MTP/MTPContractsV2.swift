@@ -470,6 +470,12 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// The largest host token id among trusted target tokens the request just
+    /// committed: prompt and decode inputs, each round's seed, and each
+    /// round's kept tokens. Host integers only, never device work, so a
+    /// drafter may adapt its proposals to the request's token range. Drafts
+    /// only decide how many target tokens a round accepts. Default no-op.
+    func observeCommittedHostTokens(maximum: Int, requestState: any CBv2MTPRequestState)
     /// Opt-in observation-fenced assistants receive this after all current
     /// evaluationTargets have completed, before finalization/retirement. A
     /// model may drain its retained construction stream and reconcile measured
@@ -495,6 +501,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func observeCommittedHostTokens(
+        maximum: Int, requestState: any CBv2MTPRequestState
+    ) {}
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],

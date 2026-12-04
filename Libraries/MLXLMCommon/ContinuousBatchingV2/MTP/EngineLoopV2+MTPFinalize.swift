@@ -589,6 +589,9 @@ extension EngineLoopV2 {
                         batchIndex ..< batchIndex + 1,
                         0 ..< committedDraftCount,
                         0...])
+                if let maximum = kept.max() {
+                    stateful.observeCommittedHostTokens(maximum: maximum, requestState: state)
+                }
             }
             if rejected > 0 {
                 scheduler.discardPendingSamples(id: id, count: rejected)

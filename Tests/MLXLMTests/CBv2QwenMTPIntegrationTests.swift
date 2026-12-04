@@ -93,6 +93,11 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     var requestStateTokenGranularity: Int { 256 }
     var requestStateTokenAllocationPadding: Int { 1 }
     var refreshesColdCostEstimates: Bool { coldBaselineWarmup }
+    /// Every `observeCommittedHostTokens` maximum, in call order.
+    private(set) var hostTokenMaxima: [Int] = []
+    func observeCommittedHostTokens(maximum: Int, requestState: any CBv2MTPRequestState) {
+        hostTokenMaxima.append(maximum)
+    }
 
     func makeRequestState() -> any CBv2MTPRequestState {
         created += 1
@@ -907,6 +912,12 @@ struct CBv2QwenMTPIntegrationTests {
             await mtp.shutdown()
 
             #expect(actual.tokens == expected.tokens)
+            // Host token ids reach the drafter: the prompt, every round's
+            // seed and kept tokens, never a value the request did not commit.
+            let committed = Set([2, 4, 6] + actual.tokens)
+            #expect(drafter.hostTokenMaxima.contains(6))
+            #expect(drafter.hostTokenMaxima.allSatisfy { committed.contains($0) })
+            #expect(drafter.hostTokenMaxima.count > 2)
             #expect(metrics.rectangularVerificationRounds == 0)
             #expect(metrics.serialVerificationRounds > 0)
             #expect(drafter.created > 0)
