@@ -304,13 +304,21 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
 
         // MoE block (4-bit experts, 8-bit shared), 4 layers chained.
         let blocks = try (0 ..< 4).map { try a3bMoE(seed: UInt64(1_000 + $0)) }
-        for adjacent in [false, true] {
-            for ownLaunch in [false, true] {
+        // Rows routed independently, and rows half of which repeat others
+        // (shared experts): tiles on y, rows adjacent, rows adjacent with the
+        // routed assignments in expert order.
+        for repeated in [false, true] {
+            for (adjacent, expertOrder) in [(false, false), (true, false), (true, true)] {
                 var costs: [Int: Double] = [:]
                 for rows in rowCounts {
-                    let x0 = input(rows: rows, seed: UInt64(1_100 + rows))
+                    var x0 = input(rows: rows, seed: UInt64(1_100 + rows))
+                    if repeated, rows > 1 {
+                        let half = (rows + 1) / 2
+                        x0 = concatenated([x0[0 ..< half], x0[0 ..< (rows - half)]], axis: 0)
+                        eval(x0)
+                    }
                     costs[rows] = Qwen4ExpMoEDecodeFolds.$rowsAdjacentOverride.withValue(adjacent) {
-                        Qwen4ExpMoEDecodeFolds.$routerLaunchOverride.withValue(ownLaunch) {
+                        Qwen4ExpAffineQMV.$expertOrderOverride.withValue(expertOrder) {
                             medianMillis {
                                 var x = x0
                                 for block in blocks { x = block(x) }
@@ -320,7 +328,7 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
                     }
                 }
                 report(
-                    "moe.block adjacent=\(adjacent) routerLaunch=\(ownLaunch)",
+                    "moe.block repeated=\(repeated) adjacent=\(adjacent) expertOrder=\(expertOrder)",
                     layers: blocks.count, costs)
             }
         }

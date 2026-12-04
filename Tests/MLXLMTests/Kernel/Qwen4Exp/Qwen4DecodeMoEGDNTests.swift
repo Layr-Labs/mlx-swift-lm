@@ -1026,6 +1026,41 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Multirow fronts whose ids were routed in their own launch dispatch
+    /// each routed tile's assignments in expert order: the same bits as the
+    /// rows' slot order and as tiles on y, with rows that share every expert
+    /// (repeated rows) and rows that mostly do not, at 4, 5 and 8 rows and a
+    /// 4x3 cohort window.
+    func testQwen4MultirowMoEExpertOrderKeepsBytes() throws {
+        XCTAssertTrue(Qwen4ExpAffineQMV.hasExpertOrderKernel)
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            let block = try qwen4A3BMoE(seed: 127)
+            for (rows, columns, repeated) in [
+                (4, 1, false), (5, 1, true), (8, 1, false), (8, 1, true), (4, 3, true),
+            ] {
+                var x = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(3_900 + rows * 10 + columns))
+                ) {
+                    (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+                }
+                if repeated {
+                    let half = (rows + 1) / 2
+                    x = concatenated([x[0 ..< half], x[0 ..< (rows - half)]], axis: 0)
+                }
+                eval(x)
+                let ordered = Qwen4ExpAffineQMV.$expertOrderOverride.withValue(true) { block(x) }
+                let slots = Qwen4ExpAffineQMV.$expertOrderOverride.withValue(false) { block(x) }
+                let tiled = Qwen4ExpMoEDecodeFolds.$rowsAdjacentOverride.withValue(false) {
+                    block(x)
+                }
+                eval(ordered, slots, tiled)
+                let label = "\(rows)x\(columns) repeated=\(repeated)"
+                assertBitIdentical(ordered, slots, "expert vs slot order \(label)")
+                assertBitIdentical(ordered, tiled, "expert order vs tiles on y \(label)")
+            }
+        }
+    }
+
     /// The QSA projection fold over exact multirow rows `[B, 1, 2048]`: every
     /// row equals its own one-row fold.
     func testQwen4MultirowQSAProjectionFoldKeepsEachRowsBytes() throws {
