@@ -6,6 +6,10 @@ import MLX
 public protocol CBv2Qwen4BatchCapabilityConfiguring: AnyObject {
     var cbv2Qwen4BatchedAttentionEnabled: Bool { get }
     var cbv2Qwen4MaximumBatchRows: Int { get }
+    /// Whether the target batches when the provider makes no explicit
+    /// choice: true for exact multirow targets (batched rows keep their
+    /// one-row bytes), false for the experimental four-row candidate.
+    var cbv2Qwen4BatchesByDefault: Bool { get }
     func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws
     func cbv2InstallQwen4BatchedAttention(enabled: Bool) throws
 }
@@ -29,6 +33,8 @@ extension CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4MaximumBatchRows: Int {
         cbv2Qwen4BatchedAttentionEnabled ? CBv2Qwen4BatchPolicy.maximumCandidateRows : 1
     }
+
+    public var cbv2Qwen4BatchesByDefault: Bool { false }
 }
 
 /// QSA decomposes attention after the batched projections. These views borrow

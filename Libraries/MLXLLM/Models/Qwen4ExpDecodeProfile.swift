@@ -79,6 +79,7 @@ enum Qwen4ExpDecodeProfile {
     struct CoarseSample {
         let callIndex: Int
         let contextTokens: Int
+        var rows: Int = 1
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
     }
 
@@ -131,13 +132,26 @@ enum Qwen4ExpDecodeProfile {
             environment: environment)
     }
 
+    /// `DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_ROWS` (default 1): most decode
+    /// rows a sampled call may carry. Raising it attributes exact multirow
+    /// steps (`Qwen4ExpMultirow`); the default keeps Fusion's B1 predicate.
+    static func maxRows(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
+        profileInt(
+            "DARKBLOOM_QWEN4_DECODE_PROFILE_MAX_ROWS", default: 1, minimum: 1,
+            environment: environment)
+    }
+
     /// Fusion `_new_decode_profile_sample` predicate: ordinary B1/T1 text decode
-    /// (widened to `maxWidth` when the operator asks for verify-width samples).
+    /// (widened to `maxWidth` when the operator asks for verify-width samples,
+    /// and to `maxRows` decode rows).
     static func isOrdinaryDecode(
         inputs: MLXArray, inputEmbeddings: MLXArray?, contextTokens: Int,
-        maxWidth: Int = Qwen4ExpDecodeProfile.maxWidth()
+        maxWidth: Int = Qwen4ExpDecodeProfile.maxWidth(),
+        maxRows: Int = Qwen4ExpDecodeProfile.maxRows()
     ) -> Bool {
-        inputEmbeddings == nil && inputs.ndim == 2 && inputs.dim(0) == 1
+        inputEmbeddings == nil && inputs.ndim == 2 && (1 ... maxRows).contains(inputs.dim(0))
             && (1 ... maxWidth).contains(inputs.dim(1))
             && contextTokens > 0
     }
@@ -326,7 +340,8 @@ enum Qwen4ExpDecodeProfile {
         guard shouldSample(callIndex: callIndex, warmup: warmup, interval: interval) else {
             return nil
         }
-        return CoarseSample(callIndex: callIndex, contextTokens: contextTokens)
+        return CoarseSample(
+            callIndex: callIndex, contextTokens: contextTokens, rows: inputs.dim(0))
     }
 
     static func endCoarse(_ sample: CoarseSample, logits: MLXArray, buildStart: UInt64) {
@@ -344,7 +359,8 @@ enum Qwen4ExpDecodeProfile {
                 + "context=\(sample.contextTokens) graph_build=\(fmt(buildMs))ms "
                 + "graph_build_cpu=\(fmt(cpuMs))ms "
                 + "graph_build_blocked=\(fmt(max(0, buildMs - cpuMs)))ms "
-                + "final_eval=\(fmt(evalMs))ms total=\(fmt(buildMs + evalMs))ms")
+                + "final_eval=\(fmt(evalMs))ms total=\(fmt(buildMs + evalMs))ms"
+                + (sample.rows > 1 ? " rows=\(sample.rows)" : ""))
     }
 
     // MARK: - Logits / stage dump (parity forensics)

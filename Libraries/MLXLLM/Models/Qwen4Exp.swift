@@ -527,6 +527,8 @@ final class Qwen4ExpGatedResidual: Module {
     let hiddenSize: Int
     let hcLowrank: Int
     let useCombine: Bool
+    /// `Qwen4ExpMultirow`: decode rows `[B, 1, W]` keep their one-row bits.
+    let exactMultirow: Bool
 
     @ModuleInfo(key: "hc_norm") var hcNorm: Qwen4ExpRMSNorm
     @ModuleInfo(key: "input_mix_weight_down") var inputMixWeightDown: Linear
@@ -538,6 +540,7 @@ final class Qwen4ExpGatedResidual: Module {
         self.hiddenSize = args.hiddenSize
         self.hcLowrank = args.hcLowrank
         self.useCombine = useCombine
+        self.exactMultirow = Qwen4ExpMultirow.isEnabled(modelType: args.modelType)
         let hcHidden = args.hcCount * args.hiddenSize
         _hcNorm.wrappedValue = Qwen4ExpRMSNorm(
             dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize)
@@ -590,6 +593,9 @@ final class Qwen4ExpGatedResidual: Module {
     #endif
 
     private func project(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
+        if foldsRows(hyperInput) {
+            return projectRows(hyperInput)
+        }
         if Qwen4ExpHyperConnectionCompile.eligible(hyperInput) {
             if let plan = fusedPlan(hyperInput), let blockInjectWeight,
                 let out = Qwen4ExpHCFused.apply(
@@ -624,16 +630,45 @@ final class Qwen4ExpGatedResidual: Module {
     func canInjectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray) -> Bool {
         guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(), Qwen4ExpFusions.isEnabled,
             useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
-            injection.dtype == .bfloat16, Qwen4ExpHyperConnectionCompile.eligible(hyper)
+            injection.dtype == .bfloat16
         else { return false }
         let leading = Array(hyper.shape.dropLast())
-        return branch.shape == leading + [hiddenSize] && injection.shape == leading + [hcCount]
+        guard branch.shape == leading + [hiddenSize], injection.shape == leading + [hcCount]
+        else { return false }
+        if foldsRows(hyper) {
+            // Only the fused mixer's per-token kernels reproduce each row's
+            // one-row injected call; otherwise the caller injects, then
+            // projects row by row (`projectRows`), the same bits.
+            return foldedPlan(hyper) != nil
+        }
+        return Qwen4ExpHyperConnectionCompile.eligible(hyper)
     }
 
     /// Call only where `canInjectThenProject` holds.
     func injectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
         -> (MLXArray, MLXArray, MLXArray)
     {
+        if foldsRows(hyper) {
+            let rows = hyper.dim(0)
+            if let plan = foldedPlan(hyper), let blockInjectWeight,
+                let out = Qwen4ExpHCFused.apply(
+                    plan, hyper: hyper.reshaped(1, rows, -1),
+                    pending: (branch.reshaped(1, rows, -1), injection.reshaped(1, rows, -1)),
+                    norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight)
+            {
+                Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+                return (
+                    out.0.reshaped(rows, 1, -1), out.1.reshaped(rows, 1, -1),
+                    out.2.reshaped(rows, 1, -1)
+                )
+            }
+            let hidden =
+                Qwen4ExpFusions.isEnabled
+                ? Qwen4ExpFusions.hyperInjection(branch: branch, hyper: hyper, injection: injection)
+                : Self.hyperInjectionGraph(branch: branch, hyper: hyper, injection: injection)
+            let projected = projectRows(hidden)
+            return (hidden, projected.mixed, projected.injection)
+        }
         if let plan = fusedPlan(hyper), let blockInjectWeight,
             let out = Qwen4ExpHCFused.apply(
                 plan, hyper: hyper, pending: (branch, injection), norm: hcNorm,
@@ -654,10 +689,48 @@ final class Qwen4ExpGatedResidual: Module {
 
     /// The three-launch mixer (`Qwen4ExpHCFused`) where it reproduces this
     /// mixer's compiled trace exactly.
-    func fusedPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.Plan? {
+    func fusedPlan(_ hyper: MLXArray, foldedRows: Bool = false) -> Qwen4ExpHCFused.Plan? {
         Qwen4ExpHCFused.plan(
             hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight,
-            up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize)
+            up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize,
+            foldedRows: foldedRows)
+    }
+
+    /// Exact multirow decode rows `[B, 1, W]` (`Qwen4ExpMultirow`).
+    func foldsRows(_ hyper: MLXArray) -> Bool {
+        exactMultirow && hyper.ndim == 3 && Qwen4ExpMultirow.isMultirowDecode(hyper)
+    }
+
+    /// The fused mixer for decode rows folded into the window `[1, B, W]`,
+    /// where the one-row call would take it too (compiled decode on).
+    private func foldedPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.Plan? {
+        let window = hyper.reshaped(1, hyper.dim(0), hyper.dim(2))
+        guard Qwen4ExpHyperConnectionCompile.eligible(window) else { return nil }
+        return fusedPlan(window, foldedRows: true)
+    }
+
+    /// Each decode row's own one-row bits: the fused mixer's per-token
+    /// kernels on the folded window (column t equals the T = 1 launch on row
+    /// t), else every row through its own call.
+    private func projectRows(_ hyper: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
+        let rows = hyper.dim(0)
+        if let plan = foldedPlan(hyper), let blockInjectWeight,
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: hyper.reshaped(1, rows, -1), pending: nil, norm: hcNorm,
+                down: inputMixWeightDown, injection: blockInjectWeight)
+        {
+            return (out.1.reshaped(rows, 1, -1), out.2.reshaped(rows, 1, -1))
+        }
+        var mixed: [MLXArray] = []
+        var injections: [MLXArray] = []
+        mixed.reserveCapacity(rows)
+        injections.reserveCapacity(rows)
+        for row in 0 ..< rows {
+            let projected = project(hyper[row ..< row + 1])
+            mixed.append(projected.mixed)
+            injections.append(projected.injection)
+        }
+        return (concatenated(mixed, axis: 0), concatenated(injections, axis: 0))
     }
 
     /// `Qwen4ExpFusions.hyperInjection`'s graph, uncompiled.
@@ -777,7 +850,10 @@ final class Qwen4ExpQSAIndexer: Module {
 }
 
 final class Qwen4ExpAttention: Module {
-    var batchedQSAEnabled = Qwen4ExpBatchedQSA.isEnabled()
+    var batchedQSAEnabled: Bool
+    /// Rows one multirow call may carry: `Qwen4ExpMultirow.maximumRows` on an
+    /// exact multirow target, the four-row candidate otherwise.
+    let maximumBatchRows: Int
     let attentionHeads: Int
     let kvHeads: Int
     let headDim: Int
@@ -794,6 +870,10 @@ final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpQSAIndexer
 
     init(_ args: Qwen4ExpTextConfiguration) {
+        let exactMultirow = Qwen4ExpMultirow.isEnabled(modelType: args.modelType)
+        self.batchedQSAEnabled = Qwen4ExpBatchedQSA.isEnabled() || exactMultirow
+        self.maximumBatchRows =
+            exactMultirow ? Qwen4ExpMultirow.maximumRows : CBv2Qwen4BatchPolicy.maximumCandidateRows
         self.attentionHeads = args.attentionHeads
         self.kvHeads = args.kvHeads
         self.headDim = args.headDim
@@ -869,7 +949,7 @@ final class Qwen4ExpAttention: Module {
         precondition(
             B == 1
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
-                    && B <= CBv2Qwen4BatchPolicy.maximumCandidateRows),
+                    && B <= maximumBatchRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
         let qSplit = qwen4Linear(qProj, x).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)
@@ -1355,6 +1435,8 @@ final class Qwen4ExpAttention: Module {
 final class Qwen4ExpDecoderLayer: Module {
     let isLinear: Bool
     let hasPLE: Bool
+    /// `Qwen4ExpMultirow`, fixed at construction.
+    let exactMultirow: Bool
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen35GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4ExpAttention?
@@ -1370,6 +1452,7 @@ final class Qwen4ExpDecoderLayer: Module {
         let layerType = args.layerTypes[layerIdx]
         self.isLinear = layerType == "linear_attention"
         self.hasPLE = args.pleLayerIds.contains(layerIdx + 1)
+        self.exactMultirow = Qwen4ExpMultirow.isEnabled(modelType: args.modelType)
         let bridge = try args.qwen35BridgeConfiguration()
         if isLinear {
             _linearAttn.wrappedValue = Qwen35GatedDeltaNet(
@@ -1558,9 +1641,19 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
-        let mlpBranch = P.stage("moe") { mlp(mlpMixed) }
+        let mlpBranch = P.stage("moe") { routedMLP(mlpMixed) }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
+    }
+
+    /// Exact multirow decode rows never sort their expert assignments: at
+    /// 64 (eight top-8 rows) SwitchGLU would group them by expert and reduce
+    /// through the sorted path, which rounds differently from the unsorted
+    /// reduction every smaller cohort and the one-row call use. Unsorted,
+    /// each (row, expert) pair stays its own M = 1 gathered product.
+    private func routedMLP(_ x: MLXArray) -> MLXArray {
+        guard exactMultirow, Qwen4ExpMultirow.isMultirowDecode(x) else { return mlp(x) }
+        return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 
     private func applyHyperInjection(
@@ -1577,6 +1670,8 @@ final class Qwen4ExpDecoderLayer: Module {
 
 final class Qwen4ExpTextModelInner: Module {
     let configuration: Qwen4ExpTextConfiguration
+    /// `Qwen4ExpMultirow`, fixed at construction.
+    let exactMultirow: Bool
     let batchingPolicy = Qwen4ExpBatchedQSAPolicyState()
     var currentBatchedQSAPolicy: Bool {
         let attention = layers.compactMap(\.selfAttn)
@@ -1588,6 +1683,7 @@ final class Qwen4ExpTextModelInner: Module {
 
     init(_ args: Qwen4ExpTextConfiguration, mmapPLE: Bool) throws {
         self.configuration = args
+        self.exactMultirow = Qwen4ExpMultirow.isEnabled(modelType: args.modelType)
         _embedTokens.wrappedValue = Embedding(
             embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
         _layers.wrappedValue = try (0 ..< args.hiddenLayers).map { index in
