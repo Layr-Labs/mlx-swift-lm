@@ -873,6 +873,8 @@ final class Qwen4ExpAttention: Module {
     let scale: Float
     let rope: RoPELayer
     let mrope: Qwen35MRoPE
+    /// Exact multirow dense rows' index history, one bank per layer.
+    private let indexRowBatch = Qwen4ExpIndexRowBatch()
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -1063,6 +1065,13 @@ final class Qwen4ExpAttention: Module {
         // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
         // views then only carry each row's index side-state.
         let bankAttends = Qwen4ExpMultirow.bankAttention && bank is PagedLayerCache
+        // Every row's index window in one write per array where each row has
+        // committed history (`Qwen4ExpIndexRowBatch`), else row by row.
+        let indexedTogether =
+            Qwen4ExpMultirow.indexRowBatch
+            && indexRowBatch.append(
+                views: scope.caches, offsets: offsets, length: L, rawKeys: window.rawKeys,
+                positions: window.positions, compressRatio: indexer.compressRatio)
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(B)
         for (row, view) in scope.caches.enumerated() {
@@ -1070,12 +1079,14 @@ final class Qwen4ExpAttention: Module {
             // Dense attention does not read the index history. A row without
             // committed history (for example an assistant head that replayed
             // only K/V) clears its side-state exactly as its one-row call does.
-            _ = updateIndexer(
-                hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
-                textPositions: nil, length: L,
-                prepared: {
-                    (window.queries[slice], window.rawKeys[slice], window.positions[slice])
-                })
+            if !indexedTogether {
+                _ = updateIndexer(
+                    hidden: x[slice], cache: view, offset: offsets[row], positionIds: nil,
+                    textPositions: nil, length: L,
+                    prepared: {
+                        (window.queries[slice], window.rawKeys[slice], window.positions[slice])
+                    })
+            }
             Qwen4ExpQSAInvocation.recordDense()
             // Bank rows are harvested after the bank call below.
             if bankAttends { continue }

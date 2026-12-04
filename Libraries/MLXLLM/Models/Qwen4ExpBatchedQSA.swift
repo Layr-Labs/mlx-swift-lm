@@ -151,6 +151,15 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Dense rows append their QSA index windows to one cohort bank per
+    /// layer (`Qwen4ExpIndexRowBatch`); `DARKBLOOM_QWEN4_INDEX_ROW_BATCH=0`
+    /// appends row by row.
+    static let indexRowBatch: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_INDEX_ROW_BATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
     static let denseRows: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -169,6 +178,131 @@ public enum Qwen4ExpMultirow {
         x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
             && (1 ... maximumWindow).contains(x.dim(1))
     }
+}
+
+/// The QSA index history (raw index keys and positions) of an exact multirow
+/// cohort's dense rows in one bank per layer: `[B, capacity, D]` keys and
+/// `[B, capacity]` positions. Each step writes every row's window at its own
+/// offset with one scatter per array, instead of two writes per row, and
+/// hands each row a `[1, capacity, ...]` view of its bank row. The values a
+/// row holds are exactly those its own appends would hold; only the backing
+/// is shared. The bank is reused while the same rows come back holding the
+/// views it handed out; otherwise it is rebuilt from the rows' histories (one
+/// copy per row).
+final class Qwen4ExpIndexRowBatch {
+    private var keys: MLXArray?
+    private var positions: MLXArray?
+    private var owners: [ObjectIdentifier] = []
+    private var handed: [(keys: MLXArray, positions: MLXArray)] = []
+
+    /// Append `rawKeys` `[B, L, D]` and text `positions` `[B, L]` at each row's
+    /// `offsets[row]` with `updateIndexer`'s frontier rules. False (nothing
+    /// written) where a row needs the one-row path: no committed history,
+    /// the first window, multimodal positions or a different layout.
+    func append(
+        views: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
+        offsets: [Int], length: Int, rawKeys: MLXArray, positions window: MLXArray,
+        compressRatio: Int
+    ) -> Bool {
+        let rows = views.count
+        guard rows > 1, offsets.count == rows, length > 0,
+            rawKeys.ndim == 3, rawKeys.dim(0) == rows, rawKeys.dim(1) == length,
+            window.ndim == 2, window.dim(0) == rows, window.dim(1) == length,
+            Qwen4ExpIndexCapacity.isEnabled()
+        else { return false }
+        let width = rawKeys.dim(2)
+        var owners: [ObjectIdentifier] = []
+        owners.reserveCapacity(rows)
+        for (row, view) in views.enumerated() {
+            guard let layer = view as? PagedLayerCache, layer.rows.count == 1 else { return false }
+            if view.qwen4IndexKeys == nil {
+                _ = CBv2Qwen4IndexerBind.restore(view, from: layer.rows[0])
+            }
+            guard offsets[row] > 0,
+                let keys = view.qwen4IndexKeys, let stored = view.qwen4IndexPositionIds,
+                keys.ndim == 3, keys.dim(0) == 1, keys.dim(2) == width,
+                keys.dtype == rawKeys.dtype,
+                stored.ndim == 2, stored.dim(0) == 1, stored.dtype == window.dtype,
+                CBv2Qwen4IndexerFrontier.covers(
+                    offsets[row], count: view.qwen4IndexTokenCount, keys: keys,
+                    positions: stored)
+            else { return false }
+            owners.append(ObjectIdentifier(layer.rows[0]))
+        }
+        for (row, view) in views.enumerated() {
+            Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+                cache: view, committedTokens: offsets[row], compressRatio: compressRatio)
+        }
+        let ends = offsets.map { $0 + length }
+        let needed = ends.max() ?? 0
+        var bankKeys: MLXArray
+        var bankPositions: MLXArray
+        if let keys, let positions, owners == self.owners, handed.count == rows,
+            zip(views, handed).allSatisfy({
+                $0.qwen4IndexKeys === $1.keys && $0.qwen4IndexPositionIds === $1.positions
+            })
+        {
+            if keys.dim(1) >= needed {
+                bankKeys = keys
+                bankPositions = positions
+            } else {
+                let capacity = Qwen4ExpIndexCapacity.growthCapacity(
+                    current: keys.dim(1), needed: needed, step: Qwen4ExpPooledIndex.tokenStep)
+                bankKeys = MLXArray.zeros([rows, capacity, width], dtype: keys.dtype)
+                bankKeys[0..., 0 ..< keys.dim(1), 0...] = keys
+                bankPositions = MLXArray.zeros([rows, capacity], dtype: positions.dtype)
+                bankPositions[0..., 0 ..< positions.dim(1)] = positions
+            }
+        } else {
+            let capacity = Qwen4ExpIndexCapacity.growthCapacity(
+                current: 0, needed: needed, step: Qwen4ExpPooledIndex.tokenStep)
+            bankKeys = MLXArray.zeros([rows, capacity, width], dtype: rawKeys.dtype)
+            bankPositions = MLXArray.zeros([rows, capacity], dtype: window.dtype)
+            for (row, view) in views.enumerated() {
+                let offset = offsets[row]
+                bankKeys[row ..< row + 1, 0 ..< offset, 0...] =
+                    view.qwen4IndexKeys![0..., 0 ..< offset, 0...]
+                bankPositions[row ..< row + 1, 0 ..< offset] =
+                    view.qwen4IndexPositionIds![0..., 0 ..< offset]
+            }
+        }
+        let capacity = bankKeys.dim(1)
+        var slots: [Int32] = []
+        slots.reserveCapacity(rows * length)
+        for row in 0 ..< rows {
+            for column in 0 ..< length { slots.append(Int32(row * capacity + offsets[row] + column)) }
+        }
+        let index = MLXArray(slots)
+        var flatKeys = bankKeys.reshaped(rows * capacity, width)
+        flatKeys[index] = rawKeys.reshaped(rows * length, width)
+        bankKeys = flatKeys.reshaped(rows, capacity, width)
+        var flatPositions = bankPositions.reshaped(rows * capacity)
+        flatPositions[index] = window.reshaped(rows * length)
+        bankPositions = flatPositions.reshaped(rows, capacity)
+        var handed: [(keys: MLXArray, positions: MLXArray)] = []
+        handed.reserveCapacity(rows)
+        for (row, view) in views.enumerated() {
+            let rowKeys = bankKeys[row ..< row + 1]
+            let rowPositions = bankPositions[row ..< row + 1]
+            view.qwen4IndexKeys = rowKeys
+            view.qwen4IndexPositionIds = rowPositions
+            view.qwen4IndexTokenCount = ends[row]
+            handed.append((rowKeys, rowPositions))
+        }
+        self.keys = bankKeys
+        self.positions = bankPositions
+        self.owners = owners
+        self.handed = handed
+        Qwen4ExpIndexRowBatchInvocation.record(rows: rows)
+        return true
+    }
+}
+
+enum Qwen4ExpIndexRowBatchInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    static func record(rows: Int) { lock.withLock { calls += 1 } }
+    static func snapshot() -> Int { lock.withLock { calls } }
 }
 
 /// Experimental multirow QSA. Production admission uses this same exact

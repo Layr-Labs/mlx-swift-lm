@@ -314,7 +314,10 @@ struct Qwen4MultirowEngineTests {
             expected.merge(try await run(1, [request])) { $1 }
         }
         Qwen4ExpBatchedQSAInvocation.reset()
+        let banked = Qwen4ExpIndexRowBatchInvocation.snapshot()
         let together = try await run(3, requests)
+        // Dense cohort rows appended their index windows to one bank per layer.
+        #expect(Qwen4ExpIndexRowBatchInvocation.snapshot() > banked)
         for request in requests {
             #expect(together[request.id] == expected[request.id], "depth \(depth) \(request.id)")
         }
@@ -362,7 +365,9 @@ struct Qwen4MultirowEngineTests {
             let alone = try await budgetRun(target, depth: depth, rows: 1, [request])
             expected[request.id] = alone[request.id]?.tokens
         }
+        let banked = Qwen4ExpIndexRowBatchInvocation.snapshot()
         let together = try await budgetRun(target, depth: depth, rows: 2, requests)
+        #expect(Qwen4ExpIndexRowBatchInvocation.snapshot() > banked)
         for request in requests {
             #expect(together[request.id]?.finishReason == .length, "\(request.id)")
             #expect(together[request.id]?.tokens == expected[request.id], "depth \(depth) \(request.id)")
