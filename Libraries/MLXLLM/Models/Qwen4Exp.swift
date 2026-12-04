@@ -1624,7 +1624,15 @@ final class Qwen4ExpDecoderLayer: Module {
                         preferCapturedStacks: true)
                 } else {
                     linearAttn!.cbv2Forward(
-                        attnMixed, modelLayerIndex: modelLayerIndex,
+                        Qwen4ExpStageRepeat.chained("gdn", attnMixed) { input in
+                            self.linearAttn!.cbv2Recurrent(
+                                input,
+                                states: recurrentState.map {
+                                    $0.inputState(modelLayerIndex: modelLayerIndex)
+                                }
+                            ).output
+                        },
+                        modelLayerIndex: modelLayerIndex,
                         recurrentState: recurrentState)
                 }
             }
@@ -1643,9 +1651,13 @@ final class Qwen4ExpDecoderLayer: Module {
         if mlpHyperConnection.canInjectThenProject(
             branch: attnBranch, hyper: attnHyper, injection: attnInject)
         {
+            let hcBranch = Qwen4ExpStageRepeat.chained("hc", attnBranch) {
+                self.mlpHyperConnection.injectThenProject(
+                    branch: $0, hyper: attnHyper, injection: attnInject).1
+            }
             (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
                 mlpHyperConnection.injectThenProject(
-                    branch: attnBranch, hyper: attnHyper, injection: attnInject)
+                    branch: hcBranch, hyper: attnHyper, injection: attnInject)
             }
             hiddenStates = mlpHyper
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
@@ -1654,12 +1666,17 @@ final class Qwen4ExpDecoderLayer: Module {
                 applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
             }
             P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+            hiddenStates = Qwen4ExpStageRepeat.chained("hc", hiddenStates) {
+                self.mlpHyperConnection($0).0
+            }
             (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
                 mlpHyperConnection(hiddenStates)
             }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
-        let mlpBranch = P.stage("moe") { routedMLP(mlpMixed) }
+        let mlpBranch = P.stage("moe") {
+            routedMLP(Qwen4ExpStageRepeat.chained("moe", mlpMixed) { self.routedMLP($0) })
+        }
         P.dumpStage("moe", layer: modelLayerIndex, mlpBranch)
         return .pending(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
@@ -2674,5 +2691,41 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
         _ logits: MLXArray
     ) -> (ids: MLXArray, values: MLXArray) {
         languageModel.cbv2MTPTopTwo(logits)
+    }
+}
+
+
+/// Diagnostic only: `DARKBLOOM_QWEN4_STAGE_REPEAT=<stage>:<k>` (stage `moe`,
+/// `gdn` or `hc`) runs every call of that decode stage k times, each extra
+/// call chained to the next through `x + y[..., :1] * 0` (one launch, the same
+/// input values), so a bench's step-time delta divided by (k - 1) x calls is
+/// the stage's pipelined per-call cost. The GDN extras run the step without
+/// staging state; the real call stages it. Read once per process; unset by
+/// default (no extra calls).
+enum Qwen4ExpStageRepeat {
+    static let spec: (stage: String, count: Int)? = {
+        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_STAGE_REPEAT"] else {
+            return nil
+        }
+        let parts = raw.split(separator: ":")
+        guard parts.count == 2, let count = Int(parts[1]), count >= 2 else { return nil }
+        return (String(parts[0]).lowercased(), count)
+    }()
+
+    private static let chainCompiled: @Sendable ([MLXArray]) -> [MLXArray] = compile(
+        shapeless: true
+    ) { args in
+        [args[0] + args[1] * 0]
+    }
+
+    /// `x` after `count - 1` chained extra calls of `body` (or `x` itself).
+    static func chained(_ stage: String, _ x: MLXArray, _ body: (MLXArray) -> MLXArray) -> MLXArray {
+        guard let spec, spec.stage == stage else { return x }
+        var input = x
+        for _ in 1 ..< spec.count {
+            let y = body(input)
+            input = chainCompiled([input, y[.ellipsis, 0 ..< 1]])[0]
+        }
+        return input
     }
 }
