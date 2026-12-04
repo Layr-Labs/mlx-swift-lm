@@ -478,6 +478,30 @@ public enum Qwen4ExpHyperConnectionCompile: Sendable {
             && hyperInput.dtype == .bfloat16 && isEnabled()
     }
 
+    /// The attention branch's injection runs inside the MLP mixer's compiled
+    /// call. Kill: `DARKBLOOM_QWEN4_HC_FUSE_RESIDUAL=0`.
+    public static let residualFusionEnvFlag = "DARKBLOOM_QWEN4_HC_FUSE_RESIDUAL"
+    nonisolated(unsafe) private static var fusedResidualCalls = 0
+
+    public static func residualFusionEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        guard
+            let raw = environment[residualFusionEnvFlag]?.trimmingCharacters(in: .whitespaces)
+                .lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+
+    static func recordFusedResidual() {
+        lock.withLock { fusedResidualCalls += 1 }
+    }
+
+    /// Residual injections that ran inside the following mixer's call.
+    public static func fusedResidualSnapshot() -> Int {
+        lock.withLock { fusedResidualCalls }
+    }
+
     static func recordCompiled() {
         lock.withLock { compiledCalls += 1 }
     }
@@ -581,6 +605,62 @@ final class Qwen4ExpGatedResidual: Module {
         testPathLock.withLock { testCanonicalCalls += 1 }
         #endif
         return projectCanonical(hyperInput)
+    }
+
+    /// The previous branch's injection `keep(hyper + branch ⊗ injection)` and
+    /// this mixer's projection as ONE compiled call (decode and verify):
+    /// `(hidden, mixed, injection)`. The ops and dtypes are those of
+    /// `applyHyperInjection` then `project`, so the outputs are bit-identical
+    /// to the two calls; MLX fuses the injection into the norm's first kernel
+    /// and the host builds one call, not two. Applies only where both calls
+    /// would run compiled (`canInjectThenProject`).
+    func canInjectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray) -> Bool {
+        guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(), Qwen4ExpFusions.isEnabled,
+            useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
+            injection.dtype == .bfloat16, Qwen4ExpHyperConnectionCompile.eligible(hyper)
+        else { return false }
+        let leading = Array(hyper.shape.dropLast())
+        return branch.shape == leading + [hiddenSize] && injection.shape == leading + [hcCount]
+    }
+
+    /// Call only where `canInjectThenProject` holds.
+    func injectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+        -> (MLXArray, MLXArray, MLXArray)
+    {
+        let out = compiledInjectDecodeForward()([branch, hyper, injection])
+        precondition(out.count == 3, "Qwen4 fused hyper-connection call returned \(out.count)")
+        Qwen4ExpHyperConnectionCompile.recordCompiled()
+        Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+        #if DEBUG
+        testPathLock.withLock { testCompiledCalls += 1 }
+        #endif
+        return (out[0], out[1], out[2])
+    }
+
+    /// `Qwen4ExpFusions.hyperInjection`'s graph, uncompiled.
+    static func hyperInjectionGraph(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
+        -> MLXArray
+    {
+        let weighted = branch.expandedDimensions(axis: -2) * injection.expandedDimensions(axis: -1)
+        return Qwen4ExpActivation.keep(hyper + weighted.reshaped(hyper.shape))
+    }
+
+    private var compiledInjectDecode: (@Sendable ([MLXArray]) -> [MLXArray])?
+
+    private func compiledInjectDecodeForward() -> @Sendable ([MLXArray]) -> [MLXArray] {
+        compiledDecodeLock.withLock {
+            if let compiledInjectDecode { return compiledInjectDecode }
+            nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
+                [unowned self] (args: [MLXArray]) -> [MLXArray] in
+                let hidden = Self.hyperInjectionGraph(
+                    branch: args[0], hyper: args[1], injection: args[2])
+                let projected = self.projectCanonical(hidden)
+                return [hidden, projected.mixed, projected.injection]
+            }
+            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            compiledInjectDecode = fn
+            return fn
+        }
     }
 
     private func compiledDecodeForward() -> @Sendable ([MLXArray]) -> [MLXArray] {
@@ -1307,9 +1387,19 @@ final class Qwen4ExpDecoderLayer: Module {
         } else {
             attnBranch = selfAttn!(attnMixed, mask: attentionMask, cache: cache)
         }
-        hiddenStates = applyHyperInjection(
+        let mlpMixed: MLXArray
+        let mlpHyper: MLXArray
+        let mlpInject: MLXArray
+        if mlpHyperConnection.canInjectThenProject(
             branch: attnBranch, hyper: attnHyper, injection: attnInject)
-        let (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
+        {
+            (mlpHyper, mlpMixed, mlpInject) = mlpHyperConnection.injectThenProject(
+                branch: attnBranch, hyper: attnHyper, injection: attnInject)
+        } else {
+            hiddenStates = applyHyperInjection(
+                branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
+        }
         let mlpBranch = mlp(mlpMixed)
         return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
@@ -1365,12 +1455,26 @@ final class Qwen4ExpDecoderLayer: Module {
             }
         }
         P.dumpStage("attn_branch", layer: modelLayerIndex, attnBranch)
-        hiddenStates = P.stage("attn_residual") {
-            applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
-        }
-        P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
-        let (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
-            mlpHyperConnection(hiddenStates)
+        let mlpMixed: MLXArray
+        let mlpHyper: MLXArray
+        let mlpInject: MLXArray
+        if mlpHyperConnection.canInjectThenProject(
+            branch: attnBranch, hyper: attnHyper, injection: attnInject)
+        {
+            (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
+                mlpHyperConnection.injectThenProject(
+                    branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            }
+            hiddenStates = mlpHyper
+            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+        } else {
+            hiddenStates = P.stage("attn_residual") {
+                applyHyperInjection(branch: attnBranch, hyper: attnHyper, injection: attnInject)
+            }
+            P.dumpStage("attn_residual", layer: modelLayerIndex, hiddenStates)
+            (mlpMixed, mlpHyper, mlpInject) = P.stage3("mlp_hc") {
+                mlpHyperConnection(hiddenStates)
+            }
         }
         P.dumpStage("mlp_hc.mixed", layer: modelLayerIndex, mlpMixed)
         let mlpBranch = P.stage("moe") { mlp(mlpMixed) }
