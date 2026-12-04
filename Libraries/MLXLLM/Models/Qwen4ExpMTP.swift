@@ -819,6 +819,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
     static let cohorts = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORTS")
     static let rowWidths = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ROW_WIDTHS")
+    /// Observation only queues lazy views of target rows (`backlogHidden`),
+    /// and every committed position, prompt row, seed step or ordinary
+    /// decode, hands over the same pre-mixer residual from the same target
+    /// forward. So on an exact multirow target a plan the controller holds at
+    /// depth zero runs as ordinary chained decode that feeds this history
+    /// (instead of a synchronous seed step), and the final prompt row seeds
+    /// the first carry. Committed tokens are the target's either way.
+    /// `DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY=0` keeps seed steps; Flash-Next
+    /// keeps them too.
+    public var supportsOrdinaryDecodeHistory: Bool {
+        target.model.exactMultirow && Self.ordinaryHistory
+    }
+    public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
+    static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
 
     static func enabledUnlessOff(
         _ key: String,
