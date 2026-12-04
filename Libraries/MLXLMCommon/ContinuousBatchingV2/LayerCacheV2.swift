@@ -136,6 +136,7 @@ public final class CBv2LayerCache: CBv2AttendingLayerCache {
         precondition(
             kind.sharesKVWithLayer == nil,
             "CBv2LayerCache: KV-shared layer \(layerIndex) must use attendBorrowing")
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
         let metadata = attentionMetadata?.begin(
             cache: self, queries: queries, keys: keys, values: values, scale: scale,
             sinks: sinks, softcap: attentionSoftcap,
@@ -194,6 +195,7 @@ public final class CBv2LayerCache: CBv2AttendingLayerCache {
         precondition(
             !mtpSerializesRectangularAttention,
             "CBv2LayerCache: last-query prefill is never part of an MTP verify round")
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
         let output = CBv2AttentionV1.updateAndAttendLastQuery(
             rows: rows, kind: kind,
             queries: queries, keys: keys, values: values,
@@ -213,6 +215,7 @@ public final class CBv2LayerCache: CBv2AttendingLayerCache {
             kind.sharesKVWithLayer == source.layerIndex,
             "CBv2LayerCache: layer \(layerIndex) shares KV with \(kind.sharesKVWithLayer!), not \(source.layerIndex)"
         )
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries])
         return CBv2AttentionV1.attendBorrowing(
             sourceRows: source.rows, sourceKind: source.kind, kind: kind,
             queries: queries, scale: scale, sinks: sinks, softcap: attentionSoftcap,

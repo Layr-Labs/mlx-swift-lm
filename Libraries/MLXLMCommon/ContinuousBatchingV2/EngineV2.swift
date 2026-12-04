@@ -225,6 +225,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Telemetry/test hooks.
     public var stepCount: Int { loop.stepCount }
     public var chainedStepCount: Int { loop.chainedStepCount }
+    /// Early layer submission (`CBv2LayerSubmission`): unchained steps that
+    /// ran inside a scope, and steps with prompt work that decode-only
+    /// submission kept whole-graph. Read at quiescent points.
+    public var layerSubmissionScopeSteps: Int { loop.layerSubmissionScopeSteps }
+    public var layerSubmissionPromptStepsKept: Int { loop.layerSubmissionPromptStepsKept }
     public var preemptionCount: Int { loop.preemptionCount }
     /// Decode steps and rows whose tokens came through `CBv2CertifiedTokenRequest`.
     public var certifiedTokenSteps: Int { loop.certifiedTokenSteps }
