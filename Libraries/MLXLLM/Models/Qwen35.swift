@@ -3815,7 +3815,22 @@ final class Qwen4GDNRowBatch {
     private var convRows: [MLXArray] = []
     private var ssmRows: [MLXArray] = []
 
+    /// Multirow lookups that reused (hit) or rebuilt (miss) a layer's batched
+    /// states (tests and diagnostics).
+    private static let statsLock = NSLock()
+    nonisolated(unsafe) private static var hits = 0
+    nonisolated(unsafe) private static var misses = 0
+    static func snapshot() -> (hits: Int, misses: Int) { statsLock.withLock { (hits, misses) } }
+
     func batched(for states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
+        let found = lookUp(states)
+        Self.statsLock.withLock {
+            if found == nil { Self.misses += 1 } else { Self.hits += 1 }
+        }
+        return found
+    }
+
+    private func lookUp(_ states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
         guard let conv, let ssm, states.count == convRows.count, states.count == ssmRows.count
         else { return nil }
         for (index, state) in states.enumerated() {
