@@ -1026,6 +1026,39 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Exact multirow router rows on the one-SIMD-group-per-(expert, row)
+    /// GEMV against the gathered GEMV: the same block bits at 2, 5 and 8
+    /// decode rows and a 4x3 cohort window, and the same logits as each
+    /// row's own one-row GEMV.
+    func testQwen4MultirowRouterGEMVKeepsBytes() throws {
+        try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) {
+            let block = try qwen4A3BMoE(seed: 137)
+            for (rows, columns) in [(2, 1), (5, 1), (8, 1), (4, 3)] {
+                let x = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_300 + rows * 10 + columns))
+                ) {
+                    (MLXRandom.normal([rows, columns, 2048]) * 0.8).asType(.bfloat16)
+                }
+                eval(x)
+                let gemv = Qwen4ExpRouterGEMV.$multirowOverride.withValue(true) { block(x) }
+                let gathered = Qwen4ExpRouterGEMV.$multirowOverride.withValue(false) { block(x) }
+                eval(gemv, gathered)
+                assertBitIdentical(gemv, gathered, "block \(rows)x\(columns)")
+                let logits = try XCTUnwrap(
+                    Qwen4ExpRouterGEMV.$multirowOverride.withValue(true) {
+                        Qwen4ExpRouterGEMV.applyRows(block.gate, x)
+                    })
+                for row in 0 ..< rows {
+                    let one = try XCTUnwrap(
+                        Qwen4ExpRouterGEMV.apply(block.gate, x[row ..< row + 1]))
+                    eval(logits, one)
+                    assertBitIdentical(
+                        logits[row ..< row + 1], one, "logits row \(row) \(rows)x\(columns)")
+                }
+            }
+        }
+    }
+
     /// The paired routed front (two gate and two up rows a SIMD group,
     /// sharing x loads) against the split front: the same block bits at one
     /// row, the router fold (2, 3 rows), the router launch (5, 8 rows) and a
