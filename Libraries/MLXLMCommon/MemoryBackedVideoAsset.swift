@@ -102,11 +102,17 @@ public final class MemoryBackedVideoAsset: @unchecked Sendable {
     /// This is package-scoped so a bare memory-backed asset cannot escape through
     /// the public API. The explicit lifetime guarantee covers every suspension
     /// and every throwing exit from the operation.
+    ///
+    /// Once a read of a produced movie has failed, the operation throws a
+    /// `VideoReaderFailure` with that read's error, even if it returned.
     package func withAsset<Result>(
         _ operation: (AVURLAsset) async throws -> Result
-    ) async rethrows -> Result {
+    ) async throws -> Result {
         defer { withExtendedLifetime(self) {} }
-        return try await operation(asset)
+        try loader.throwIfProducedReadFailed()
+        let result = try await operation(asset)
+        try loader.throwIfProducedReadFailed()
+        return result
     }
 
     package var resourceRequestCount: Int { loader.resourceRequestCount }
@@ -311,9 +317,8 @@ private enum MemoryVideoStorage: @unchecked Sendable {
         }
     }
 
-    /// A produced movie is read range by range; AVFoundation otherwise asks
-    /// for everything to the end at once.
-    var isEntireLengthAvailableOnDemand: Bool {
+    /// A movie a `MemoryVideoSource` produces rather than bytes held here.
+    var isProduced: Bool {
         if case .source = self { return true }
         return false
     }
@@ -335,6 +340,7 @@ private final class MemoryAssetResourceLoader: NSObject,
     private let fault: VideoDataRequestFault?
     private let stateLock = NSLock()
     private var _resourceRequestCount = 0
+    private var producedReadFailure: (any Error)?
 
     init(
         storage: MemoryVideoStorage, resourceURL: URL, contentType: String,
@@ -365,7 +371,9 @@ private final class MemoryAssetResourceLoader: NSObject,
             information.contentType = contentType
             information.contentLength = Int64(byteCount)
             information.isByteRangeAccessSupported = true
-            information.isEntireLengthAvailableOnDemand = storage.isEntireLengthAvailableOnDemand
+            // A produced movie is read range by range; AVFoundation otherwise
+            // asks for everything to the end at once.
+            information.isEntireLengthAvailableOnDemand = storage.isProduced
         }
 
         guard let request = loadingRequest.dataRequest else {
@@ -382,15 +390,32 @@ private final class MemoryAssetResourceLoader: NSObject,
                 requestsAllDataToEnd: request.requestsAllDataToEndOfResource)
             if let injected = fault?.intercept(range) {
                 try respond(request, of: loadingRequest, with: injected.served)
+                recordFailedRead(injected.error)
                 loadingRequest.finishLoading(with: injected.error)
                 return true
             }
             try respond(request, of: loadingRequest, with: range)
             loadingRequest.finishLoading()
         } catch {
+            recordFailedRead(error)
             loadingRequest.finishLoading(with: error)
         }
         return true
+    }
+
+    /// AVFoundation fills an uncompressed frame it could not read with blank or
+    /// partial bytes and reports success, from a reader and an image generator
+    /// alike. A produced movie that failed a read therefore fails every use.
+    private func recordFailedRead(_ error: any Error) {
+        guard storage.isProduced else { return }
+        stateLock.withLock {
+            if producedReadFailure == nil { producedReadFailure = error }
+        }
+    }
+
+    func throwIfProducedReadFailed() throws {
+        guard let failure = stateLock.withLock({ producedReadFailure }) else { return }
+        throw VideoReaderFailure(status: AVAssetReader.Status.failed.rawValue, error: failure)
     }
 
     /// A produced movie is served in bounded pieces, so a long read never
@@ -403,7 +428,7 @@ private final class MemoryAssetResourceLoader: NSObject,
         with range: Range<Int>
     ) throws {
         guard !range.isEmpty else { return }
-        guard storage.isEntireLengthAvailableOnDemand else {
+        guard storage.isProduced else {
             request.respond(with: try storage.bytes(in: range))
             return
         }
