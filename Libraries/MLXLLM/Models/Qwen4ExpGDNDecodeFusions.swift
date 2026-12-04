@@ -346,6 +346,68 @@ enum Qwen4ExpGDNFusedStep {
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
     ) -> Output? {
+        guard qkv.ndim == 3, convState.ndim == 3, convState.dtype == .bfloat16,
+            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
+            convState.dim(1) == 3,
+            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32
+        else { return nil }
+        return launch(
+            kernel, convStates: [convState], states: [ssm], qkv: qkv, z: z, a: a, b: b,
+            convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
+            normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
+    }
+
+    /// Several rows (exact multirow decode rows, MTP cohort verify windows)
+    /// whose FP32 states are separate arrays: each row's threadgroups read
+    /// its own state `[1, HV, 128, 128]` in place instead of a `[B, ...]`
+    /// concatenation of copies (about 2 MiB a row a layer); the small conv
+    /// states stay one `[B, K-1, C]` input. The arithmetic is the launch's
+    /// own, so every value is the concatenated launch's. Two to
+    /// `maximumStateRows` rows (the launch's buffer table holds eight state
+    /// inputs). `DARKBLOOM_QWEN4_GDN_ROW_STATES=0` keeps the concatenation.
+    static func apply(
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, convWeight: MLXArray, ssmRows: [MLXArray],
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
+        guard rowStates, qkv.ndim == 3, (2 ... maximumStateRows).contains(qkv.dim(0)),
+            convState.ndim == 3, convState.dtype == .bfloat16,
+            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
+            convState.dim(1) == 3,
+            ssmRows.count == qkv.dim(0),
+            ssmRows.allSatisfy({
+                $0.shape == [1, valueHeads, 128, 128] && $0.dtype == .float32
+            })
+        else { return nil }
+        // The kernel indexes each state row-major: `contiguous` shares a
+        // row-contiguous row's buffer (no copy) and copies any other.
+        // Unused slots repeat row 0's state (never read).
+        let rows = ssmRows.map { contiguous($0) }
+        let pad = maximumStateRows - rows.count
+        return launch(
+            rowsKernel, convStates: [convState],
+            states: rows + Array(repeating: rows[0], count: pad), qkv: qkv, z: z, a: a,
+            b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
+            normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
+    }
+
+    static let maximumStateRows = 8
+    static let rowStatesByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_ROW_STATES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var rowStatesOverride: Bool?
+    static var rowStates: Bool { rowStatesOverride ?? rowStatesByEnvironment }
+
+    private static func launch(
+        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
         guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
             Qwen4ExpGDNGatedNorm.isEnabled, Qwen4ExpGDNFusedConvolution.enabled(),
@@ -353,9 +415,7 @@ enum Qwen4ExpGDNFusedStep {
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
             qkv.ndim == 3, (1 ... 16).contains(qkv.dim(1)), qkv.dtype == .bfloat16,
-            convState.ndim == 3, convState.dtype == .bfloat16,
-            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
-            convState.dim(1) == 3, convWeight.ndim == 3, convWeight.dim(1) == 4,
+            convWeight.ndim == 3, convWeight.dim(1) == 4,
             convWeight.dim(2) == 1, convWeight.dim(0) == qkv.dim(2),
             convWeight.dtype == .bfloat16,
             keyHeads >= 1, valueHeads % keyHeads == 0,
@@ -366,7 +426,6 @@ enum Qwen4ExpGDNFusedStep {
             a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
             aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
-            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32,
             normWeight.shape == [128], normWeight.dtype == .bfloat16,
             qScale.dtype == .bfloat16, qScale.size == 1
         else { return nil }
@@ -375,8 +434,8 @@ enum Qwen4ExpGDNFusedStep {
         let channels = qkv.dim(2)
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let outputs = kernel(
-            [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-                normWeight, epsilon],
+            [qkv, z, a, b] + convStates + [convWeight] + states
+                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon],
             template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
                 ("C", channels), ("S", steps)],
             grid: (32, 32, batch * valueHeads), threadGroup: (32, 32, 1),
@@ -398,7 +457,49 @@ enum Qwen4ExpGDNFusedStep {
         inputNames: ["qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
             "nw", "eps"],
         outputNames: ["y", "conv_stack", "state_stack"],
-        source: """
+        source: source, header: header, ensureRowContiguous: false)
+
+    /// `kernel` with each row's FP32 state read from its own row-contiguous
+    /// input (`state_in0...state_in7`, row `bb` from slot `bb`).
+    private static let rowsKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_rows",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+            + (0 ..< maximumStateRows).map { "state_in\($0)" }
+            + ["alog", "dtb", "qs", "nw", "eps"],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: rowsSource, header: header, ensureRowContiguous: false)
+
+    private static let rowsSource: String = {
+        let select = (1 ..< maximumStateRows).map { row in
+            "      case \(row): row_state = state_in\(row); break;"
+        }.joined(separator: "\n")
+        let prologue = """
+            const uint hk = hv / uint(HV / HK);
+            // This row's own FP32 state (slot bb), row-major [1, HV, D, D].
+            const device float* row_state = state_in0;
+            switch (bb) {
+            \(select)
+              default: break;
+            }
+            """
+        var rows = source
+        let replacements: [(String, String)] = [
+            ("const uint hk = hv / uint(HV / HK);", prologue),
+            (
+                "state_in[\n        bb * state_in_strides[0] + hv * state_in_strides[1]\n"
+                    + "        + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]",
+                "row_state[(size_t(hv) * D + dv_row) * D + s_idx]"),
+        ]
+        for (old, new) in replacements {
+            precondition(
+                rows.components(separatedBy: old).count == 2,
+                "Qwen4 GDN window step source must read its state exactly once")
+            rows = rows.replacingOccurrences(of: old, with: new)
+        }
+        return rows
+    }()
+
+    private static let source = """
             constexpr int D = 128;
             constexpr int N_READS = 4;
             constexpr int KEPT = 3;
@@ -591,8 +692,9 @@ enum Qwen4ExpGDNFusedStep {
                     static_cast<T>(g * static_cast<float>(normed));
               }
             }
-            """,
-        header: """
+            """
+
+    private static let header = """
             // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
             // SiLU equals the unfused depthwise conv + compiled `silu`.
             struct Qwen4StepConvSigmoid {
@@ -623,6 +725,6 @@ enum Qwen4ExpGDNFusedStep {
                     : (maxval + log1p(metal::exp(minval - maxval)));
               }
             };
-            """,
-        ensureRowContiguous: false)
+            """
+
 }

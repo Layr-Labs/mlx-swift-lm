@@ -854,6 +854,79 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The GDN window step with each row's FP32 state read from its own array
+    /// (committed views at an offset inside a stack, as a cohort's rows hand
+    /// them back, and one transposed copy) against the launch over their
+    /// concatenation: the same
+    /// output, conv stack and FP32 state stack bits, at 2, 5 and 8 rows and
+    /// windows of 1, 2 and 3 positions.
+    func testQwen4GDNRowStatesKeepTheConcatenatedLaunchBytes() throws {
+        let gdn = try qwen4A3BHeadGDN(seed: 97)
+        for rows in [2, 5, 8] {
+            for steps in [1, 2, 3] {
+                let seed = UInt64(3_700 + rows * 10 + steps)
+                // Each row's states: position (row % 3) of its own 3-deep stack.
+                let (convRows, ssmRows) = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                    (0 ..< rows).map { row -> (MLXArray, MLXArray) in
+                        let convStack = MLXRandom.normal([3, gdn.convKernelSize - 1, gdn.convDim])
+                            .asType(.bfloat16)
+                        let ssmStack =
+                            (MLXRandom.normal([3, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                            .asType(.float32)
+                        let k = row % 3
+                        // Row 1: a non-row-contiguous state (the launch must
+                        // make it contiguous, not misread it).
+                        let ssm =
+                            row == 1
+                            ? ssmStack[k ..< k + 1].swappedAxes(2, 3) : ssmStack[k ..< k + 1]
+                        return (convStack[k ..< k + 1], ssm)
+                    }.reduce(into: ([MLXArray](), [MLXArray]())) {
+                        $0.0.append($1.0)
+                        $0.1.append($1.1)
+                    }
+                }
+                let input = withRandomState(MLXRandom.RandomState(seed: seed + 1)) {
+                    (MLXRandom.normal([rows, steps, 512]) * 0.5).asType(.bfloat16)
+                }
+                eval(convRows + ssmRows + [input])
+                let p = gdn.projectInputs(input, B: rows, S: steps)
+                let qScale = Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k
+                let own = try XCTUnwrap(
+                    Qwen4ExpGDNFusedStep.$rowStatesOverride.withValue(true) {
+                        Qwen4ExpGDNFusedStep.apply(
+                            qkv: p.qkv, z: p.z, a: p.a, b: p.b,
+                            convState: concatenated(convRows, axis: 0),
+                            convWeight: gdn.conv1d.weight, ssmRows: ssmRows, aLog: gdn.aLog,
+                            dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                            eps: gdn.norm.eps, keyHeads: 16, valueHeads: 32)
+                    }, "row-state launch not eligible rows=\(rows) S=\(steps)")
+                let joined = try XCTUnwrap(
+                    Qwen4ExpGDNFusedStep.apply(
+                        qkv: p.qkv, z: p.z, a: p.a, b: p.b,
+                        convState: concatenated(convRows, axis: 0),
+                        convWeight: gdn.conv1d.weight, ssm: concatenated(ssmRows, axis: 0),
+                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                        valueHeads: 32))
+                eval(own.normed, own.convStack, own.stateStack, joined.normed, joined.convStack,
+                    joined.stateStack)
+                let label = "rows=\(rows) S=\(steps)"
+                assertBitIdentical(own.normed, joined.normed, "output \(label)")
+                assertBitIdentical(own.convStack, joined.convStack, "conv stack \(label)")
+                assertBitIdentical(own.stateStack, joined.stateStack, "state stack \(label)")
+                XCTAssertNil(
+                    Qwen4ExpGDNFusedStep.$rowStatesOverride.withValue(false) {
+                        Qwen4ExpGDNFusedStep.apply(
+                            qkv: p.qkv, z: p.z, a: p.a, b: p.b,
+                            convState: concatenated(convRows, axis: 0),
+                            convWeight: gdn.conv1d.weight, ssmRows: ssmRows, aLog: gdn.aLog,
+                            dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                            eps: gdn.norm.eps, keyHeads: 16, valueHeads: 32)
+                    }, "kill switch")
+            }
+        }
+    }
+
     /// Exact multirow decode rows take the two-launch MoE block (router
     /// folded into the front, tail) up to eight rows: every row equals its
     /// own one-row block, at five and eight rows; one-request windows keep
