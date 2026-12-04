@@ -305,6 +305,15 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// width's first kernel compiles) holds the depth choice for the engine's
     /// life: the deepest depth or none. Tokens are unaffected. Default false.
     var refreshesColdCostEstimates: Bool { get }
+    /// Draft positions (0-based) up to which a fully accepted round lends the
+    /// next position bounded optimism in the marginal policy's per-request
+    /// acceptance estimate (`CBv2MTPRequestAcceptanceState.observe`): a round
+    /// that accepted all `d` drafts raises position `d`'s estimate only while
+    /// `d < limit`. nil (default) keeps the optimism at every position. A
+    /// drafter whose deeper positions accept far below the chain's early ones
+    /// caps it so those positions learn only from their own outcomes. Tokens
+    /// are unaffected.
+    var fullAcceptanceOptimismLimit: Int? { get }
     /// Variable request-owned residency outside target KV. Admission charges
     /// this conservatively for every reserved token when the drafter is active.
     var requestStateBytesPerToken: Int { get }
@@ -354,6 +363,7 @@ extension CBv2MTPDrafter {
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
     public var refreshesColdCostEstimates: Bool { false }
+    public var fullAcceptanceOptimismLimit: Int? { nil }
 }
 
 /// Opaque, request-owned assistant state. It is deliberately distinct from

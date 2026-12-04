@@ -936,6 +936,38 @@ struct CBv2MTPDepthControllerTests {
         #expect(truncated.probabilities[2] == truncatedNextPosition)
     }
 
+    /// A drafter's `fullAcceptanceOptimismLimit` stops the transfer at that
+    /// position; without a limit (every drafter but Qwen4 MoE) a fully
+    /// accepted round still raises every next position, the third included.
+    @Test func fullAcceptanceOptimismStopsAtTheDrafterLimit() {
+        var limited = CBv2MTPRequestAcceptanceState()
+        var unlimited = CBv2MTPRequestAcceptanceState()
+        let initial = limited.probabilities
+        for _ in 0 ..< 4 {
+            limited.observe(
+                draftedDepth: 2, acceptedDepth: 2, rejectionObserved: false, optimismLimit: 2)
+            unlimited.observe(draftedDepth: 2, acceptedDepth: 2, rejectionObserved: false)
+        }
+        #expect(limited.probabilities[2] == initial[2])
+        #expect(unlimited.probabilities[2] > initial[2])
+        #expect(limited.probabilities[0] == unlimited.probabilities[0])
+        #expect(limited.probabilities[1] == unlimited.probabilities[1])
+        // Below the limit the optimism still applies: a one-draft round lends
+        // the second position the same step with or without the limit.
+        var one = CBv2MTPRequestAcceptanceState()
+        var oneUnlimited = CBv2MTPRequestAcceptanceState()
+        one.observe(draftedDepth: 1, acceptedDepth: 1, rejectionObserved: false, optimismLimit: 2)
+        oneUnlimited.observe(draftedDepth: 1, acceptedDepth: 1, rejectionObserved: false)
+        #expect(one == oneUnlimited)
+        #expect(one.probabilities[1] > initial[1])
+        // The third position still learns from its own outcomes.
+        limited.observe(
+            draftedDepth: 3, acceptedDepth: 3, rejectionObserved: false, optimismLimit: 2)
+        #expect(limited.probabilities[2] > initial[2])
+        // The protocol default keeps every other drafter unlimited.
+        #expect(MTPControllerTestDrafter(target: MTPControllerTestModel()).fullAcceptanceOptimismLimit == nil)
+    }
+
     @Test func acceptanceStateHasPerRequestValueIsolation() {
         var firstRequest = CBv2MTPRequestAcceptanceState()
         let secondRequest = firstRequest

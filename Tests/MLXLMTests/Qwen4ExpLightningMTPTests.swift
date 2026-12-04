@@ -173,6 +173,17 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
                 forceDoubleForward: true, maxDraftOverride: 5) == 1)
+        // qwen4_moe stops the full-acceptance optimism below the third draft;
+        // DARKBLOOM_QWEN4_MTP_D3_BUMP=1 restores it; Flash-Next keeps it.
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_moe_text", thirdDraftBump: nil) == 2)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_moe_text", thirdDraftBump: true) == nil)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_exp_text", thirdDraftBump: nil) == nil)
         // qwen4_moe targets default to the reference runtime's depth 3; the
         // override still wins, Flash-Next keeps four.
         #expect(Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens == 3)

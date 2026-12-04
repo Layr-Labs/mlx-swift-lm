@@ -614,7 +614,8 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
         draftedDepth: Int,
         acceptedDepth: Int,
         rejectionObserved: Bool,
-        endedByTruncation: Bool = false
+        endedByTruncation: Bool = false,
+        optimismLimit: Int? = nil
     ) {
         let drafted = min(max(draftedDepth, 0), Self.maximumDepth)
         let accepted = min(max(acceptedDepth, 0), drafted)
@@ -626,6 +627,7 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
             probabilities[accepted] += Self.alpha * (0.0 - probabilities[accepted])
         } else if !rejectionObserved, !endedByTruncation,
             drafted > 0, accepted == drafted, drafted < Self.maximumDepth,
+            drafted < (optimismLimit ?? Self.maximumDepth),
             probabilities[drafted] < 0.95
         {
             // A fully accepted round is bounded evidence that the hot chain

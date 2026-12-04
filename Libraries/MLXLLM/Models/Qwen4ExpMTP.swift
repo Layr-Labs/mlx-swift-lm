@@ -948,6 +948,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         Self.resolvedCostRefresh(
             modelType: target.configuration.modelType, override: Self.costRefreshOverride)
     }
+
+    /// `qwen4_moe`: a fully accepted two-draft round does not raise the third
+    /// draft's acceptance estimate (`fullAcceptanceOptimismLimit` 2). On the
+    /// bench text the third draft is accepted 24-44 % of the times it is
+    /// reached against 57-80 % for the first two, and the optimism kept its
+    /// estimate high enough to draft three in about half the rounds.
+    /// `DARKBLOOM_QWEN4_MTP_D3_BUMP=1` restores the bump; Flash-Next keeps it.
+    /// Read once.
+    static let thirdDraftBumpOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_D3_BUMP"])
+
+    static func resolvedOptimismLimit(modelType: String, thirdDraftBump: Bool?) -> Int? {
+        if thirdDraftBump ?? !isMoETarget(modelType: modelType) { return nil }
+        return 2
+    }
+
+    public var fullAcceptanceOptimismLimit: Int? {
+        Self.resolvedOptimismLimit(
+            modelType: target.configuration.modelType, thirdDraftBump: Self.thirdDraftBumpOverride)
+    }
     public var requestStateBytesPerToken: Int {
         Self.stateBytesPerToken(
             configuration: target.configuration,
