@@ -1128,12 +1128,14 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             Qwen4ExpGDNL2QK.enabledOverride == nil,
             Qwen4ExpGDNGatedNorm.enabledOverride == nil,
             Qwen4ExpGDNL2QK.gatesOverride == nil,
+            Qwen4ExpGDNFusedStep.enabledOverride == nil,
             Qwen35DecodeFusions.v2Override == nil,
             !CBv2ForwardShapeObservation.isActive,
             prepareFusedInputProjection()
         else { return nil }
         _ = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16)
         Qwen4ExpGDNGatedNorm.prepare(eps: norm.eps)
+        Qwen4ExpGDNFusedStep.prepare(eps: norm.eps)
         let step = compiledQwen4StepLock.withLock { () -> @Sendable ([MLXArray]) -> [MLXArray] in
             if let compiledQwen4Step { return compiledQwen4Step }
             nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
@@ -1178,6 +1180,26 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
 
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+        // Qwen4 one-token step: conv, q/k norm, gates, recurrence and gated
+        // norm in one launch (`Qwen4ExpGDNFusedStep`, the same values).
+        if qkNormalization == .qwen4L2, B == 1, S == 1, Qwen4ExpFusions.isEnabled,
+            case .sigmoid = norm.gateActivation, conv1d.bias == nil,
+            !(inProjQKV is HadamardQuantizedLinear),
+            let fused = Qwen4ExpGDNFusedStep.apply(
+                qkv: qkv, z: z, a: a, b: b, convState: convState,
+                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                normWeight: norm.weight, eps: norm.eps,
+                keyHeads: numKHeads, valueHeads: numVHeads)
+        {
+            let nKeep = convKernelSize - 1
+            let newConvState = fused.convInput[0..., (fused.convInput.dim(1) - nKeep)...]
+            let rows = [
+                CBv2RecurrentLayerState(
+                    conv: newConvState[0 ..< 1], ssm: fused.state[0 ..< 1])
+            ]
+            return (qwen4Linear(outProj, fused.normed.reshaped(B, S, -1)), rows)
+        }
         let (out, newConvState, newSsmState) = processChunk(
             qkv: qkv, a: a, b: b,
             convState: convState, ssmState: ssmState, mask: nil)

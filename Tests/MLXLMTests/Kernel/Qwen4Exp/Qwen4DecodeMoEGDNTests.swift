@@ -541,6 +541,76 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The one-launch GDN step against the four-launch path (conv, q/k norm
+    /// + gates, recurrence, gated norm) over chained steps, at the A3B head
+    /// layout (16 key heads, 32 value heads of 128).
+    func testQwen4FusedGDNStepKeepsRecurrentBytes() throws {
+        let json = """
+            {
+                "model_type": "qwen3_5_text", "hidden_size": 512, "num_hidden_layers": 2,
+                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 32, "full_attention_interval": 2,
+                "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+                "shared_expert_intermediate_size": 32
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let gdn = withRandomState(MLXRandom.RandomState(seed: 87)) {
+            let gdn = Qwen35GatedDeltaNet(config, qkNormalization: .qwen4L2, outputGate: .sigmoid)
+            gdn.update(
+                parameters: ModuleParameters.unflattened(
+                    gdn.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+            return gdn
+        }
+        quantize(model: gdn, groupSize: 64, bits: 8)
+        eval(gdn)
+        var referenceStates: [CBv2RecurrentLayerState?] = withRandomState(
+            MLXRandom.RandomState(seed: 89)
+        ) {
+            [
+                CBv2RecurrentLayerState(
+                    conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                        .asType(.bfloat16),
+                    ssm: (MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                        .asType(.float32))
+            ]
+        }
+        var fusedStates = referenceStates
+        for step in 0 ..< 6 {
+            let input = withRandomState(MLXRandom.RandomState(seed: UInt64(2_300 + step))) {
+                (MLXRandom.normal([1, 1, 512]) * 0.5).asType(.bfloat16)
+            }
+            eval(input)
+            // The fused launch is taken (not a silent fallback).
+            let projected = gdn.projectInputs(input, B: 1, S: 1)
+            XCTAssertNotNil(
+                Qwen4ExpGDNFusedStep.$enabledOverride.withValue(true) {
+                    Qwen4ExpGDNFusedStep.apply(
+                        qkv: projected.qkv, z: projected.z, a: projected.a, b: projected.b,
+                        convState: fusedStates[0]!.conv!, convWeight: gdn.conv1d.weight,
+                        ssm: fusedStates[0]!.ssm!, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                        qScale: Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k,
+                        normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                        valueHeads: 32)
+                }, "fused GDN step not eligible at step \(step)")
+            let reference = Qwen4ExpGDNFusedStep.$enabledOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: referenceStates)
+            }
+            let fused = Qwen4ExpGDNFusedStep.$enabledOverride.withValue(true) {
+                gdn.cbv2Recurrent(input, states: fusedStates)
+            }
+            eval(reference.output, fused.output, reference.states[0].conv!, fused.states[0].conv!,
+                reference.states[0].ssm!, fused.states[0].ssm!)
+            assertBitIdentical(fused.output, reference.output, "output step \(step)")
+            assertBitIdentical(fused.states[0].conv!, reference.states[0].conv!, "conv step \(step)")
+            assertBitIdentical(fused.states[0].ssm!, reference.states[0].ssm!, "ssm step \(step)")
+            referenceStates = [reference.states[0]]
+            fusedStates = [fused.states[0]]
+        }
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {
