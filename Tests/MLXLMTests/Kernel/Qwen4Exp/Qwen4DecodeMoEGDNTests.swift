@@ -98,6 +98,33 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    func testQwen4FusedRouterMatchesSoftmaxAndRowOwnedRoute() throws {
+        let finalizer = qwen4ExpRouterFinalizer(
+            hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: true)
+        var seed: UInt64 = 2_000
+        for shape in [[1, 1, 256], [1, 2, 256], [1, 6, 256], [1, 16, 256], [4, 1, 256]] {
+            for magnitude in [0.05, 1.0, 4.0, 30.0] as [Float] {
+                seed += 1
+                // Quarter-grid logits: many exact probability ties.
+                let logits = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                    (floor(MLXRandom.normal(shape) * magnitude * 4) / 4).asType(.bfloat16)
+                }
+                eval(logits)
+                let fused = try XCTUnwrap(
+                    Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                        Qwen4ExpFusedRouter.apply(logits)
+                    })
+                let probabilities = MLX.softmax(logits, axis: -1, precise: true)
+                let (ids, scores) = finalizer(probabilities)
+                eval(fused.expertIDs, fused.routeScores, ids, scores)
+                XCTAssertEqual(
+                    fused.expertIDs.asType(.int32).asArray(Int32.self),
+                    ids.asType(.int32).asArray(Int32.self), "ids \(shape) x\(magnitude)")
+                assertBitIdentical(fused.routeScores, scores, "scores \(shape) x\(magnitude)")
+            }
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production
@@ -149,6 +176,53 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             assertBitIdentical(compiled, reference, "S=\(steps)")
         }
         XCTAssertEqual(block.hasCompiledQwen4Decode, MLXHardwareInfo.isCompiledDecodeSupported)
+    }
+
+    func testQwen4MoEDecodeFoldsKeepBytes() throws {
+        XCTAssertTrue(Qwen4ExpMoEDecodeFolds.enabled(environment: [:]))
+        XCTAssertFalse(Qwen4ExpMoEDecodeFolds.enabled(environment: [Qwen4ExpMoEDecodeFolds.flag: "0"]))
+        let block = try qwen4A3BMoE(seed: 67)
+        for compiled in [false, true] {
+            for steps in [1, 2, 3, 6] {
+                let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_100 + steps))) {
+                    (MLXRandom.normal([1, steps, 2048]) * 0.8).asType(.bfloat16)
+                }
+                eval(x)
+                let (reference, folded) = Qwen4ExpCompiledMoE.$enabledOverride.withValue(compiled) {
+                    (
+                        Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(false) { block(x) },
+                        Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) { block(x) }
+                    )
+                }
+                eval(reference, folded)
+                assertBitIdentical(folded, reference, "S=\(steps) compiled=\(compiled)")
+            }
+        }
+    }
+
+    /// The fused shared-expert front against the separate QMV launches and
+    /// the compiled SwiGLU, at the A3B shared-expert packing.
+    func testQwen4SharedExpertFrontMatchesSeparateLaunches() throws {
+        let block = try qwen4A3BMoE(seed: 71)
+        for rows in [1, 2, 6, 16] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(1_300 + rows))) {
+                (MLXRandom.normal([1, rows, 2048]) * 1.5).asType(.bfloat16)
+            }
+            eval(x)
+            let front = try XCTUnwrap(
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.sharedExpertFront(
+                        x, gate: block.sharedExpert.gateProj, up: block.sharedExpert.upProj,
+                        sharedGate: block.sharedExpertGate)
+                })
+            let g = Qwen4ExpAffineQMM.apply(block.sharedExpert.gateProj, x)
+            let u = Qwen4ExpAffineQMM.apply(block.sharedExpert.upProj, x)
+            let swiglu = Qwen35DecodeFusions.siluMultiply(g, u)
+            let logit = Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            eval(front.swiglu, front.gateLogit, swiglu, logit)
+            assertBitIdentical(front.swiglu, swiglu, "swiglu rows=\(rows)")
+            assertBitIdentical(front.gateLogit, logit, "gate logit rows=\(rows)")
+        }
     }
 
     // MARK: Shared expert SwiGLU
@@ -311,6 +385,55 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             states = [compiled.states[0]]
         }
         XCTAssertTrue(gdn.hasCompiledQwen4DecodeStep)
+    }
+
+    func testQwen4FusedGatedNormMatchesTheUnfusedNorm() throws {
+        let weight = withRandomState(MLXRandom.RandomState(seed: 41)) {
+            (1 + MLXRandom.normal([128]) * 0.1).asType(.bfloat16)
+        }
+        for (rows, scale) in [(1, 0.01), (1, 1.0), (2, 8.0), (6, 0.3), (16, 40.0)] as [(Int, Float)] {
+            let (out, gate) = withRandomState(MLXRandom.RandomState(seed: UInt64(rows * 13))) {
+                (
+                    (MLXRandom.normal([1, rows, 32, 128]) * scale).asType(.bfloat16),
+                    (MLXRandom.normal([1, rows, 32, 128]) * 3).asType(.bfloat16)
+                )
+            }
+            eval(out, gate, weight)
+            guard let fused = Qwen4ExpGDNGatedNorm.apply(
+                out: out, gate: gate, weight: weight, eps: 1e-6)
+            else { throw XCTSkip("Qwen4ExpGDNGatedNorm is not verified on this GPU family") }
+            let normed = MLXFast.rmsNorm(out, weight: weight, eps: 1e-6)
+            let reference = Qwen4ExpFusions.gatedNormFinish(normed, gate).asType(out.dtype)
+            eval(fused, reference)
+            assertBitIdentical(fused, reference, "rows=\(rows) scale=\(scale)")
+        }
+    }
+
+    func testQwen4FusedGatedNormKeepsRecurrentBytes() throws {
+        let gdn = try qwen4GDN(seed: 37)
+        for steps in [1, 2, 6] {
+            let (input, states) = withRandomState(MLXRandom.RandomState(seed: UInt64(600 + steps))) {
+                let input = (MLXRandom.normal([1, steps, 256]) * 0.5).asType(.bfloat16)
+                let states = [
+                    CBv2RecurrentLayerState(
+                        conv: MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim])
+                            .asType(.bfloat16),
+                        ssm: (MLXRandom.normal(
+                            [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.1)
+                            .asType(.float32)) as CBv2RecurrentLayerState?
+                ]
+                return (input, states)
+            }
+            eval(input, states[0]!.conv!, states[0]!.ssm!)
+            let reference = Qwen4ExpGDNGatedNorm.$enabledOverride.withValue(false) {
+                gdn.cbv2Recurrent(input, states: states)
+            }
+            let fused = Qwen4ExpGDNGatedNorm.$enabledOverride.withValue(true) {
+                gdn.cbv2Recurrent(input, states: states)
+            }
+            eval(reference.output, fused.output)
+            assertBitIdentical(fused.output, reference.output, "output S=\(steps)")
+        }
     }
 
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {

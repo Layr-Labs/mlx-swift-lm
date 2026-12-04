@@ -117,3 +117,89 @@ enum Qwen4ExpCompiledGDN {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 }
+
+/// The Qwen4 Gated DeltaNet's gated output norm for BF16 decode and verify
+/// rows in one launch: `MLXFast.rmsNorm(out, weight, eps)` over each
+/// 128-value head (MLX's `rms_single_row`: four values a lane, one SIMD
+/// sum, `precise::rsqrt(sum / D + eps)`, `w * T(x * inv)`), then
+/// `Qwen4ExpFusions.gatedNormFinish` (`sigmoid(float(gate)) * float(normed)`
+/// rounded to BF16). Two launches become one, the same values; gated on the
+/// verified GPU families. Diagnostic only: `DARKBLOOM_QWEN4_GDN_FUSED_NORM=0`.
+enum Qwen4ExpGDNGatedNorm {
+    static let flag = "DARKBLOOM_QWEN4_GDN_FUSED_NORM"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    /// `out`, `gate` `[B, S, H, 128]` BF16 and `weight [128]` BF16; nil
+    /// where not covered.
+    static func apply(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
+        guard isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            out.ndim == 4, out.dim(-1) == 128, out.dtype == .bfloat16,
+            gate.shape == out.shape, gate.dtype == .bfloat16,
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16,
+            out.dim(1) >= 1, out.dim(1) <= 16
+        else { return nil }
+        let rows = out.size / 128
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        return kernel(
+            [out, gate, weight, epsilon],
+            template: [("T", out.dtype)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+    }
+
+    /// The epsilon constant evaluates on first use; create it before any
+    /// compile trace reaches `apply`.
+    static func prepare(eps: Float) {
+        _ = ResidualRMSNorm.Constants.shared.epsilon(eps)
+    }
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
+        outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
+
+    private static let header = """
+        struct Qwen4NormSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        """
+
+    // `rms_single_row` (axis 128, N_READS = 4, one SIMD group; its second
+    // SIMD sum adds zeros) with the norm weight, then the sigmoid gate.
+    private static let source = """
+        constexpr int N_READS = 4;
+        constexpr int D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.y;
+        const device T* xr = x + size_t(row) * D + lane * N_READS;
+        const device T* gr = gate + size_t(row) * D + lane * N_READS;
+        device T* yr = y + size_t(row) * D + lane * N_READS;
+        float thread_x[N_READS];
+        float acc = 0;
+        for (int i = 0; i < N_READS; i++) {
+          thread_x[i] = xr[i];
+          acc += thread_x[i] * thread_x[i];
+        }
+        acc = simd_sum(acc);
+        acc = simd_sum(lane == 0 ? acc : 0.0f);
+        const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        for (int i = 0; i < N_READS; i++) {
+          const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
+          const float g = Qwen4NormSigmoid()(static_cast<float>(gr[i]));
+          yr[i] = static_cast<T>(g * static_cast<float>(normed));
+        }
+        """
+}
