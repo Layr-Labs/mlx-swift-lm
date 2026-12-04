@@ -151,6 +151,50 @@ extension KernelTests {
             }
         }
 
+        /// Token-grouped threadgroups (one output tile, every token's
+        /// simdgroups) reproduce the token-major kernel bit for bit at every
+        /// grouped width, and each window row equals that token alone through
+        /// the decode kernel (verify columns equal serial decode). Includes the
+        /// lm_head geometry (K=2048, 6-bit) and N tails.
+        @Test(arguments: [4, 5, 6, 8])
+        func tokenGroupedOrderIsBitIdentical(_ bits: Int) throws {
+            let shapes: [(inputs: Int, outputs: Int, groupSize: Int)] = [
+                (2048, 264, 64), (2048, 4096, 64), (640, 4, 64), (512, 16, 128),
+                (4096, 2048, 64), (2048, 12_352, 64), (2048, 1_036, 128),
+            ]
+            for (index, shape) in shapes.enumerated() {
+                let packed = Support.packed(
+                    [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
+                    seed: UInt64(4500 + 10 * bits + index))
+                let x = Support.input([1, 8, shape.inputs], seed: UInt64(4600 + 10 * bits + index))
+                func run(_ input: MLXArray, grouped: Bool, tokenMinor: Bool = true) throws -> MLXArray {
+                    try #require(
+                        Qwen4ExpAffineQMV.tryMatmul(
+                            x: input, weight: packed.weight, scales: packed.scales,
+                            biases: packed.biases, bits: bits, groupSize: shape.groupSize,
+                            environment: [:], tokenMinor: tokenMinor, tokenGrouped: grouped))
+                }
+                let rows = try (0 ..< 8).map {
+                    try run(x[0..., $0 ..< $0 + 1], grouped: false)
+                }
+                for tokens in 2 ... Qwen4ExpAffineQMV.maxGroupedTokens {
+                    let window = x[0..., 0 ..< tokens]
+                    let major = try run(window, grouped: false, tokenMinor: false)
+                    let grouped = try run(window, grouped: true)
+                    eval(major, grouped)
+                    #expect(grouped.shape == [1, tokens, shape.outputs])
+                    #expect(
+                        arrayEqual(major, grouped).item(Bool.self),
+                        "bits=\(bits) \(shape) T=\(tokens): token-grouped differs from token-major")
+                    for row in 0 ..< tokens {
+                        #expect(
+                            arrayEqual(grouped[0..., row ..< row + 1], rows[row]).item(Bool.self),
+                            "bits=\(bits) \(shape) T=\(tokens) row \(row) differs from serial")
+                    }
+                }
+            }
+        }
+
         /// A 3-D input keeps its leading axes. K=128 is shorter than one
         /// 256-value block, so only the bounded tail loop runs. A float16
         /// input is cast to the bfloat16 compute dtype.
