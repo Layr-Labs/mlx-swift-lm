@@ -14,6 +14,19 @@ enum Qwen4ExpLayerSubmission {
         environment[flag, default: "1"] == "1"
     }
 
+    /// `DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY=<n>`: submit after every n-th layer
+    /// instead of every layer (default 1). Each submission is one MLX
+    /// evaluation with its own fixed host cost (events, commit, graph walk);
+    /// evaluation order only, never the arithmetic.
+    static let everyFlag = "DARKBLOOM_QWEN4_LAYER_ASYNC_EVERY"
+
+    static func every(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
+        guard let raw = environment[everyFlag]?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), value >= 1
+        else { return 1 }
+        return value
+    }
+
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
         caches: [any CBv2AttendingLayerCache],
@@ -26,17 +39,30 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == 1 && !$0.qwen4HasWriteFault })
         else { return nil }
-        return Plan(sequenceWidth: sequenceWidth, caches: native)
+        return Plan(
+            sequenceWidth: sequenceWidth, caches: native, every: every(environment: environment))
     }
 
-    struct Plan {
+    final class Plan {
         let sequenceWidth: Int
         let caches: [PagedLayerCache]
+        let every: Int
+        private var layersSinceSubmit = 0
 
-        /// Enqueue only the current valid layer. The engine continues to own
-        /// final evaluation roots, recurrent commit, page fences and retirement.
+        init(sequenceWidth: Int, caches: [PagedLayerCache], every: Int = 1) {
+            self.sequenceWidth = sequenceWidth
+            self.caches = caches
+            self.every = max(1, every)
+        }
+
+        /// Enqueue only the current valid layer (every `every`-th call). The
+        /// engine continues to own final evaluation roots, recurrent commit,
+        /// page fences and retirement.
         @discardableResult
         func submit(_ hidden: MLXArray) -> Bool {
+            layersSinceSubmit += 1
+            guard layersSinceSubmit >= every else { return false }
+            layersSinceSubmit = 0
             guard hidden.ndim == 3, hidden.dim(0) == 1, hidden.dim(1) == sequenceWidth,
                 caches.allSatisfy({ !$0.qwen4HasWriteFault })
             else { return false }
