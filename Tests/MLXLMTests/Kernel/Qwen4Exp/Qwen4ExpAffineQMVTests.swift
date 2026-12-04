@@ -195,6 +195,55 @@ extension KernelTests {
             }
         }
 
+        /// The multi-token kernel (each weight pack converted once, reused by
+        /// every token) gives every row of a 2...8-token window the bits of
+        /// that token alone through the decode kernel, over several seeds and
+        /// the A3B geometries (8-bit projections, 6-bit lm_head, g128 shared
+        /// expert) plus N tails. Any difference keeps the kernel off.
+        @Test(arguments: [4, 5, 6, 8])
+        func multiTokenRowsKeepTheirOneTokenBits(_ bits: Int) throws {
+            let shapes: [(inputs: Int, outputs: Int, groupSize: Int)] = [
+                (2048, 12_352, 64), (4096, 2048, 64), (2048, 1_024, 128), (512, 2048, 64),
+                (2048, 1_036, 64), (640, 4, 64), (2048, 65_536, 64),
+            ]
+            var mismatches = 0
+            var compared = 0
+            for (index, shape) in shapes.enumerated() {
+                for seedOffset in 0 ..< 3 {
+                    let seed = UInt64(4700 + 100 * seedOffset + 10 * bits + index)
+                    let packed = Support.packed(
+                        [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
+                        seed: seed)
+                    let x = Support.input([1, 8, shape.inputs], seed: seed + 50)
+                    func run(_ input: MLXArray, multi: Bool) throws -> MLXArray {
+                        try #require(
+                            Qwen4ExpAffineQMV.tryMatmul(
+                                x: input, weight: packed.weight, scales: packed.scales,
+                                biases: packed.biases, bits: bits, groupSize: shape.groupSize,
+                                environment: [:], tokenGrouped: false, multiToken: multi))
+                    }
+                    let rows = try (0 ..< 8).map { try run(x[0..., $0 ..< $0 + 1], multi: false) }
+                    for tokens in 2 ... Qwen4ExpAffineQMV.maxMultiTokens {
+                        let window = try run(x[0..., 0 ..< tokens], multi: true)
+                        eval(window)
+                        #expect(window.shape == [1, tokens, shape.outputs])
+                        for row in 0 ..< tokens {
+                            compared += 1
+                            if !arrayEqual(window[0..., row ..< row + 1], rows[row]).item(Bool.self) {
+                                mismatches += 1
+                                let diff = Support.maxAbsDifference(
+                                    window[0..., row ..< row + 1], rows[row])
+                                Issue.record(
+                                    "bits=\(bits) \(shape) seed=\(seedOffset) T=\(tokens) row \(row): max diff \(diff)")
+                            }
+                        }
+                    }
+                    Memory.clearCache()
+                }
+            }
+            #expect(mismatches == 0, "\(mismatches) of \(compared) rows differ")
+        }
+
         /// A 3-D input keeps its leading axes. K=128 is shorter than one
         /// 256-value block, so only the bounded tail loop runs. A float16
         /// input is cast to the bfloat16 compute dtype.

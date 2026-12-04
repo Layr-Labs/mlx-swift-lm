@@ -74,8 +74,9 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
             let packed = Support.packed(
                 [shape.outputs, shape.inputs], bits: shape.bits, groupSize: shape.groupSize,
                 seed: UInt64(7000 + index))
-            for (order, minor, grouped) in [
-                ("major", false, false), ("minor", true, false), ("grouped", true, true),
+            for (order, minor, grouped, multi) in [
+                ("major", false, false, false), ("minor", true, false, false),
+                ("grouped", true, true, false), ("multi", true, false, true),
             ] {
                 var values: [(Int, Double)] = []
                 for tokens in 1 ... 7 {
@@ -89,7 +90,7 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
                                     x: input, weight: packed.weight, scales: packed.scales,
                                     biases: packed.biases, bits: shape.bits,
                                     groupSize: shape.groupSize, environment: [:],
-                                    tokenMinor: minor, tokenGrouped: grouped)!
+                                    tokenMinor: minor, tokenGrouped: grouped, multiToken: multi)!
                             }
                         ))
                 }

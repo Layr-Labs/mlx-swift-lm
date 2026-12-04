@@ -99,6 +99,21 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// Widest grouped window: 2 simdgroups of 32 lanes per token, 512 lanes.
     public static let maxGroupedTokens = 8
 
+    /// `DARKBLOOM_QWEN4_QMV_MULTI_TOKEN`: a one-request window of 2 ...
+    /// `maxMultiTokens` tokens runs one simdgroup per four output rows for
+    /// every token: each weight pack is converted to float once and reused
+    /// by every token, whose dot products keep the token-major kernel's
+    /// expression for expression (same products, same accumulation order;
+    /// only where the integer-to-float conversion of a weight happens
+    /// moves). Experimental: on only when set to `1/true/yes/on`, and only
+    /// once the bitwise tests against the one-token kernel hold. Read once.
+    public static let multiToken: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_MULTI_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }()
+    public static let maxMultiTokens = 8
+
     static func tokenGroupedEnabled(environment: [String: String]) -> Bool {
         let raw = environment["DARKBLOOM_QWEN4_QMV_TOKEN_GROUPED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -207,7 +222,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
         groupSize: Int,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
         tokenMinor: Bool? = nil,
-        tokenGrouped: Bool? = nil
+        tokenGrouped: Bool? = nil,
+        multiToken: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -262,7 +278,19 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
         ]
         let outputs: [MLXArray]
-        if (tokenGrouped ?? Self.tokenGrouped), !multirow,
+        if (multiToken ?? Self.multiToken), !multirow, (2 ... maxMultiTokens).contains(rows),
+            let multiKernel = qmvMultiTokenKernel
+        {
+            // Multi-token (`multiToken`): one simdgroup computes four output
+            // rows for every token of the window.
+            outputs = multiKernel(
+                [xCompute, weight, scales, biases, MLXArray(Int32(rows))],
+                template: template,
+                grid: (simdWidth, simdgroups * nTiles, 1),
+                threadGroup: (simdWidth, simdgroups, 1),
+                outputShapes: [leading + [outputDim]],
+                outputDTypes: [compute])
+        } else if (tokenGrouped ?? Self.tokenGrouped), !multirow,
             (2 ... maxGroupedTokens).contains(rows), let groupedKernel = qmvTokenGroupedKernel
         {
             // Token-grouped (`tokenGrouped`): threadgroup = one output tile,
@@ -410,6 +438,208 @@ let qwen4AffineQMVTokenGroupedSource: String = {
             of: tokenMajor, with: "uint b_idx = simdgroup_index_in_threadgroup / 2;")
         .replacingOccurrences(of: simdgroup, with: "uint sg = simdgroup_index_in_threadgroup % 2;")
 }()
+
+/// `qmvKernel` over a whole window per simdgroup (`Qwen4ExpAffineQMV.multiToken`).
+private let qmvMultiTokenKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_mt",
+    inputNames: ["x", "w", "scales", "biases", "tokens"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVMultiTokenSource,
+    header: qwen4AffineQMVHeader + qwen4AffineQMVMultiTokenHeader,
+    ensureRowContiguous: true)
+
+/// `qmv_qdot` split in two: `qmv_unpack` converts one pack run of a weight
+/// row to floats, and `qmv_qdot_unpacked` is `qmv_qdot`'s accumulation with
+/// each `(pack & mask)` operand replaced by its converted float, statement
+/// for statement and operand for operand.
+private let qwen4AffineQMVMultiTokenHeader = """
+
+    template <int N, int bits>
+    inline void qmv_unpack(const device uint8_t* w, thread float* wf) {
+        if (bits == 4) {
+            const device uint16_t* ws = (const device uint16_t*)w;
+            for (int i = 0; i < N / 4; ++i) {
+                wf[4 * i] = ws[i] & 0x000f;
+                wf[4 * i + 1] = ws[i] & 0x00f0;
+                wf[4 * i + 2] = ws[i] & 0x0f00;
+                wf[4 * i + 3] = ws[i] & 0xf000;
+            }
+        } else if (bits == 5) {
+            for (int i = 0; i < N / 8; ++i) {
+                const device uint8_t* wb = w + 5 * i;
+                thread float* w12 = wf + 12 * i;
+                w12[0] = wb[0] & 0x1f;
+                w12[1] = wb[0] & 0xe0;
+                w12[2] = wb[1] & 0x3;
+                w12[3] = wb[1] & 0x7c;
+                w12[4] = wb[1] & 0x80;
+                w12[5] = wb[2] & 0xf;
+                w12[6] = wb[2] & 0xf0;
+                w12[7] = wb[3] & 0x1;
+                w12[8] = wb[3] & 0x3e;
+                w12[9] = wb[3] & 0xc0;
+                w12[10] = wb[4] & 0x7;
+                w12[11] = wb[4] & 0xf8;
+            }
+        } else if (bits == 6) {
+            for (int i = 0; i < N / 4; ++i) {
+                const device uint8_t* wb = w + 3 * i;
+                thread float* w6 = wf + 6 * i;
+                w6[0] = wb[0] & 0x3f;
+                w6[1] = wb[0] & 0xc0;
+                w6[2] = wb[1] & 0x0f;
+                w6[3] = wb[1] & 0xf0;
+                w6[4] = wb[2] & 0x03;
+                w6[5] = wb[2] & 0xfc;
+            }
+        } else if (bits == 8) {
+            for (int i = 0; i < N; ++i) wf[i] = w[i];
+        }
+    }
+
+    /// Floats `qmv_unpack` writes for N values.
+    template <int N, int bits>
+    inline constexpr int qmv_unpacked_count() {
+        return bits == 5 ? N / 8 * 12 : (bits == 6 ? N / 4 * 6 : N);
+    }
+
+    template <int N, int bits>
+    inline float qmv_qdot_unpacked(
+        const thread float* wf,
+        const thread float* xt,
+        float scale,
+        float bias,
+        float sum) {
+        float accum = 0.0f;
+        if (bits == 4) {
+            for (int i = 0; i < N / 4; ++i) {
+                accum +=
+                    (xt[4 * i] * wf[4 * i]
+                     + xt[4 * i + 1] * wf[4 * i + 1]
+                     + xt[4 * i + 2] * wf[4 * i + 2]
+                     + xt[4 * i + 3] * wf[4 * i + 3]);
+            }
+        } else if (bits == 5) {
+            for (int i = 0; i < N / 8; ++i) {
+                const thread float* x8 = xt + 8 * i;
+                const thread float* w12 = wf + 12 * i;
+                accum += w12[0] * x8[0];
+                accum += w12[1] * x8[1];
+                accum += w12[2] * (x8[1] * 256.0f);
+                accum += w12[3] * x8[2];
+                accum += w12[4] * x8[3];
+                accum += w12[5] * (x8[3] * 256.0f);
+                accum += w12[6] * x8[4];
+                accum += w12[7] * (x8[4] * 256.0f);
+                accum += w12[8] * x8[5];
+                accum += w12[9] * x8[6];
+                accum += w12[10] * (x8[6] * 256.0f);
+                accum += w12[11] * x8[7];
+            }
+        } else if (bits == 6) {
+            for (int i = 0; i < N / 4; ++i) {
+                const thread float* x4 = xt + 4 * i;
+                const thread float* w6 = wf + 6 * i;
+                accum += w6[0] * x4[0];
+                accum += w6[1] * x4[1];
+                accum += w6[2] * (x4[1] * 256.0f);
+                accum += w6[3] * x4[2];
+                accum += w6[4] * (x4[2] * 256.0f);
+                accum += w6[5] * x4[3];
+            }
+        } else if (bits == 8) {
+            for (int i = 0; i < N; ++i) accum += xt[i] * wf[i];
+        }
+        return scale * accum + sum * bias;
+    }
+    """
+
+private let qwen4AffineQMVMultiTokenSource = """
+    constexpr int PF = qmv_pack_factor<BITS>();
+    constexpr int BP = qmv_bytes_per_pack<BITS>();
+    constexpr int PPT = PACKS_PER_THREAD;
+    constexpr int VPT = PF * PPT;
+    constexpr int WPT = qmv_unpacked_count<VPT, BITS>();
+    constexpr int BLOCK = VPT * 32;
+    constexpr int SCALE_STEP = GS / VPT;
+    constexpr int BN = 8;
+    constexpr int MAX_TOKENS = 8;
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    const int token_count = tokens;
+
+    int out_row = int(n_tile) * BN + int(sg) * 4;
+    if (out_row >= N_SIZE) {
+      return;
+    }
+    int in_vec_size_w = K_SIZE * BP / PF;
+    int in_vec_size_g = K_SIZE / GS;
+    const device uint8_t* ws = (const device uint8_t*)w
+        + out_row * in_vec_size_w + int(lane) * PPT * BP;
+    auto sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+    auto bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+    float result[MAX_TOKENS][4];
+    for (int t = 0; t < MAX_TOKENS; ++t) {
+      for (int row = 0; row < 4; ++row) result[t][row] = 0.0f;
+    }
+    float xv[VPT];
+    float wf[4][WPT];
+    float row_scale[4];
+    float row_bias[4];
+    int k = 0;
+    for (; k + BLOCK <= K_SIZE; k += BLOCK) {
+      for (int row = 0; row < 4; ++row) {
+        if (out_row + row >= N_SIZE) break;
+        qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
+        row_scale[row] = float(sc[row * in_vec_size_g]);
+        row_bias[row] = float(bs[row * in_vec_size_g]);
+      }
+      for (int t = 0; t < MAX_TOKENS; ++t) {
+        if (t >= token_count) break;
+        const device T* xp = x + t * K_SIZE + k + int(lane) * VPT;
+        float sum = qmv_load_vector<T, VPT, BITS>(xp, xv);
+        for (int row = 0; row < 4; ++row) {
+          if (out_row + row >= N_SIZE) break;
+          result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
+              wf[row], xv, row_scale[row], row_bias[row], sum);
+        }
+      }
+      ws += BLOCK * BP / PF;
+      sc += BLOCK / GS;
+      bs += BLOCK / GS;
+    }
+    if (k < K_SIZE) {
+      const int col = k + int(lane) * VPT;
+      if (col < K_SIZE) {
+        for (int row = 0; row < 4; ++row) {
+          if (out_row + row >= N_SIZE) break;
+          qmv_unpack<VPT, BITS>(ws + row * in_vec_size_w, wf[row]);
+          row_scale[row] = float(sc[row * in_vec_size_g]);
+          row_bias[row] = float(bs[row * in_vec_size_g]);
+        }
+        for (int t = 0; t < MAX_TOKENS; ++t) {
+          if (t >= token_count) break;
+          float sum = qmv_load_vector_bounded<T, VPT, BITS>(x + t * K_SIZE, col, K_SIZE, xv);
+          for (int row = 0; row < 4; ++row) {
+            if (out_row + row >= N_SIZE) break;
+            result[t][row] += qmv_qdot_unpacked<VPT, BITS>(
+                wf[row], xv, row_scale[row], row_bias[row], sum);
+          }
+        }
+      }
+    }
+    for (int t = 0; t < MAX_TOKENS; ++t) {
+      if (t >= token_count) break;
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(result[t][row]);
+        if (lane == 0 && n < N_SIZE) {
+          y[t * N_SIZE + n] = T(r);
+        }
+      }
+    }
+    """
 
 private let gatherQmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_gather_qmv",
