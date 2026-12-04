@@ -544,8 +544,9 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(depth() == 0)
         record(depth: 0, nanos: 12_000_000)
         #expect(depth() == 1)
+        // A second warm depth-1 sample outweighs the cold depth 2 in the slope.
         record(depth: 1, nanos: 15_000_000)
-        #expect(depth() == 0)
+        #expect(depth() == 1)
         record(depth: 0, nanos: 12_000_000)
         #expect(depth() == 2)
         // The warm re-measurement replaces the cold estimate outright.
