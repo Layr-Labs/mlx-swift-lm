@@ -275,6 +275,9 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private var fusedInProj: Linear?
     private var fusedInputSourceSignature: [MLXArray]?
     private var fusedInputPermanentlyIneligible = false
+    /// Qwen4 multirow decode: the last step's batched states and the row
+    /// views it staged (see `cbv2Recurrent`). Not a module parameter.
+    private let qwen4RowBatch = Qwen4GDNRowBatch()
 
     @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
     @ParameterInfo(key: "A_log") var aLog: MLXArray
@@ -1102,14 +1105,32 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                         [1, numVHeads, headVDim, headKDim], dtype: .float32))
         }
 
-        let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
-        let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+        // Qwen4 multirow decode: when every row hands back exactly the row
+        // views the previous step staged, in the same order, that step's
+        // batched states are these rows' states; reuse them instead of
+        // concatenating copies (the same values).
+        let reused =
+            B > 1 && qkNormalization == .qwen4L2 && Qwen4GDNRowBatch.enabled
+            ? qwen4RowBatch.batched(for: states) : nil
+        let convState =
+            reused?.conv
+            ?? (convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0))
+        let ssmState =
+            reused?.ssm
+            ?? (ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0))
         let (out, newConvState, newSsmState) = processChunk(
             qkv: qkv, a: a, b: b,
             convState: convState, ssmState: ssmState, mask: nil)
         let rows = (0 ..< B).map { row in
             CBv2RecurrentLayerState(
                 conv: newConvState[row ..< row + 1], ssm: newSsmState[row ..< row + 1])
+        }
+        if qkNormalization == .qwen4L2 {
+            if B > 1 && Qwen4GDNRowBatch.enabled {
+                qwen4RowBatch.record(conv: newConvState, ssm: newSsmState, rows: rows)
+            } else {
+                qwen4RowBatch.clear()
+            }
         }
 
         let normedOut = gatedOutputNorm(out, gate: z)
@@ -3396,5 +3417,52 @@ extension Qwen35Model: MTPCapable {
 
     public func makeMTPCache() -> [any KVCache] {
         languageModel.makeMTPCache()
+    }
+}
+
+/// The batched recurrent states of a Qwen4 GDN layer's last multirow decode
+/// step and the per-row views it staged. A following step whose rows hand
+/// back exactly those view objects, in order, reads the batched arrays
+/// directly (`cbv2Recurrent`); any other step concatenates its rows as
+/// before. Identity, never values, decides a match, so a reused state is the
+/// same values the concatenation would copy.
+/// `DARKBLOOM_QWEN4_GDN_ROW_BATCH=0` always concatenates.
+final class Qwen4GDNRowBatch {
+    static let enabledByEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_GDN_ROW_BATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    @TaskLocal static var enabledOverride: Bool?
+    static var enabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    private var conv: MLXArray?
+    private var ssm: MLXArray?
+    private var convRows: [MLXArray] = []
+    private var ssmRows: [MLXArray] = []
+
+    func batched(for states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
+        guard let conv, let ssm, states.count == convRows.count, states.count == ssmRows.count
+        else { return nil }
+        for (index, state) in states.enumerated() {
+            guard let state, let rowConv = state.conv, let rowSSM = state.ssm,
+                rowConv === convRows[index], rowSSM === ssmRows[index]
+            else { return nil }
+        }
+        return (conv, ssm)
+    }
+
+    func record(conv: MLXArray, ssm: MLXArray, rows: [CBv2RecurrentLayerState]) {
+        self.conv = conv
+        self.ssm = ssm
+        convRows = rows.compactMap(\.conv)
+        ssmRows = rows.compactMap(\.ssm)
+    }
+
+    func clear() {
+        conv = nil
+        ssm = nil
+        convRows = []
+        ssmRows = []
     }
 }
