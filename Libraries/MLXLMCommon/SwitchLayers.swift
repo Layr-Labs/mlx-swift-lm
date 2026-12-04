@@ -1639,6 +1639,7 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
                 nativeQwen4 && weight.ndim == 3
                 && Qwen4ExpExpertGeometry.isQualifiedBank(experts: weight.dim(0))
             if qualifiedQwen4Bank, sortedIndices,
+                Qwen4ExpGatherQMM.tileGeometries.contains(where: { $0.experts == weight.dim(0) }),
                 x.ndim >= 2, x.size / max(x.dim(-1), 1) >= Qwen4ExpGatherQMM.minAssignments
             {
                 Qwen4ExpGatherQMMInvocation.recordFallback()

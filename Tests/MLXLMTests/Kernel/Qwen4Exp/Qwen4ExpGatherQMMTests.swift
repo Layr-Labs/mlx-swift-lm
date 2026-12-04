@@ -13,9 +13,9 @@ extension KernelTests {
     /// Up to 256 assignments with one input row each go to the
     /// expert-indexed QMV kernel, whatever the expert count. 2048 or more
     /// sorted assignments with a projection shape of a qualified checkpoint
-    /// (Flash-Next over 512 experts, A3B over 256) go to the expert-tile
-    /// kernel. All other inputs return nil, so the caller keeps
-    /// `gatherQuantizedMM`.
+    /// with a tile bank (Flash-Next over 512 experts) go to the expert-tile
+    /// kernel. A3B's bank keeps the stock sorted gather for prefill. All other
+    /// inputs return nil, so the caller keeps `gatherQuantizedMM`.
     @Suite(.serialized)
     struct Qwen4ExpGatherQMMTests {
         typealias Support = Qwen4ExpKernelSupport
@@ -150,9 +150,10 @@ extension KernelTests {
             #expect(!matches(inputDim: 2592), "K is not a multiple of 64")
             #expect(!matches(outputDim: 650), "N is not a multiple of 32")
             #expect(!matches(inputDim: 1280, outputDim: 640), "not a Flash-Next shape")
-            #expect(matches(inputDim: 2048, outputDim: 1024, experts: 256), "A3B fused gate and up")
-            #expect(matches(inputDim: 2048, outputDim: 512, experts: 256), "A3B gate or up")
-            #expect(matches(inputDim: 512, outputDim: 2048, experts: 256), "A3B down")
+            // A3B prefill keeps the stock sorted gather.
+            #expect(
+                !matches(inputDim: 2048, outputDim: 1024, experts: 256), "A3B fused gate and up")
+            #expect(!matches(inputDim: 512, outputDim: 2048, experts: 256), "A3B down")
             #expect(!matches(inputDim: 2048, outputDim: 1024, experts: 512), "A3B shape, E=512")
             #expect(
                 !matches(inputDim: 2560, outputDim: 1280, experts: 256), "Flash-Next shape, E=256")
@@ -228,40 +229,20 @@ extension KernelTests {
         }
 
         /// Prefill at the A3B bank (256 experts): 2048 sorted assignments in
-        /// the down shape (K=512, N=2048) and the fused gate/up shape
-        /// (K=2048, N=1024) go to the expert-tile kernel through the 256-thread
-        /// builder. Expert segments of 40 and 24 rows exercise full, partial
-        /// and short tiles. Reference and tolerance as in the Flash-Next case.
-        @Test func sortedPrefillUsesTheExpertTileKernelAtA3B() throws {
+        /// the down shape miss the tile geometry and return nil, so the caller
+        /// keeps the stock sorted gather (faster there on M5 Ultra).
+        @Test func sortedPrefillAtA3BKeepsTheStockGather() throws {
             let g = Qwen4ExpExpertGeometry.a3b
-            var rows: [Int32] = []
-            for segment in 0 ..< 64 {
-                let count = segment.isMultiple(of: 2) ? 40 : 24
-                rows += Array(repeating: Int32(segment * 4 + 1), count: count)
-            }
-            #expect(rows.count == 2048)
+            let rows = (0 ..< 2048).map { Int32(($0 / 32) * 4 + 1) }
             let indices = MLXArray(rows, [2048])
-            for (inputs, outputs) in [(g.intermediate, g.hidden), (g.hidden, 2 * g.intermediate)] {
-                let bank = Support.expertBank(
-                    experts: g.experts, outputs: outputs, inputs: inputs,
-                    seed: UInt64(6140 + inputs))
-                let x = Support.input([2048, 1, inputs], seed: UInt64(6141 + inputs))
-                let before = Qwen4ExpGatherQMMInvocation.snapshot()
-                let y = try #require(Self.call(x, indices, bank, sorted: true))
-                let expected = gatherQuantizedMM(
-                    x, bank.weight, scales: bank.scales, biases: bank.biases, rhsIndices: indices,
-                    transpose: true, groupSize: 64, bits: 4, mode: .affine, sortedIndices: true)
-                eval(y, expected)
-                let after = Qwen4ExpGatherQMMInvocation.snapshot()
-                #expect(after.native == before.native + 1, "K=\(inputs) N=\(outputs)")
-                #expect(after.missGeometry == before.missGeometry)
-                #expect(y.shape == [2048, 1, outputs])
-                #expect(y.dtype == .bfloat16)
-                #expect(
-                    Support.isClose(y, expected, atol: 5e-2, rtol: 2e-2),
-                    "K=\(inputs) N=\(outputs) max difference \(Support.maxAbsDifference(y, expected))"
-                )
-            }
+            let bank = Support.expertBank(
+                experts: g.experts, outputs: g.hidden, inputs: g.intermediate, seed: 6140)
+            let x = Support.input([2048, 1, g.intermediate], seed: 6141)
+            let before = Qwen4ExpGatherQMMInvocation.snapshot()
+            #expect(Support.isNil(Self.call(x, indices, bank, sorted: true)))
+            let after = Qwen4ExpGatherQMMInvocation.snapshot()
+            #expect(after.native == before.native)
+            #expect(after.missGeometry == before.missGeometry + 1)
             Memory.clearCache()
         }
     }

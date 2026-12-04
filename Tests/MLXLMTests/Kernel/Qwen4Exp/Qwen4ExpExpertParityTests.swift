@@ -205,10 +205,10 @@ extension KernelTests {
         }
 
         /// Prefill at both geometries: 2048 or more sorted assignments take
-        /// the expert-tile kernel for both projections and the fused weighted
-        /// unsort, and nothing falls back to the stock gather. The output is
-        /// within bfloat16 rounding of the stock gather's (kernels off):
-        /// `5e-2 + 2e-2 * |stock|`.
+        /// the fused weighted unsort. Flash-Next's projections take the expert
+        /// tiles; A3B's keep the stock sorted gather, counted as neither a
+        /// native call nor a fallback. The output is within bfloat16 rounding
+        /// of the stock gather's (kernels off): `5e-2 + 2e-2 * |stock|`.
         @Test func sortedPrefillTakesTheExpertTilesAtBothGeometries() throws {
             for g in [Qwen4ExpExpertGeometry.a3b, .flashNext] {
                 let glu = try Self.experts(g, seed: UInt64(7900 + g.experts))
@@ -220,9 +220,10 @@ extension KernelTests {
                 eval(native)
                 let unsorts = weightedExpertUnsortStats().effectiveCalls
                 let after = Qwen4ExpGatherQMMInvocation.snapshot()
-                #expect(after.native - before.native == 2, "\(g)")
+                let tiles = g == .flashNext
+                #expect(after.native - before.native == (tiles ? 2 : 0), "\(g)")
                 #expect(after.fallback == before.fallback, "\(g)")
-                #expect(after.missGeometry == before.missGeometry, "\(g)")
+                #expect(after.missGeometry - before.missGeometry == (tiles ? 0 : 2), "\(g)")
                 #expect(unsorts == 1, "\(g)")
                 let stock = Support.withEnvironment([Qwen4ExpGatherQMM.envFlag: "0"]) {
                     let y = Self.reduce(glu, routed.x, routed.indices, routed.weights)
