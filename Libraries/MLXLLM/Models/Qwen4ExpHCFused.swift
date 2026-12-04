@@ -19,6 +19,10 @@
 // Every rounding step and order is the compiled trace's, so the outputs
 // are bit-identical to it (`Qwen4ExpHCFusedTests`).
 // Kill: DARKBLOOM_QWEN4_HC_FUSED=0.
+//
+// Prefill chunks (T > 16) run `qwen4_hc_norm` and `qwen4_hc_tail` around
+// the canonical projections (see `prefillPlan`). Kill:
+// DARKBLOOM_QWEN4_HC_PREFILL=0.
 
 import Foundation
 import MLX
@@ -29,8 +33,13 @@ public enum Qwen4ExpHCFusedInvocation: Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var calls = 0
 
+    nonisolated(unsafe) private static var prefillCalls = 0
+
     static func record() { lock.withLock { calls += 1 } }
     public static func snapshot() -> Int { lock.withLock { calls } }
+    static func recordPrefill() { lock.withLock { prefillCalls += 1 } }
+    /// Prefill mixers that took the norm and tail kernels.
+    public static func prefillSnapshot() -> Int { lock.withLock { prefillCalls } }
 }
 
 enum Qwen4ExpHCFused {
@@ -161,6 +170,105 @@ enum Qwen4ExpHCFused {
         Qwen4ExpHCFusedInvocation.record()
         return (hidden, mixed[0], mixed[1])
     }
+
+    // MARK: Prefill
+
+    /// Prefill chunks wider than the compiled mixer (T > 16): the norm and
+    /// the stream mix run as one kernel each around the canonical
+    /// projections, so the f32 norm temporaries and the [T, hc·H] gate and
+    /// product never reach memory. MLX reduces the norm with
+    /// `row_reduce_simple` from 32 rows on, which has `row_reduce_looped`'s
+    /// per-row order (ceil(H/4) threads rounded to 32 for H > 1024, four
+    /// reads each, simd_sum, threadgroup memory, simd_sum), and the stream
+    /// mean with `col_reduce_small` at every T, so `qwen4_hc_norm` and
+    /// `qwen4_hc_tail` keep the canonical bits. Kill:
+    /// DARKBLOOM_QWEN4_HC_PREFILL=0.
+    static let prefillEnvFlag = "DARKBLOOM_QWEN4_HC_PREFILL"
+    static func isPrefillEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        guard
+            let raw = environment[prefillEnvFlag]?.trimmingCharacters(in: .whitespaces)
+                .lowercased()
+        else { return true }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+
+    struct PrefillPlan {
+        let hidden: Int
+        let hcCount: Int
+    }
+
+    static func prefillPlan(
+        hyper: MLXArray, norm: Qwen4ExpRMSNorm, hcCount: Int, hiddenSize: Int
+    ) -> PrefillPlan? {
+        guard isPrefillEnabled(), hcCount == 4,
+            hyper.ndim == 3, hyper.dim(0) == 1,
+            hyper.dim(1) > Qwen4ExpHyperConnectionCompile.maxCompiledWidth,
+            hyper.dtype == .bfloat16, hyper.dim(2) == hcCount * hiddenSize,
+            hiddenSize > 1024, hiddenSize <= 4096, hiddenSize.isMultiple(of: 128),
+            norm.groupSize == hiddenSize, norm.dimensions == hcCount * hiddenSize,
+            norm.weight.dtype == .bfloat16 || norm.weight.dtype == .float32
+        else { return nil }
+        return PrefillPlan(hidden: hiddenSize, hcCount: hcCount)
+    }
+
+    /// `(hidden, normed)`: the pending injection (if any) and the grouped
+    /// RMS norm of every token. `hidden` is `hyper` without a pending
+    /// injection.
+    static func normalize(
+        _ plan: PrefillPlan, hyper: MLXArray,
+        pending: (branch: MLXArray, injection: MLXArray)?, norm: Qwen4ExpRMSNorm
+    ) -> (MLXArray, MLXArray) {
+        let tokens = hyper.dim(1)
+        let width = plan.hcCount * plan.hidden
+        let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
+        let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
+        let residual = pending != nil
+        let outputs = normKernel(
+            [
+                hyper, pending?.branch ?? hyper, pending?.injection ?? hyper, norm.weight, eps,
+                inverse,
+            ],
+            template: [
+                ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
+                ("RESIDUAL", residual),
+            ],
+            grid: (plan.hidden / 4, plan.hcCount, tokens),
+            threadGroup: (plan.hidden / 4, 1, 1),
+            outputShapes: [[1, tokens, residual ? width : 1], [1, tokens, width]],
+            outputDTypes: [hyper.dtype, hyper.dtype])
+        return (residual ? outputs[0] : hyper, outputs[1])
+    }
+
+    /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
+    /// the normed streams, averaged over the streams, and 2·σ(raw / hc) of
+    /// the inject rows (`injectRaw` nil: ones, the final mixer's).
+    static func tail(
+        _ plan: PrefillPlan, up: MLXArray, normed: MLXArray, injectRaw: MLXArray?
+    ) -> (MLXArray, MLXArray) {
+        let tokens = normed.dim(1)
+        let outputs = tailKernel(
+            [up, normed, injectRaw ?? normed],
+            template: [("T", normed.dtype), ("H", plan.hidden), ("INJECT", injectRaw != nil)],
+            grid: (plan.hidden, tokens, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
+            outputDTypes: [normed.dtype, normed.dtype])
+        Qwen4ExpHCFusedInvocation.recordPrefill()
+        let injection =
+            injectRaw == nil
+            ? MLXArray.ones([1, tokens, plan.hcCount], dtype: normed.dtype) : outputs[1]
+        return (outputs[0], injection)
+    }
+
+    private static let tailKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_tail",
+        inputNames: ["up", "normed", "raw"],
+        outputNames: ["mixed", "injection"],
+        source: tailSource,
+        header: tailHeader,
+        ensureRowContiguous: true)
 
     private static let normKernel = MLXFast.metalKernel(
         name: "qwen4_hc_norm",
@@ -453,5 +561,39 @@ private let upmixSource = """
         }
         T mean = total * T(0.25f);
         mixed[size_t(tok) * H + column] = mean;
+    }
+    """
+
+private let tailHeader = """
+    template <typename T>
+    inline T hct_sigmoid(T x) {
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+        return (x < 0) ? y : 1 - y;
+    }
+    """
+
+// Thread (c, tok): mixed[tok, c] from up and normed rows c + s·H, s < 4, in
+// `qwen4_hc_upmix`'s epilogue order; threads c < 4 also write injection c.
+private let tailSource = """
+    const uint column = thread_position_in_grid.x;
+    const uint tok = thread_position_in_grid.y;
+    const device T* gates = up + size_t(tok) * 4 * H;
+    const device T* streams = normed + size_t(tok) * 4 * H;
+    T zero = T(0);
+    T total = zero;
+    for (int s = 0; s < 4; ++s) {
+        T gate = hct_sigmoid(gates[column + s * H]);
+        T product = gate * streams[column + s * H];
+        T lifted = product + zero;
+        total = s == 0 ? lifted : lifted + total;
+    }
+    T mean = total * T(0.25f);
+    mixed[size_t(tok) * H + column] = mean;
+    if (INJECT && column < 4) {
+        T value = raw[size_t(tok) * 4 + column];
+        T scaled = value / T(4.0f);
+        T gate = hct_sigmoid(scaled);
+        T doubled = T(2.0f) * gate;
+        injection[size_t(tok) * 4 + column] = doubled;
     }
     """

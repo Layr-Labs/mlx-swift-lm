@@ -290,10 +290,14 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             compactLogicalKeyTokens == nil
                 ? [Int32(clamping: qOffset)] : [Int32(clamping: qOffset), Int32(clamping: kL)])
         let stridedKV =
-            (preserveKVStrides ?? Qwen4ExpStridedQSA.enabled())
-            && Qwen4ExpStridedQSA.eligible(
-                queries: queries, keys: keys, values: values,
-                compactLogicalKeyTokens: compactLogicalKeyTokens)
+            ((preserveKVStrides ?? Qwen4ExpStridedQSA.enabled())
+                && Qwen4ExpStridedQSA.eligible(
+                    queries: queries, keys: keys, values: values,
+                    compactLogicalKeyTokens: compactLogicalKeyTokens))
+            || ((preserveKVStrides ?? Qwen4ExpStridedQSA.prefillEnabled())
+                && Qwen4ExpStridedQSA.prefillEligible(
+                    queries: queries, keys: keys, values: values,
+                    compactLogicalKeyTokens: compactLogicalKeyTokens))
         // Only these small arrays are packed explicitly. KV pointer/stride
         // metadata comes from the evaluated views, not speculative host flags.
         let kernelQueries = stridedKV ? queries.contiguous() : queries

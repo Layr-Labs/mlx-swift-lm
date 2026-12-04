@@ -570,6 +570,41 @@ extension KernelTests {
             #expect(stateDifference <= Self.tolerance, "blocked prefill state \(stateDifference)")
         }
 
+        /// Narrower value blocks (more threadgroups) keep every bit of the
+        /// default 32-row block: each value row's arithmetic is unchanged.
+        @Test func blockedPrefillValueBlocksKeepTheBits() throws {
+            let problem = GDNKernelProblem(
+                batch: 1, steps: 96, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
+                seed: 12)
+            func run() -> (MLXArray, MLXArray) {
+                let (y, state) = gatedDeltaUpdate(
+                    q: problem.qArray, k: problem.kArray, v: problem.vArray,
+                    a: problem.aArray, b: problem.bArray,
+                    aLog: problem.aLogArray, dtBias: problem.dtBiasArray,
+                    state: problem.stateArray, useBlockedSeq: true)
+                eval(y, state)
+                return (y, state)
+            }
+            let reference = run()
+            for block in ["8", "16"] {
+                let variant = Qwen4ExpKernelSupport.withEnvironment([
+                    Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block
+                ]) {
+                    #expect(
+                        Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64) == Int(block))
+                    return run()
+                }
+                #expect(
+                    Qwen4ExpKernelSupport.bitPatterns(variant.0)
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.0), "y DB=\(block)")
+                #expect(
+                    Qwen4ExpKernelSupport.bitPatterns(variant.1)
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.1), "state DB=\(block)")
+            }
+            #expect(
+                Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64, environment: [:]) == 32)
+        }
+
         // MARK: - Stacked update
 
         @Test func stackedUpdateReturnsTheStateAfterEveryPosition() throws {
