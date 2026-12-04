@@ -1321,6 +1321,59 @@ private let qwen4StockQMVHeader = """
         xp += BLOCK;
       }
     }
+
+    // `stock_load_vector` / `stock_qmv_fast_rows` with the lane's x values
+    // already in registers (`xr`: block b's VPT values at b * VPT).
+    template <typename T, int N, int bits>
+    inline float stock_load_vector_regs(const thread T* x, thread float* xt) {
+      float sum = 0.0f;
+      if (bits == 4) {
+        for (int i = 0; i < N; i += 4) {
+          sum += float(x[i]) + float(x[i + 1]) + float(x[i + 2]) + float(x[i + 3]);
+          xt[i] = x[i];
+          xt[i + 1] = x[i + 1] / 16.0f;
+          xt[i + 2] = x[i + 2] / 256.0f;
+          xt[i + 3] = x[i + 3] / 4096.0f;
+        }
+      } else if (bits == 8) {
+        for (int i = 0; i < N; i++) {
+          sum += x[i];
+          xt[i] = x[i];
+        }
+      }
+      return sum;
+    }
+
+    template <typename T, int BITS, int GS, int K, int N>
+    inline void stock_qmv_fast_rows_regs(
+        const thread T* xr, const device uint32_t* w, const device T* scales,
+        const device T* biases, int out_row, uint lane, thread float* result) {
+      constexpr int PPT = 2;
+      constexpr int PF = qmv_pack_factor<BITS>();
+      constexpr int BP = qmv_bytes_per_pack<BITS>();
+      constexpr int VPT = PF * PPT;
+      constexpr int BLOCK = VPT * 32;
+      constexpr int SCALE_STEP = GS / VPT;
+      const int in_vec_size_w = K * BP / PF;
+      const int in_vec_size_g = K / GS;
+      const device uint8_t* ws = (const device uint8_t*)w
+          + out_row * in_vec_size_w + int(lane) * PPT * BP;
+      const device T* sc = scales + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      const device T* bs = biases + out_row * in_vec_size_g + int(lane) / SCALE_STEP;
+      float xv[VPT];
+      for (int k = 0; k < K; k += BLOCK) {
+        float sum = stock_load_vector_regs<T, VPT, BITS>(xr + (k / BLOCK) * VPT, xv);
+        for (int row = 0; row < 4; row++) {
+          const device uint8_t* wl = ws + row * in_vec_size_w;
+          float s = sc[row * in_vec_size_g];
+          float b = bs[row * in_vec_size_g];
+          result[row] += qmv_qdot<VPT, BITS>(wl, xv, s, b, sum);
+        }
+        ws += BLOCK * BP / PF;
+        sc += BLOCK / GS;
+        bs += BLOCK / GS;
+      }
+    }
     """
 
 private let qwen4MoEFrontSourceTemplate = """
@@ -1399,6 +1452,16 @@ private let qwen4MoEFrontSourceTemplate = """
           const int k = t / R_TILES;
           const int out_row = (t % R_TILES) * BN + (SPLIT ? 0 : int(sg) * 4);
           const int slot = int(b_idx) * TOPK + k;
+          // The lane's x values for every block, loaded before the routing
+          // (which they do not depend on) so their latency overlaps it.
+          constexpr int XVPT = qmv_pack_factor<BITS_R>() * 2;
+          constexpr int XBLOCK = XVPT * 32;
+          T x_pre[(K_SIZE / XBLOCK) * XVPT];
+          for (int xb = 0; xb < K_SIZE / XBLOCK; ++xb) {
+            for (int i = 0; i < XVPT; ++i) {
+              x_pre[xb * XVPT + i] = x_row[xb * XBLOCK + int(lane) * XVPT + i];
+            }
+          }
         /*EXPERT*/
           constexpr int PF_R = qmv_pack_factor<BITS_R>();
           constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
@@ -1412,12 +1475,12 @@ private let qwen4MoEFrontSourceTemplate = """
           float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           if (!SPLIT || sg == 0) {
-            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                x_row, we, se, be, out_row, lane, gate);
+            stock_qmv_fast_rows_regs<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                x_pre, we, se, be, out_row, lane, gate);
           }
           if (!SPLIT || sg == 1) {
-            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+            stock_qmv_fast_rows_regs<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+                x_pre, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
                 se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
           }
           if (SPLIT) {
