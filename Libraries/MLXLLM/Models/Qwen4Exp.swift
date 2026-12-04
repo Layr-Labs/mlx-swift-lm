@@ -305,6 +305,12 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.supportsRecurrentCheckpointReuse = true
         capabilities.supportsPagedKV = true
         capabilities.requiresNativePagedKV = true
+        // Exact multirow: prefill output depends on the chunk partition, so a
+        // row's prompt is cut on one grid whether it runs alone or beside
+        // other rows (`Qwen4ExpMultirow`).
+        capabilities.prefillPartitionIgnoresCompany =
+            Qwen4ExpMultirow.isEnabled(modelType: modelType)
+            && Qwen4ExpMultirow.companyInvariantPrefill
         return capabilities
     }
 
