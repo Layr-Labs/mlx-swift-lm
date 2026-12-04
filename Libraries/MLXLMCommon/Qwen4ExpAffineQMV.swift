@@ -213,17 +213,24 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // contiguous inputs), so both keep the caller's leading shape: no
         // reshape nodes on the decode path.
         let nTiles = (outputDim + blockN - 1) / blockN
-        let outputs = kernel(
+        let template: [(String, any KernelTemplateArg)] = [
+            ("T", compute),
+            ("BITS", bits),
+            ("GS", groupSize),
+            ("K_SIZE", inputDim),
+            ("N_SIZE", outputDim),
+            ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
+        ]
+        // Several requests' rows: the same per-vector code with the rows on
+        // grid y and the output tiles on grid z, so the rows of one weight
+        // tile run back to back and share its reads (rows on z stream the
+        // whole matrix once per row).
+        let interleaved = multirow && Self.interleavesRows(environment: environment)
+        let outputs = (interleaved ? qmvRowsKernel ?? kernel : kernel)(
             [xCompute, weight, scales, biases],
-            template: [
-                ("T", compute),
-                ("BITS", bits),
-                ("GS", groupSize),
-                ("K_SIZE", inputDim),
-                ("N_SIZE", outputDim),
-                ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
-            ],
-            grid: (simdWidth, simdgroups * nTiles, rows),
+            template: template,
+            grid: interleaved && qmvRowsKernel != nil
+                ? (simdWidth, simdgroups * rows, nTiles) : (simdWidth, simdgroups * nTiles, rows),
             threadGroup: (simdWidth, simdgroups, 1),
             outputShapes: [leading + [outputDim]],
             outputDTypes: [compute])
@@ -231,6 +238,14 @@ public enum Qwen4ExpAffineQMV: Sendable {
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordNative()
         return y
+    }
+
+    /// `DARKBLOOM_QWEN4_QMV_INTERLEAVE=0` keeps multirow calls on the row-major
+    /// grid (one full matrix pass per row).
+    static func interleavesRows(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_QMV_INTERLEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
     }
 
     public static func tryGather(
@@ -308,6 +323,22 @@ private let qmvKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     inputNames: ["x", "w", "scales", "biases"],
     outputNames: ["y"],
     source: qwen4AffineQMVSource,
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
+
+/// `qwen4AffineQMVSource` with the grid axes swapped: rows on y, output
+/// tiles on z. The per-vector arithmetic is the same source text.
+private let qmvRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_rows",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVSource
+        .replacingOccurrences(
+            of: "uint n_tile = threadgroup_position_in_grid.y;",
+            with: "uint n_tile = threadgroup_position_in_grid.z;")
+        .replacingOccurrences(
+            of: "uint b_idx = threadgroup_position_in_grid.z;",
+            with: "uint b_idx = threadgroup_position_in_grid.y;"),
     header: qwen4AffineQMVHeader,
     ensureRowContiguous: true)
 
