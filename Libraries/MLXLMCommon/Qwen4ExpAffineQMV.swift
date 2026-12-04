@@ -197,10 +197,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
             Self.logShapeOnce(
                 "qmv T=\(rows) K=\(inputDim) N=\(outputDim) bits=\(bits) gs=\(groupSize)")
         }
-        let x2d = xCompute.ndim == 2 ? xCompute : xCompute.reshaped([rows, inputDim])
+        // The kernel reads x and writes y as flat row-major rows (row
+        // contiguous inputs), so both keep the caller's leading shape: no
+        // reshape nodes on the decode path.
         let nTiles = (outputDim + blockN - 1) / blockN
         let outputs = kernel(
-            [x2d, weight, scales, biases],
+            [xCompute, weight, scales, biases],
             template: [
                 ("T", compute),
                 ("BITS", bits),
@@ -211,12 +213,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ],
             grid: (simdWidth, simdgroups * nTiles, rows),
             threadGroup: (simdWidth, simdgroups, 1),
-            outputShapes: [[rows, outputDim]],
+            outputShapes: [leading + [outputDim]],
             outputDTypes: [compute])
         guard var y = outputs.first else { return nil }
-        if leading.count != 1 {
-            y = y.reshaped(leading + [outputDim])
-        }
         y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
         Qwen4ExpAffineQMVInvocation.recordNative()
         return y
