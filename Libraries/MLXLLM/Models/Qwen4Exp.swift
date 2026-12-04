@@ -607,6 +607,9 @@ final class Qwen4ExpGatedResidual: Module {
                 return (out[0], out[1])
             }
         }
+        if let out = projectPrefill(hyperInput, pending: nil) {
+            return (out.1, out.2)
+        }
         Qwen4ExpHyperConnectionCompile.recordCanonical()
         #if DEBUG
         testPathLock.withLock { testCanonicalCalls += 1 }
@@ -619,12 +622,15 @@ final class Qwen4ExpGatedResidual: Module {
     /// `(hidden, mixed, injection)`. The ops and dtypes are those of
     /// `applyHyperInjection` then `project`, so the outputs are bit-identical
     /// to the two calls; MLX fuses the injection into the norm's first kernel
-    /// and the host builds one call, not two. Applies only where both calls
-    /// would run compiled (`canInjectThenProject`).
+    /// and the host builds one call, not two. Applies where both calls would
+    /// run compiled, and to prefill chunks, whose norm kernel applies the
+    /// injection (`canInjectThenProject`).
     func canInjectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray) -> Bool {
-        guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(), Qwen4ExpFusions.isEnabled,
+        guard Qwen4ExpHyperConnectionCompile.residualFusionEnabled(),
             useCombine, hyper.dtype == .bfloat16, branch.dtype == .bfloat16,
-            injection.dtype == .bfloat16, Qwen4ExpHyperConnectionCompile.eligible(hyper)
+            injection.dtype == .bfloat16,
+            (Qwen4ExpFusions.isEnabled && Qwen4ExpHyperConnectionCompile.eligible(hyper))
+                || prefillPlan(hyper) != nil
         else { return false }
         let leading = Array(hyper.shape.dropLast())
         return branch.shape == leading + [hiddenSize] && injection.shape == leading + [hcCount]
@@ -639,6 +645,10 @@ final class Qwen4ExpGatedResidual: Module {
                 plan, hyper: hyper, pending: (branch, injection), norm: hcNorm,
                 down: inputMixWeightDown, injection: blockInjectWeight)
         {
+            Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+            return out
+        }
+        if let out = projectPrefill(hyper, pending: (branch, injection)) {
             Qwen4ExpHyperConnectionCompile.recordFusedResidual()
             return out
         }
@@ -658,6 +668,57 @@ final class Qwen4ExpGatedResidual: Module {
         Qwen4ExpHCFused.plan(
             hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight,
             up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize)
+    }
+
+    /// The prefill mixer (`Qwen4ExpHCFused.prefillPlan`) for chunks wider
+    /// than the compiled trace.
+    func prefillPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.PrefillPlan? {
+        Qwen4ExpHCFused.prefillPlan(
+            hyper: hyper, norm: hcNorm, hcCount: hcCount, hiddenSize: hiddenSize)
+    }
+
+    /// `(hidden, mixed, injection)` of a prefill chunk: the norm kernel (with
+    /// the pending injection), the canonical projections and the tail
+    /// kernel; the canonical graph's bits. Nil where `prefillPlan` is.
+    func projectPrefill(
+        _ hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?
+    ) -> (MLXArray, MLXArray, MLXArray)? {
+        guard let plan = prefillPlan(hyper) else { return nil }
+        let (hidden, normed) = Qwen4ExpHCFused.normalize(
+            plan, hyper: hyper, pending: pending, norm: hcNorm)
+        let projected = lowRankProjections(normed)
+        let mix = silu(projected.mix / Float(hcCount))
+        let up = Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix)
+        let (mixed, injection) = Qwen4ExpHCFused.tail(
+            plan, up: up, normed: normed, injectRaw: projected.injectRaw)
+        return (hidden, mixed, injection)
+    }
+
+    /// The down rows and (decoder mixers) the raw inject rows of the normed
+    /// streams, as the canonical graph computes them.
+    private func lowRankProjections(_ normed: MLXArray) -> (mix: MLXArray, injectRaw: MLXArray?) {
+        // Fusion `hybrid_projection`: at the decode shape the raw `down` and
+        // `inject` banks come out of one dispatch (bit-identical to the two
+        // stock qmv calls). Slices of `combined` are views, no copy kernel.
+        if let blockInjectWeight,
+            let combined = Qwen4ExpHCHybrid.apply(
+                normed, down: inputMixWeightDown, injection: blockInjectWeight)
+        {
+            return (combined[.ellipsis, 0 ..< hcLowrank], combined[.ellipsis, hcLowrank...])
+        }
+        if let blockInjectWeight, Qwen4ExpAffineQMV.logShapes {
+            let d = inputMixWeightDown as? QuantizedLinear
+            let i = blockInjectWeight as? QuantizedLinear
+            Qwen4ExpAffineQMV.logShapeOnce(
+                "hc-hybrid-declined x=\(normed.shape) \(normed.dtype) "
+                    + "down=\(d.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense") "
+                    + "inject=\(i.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense")"
+            )
+        }
+        return (
+            Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed),
+            blockInjectWeight.map { Qwen4ExpAffineQMM.apply($0, normed) }
+        )
     }
 
     /// `Qwen4ExpFusions.hyperInjection`'s graph, uncompiled.
@@ -708,38 +769,15 @@ final class Qwen4ExpGatedResidual: Module {
     func projectCanonical(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
         let normed = hcNorm(hyperInput)
         let hc = Float(hcCount)
-        // Fusion `hybrid_projection`: at the decode shape the raw `down` and
-        // `inject` banks come out of one dispatch (bit-identical to the two
-        // stock qmv calls). Slices of `combined` are views, no copy kernel.
-        var mix: MLXArray
-        var injectRaw: MLXArray? = nil
-        if let blockInjectWeight,
-            let combined = Qwen4ExpHCHybrid.apply(
-                normed, down: inputMixWeightDown, injection: blockInjectWeight)
-        {
-            mix = combined[.ellipsis, 0 ..< hcLowrank]
-            injectRaw = combined[.ellipsis, hcLowrank...]
-        } else {
-            if let blockInjectWeight, Qwen4ExpAffineQMV.logShapes {
-                let d = inputMixWeightDown as? QuantizedLinear
-                let i = blockInjectWeight as? QuantizedLinear
-                Qwen4ExpAffineQMV.logShapeOnce(
-                    "hc-hybrid-declined x=\(normed.shape) \(normed.dtype) hyper=\(hyperInput.dtype) "
-                        + "down=\(d.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense") "
-                        + "inject=\(i.map { "\($0.bits)b g\($0.groupSize) \(type(of: $0))" } ?? "dense")"
-                )
-            }
-            mix = Qwen4ExpAffineQMM.apply(inputMixWeightDown, normed)
-        }
-        mix = silu(mix / hc)
+        let projected = lowRankProjections(normed)
+        var mix = silu(projected.mix / hc)
         mix = sigmoid(Qwen4ExpAffineQMM.apply(inputMixWeightUp, mix))
         let streamShape = Array(normed.shape.dropLast()) + [hcCount, hiddenSize]
         mix = mix.reshaped(streamShape)
         let streams = normed.reshaped(streamShape)
         let mixed = Qwen4ExpActivation.keep((mix * streams).mean(axis: -2))
         let injection: MLXArray
-        if let blockInjectWeight {
-            let raw = injectRaw ?? Qwen4ExpAffineQMM.apply(blockInjectWeight, normed)
+        if let raw = projected.injectRaw {
             injection = Qwen4ExpActivation.keep(2.0 * sigmoid(raw / hc))
         } else {
             injection = MLXArray.ones(
