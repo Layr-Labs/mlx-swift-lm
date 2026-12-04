@@ -591,6 +591,13 @@ final class Qwen4ExpGatedResidual: Module {
 
     private func project(_ hyperInput: MLXArray) -> (mixed: MLXArray, injection: MLXArray) {
         if Qwen4ExpHyperConnectionCompile.eligible(hyperInput) {
+            if let plan = fusedPlan(hyperInput), let blockInjectWeight,
+                let out = Qwen4ExpHCFused.apply(
+                    plan, hyper: hyperInput, pending: nil, norm: hcNorm,
+                    down: inputMixWeightDown, injection: blockInjectWeight)
+            {
+                return (out.1, out.2)
+            }
             let out = compiledDecodeForward()([hyperInput])
             if out.count == 2 {
                 Qwen4ExpHyperConnectionCompile.recordCompiled()
@@ -627,6 +634,14 @@ final class Qwen4ExpGatedResidual: Module {
     func injectThenProject(branch: MLXArray, hyper: MLXArray, injection: MLXArray)
         -> (MLXArray, MLXArray, MLXArray)
     {
+        if let plan = fusedPlan(hyper), let blockInjectWeight,
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: hyper, pending: (branch, injection), norm: hcNorm,
+                down: inputMixWeightDown, injection: blockInjectWeight)
+        {
+            Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+            return out
+        }
         let out = compiledInjectDecodeForward()([branch, hyper, injection])
         precondition(out.count == 3, "Qwen4 fused hyper-connection call returned \(out.count)")
         Qwen4ExpHyperConnectionCompile.recordCompiled()
@@ -635,6 +650,14 @@ final class Qwen4ExpGatedResidual: Module {
         testPathLock.withLock { testCompiledCalls += 1 }
         #endif
         return (out[0], out[1], out[2])
+    }
+
+    /// The three-launch mixer (`Qwen4ExpHCFused`) where it reproduces this
+    /// mixer's compiled trace exactly.
+    func fusedPlan(_ hyper: MLXArray) -> Qwen4ExpHCFused.Plan? {
+        Qwen4ExpHCFused.plan(
+            hyper: hyper, norm: hcNorm, down: inputMixWeightDown, injection: blockInjectWeight,
+            up: inputMixWeightUp, hcCount: hcCount, hiddenSize: hiddenSize)
     }
 
     /// `Qwen4ExpFusions.hyperInjection`'s graph, uncompiled.
