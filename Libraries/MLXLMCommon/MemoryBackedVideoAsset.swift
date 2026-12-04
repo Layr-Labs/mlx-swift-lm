@@ -11,6 +11,21 @@ public enum MemoryBackedVideoAssetError: Error, Equatable, Sendable {
     case unexpectedResource
 }
 
+/// A movie whose bytes are produced on demand, such as one synthesized from
+/// frames another process decodes. AVFoundation reads only the ranges it needs.
+public protocol MemoryVideoSource: AnyObject, Sendable {
+    /// The movie's full length in bytes.
+    var byteCount: Int { get }
+    /// The length of the encoded movie this one is produced from, which input
+    /// limits and memory estimates count instead of `byteCount`.
+    var encodedByteCount: Int { get }
+    /// `AVFileType.mov` or `AVFileType.mp4`.
+    var contentType: AVFileType { get }
+    /// The bytes in `range`, which lies within `0 ..< byteCount`. Called on the
+    /// asset's resource-loader queue; a thrown error fails that read.
+    func bytes(in range: Range<Int>) throws -> Data
+}
+
 /// Owns an `AVURLAsset` whose bytes are served directly from memory.
 ///
 /// `AVAssetResourceLoader` keeps its delegate weakly, so returning a bare
@@ -26,15 +41,31 @@ public final class MemoryBackedVideoAsset: @unchecked Sendable {
 
     public var byteCount: Int { loader.byteCount }
 
+    /// The encoded input's length: the bytes themselves, or what a produced
+    /// movie's source reports. Input limits count this, not `byteCount`.
+    public var encodedByteCount: Int { loader.encodedByteCount }
+
     /// Creates an in-memory ISO BMFF MP4 or QuickTime asset.
     ///
     /// The top-level atom table must be structurally complete. Modern files are
     /// identified from `ftyp`; legacy QuickTime files without `ftyp` must contain
     /// both `moov` and `mdat`. This rejects arbitrary bytes before AVFoundation
     /// sees them rather than asking the framework to infer an unrelated format.
-    public init(videoData data: Data) throws {
-        let contentType = try Self.validatedContentType(data)
+    public convenience init(videoData data: Data) throws {
+        try self.init(storage: .data(data), contentType: try Self.validatedContentType(data))
+    }
 
+    /// Creates an asset whose bytes `source` produces when AVFoundation asks
+    /// for them.
+    public convenience init(source: any MemoryVideoSource) throws {
+        guard source.byteCount > 0 else { throw MemoryBackedVideoAssetError.emptyData }
+        guard source.contentType == .mov || source.contentType == .mp4 else {
+            throw MemoryBackedVideoAssetError.invalidContainer
+        }
+        try self.init(storage: .source(source), contentType: source.contentType.rawValue)
+    }
+
+    private init(storage: MemoryVideoStorage, contentType: String) throws {
         let token = UUID().uuidString.lowercased()
         // AVFoundation uses the URL extension as well as the resource-loader
         // type hint. A .mp4 URL can hide valid QuickTime PCM audio tracks even
@@ -45,7 +76,7 @@ public final class MemoryBackedVideoAsset: @unchecked Sendable {
             throw MemoryBackedVideoAssetError.invalidContainer
         }
         let loader = MemoryAssetResourceLoader(
-            data: data,
+            storage: storage,
             resourceURL: resourceURL,
             contentType: contentType,
             fault: VideoDataRequestFault.current)
@@ -249,25 +280,69 @@ public final class VideoDataRequestFault: @unchecked Sendable {
     }
 }
 
+private enum MemoryVideoStorage: @unchecked Sendable {
+    case data(Data)
+    case source(any MemoryVideoSource)
+
+    var byteCount: Int {
+        switch self {
+        case .data(let data): data.count
+        case .source(let source): source.byteCount
+        }
+    }
+
+    var encodedByteCount: Int {
+        switch self {
+        case .data(let data): data.count
+        case .source(let source): source.encodedByteCount
+        }
+    }
+
+    func bytes(in range: Range<Int>) throws -> Data {
+        switch self {
+        case .data(let data):
+            let lowerBound = data.index(data.startIndex, offsetBy: range.lowerBound)
+            let upperBound = data.index(data.startIndex, offsetBy: range.upperBound)
+            return data[lowerBound ..< upperBound]
+        case .source(let source):
+            let bytes = try source.bytes(in: range)
+            guard bytes.count == range.count else { throw MemoryBackedVideoAssetError.invalidRange }
+            return bytes
+        }
+    }
+
+    /// A produced movie is read range by range; AVFoundation otherwise asks
+    /// for everything to the end at once.
+    var isEntireLengthAvailableOnDemand: Bool {
+        if case .source = self { return true }
+        return false
+    }
+}
+
 private final class MemoryAssetResourceLoader: NSObject,
     AVAssetResourceLoaderDelegate, @unchecked Sendable
 {
     let byteCount: Int
+    let encodedByteCount: Int
 
     var resourceRequestCount: Int {
         stateLock.withLock { _resourceRequestCount }
     }
 
-    private let data: Data
+    private let storage: MemoryVideoStorage
     private let resourceURL: URL
     private let contentType: String
     private let fault: VideoDataRequestFault?
     private let stateLock = NSLock()
     private var _resourceRequestCount = 0
 
-    init(data: Data, resourceURL: URL, contentType: String, fault: VideoDataRequestFault?) {
-        self.data = data
-        self.byteCount = data.count
+    init(
+        storage: MemoryVideoStorage, resourceURL: URL, contentType: String,
+        fault: VideoDataRequestFault?
+    ) {
+        self.storage = storage
+        self.byteCount = storage.byteCount
+        self.encodedByteCount = storage.encodedByteCount
         self.resourceURL = resourceURL
         self.contentType = contentType
         self.fault = fault
@@ -288,8 +363,9 @@ private final class MemoryAssetResourceLoader: NSObject,
 
         if let information = loadingRequest.contentInformationRequest {
             information.contentType = contentType
-            information.contentLength = Int64(data.count)
+            information.contentLength = Int64(byteCount)
             information.isByteRangeAccessSupported = true
+            information.isEntireLengthAvailableOnDemand = storage.isEntireLengthAvailableOnDemand
         }
 
         guard let request = loadingRequest.dataRequest else {
@@ -299,17 +375,17 @@ private final class MemoryAssetResourceLoader: NSObject,
 
         do {
             let range = try MemoryBackedVideoAsset.responseRange(
-                resourceLength: data.count,
+                resourceLength: byteCount,
                 requestedOffset: request.requestedOffset,
                 requestedLength: request.requestedLength,
                 currentOffset: request.currentOffset,
                 requestsAllDataToEnd: request.requestsAllDataToEndOfResource)
             if let injected = fault?.intercept(range) {
-                respond(request, with: injected.served)
+                try respond(request, of: loadingRequest, with: injected.served)
                 loadingRequest.finishLoading(with: injected.error)
                 return true
             }
-            respond(request, with: range)
+            try respond(request, of: loadingRequest, with: range)
             loadingRequest.finishLoading()
         } catch {
             loadingRequest.finishLoading(with: error)
@@ -317,11 +393,26 @@ private final class MemoryAssetResourceLoader: NSObject,
         return true
     }
 
-    private func respond(_ request: AVAssetResourceLoadingDataRequest, with range: Range<Int>) {
+    /// A produced movie is served in bounded pieces, so a long read never
+    /// materializes at once, and stops producing once AVFoundation cancels it.
+    private static let sourceChunkBytes = 8 << 20
+
+    private func respond(
+        _ request: AVAssetResourceLoadingDataRequest,
+        of loadingRequest: AVAssetResourceLoadingRequest,
+        with range: Range<Int>
+    ) throws {
         guard !range.isEmpty else { return }
-        let lowerBound = data.index(data.startIndex, offsetBy: range.lowerBound)
-        let upperBound = data.index(data.startIndex, offsetBy: range.upperBound)
-        request.respond(with: data[lowerBound ..< upperBound])
+        guard storage.isEntireLengthAvailableOnDemand else {
+            request.respond(with: try storage.bytes(in: range))
+            return
+        }
+        var start = range.lowerBound
+        while start < range.upperBound, !loadingRequest.isCancelled {
+            let end = min(start + Self.sourceChunkBytes, range.upperBound)
+            request.respond(with: try storage.bytes(in: start ..< end))
+            start = end
+        }
     }
 
     func resourceLoader(
