@@ -610,6 +610,11 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         if qkNormalization == .qwen4L2, case .sigmoid = norm.gateActivation,
             Qwen4ExpFusions.isEnabled
         {
+            if let fused = Qwen4ExpGDNGatedNorm.apply(
+                out: out, gate: gate, weight: norm.weight, eps: norm.eps)
+            {
+                return fused
+            }
             let normed = MLXFast.rmsNorm(out, weight: norm.weight, eps: norm.eps)
             // rmsNorm may promote a low-precision activation when the norm
             // weight is float32. Match the ordinary norm's final cast; this is
@@ -1105,11 +1110,13 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             conv.dtype == .bfloat16, ssm.dtype == .float32,
             GatedDeltaConvolution.enabledOverride == nil,
             Qwen4ExpGDNL2QK.enabledOverride == nil,
+            Qwen4ExpGDNGatedNorm.enabledOverride == nil,
             Qwen35DecodeFusions.v2Override == nil,
             !CBv2ForwardShapeObservation.isActive,
             prepareFusedInputProjection()
         else { return nil }
         _ = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16)
+        Qwen4ExpGDNGatedNorm.prepare(eps: norm.eps)
         let step = compiledQwen4StepLock.withLock { () -> @Sendable ([MLXArray]) -> [MLXArray] in
             if let compiledQwen4Step { return compiledQwen4Step }
             nonisolated(unsafe) let compiled = compile(inputs: [], outputs: []) {
@@ -1902,9 +1909,18 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 exactTargetVerify || qwen4RoutesTimewise(x)
                 ? qwen35A3BExactTimewiseProjection(gate, x) : gate(x)
         }
-        gates = MLX.softmax(gates, axis: -1, precise: true)
-
-        let (inds, scores) = routerFinalizer(gates)
+        let inds: MLXArray
+        let scores: MLXArray
+        if useQwen4AffineQMM, numExperts == 256, topK == 8, normTopkProb,
+            Qwen4ExpRowOwnedRouter.enabled(),
+            let fused = Qwen4ExpFusedRouter.apply(gates)
+        {
+            // The precise softmax and the row-owned top-8 in one launch.
+            (inds, scores) = (fused.expertIDs, fused.routeScores)
+        } else {
+            gates = MLX.softmax(gates, axis: -1, precise: true)
+            (inds, scores) = routerFinalizer(gates)
+        }
 
         let tokenShape = x.shape
         let flattened = qwen35FlattenMoEInputs(x: x, indices: inds, scores: scores)
@@ -1916,6 +1932,37 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 flatX, flatIndices, weights: flatScores.asType(x.dtype),
                 fuseSortedReduction: true, isProductionPrefill: true
             ).reshaped(tokenShape)
+        }
+
+        // Qwen4 decode / short verify: the shared expert's gate, up, SwiGLU
+        // and gate logit in one launch, and for one or two rows the routed
+        // weighted sum and the shared combine in one more
+        // (`Qwen4ExpMoEDecodeFolds`, the separate launches' values).
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            flatIndices.size < 64,
+            let front = Qwen4ExpMoEDecodeFolds.sharedExpertFront(
+                x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate)
+        {
+            let weights = flatScores.asType(x.dtype)
+            if let tail = Qwen4ExpMoEDecodeFolds.tail(
+                swiglu: front.swiglu, sharedDown: sharedExpert.downProj, switchMLP: switchMLP,
+                flatX: flatX, flatIndices: flatIndices, weights: weights,
+                gateLogit: front.gateLogit, outputShape: tokenShape)
+            {
+                return tail
+            }
+            let sharedY = Qwen4ExpAffineQMM.apply(sharedExpert.downProj, front.swiglu)
+            let routedRows = switchMLP(flatX, flatIndices)
+            if let folded = Qwen4ExpMoEDecodeFolds.combine(
+                routed: routedRows, scores: weights, sharedGate: front.gateLogit,
+                shared: sharedY, outputShape: tokenShape)
+            {
+                return folded
+            }
+            let combined = weightedExpertSum(routedRows, weights).reshaped(tokenShape)
+            return Qwen4ExpFusions.sharedExpertCombine(combined, front.gateLogit, sharedY)
         }
 
         let combined: MLXArray
