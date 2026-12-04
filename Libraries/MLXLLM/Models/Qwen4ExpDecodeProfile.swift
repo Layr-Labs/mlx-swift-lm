@@ -52,6 +52,8 @@ enum Qwen4ExpDecodeProfile {
         let callIndex: Int
         let contextTokens: Int
         let width: Int
+        /// Decode rows of the sampled call (exact multirow), 1 otherwise.
+        let rows: Int
         let mode: Mode
         var stageNs: [String: UInt64] = [:]
         var stageCpuNs: [String: UInt64] = [:]
@@ -59,10 +61,11 @@ enum Qwen4ExpDecodeProfile {
         var modelCpuNs: UInt64 = 0
         let cpuStart: UInt64 = Qwen4ExpDecodeProfile.cpuNow()
 
-        init(callIndex: Int, contextTokens: Int, width: Int = 1, mode: Mode) {
+        init(callIndex: Int, contextTokens: Int, width: Int = 1, rows: Int = 1, mode: Mode) {
             self.callIndex = callIndex
             self.contextTokens = contextTokens
             self.width = width
+            self.rows = rows
             self.mode = mode
         }
 
@@ -191,7 +194,8 @@ enum Qwen4ExpDecodeProfile {
             return nil
         }
         let sample = Sample(
-            callIndex: callIndex, contextTokens: contextTokens, width: inputs.dim(1), mode: mode)
+            callIndex: callIndex, contextTokens: contextTokens, width: inputs.dim(1),
+            rows: inputs.dim(0), mode: mode)
         lock.lock()
         activeSample = sample
         lock.unlock()
@@ -312,7 +316,7 @@ enum Qwen4ExpDecodeProfile {
         case .synchronized:
             line =
                 "[qwen4-decode-profile] synchronized diagnostic call=\(sample.callIndex) "
-                + "context=\(sample.contextTokens) width=\(sample.width) "
+                + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "total=\(fmt(totalMs))ms model=\(fmt(modelMs))ms "
                 + "outer+logits=\(fmt(outerMs))ms \(stages) model_other=\(fmt(unaccountedMs))ms"
         case .buildOnly:
@@ -323,7 +327,7 @@ enum Qwen4ExpDecodeProfile {
             let submit = "submit=\(fmt(sample.milliseconds("submit")))ms"
             line =
                 "[qwen4-decode-build] construction-only call=\(sample.callIndex) "
-                + "context=\(sample.contextTokens) width=\(sample.width) "
+                + "context=\(sample.contextTokens) width=\(sample.width) rows=\(sample.rows) "
                 + "graph_build=\(fmt(Double(buildNs) / 1_000_000))ms "
                 + "graph_build_cpu=\(fmt(Double(buildCpuNs) / 1_000_000))ms "
                 + "final_eval=\(fmt(Double(evalNs) / 1_000_000))ms total=\(fmt(totalMs))ms "

@@ -36,6 +36,13 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     /// (`SchedulerV2.fixedPrefillChunkGrid`) instead of shortening a chunk to
     /// the budget left by other rows.
     public var requiresFixedPrefillChunkGrid: Bool
+    /// A row's prompt must be cut into the same chunks whatever else the
+    /// engine runs (exact multirow serving: a batched row's output equals the
+    /// row served alone). The engine then cuts every text prompt on one fixed
+    /// grid, the solo stripe when the operator configured one (the partition
+    /// a request alone took), else the plain chunk, and disarms the solo
+    /// stripe so a lone request is cut on the same grid. Default false.
+    public var prefillPartitionIgnoresCompany = false
     /// Causal media embeddings substituted at scalar positions are the only
     /// out-of-band input, so a media request bound to an identity of its
     /// evaluated embeddings and spans may capture and restore recurrent
