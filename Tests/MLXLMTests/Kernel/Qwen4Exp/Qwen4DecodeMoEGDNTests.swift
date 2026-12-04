@@ -1077,6 +1077,35 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Grouped `Qwen4ExpRMSNorm` (the PLE norms, hc_norm: groups of 2048 over
+    /// 4 x 2048) through the kernel against the module's expression, decode,
+    /// verify and multirow rows, magnitudes 1e-3 to 60.
+    func testQwen4GroupedRMSNormKernelMatchesExpression() throws {
+        for (index, lead) in [[1, 1], [1, 3], [5, 1]].enumerated() {
+            for magnitude in [Float(1e-3), 1, 60] {
+                let norm = Qwen4ExpRMSNorm(dimensions: 8_192, eps: 1e-6, groupSize: 2_048)
+                let (x, weight) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_800 + index * 10) + UInt64(magnitude))
+                ) {
+                    (
+                        (MLXRandom.normal(lead + [8_192]) * magnitude).asType(.bfloat16),
+                        (MLXRandom.normal([8_192]) * 0.3).asType(.bfloat16)
+                    )
+                }
+                norm.update(parameters: ModuleParameters.unflattened([("weight", weight)]))
+                let routed = Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) { norm(x) }
+                XCTAssertNotNil(
+                    Qwen4ExpRMSNormKernel.$enabledOverride.withValue(true) {
+                        Qwen4ExpRMSNormKernel.apply(
+                            x, weight: norm.weight, eps: norm.eps, groupSize: 2_048)
+                    })
+                let reference = norm.expression(x)
+                eval(routed, reference)
+                assertBitIdentical(routed, reference, "lead \(lead) magnitude \(magnitude)")
+            }
+        }
+    }
+
     func testQwen4FusedConvolutionKeepsRecurrentBytes() throws {
         let gdn = try qwen4GDN(seed: 21)
         for steps in [1, 2, 4, 8] {

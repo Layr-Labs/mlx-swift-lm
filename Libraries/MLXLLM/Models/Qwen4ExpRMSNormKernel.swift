@@ -22,6 +22,8 @@ import MLXLMCommon
 ///   - `metal::precise::rsqrt` (MLX's `Rsqrt`), then `y * r`, `1 + w` and
 ///     `(y * r) * (1 + w)`, each rounded to FP32, and one cast to the
 ///     input dtype.
+/// Grouped norms (the PLE norms: groups of the hidden width over the four
+/// streams) take one row per group with that group's weight slice.
 /// x is read through its strides (a split or sliced view is not copied).
 /// Diagnostic only: `DARKBLOOM_QWEN4_RMSNORM_KERNEL=0`.
 enum Qwen4ExpRMSNormKernel {
@@ -50,13 +52,20 @@ enum Qwen4ExpRMSNormKernel {
         return dimensions % (4 * reduceThreads(rowSize: dimensions)) == 0
     }
 
-    /// `Qwen4ExpRMSNorm(x)` for `weight [D]`, or nil where not covered.
-    static func apply(_ x: MLXArray, weight: MLXArray, eps: Float) -> MLXArray? {
+    /// `Qwen4ExpRMSNorm(x)` for `weight [D]` (no groups) or `weight [G·D]`
+    /// with `groupSize` D (each D-wide group of the last axis normalized with
+    /// its own weight slice, as the module's reshape does), or nil where not
+    /// covered.
+    static func apply(
+        _ x: MLXArray, weight: MLXArray, eps: Float, groupSize: Int? = nil
+    ) -> MLXArray? {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu, x.ndim >= 1 else {
             return nil
         }
-        let dimensions = x.dim(-1)
-        guard covers(dimensions), weight.shape == [dimensions],
+        let width = x.dim(-1)
+        let dimensions = groupSize ?? width
+        guard dimensions > 0, width % dimensions == 0, covers(dimensions),
+            weight.shape == [width],
             [.bfloat16, .float16, .float32].contains(x.dtype),
             [.bfloat16, .float16, .float32].contains(weight.dtype)
         else { return nil }
@@ -65,7 +74,7 @@ enum Qwen4ExpRMSNormKernel {
         let outputs = kernel(
             [x, weight, MLXArray([eps])],
             template: [("T", x.dtype), ("D", dimensions),
-                ("TG", reduceThreads(rowSize: dimensions))],
+                ("TG", reduceThreads(rowSize: dimensions)), ("G", width / dimensions)],
             grid: (32, 1, rows), threadGroup: (32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
         return outputs[0]
@@ -132,7 +141,8 @@ enum Qwen4ExpRMSNormKernel {
                   for (int i = 0; i < N_READS; ++i) {
                     const int idx = blk * TG * N_READS + t * N_READS + i;
                     const float normed = values[(v * BLOCKS + blk) * N_READS + i] * inv;
-                    const float scale = 1.0f + static_cast<float>(w[idx * w_strides[0]]);
+                    const float scale = 1.0f
+                        + static_cast<float>(w[((row % uint(G)) * D + idx) * w_strides[0]]);
                     y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
                   }
                 }

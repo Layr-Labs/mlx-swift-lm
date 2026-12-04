@@ -427,7 +427,7 @@ final class Qwen4ExpRMSNorm: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // One launch, the same values (`Qwen4ExpRMSNormKernel`).
-        if groupSize == nil, let y = Qwen4ExpRMSNormKernel.apply(x, weight: weight, eps: eps) {
+        if let y = Qwen4ExpRMSNormKernel.apply(x, weight: weight, eps: eps, groupSize: groupSize) {
             return y
         }
         return expression(x)
