@@ -2029,11 +2029,16 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                         qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
                     }, axis: 0)
         } else {
-            if qwen4RoutesTimewise(x), let rows = qwen4RowExactRouterProjection(gate, x) {
+            let routerInput = Qwen4ExpStageRepeat.chained("moe.router", x) { self.gate($0) }
+            if useQwen4AffineQMM, !exactTargetVerify,
+                let rows = Qwen4ExpRouterGEMV.apply(gate, routerInput)
+            {
+                // One SIMD group per (expert, row), each row with its M = 1 bits.
+                gates = rows
+            } else if qwen4RoutesTimewise(x), let rows = qwen4RowExactRouterProjection(gate, x) {
                 // One gathered GEMV, every column with its M = 1 bits.
                 gates = rows
             } else {
-                let routerInput = Qwen4ExpStageRepeat.chained("moe.router", x) { self.gate($0) }
                 gates =
                     exactTargetVerify || qwen4RoutesTimewise(x)
                     ? qwen35A3BExactTimewiseProjection(gate, x) : gate(routerInput)

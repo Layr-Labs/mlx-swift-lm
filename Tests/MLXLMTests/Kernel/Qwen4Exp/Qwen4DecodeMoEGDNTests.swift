@@ -262,6 +262,36 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The router projection with one SIMD group per (expert, row) against
+    /// MLX's one-row `gemv` of each row (the A3B router: BF16 2048 -> 256),
+    /// decode and verify widths, inputs and weights of mixed sign and scale.
+    func testQwen4RouterGEMVMatchesOneRowProjection() throws {
+      // FP32 exposes the raw float chain (no final rounding to hide an ulp).
+      for dtype in [DType.bfloat16, .float32] {
+        let gate = withRandomState(MLXRandom.RandomState(seed: 101)) {
+            Linear(2_048, 256, bias: false)
+        }
+        gate.update(
+            parameters: ModuleParameters.unflattened(
+                gate.parameters().flattened().map { ($0.0, ($0.1 * 3).asType(dtype)) }))
+        eval(gate)
+        for steps in [1, 2, 3, 4, 7, 16] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(2_900 + steps))) {
+                (MLXRandom.normal([1, steps, 2_048]) * 2).asType(dtype)
+            }
+            eval(x)
+            let fused = try XCTUnwrap(
+                Qwen4ExpRouterGEMV.$enabledOverride.withValue(true) {
+                    Qwen4ExpRouterGEMV.apply(gate, x)
+                })
+            let reference = concatenated(
+                (0 ..< steps).map { gate(x[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
+            eval(fused, reference)
+            assertBitIdentical(fused, reference, "\(dtype) S=\(steps)")
+        }
+      }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production
