@@ -122,6 +122,18 @@ public enum Qwen4ExpAffineQMV: Sendable {
         outputDim >= 65_536 ? 4 : 1
     }
 
+    /// Exact multirow calls (several requests' rows, one token each) of 2 ...
+    /// `maxGroupedTokens` rows take the token-grouped kernel too: every row's
+    /// simdgroups of one output tile in one threadgroup, so the rows read
+    /// each weight tile together; each simdgroup keeps the one-token
+    /// arithmetic. `DARKBLOOM_QWEN4_MULTIROW_QMV_GROUPED=0` keeps the
+    /// row-interleaved grid. Read once.
+    public static let multirowGroupedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_QMV_GROUPED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static func tokenGroupedEnabled(environment: [String: String]) -> Bool {
         let raw = environment["DARKBLOOM_QWEN4_QMV_TOKEN_GROUPED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -231,7 +243,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
         tokenMinor: Bool? = nil,
         tokenGrouped: Bool? = nil,
-        multiToken: Bool? = nil
+        multiToken: Bool? = nil,
+        multirowGrouped: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -305,7 +318,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 threadGroup: (simdWidth, simdgroups, 1),
                 outputShapes: [leading + [outputDim]],
                 outputDTypes: [compute])
-        } else if (tokenGrouped ?? Self.tokenGrouped), !multirow,
+        } else if (tokenGrouped ?? Self.tokenGrouped),
+            !multirow || (multirowGrouped ?? Self.multirowGroupedEnabled),
             (2 ... maxGroupedTokens).contains(rows), let groupedKernel = qmvTokenGroupedKernel
         {
             // Token-grouped (`tokenGrouped`): threadgroup = one output tile,
@@ -492,13 +506,18 @@ public enum Qwen4ExpAffineQMV: Sendable {
         gate: MLXArray,
         rows: Int,
         topK: Int,
+        maxRows: Int = 7,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
         if dead { return nil }
-        guard let kernel = moeTailKernel, (1 ... 7).contains(rows), topK == 8 else { return nil }
+        // Each row is its own grid slice; a larger `maxRows` serves exact
+        // multirow calls (`Qwen4ExpMoEDecodeFolds.multirowRows`).
+        guard let kernel = moeTailKernel, (1 ... min(maxRows, maxTokens)).contains(rows),
+            topK == 8
+        else { return nil }
         let compute = MLX.DType.bfloat16
         guard sharedX.dtype == compute, routedX.dtype == compute, scores.dtype == compute,
             gate.dtype == compute, indices.dtype == .uint32,

@@ -688,6 +688,41 @@ struct CBv2MTPDepthControllerTests {
                 headStepCostRatio: extremeRatio) == 0)
     }
 
+    /// A cohort's chained depth-zero cadence replaces the isolated probe as
+    /// the plain-step cost once it has three samples; round costs stay.
+    @Test func chainedBaselinePricesThePlainStepOnceEstablished() {
+        var estimator = CBv2MTPRawCostEstimator()
+        estimator.observe(depth: 0, rawWallTimeNanos: 120)
+        estimator.observe(depth: 1, rawWallTimeNanos: 999)
+        estimator.observe(depth: 1, rawWallTimeNanos: 180)
+        #expect(abs(estimator.headStepCostRatio - 0.5) < 1e-12)
+        estimator.observeChainedBaseline(nanos: 100)
+        estimator.observeChainedBaseline(nanos: 100)
+        #expect(abs(estimator.headStepCostRatio - 0.5) < 1e-12)
+        #expect(estimator.chainedBaselineSamples == 2)
+        estimator.observeChainedBaseline(nanos: 100)
+        #expect(abs(estimator.headStepCostRatio - 0.8) < 1e-12)
+        #expect(estimator.costRatios(upTo: 1) == [1.0, 1.8])
+        estimator.observeChainedBaseline(nanos: .nan)
+        estimator.observeChainedBaseline(nanos: 0)
+        #expect(estimator.chainedBaselineSamples == 3)
+        // With per-row acceptance 0.75 a depth-one round pays against the
+        // isolated probe (1.75 / 1.5) but not against chained steps (1.75 / 1.8).
+        let rows = (0 ..< 4).map { _ in
+            CBv2MTPMarginalDepthPolicy.BatchRow(
+                remainingTokens: 64, acceptanceProbabilities: [0.75, 0.75, 0.75, 0.75],
+                previousTargetTopTwoMargin: nil)
+        }
+        #expect(
+            CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
+                offeredDepth: 1, verificationLimit: 1, rows: rows, fixedTokenRows: 0,
+                costRatios: [1.0, 1.5]) == 1)
+        #expect(
+            CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
+                offeredDepth: 1, verificationLimit: 1, rows: rows, fixedTokenRows: 0,
+                costRatios: estimator.costRatios(upTo: 1)) == 0)
+    }
+
     @Test func rawCostEstimatorCanTreatTheFirstPlainStepAsAWarmup() {
         var estimator = CBv2MTPRawCostEstimator(refreshesColdEstimates: true)
         let cold = estimator.observe(depth: 0, rawWallTimeNanos: 120)
