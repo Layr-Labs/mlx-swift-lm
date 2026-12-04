@@ -56,6 +56,18 @@ enum Qwen4ExpKernelSupport {
         value.asType(.float32).asArray(Float.self).map(\.bitPattern)
     }
 
+    /// FNV-1a 64 of the UTF-8 bytes. The tests pin the Flash-Next kernel
+    /// sources with it: MLX compiles a JIT kernel from its source text, so
+    /// identical text with identical template values gives the same binary.
+    static func fnv1a64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01B3
+        }
+        return hash
+    }
+
     /// The packed weight as float32 values, with float32 scales and biases.
     static func dequantizedFloat32(
         _ weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
