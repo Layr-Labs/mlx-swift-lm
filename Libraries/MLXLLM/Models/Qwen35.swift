@@ -445,10 +445,14 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInputPermanentlyIneligible = true
             return nil
         }
+        // Qwen4 reads the projections' noGrad sets; Qwen 3.5/3.6 keeps the
+        // tree walk. The two can differ once a projection's module has been
+        // explicitly frozen and then unfrozen (see
+        // `testFrozenCheckMatchesTheTreeWalk`); inference never does that.
         guard
-            Qwen35GDNFrozenCheck.treeWalk
-                ? inputProjectionsFrozenByTreeWalk()
-                : inputProjectionsFrozenByNoGrad(qkv, z, b, a)
+            Qwen35GDNFrozenCheck.usesNoGrad(qwen4: qkNormalization == .qwen4L2)
+                ? inputProjectionsFrozenByNoGrad(qkv, z, b, a)
+                : inputProjectionsFrozenByTreeWalk()
         else { return nil }
         return (qkv, z, b, a)
     }
@@ -3771,12 +3775,15 @@ final class Qwen4GDNRowBatch {
 }
 
 
-/// The Gated DeltaNet fused input projection's frozen-state check.
-/// `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK=1` restores the walk over the
-/// layer's flattened trainable parameters; the default reads each input
-/// projection's own `noGrad` set (the same decision without the walk). Read
-/// once per process.
+/// The Gated DeltaNet fused input projection's frozen-state check. Qwen 3.5
+/// and 3.6 walk the layer's flattened trainable parameters (the original
+/// check). Qwen4 (`qwen4L2`) reads each input projection's own `noGrad` set,
+/// which avoids the walk on every decode forward.
+/// `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK=1` (read once) gives Qwen4 the walk
+/// too.
 enum Qwen35GDNFrozenCheck {
+    static func usesNoGrad(qwen4: Bool) -> Bool { qwen4 && !treeWalk }
+
     static let treeWalkByEnvironment: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

@@ -173,10 +173,13 @@ extension GatedDeltaFusedInputProjectionTests {
         XCTAssertFalse(layer.hasFusedInputProjection)
     }
 
-    /// The no-grad check and the original tree walk give the same decision
-    /// on a Qwen 3.5-shaped layer: all frozen; every parameter trainable; one
-    /// projection, or only its scales, trainable; and only a non-projection
-    /// parameter trainable. Both routes then take the same fused path.
+    /// The no-grad check (Qwen4) and the original tree walk (Qwen 3.5/3.6):
+    /// the same decision for the inference states (freshly quantized; all
+    /// frozen; only A_log trainable). After an explicit freeze then unfreeze
+    /// of the whole layer the walk reports trainable projection arrays while
+    /// the no-grad sets still hold `weight` and `scales`, so a Qwen 3.5 layer
+    /// keeps the walk and falls back there, as before dfd152a1. The switch
+    /// gives a Qwen4 layer the walk.
     func testFrozenCheckMatchesTheTreeWalk() throws {
         let layer = Qwen35GatedDeltaNet(try smallQwenGDNConfiguration())
         try layer.update(
@@ -194,33 +197,34 @@ extension GatedDeltaFusedInputProjectionTests {
             (layer.inputProjectionsFrozenByNoGrad(qkv, z, b, a),
                 layer.inputProjectionsFrozenByTreeWalk())
         }
-        // nil: the two routes must agree, whatever QuantizedLinear's
-        // unfreeze leaves trainable.
-        let states: [(String, () -> Void, Bool?)] = [
+        // Inference states: the two checks agree.
+        let agreeing: [(String, () -> Void, Bool)] = [
+            ("freshly quantized", {}, true),
             ("frozen", { layer.freeze(recursive: true) }, true),
-            ("all trainable", { layer.unfreeze(recursive: true) }, false),
-            ("z trainable", { layer.freeze(recursive: true); z.unfreeze(recursive: true) }, nil),
-            ("qkv scales trainable", {
-                layer.freeze(recursive: true); try? qkv.unfreeze(recursive: false, keys: ["scales"])
-            }, nil),
             ("only A_log trainable", {
                 layer.freeze(recursive: true); try? layer.unfreeze(recursive: false, keys: ["A_log"])
             }, true),
         ]
-        for (label, apply, expected) in states {
+        for (label, apply, expected) in agreeing {
             apply()
             let (noGrad, treeWalk) = decisions()
-            XCTAssertEqual(noGrad, treeWalk, "\(label): no-grad check vs tree walk")
-            if let expected {
-                XCTAssertEqual(noGrad, expected, "\(label): no-grad check")
-            }
-            let fusedByNoGrad = Qwen35GDNFrozenCheck.$treeWalkOverride.withValue(false) {
-                layer.prepareFusedInputProjection()
-            }
-            let fusedByTreeWalk = Qwen35GDNFrozenCheck.$treeWalkOverride.withValue(true) {
-                layer.prepareFusedInputProjection()
-            }
-            XCTAssertEqual(fusedByNoGrad, fusedByTreeWalk, "\(label): fused route")
+            XCTAssertEqual(noGrad, expected, "\(label): no-grad check")
+            XCTAssertEqual(treeWalk, expected, "\(label): tree walk")
+            XCTAssertEqual(layer.prepareFusedInputProjection(), expected, "\(label): fused route")
+        }
+        // Freeze then unfreeze everything: the walk sees trainable projection
+        // arrays; the Qwen 3.5 layer keeps the walk and does not fuse.
+        layer.freeze(recursive: true)
+        layer.unfreeze(recursive: true)
+        XCTAssertFalse(decisions().treeWalk, "unfrozen: tree walk")
+        XCTAssertFalse(layer.prepareFusedInputProjection(), "unfrozen: Qwen 3.5 route")
+        // The routes each model type takes.
+        XCTAssertFalse(Qwen35GDNFrozenCheck.usesNoGrad(qwen4: false))
+        Qwen35GDNFrozenCheck.$treeWalkOverride.withValue(false) {
+            XCTAssertTrue(Qwen35GDNFrozenCheck.usesNoGrad(qwen4: true))
+        }
+        Qwen35GDNFrozenCheck.$treeWalkOverride.withValue(true) {
+            XCTAssertFalse(Qwen35GDNFrozenCheck.usesNoGrad(qwen4: true))
         }
     }
 
