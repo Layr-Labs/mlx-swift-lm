@@ -202,6 +202,38 @@ public class MediaProcesingTests: XCTestCase {
         XCTAssertEqual(frames.frames.count, 5)
     }
 
+    func testLazySourceServesRangesAndSupportsFullSampling() async throws {
+        guard let fileURL = Bundle.module.url(forResource: "1080p_30", withExtension: "mov") else {
+            XCTFail("Missing file: 1080p_30.mov")
+            return
+        }
+        let source = RecordingVideoSource(
+            data: try Data(contentsOf: fileURL), encodedByteCount: 1234)
+        let owner = try MemoryBackedVideoAsset(source: source)
+        XCTAssertEqual(owner.byteCount, source.data.count)
+        XCTAssertEqual(owner.encodedByteCount, 1234)
+
+        let metadata = try await MediaProcessing.metadata(for: owner)
+        let frames = try await MediaProcessing.asProcessedSequence(
+            .memoryBacked(owner), samplesPerSecond: 1)
+
+        XCTAssertEqual(metadata.duration.seconds, 5, accuracy: 0.01)
+        XCTAssertEqual(frames.frames.count, 5)
+        XCTAssertFalse(source.ranges.isEmpty)
+        XCTAssertTrue(source.ranges.allSatisfy { $0.count <= 8 << 20 })
+    }
+
+    func testLazySourceRejectsEmptyOrForeignMovies() {
+        let empty = RecordingVideoSource(data: Data())
+        XCTAssertThrowsError(try MemoryBackedVideoAsset(source: empty)) {
+            XCTAssertEqual($0 as? MemoryBackedVideoAssetError, .emptyData)
+        }
+        let foreign = RecordingVideoSource(data: Data([0, 1]), contentType: .m4a)
+        XCTAssertThrowsError(try MemoryBackedVideoAsset(source: foreign)) {
+            XCTAssertEqual($0 as? MemoryBackedVideoAssetError, .invalidContainer)
+        }
+    }
+
     func testQuickTimeContentTypeUsesNormalAndExtendedFtypMajorBrandOffsets() throws {
         let normalFtyp = Data([
             0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70,
@@ -754,5 +786,28 @@ public class MediaProcesingTests: XCTestCase {
         )
         XCTAssertEqual(times7.count, 1)
         XCTAssertEqual(times7[0].value, 0)
+    }
+}
+
+/// Serves a movie's bytes on demand and records each range AVFoundation reads.
+private final class RecordingVideoSource: MemoryVideoSource, @unchecked Sendable {
+    let data: Data
+    let contentType: AVFileType
+    let encodedByteCount: Int
+    private let lock = NSLock()
+    private var recorded: [Range<Int>] = []
+
+    init(data: Data, contentType: AVFileType = .mov, encodedByteCount: Int? = nil) {
+        self.data = data
+        self.contentType = contentType
+        self.encodedByteCount = encodedByteCount ?? data.count
+    }
+
+    var byteCount: Int { data.count }
+    var ranges: [Range<Int>] { lock.withLock { recorded } }
+
+    func bytes(in range: Range<Int>) throws -> Data {
+        lock.withLock { recorded.append(range) }
+        return data.subdata(in: range)
     }
 }
