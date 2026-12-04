@@ -126,22 +126,24 @@ final class Qwen4ExpPLEShardGather {
     init(shardOffsets: [Int], columnRanges: [Range<Int>], headEmbedDim: Int) {
         self.shardOffsets = shardOffsets
         self.headEmbedDim = headEmbedDim
+        self.windows = Self.makeWindows(shardOffsets: shardOffsets, columnRanges: columnRanges)
+    }
+
+    private static func makeWindows(shardOffsets: [Int], columnRanges: [Range<Int>]) -> [Window]? {
         var windows: [Window] = []
         for (column, range) in columnRanges.enumerated() {
-            guard let start = Self.shard(containing: range.lowerBound, offsets: shardOffsets),
-                let last = Self.shard(containing: range.upperBound - 1, offsets: shardOffsets),
-                !range.isEmpty, last - start + 1 <= Self.maxWindow
-            else {
-                self.windows = nil
-                return
-            }
+            guard !range.isEmpty,
+                let start = shard(containing: range.lowerBound, offsets: shardOffsets),
+                let last = shard(containing: range.upperBound - 1, offsets: shardOffsets),
+                last - start + 1 <= maxWindow
+            else { return nil }
             let stop = last + 1
             let meta =
                 [Int64(column), Int64(columnRanges.count)]
                 + shardOffsets[start ... stop].map { Int64($0) }
             windows.append(Window(start: start, stop: stop, meta: MLXArray(meta)))
         }
-        self.windows = windows
+        return windows
     }
 
     convenience init(tables: Qwen4ExpNGramTables) {
@@ -169,7 +171,12 @@ final class Qwen4ExpPLEShardGather {
     /// Bind every shard now (load time) so a forward never evaluates them.
     @discardableResult
     func prepare(shards: [Embedding]) -> Bool {
-        bindings(shards) != nil
+        // One evaluation of the whole table instead of one per bound array.
+        eval(
+            shards.compactMap { $0 as? QuantizedEmbedding }.flatMap {
+                [$0.weight, $0.scales] + ($0.biases.map { [$0] } ?? [])
+            })
+        return bindings(shards) != nil
     }
 
     /// The rows of `ids` (`[..., columns]`), dequantized to bfloat16

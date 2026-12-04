@@ -122,20 +122,13 @@ public final class Qwen4Exp:
 
     /// Resolves the n-gram residency from the top-level `model_type`, the
     /// type the factory's directory lease used.
-    public convenience init(_ configuration: Qwen4ExpVLMConfiguration) {
-        self.init(
-            configuration,
-            pleResidency: Qwen4ExpPLEResidency.resolvedMode(
-                forModelType: configuration.text.modelType))
-    }
-
-    public init(
-        _ configuration: Qwen4ExpVLMConfiguration, pleResidency: Qwen4ExpPLEResidencyMode
-    ) {
+    public init(_ configuration: Qwen4ExpVLMConfiguration) {
         self.configuration = configuration.text
         self.vlmConfiguration = configuration
         _languageModel.wrappedValue = Qwen4ExpTextModel(
-            configuration.text.textConfig, pleResidency: pleResidency)
+            configuration.text.textConfig,
+            pleResidency: Qwen4ExpPLEResidency.resolvedMode(
+                forModelType: configuration.text.modelType))
         if let vision = configuration.visionConfiguration, configuration.servesVision {
             precondition(
                 vision.deepstackVisualIndexes.isEmpty,
