@@ -56,6 +56,41 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
             environment: [:]))
     }
 
+    /// Exact multirow targets submit `[B, T]` steps whose caches bind B rows;
+    /// one-request targets and the multirow kill switch keep one row.
+    func testExactMultirowStepsSubmitTheirBoundRows() throws {
+        let backend = try backend()
+        let first = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 32)
+        let second = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 32)
+        let caches = backend.makeLayerCaches()
+        for (index, cache) in caches.enumerated() {
+            cache.setRows([try XCTUnwrap(first[index]), try XCTUnwrap(second[index])])
+        }
+        defer {
+            for cache in caches { cache.setRows([]) }
+            backend.release(first)
+            backend.release(second)
+        }
+        for width in 1...6 {
+            let plan = try XCTUnwrap(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: width,
+                hasEmbeddings: false, hasPositions: false, caches: caches,
+                maximumRows: Qwen4ExpMultirow.maximumRows, environment: [:]))
+            XCTAssertEqual(plan.batchSize, 2)
+        }
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches, environment: [:]))
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches,
+            maximumRows: Qwen4ExpMultirow.maximumRows,
+            environment: [Qwen4ExpLayerSubmission.multirowFlag: "0"]))
+        // The bound row count must equal the step's rows.
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 3, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches,
+            maximumRows: Qwen4ExpMultirow.maximumRows, environment: [:]))
+    }
+
     func testDeferredHostInputsAreFilledBeforeSubmissionAndScopeRemainsOpen() throws {
         let backend = try backend()
         let (caches, rows) = try bound(backend)

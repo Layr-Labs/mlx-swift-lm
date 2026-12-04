@@ -1763,7 +1763,7 @@ final class Qwen4ExpTextModelInner: Module {
         let layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
-            caches: caches)
+            caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1)
         var attentionIndex = 0
         // A layer's MLP injection runs inside the next layer's attention mixer
         // call unless stage dumps need each layer's stream. Early submission
