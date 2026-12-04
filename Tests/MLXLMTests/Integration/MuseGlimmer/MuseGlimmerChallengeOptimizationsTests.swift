@@ -1,8 +1,10 @@
 // Copyright © 2026 Eigen Labs.
 
+import Darwin
 import Foundation
 import MLX
 import MLXNN
+import Metal
 import Testing
 
 @testable import MLXLLM
@@ -453,6 +455,19 @@ struct MuseGlimmerChallengeOptimizationsTests {
         #expect(backend.bytesReserved == 0 && backend.bytesWired == 0)
     }
 
+    private static var isParavirtualGPU: Bool {
+        let name = MTLCreateSystemDefaultDevice()?.name ?? ""
+        if name.contains("Paravirtual") || name.contains("(Virtual)") { return true }
+        var size = 0
+        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else { return false }
+        var model = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &model, &size, nil, 0) == 0 else { return false }
+        let end = model.firstIndex(of: 0) ?? model.count
+        return String(
+            decoding: model[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self
+        ).hasPrefix("VirtualMac")
+    }
+
     @Test
     func parameterResidencyIsOptInCappedAndTeardownCleanAcrossEngineLifecycle() async throws {
         defer {
@@ -469,20 +484,38 @@ struct MuseGlimmerChallengeOptimizationsTests {
             #expect(CBv2ParameterResidency.activeRegistrationCount == 0)
         }
 
-        // 2. Enable via test override: direct prepare/release MUST register and cleanly tear down.
+        // Physical Apple Silicon GPUs on macOS 15+ MUST support MTLResidencySet so
+        // real hardware never skips residency verification silently. Paravirtualized
+        // macOS VMs (e.g., CI runners using Apple Paravirtual device) do not support
+        // MTLResidencySet and must fail closed with zero pinned bytes or leaked sets.
+        if !Self.isParavirtualGPU {
+            #expect(CBv2ParameterResidency.supportsMetalResidencySets)
+        }
+        let supportsResidency = CBv2ParameterResidency.supportsMetalResidencySets
+
+        // 2. Enable via test override: direct prepare/release MUST register and cleanly tear down
+        //    on physical GPUs, or fail closed cleanly on paravirtual VMs.
         CBv2ParameterResidency.enabledOverrideForTesting = true
         let initialReleases = CBv2ParameterResidency.releaseCount
         for cycle in 1 ... 3 {
             let provider = SyntheticResidentProvider(count: 4, elementsPerTensor: 16_384)
             let key = provider.residentParameterKey
             CBv2ParameterResidency.prepare([provider])
-            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
-            #expect(CBv2ParameterResidency.activeResidencySetCount >= 1)
+            if supportsResidency {
+                #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+                #expect(CBv2ParameterResidency.activeResidencySetCount >= 1)
+            } else {
+                #expect(CBv2ParameterResidency.activeRegistrationCount == 0)
+                #expect(CBv2ParameterResidency.activeResidencySetCount == 0)
+                #expect(CBv2ParameterResidency.lockedByteCount == 0)
+            }
             CBv2ParameterResidency.release(key: key)
             #expect(CBv2ParameterResidency.activeRegistrationCount == 0)
             #expect(CBv2ParameterResidency.activeResidencySetCount == 0)
             #expect(CBv2ParameterResidency.lockedByteCount == 0)
-            #expect(CBv2ParameterResidency.releaseCount == initialReleases + cycle)
+            if supportsResidency {
+                #expect(CBv2ParameterResidency.releaseCount == initialReleases + cycle)
+            }
         }
 
         // 3. Hard byte cap MUST reject allocations exceeding the configured cap.
@@ -520,7 +553,8 @@ struct MuseGlimmerChallengeOptimizationsTests {
                     maxConcurrentRequests: 1, maxBatchedTokensPerStep: Fixture.chunk,
                     prefillChunkSize: Fixture.chunk, maxWaiting: 2, enablePrefixCache: false),
                 admissionConfig: .init(watermarkFraction: 0))
-            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+            let expectedActive = supportsResidency ? 1 : 0
+            #expect(CBv2ParameterResidency.activeRegistrationCount == expectedActive)
 
             let engine2 = EngineV2(
                 model: sharedTarget, layerKinds: kinds, backend: backend2,
@@ -529,11 +563,11 @@ struct MuseGlimmerChallengeOptimizationsTests {
                     maxConcurrentRequests: 1, maxBatchedTokensPerStep: Fixture.chunk,
                     prefillChunkSize: Fixture.chunk, maxWaiting: 2, enablePrefixCache: false),
                 admissionConfig: .init(watermarkFraction: 0))
-            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+            #expect(CBv2ParameterResidency.activeRegistrationCount == expectedActive)
 
-            // Shutting down engine1 leaves engine2's lease active.
+            // Shutting down engine1 leaves engine2's lease active (on supported devices).
             await engine1.shutdown()
-            #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+            #expect(CBv2ParameterResidency.activeRegistrationCount == expectedActive)
 
             // Shutting down engine2 drops the final lease and tears down residency + mlock.
             await engine2.shutdown()
@@ -551,7 +585,8 @@ struct MuseGlimmerChallengeOptimizationsTests {
                 let target = MuseGlimmerDFlashTinyTarget(seed: 0xD3F1)
                 let drafter = try MuseGlimmerDFlashDrafter(target: target, model: m)
                 CBv2ParameterResidency.prepare([drafter])
-                #expect(CBv2ParameterResidency.activeRegistrationCount == 1)
+                #expect(
+                    CBv2ParameterResidency.activeRegistrationCount == (supportsResidency ? 1 : 0))
             }
             draftModel = nil
             #expect(CBv2ParameterResidency.activeRegistrationCount == 0)

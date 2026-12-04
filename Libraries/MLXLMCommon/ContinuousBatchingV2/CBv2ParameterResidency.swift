@@ -71,6 +71,46 @@ public enum CBv2ParameterResidency {
         enabledOverrideForTesting ?? enabled
     }
 
+    /// Whether the active Metal device supports `MTLResidencySet` over
+    /// `bytesNoCopy` shared buffers (true on physical Apple Silicon GPUs
+    /// running macOS 15+; false on paravirtualized Metal GPUs in macOS VMs
+    /// where `MTLResidencySet` is unsupported).
+    public static let supportsMetalResidencySets: Bool = {
+        guard #available(macOS 15.0, iOS 18.0, *),
+            let device = MTLCreateSystemDefaultDevice()
+        else { return false }
+        let pageSize = max(Int(sysconf(_SC_PAGESIZE)), 4096)
+        var rawPtr: UnsafeMutableRawPointer?
+        guard posix_memalign(&rawPtr, pageSize, pageSize) == 0, let ptr = rawPtr else {
+            return false
+        }
+        defer { free(ptr) }
+        guard
+            let probeBuffer = device.makeBuffer(
+                bytesNoCopy: ptr, length: pageSize, options: .storageModeShared, deallocator: nil)
+        else {
+            logger.notice(
+                "Metal bytesNoCopy buffers unsupported on \(device.name, privacy: .public); parameter residency disabled"
+            )
+            return false
+        }
+        let descriptor = MTLResidencySetDescriptor()
+        descriptor.initialCapacity = 1
+        do {
+            let set = try device.makeResidencySet(descriptor: descriptor)
+            set.addAllocation(probeBuffer)
+            set.commit()
+            set.removeAllAllocations()
+            set.commit()
+            return true
+        } catch {
+            logger.notice(
+                "MTLResidencySet unsupported on \(device.name, privacy: .public): \(String(describing: error), privacy: .public)"
+            )
+            return false
+        }
+    }()
+
     private struct LockedRange {
         let base: UnsafeMutableRawPointer
         let length: Int
@@ -153,7 +193,7 @@ public enum CBv2ParameterResidency {
     @discardableResult
     public static func acquire(_ owners: [AnyObject], trackLease: Bool = true) -> [ObjectIdentifier]
     {
-        guard isEnabled else { return [] }
+        guard isEnabled, supportsMetalResidencySets else { return [] }
         guard #available(macOS 15.0, iOS 18.0, *) else { return [] }
         var acquiredKeys: [ObjectIdentifier] = []
         for owner in owners {
