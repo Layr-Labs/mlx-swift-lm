@@ -1202,7 +1202,8 @@ struct MuseGlimmerChallengeOptimizationsTests {
 
         for scale in [Float(1e-4), 1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1000.0] {
             for rows in [1, 4, 8] {
-                let residual = (MLXRandom.normal([1, rows, width], key: keys[2]) * scale).asType(.bfloat16)
+                let residual = (MLXRandom.normal([1, rows, width], key: keys[2]) * scale).asType(
+                    .bfloat16)
                 let x = (MLXRandom.normal([1, rows, width], key: keys[3]) * scale).asType(.bfloat16)
                 eval(residual, x)
 
@@ -1211,13 +1212,18 @@ struct MuseGlimmerChallengeOptimizationsTests {
                 let (fastH, fastY) = VerifyFusedNorms.fusedAddNormNorm(
                     residual: residual, x: x, w1: w1, eps1: eps1, w2: w2, eps2: eps2, fastVec: true)
                 let (slowH, slowY) = VerifyFusedNorms.fusedAddNormNorm(
-                    residual: residual, x: x, w1: w1, eps1: eps1, w2: w2, eps2: eps2, fastVec: false)
+                    residual: residual, x: x, w1: w1, eps1: eps1, w2: w2, eps2: eps2, fastVec: false
+                )
                 eval(refH, refY, fastH, fastY, slowH, slowY)
 
-                let diffFastH = sum(fastH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(Int.self)
-                let diffFastY = sum(fastY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(Int.self)
-                let diffSlowH = sum(slowH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(Int.self)
-                let diffSlowY = sum(slowY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(Int.self)
+                let diffFastH = sum(fastH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(
+                    Int.self)
+                let diffFastY = sum(fastY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(
+                    Int.self)
+                let diffSlowH = sum(slowH.view(dtype: .uint16) .!= refH.view(dtype: .uint16)).item(
+                    Int.self)
+                let diffSlowY = sum(slowY.view(dtype: .uint16) .!= refY.view(dtype: .uint16)).item(
+                    Int.self)
 
                 #expect(
                     diffFastH == 0 && diffFastY == 0 && diffSlowH == 0 && diffSlowY == 0,

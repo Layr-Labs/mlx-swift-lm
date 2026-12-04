@@ -814,11 +814,13 @@ public enum VerifyFusedQK {
             let eps: Float = 1e-5
             let qScale: Float = 0.75
             let theta: Float = 500_000.0
-            let qRaw = (MLXRandom.normal(
-                [1, length, heads * headDim], key: MLXRandom.key(0x524F_5045)) * 4.0)
+            let qRaw =
+                (MLXRandom.normal(
+                    [1, length, heads * headDim], key: MLXRandom.key(0x524F_5045)) * 4.0)
                 .asType(.bfloat16)
-            let kRaw = (MLXRandom.normal(
-                [1, length, kvHeads * headDim], key: MLXRandom.key(0x524F_5046)) * 4.0)
+            let kRaw =
+                (MLXRandom.normal(
+                    [1, length, kvHeads * headDim], key: MLXRandom.key(0x524F_5046)) * 4.0)
                 .asType(.bfloat16)
             let ones = MLXArray.ones([headDim], dtype: .bfloat16)
             let params = cachedQKParams(
@@ -854,7 +856,9 @@ public enum VerifyFusedQK {
                             ("DYN_TREE_", false), ("RX2_FMA_X1_", rx2FmaX1),
                         ],
                         grid: (32, length * (heads + kvHeads), 1), threadGroup: (32, 1, 1),
-                        outputShapes: [[1, length, heads, headDim], [1, length, kvHeads, headDim]],
+                        outputShapes: [
+                            [1, length, heads, headDim], [1, length, kvHeads, headDim],
+                        ],
                         outputDTypes: [.bfloat16, .bfloat16])
                     let gotQ = out[0].transposed(0, 2, 1, 3)
                     let gotK = out[1].transposed(0, 2, 1, 3)
