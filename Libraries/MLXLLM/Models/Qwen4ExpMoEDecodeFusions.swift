@@ -42,6 +42,54 @@ enum Qwen4ExpMoEDecodeFolds {
     static let tailEnabled =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_TAIL"] != "0"
 
+    /// `DARKBLOOM_QWEN4_MOE_FOLD_ROUTED=0`: the routed gate/up and SwiGLU keep
+    /// the stock gather launch and the compiled SwiGLU.
+    static let routedEnabled =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FOLD_ROUTED"] != "0"
+    @TaskLocal static var routedOverride: Bool?
+
+    /// Shared front plus the routed experts' gate/up and SwiGLU in one launch
+    /// (`tryMoEFront`), or nil.
+    static func moeFront(
+        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        switchMLP: SwitchGLU, flatIndices: MLXArray
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int))?
+    {
+        guard isEnabled, frontEnabled, routedOverride ?? routedEnabled, x.ndim >= 2,
+            flatIndices.ndim == 2, flatIndices.dtype == .uint32
+        else { return nil }
+        let rows = x.size / x.dim(-1)
+        guard flatIndices.dim(0) == rows,
+            let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
+            let l = qmvPacking(sharedGate, rows: rows),
+            let banks = switchMLP.qwen4DecodeBanks(flatIndices),
+            let front = Qwen4ExpAffineQMV.tryMoEFront(
+                x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
+                indices: flatIndices, topK: flatIndices.dim(1))
+        else { return nil }
+        return (front.swiglu, front.gateLogit, front.routed, banks.down)
+    }
+
+    /// `tryMoETail` with routed activations from `moeFront`, or nil.
+    static func tail(
+        swiglu: MLXArray, sharedDown: Linear, routed: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int]
+    ) -> MLXArray? {
+        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
+            flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
+        else { return nil }
+        let rows = flatIndices.dim(0)
+        guard rows == 1 || rows == 2, let shared = qmvPacking(sharedDown, rows: rows),
+            let y = Qwen4ExpAffineQMV.tryMoETail(
+                sharedX: swiglu, shared: shared, routedX: routed,
+                indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
+                rows: rows, topK: 8)
+        else { return nil }
+        return y.reshaped(outputShape)
+    }
+
     /// The shared down projection, the routed down projections, the weighted
     /// sum and the shared combine in one launch (`tryMoETail`) for one or two
     /// token rows; nil otherwise.

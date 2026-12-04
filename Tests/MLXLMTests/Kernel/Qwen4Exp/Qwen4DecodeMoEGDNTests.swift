@@ -152,6 +152,48 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// The routed experts' gate/up and SwiGLU from the MoE front launch
+    /// against the stock gather (`gather_qmv_fast`) and the compiled SwiGLU.
+    func testQwen4MoEFrontRoutedRowsMatchStockGather() throws {
+        let block = try qwen4A3BMoE(seed: 83)
+        let gateUp = try XCTUnwrap(block.switchMLP.gateUpProj as? QuantizedSwitchLinear)
+        let biases = try XCTUnwrap(gateUp.biases)
+        for rows in [1, 2] {
+            let (x, idx) = withRandomState(MLXRandom.RandomState(seed: UInt64(2_100 + rows))) {
+                (
+                    (MLXRandom.normal([1, rows, 2_048]) * 0.8).asType(.bfloat16),
+                    MLXRandom.randInt(0 ..< 256, [rows, 8]).asType(.uint32)
+                )
+            }
+            eval(x, idx)
+            let front = try XCTUnwrap(
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.$routedOverride.withValue(true) {
+                        Qwen4ExpMoEDecodeFolds.moeFront(
+                            x, gate: block.sharedExpert.gateProj, up: block.sharedExpert.upProj,
+                            sharedGate: block.sharedExpertGate, switchMLP: block.switchMLP,
+                            flatIndices: idx)
+                    }
+                })
+            let stock = gatherQuantizedMM(
+                x.reshaped(rows, 1, 1, 2_048), gateUp.weight, scales: gateUp.scales,
+                biases: biases, rhsIndices: idx, transpose: true,
+                groupSize: gateUp.groupSize, bits: gateUp.bits)
+            let gate = stock[.ellipsis, ..<512]
+            let up = stock[.ellipsis, 512...]
+            let reference = compiledSiluProduct(gate, up).reshaped(rows * 8, 512)
+            eval(front.routed, reference)
+            assertBitIdentical(front.routed, reference, "routed rows=\(rows)")
+            let g = Qwen4ExpAffineQMM.apply(block.sharedExpert.gateProj, x)
+            let u = Qwen4ExpAffineQMM.apply(block.sharedExpert.upProj, x)
+            let swiglu = Qwen35DecodeFusions.siluMultiply(g, u)
+            let logit = Qwen4ExpAffineQMM.apply(block.sharedExpertGate, x)
+            eval(front.swiglu, front.gateLogit, swiglu, logit)
+            assertBitIdentical(front.swiglu, swiglu, "shared rows=\(rows)")
+            assertBitIdentical(front.gateLogit, logit, "gate logit rows=\(rows)")
+        }
+    }
+
     // MARK: Compiled MoE decode
 
     /// A Qwen4 sparse MoE block at the 35B-A3B geometry with the production

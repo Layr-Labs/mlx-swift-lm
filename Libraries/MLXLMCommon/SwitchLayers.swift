@@ -1680,6 +1680,39 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
 }
 
 extension SwitchGLU {
+    /// Qwen4 decode front/tail: the fused gate/up bank and the down bank, for
+    /// unsorted calls whose gate/up takes the stock gather QMV and whose down
+    /// projection takes the indexed QMV (the same guards as
+    /// `qwen4UnsortedActivatedRows`); nil otherwise.
+    package func qwen4DecodeBanks(_ indices: MLXArray) -> (
+        gateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)
+    )? {
+        guard admitsFusedRoutes, weightedReductionProfile == .qwen4ProductionSwiGLU,
+            !mimoV26NAXGather, isSiluActivation, transformsAreIdentity,
+            indices.size
+                < (SwitchGLUSortScope.minimumAssignments ?? switchSortMinimumAssignments),
+            let gateUp = gateUpProj as? QuantizedSwitchLinear,
+            ObjectIdentifier(type(of: gateUp)) == ObjectIdentifier(QuantizedSwitchLinear.self),
+            gateUp.bias == nil, gateUp.mode == .affine, let gateUpBiases = gateUp.biases,
+            gateUp.globalScales == nil,
+            let down = downProj as? QuantizedSwitchLinear,
+            ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedSwitchLinear.self),
+            down.bias == nil, down.mode == .affine, let downBiases = down.biases,
+            down.bits == Qwen4ExpGatherQMM.bits, down.groupSize == Qwen4ExpGatherQMM.groupSize,
+            down.weight.dtype == .uint32, down.weight.ndim == 3,
+            down.scales.dtype == .bfloat16, downBiases.dtype == .bfloat16,
+            Qwen4ExpGatherQMM.isEnabled()
+        else { return nil }
+        return (
+            (gateUp.weight, gateUp.scales, gateUpBiases, gateUp.bits, gateUp.groupSize),
+            (down.weight, down.scales, downBiases, down.bits, down.groupSize)
+        )
+    }
+
+    /// Base `SwitchGLU` keeps the identity input/hidden hooks.
+    private var transformsAreIdentity: Bool { admitsFusedRoutes }
+
     /// Qwen4 decode tail (`Qwen4ExpAffineQMV.tryMoETail`): the activated
     /// expert rows, i.e. the routed down projection's input, built with
     /// `projectExperts`' own unsorted ops (expand, fused gate/up projection,

@@ -1951,6 +1951,24 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             ).reshaped(tokenShape)
         }
 
+        // Qwen4 decode, one or two rows: the shared expert's front, the
+        // routed experts' gate/up and SwiGLU in one launch, then the down
+        // projections, weighted sum and gated shared combine in one more.
+        if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            flatIndices.size < 64, flatIndices.ndim == 2, flatIndices.dim(0) <= 2,
+            let front = Qwen4ExpMoEDecodeFolds.moeFront(
+                x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),
+            let tail = Qwen4ExpMoEDecodeFolds.tail(
+                swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
+                down: front.down, flatIndices: flatIndices,
+                weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
+                outputShape: tokenShape)
+        {
+            return tail
+        }
+
         // Qwen4 decode / short verify: the shared expert's gate, up, SwiGLU
         // and gate logit in one launch, and for one or two rows the routed
         // weighted sum and the shared combine in one more
