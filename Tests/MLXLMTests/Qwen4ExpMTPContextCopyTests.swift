@@ -105,7 +105,9 @@ struct Qwen4ExpMTPContextCopyTests {
         // The round's seed (carry) completes the matched tail.
         assistant.observeCommittedHostTokens(
             [history.last!][...], startingAt: history.count - 1, requestState: state)
-        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 4)
+        // The qwen4_moe depth cap (3) bounds the copy like any round.
+        let cap = Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == cap)
         #expect(assistant.copiedDraftCount(requestState: state, limit: 2) == 2)
 
         var token = MLXArray([Int32(history.last!)]).reshaped([1, 1])
@@ -130,8 +132,8 @@ struct Qwen4ExpMTPContextCopyTests {
         assistant.observeCommittedHostTokens(
             [114, 115, 116][...], startingAt: history.count, requestState: state)
         // The tail now repeats the first stretch through 116: 117, 118, 119
-        // and the first filler followed it.
-        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == 4)
+        // and the first filler followed it (capped at the depth limit).
+        #expect(assistant.copiedDraftCount(requestState: state, limit: 4) == cap)
     }
 
     @Test func controlTokensDoNotSelectTheDraftVocabulary() throws {
