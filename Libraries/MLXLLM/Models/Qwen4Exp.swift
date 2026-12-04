@@ -1050,7 +1050,8 @@ final class Qwen4ExpAttention: Module {
         let folded =
             B == 1 || rowFolds
             ? Qwen4ExpQSAProjectionFold.project(
-                projectionInput, [qProj, kProj, vProj, indexer.indexQKProj])
+                projectionInput, [qProj, kProj, vProj, indexer.indexQKProj],
+                rowsAdjacent: rowFolds)
             : nil
         let qSplit = (folded?[0] ?? qwen4Linear(qProj, x)).reshaped(B, L, attentionHeads, -1).split(
             parts: 2, axis: -1)

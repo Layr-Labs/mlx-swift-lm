@@ -332,7 +332,12 @@ enum Qwen4ExpQSAProjectionFold {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabled }
 
-    static func project(_ x: MLXArray, _ linears: [Linear]) -> [MLXArray]? {
+    /// `rowsAdjacent`: several requests' rows (exact multirow), every row's
+    /// threadgroup of one weight tile back to back
+    /// (`Qwen4ExpMoEDecodeFolds.rowsAdjacent`).
+    static func project(_ x: MLXArray, _ linears: [Linear], rowsAdjacent: Bool = false)
+        -> [MLXArray]?
+    {
         guard isEnabled, x.ndim >= 2, x.dtype == .bfloat16 else { return nil }
         let rows = x.size / x.dim(-1)
         var packed: [Qwen4ExpMoEDecodeFolds.Packed] = []
@@ -342,6 +347,8 @@ enum Qwen4ExpQSAProjectionFold {
             }
             packed.append(p)
         }
-        return Qwen4ExpAffineQMV.tryMulti(x: x, projections: packed)
+        return Qwen4ExpAffineQMV.tryMulti(
+            x: x, projections: packed,
+            rowsAdjacent: Qwen4ExpMoEDecodeFolds.rowsAdjacent(multirow: rowsAdjacent))
     }
 }

@@ -1005,7 +1005,13 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 MLXRandom.normal([rows, 1, 2_048]).asType(.bfloat16)
             }
             eval(x)
-            let batched = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
+            let batched = try XCTUnwrap(
+                Qwen4ExpQSAProjectionFold.project(x, quantized, rowsAdjacent: true))
+            let tiled = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
+            for index in 0 ..< 4 {
+                eval(batched[index], tiled[index])
+                assertBitIdentical(batched[index], tiled[index], "adjacent vs tiled \(index) rows=\(rows)")
+            }
             for row in 0 ..< rows {
                 let one = try XCTUnwrap(
                     Qwen4ExpQSAProjectionFold.project(x[row ..< row + 1], quantized))
