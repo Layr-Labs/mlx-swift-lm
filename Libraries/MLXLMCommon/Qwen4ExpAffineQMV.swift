@@ -1539,32 +1539,30 @@ private let qwen4FrontRouteSource = """
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sg == 0) {
-              float cand[8];
+              // Each candidate as one key: the probability's bits (a
+              // non-negative BF16 value widened, so its low 16 bits are zero
+              // and integer order is value order) with the expert index in
+              // the low bits (ties go to the larger index), plus one so a
+              // removed key (0) ranks below every candidate. One simd_max a
+              // rank selects what the value-then-index comparison selects.
+              uint keys[8];
               for (int j = 0; j < 8; ++j) {
-                cand[j] = r_probs[j * 32 + int(lane)];
+                const float pr = r_probs[j * 32 + int(lane)];
+                keys[j] = (as_type<uint>(pr) | uint(j * 32 + int(lane))) + 1u;
               }
               float merged_probabilities[8];
               int merged_indices[8];
               for (int rank = 0; rank < 8; ++rank) {
-                float best = -INFINITY;
-                int best_index = -1;
+                uint best = 0u;
                 for (int j = 0; j < 8; ++j) {
-                  int index = j * 32 + int(lane);
-                  if (cand[j] > best || (cand[j] == best && index > best_index)) {
-                    best = cand[j];
-                    best_index = index;
-                  }
+                  best = keys[j] > best ? keys[j] : best;
                 }
-                float winner_probability = simd_max(best);
-                float winner_index_value = simd_max(
-                    best == winner_probability ? float(best_index) : -1.0f);
-                int winner_index = int(winner_index_value);
-                merged_probabilities[rank] = winner_probability;
-                merged_indices[rank] = winner_index;
-                if (best_index == winner_index) {
-                  for (int j = 0; j < 8; ++j) {
-                    if (j * 32 + int(lane) == winner_index) { cand[j] = -INFINITY; }
-                  }
+                const uint winner = simd_max(best);
+                const uint w = winner - 1u;
+                merged_probabilities[rank] = as_type<float>(w & 0xFFFF0000u);
+                merged_indices[rank] = int(w & 0xFFFFu);
+                for (int j = 0; j < 8; ++j) {
+                  if (keys[j] == winner) { keys[j] = 0u; }
                 }
               }
               if (lane == 0) {
