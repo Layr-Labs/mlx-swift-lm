@@ -702,6 +702,23 @@ struct CBv2MTPRawCostEstimator {
 
     var chainedBaselineSamples: Int { chainedBaseline.samples }
 
+    /// A cohort round at depth one commits `1 + gain` tokens per row on
+    /// average where `gain` is the rows' first-draft acceptance (at most 1).
+    /// Once a measured depth-one round costs at least `1 + gain` established
+    /// chained plain steps, drafting at depth one does not pay for this
+    /// bucket. `gain` 1 is the full-acceptance bound. False until both
+    /// estimates exist.
+    func cohortDraftingCannotPay(gain: Double = 1) -> Bool {
+        guard chainedBaseline.samples >= Self.chainedBaselineMinimumSamples,
+            chainedBaseline.ewmaNanos.isFinite, chainedBaseline.ewmaNanos > 0,
+            let round = costs[1], round.samples >= 1, round.ewmaNanos.isFinite,
+            gain.isFinite
+        else { return false }
+        return round.ewmaNanos >= (1 + min(max(gain, 0), 1)) * chainedBaseline.ewmaNanos
+    }
+
+    var cohortDraftingCannotPay: Bool { cohortDraftingCannotPay(gain: 1) }
+
     /// The plain step's cost: the chained interval once it is established,
     /// else the isolated depth-zero probe.
     private var baseline: Cost? {
