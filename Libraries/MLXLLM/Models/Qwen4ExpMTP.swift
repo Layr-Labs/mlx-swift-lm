@@ -686,6 +686,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let contextCopy: Qwen4ExpMTPContextCopy?
         /// This round's copied drafts (empty: the head drafts).
         var roundCopy: [Int] = []
+        /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
+        var roundLogTokens: [MLXArray] = []
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -775,6 +777,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
             roundCopy.removeAll(keepingCapacity: true)
+            roundLogTokens.removeAll(keepingCapacity: true)
         }
 
         func clearAll() {
@@ -786,6 +789,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundTrustedTokens.removeAll(keepingCapacity: false)
             roundRoots.removeAll(keepingCapacity: false)
             roundCopy.removeAll(keepingCapacity: false)
+            roundLogTokens.removeAll(keepingCapacity: false)
             roundBaseOffset = 0
             roundValidHistoryOffset = 0
             roundDraftSteps = 0
@@ -1267,6 +1271,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 "Lightning MTP exceeded its five-step draft chain")
             let draft = MLXArray([Int32(state.roundCopy[state.roundDraftSteps])])
             state.roundRoots.append(draft)
+            if Self.roundLog { state.roundLogTokens.append(draft) }
             state.roundDraftSteps += 1
             return (draft, hidden)
         }
@@ -1341,6 +1346,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                         hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
                         maximumHostToken: state.maximumHostToken)
                 state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+                if Self.roundLog {
+                    if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
+                    state.roundLogTokens.append(draft)
+                }
                 state.roundDraftSteps += 1
                 return (draft, lastResidual)
             },
@@ -1612,15 +1621,34 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.backlogTokens.append(committedDraftTokens)
             state.backlogHidden.append(committedTargetHidden)
         }
+        if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
         state.clearRound()
         state.logicalInputBase = logicalInputBase
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` (diagnostic): one stderr line per
+    /// finalized or discarded round with its carry token, its drafts and how
+    /// many drafts it kept, so drafting can be compared token by token with
+    /// another runtime on the same text. Reads only arrays the round already
+    /// evaluated. Read once.
+    static let roundLog =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROUND_LOG"] == "1"
+
+    private func logRound(_ state: RequestState, kept: Int, outcome: String) {
+        let ids = state.roundLogTokens.map { $0.asArray(Int32.self).map(String.init).joined(separator: ",") }
+        guard let carry = ids.first else { return }
+        let line =
+            "[qwen4-mtp-round] \(outcome) carry=\(carry) drafts=[\(ids.dropFirst().joined(separator: ","))]"
+            + " kept=\(kept) copied=\(!state.roundCopy.isEmpty)\n"
+        FileHandle.standardError.write(line.data(using: .utf8)!)
     }
 
     public func discardRound(requestState: any CBv2MTPRequestState) {
         guard let state = requestState as? RequestState,
             !state.isReleased, state.roundInFlight
         else { return }
+        if Self.roundLog { logRound(state, kept: 0, outcome: "discard") }
 
         trim(state: state, to: state.roundBaseOffset)
         state.backlogHidden =
