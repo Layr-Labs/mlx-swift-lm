@@ -114,7 +114,7 @@ enum Qwen4ExpHCFused {
     /// injection; without it `hyper` is the stream itself.
     static func apply(
         _ plan: Plan, hyper: MLXArray, pending: (branch: MLXArray, injection: MLXArray)?,
-        norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear
+        norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear, tokenGrouped: Bool? = nil
     ) -> (MLXArray, MLXArray, MLXArray)? {
         let tokens = hyper.dim(1)
         let width = plan.hcCount * plan.hidden
@@ -138,18 +138,24 @@ enum Qwen4ExpHCFused {
         guard
             let combined = Qwen4ExpHCHybrid.apply(
                 normed, down: down, injection: injection,
-                maxTokens: max(plan.windowLimit, Qwen4ExpHCHybrid.maxTokens))
+                maxTokens: max(plan.windowLimit, Qwen4ExpHCHybrid.maxTokens),
+                tokenGrouped: tokenGrouped)
         else { return nil }
         guard let upBiases = plan.up.biases else { return nil }
-        let mixed = upmixKernel(
+        // `Qwen4ExpHCHybrid.tokenGrouped`: one threadgroup per column tile
+        // holds every token's two simdgroups.
+        let grouped = Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped)
+        let mixed = (grouped ? groupedUpmixKernel : upmixKernel)(
             [combined, plan.up.weight, plan.up.scales, upBiases, normed],
             template: [
                 ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
                 ("K_SIZE", plan.rows), ("H", plan.hidden),
                 ("PACKS_PER_THREAD", plan.packsPerThread),
             ],
-            grid: (32, 2 * (plan.hidden / 2 + 1), tokens),
-            threadGroup: (32, 2, 1),
+            grid: grouped
+                ? (32, 2 * tokens * (plan.hidden / 2 + 1), 1)
+                : (32, 2 * (plan.hidden / 2 + 1), tokens),
+            threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
             outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
             outputDTypes: [hyper.dtype, hyper.dtype])
         Qwen4ExpHCFusedInvocation.record()
@@ -169,6 +175,17 @@ enum Qwen4ExpHCFused {
         inputNames: ["combined", "w", "scales", "biases", "normed"],
         outputNames: ["mixed", "injection"],
         source: upmixSource,
+        header: upmixHeader,
+        ensureRowContiguous: true)
+
+    private static let groupedUpmixKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_upmix_tg",
+        inputNames: ["combined", "w", "scales", "biases", "normed"],
+        outputNames: ["mixed", "injection"],
+        source: Qwen4ExpHCHybrid.groupedSource(
+            upmixSource,
+            token: "const uint tok = threadgroup_position_in_grid.z;",
+            simdgroup: "const uint sg = simdgroup_index_in_threadgroup;"),
         header: upmixHeader,
         ensureRowContiguous: true)
 }

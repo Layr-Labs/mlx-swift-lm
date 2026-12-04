@@ -86,6 +86,45 @@ public enum Qwen4ExpHCHybrid: Sendable {
         return !["0", "false", "off", "no"].contains(raw)
     }
 
+    /// `DARKBLOOM_QWEN4_HC_TOKEN_GROUPED`: a window of 2 ... `maxGroupedTokens`
+    /// tokens runs every token's two simdgroups for one row tile in ONE
+    /// threadgroup (the hybrid down/inject and the HC up-mix kernels), so the
+    /// tokens read each weight tile together on one GPU core instead of
+    /// re-streaming the bank per token. Each simdgroup runs the per-token
+    /// source with only its token and simdgroup index reads changed: the same
+    /// arithmetic for every output. One token keeps its kernel. On unless
+    /// `0/false/no/off`. Read once.
+    public static let tokenGrouped: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_TOKEN_GROUPED"]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Widest grouped window: 2 simdgroups of 32 lanes per token, 512 lanes.
+    public static let maxGroupedTokens = 8
+
+    static func groups(tokens: Int, override: Bool?) -> Bool {
+        (override ?? tokenGrouped) && (2 ... maxGroupedTokens).contains(tokens)
+    }
+
+    /// `source` with its token read (`threadgroup_position_in_grid.z`) and
+    /// simdgroup read replaced by the grouped layout: simdgroup 2t + s of the
+    /// threadgroup is token t's simdgroup s.
+    static func groupedSource(_ source: String, token: String, simdgroup: String) -> String {
+        precondition(
+            source.components(separatedBy: token).count == 2
+                && source.components(separatedBy: simdgroup).count == 2,
+            "Qwen4 HC source must read its token and simdgroup indices exactly once")
+        return source
+            .replacingOccurrences(
+                of: token,
+                with: token.replacingOccurrences(
+                    of: "threadgroup_position_in_grid.z", with: "simdgroup_index_in_threadgroup / 2"))
+            .replacingOccurrences(
+                of: simdgroup,
+                with: simdgroup.replacingOccurrences(
+                    of: "simdgroup_index_in_threadgroup", with: "simdgroup_index_in_threadgroup % 2"))
+    }
+
     /// Fusion `compatible_projections` (oMLX #5921): both banks are plain
     /// affine `QuantizedLinear` (no bias), group 64, supported bits, bf16
     /// scales; the down bank is `[ROWS, packed(K)]` with ROWS a multiple of 8
@@ -136,7 +175,8 @@ public enum Qwen4ExpHCHybrid: Sendable {
     /// of a window equals the T=1 launch on row t bit for bit.
     static func apply(
         _ x: MLXArray, down: Linear, injection: Linear, maxTokens: Int = maxTokens,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        tokenGrouped: Bool? = nil
     ) -> MLXArray? {
         guard isEnabled(environment: environment),
             let bank = compatible(down: down, injection: injection),
@@ -148,7 +188,9 @@ public enum Qwen4ExpHCHybrid: Sendable {
         }
         let d = bank.down
         let i = bank.injection
-        let outputs = kernel(rows: bank.rows)(
+        let tokens = x.dim(1)
+        let grouped = groups(tokens: tokens, override: tokenGrouped)
+        let outputs = kernel(rows: bank.rows, grouped: grouped)(
             [x, d.weight, d.scales, dBiases, i.weight, i.scales, iBiases],
             template: [
                 ("T", x.dtype),
@@ -156,9 +198,10 @@ public enum Qwen4ExpHCHybrid: Sendable {
                 ("INJECT_BITS", i.bits),
                 ("K", bank.width),
             ],
-            grid: (32, 2 * (bank.rows / 8 + 1), x.dim(1)),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[1, x.dim(1), bank.rows + hcCount]],
+            grid: grouped
+                ? (32, 2 * tokens * (bank.rows / 8 + 1), 1) : (32, 2 * (bank.rows / 8 + 1), tokens),
+            threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
+            outputShapes: [[1, tokens, bank.rows + hcCount]],
             outputDTypes: [x.dtype])
         guard let combined = outputs.first else {
             Qwen4ExpHCHybridInvocation.recordFallback()
@@ -176,20 +219,26 @@ public enum Qwen4ExpHCHybrid: Sendable {
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var groupedKernels: [Int: MLXFast.MLXFastKernel] = [:]
 
-    static func kernel(rows: Int) -> MLXFast.MLXFastKernel {
+    static func kernel(rows: Int, grouped: Bool = false) -> MLXFast.MLXFastKernel {
         kernelLock.withLock {
-            if let kernel = kernels[rows] { return kernel }
+            if let kernel = (grouped ? groupedKernels : kernels)[rows] { return kernel }
             let kernel = MLXFast.metalKernel(
-                name: kernelName(rows: rows),
+                name: kernelName(rows: rows) + (grouped ? "_tg" : ""),
                 inputNames: [
                     "x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
                 ],
                 outputNames: ["combined"],
-                source: qwen4HCHybridSource(rows: rows),
+                source: grouped
+                    ? groupedSource(
+                        qwen4HCHybridSource(rows: rows),
+                        token: "const uint tok = threadgroup_position_in_grid.z;",
+                        simdgroup: "const uint sg = simdgroup_index_in_threadgroup;")
+                    : qwen4HCHybridSource(rows: rows),
                 header: qwen4HCHybridHeader,
                 ensureRowContiguous: true)
-            kernels[rows] = kernel
+            if grouped { groupedKernels[rows] = kernel } else { kernels[rows] = kernel }
             return kernel
         }
     }
