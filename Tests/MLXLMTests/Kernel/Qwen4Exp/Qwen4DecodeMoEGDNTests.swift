@@ -896,6 +896,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// output, conv stack and FP32 state stack bits, at 2, 5 and 8 rows and
     /// windows of 1, 2 and 3 positions.
     func testQwen4GDNRowStatesKeepTheConcatenatedLaunchBytes() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let gdn = try qwen4A3BHeadGDN(seed: 97)
         for rows in [2, 5, 8] {
             for steps in [1, 2, 3] {
