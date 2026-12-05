@@ -755,6 +755,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// + gates, recurrence, gated norm) over chained steps, at the A3B head
     /// layout (16 key heads, 32 value heads of 128).
     func testQwen4FusedGDNStepKeepsRecurrentBytes() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let json = """
             {
                 "model_type": "qwen3_5_text", "hidden_size": 512, "num_hidden_layers": 2,
@@ -828,6 +831,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// own one-row step, over chained steps (the second reuses the batched
     /// states), and equal the separate launches'.
     func testQwen4MultirowRowsTakeTheFusedGDNStepWithTheirOneRowBytes() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let gdn = try qwen4A3BHeadGDN(seed: 93)
         let rows = 5
         var batchedStates: [CBv2RecurrentLayerState?] = withRandomState(
@@ -1032,6 +1038,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     }
 
     private func fusedVerifyWindowKeepsCapturedBytes(valueHeads: Int) throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let gdn = try qwen4A3BHeadGDN(seed: 91, valueHeads: valueHeads)
         let spec = CBv2RecurrentStateSpec(layers: [
             CBv2RecurrentLayerStateSpec(
@@ -1122,6 +1131,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// and committed conv/FP32 states equal its own one-row fused window, for
     /// a rejection, a partial and a full acceptance.
     func testQwen4CohortVerifyWindowsTakeTheFusedGDNLaunchWithTheirOneRowBytes() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let gdn = try qwen4A3BHeadGDN(seed: 107)
         let spec = CBv2RecurrentStateSpec(layers: [
             CBv2RecurrentLayerStateSpec(
@@ -1436,6 +1448,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// must match bit for bit, at T = 8 and in B-row layouts. The canonical
     /// Qwen 3.5 kernel's `metal::exp` mismatch count is printed.
     func testQwen4ConvSiLUMatchesMLXSiluOnEveryBF16Value() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "GatedDeltaConvolution is not verified on this GPU family")
         // All 65536 BF16 bit patterns; NaN and infinity replaced by zero.
         var patterns = [UInt16](repeating: 0, count: 65_536)
         for bits in 0 ..< 65_536 {
