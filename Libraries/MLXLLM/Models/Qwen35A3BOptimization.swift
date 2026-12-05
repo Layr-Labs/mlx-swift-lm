@@ -221,7 +221,8 @@ public struct Qwen35A3BArtifactContract: Equatable, Sendable {
             ".mlp.shared_expert.gate_proj", ".mlp.shared_expert.up_proj",
             ".mlp.shared_expert.down_proj",
         ]
-        for (path, value) in target where
+        for (path, value) in target
+        where
             path == "lm_head" || exactProjectionSuffixes.contains(where: path.hasSuffix)
         {
             guard let override = value as? [String: Any] else {
@@ -243,7 +244,8 @@ public struct Qwen35A3BArtifactContract: Equatable, Sendable {
             try requirePacking(gateKey, gate, bits: 8, groupSize: 64)
             routerEntries += 1
             routerBits = routerBits ?? ((gate["bits"] as? Int) ?? targetBits)
-            routerGroupSize = routerGroupSize
+            routerGroupSize =
+                routerGroupSize
                 ?? ((gate["group_size"] as? Int) ?? targetGroupSize)
 
             guard let sharedGate = target[sharedKey] as? [String: Any] else {
@@ -253,24 +255,25 @@ public struct Qwen35A3BArtifactContract: Equatable, Sendable {
             sharedGateEntries += 1
         }
 
-        return try inspect(fixture: Qwen35A3BArtifactFixture(
-            rootModelType: try string(root, "model_type"),
-            textModelType: try string(text, "model_type"),
-            hidden: try int(text, "hidden_size"), experts: try int(text, "num_experts"),
-            topK: try int(text, "num_experts_per_tok"),
-            expertIntermediate: try int(text, "moe_intermediate_size"),
-            sharedIntermediate: try int(text, "shared_expert_intermediate_size"),
-            layers: layers,
-            recurrentLayers: layerTypes.filter { $0 == "linear_attention" }.count,
-            fullAttentionLayers: layerTypes.filter { $0 == "full_attention" }.count,
-            targetMode: targetMode, targetBits: targetBits,
-            targetGroupSize: targetGroupSize,
-            routerBits: routerBits ?? -1, routerGroupSize: routerGroupSize ?? 64,
-            routerLayerEntries: routerEntries, sharedGateLayerEntries: sharedGateEntries,
-            mtpIncluded: (inline["included"] as? Bool) ?? false,
-            mtpLayers: try int(text, "mtp_num_hidden_layers"),
-            mtpMode: try string(mtp, "mode"), mtpBits: try int(mtp, "bits"),
-            mtpGroupSize: try int(mtp, "group_size")))
+        return try inspect(
+            fixture: Qwen35A3BArtifactFixture(
+                rootModelType: try string(root, "model_type"),
+                textModelType: try string(text, "model_type"),
+                hidden: try int(text, "hidden_size"), experts: try int(text, "num_experts"),
+                topK: try int(text, "num_experts_per_tok"),
+                expertIntermediate: try int(text, "moe_intermediate_size"),
+                sharedIntermediate: try int(text, "shared_expert_intermediate_size"),
+                layers: layers,
+                recurrentLayers: layerTypes.filter { $0 == "linear_attention" }.count,
+                fullAttentionLayers: layerTypes.filter { $0 == "full_attention" }.count,
+                targetMode: targetMode, targetBits: targetBits,
+                targetGroupSize: targetGroupSize,
+                routerBits: routerBits ?? -1, routerGroupSize: routerGroupSize ?? 64,
+                routerLayerEntries: routerEntries, sharedGateLayerEntries: sharedGateEntries,
+                mtpIncluded: (inline["included"] as? Bool) ?? false,
+                mtpLayers: try int(text, "mtp_num_hidden_layers"),
+                mtpMode: try string(mtp, "mode"), mtpBits: try int(mtp, "bits"),
+                mtpGroupSize: try int(mtp, "group_size")))
     }
 }
 
@@ -397,7 +400,8 @@ public func qwen35A3BValidateLoadedExactTarget(
         ".mlp.shared_expert.down_proj",
     ]
     var validated = 0
-    for (path, module) in target.namedModules() where
+    for (path, module) in target.namedModules()
+    where
         path == "lm_head" || exactProjectionSuffixes.contains(where: path.hasSuffix)
     {
         guard let linear = module as? Linear else {
@@ -408,7 +412,8 @@ public func qwen35A3BValidateLoadedExactTarget(
         _ = try qwen35A3BValidateExactProjection(linear, path: path)
         validated += 1
     }
-    let expected = contract.geometry.recurrentLayers * 5
+    let expected =
+        contract.geometry.recurrentLayers * 5
         + contract.geometry.fullAttentionLayers * 4
         + contract.geometry.layers * 3 + 1
     guard validated == expected else {
@@ -470,91 +475,91 @@ private let qwen35A3BRowOwnedRouterKernel = MLXFast.metalKernel(
     inputNames: ["probabilities"],
     outputNames: ["expert_ids", "route_scores"],
     source: """
-        constexpr int N = 256;
-        constexpr int TOPK = 8;
-        constexpr int SIMD_GROUPS = 8;
-        constexpr int LOCAL_CANDIDATES = SIMD_GROUPS * TOPK;
+            constexpr int N = 256;
+            constexpr int TOPK = 8;
+            constexpr int SIMD_GROUPS = 8;
+            constexpr int LOCAL_CANDIDATES = SIMD_GROUPS * TOPK;
 
-        uint row = threadgroup_position_in_grid.x;
-        uint simd_gid = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
+            uint row = threadgroup_position_in_grid.x;
+            uint simd_gid = simdgroup_index_in_threadgroup;
+            uint lane = thread_index_in_simdgroup;
 
-        threadgroup float local_probabilities[LOCAL_CANDIDATES];
-        threadgroup int local_indices[LOCAL_CANDIDATES];
-        threadgroup float merged_probabilities[TOPK];
-        threadgroup int merged_indices[TOPK];
+            threadgroup float local_probabilities[LOCAL_CANDIDATES];
+            threadgroup int local_indices[LOCAL_CANDIDATES];
+            threadgroup float merged_probabilities[TOPK];
+            threadgroup int merged_indices[TOPK];
 
-        int expert = int(simd_gid) * 32 + int(lane);
-        float candidate_probability = float(probabilities[row * N + expert]);
-        int candidate_index = expert;
-
-        _Pragma("unroll")
-        for (int rank = 0; rank < TOPK; ++rank) {
-            float winner_probability = simd_max(candidate_probability);
-            float winner_index_value = simd_max(
-                candidate_probability == winner_probability
-                    ? float(candidate_index) : -1.0f);
-            int winner_index = int(winner_index_value);
-            if (lane == 0) {
-                int destination = int(simd_gid) * TOPK + rank;
-                local_probabilities[destination] = winner_probability;
-                local_indices[destination] = winner_index;
-            }
-            if (candidate_index == winner_index) {
-                candidate_probability = -INFINITY;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (simd_gid == 0) {
-            int slot0 = int(lane);
-            int slot1 = int(lane) + 32;
-            float probability0 = local_probabilities[slot0];
-            float probability1 = local_probabilities[slot1];
-            int index0 = local_indices[slot0];
-            int index1 = local_indices[slot1];
+            int expert = int(simd_gid) * 32 + int(lane);
+            float candidate_probability = float(probabilities[row * N + expert]);
+            int candidate_index = expert;
 
             _Pragma("unroll")
             for (int rank = 0; rank < TOPK; ++rank) {
-                bool take1 = probability1 > probability0
-                    || (probability1 == probability0 && index1 > index0);
-                float lane_probability = take1 ? probability1 : probability0;
-                int lane_index = take1 ? index1 : index0;
-                float winner_probability = simd_max(lane_probability);
+                float winner_probability = simd_max(candidate_probability);
                 float winner_index_value = simd_max(
-                    lane_probability == winner_probability
-                        ? float(lane_index) : -1.0f);
+                    candidate_probability == winner_probability
+                        ? float(candidate_index) : -1.0f);
                 int winner_index = int(winner_index_value);
                 if (lane == 0) {
-                    merged_probabilities[rank] = winner_probability;
-                    merged_indices[rank] = winner_index;
+                    int destination = int(simd_gid) * TOPK + rank;
+                    local_probabilities[destination] = winner_probability;
+                    local_indices[destination] = winner_index;
                 }
-                if (lane_index == winner_index) {
-                    if (take1) { probability1 = -INFINITY; }
-                    else { probability0 = -INFINITY; }
+                if (candidate_index == winner_index) {
+                    candidate_probability = -INFINITY;
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (lane == 0) {
-                bfloat rounded_denominator = bfloat(0.0f);
+            if (simd_gid == 0) {
+                int slot0 = int(lane);
+                int slot1 = int(lane) + 32;
+                float probability0 = local_probabilities[slot0];
+                float probability1 = local_probabilities[slot1];
+                int index0 = local_indices[slot0];
+                int index1 = local_indices[slot1];
+
                 _Pragma("unroll")
-                for (int output = 0; output < TOPK; ++output) {
-                    rounded_denominator = bfloat(
-                        float(rounded_denominator)
-                            + merged_probabilities[TOPK - 1 - output]);
+                for (int rank = 0; rank < TOPK; ++rank) {
+                    bool take1 = probability1 > probability0
+                        || (probability1 == probability0 && index1 > index0);
+                    float lane_probability = take1 ? probability1 : probability0;
+                    int lane_index = take1 ? index1 : index0;
+                    float winner_probability = simd_max(lane_probability);
+                    float winner_index_value = simd_max(
+                        lane_probability == winner_probability
+                            ? float(lane_index) : -1.0f);
+                    int winner_index = int(winner_index_value);
+                    if (lane == 0) {
+                        merged_probabilities[rank] = winner_probability;
+                        merged_indices[rank] = winner_index;
+                    }
+                    if (lane_index == winner_index) {
+                        if (take1) { probability1 = -INFINITY; }
+                        else { probability0 = -INFINITY; }
+                    }
                 }
-                _Pragma("unroll")
-                for (int output = 0; output < TOPK; ++output) {
-                    int source = TOPK - 1 - output;
-                    int destination = int(row) * TOPK + output;
-                    expert_ids[destination] = uint(merged_indices[source]);
-                    route_scores[destination] = bfloat(
-                        merged_probabilities[source]
-                            / float(rounded_denominator));
+
+                if (lane == 0) {
+                    bfloat rounded_denominator = bfloat(0.0f);
+                    _Pragma("unroll")
+                    for (int output = 0; output < TOPK; ++output) {
+                        rounded_denominator = bfloat(
+                            float(rounded_denominator)
+                                + merged_probabilities[TOPK - 1 - output]);
+                    }
+                    _Pragma("unroll")
+                    for (int output = 0; output < TOPK; ++output) {
+                        int source = TOPK - 1 - output;
+                        int destination = int(row) * TOPK + output;
+                        expert_ids[destination] = uint(merged_indices[source]);
+                        route_scores[destination] = bfloat(
+                            merged_probabilities[source]
+                                / float(rounded_denominator));
+                    }
                 }
             }
-        }
-    """,
+        """,
     ensureRowContiguous: true)
 
 func qwen35A3BRowOwnedRoute(
@@ -569,7 +574,8 @@ func qwen35A3BRowOwnedRoute(
     let outputShape = Array(probabilities.shape.dropLast()) + [8]
     return (
         outputs[0].reshaped(outputShape),
-        outputs[1].reshaped(outputShape))
+        outputs[1].reshaped(outputShape)
+    )
 }
 
 typealias Qwen35A3BRouterFinalizer = (MLXArray) -> (
@@ -597,8 +603,9 @@ func qwen35A3BRouterFinalizer(
         qwen35A3BStockRoute(
             probabilities, topK: topK, normalize: normalize)
     }
-    guard (Qwen35A3BConstructionContext.profile == .decode
-        || Qwen35A3BConstructionContext.profile == .full),
+    guard
+        Qwen35A3BConstructionContext.profile == .decode
+            || Qwen35A3BConstructionContext.profile == .full,
         hidden == 2_048, experts == 256, topK == 8, normalize
     else { return stock }
 
@@ -616,22 +623,22 @@ private let qwen35A3BCombineKernel = MLXFast.metalKernel(
     inputNames: ["routed", "scores"],
     outputNames: ["combined"],
     source: """
-        constexpr int TOPK = 8;
-        constexpr int HIDDEN = 2048;
-        uint output_index = thread_position_in_grid.x;
-        uint row = output_index / HIDDEN;
-        uint column = output_index - row * HIDDEN;
-        bfloat accumulator = bfloat(0.0f);
-        _Pragma("unroll")
-        for (int expert = 0; expert < TOPK; ++expert) {
-            uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
-            uint score_index = row * TOPK + uint(expert);
-            bfloat product = bfloat(
-                float(routed[routed_index]) * float(scores[score_index]));
-            accumulator = bfloat(float(accumulator) + float(product));
-        }
-        combined[output_index] = accumulator;
-    """,
+            constexpr int TOPK = 8;
+            constexpr int HIDDEN = 2048;
+            uint output_index = thread_position_in_grid.x;
+            uint row = output_index / HIDDEN;
+            uint column = output_index - row * HIDDEN;
+            bfloat accumulator = bfloat(0.0f);
+            _Pragma("unroll")
+            for (int expert = 0; expert < TOPK; ++expert) {
+                uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
+                uint score_index = row * TOPK + uint(expert);
+                bfloat product = bfloat(
+                    float(routed[routed_index]) * float(scores[score_index]));
+                accumulator = bfloat(float(accumulator) + float(product));
+            }
+            combined[output_index] = accumulator;
+        """,
     ensureRowContiguous: true)
 
 typealias Qwen35A3BExpertCombiner = (MLXArray, MLXArray) -> MLXArray
@@ -642,8 +649,9 @@ func qwen35A3BExpertCombiner(
     let stock: Qwen35A3BExpertCombiner = { routed, scores in
         weightedExpertSum(routed, scores.asType(routed.dtype))
     }
-    guard (Qwen35A3BConstructionContext.profile == .decode
-        || Qwen35A3BConstructionContext.profile == .full),
+    guard
+        Qwen35A3BConstructionContext.profile == .decode
+            || Qwen35A3BConstructionContext.profile == .full,
         hidden == 2_048, topK == 8
     else { return stock }
 

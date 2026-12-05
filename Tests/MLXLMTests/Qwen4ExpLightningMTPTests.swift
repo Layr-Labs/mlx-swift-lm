@@ -237,7 +237,7 @@ struct Qwen4ExpLightningMTPTests {
         defer { assistant.releaseRequestState(state) }
         var token = MLXArray([Int32(7)]).reshaped([1, 1])
         var hidden = MLXArray.ones([1, 1, args.hcCount * args.hiddenSize])
-        for _ in 0..<5 {
+        for _ in 0 ..< 5 {
             let output = assistant.draftStep(
                 tokens: token, hidden: hidden, shortlist: nil,
                 requestState: state)
@@ -250,7 +250,7 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             assistant.evaluationTargets(for: state).count
                 >= qwenState.caches.flatMap { $0.innerState() }.count
-                    + qwenState.qwen4Sidecars.count)
+                + qwenState.qwen4Sidecars.count)
         #expect(
             state.materializedBytes
                 >= qwenState.qwen4Sidecars.reduce(0) { $0 + $1.nbytes })
@@ -428,7 +428,8 @@ struct Qwen4ExpLightningMTPTests {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         // Custom encode(to:) omits mtp_num_hidden_layers and indexer fields.
-        var text = try JSONSerialization.jsonObject(with: JSONEncoder().encode(args)) as! [String: Any]
+        var text =
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(args)) as! [String: Any]
         text["mtp_num_hidden_layers"] = args.mtpNumHiddenLayers
         text["indexer_n_heads"] = args.indexerNHeads
         text["indexer_kv_heads"] = args.indexerKVHeads

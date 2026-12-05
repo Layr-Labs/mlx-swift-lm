@@ -1,5 +1,5 @@
-import MLXLMCommon
 import MLXLLM
+import MLXLMCommon
 
 extension Qwen4Exp: CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4BatchedAttentionEnabled: Bool {

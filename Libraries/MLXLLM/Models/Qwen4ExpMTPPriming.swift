@@ -60,7 +60,7 @@ enum Qwen4ExpMTPPriming {
     }
 
     static func validatedChunkTokens(_ value: Int) -> Int {
-        (1...maximumChunkTokens).contains(value) ? value : 0
+        (1 ... maximumChunkTokens).contains(value) ? value : 0
     }
 
     static func environmentChunkTokens(
@@ -104,8 +104,8 @@ enum Qwen4ExpMTPPriming {
                 let count = tokens[fragment].dim(1)
                 precondition(count > 0 && hidden[fragment].dim(1) == count)
                 let take = min(remaining, count - offset)
-                hiddenParts.append(hidden[fragment][0..., offset..<offset + take, 0...])
-                tokenParts.append(tokens[fragment][0..., offset..<offset + take])
+                hiddenParts.append(hidden[fragment][0..., offset ..< offset + take, 0...])
+                tokenParts.append(tokens[fragment][0..., offset ..< offset + take])
                 offset += take
                 remaining -= take
                 if offset == count {

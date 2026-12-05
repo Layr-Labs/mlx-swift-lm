@@ -77,7 +77,9 @@ extension KernelTests {
         @Test func theSwitchParsesOperationCounts() {
             #expect(Qwen4ExpDecodeCommandBuffers.defaultOperations == 400)
             for unset in [nil, "", " ", "on", "x1"] as [String?] {
-                #expect(Qwen4ExpDecodeCommandBuffers.operations(unset) == 400, "\(String(describing: unset))")
+                #expect(
+                    Qwen4ExpDecodeCommandBuffers.operations(unset) == 400,
+                    "\(String(describing: unset))")
             }
             #expect(Qwen4ExpDecodeCommandBuffers.operations("100") == 100)
             #expect(Qwen4ExpDecodeCommandBuffers.operations(" 1000 ") == 1000)

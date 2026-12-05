@@ -67,7 +67,8 @@ struct CBv2PagedSharedRowTransfersTests {
             let v = input([1, kvHeads, prompt, headDim], seed: UInt64(300 + index))
             for (cache, row) in [(sharedCache, sharedRows[index]), (aloneCache, aloneRows[index])] {
                 cache.setRows([row])
-                eval(cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, sinks: nil))
+                eval(
+                    cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, sinks: nil))
                 eval(cache.innerState())
             }
         }
@@ -136,7 +137,8 @@ struct CBv2PagedSharedRowTransfersTests {
             let v = input([1, kvHeads, prompt, headDim], seed: UInt64(600 + index))
             for (cache, row) in [(sharedCache, sharedRows[index]), (aloneCache, aloneRows[index])] {
                 cache.setRows([row])
-                eval(cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, sinks: nil))
+                eval(
+                    cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, sinks: nil))
                 eval(cache.innerState())
             }
         }

@@ -11,9 +11,10 @@ import MLXNN
 func qwen4CanonicalBatchedRouterProjection(_ linear: Linear, _ input: MLXArray) -> MLXArray {
     precondition(input.ndim == 3 && input.dim(1) == 1)
     if let rows = qwen4RowExactRouterProjection(linear, input) { return rows }
-    return concatenated((0..<input.dim(0)).map { row in
-        linear(input[row..<row + 1, 0..., 0...])
-    }, axis: 0)
+    return concatenated(
+        (0 ..< input.dim(0)).map { row in
+            linear(input[row ..< row + 1, 0..., 0...])
+        }, axis: 0)
 }
 
 /// Exact multirow router rows (`Qwen4ExpMultirow`): `[B, S, H]` decode rows

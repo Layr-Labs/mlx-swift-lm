@@ -603,7 +603,8 @@ struct CBv2QwenMTPIntegrationTests {
         // No assistant state or carry: no copy.
         drafter.copiedDrafts = 3
         #expect(depth() == 1)
-        let state = try #require(try driver.takeOrMakeAssistantState(for: id, maximumSequenceLength: 64))
+        let state = try #require(
+            try driver.takeOrMakeAssistantState(for: id, maximumSequenceLength: 64))
         driver.restoreAssistantState(state, for: id)
         driver.storeCarry(
             id: id, token: 9, hidden: MLXArray.zeros([1, 1, 1]), tokensCount: 5, kvOffset: 4)

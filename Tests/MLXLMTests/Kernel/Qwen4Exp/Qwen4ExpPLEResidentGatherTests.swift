@@ -188,7 +188,8 @@ extension KernelTests {
             #expect(Support.isNil(tooWide.values(ids, shards: table.shards)))
 
             let dense = (0 ..< 128).map {
-                Embedding(embeddingCount: table.offsets[$0 + 1] - table.offsets[$0], dimensions: 128)
+                Embedding(
+                    embeddingCount: table.offsets[$0 + 1] - table.offsets[$0], dimensions: 128)
                     as Embedding
             }
             let gather = Self.gather(table)

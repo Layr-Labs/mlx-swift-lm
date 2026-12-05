@@ -100,7 +100,8 @@ public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
         schema = try container.decodeIfPresent(JSONValue.self, forKey: .schema)
         if type == .jsonSchema, schema == nil {
             throw DecodingError.dataCorruptedError(
-                forKey: .schema, in: container, debugDescription: "text.format json_schema requires a schema")
+                forKey: .schema, in: container,
+                debugDescription: "text.format json_schema requires a schema")
         }
     }
 
@@ -115,7 +116,9 @@ public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
         case .jsonObject: .jsonObject()
         case .jsonSchema:
             .jsonSchema(
-                .init(name: name, description: description, strict: strict, schema: schema ?? .object([:])))
+                .init(
+                    name: name, description: description, strict: strict,
+                    schema: schema ?? .object([:])))
         }
     }
 }

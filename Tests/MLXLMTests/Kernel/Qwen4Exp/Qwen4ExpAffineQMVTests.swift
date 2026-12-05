@@ -167,7 +167,9 @@ extension KernelTests {
                     [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
                     seed: UInt64(4500 + 10 * bits + index))
                 let x = Support.input([1, 8, shape.inputs], seed: UInt64(4600 + 10 * bits + index))
-                func run(_ input: MLXArray, grouped: Bool, tokenMinor: Bool = true) throws -> MLXArray {
+                func run(_ input: MLXArray, grouped: Bool, tokenMinor: Bool = true) throws
+                    -> MLXArray
+                {
                     try #require(
                         Qwen4ExpAffineQMV.tryMatmul(
                             x: input, weight: packed.weight, scales: packed.scales,
@@ -229,12 +231,14 @@ extension KernelTests {
                         #expect(window.shape == [1, tokens, shape.outputs])
                         for row in 0 ..< tokens {
                             compared += 1
-                            if !arrayEqual(window[0..., row ..< row + 1], rows[row]).item(Bool.self) {
+                            if !arrayEqual(window[0..., row ..< row + 1], rows[row]).item(Bool.self)
+                            {
                                 mismatches += 1
                                 let diff = Support.maxAbsDifference(
                                     window[0..., row ..< row + 1], rows[row])
                                 Issue.record(
-                                    "bits=\(bits) \(shape) seed=\(seedOffset) T=\(tokens) row \(row): max diff \(diff)")
+                                    "bits=\(bits) \(shape) seed=\(seedOffset) T=\(tokens) row \(row): max diff \(diff)"
+                                )
                             }
                         }
                     }

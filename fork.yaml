@@ -876,13 +876,24 @@ def:
             A resident table gathers rows on the GPU (one Metal launch per head over its at most
             9 shards, one dequantize), bit-identical to the SSD rows; SSD mappings get
             `MADV_RANDOM` and decode rows `MADV_WILLNEED` (oMLX #5225).
+            `qwen4_moe` and `qwen4_moe_text` (Qwen4-35B-A3B) register on this native Qwen4 stack
+            with memory-resident PLE default, native `Qwen4ChatEncoder` / `Qwen4ChatJSON`,
+            reserved-token logit masking (248077–248319), video/image caps, bit-exact Metal
+            decode/verify/prefill kernels (guarded by `docs/qwen4-kill-switches.md` and
+            `Qwen4ExpInexactOptIn`), and multi-row MTP cohorts with context-copy drafts.
           globs:
             - "Libraries/MLXLLM/Models/Qwen4Exp*.swift"
             - "changelog.d/qwen4-ple-residency.md"
+            - "changelog.d/qwen4-a3b-fast-paths.md"
+            - "changelog.d/qwen4-a3b-reserved-token-mask.md"
+            - "changelog.d/qwen4-chat-encoder.md"
+            - "changelog.d/qwen4-image-visual-tokens.md"
+            - "changelog.d/qwen4-video-caps.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
             - "Tests/MLXLMTests/HybridMedia*.swift"
             - "docs/qwen4/**"
+            - "docs/qwen4-kill-switches.md"
         - title: "OLMo 3 sliding-window cache"
           description: |
             Upstream #462 now carries the model fix: generation gives the sliding layers a `RotatingKVCache`, as mlx-lm `olmo3.py` does.
@@ -1179,6 +1190,7 @@ def:
         - "Libraries/MLXLMServer/**"
         - "Executables/mlx-server/**"
         - "Tests/MLXLMServerTests/**"
+        - "changelog.d/responses-text-format.md"
         - "docs/server-request-validation.md"
         - "skills/mlx-swift-lm/references/generation.md"
     - title: "Benchmarks and measurement"
@@ -1328,10 +1340,14 @@ def:
         `Unit/Common/`, `Unit/Embedders/`, `Unit/Tool/ToolCallProcessorFrameStreamingTests.swift`, `Unit/Tool/ToolCallStreamingTests.swift` and `Unit/Tool/ToolCallStreamingDifferentialTests.swift` test the stop-sequence state machine, `UserInput`, the model and embedder containers with stub models, the embedder registries and load errors, the streaming tool-call states and calls exposed while they are generated, the last against the complete-frame parse for seeded template-rendered calls at token-like chunk boundaries.
         `TestTokenizer.swift` keeps the random test tokenizer that upstream removed (a86ee6a7); many fork tests use it.
         `scripts/check-unit-test-files.sh` fails when a Swift file under a `Unit` folder is not in `extension UnitTests`. It also fails when a `TestTypeTags.swift` of another test target, such as `Tests/MLXLMServerTests/TestTypeTags.swift`, declares other tags than the one of `MLXLMTests`. `scripts/test-run-nested-suite.sh` tests it.
+        `XCTestAwaitRecordingCanaryTests` (`DARKBLOOM_XCTEST_AWAIT_CANARY=1`, skipped by default) and `docs/async-xctest-recording.md` guard and document async XCTest failure recording under Swift 6.4.
       globs:
         - "Tests/MLXLMTests/TestTypeTags.swift"
         - "Tests/MLXLMTests/TestTokenizer.swift"
+        - "Tests/MLXLMTests/XCTestAwaitRecordingCanaryTests.swift"
         - "Tests/MLXLMTests/Unit/**"
+        - "changelog.d/async-xctest-recording-canary.md"
+        - "docs/async-xctest-recording.md"
         - "scripts/check-unit-test-files.sh"
     - title: "Kernel tests with tiny random models"
       description: |

@@ -370,7 +370,9 @@ struct Qwen4MultirowEngineTests {
         #expect(Qwen4ExpIndexRowBatchInvocation.snapshot() > banked)
         for request in requests {
             #expect(together[request.id]?.finishReason == .length, "\(request.id)")
-            #expect(together[request.id]?.tokens == expected[request.id], "depth \(depth) \(request.id)")
+            #expect(
+                together[request.id]?.tokens == expected[request.id], "depth \(depth) \(request.id)"
+            )
         }
     }
 
@@ -421,7 +423,9 @@ struct Qwen4MultirowEngineTests {
         }
         let samples = driver.chainedBaselineSamplesForTesting(decodeRowBucket: 4)
         print("qwen4 cohort chained probes: \(driver.chainedProbes), samples \(samples)")
-        #expect(driver.chainedProbes > 0 || samples >= CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples)
+        #expect(
+            driver.chainedProbes > 0
+                || samples >= CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples)
         await engine.shutdown()
     }
 
@@ -450,7 +454,9 @@ struct Qwen4MultirowEngineTests {
             #expect(out.tokens == expected[item.id], "\(item.id)")
         }
         let samples = driver.chainedBaselineSamplesForTesting(decodeRowBucket: 4)
-        print("qwen4 chained cohort baseline samples: \(samples), chained steps \(engine.chainedStepCount)")
+        print(
+            "qwen4 chained cohort baseline samples: \(samples), chained steps \(engine.chainedStepCount)"
+        )
         #expect(samples >= CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples)
         await engine.shutdown()
     }

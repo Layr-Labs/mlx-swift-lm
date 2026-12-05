@@ -1000,7 +1000,9 @@ struct CBv2MTPDepthControllerTests {
             draftedDepth: 3, acceptedDepth: 3, rejectionObserved: false, optimismLimit: 2)
         #expect(limited.probabilities[2] > initial[2])
         // The protocol default keeps every other drafter unlimited.
-        #expect(MTPControllerTestDrafter(target: MTPControllerTestModel()).fullAcceptanceOptimismLimit == nil)
+        #expect(
+            MTPControllerTestDrafter(target: MTPControllerTestModel()).fullAcceptanceOptimismLimit
+                == nil)
     }
 
     @Test func acceptanceStateHasPerRequestValueIsolation() {

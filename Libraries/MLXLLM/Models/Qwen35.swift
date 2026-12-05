@@ -2070,7 +2070,9 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     }
 
     /// Tests: whether a compiled Qwen4 decode trace was built.
-    var hasCompiledQwen4Decode: Bool { compiledQwen4DecodeLock.withLock { compiledQwen4Decode != nil } }
+    var hasCompiledQwen4Decode: Bool {
+        compiledQwen4DecodeLock.withLock { compiledQwen4Decode != nil }
+    }
 
     private func forwardBody(_ x: MLXArray, exactTargetVerify: Bool) -> MLXArray {
         let qwen4BatchedDecode =
@@ -3831,7 +3833,6 @@ final class Qwen4GDNRowBatch {
         ssmRows = []
     }
 }
-
 
 /// The Gated DeltaNet fused input projection's frozen-state check. Qwen 3.5
 /// and 3.6 walk the layer's flattened trainable parameters (the original

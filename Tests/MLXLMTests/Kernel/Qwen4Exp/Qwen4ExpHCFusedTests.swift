@@ -210,7 +210,10 @@ extension KernelTests {
                         outputShapes: [[1, tokens, width], [1, tokens, width]],
                         outputDTypes: [.float32, .float32])
                     let hybrid = Qwen4ExpHCHybrid.kernel(rows: bank.rows)(
-                        [norm[1], bank.down.weight, downS, downB, bank.injection.weight, injS, injB],
+                        [
+                            norm[1], bank.down.weight, downS, downB, bank.injection.weight, injS,
+                            injB,
+                        ],
                         template: [
                             ("T", MLX.DType.float32), ("DOWN_BITS", c.downBits),
                             ("INJECT_BITS", c.injectBits), ("K", width),
@@ -240,11 +243,14 @@ extension KernelTests {
                         #expect(bits(split[0]) == bits(norm[0]), "\(label) hidden")
                     }
                     // The sixteen-way split, where the geometry takes it.
-                    if let wide = Qwen4ExpHCFused.$wideSplitOverride.withValue(true, operation: {
-                        Qwen4ExpHCFused.wideStagedBlocks(
-                            hidden: c.hidden, width: width, downBits: c.downBits,
-                            injectBits: c.injectBits)
-                    }) {
+                    if let wide = Qwen4ExpHCFused.$wideSplitOverride.withValue(
+                        true,
+                        operation: {
+                            Qwen4ExpHCFused.wideStagedBlocks(
+                                hidden: c.hidden, width: width, downBits: c.downBits,
+                                injectBits: c.injectBits)
+                        })
+                    {
                         let w16 = Qwen4ExpHCFused.normHybridWideKernel(rows: bank.rows)(
                             [
                                 hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,

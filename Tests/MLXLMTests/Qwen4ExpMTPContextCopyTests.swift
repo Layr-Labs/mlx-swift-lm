@@ -64,15 +64,31 @@ struct Qwen4ExpMTPContextCopyTests {
     private func assistant(contextCopy: Bool) throws -> Qwen4ExpInlineMTPAssistant {
         var c = Qwen4ExpTextConfiguration()
         c.modelType = contextCopy ? "qwen4_moe_text" : "qwen4_exp_text"
-        c.hiddenSize = 32; c.hiddenLayers = 1; c.attentionHeads = 2; c.kvHeads = 1; c.headDim = 16
-        c.vocabularySize = 128; c.maxPositionEmbeddings = 256
-        c.fullAttentionInterval = 1; c.layerTypes = ["qwen_sparse_attention"]
-        c.hcCount = 2; c.hcLowrank = 8; c.pleLayerIds = []; c.pleEmbedDim = 32
-        c.indexerNHeads = 2; c.indexerKVHeads = 1; c.indexerHeadDim = 8
-        c.indexerBudget = 16; c.indexerCompressRatio = 4
-        c.numExperts = 1; c.numExpertsPerTok = 1
-        c.sharedExpertIntermediateSize = 16; c.moeIntermediateSize = 16
-        c.mropeSection = [2, 1, 1]; c.partialRotaryFactor = 0.25; c.mtpNumHiddenLayers = 1
+        c.hiddenSize = 32
+        c.hiddenLayers = 1
+        c.attentionHeads = 2
+        c.kvHeads = 1
+        c.headDim = 16
+        c.vocabularySize = 128
+        c.maxPositionEmbeddings = 256
+        c.fullAttentionInterval = 1
+        c.layerTypes = ["qwen_sparse_attention"]
+        c.hcCount = 2
+        c.hcLowrank = 8
+        c.pleLayerIds = []
+        c.pleEmbedDim = 32
+        c.indexerNHeads = 2
+        c.indexerKVHeads = 1
+        c.indexerHeadDim = 8
+        c.indexerBudget = 16
+        c.indexerCompressRatio = 4
+        c.numExperts = 1
+        c.numExpertsPerTok = 1
+        c.sharedExpertIntermediateSize = 16
+        c.moeIntermediateSize = 16
+        c.mropeSection = [2, 1, 1]
+        c.partialRotaryFactor = 0.25
+        c.mtpNumHiddenLayers = 1
         MLXRandom.seed(8422)
         let target = Qwen4ExpTextModel(c)
         let assistant = try Qwen4ExpInlineMTPAssistant(

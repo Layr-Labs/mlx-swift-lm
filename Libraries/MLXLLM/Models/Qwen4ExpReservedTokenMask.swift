@@ -72,7 +72,8 @@ public enum Qwen4ExpReservedTokenMask {
     /// `logits` with the reserved IDs at the dtype's lowest finite value along
     /// the last axis; any other width or dtype is returned unchanged.
     public static func apply(_ logits: MLXArray, mask: MLXArray) -> MLXArray {
-        guard logits.ndim > 0, logits.dim(-1) == vocabularySize, let fill = lowestFinite(logits.dtype)
+        guard logits.ndim > 0, logits.dim(-1) == vocabularySize,
+            let fill = lowestFinite(logits.dtype)
         else { return logits }
         return MLX.where(mask, fill, logits)
     }

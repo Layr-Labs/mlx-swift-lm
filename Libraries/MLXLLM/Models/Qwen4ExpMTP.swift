@@ -39,7 +39,8 @@ public enum Qwen4ExpInlineMTPError: Error, LocalizedError, Sendable, Equatable {
         case .invalidConfiguration(let detail):
             return "Invalid inline Qwen4 Lightning MTP configuration: \(detail)."
         case .incompatibleTarget(let field, let artifact, let target):
-            return "Inline Qwen4 Lightning MTP target mismatch at \(field): artifact=\(artifact), target=\(target)."
+            return
+                "Inline Qwen4 Lightning MTP target mismatch at \(field): artifact=\(artifact), target=\(target)."
         case .invalidWeightIndex(let detail):
             return "Invalid inline Qwen4 Lightning MTP weight index: \(detail)."
         case .missingWeights:
@@ -180,11 +181,15 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     public let blockSize: Int
     public var targetIdentity: ObjectIdentifier { ObjectIdentifier(target) }
 
-    var prefixCheckpointGeometry: (width: Int, dtype: DType, vocabulary: Int, maximumLength: Int, verification: String) {
-        (target.configuration.hcCount * target.configuration.hiddenSize,
-         Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens),
-         target.vocabularySize, target.configuration.maxPositionEmbeddings,
-         installedVerificationMode.rawValue)
+    var prefixCheckpointGeometry:
+        (width: Int, dtype: DType, vocabulary: Int, maximumLength: Int, verification: String)
+    {
+        (
+            target.configuration.hcCount * target.configuration.hiddenSize,
+            Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens),
+            target.vocabularySize, target.configuration.maxPositionEmbeddings,
+            installedVerificationMode.rawValue
+        )
     }
 
     init(
@@ -210,11 +215,13 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                     override: Self.primeTokensOverride))
         self.primeChunkTokens = Qwen4ExpMTPPriming.validatedChunkTokens(
             primeChunkTokens ?? Qwen4ExpMTPPriming.environmentChunkTokens())
-        let replayPolicy = skipColdPromptReplay.map {
-            $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
-        } ?? Qwen4ExpMTPPriming.replayPolicy(
-            defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(
-                modelType: target.configuration.modelType))
+        let replayPolicy =
+            skipColdPromptReplay.map {
+                $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
+            }
+            ?? Qwen4ExpMTPPriming.replayPolicy(
+                defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(
+                    modelType: target.configuration.modelType))
         self.skipColdPromptReplay = replayPolicy != .full
         self.skipUnprimedRestoredReplay = replayPolicy == .unprimed
         self.installedVerificationMode = Self.resolvedVerificationMode(
@@ -343,10 +350,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 setFused: { qwen35SetSwitchGLUGateUpFused($1, at: $0, in: assistant.mtp) })
         }
 
-        let scaledPaths = Set(indexed.keys.compactMap { key -> String? in
-            guard key.hasSuffix(".scales") else { return nil }
-            return String(key.dropLast(".scales".count))
-        })
+        let scaledPaths = Set(
+            indexed.keys.compactMap { key -> String? in
+                guard key.hasSuffix(".scales") else { return nil }
+                return String(key.dropLast(".scales".count))
+            })
         for path in scaledPaths
         where metadata.resolvedQuantization(for: path) == nil {
             throw Qwen4ExpInlineMTPError.missingQuantization(path)
@@ -375,12 +383,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     private static let globalQuantizationKeys: Set<String> = [
-        "group_size", "bits", "mode"
+        "group_size", "bits", "mode",
     ]
 
     private static let quantizationMetadataKeys =
         globalQuantizationKeys.union([
-            "quant_method", "linear_class", "quantization_mode"
+            "quant_method", "linear_class", "quantization_mode",
         ])
 
     private static func selectedJSONObject(
@@ -466,8 +474,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                     "mtplx_mtp_quantization is required")
             }
             rawQuantization = quantization
-        } else if let inTree = try huggingFaceInTreeMTP(root: root, directory: directory)
-        {
+        } else if let inTree = try huggingFaceInTreeMTP(root: root, directory: directory) {
             prefix = inTree.prefix
             blockSize = inTree.blockSize
             rawQuantization = inTree.quantization
@@ -475,7 +482,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             throw Qwen4ExpInlineMTPError.invalidConfiguration(
                 "Fusion in-tree mtp.* tensors or mtplx_mtp.included=true is required")
         }
-        guard (2...8).contains(blockSize) else {
+        guard (2 ... 8).contains(blockSize) else {
             throw Qwen4ExpInlineMTPError.invalidConfiguration(
                 "block_size \(blockSize) is outside 2...8")
         }
@@ -506,10 +513,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         root: [String: Any], directory: URL
     ) throws -> (prefix: String, blockSize: Int, quantization: [String: Any]?)? {
         let text = root["text_config"] as? [String: Any]
-        let layers = (text?["mtp_num_hidden_layers"] as? NSNumber)?.intValue
+        let layers =
+            (text?["mtp_num_hidden_layers"] as? NSNumber)?.intValue
             ?? (root["mtp_num_hidden_layers"] as? NSNumber)?.intValue
             ?? 0
-        guard (1...4).contains(layers) else { return nil }
+        guard (1 ... 4).contains(layers) else { return nil }
 
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         guard FileManager.default.fileExists(atPath: indexURL.path),
@@ -526,7 +534,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             return nil
         }
 
-        let blockSize = (root["block_size"] as? NSNumber)?.intValue
+        let blockSize =
+            (root["block_size"] as? NSNumber)?.intValue
             ?? (text?["block_size"] as? NSNumber)?.intValue
             ?? 3
         var quantization = try selectedJSONObject(
@@ -542,7 +551,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             }
             for (key, value) in raw
             where key.hasPrefix("language_model.mtp.") || key.hasPrefix("mtp.") {
-                let stripped = key.hasPrefix("language_model.mtp.")
+                let stripped =
+                    key.hasPrefix("language_model.mtp.")
                     ? String(key.dropFirst("language_model.mtp.".count))
                     : String(key.dropFirst("mtp.".count))
                 global[stripped] = value
@@ -609,9 +619,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         do {
             urls = try FileManager.default.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles])
-                .filter { $0.pathExtension == "safetensors" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                options: [.skipsHiddenFiles]
+            )
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         } catch {
             throw Qwen4ExpInlineMTPError.invalidWeightIndex(String(describing: error))
         }
@@ -736,10 +747,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 cacheTokens: cacheOffset, backlogTokens: backlogInputCount)
                 || (!Qwen4ExpInlineMTPAssistant.copyRoundsAsSamples && !roundInFlight
                     && contextCopy.map {
-                    !$0.isPaused
-                        && !$0.propose(limit: Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens)
+                        !$0.isPaused
+                            && !$0.propose(
+                                limit: Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens
+                            )
                             .isEmpty
-                } == true)
+                    } == true)
         }
 
         var stagedInputCount: Int {
@@ -753,8 +766,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// explicitly before a round can finalize or roll back.
         var qwen4Sidecars: [MLXArray] {
             caches.compactMap { $0 as? CBv2LayerCache }.flatMap { layer in
-                [layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
-                 layer.qwen4PooledIndexKeys].compactMap { $0 }
+                [
+                    layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
+                    layer.qwen4PooledIndexKeys,
+                ].compactMap { $0 }
             }
         }
 
@@ -771,8 +786,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             }
         }
 
-        init(owner: ObjectIdentifier, caches: [any KVCache],
-             coldPromptReplayEligible: Bool, contextCopy: Bool = false) {
+        init(
+            owner: ObjectIdentifier, caches: [any KVCache],
+            coldPromptReplayEligible: Bool, contextCopy: Bool = false
+        ) {
             self.contextCopy = contextCopy ? Qwen4ExpMTPContextCopy() : nil
             self.owner = owner
             self.caches = caches
@@ -1043,7 +1060,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             configuration: configuration, layerCount: layerCount,
             elementBytes: cacheElementBytes)
         let residualWidth = configuration.hcCount * configuration.hiddenSize
-        let (hiddenBytes, hiddenOverflow) = residualWidth
+        let (hiddenBytes, hiddenOverflow) =
+            residualWidth
             .multipliedReportingOverflow(by: hiddenElementBytes)
         guard cacheBytes != Int.max, !hiddenOverflow else { return Int.max }
         let (withHidden, hiddenAdditionOverflow) = cacheBytes.addingReportingOverflow(
@@ -1289,7 +1307,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// are copied from the context count as depth cost samples again (the
     /// behaviour before they were excluded). Read once.
     static let copyRoundsAsSamples: Bool =
-        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES"])
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES"])
         ?? false
 
     static let contextCopyOverride: Bool? = parseSwitch(
@@ -1385,9 +1404,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                                     // sidecars omitted by CBv2LayerCache.innerState(). Original
                                     // trusted observations stay owned until round settlement.
                                     CBv2DeferredHostFill.resolveBeforeEvaluation()
-                                    eval([output.mixed, output.residual]
-                                        + state.caches.flatMap { $0.innerState() }
-                                        + state.qwen4Sidecars)
+                                    eval(
+                                        [output.mixed, output.residual]
+                                            + state.caches.flatMap { $0.innerState() }
+                                            + state.qwen4Sidecars)
                                 })
                         } else {
                             output = moduleForward(
@@ -1837,8 +1857,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundDraftSteps = 1
         state.roundValidHistoryOffset = state.cacheOffset
 
-        eval([draft, lastResidual] + state.caches.flatMap { $0.innerState() }
-            + state.qwen4Sidecars)
+        eval(
+            [draft, lastResidual] + state.caches.flatMap { $0.innerState() }
+                + state.qwen4Sidecars)
         _ = forward(
             hidden: lastResidual, tokens: draft.reshaped([1, 1]), cache: state.caches)
         return (draft, lastResidual)
@@ -1910,20 +1931,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let requested =
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROUND_LOG"] == "1"
         #if DEBUG
-            return requested
+        return requested
         #else
-            if requested {
-                FileHandle.standardError.write(
-                    Data(
-                        ("[qwen4-mtp-round] DARKBLOOM_QWEN4_MTP_ROUND_LOG refused: "
-                            + "DEBUG-only diagnostic (it logs generated token ids)\n").utf8))
-            }
-            return false
+        if requested {
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-mtp-round] DARKBLOOM_QWEN4_MTP_ROUND_LOG refused: "
+                        + "DEBUG-only diagnostic (it logs generated token ids)\n").utf8))
+        }
+        return false
         #endif
     }()
 
     private func logRound(_ state: RequestState, kept: Int, outcome: String) {
-        let ids = state.roundLogTokens.map { $0.asArray(Int32.self).map(String.init).joined(separator: ",") }
+        let ids = state.roundLogTokens.map {
+            $0.asArray(Int32.self).map(String.init).joined(separator: ",")
+        }
         guard let carry = ids.first else { return }
         let line =
             "[qwen4-mtp-round] \(outcome) carry=\(carry) drafts=[\(ids.dropFirst().joined(separator: ","))]"
@@ -1981,6 +2004,11 @@ public enum Qwen4ExpMTPCohortDraftInvocation {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var calls = 0
     nonisolated(unsafe) private static var rowCount = 0
-    static func record(rows: Int) { lock.withLock { calls += 1; rowCount += rows } }
+    static func record(rows: Int) {
+        lock.withLock {
+            calls += 1
+            rowCount += rows
+        }
+    }
     public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
 }

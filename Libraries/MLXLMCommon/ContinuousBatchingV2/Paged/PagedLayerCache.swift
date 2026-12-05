@@ -2958,6 +2958,11 @@ public enum PagedSharedRowTransfersInvocation {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var calls = 0
     nonisolated(unsafe) private static var rowCount = 0
-    static func record(rows: Int) { lock.withLock { calls += 1; rowCount += rows } }
+    static func record(rows: Int) {
+        lock.withLock {
+            calls += 1
+            rowCount += rows
+        }
+    }
     public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
 }

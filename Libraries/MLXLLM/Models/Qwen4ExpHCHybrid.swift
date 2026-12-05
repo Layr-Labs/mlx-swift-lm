@@ -114,15 +114,19 @@ public enum Qwen4ExpHCHybrid: Sendable {
             source.components(separatedBy: token).count == 2
                 && source.components(separatedBy: simdgroup).count == 2,
             "Qwen4 HC source must read its token and simdgroup indices exactly once")
-        return source
+        return
+            source
             .replacingOccurrences(
                 of: token,
                 with: token.replacingOccurrences(
-                    of: "threadgroup_position_in_grid.z", with: "simdgroup_index_in_threadgroup / 2"))
+                    of: "threadgroup_position_in_grid.z", with: "simdgroup_index_in_threadgroup / 2"
+                )
+            )
             .replacingOccurrences(
                 of: simdgroup,
                 with: simdgroup.replacingOccurrences(
-                    of: "simdgroup_index_in_threadgroup", with: "simdgroup_index_in_threadgroup % 2"))
+                    of: "simdgroup_index_in_threadgroup", with: "simdgroup_index_in_threadgroup % 2"
+                ))
     }
 
     /// Fusion `compatible_projections` (oMLX #5921): both banks are plain

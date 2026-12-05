@@ -54,7 +54,8 @@ final class Qwen4A3BSyntheticDecodeBench: XCTestCase {
         model.update(
             parameters: ModuleParameters.unflattened(
                 model.parameters().flattened().map { ($0.0, ($0.1 * 0.5).asType(.bfloat16)) }))
-        quantize(model: model) { path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+        quantize(model: model) {
+            path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
             if path.hasSuffix(".mlp.gate") { return nil }
             if path.contains("switch_mlp") { return (64, 4, .affine) }
             if path.contains("shared_expert.") { return (128, 8, .affine) }
@@ -95,26 +96,30 @@ final class Qwen4A3BSyntheticDecodeBench: XCTestCase {
         // Warm the kernels, then time a second request.
         _ = await cbv2SchedCollect(
             try engine.submit(
-                .init(id: .init(1), promptTokens: prompt, sampling: .init(temperature: 0),
+                .init(
+                    id: .init(1), promptTokens: prompt, sampling: .init(temperature: 0),
                     maxTokens: 16)), timeoutSeconds: 600)
         let decodeTokens = 96
         let shortStart = Date()
         let short = await cbv2SchedCollect(
             try engine.submit(
-                .init(id: .init(2), promptTokens: prompt, sampling: .init(temperature: 0),
+                .init(
+                    id: .init(2), promptTokens: prompt, sampling: .init(temperature: 0),
                     maxTokens: 1)), timeoutSeconds: 600)
         let prefillSeconds = Date().timeIntervalSince(shortStart)
         let start = Date()
         let long = await cbv2SchedCollect(
             try engine.submit(
-                .init(id: .init(3), promptTokens: prompt, sampling: .init(temperature: 0),
+                .init(
+                    id: .init(3), promptTokens: prompt, sampling: .init(temperature: 0),
                     maxTokens: decodeTokens + 1)), timeoutSeconds: 600)
         let seconds = Date().timeIntervalSince(start) - prefillSeconds
         XCTAssertEqual(short.tokens.count, 1)
         XCTAssertEqual(long.tokens.count, decodeTokens + 1)
         let line =
             "[qwen4-a3b-synth] layers=\(layers) decode_tokens=\(decodeTokens) "
-            + String(format: "seconds=%.3f tok_s=%.1f ms_per_token=%.3f ms_per_layer=%.4f",
+            + String(
+                format: "seconds=%.3f tok_s=%.1f ms_per_token=%.3f ms_per_layer=%.4f",
                 seconds, Double(decodeTokens) / seconds, seconds * 1000 / Double(decodeTokens),
                 seconds * 1000 / Double(decodeTokens) / Double(layers))
         FileHandle.standardError.write((line + "\n").data(using: .utf8)!)

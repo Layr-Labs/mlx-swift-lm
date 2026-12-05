@@ -11,11 +11,14 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
         // transports checkpoint bits; it must not round-trip through Float.
         var words: [UInt16] = [0x0000, 0x8000, 0x3f80, 0x7f80, 0xff80, 0x7fc1]
         let payload = words.withUnsafeMutableBytes { Data($0) }
-        let url = try makeSafeTensor(entries: ["weight": [
-            "dtype": "BF16", "shape": [3, 2], "data_offsets": [0, 12]
-        ]], payload: payload)
+        let url = try makeSafeTensor(
+            entries: [
+                "weight": [
+                    "dtype": "BF16", "shape": [3, 2], "data_offsets": [0, 12],
+                ]
+            ], payload: payload)
         let expected: [UInt16] = [0xff80, 0x7fc1, 0x0000, 0x8000, 0xff80, 0x7fc1]
-        for _ in 0..<3 {
+        for _ in 0 ..< 3 {
             let mapped = try Qwen4ExpSafeTensorMMap(url: url)
             XCTAssertEqual(try mapped.rowsUInt16(key: "weight", rows: [2, 0, 2]), expected)
         }
@@ -109,31 +112,42 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
     }
 
     func testRejectsBooleanTensorDimensions() throws {
-        let url = try makeSafeTensor(entries: ["weight": [
-            "dtype": "U32", "shape": [true, 1], "data_offsets": [0, 4]
-        ]], payload: uint32Data([1]))
+        let url = try makeSafeTensor(
+            entries: [
+                "weight": [
+                    "dtype": "U32", "shape": [true, 1], "data_offsets": [0, 4],
+                ]
+            ], payload: uint32Data([1]))
         XCTAssertThrowsError(try Qwen4ExpSafeTensorMMap(url: url))
     }
 
     func testRejectsUnrepresentableAndFractionalMetadataWithoutTrapping() throws {
-        for invalid in [NSNumber(value: UInt64.max), NSNumber(value: UInt64(1) << 63),
-                        NSNumber(value: -1), NSNumber(value: 0.5)] {
+        for invalid in [
+            NSNumber(value: UInt64.max), NSNumber(value: UInt64(1) << 63),
+            NSNumber(value: -1), NSNumber(value: 0.5),
+        ] {
             for dimension in [true, false] {
                 let shape: [Any] = dimension ? [invalid, 1] : [1, 1]
                 let offsets: [Any] = dimension ? [0, 4] : [0, invalid]
-                let url = try makeSafeTensor(entries: ["weight": [
-                    "dtype": "U32",
-                    "shape": shape, "data_offsets": offsets
-                ]], payload: uint32Data([1]))
+                let url = try makeSafeTensor(
+                    entries: [
+                        "weight": [
+                            "dtype": "U32",
+                            "shape": shape, "data_offsets": offsets,
+                        ]
+                    ], payload: uint32Data([1]))
                 XCTAssertThrowsError(try Qwen4ExpSafeTensorMMap(url: url))
             }
         }
     }
 
     func testRejectsOverflowingRowGeometryBeforeAllocatingOutput() throws {
-        let url = try makeSafeTensor(entries: ["weight": [
-            "dtype": "U32", "shape": [2, Int.max], "data_offsets": [0, 4]
-        ]], payload: uint32Data([1]))
+        let url = try makeSafeTensor(
+            entries: [
+                "weight": [
+                    "dtype": "U32", "shape": [2, Int.max], "data_offsets": [0, 4],
+                ]
+            ], payload: uint32Data([1]))
         let mapped = try Qwen4ExpSafeTensorMMap(url: url)
         XCTAssertThrowsError(try mapped.rowsUInt32(key: "weight", rows: [0, 1]))
     }
@@ -148,7 +162,9 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
         XCTAssertTrue(Qwen4ExpPLEMadvise.isEnabled(environment: [flag: "1"]))
         // Several pages, so the file is a real mapping.
         let url = try makeSafeTensor(
-            entries: ["weight": ["dtype": "U32", "shape": [8192, 2], "data_offsets": [0, 65_536]]],
+            entries: [
+                "weight": ["dtype": "U32", "shape": [8192, 2], "data_offsets": [0, 65_536]]
+            ],
             payload: uint32Data((0 ..< 16_384).map { UInt32($0) }))
 
         let before = Qwen4ExpPLEMadvise.snapshot()

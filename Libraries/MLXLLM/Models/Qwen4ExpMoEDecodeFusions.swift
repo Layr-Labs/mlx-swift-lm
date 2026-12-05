@@ -78,9 +78,10 @@ enum Qwen4ExpMoEDecodeFolds {
     static func moeFront(
         _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
         switchMLP: SwitchGLU, flatIndices: MLXArray
-    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
-        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int))?
-    {
+    ) -> (
+        swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)
+    )? {
         guard isEnabled, frontEnabled, routedOverride ?? routedEnabled, x.ndim >= 2,
             flatIndices.ndim == 2, flatIndices.dtype == .uint32
         else { return nil }

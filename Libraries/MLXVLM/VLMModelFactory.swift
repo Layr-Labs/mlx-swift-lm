@@ -559,7 +559,8 @@ public final class VLMModelFactory: GenericModelFactory {
                 prismImageProfile: prismImageProfile)
 
             let baseProcessor = try await processorRegistry.createModel(
-                configuration: baseConfig.modelType == "qwen4_exp" || baseConfig.modelType == "qwen4_moe"
+                configuration: baseConfig.modelType == "qwen4_exp"
+                    || baseConfig.modelType == "qwen4_moe"
                     ? Qwen4ExpProcessorFiles.combined(
                         directory: modelDirectory, fallbackImage: processorConfiguration.data)
                     : processorConfiguration.data,

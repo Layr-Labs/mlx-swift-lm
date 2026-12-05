@@ -42,7 +42,7 @@ enum Qwen4ExpLayerSubmission {
     ) -> Plan? {
         let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
         guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
-            (1...6).contains(sequenceWidth), !hasEmbeddings, !hasPositions, !caches.isEmpty
+            (1 ... 6).contains(sequenceWidth), !hasEmbeddings, !hasPositions, !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
         guard native.count == caches.count,
@@ -94,15 +94,20 @@ enum Qwen4ExpLayerSubmission {
 public enum Qwen4ExpLayerSubmissionInvocation {
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
-    private static let diagnoseFirst = Qwen4ExpEnvironment.snapshot[
-        "DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS"] == "1"
+    private static let diagnoseFirst =
+        Qwen4ExpEnvironment.snapshot[
+            "DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS"] == "1"
     nonisolated(unsafe) private static var calls = 0
     static func record(width: Int) {
-        let first = lock.withLock { calls += 1; return calls == 1 }
+        let first = lock.withLock {
+            calls += 1
+            return calls == 1
+        }
         if first && diagnoseFirst {
             // Numeric enqueue witness only. Completed output/state and request
             // semantics still require their independent qualification gates.
-            logger.info("qwen4_layer_async first_submitted_layer=1 width=\(width, privacy: .public)")
+            logger.info(
+                "qwen4_layer_async first_submitted_layer=1 width=\(width, privacy: .public)")
         }
     }
     public static func snapshot() -> Int { lock.withLock { calls } }

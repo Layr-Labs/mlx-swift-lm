@@ -87,8 +87,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     /// The language-model tokens one still image of `height` x `width` px
     /// renders between its vision delimiters under this processor's resize
     /// (`Qwen3VLMediaProcessor.imageGrid`): t x h x w / merge².
-    func imageVisualTokens(height: Int, width: Int, processing: UserInput.Processing? = nil) throws -> Int {
-        let grid = try mediaProcessor.imageGrid(height: height, width: width, processing: processing)
+    func imageVisualTokens(height: Int, width: Int, processing: UserInput.Processing? = nil) throws
+        -> Int
+    {
+        let grid = try mediaProcessor.imageGrid(
+            height: height, width: width, processing: processing)
         return grid.t * grid.h * grid.w / (config.mergeSize * config.mergeSize)
     }
 

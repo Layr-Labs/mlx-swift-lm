@@ -194,16 +194,22 @@ extension GatedDeltaFusedInputProjectionTests {
         let b = try XCTUnwrap(layer.inProjB as? QuantizedLinear)
         let a = try XCTUnwrap(layer.inProjA as? QuantizedLinear)
         func decisions() -> (noGrad: Bool, treeWalk: Bool) {
-            (layer.inputProjectionsFrozenByNoGrad(qkv, z, b, a),
-                layer.inputProjectionsFrozenByTreeWalk())
+            (
+                layer.inputProjectionsFrozenByNoGrad(qkv, z, b, a),
+                layer.inputProjectionsFrozenByTreeWalk()
+            )
         }
         // Inference states: the two checks agree.
         let agreeing: [(String, () -> Void, Bool)] = [
             ("freshly quantized", {}, true),
             ("frozen", { layer.freeze(recursive: true) }, true),
-            ("only A_log trainable", {
-                layer.freeze(recursive: true); try? layer.unfreeze(recursive: false, keys: ["A_log"])
-            }, true),
+            (
+                "only A_log trainable",
+                {
+                    layer.freeze(recursive: true)
+                    try? layer.unfreeze(recursive: false, keys: ["A_log"])
+                }, true
+            ),
         ]
         for (label, apply, expected) in agreeing {
             apply()

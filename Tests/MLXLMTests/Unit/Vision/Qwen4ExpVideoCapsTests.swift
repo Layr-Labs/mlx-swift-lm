@@ -25,8 +25,10 @@ extension UnitTests {
         }
 
         private static func summary(_ c: Qwen4ExpVideoConfiguration) -> [Double] {
-            [c.fps, Double(c.minFrames), Double(c.maxFrames), Double(c.size.shortestEdge),
-             Double(c.size.longestEdge)]
+            [
+                c.fps, Double(c.minFrames), Double(c.maxFrames), Double(c.size.shortestEdge),
+                Double(c.size.longestEdge),
+            ]
         }
 
         @Test

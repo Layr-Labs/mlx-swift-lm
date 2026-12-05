@@ -1031,7 +1031,8 @@ final class Qwen4ExpAttention: Module {
         // take the dense QMV (`Qwen4ExpQSAProjectionFold`, the same values).
         let projectionInput = Qwen4ExpStageRepeat.chained("qsa.pre", x) { input in
             let projected =
-                Qwen4ExpQSAProjectionFold.project(input, [qProj, kProj, vProj, indexer.indexQKProj])
+                Qwen4ExpQSAProjectionFold.project(
+                    input, [qProj, kProj, vProj, indexer.indexQKProj])
                 ?? [qwen4Linear(qProj, input), qwen4Linear(kProj, input)]
             let split = projected[0].reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
             return Qwen4ExpQSAQKKernel.apply(
@@ -1100,17 +1101,18 @@ final class Qwen4ExpAttention: Module {
                 rows = dense.rows
                 bankAttended = dense.bankAttended
             } else {
-            for row in 0 ..< B {
-                let slice = row ..< row + 1
-                rows.append(
-                    attendProjected(
-                        x[slice], queries: queries[slice], keys: keys[slice], values: values[slice],
-                        cache: scope.caches[row],
-                        positionIds: Qwen4ExpBatchedQSA.positions(
-                            positionIds, row: row, batch: B, length: L),
-                        indexProjection: indexProjection[slice], batchedRow: true,
-                        roped: prepared != nil))
-            }
+                for row in 0 ..< B {
+                    let slice = row ..< row + 1
+                    rows.append(
+                        attendProjected(
+                            x[slice], queries: queries[slice], keys: keys[slice],
+                            values: values[slice],
+                            cache: scope.caches[row],
+                            positionIds: Qwen4ExpBatchedQSA.positions(
+                                positionIds, row: row, batch: B, length: L),
+                            indexProjection: indexProjection[slice], batchedRow: true,
+                            roped: prepared != nil))
+                }
             }
             if bankAttended ? scope.finishAfterBankAttention(length: L) : scope.finish(length: L) {
                 Qwen4ExpBatchedQSAInvocation.record(batch: B)
@@ -1963,7 +1965,8 @@ final class Qwen4ExpDecoderLayer: Module {
         {
             let hcBranch = Qwen4ExpStageRepeat.chained("hc", attnBranch) {
                 self.mlpHyperConnection.injectThenProject(
-                    branch: $0, hyper: attnHyper, injection: attnInject).1
+                    branch: $0, hyper: attnHyper, injection: attnInject
+                ).1
             }
             (mlpHyper, mlpMixed, mlpInject) = P.stage3("attn_residual+mlp_hc") {
                 mlpHyperConnection.injectThenProject(
@@ -3023,7 +3026,6 @@ extension Qwen4ExpModel: CBv2MTPPolicyTopTwoProviding {
     }
 }
 
-
 /// Diagnostic only: `DARKBLOOM_QWEN4_STAGE_REPEAT=<stage>:<k>` runs every call
 /// of that decode stage k times. Stages: `moe`, `gdn`, `hc` (whole calls) and
 /// the launches inside them: `moe.router`, `moe.front`, `moe.tail`, `gdn.in`,
@@ -3054,7 +3056,8 @@ enum Qwen4ExpStageRepeat {
 
     /// `x` after `count - 1` chained extra calls of `body` (or `x` itself).
     /// Each extra output's first element (times zero) feeds the next input.
-    static func chained(_ stage: String, _ x: MLXArray, _ body: (MLXArray) -> MLXArray) -> MLXArray {
+    static func chained(_ stage: String, _ x: MLXArray, _ body: (MLXArray) -> MLXArray) -> MLXArray
+    {
         guard let spec, spec.stage == stage else { return x }
         var input = x
         for _ in 1 ..< spec.count {

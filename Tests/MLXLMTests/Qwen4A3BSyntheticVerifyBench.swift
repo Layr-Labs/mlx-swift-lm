@@ -90,7 +90,8 @@ final class Qwen4A3BSyntheticVerifyBench: XCTestCase {
         let configuration = try configuration(layers: layers, vocabulary: vocabulary)
         let target = Qwen4ExpTextModel(configuration)
         Self.halvedBF16(target)
-        quantize(model: target) { path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+        quantize(model: target) {
+            path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
             Self.quantization(path, module)
         }
         eval(target.model.embedTokens)
@@ -101,7 +102,8 @@ final class Qwen4A3BSyntheticVerifyBench: XCTestCase {
         // The assistant also holds the (already quantized) target; only its
         // own head (`mtp.*`) is initialized here.
         Self.halvedBF16(assistant, prefix: "mtp.")
-        quantize(model: assistant) { path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+        quantize(model: assistant) {
+            path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
             path.hasPrefix("mtp.") ? Self.quantization(path, module) : nil
         }
         eval(assistant)
@@ -166,7 +168,8 @@ final class Qwen4A3BSyntheticVerifyBench: XCTestCase {
             if let metrics {
                 line +=
                     " rounds=\(metrics.rounds) accepted=\(metrics.acceptedTokens)"
-                    + " cost=" + metrics.costInputs.map {
+                    + " cost="
+                    + metrics.costInputs.map {
                         String(format: "d%d:%.2f", $0.depth, Double($0.ewmaWallTimeNanos) / 1e6)
                     }.joined(separator: ",")
             }

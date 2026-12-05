@@ -74,7 +74,8 @@ extension KernelTests {
                     .asType(.bfloat16)
                 eval(injection)
                 #expect(mixer.foldsRows(hyper))
-                #expect(mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
+                #expect(
+                    mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
                 let before = Qwen4ExpHCFusedInvocation.snapshot()
                 let plain = mixer(hyper)
                 let injected = mixer.injectThenProject(
@@ -109,14 +110,17 @@ extension KernelTests {
                 .asType(.bfloat16)
             eval(injection)
             Support.withEnvironment([Qwen4ExpHCFused.envFlag: "0"]) {
-                #expect(!mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
+                #expect(
+                    !mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
                 let plain = mixer(hyper)
                 eval(plain.0, plain.2)
                 for row in 0 ..< rows {
                     let one = mixer(hyper[row ..< row + 1])
                     eval(one.0, one.2)
-                    #expect(Support.bitPatterns(plain.0[row ..< row + 1]) == Support.bitPatterns(one.0))
-                    #expect(Support.bitPatterns(plain.2[row ..< row + 1]) == Support.bitPatterns(one.2))
+                    #expect(
+                        Support.bitPatterns(plain.0[row ..< row + 1]) == Support.bitPatterns(one.0))
+                    #expect(
+                        Support.bitPatterns(plain.2[row ..< row + 1]) == Support.bitPatterns(one.2))
                 }
             }
             Memory.clearCache()
@@ -155,7 +159,8 @@ extension KernelTests {
                 let injection = (sigmoid(Support.input([rows, columns, 4], seed: seed + 2)) * 2)
                     .asType(.bfloat16)
                 eval(injection)
-                #expect(mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
+                #expect(
+                    mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
                 let plain = mixer(hyper)
                 let injected = mixer.injectThenProject(
                     branch: branch, hyper: hyper, injection: injection)
@@ -196,7 +201,8 @@ extension KernelTests {
                     weight: packed.weight, scales: packed.scales, biases: packed.biases,
                     groupSize: group, bits: bits)
                 for (rows, columns) in [(2, 1), (8, 1), (8, 5), (6, 6)] {
-                    let x = Support.input([rows, columns, inputs], seed: UInt64(9810 + rows + columns))
+                    let x = Support.input(
+                        [rows, columns, inputs], seed: UInt64(9810 + rows + columns))
                     let before = Qwen4ExpAffineQMVInvocation.snapshot().native
                     let y = Qwen4ExpAffineQMM.apply(linear, x)
                     eval(y)
@@ -206,7 +212,8 @@ extension KernelTests {
                         eval(one)
                         #expect(
                             Support.bitPatterns(y[row ..< row + 1]) == Support.bitPatterns(one),
-                            "N=\(outputs) K=\(inputs) bits=\(bits) g=\(group) B=\(rows) T=\(columns) row=\(row)")
+                            "N=\(outputs) K=\(inputs) bits=\(bits) g=\(group) B=\(rows) T=\(columns) row=\(row)"
+                        )
                     }
                 }
             }
@@ -242,11 +249,15 @@ extension KernelTests {
         @Test func routerRowsAsOneGatheredGEMVKeepTheirOneVectorBits() throws {
             for (hidden, experts) in [(2048, 256), (2560, 512)] {
                 let gate = Linear(hidden, experts, bias: false)
-                let w = (MLXRandom.normal([experts, hidden], key: MLXRandom.key(UInt64(9850 + experts)))
+                let w =
+                    (MLXRandom.normal(
+                        [experts, hidden], key: MLXRandom.key(UInt64(9850 + experts)))
                     * 0.02).asType(.bfloat16)
                 gate.update(parameters: ModuleParameters.unflattened([("weight", w)]))
                 eval(gate)
-                for (rows, columns) in [(1, 2), (1, 6), (2, 1), (5, 1), (8, 1), (2, 6), (3, 5), (8, 5), (8, 6)] {
+                for (rows, columns) in [
+                    (1, 2), (1, 6), (2, 1), (5, 1), (8, 1), (2, 6), (3, 5), (8, 5), (8, 6),
+                ] {
                     let x = Support.input(
                         [rows, columns, hidden], seed: UInt64(9860 + rows * 10 + columns))
                     let projected = try #require(qwen4RowExactRouterProjection(gate, x))
@@ -265,7 +276,9 @@ extension KernelTests {
                     }
                 }
                 Support.withEnvironment([Qwen4ExpRouterWide.flag: "0"]) {
-                    #expect(qwen4RowExactRouterProjection(gate, Support.input([2, 1, hidden], seed: 9870)) == nil)
+                    #expect(
+                        qwen4RowExactRouterProjection(
+                            gate, Support.input([2, 1, hidden], seed: 9870)) == nil)
                 }
             }
             Memory.clearCache()
@@ -284,9 +297,10 @@ extension KernelTests {
             let attention = Qwen4ExpAttention(config)
             let normWeight = (MLXRandom.normal([128], key: MLXRandom.key(9890)) * 0.1)
                 .asType(.bfloat16)
-            attention.update(parameters: ModuleParameters.unflattened([
-                ("indexer.q_layernorm.weight", normWeight)
-            ]))
+            attention.update(
+                parameters: ModuleParameters.unflattened([
+                    ("indexer.q_layernorm.weight", normWeight)
+                ]))
             eval(attention)
             let bits = Support.bitPatterns
             for (offsets, columns) in [

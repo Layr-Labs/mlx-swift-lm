@@ -14,12 +14,24 @@ final class Qwen4ExpReservedTokenMaskTests: XCTestCase {
 
     func testAppliesOnlyToQwen4MoEWithThePublishedVocabulary() {
         let v = Qwen4ExpReservedTokenMask.vocabularySize
-        XCTAssertTrue(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_moe", vocabularySize: v, enabled: true))
-        XCTAssertTrue(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_moe_text", vocabularySize: v, enabled: true))
-        XCTAssertFalse(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_exp", vocabularySize: v, enabled: true))
-        XCTAssertFalse(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_exp_text", vocabularySize: v, enabled: true))
-        XCTAssertFalse(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_moe_text", vocabularySize: 4096, enabled: true))
-        XCTAssertFalse(Qwen4ExpReservedTokenMask.applies(modelType: "qwen4_moe_text", vocabularySize: v, enabled: false))
+        XCTAssertTrue(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_moe", vocabularySize: v, enabled: true))
+        XCTAssertTrue(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_moe_text", vocabularySize: v, enabled: true))
+        XCTAssertFalse(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_exp", vocabularySize: v, enabled: true))
+        XCTAssertFalse(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_exp_text", vocabularySize: v, enabled: true))
+        XCTAssertFalse(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_moe_text", vocabularySize: 4096, enabled: true))
+        XCTAssertFalse(
+            Qwen4ExpReservedTokenMask.applies(
+                modelType: "qwen4_moe_text", vocabularySize: v, enabled: false))
         XCTAssertEqual(Qwen4ExpReservedTokenMask.reservedIDs.count, 243)
         XCTAssertEqual(Qwen4ExpReservedTokenMask.reservedIDs.upperBound, v - 1)
     }
@@ -53,10 +65,14 @@ final class Qwen4ExpReservedTokenMaskTests: XCTestCase {
             let lowest = try! XCTUnwrap(Qwen4ExpReservedTokenMask.lowestFinite(dtype))
             XCTAssertTrue((reserved .== lowest).all().item(Bool.self))
             // CBv2 fails a step on any non-finite model logit (CBv2NonFiniteLogits): the mask must stay finite.
-            XCTAssertFalse(isNaN(sum(masked - masked, axes: [1])).any().item(Bool.self), "masked logits must stay finite")
+            XCTAssertFalse(
+                isNaN(sum(masked - masked, axes: [1])).any().item(Bool.self),
+                "masked logits must stay finite")
             let winners = argMax(masked, axis: -1).asArray(Int32.self).map(Int.init)
             XCTAssertFalse(winners.contains { Qwen4ExpReservedTokenMask.reservedIDs.contains($0) })
-            XCTAssertEqual(winners[0], argMax(logits[0], axis: -1).item(Int.self), "row 0 had no reserved maximum")
+            XCTAssertEqual(
+                winners[0], argMax(logits[0], axis: -1).item(Int.self),
+                "row 0 had no reserved maximum")
             // Probabilities over the kept IDs still sum to 1.
             let sum = softmax(masked.asType(.float32), axis: -1).sum(axis: -1)
             XCTAssertTrue(allClose(sum, MLXArray.ones([3]), atol: 1e-4).item(Bool.self))

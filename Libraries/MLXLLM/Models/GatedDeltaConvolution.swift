@@ -67,8 +67,10 @@ enum GatedDeltaConvolution {
         let kept = taps - 1
         let outputs = kernel(
             [state, inputs, weight],
-            template: [("T", inputs.dtype), ("KS", taps), ("C", channels), ("S", steps),
-                ("PRECISE", preciseSigmoid)],
+            template: [
+                ("T", inputs.dtype), ("KS", taps), ("C", channels), ("S", steps),
+                ("PRECISE", preciseSigmoid),
+            ],
             grid: (channels, kept + steps, batch), threadGroup: (min(256, channels), 1, 1),
             outputShapes: [[batch, kept + steps, channels], [batch, steps, channels]],
             outputDTypes: [inputs.dtype, inputs.dtype])

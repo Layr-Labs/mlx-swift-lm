@@ -130,14 +130,15 @@ extension CBv2Qwen4IndexerRow {
             qwen4PooledIndexBlocks = 0
             return
         }
-        guard CBv2Qwen4IndexerFrontier.covers(
+        guard
+            CBv2Qwen4IndexerFrontier.covers(
                 tokenCount, count: qwen4IndexTokenCount,
                 keys: qwen4IndexKeys, positions: qwen4IndexPositionIds),
             let keys = qwen4IndexKeys,
             keys.ndim == 3,
             keys.dim(1) >= tokenCount,
             let positions = qwen4IndexPositionIds,
-            (positions.ndim == 2 || positions.ndim == 3),
+            positions.ndim == 2 || positions.ndim == 3,
             positions.dim(-1) >= tokenCount
         else {
             throw CBv2Qwen4IndexerSnapshotError.incomplete(
@@ -191,7 +192,7 @@ extension CBv2Qwen4IndexerRow {
             storedKeys.ndim == 3,
             storedKeys.dim(1) >= tokens,
             let storedPositions = qwen4IndexPositionIds,
-            (storedPositions.ndim == 2 || storedPositions.ndim == 3),
+            storedPositions.ndim == 2 || storedPositions.ndim == 3,
             storedPositions.dim(-1) >= tokens
         else {
             throw CBv2Qwen4IndexerSnapshotError.incomplete(
@@ -249,7 +250,7 @@ extension CBv2Qwen4IndexerRow {
             snapshot.tokenCount > 0,
             snapshot.indexKeys.ndim == 3,
             snapshot.indexKeys.dim(1) == snapshot.tokenCount,
-            (snapshot.positionIds.ndim == 2 || snapshot.positionIds.ndim == 3),
+            snapshot.positionIds.ndim == 2 || snapshot.positionIds.ndim == 3,
             snapshot.positionIds.dim(-1) == snapshot.tokenCount,
             snapshot.pooledIndexBlocks >= 0,
             snapshot.pooledIndexBlocks <= snapshot.tokenCount

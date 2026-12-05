@@ -73,8 +73,10 @@ enum Qwen4ExpRMSNormKernel {
         guard rows >= 1, rows <= maxRows else { return nil }
         let outputs = kernel(
             [x, weight, MLXArray([eps])],
-            template: [("T", x.dtype), ("D", dimensions),
-                ("TG", reduceThreads(rowSize: dimensions)), ("G", width / dimensions)],
+            template: [
+                ("T", x.dtype), ("D", dimensions),
+                ("TG", reduceThreads(rowSize: dimensions)), ("G", width / dimensions),
+            ],
             grid: (32, 1, rows), threadGroup: (32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
         return outputs[0]
@@ -193,8 +195,10 @@ enum Qwen4ExpIndexQueryKernel {
         else { return nil }
         let outputs = kernel(
             [projected, weight, MLXArray([eps]), positions, invFreq],
-            template: [("T", projected.dtype), ("D", dimensions), ("H", heads),
-                ("L", length), ("ROT", rotaryDim)],
+            template: [
+                ("T", projected.dtype), ("D", dimensions), ("H", heads),
+                ("L", length), ("ROT", rotaryDim),
+            ],
             grid: (32, 1, batch * length * heads), threadGroup: (32, 1, 1),
             outputShapes: [[batch, length, heads, dimensions]], outputDTypes: [projected.dtype])
         return outputs[0]
@@ -330,8 +334,10 @@ enum Qwen4ExpQSAQKKernel {
         else { return nil }
         let outputs = kernel(
             [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
-            template: [("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
-                ("L", length), ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2)],
+            template: [
+                ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
+                ("L", length), ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2),
+            ],
             grid: (32, 1, batch * length * (queryHeads + keyHeads)), threadGroup: (32, 1, 1),
             outputShapes: [
                 [batch, queryHeads, length, dimensions], [batch, keyHeads, length, dimensions],

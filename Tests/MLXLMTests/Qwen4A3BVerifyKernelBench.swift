@@ -80,7 +80,8 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
             ] {
                 var values: [(Int, Double)] = []
                 for tokens in 1 ... 7 {
-                    let x = Support.input([1, tokens, shape.inputs], seed: UInt64(7100 + tokens))
+                    let x =
+                        Support.input([1, tokens, shape.inputs], seed: UInt64(7100 + tokens))
                         * 0.01
                     values.append(
                         (
@@ -145,8 +146,10 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
             ]))
         mixer.update(
             parameters: ModuleParameters.unflattened([
-                ("hc_norm.weight",
-                 (MLXRandom.normal([width], key: MLXRandom.key(7503)) * 0.1).asType(.bfloat16))
+                (
+                    "hc_norm.weight",
+                    (MLXRandom.normal([width], key: MLXRandom.key(7503)) * 0.1).asType(.bfloat16)
+                )
             ]))
         eval(mixer)
         for grouped in [false, true] {
@@ -154,7 +157,8 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
             for tokens in 1 ... 7 {
                 let hyper = Support.input([1, tokens, width], seed: UInt64(7510 + tokens)) * 0.1
                 let branch = Support.input([1, tokens, 2048], seed: UInt64(7520 + tokens)) * 0.1
-                let injection = (sigmoid(Support.input([1, tokens, 4], seed: UInt64(7530 + tokens))) * 2)
+                let injection =
+                    (sigmoid(Support.input([1, tokens, 4], seed: UInt64(7530 + tokens))) * 2)
                     .asType(.bfloat16)
                 eval(hyper, branch, injection)
                 let plan = try XCTUnwrap(mixer.fusedPlan(hyper))
@@ -213,7 +217,8 @@ final class Qwen4A3BVerifyKernelBench: XCTestCase {
         eval(block)
         var values: [(Int, Double)] = []
         for tokens in 1 ... 7 {
-            let x = (MLXRandom.normal([1, tokens, 2048], key: MLXRandom.key(UInt64(7400 + tokens)))
+            let x =
+                (MLXRandom.normal([1, tokens, 2048], key: MLXRandom.key(UInt64(7400 + tokens)))
                 * 0.1).asType(.bfloat16)
             eval(x)
             let full = chain(x) { input in input + block(input) * 0.001 }

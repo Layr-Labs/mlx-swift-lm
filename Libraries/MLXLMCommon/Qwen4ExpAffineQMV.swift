@@ -160,22 +160,23 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// `DARKBLOOM_QWEN4_QMV_LOG_SHAPES=1`: print each distinct dispatch
     /// geometry once (diagnostic; off by default).
     #if DEBUG
-        public static let logShapes = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_LOG_SHAPES"] == "1"
+    public static let logShapes =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_LOG_SHAPES"] == "1"
     #else
-        public static let logShapes = false
+    public static let logShapes = false
     #endif
     #if DEBUG
-        nonisolated(unsafe) private static var loggedShapes: Set<String> = []
+    nonisolated(unsafe) private static var loggedShapes: Set<String> = []
     #endif
 
     public static func logShapeOnce(_ line: String) {
         #if DEBUG
-            lock.lock()
-            let inserted = loggedShapes.insert(line).inserted
-            lock.unlock()
-            if inserted {
-                FileHandle.standardError.write(("[qwen4-qmv-shape] " + line + "\n").data(using: .utf8)!)
-            }
+        lock.lock()
+        let inserted = loggedShapes.insert(line).inserted
+        lock.unlock()
+        if inserted {
+            FileHandle.standardError.write(("[qwen4-qmv-shape] " + line + "\n").data(using: .utf8)!)
+        }
         #endif
     }
 
@@ -198,9 +199,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // DIAGNOSTIC ONLY (non-exact): DARKBLOOM_QWEN4_QMV_FORCE_FAST=1 keeps
         // the two-pack layout on every shape to measure the non-fast cost.
         #if DEBUG
-            let force = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_FORCE_FAST"]
+        let force = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_FORCE_FAST"]
         #else
-            let force: String? = nil
+        let force: String? = nil
         #endif
         if force == "1" { return 2 }
         let fastAlignment = packFactor(bits) * 2 * 32
@@ -222,14 +223,15 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // (Flash-Next has N=1 shared_expert_gate and N=4 block_inject banks
         // that must take this exact path at verify width too).
         #if DEBUG
-            if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_ANY_N"] == "0",
-                outputDim % blockN != 0
-            {
-                return false
-            }
+        if Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_ANY_N"] == "0",
+            outputDim % blockN != 0
+        {
+            return false
+        }
         #endif
         guard inputDim % groupSize == 0 else { return false }
-        let vpt = packFactor(bits) * packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
+        let vpt =
+            packFactor(bits) * packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
         return inputDim % vpt == 0 && groupSize % vpt == 0
     }
 
@@ -262,9 +264,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
         let outputDim = weight.dim(0)
-        guard matchesDecodeGeometry(
-            tokens: tokens, inputDim: inputDim, outputDim: outputDim, bits: bits,
-            groupSize: groupSize)
+        guard
+            matchesDecodeGeometry(
+                tokens: tokens, inputDim: inputDim, outputDim: outputDim, bits: bits,
+                groupSize: groupSize)
         else { return nil }
         let packedK = inputDim * bits / 32
         let groups = inputDim / groupSize
@@ -292,21 +295,26 @@ public enum Qwen4ExpAffineQMV: Sendable {
             ("GS", groupSize),
             ("K_SIZE", inputDim),
             ("N_SIZE", outputDim),
-            ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
+            (
+                "PACKS_PER_THREAD",
+                Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
+            ),
         ]
         // Several requests' rows: the same per-vector code with the rows on
         // grid y and the output tiles on grid z, so the rows of one weight
         // tile run back to back and share its reads (rows on z stream the
         // whole matrix once per row).
-        let interleaved = multirow && Self.interleavesRows(environment: environment) && qmvRowsKernel != nil
+        let interleaved =
+            multirow && Self.interleavesRows(environment: environment) && qmvRowsKernel != nil
         let outputs: [MLXArray]
-        if (multiToken ?? Self.multiToken), !multirow, (2 ... maxMultiTokens).contains(rows),
+        if multiToken ?? Self.multiToken, !multirow, (2 ... maxMultiTokens).contains(rows),
             let multiKernel = qmvMultiTokenKernel
         {
             // Multi-token (`multiToken`): one simdgroup computes `ROWS`
             // output rows for every token of the window (up to `MAX_TOKENS`).
             let rowsPerSimdgroup = Self.multiTokenRowsPerSimdgroup(outputDim: outputDim)
-            let tiles = (outputDim + simdgroups * rowsPerSimdgroup - 1)
+            let tiles =
+                (outputDim + simdgroups * rowsPerSimdgroup - 1)
                 / (simdgroups * rowsPerSimdgroup)
             outputs = multiKernel(
                 [xCompute, weight, scales, biases, MLXArray(Int32(rows))],
@@ -318,7 +326,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 threadGroup: (simdWidth, simdgroups, 1),
                 outputShapes: [leading + [outputDim]],
                 outputDTypes: [compute])
-        } else if (tokenGrouped ?? Self.tokenGrouped),
+        } else if tokenGrouped ?? Self.tokenGrouped,
             !multirow || (multirowGrouped ?? Self.multirowGroupedEnabled),
             (2 ... maxGroupedTokens).contains(rows), let groupedKernel = qmvTokenGroupedKernel
         {
@@ -383,10 +391,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// whole 8-row tiles and staged values within 24 KB.
     static func splitsRows(inputDim: Int, outputDim: Int, bits: Int) -> Bool {
         guard kSplitOverride ?? kSplitEnabled, outputDim % blockN == 0 else { return false }
-        let block = packFactor(bits) * packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits) * simdWidth
+        let block =
+            packFactor(bits) * packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
+            * simdWidth
         guard inputDim % block == 0 else { return false }
         let blocks = inputDim / block
-        return blocks >= 16 && blocks % 4 == 0 && 2 * 4 * (blocks - blocks / 4) * 32 * 4 <= 24 * 1024
+        return blocks >= 16 && blocks % 4 == 0
+            && 2 * 4 * (blocks - blocks / 4) * 32 * 4 <= 24 * 1024
     }
 
     /// `DARKBLOOM_QWEN4_QMV_INTERLEAVE=0` keeps multirow calls on the row-major
@@ -412,7 +423,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
         x: MLXArray,
         gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
         up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)?,
+        gateLogit: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        )?,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (swiglu: MLXArray, gateLogit: MLXArray?)? {
         lock.lock()
@@ -460,21 +473,27 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let nTiles = (outputDim + blockN - 1) / blockN
         let logit = gateLogit ?? gate
         let outputs = kernel(
-            [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
-                logit.weight, logit.scales, logit.biases],
+            [
+                x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+                logit.weight, logit.scales, logit.biases,
+            ],
             template: [
                 ("T", compute),
                 ("BITS", gate.bits),
                 ("GS", gate.groupSize),
                 ("K_SIZE", inputDim),
                 ("N_SIZE", outputDim),
-                ("PACKS_PER_THREAD",
-                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: gate.bits)),
+                (
+                    "PACKS_PER_THREAD",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: gate.bits)
+                ),
                 ("BITS2", logitBits),
                 ("GS2", logitGroup),
                 ("N2_SIZE", max(1, logitN)),
-                ("PACKS_PER_THREAD2",
-                    packsPerThread(inputDim: inputDim, outputDim: max(1, logitN), bits: logitBits)),
+                (
+                    "PACKS_PER_THREAD2",
+                    packsPerThread(inputDim: inputDim, outputDim: max(1, logitN), bits: logitBits)
+                ),
                 ("N_TILES", nTiles),
             ],
             grid: (simdWidth, simdgroups * (nTiles + (logitN > 0 ? 1 : 0)), rows),
@@ -552,8 +571,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
             (tailParallelOverride ?? tailParallelEnabled) && outputDim % 4 == 0
             && moeTailParallelKernel != nil
         let outputs = (parallel ? moeTailParallelKernel! : kernel)(
-            [sharedX, shared.weight, shared.scales, shared.biases,
-                routedX, indices, routed.weight, routed.scales, routed.biases, scores, gate],
+            [
+                sharedX, shared.weight, shared.scales, shared.biases,
+                routedX, indices, routed.weight, routed.scales, routed.biases, scores, gate,
+            ],
             template: [
                 ("T", compute),
                 ("K_SIZE", inputDim),
@@ -561,12 +582,16 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("TOPK", topK),
                 ("BITS_S", shared.bits),
                 ("GS_S", shared.groupSize),
-                ("PPT_S",
-                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: shared.bits)),
+                (
+                    "PPT_S",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: shared.bits)
+                ),
                 ("BITS_R", routed.bits),
                 ("GS_R", routed.groupSize),
-                ("PPT_R",
-                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)),
+                (
+                    "PPT_R",
+                    packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)
+                ),
             ],
             grid: parallel
                 ? (simdWidth, (topK + 1) * (outputDim / 4), rows)
@@ -600,7 +625,9 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// projection would not take `tryMatmul`'s QMV.
     public static func tryMulti(
         x: MLXArray,
-        projections: [(weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)],
+        projections: [(
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        )],
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> [MLXArray]? {
         lock.lock()
@@ -649,8 +676,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("T", MLX.DType.bfloat16),
                 ("BITS", first.bits),
                 ("GS", first.groupSize),
-                ("PACKS_PER_THREAD",
-                    packsPerThread(inputDim: inputDim, outputDim: sizes[0], bits: first.bits)),
+                (
+                    "PACKS_PER_THREAD",
+                    packsPerThread(inputDim: inputDim, outputDim: sizes[0], bits: first.bits)
+                ),
                 ("K_SIZE", inputDim),
                 ("N0", paddedSizes[0]), ("N1", paddedSizes[1]),
                 ("N2", paddedSizes[2]), ("N3", paddedSizes[3]),
@@ -678,15 +707,20 @@ public enum Qwen4ExpAffineQMV: Sendable {
         x: MLXArray,
         gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
         up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        routedGateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
+        routedGateUp: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
         indices: MLXArray,
         topK: Int,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray)? {
-        guard let front = moeFront(
-            x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
-            indices: indices, routerLogits: nil, topK: topK, environment: environment)
+        guard
+            let front = moeFront(
+                x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
+                indices: indices, routerLogits: nil, topK: topK, environment: environment)
         else { return nil }
         return (front.swiglu, front.gateLogit, front.routed)
     }
@@ -699,19 +733,25 @@ public enum Qwen4ExpAffineQMV: Sendable {
         x: MLXArray,
         gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
         up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        routedGateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
+        routedGateUp: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
         routerLogits: MLXArray,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
-    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray, scores: MLXArray)? {
+    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray, scores: MLXArray)?
+    {
         guard routerLogits.dtype == .bfloat16, routerLogits.dim(-1) == 256,
             routedGateUp.weight.ndim == 3, routedGateUp.weight.dim(0) == 256
         else { return nil }
         let rows = routerLogits.size / 256
-        guard let front = moeFront(
-            x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
-            indices: MLXArray.zeros([rows, 8], dtype: .uint32), routerLogits: routerLogits,
-            topK: 8, environment: environment),
+        guard
+            let front = moeFront(
+                x: x, gate: gate, up: up, gateLogit: gateLogit, routedGateUp: routedGateUp,
+                indices: MLXArray.zeros([rows, 8], dtype: .uint32), routerLogits: routerLogits,
+                topK: 8, environment: environment),
             let ids = front.ids, let scores = front.scores
         else { return nil }
         return (front.swiglu, front.gateLogit, front.routed, ids, scores)
@@ -721,13 +761,19 @@ public enum Qwen4ExpAffineQMV: Sendable {
         x: MLXArray,
         gate: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
         up: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        gateLogit: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
-        routedGateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        gateLogit: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
+        routedGateUp: (
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        ),
         indices: MLXArray,
         routerLogits: MLXArray?,
         topK: Int,
         environment: [String: String]
-    ) -> (swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray?, scores: MLXArray?)? {
+    ) -> (
+        swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray, ids: MLXArray?, scores: MLXArray?
+    )? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
         lock.unlock()
@@ -738,9 +784,11 @@ public enum Qwen4ExpAffineQMV: Sendable {
         guard x.dtype == compute, x.ndim >= 2,
             gate.weight.shape == up.weight.shape, gate.bits == up.bits,
             gate.groupSize == up.groupSize,
-            [gate.scales, gate.biases, up.scales, up.biases, gateLogit.scales,
-                gateLogit.biases, routedGateUp.scales, routedGateUp.biases]
-                .allSatisfy({ $0.dtype == compute }),
+            [
+                gate.scales, gate.biases, up.scales, up.biases, gateLogit.scales,
+                gateLogit.biases, routedGateUp.scales, routedGateUp.biases,
+            ]
+            .allSatisfy({ $0.dtype == compute }),
             [gate.weight, up.weight, gateLogit.weight, routedGateUp.weight]
                 .allSatisfy({ $0.dtype == .uint32 }),
             gate.weight.ndim == 2, gateLogit.weight.ndim == 2, routedGateUp.weight.ndim == 3,
@@ -785,23 +833,29 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let sharedTiles = (sharedN + tileRows - 1) / tileRows
         let routedTiles = intermediate / tileRows
         let outputs = kernel(
-            [x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+            [
+                x, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
                 gateLogit.weight, gateLogit.scales, gateLogit.biases,
                 routedGateUp.weight, routedGateUp.scales, routedGateUp.biases,
-                routerLogits ?? indices],
+                routerLogits ?? indices,
+            ],
             template: [
                 ("T", compute),
                 ("BITS", gate.bits),
                 ("GS", gate.groupSize),
                 ("K_SIZE", inputDim),
                 ("N_SIZE", sharedN),
-                ("PACKS_PER_THREAD",
-                    packsPerThread(inputDim: inputDim, outputDim: sharedN, bits: gate.bits)),
+                (
+                    "PACKS_PER_THREAD",
+                    packsPerThread(inputDim: inputDim, outputDim: sharedN, bits: gate.bits)
+                ),
                 ("BITS2", gateLogit.bits),
                 ("GS2", gateLogit.groupSize),
                 ("N2_SIZE", logitN),
-                ("PACKS_PER_THREAD2",
-                    packsPerThread(inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)),
+                (
+                    "PACKS_PER_THREAD2",
+                    packsPerThread(inputDim: inputDim, outputDim: logitN, bits: gateLogit.bits)
+                ),
                 ("N_TILES", sharedTiles),
                 ("SPLIT", split),
                 ("BITS_R", rBits),
@@ -851,10 +905,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let outputDim = weight.dim(1)
         let experts = weight.dim(0)
         let assignments = xCompute.size / inputDim
-        guard assignments >= 1, assignments <= (maximumAssignments ?? maxAssignments) else { return nil }
-        guard matchesDecodeGeometry(
-            tokens: 1, inputDim: inputDim, outputDim: outputDim, bits: bits,
-            groupSize: groupSize)
+        guard assignments >= 1, assignments <= (maximumAssignments ?? maxAssignments) else {
+            return nil
+        }
+        guard
+            matchesDecodeGeometry(
+                tokens: 1, inputDim: inputDim, outputDim: outputDim, bits: bits,
+                groupSize: groupSize)
         else { return nil }
         let packedK = inputDim * bits / 32
         let groups = inputDim / groupSize
@@ -878,7 +935,10 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("GS", groupSize),
                 ("K_SIZE", inputDim),
                 ("N_SIZE", outputDim),
-                ("PACKS_PER_THREAD", Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)),
+                (
+                    "PACKS_PER_THREAD",
+                    Self.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
+                ),
             ],
             grid: (simdWidth, simdgroups * nTiles, assignments),
             threadGroup: (simdWidth, simdgroups, 1),
@@ -1021,9 +1081,11 @@ let qwen4AffineQMVTokenGroupedSource: String = {
         qwen4AffineQMVSource.components(separatedBy: tokenMajor).count == 2
             && qwen4AffineQMVSource.components(separatedBy: simdgroup).count == 2,
         "Qwen4 QMV source must read its token and simdgroup indices exactly once")
-    return qwen4AffineQMVSource
+    return
+        qwen4AffineQMVSource
         .replacingOccurrences(
-            of: tokenMajor, with: "uint b_idx = simdgroup_index_in_threadgroup / 2;")
+            of: tokenMajor, with: "uint b_idx = simdgroup_index_in_threadgroup / 2;"
+        )
         .replacingOccurrences(of: simdgroup, with: "uint sg = simdgroup_index_in_threadgroup % 2;")
 }()
 
@@ -1258,10 +1320,12 @@ private let qmvRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_affine_qmv_rows",
     inputNames: ["x", "w", "scales", "biases"],
     outputNames: ["y"],
-    source: qwen4AffineQMVSource
+    source:
+        qwen4AffineQMVSource
         .replacingOccurrences(
             of: "uint n_tile = threadgroup_position_in_grid.y;",
-            with: "uint n_tile = threadgroup_position_in_grid.z;")
+            with: "uint n_tile = threadgroup_position_in_grid.z;"
+        )
         .replacingOccurrences(
             of: "uint b_idx = threadgroup_position_in_grid.z;",
             with: "uint b_idx = threadgroup_position_in_grid.y;"),
@@ -1343,137 +1407,139 @@ private let qwen4StockQMVHeader = """
     """
 
 private let qwen4MoEFrontSourceTemplate = """
-        // SPLIT: one 4-row quad a threadgroup, SIMD group 0 its gate rows and
-        // SIMD group 1 its up rows (the up values meet the gate's in
-        // threadgroup memory); else two quads a threadgroup, each SIMD group
-        // both projections of its quad.
-        constexpr int BN = SPLIT ? 4 : 8;
-        threadgroup T split_up[4];
-        uint n_tile = threadgroup_position_in_grid.y;
-        uint b_idx = threadgroup_position_in_grid.z;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        const device T* x_row = x + int(b_idx) * K_SIZE;
-        if (int(n_tile) < N_TILES) {
-          int out_row = int(n_tile) * BN + (SPLIT ? 0 : int(sg) * 4);
-          if (out_row >= N_SIZE) {
-            return;
-          }
-          float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          if (!SPLIT || sg == 0) {
-            qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
-                x_row, w_g, s_g, b_g, out_row, lane, gate);
-          }
-          if (!SPLIT || sg == 1) {
-            qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
-                x_row, w_u, s_u, b_u, out_row, lane, up);
-          }
-          if (SPLIT) {
-            if (sg == 1) {
-              for (int row = 0; row < 4; ++row) {
-                T u = T(simd_sum(up[row]));
-                if (lane == 0) {
-                  split_up[row] = u;
-                }
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 1) {
-              return;
-            }
-          }
+    // SPLIT: one 4-row quad a threadgroup, SIMD group 0 its gate rows and
+    // SIMD group 1 its up rows (the up values meet the gate's in
+    // threadgroup memory); else two quads a threadgroup, each SIMD group
+    // both projections of its quad.
+    constexpr int BN = SPLIT ? 4 : 8;
+    threadgroup T split_up[4];
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    const device T* x_row = x + int(b_idx) * K_SIZE;
+    if (int(n_tile) < N_TILES) {
+      int out_row = int(n_tile) * BN + (SPLIT ? 0 : int(sg) * 4);
+      if (out_row >= N_SIZE) {
+        return;
+      }
+      float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (!SPLIT || sg == 0) {
+        qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+            x_row, w_g, s_g, b_g, out_row, lane, gate);
+      }
+      if (!SPLIT || sg == 1) {
+        qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N_SIZE>(
+            x_row, w_u, s_u, b_u, out_row, lane, up);
+      }
+      if (SPLIT) {
+        if (sg == 1) {
           for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            T g = T(simd_sum(gate[row]));
-            T u;
-            if (SPLIT) {
-              u = split_up[row];
-            } else {
-              u = T(simd_sum(up[row]));
-            }
-            if (lane == 0 && n < N_SIZE) {
-              const T s = Qwen4SharedSigmoid()(g);
-              const T a = g * s;
-              y[int(b_idx) * N_SIZE + n] = a * u;
-            }
-          }
-        } else if (int(n_tile) == N_TILES) {
-          int out_row = int(sg) * 4;
-          if (out_row >= N2_SIZE) {
-            return;
-          }
-          float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          qwen4_qmv_rows<T, BITS2, GS2, PACKS_PER_THREAD2, K_SIZE, N2_SIZE>(
-              x_row, w_l, s_l, b_l, out_row, lane, logit);
-          for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            float r = simd_sum(logit[row]);
-            if (lane == 0 && n < N2_SIZE) {
-              yl[int(b_idx) * N2_SIZE + n] = T(r);
-            }
-          }
-        } else {
-          const int t = int(n_tile) - N_TILES - 1;
-          const int k = t / R_TILES;
-          const int out_row = (t % R_TILES) * BN + (SPLIT ? 0 : int(sg) * 4);
-          const int slot = int(b_idx) * TOPK + k;
-        /*EXPERT*/
-          constexpr int PF_R = qmv_pack_factor<BITS_R>();
-          constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
-          const size_t row_w = size_t(K_SIZE * BP_R / PF_R);
-          const size_t row_g = size_t(K_SIZE / GS_R);
-          const size_t expert_rows = size_t(2 * I_SIZE);
-          const device uint32_t* we = (const device uint32_t*)(
-              (const device uint8_t*)w_r + size_t(expert) * expert_rows * row_w);
-          const device T* se = s_r + size_t(expert) * expert_rows * row_g;
-          const device T* be = b_r + size_t(expert) * expert_rows * row_g;
-          float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          if (!SPLIT || sg == 0) {
-            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                x_row, we, se, be, out_row, lane, gate);
-          }
-          if (!SPLIT || sg == 1) {
-            stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
-                x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
-                se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
-          }
-          if (SPLIT) {
-            if (sg == 1) {
-              for (int row = 0; row < 4; ++row) {
-                T u = T(simd_sum(up[row]));
-                if (lane == 0) {
-                  split_up[row] = u;
-                }
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 1) {
-              return;
-            }
-          }
-          for (int row = 0; row < 4; ++row) {
-            T g = T(simd_sum(gate[row]));
-            T u;
-            if (SPLIT) {
-              u = split_up[row];
-            } else {
-              u = T(simd_sum(up[row]));
-            }
+            T u = T(simd_sum(up[row]));
             if (lane == 0) {
-              const T s = Qwen4SharedSigmoid()(g);
-              const T a = g * s;
-              yr[size_t(slot) * I_SIZE + out_row + row] = a * u;
+              split_up[row] = u;
             }
           }
         }
-        """
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 1) {
+          return;
+        }
+      }
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        T g = T(simd_sum(gate[row]));
+        T u;
+        if (SPLIT) {
+          u = split_up[row];
+        } else {
+          u = T(simd_sum(up[row]));
+        }
+        if (lane == 0 && n < N_SIZE) {
+          const T s = Qwen4SharedSigmoid()(g);
+          const T a = g * s;
+          y[int(b_idx) * N_SIZE + n] = a * u;
+        }
+      }
+    } else if (int(n_tile) == N_TILES) {
+      int out_row = int(sg) * 4;
+      if (out_row >= N2_SIZE) {
+        return;
+      }
+      float logit[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS2, GS2, PACKS_PER_THREAD2, K_SIZE, N2_SIZE>(
+          x_row, w_l, s_l, b_l, out_row, lane, logit);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(logit[row]);
+        if (lane == 0 && n < N2_SIZE) {
+          yl[int(b_idx) * N2_SIZE + n] = T(r);
+        }
+      }
+    } else {
+      const int t = int(n_tile) - N_TILES - 1;
+      const int k = t / R_TILES;
+      const int out_row = (t % R_TILES) * BN + (SPLIT ? 0 : int(sg) * 4);
+      const int slot = int(b_idx) * TOPK + k;
+    /*EXPERT*/
+      constexpr int PF_R = qmv_pack_factor<BITS_R>();
+      constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
+      const size_t row_w = size_t(K_SIZE * BP_R / PF_R);
+      const size_t row_g = size_t(K_SIZE / GS_R);
+      const size_t expert_rows = size_t(2 * I_SIZE);
+      const device uint32_t* we = (const device uint32_t*)(
+          (const device uint8_t*)w_r + size_t(expert) * expert_rows * row_w);
+      const device T* se = s_r + size_t(expert) * expert_rows * row_g;
+      const device T* be = b_r + size_t(expert) * expert_rows * row_g;
+      float gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (!SPLIT || sg == 0) {
+        stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+            x_row, we, se, be, out_row, lane, gate);
+      }
+      if (!SPLIT || sg == 1) {
+        stock_qmv_fast_rows<T, BITS_R, GS_R, K_SIZE, I_SIZE>(
+            x_row, (const device uint32_t*)((const device uint8_t*)we + size_t(I_SIZE) * row_w),
+            se + size_t(I_SIZE) * row_g, be + size_t(I_SIZE) * row_g, out_row, lane, up);
+      }
+      if (SPLIT) {
+        if (sg == 1) {
+          for (int row = 0; row < 4; ++row) {
+            T u = T(simd_sum(up[row]));
+            if (lane == 0) {
+              split_up[row] = u;
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 1) {
+          return;
+        }
+      }
+      for (int row = 0; row < 4; ++row) {
+        T g = T(simd_sum(gate[row]));
+        T u;
+        if (SPLIT) {
+          u = split_up[row];
+        } else {
+          u = T(simd_sum(up[row]));
+        }
+        if (lane == 0) {
+          const T s = Qwen4SharedSigmoid()(g);
+          const T a = g * s;
+          yr[size_t(slot) * I_SIZE + out_row + row] = a * u;
+        }
+      }
+    }
+    """
 
 private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_front",
-    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-        "w_r", "s_r", "b_r", "idx"],
+    inputNames: [
+        "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "idx",
+    ],
     outputNames: ["y", "yl", "yr"],
     source: qwen4MoEFrontSourceTemplate.replacingOccurrences(
         of: "/*EXPERT*/", with: "          const uint expert = idx[slot];"),
@@ -1486,100 +1552,103 @@ private let moeFrontKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
 // of the front launch for its token row. The first routed threadgroup of a
 // row also writes the row's ids and scores for the tail launch.
 private let qwen4FrontRouteSource = """
-          // MLX's block_softmax_precise of the 256-wide row runs on 64
-          // threads (two SIMD groups, four values a thread). Each SIMD group
-          // here plays both: lane l holds thread l's values (v0) and thread
-          // 32 + l's (v1), so every simd_max / simd_sum sees MLX's values in
-          // its lane order, and the two partials meet in lanes 0 and 1 as in
-          // MLX's threadgroup step. No barrier, no threadgroup memory.
-          uint route_ids[8];
-          bfloat route_scores[8];
-          {
-            float v0[4];
-            float v1[4];
-            const device T* in = logits + size_t(b_idx) * 256;
-            for (int i = 0; i < 4; i++) {
-              v0[i] = float(in[int(lane) * 4 + i]);
-              v1[i] = float(in[(32 + int(lane)) * 4 + i]);
-            }
-            float m0 = -metal::numeric_limits<float>::max();
-            float m1 = -metal::numeric_limits<float>::max();
-            for (int i = 0; i < 4; i++) {
-              m0 = (m0 < v0[i]) ? v0[i] : m0;
-              m1 = (m1 < v1[i]) ? v1[i] : m1;
-            }
-            m0 = simd_max(m0);
-            m1 = simd_max(m1);
-            const float maxval = simd_max(
-                lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
-            float n0 = 0;
-            float n1 = 0;
-            for (int i = 0; i < 4; i++) {
-              float e0 = metal::fast::exp(v0[i] - maxval);
-              v0[i] = e0;
-              n0 += e0;
-              float e1 = metal::fast::exp(v1[i] - maxval);
-              v1[i] = e1;
-              n1 += e1;
-            }
-            n0 = simd_sum(n0);
-            n1 = simd_sum(n1);
-            const float normalizer = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
-            // Packed keys (see the fused router): probability bits with the
-            // expert index, plus one; one simd_max a rank.
-            uint keys[8];
-            for (int i = 0; i < 4; i++) {
-              const float p0 = float(bfloat(v0[i] * normalizer));
-              const float p1 = float(bfloat(v1[i] * normalizer));
-              keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
-              keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
-            }
-            float merged_probabilities[8];
-            int merged_indices[8];
-            for (int rank = 0; rank < 8; ++rank) {
-              uint best = 0u;
-              for (int j = 0; j < 8; ++j) {
-                best = keys[j] > best ? keys[j] : best;
+              // MLX's block_softmax_precise of the 256-wide row runs on 64
+              // threads (two SIMD groups, four values a thread). Each SIMD group
+              // here plays both: lane l holds thread l's values (v0) and thread
+              // 32 + l's (v1), so every simd_max / simd_sum sees MLX's values in
+              // its lane order, and the two partials meet in lanes 0 and 1 as in
+              // MLX's threadgroup step. No barrier, no threadgroup memory.
+              uint route_ids[8];
+              bfloat route_scores[8];
+              {
+                float v0[4];
+                float v1[4];
+                const device T* in = logits + size_t(b_idx) * 256;
+                for (int i = 0; i < 4; i++) {
+                  v0[i] = float(in[int(lane) * 4 + i]);
+                  v1[i] = float(in[(32 + int(lane)) * 4 + i]);
+                }
+                float m0 = -metal::numeric_limits<float>::max();
+                float m1 = -metal::numeric_limits<float>::max();
+                for (int i = 0; i < 4; i++) {
+                  m0 = (m0 < v0[i]) ? v0[i] : m0;
+                  m1 = (m1 < v1[i]) ? v1[i] : m1;
+                }
+                m0 = simd_max(m0);
+                m1 = simd_max(m1);
+                const float maxval = simd_max(
+                    lane == 0 ? m0 : (lane == 1 ? m1 : -metal::numeric_limits<float>::infinity()));
+                float n0 = 0;
+                float n1 = 0;
+                for (int i = 0; i < 4; i++) {
+                  float e0 = metal::fast::exp(v0[i] - maxval);
+                  v0[i] = e0;
+                  n0 += e0;
+                  float e1 = metal::fast::exp(v1[i] - maxval);
+                  v1[i] = e1;
+                  n1 += e1;
+                }
+                n0 = simd_sum(n0);
+                n1 = simd_sum(n1);
+                const float normalizer = 1 / simd_sum(lane == 0 ? n0 : (lane == 1 ? n1 : 0.0f));
+                // Packed keys (see the fused router): probability bits with the
+                // expert index, plus one; one simd_max a rank.
+                uint keys[8];
+                for (int i = 0; i < 4; i++) {
+                  const float p0 = float(bfloat(v0[i] * normalizer));
+                  const float p1 = float(bfloat(v1[i] * normalizer));
+                  keys[i] = (as_type<uint>(p0) | uint(int(lane) * 4 + i)) + 1u;
+                  keys[4 + i] = (as_type<uint>(p1) | uint((32 + int(lane)) * 4 + i)) + 1u;
+                }
+                float merged_probabilities[8];
+                int merged_indices[8];
+                for (int rank = 0; rank < 8; ++rank) {
+                  uint best = 0u;
+                  for (int j = 0; j < 8; ++j) {
+                    best = keys[j] > best ? keys[j] : best;
+                  }
+                  const uint winner = simd_max(best);
+                  const uint w = winner - 1u;
+                  merged_probabilities[rank] = as_type<float>(w & 0xFFFF0000u);
+                  merged_indices[rank] = int(w & 0xFFFFu);
+                  for (int j = 0; j < 8; ++j) {
+                    if (keys[j] == winner) { keys[j] = 0u; }
+                  }
+                }
+                bfloat rounded_denominator = bfloat(0.0f);
+                for (int output = 0; output < 8; ++output) {
+                  rounded_denominator = bfloat(
+                      float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
+                }
+                for (int output = 0; output < 8; ++output) {
+                  int source = 8 - 1 - output;
+                  route_ids[output] = uint(merged_indices[source]);
+                  route_scores[output] = bfloat(
+                      merged_probabilities[source] / float(rounded_denominator));
+                }
               }
-              const uint winner = simd_max(best);
-              const uint w = winner - 1u;
-              merged_probabilities[rank] = as_type<float>(w & 0xFFFF0000u);
-              merged_indices[rank] = int(w & 0xFFFFu);
-              for (int j = 0; j < 8; ++j) {
-                if (keys[j] == winner) { keys[j] = 0u; }
+              const uint expert = route_ids[k];
+              if (t == 0 && sg == 0 && lane < 8) {
+                for (int output = 0; output < 8; ++output) {
+                  if (int(lane) == output) {
+                    ids_out[int(b_idx) * 8 + output] = route_ids[output];
+                    scores_out[int(b_idx) * 8 + output] = route_scores[output];
+                  }
+                }
               }
-            }
-            bfloat rounded_denominator = bfloat(0.0f);
-            for (int output = 0; output < 8; ++output) {
-              rounded_denominator = bfloat(
-                  float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
-            }
-            for (int output = 0; output < 8; ++output) {
-              int source = 8 - 1 - output;
-              route_ids[output] = uint(merged_indices[source]);
-              route_scores[output] = bfloat(
-                  merged_probabilities[source] / float(rounded_denominator));
-            }
-          }
-          const uint expert = route_ids[k];
-          if (t == 0 && sg == 0 && lane < 8) {
-            for (int output = 0; output < 8; ++output) {
-              if (int(lane) == output) {
-                ids_out[int(b_idx) * 8 + output] = route_ids[output];
-                scores_out[int(b_idx) * 8 + output] = route_scores[output];
-              }
-            }
-          }
-"""
+    """
 
 private let moeFrontRoutedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_front_routed",
-    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-        "w_r", "s_r", "b_r", "logits"],
+    inputNames: [
+        "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "logits",
+    ],
     outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
     source: """
-        """ + qwen4MoEFrontSourceTemplate.replacingOccurrences(
-            of: "/*EXPERT*/", with: qwen4FrontRouteSource),
+        """
+            + qwen4MoEFrontSourceTemplate.replacingOccurrences(
+                of: "/*EXPERT*/", with: qwen4FrontRouteSource),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
 

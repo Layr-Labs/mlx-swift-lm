@@ -102,28 +102,28 @@ enum Qwen4ExpGDNL2QK {
         name: "qwen4_gdn_l2_qk_gates", inputNames: ["conv", "qs", "ga", "gb", "alog", "dtb"],
         outputNames: ["qn", "kn", "g", "beta"],
         source: """
-            const uint gz = threadgroup_position_in_grid.z;
-            const uint gS = conv_shape[1];
-            const uint gB = conv_shape[0];
-            if (gz >= gB * gS * 2) {
-              // Gates: one threadgroup per (b, s); lanes walk the value heads.
-              if (threadgroup_position_in_grid.y != 0) { return; }
-              const uint gbs = gz - gB * gS * 2;
-              const uint bb = gbs / gS;
-              const uint ss = gbs % gS;
-              for (uint h = thread_index_in_simdgroup; h < uint(HV); h += 32) {
-                const T av = ga[bb * ga_strides[0] + ss * ga_strides[1] + h * ga_strides[2]];
-                const T bv = gb[bb * gb_strides[0] + ss * gb_strides[1] + h * gb_strides[2]];
-                const T sum = av + dtb[h * dtb_strides[0]];
-                const T sp = Qwen4GatesLogAddExp()(sum, static_cast<T>(0));
-                const float decay = -metal::precise::exp(static_cast<float>(alog[h * alog_strides[0]]));
-                const float scaled = decay * static_cast<float>(sp);
-                g[gbs * HV + h] = metal::precise::exp(scaled);
-                beta[gbs * HV + h] = static_cast<float>(Qwen4GatesSigmoid()(bv));
-              }
-              return;
-            }
-        """ + source,
+                const uint gz = threadgroup_position_in_grid.z;
+                const uint gS = conv_shape[1];
+                const uint gB = conv_shape[0];
+                if (gz >= gB * gS * 2) {
+                  // Gates: one threadgroup per (b, s); lanes walk the value heads.
+                  if (threadgroup_position_in_grid.y != 0) { return; }
+                  const uint gbs = gz - gB * gS * 2;
+                  const uint bb = gbs / gS;
+                  const uint ss = gbs % gS;
+                  for (uint h = thread_index_in_simdgroup; h < uint(HV); h += 32) {
+                    const T av = ga[bb * ga_strides[0] + ss * ga_strides[1] + h * ga_strides[2]];
+                    const T bv = gb[bb * gb_strides[0] + ss * gb_strides[1] + h * gb_strides[2]];
+                    const T sum = av + dtb[h * dtb_strides[0]];
+                    const T sp = Qwen4GatesLogAddExp()(sum, static_cast<T>(0));
+                    const float decay = -metal::precise::exp(static_cast<float>(alog[h * alog_strides[0]]));
+                    const float scaled = decay * static_cast<float>(sp);
+                    g[gbs * HV + h] = metal::precise::exp(scaled);
+                    beta[gbs * HV + h] = static_cast<float>(Qwen4GatesSigmoid()(bv));
+                  }
+                  return;
+                }
+            """ + source,
         header: """
             struct Qwen4GatesSigmoid {
               template <typename U>
@@ -382,10 +382,14 @@ enum Qwen4ExpGDNFusedStep {
         let channels = qkv.dim(2)
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let outputs = kernel(
-            [qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-                normWeight, epsilon],
-            template: [("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup)],
+            [
+                qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon,
+            ],
+            template: [
+                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup),
+            ],
             grid: (32, 128 / rowsPerSimdgroup, batch * valueHeads),
             threadGroup: (32, 128 / rowsPerSimdgroup, 1),
             outputShapes: [
@@ -403,8 +407,10 @@ enum Qwen4ExpGDNFusedStep {
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen4_gdn_window_step",
-        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
-            "nw", "eps"],
+        inputNames: [
+            "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+            "nw", "eps",
+        ],
         outputNames: ["y", "conv_stack", "state_stack"],
         source: """
             constexpr int D = 128;
