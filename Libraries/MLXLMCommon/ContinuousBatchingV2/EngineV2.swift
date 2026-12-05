@@ -935,6 +935,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             modelCapabilities.prefillChunkAlignment == nil
                 && modelCapabilities.requiresFixedPrefillChunkGrid
             ? schedulerConfig.prefillChunkSize : nil
+        if modelCapabilities.prefillChunkAlignment == nil,
+            modelCapabilities.prefillPartitionIgnoresCompany,
+            !modelCapabilities.requiresFixedPrefillChunkGrid
+        {
+            // The stripe a lone request took becomes every request's grid,
+            // so a lone request keeps its partition and a batched one matches it.
+            scheduler.fixedPrefillChunkGrid =
+                schedulerConfig.resolvedSoloPrefillStripeTokens(isMultimodal: false)
+                ?? schedulerConfig.prefillChunkSize
+            scheduler.disarmsSoloStripe = true
+        }
         if schedulerConfig.mixedStepPrefillTokenCap == nil,
             let raw = ProcessInfo.processInfo.environment[
                 "DARKBLOOM_CBV2_MIXED_PREFILL_CAP"],

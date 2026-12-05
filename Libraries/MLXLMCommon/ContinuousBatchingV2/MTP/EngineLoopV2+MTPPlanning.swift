@@ -373,7 +373,8 @@ extension EngineLoopV2 {
                     fixedTokenRows: rows.count - eligibleRows.count,
                     offeredDepth: offered,
                     verificationLimit: verificationLimit,
-                    decodeRowBucket: decision.decodeRowBucket)
+                    decodeRowBucket: decision.decodeRowBucket,
+                    advancesProbe: clamp != nil)
             } else {
                 marginalDepth =
                     eligibleRows.map { rec in

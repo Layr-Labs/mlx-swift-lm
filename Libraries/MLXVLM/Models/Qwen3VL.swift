@@ -84,6 +84,14 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         Qwen3VLMediaProcessor.defaultVisionTokenBudgetPixels(factor: factor, ceiling: ceiling)
     }
 
+    /// The language-model tokens one still image of `height` x `width` px
+    /// renders between its vision delimiters under this processor's resize
+    /// (`Qwen3VLMediaProcessor.imageGrid`): t x h x w / merge².
+    func imageVisualTokens(height: Int, width: Int, processing: UserInput.Processing? = nil) throws -> Int {
+        let grid = try mediaProcessor.imageGrid(height: height, width: width, processing: processing)
+        return grid.t * grid.h * grid.w / (config.mergeSize * config.mergeSize)
+    }
+
     public func preprocess(images: [CIImage], processing: UserInput.Processing?) throws -> (
         MLXArray, THW
     ) {
@@ -429,7 +437,10 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
                 default: return .fast
                 }
             }
-            guard modelType == "qwen3_vl_moe" || modelType == "qwen4_exp" else { return .fast }
+            guard
+                modelType == "qwen3_vl_moe" || modelType == "qwen4_exp"
+                    || modelType == "qwen4_moe_vision"
+            else { return .fast }
             precondition(
                 hiddenAct == "gelu_pytorch_tanh",
                 "Qwen3-VL MoE and Qwen4 vision blocks require gelu_pytorch_tanh")

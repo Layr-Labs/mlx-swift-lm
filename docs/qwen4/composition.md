@@ -71,8 +71,9 @@ wholesale or that every historical experiment was carried forward.
   remains intact. None of the later dirty GDN/M-RoPE/MoE experiments was copied.
 - `Qwen3Next.swift`: additive gated-normalization activation choice, with the
   existing SiLU default.
-- `SwitchLayers.swift`: Qwen4 top-10 expert reduction and explicitly model-owned
-  affine dispatch. `SwitchGLU.projectExpert` reads the immutable
+- `SwitchLayers.swift`: Qwen4 expert reduction for the qualified geometries in
+  `Qwen4ExpExpertGeometry` (Flash-Next top-10, A3B top-8) and explicitly
+  model-owned affine dispatch. `SwitchGLU.projectExpert` reads the immutable
   `qwen4ProductionSwiGLU` profile and calls the private Qwen projection path
   only for an ordinary quantized child. Direct `QuantizedSwitchLinear` calls
   always retain generic MLX behavior. Expert count alone cannot activate a

@@ -422,7 +422,9 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         // Native Qwen4 shares this framed tool wire format, not Qwen3.5's
         // model architecture. Accept both published XML and framed JSON while
         // retaining the ordinary schema/selection validation boundary.
-        if type == "qwen4_exp" || type == "qwen4_exp_text" {
+        if type == "qwen4_exp" || type == "qwen4_exp_text" || type == "qwen4_moe"
+            || type == "qwen4_moe_text"
+        {
             return .qwen35
         }
 

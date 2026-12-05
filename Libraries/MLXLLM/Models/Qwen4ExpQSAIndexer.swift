@@ -112,6 +112,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let q = queries.transposed(0, 2, 1, 3).asType(dtype)
         let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
+        if let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset) {
+            return nax
+        }
         if let steel = Qwen4ExpSteelIndexer.scores(
             queries: q, pooled: k, maskQOffset: offset,
             queryTokens: queryTokens, blocks: blocks, dtype: dtype,

@@ -38,6 +38,107 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
+    @Test func moeTargetsPrimeTheHeadByDefaultAndSwitchesStillWin() {
+        let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
+        let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
+        for type in ["qwen4_moe", "qwen4_moe_text"] {
+            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type)
+            #expect(policy == .full)
+            #expect(Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy) == .full)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [replayKey: "1"], defaultPolicy: policy)
+                    == .unprimed)
+            #expect(
+                Qwen4ExpMTPPriming.replayPolicy(environment: [skipKey: "1"], defaultPolicy: policy)
+                    == .coldOnly)
+        }
+        // Flash-Next keeps its qualified carry-only head.
+        for type in ["qwen4_exp", "qwen4_exp_text"] {
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type) == .unprimed)
+        }
+    }
+
+    @Test func costRefreshDefaultsToTheMoEFamilyAndHonorsItsSwitch() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: nil))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_moe", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedCostRefresh(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedCostRefresh(modelType: "qwen4_exp_text", override: true))
+        for raw in ["0", "false", " NO ", "off"] { #expect(A.parseSwitch(raw) == false) }
+        for raw in ["1", "true", "Yes", " on "] { #expect(A.parseSwitch(raw) == true) }
+        for raw in [nil, "", "2", "maybe"] as [String?] { #expect(A.parseSwitch(raw) == nil) }
+    }
+
+    @Test func draftVocabularyTiersFollowTheCommittedTokens() {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        func rows(_ type: String, _ override: Int??, _ maximum: Int) -> Int? {
+            A.resolvedDraftVocabularyRows(modelType: type, override: override, maximumHostToken: maximum)
+        }
+        #expect(rows("qwen4_moe_text", nil, -1) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_535) == 65_536)
+        #expect(rows("qwen4_moe_text", nil, 65_536) == 131_072)
+        #expect(rows("qwen4_moe_text", nil, 151_643) == 151_680)
+        #expect(rows("qwen4_moe_text", nil, 151_680) == nil)
+        #expect(rows("qwen4_exp_text", nil, 10) == nil)
+        #expect(rows("qwen4_moe_text", .some(nil), 10) == nil)
+        #expect(rows("qwen4_exp_text", .some(4096), 10) == 4096)
+        #expect(rows("qwen4_moe_text", .some(4096), 4096) == nil)
+        #expect(A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_moe_text", override: nil))
+        #expect(!A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_exp_text", override: nil))
+        #expect(!A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_moe_text", override: false))
+        #expect(A.resolvedDraftVocabularyEveryStep(modelType: "qwen4_exp_text", override: true))
+        #expect(A.qwen4MoEDraftVocabularyTiers.allSatisfy { $0 % 64 == 0 })
+        #expect(A.qwen4MoEDraftVocabularyTiers.last! >= 151_643)
+        // The cap keeps the last tier past it instead of the whole head.
+        func capped(_ type: String, _ maximum: Int) -> Int? {
+            A.resolvedDraftVocabularyRows(
+                modelType: type, override: nil, maximumHostToken: maximum, capped: true)
+        }
+        #expect(capped("qwen4_moe_text", 65_535) == 65_536)
+        #expect(capped("qwen4_moe_text", 151_680) == 151_680)
+        #expect(capped("qwen4_moe_text", 248_043) == 151_680)
+        #expect(capped("qwen4_exp_text", 248_043) == nil)
+        #expect(
+            A.resolvedDraftVocabularyRows(
+                modelType: "qwen4_moe_text", override: .some(4096), maximumHostToken: 4096,
+                capped: true) == nil)
+    }
+
+    /// The draft-only 4-bit head rows are the head's first rows, dequantized
+    /// and requantized at group 64: the same bits as quantizing those rows'
+    /// values directly.
+    @Test func draftHeadRowsRequantizeTheHeadsLeadingRows() throws {
+        MLXRandom.seed(4141)
+        let linear = Linear(256, 1000, bias: false)
+        eval(linear)
+        let head = QuantizedLinear(linear, groupSize: 64, bits: 8)
+        eval(head)
+        let low = try #require(
+            Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 640, bits: 4))
+        #expect(low.rows == 640)
+        let dense = dequantized(
+            head.weight[0 ..< 640], scales: head.scales[0 ..< 640],
+            biases: head.biases.map { $0[0 ..< 640] }, groupSize: 64, bits: 8, mode: .affine)
+        let reference = quantized(dense, groupSize: 64, bits: 4, mode: .affine)
+        #expect(arrayEqual(low.weight, reference.wq).item(Bool.self))
+        #expect(arrayEqual(low.scales, reference.scales).item(Bool.self))
+        #expect(arrayEqual(try #require(low.biases), try #require(reference.biases)).item(Bool.self))
+        // More rows than the head has: all of them. Not a lower width: nil.
+        #expect(Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 5000, bits: 4)?.rows == 1000)
+        #expect(Qwen4ExpInlineMTPAssistant.makeDraftHeadRows(head, rows: 640, bits: 8) == nil)
+        // The low-bit rows score close to the head's own rows.
+        let x = MLXRandom.normal([1, 1, 256]).asType(.float32)
+        let full = head(x)[0..., 0..., 0 ..< 640]
+        let approx = quantizedMM(
+            x, low.weight, scales: low.scales, biases: low.biases, transpose: true,
+            groupSize: 64, bits: 4, mode: .affine)
+        #expect(approx.shape == full.shape)
+        let error = abs(approx - full).max().item(Float.self)
+        let scale = abs(full).max().item(Float.self)
+        #expect(error < 0.1 * scale)
+    }
+
     @Test func fragmentsCrossChunksWithoutDroppingOrDuplicatingSeed() {
         let tokens = [MLXArray([Int32(0), 1, 2]).reshaped([1, 3]),
                       MLXArray([Int32(3)]).reshaped([1, 1]),
@@ -214,6 +315,56 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(resumedSettled.logicalInputBase == 0)
         #expect(warmSettled.committedInputCount == coldSettled.committedInputCount)
         #expect(resumedSettled.committedInputCount == coldSettled.committedInputCount)
+    }
+
+    @Test func boundedPrimingReplaysOnlyTheNewestPairs() throws {
+        let c = configuration()
+        MLXRandom.seed(8421)
+        let target = Qwen4ExpTextModel(c)
+        let bounded = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 8)
+        let whole = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 0)
+        whole.update(parameters: bounded.parameters())
+        eval(target.parameters(), bounded.parameters(), whole.parameters())
+        #expect(bounded.primeTokenLimit == 8 && whole.primeTokenLimit == 0)
+
+        let state = bounded.makeRequestState()
+        let reference = whole.makeRequestState()
+        defer {
+            bounded.releaseRequestState(state)
+            whole.releaseRequestState(reference)
+        }
+        // 24 trusted pairs plus the carry: the bounded head replays the newest
+        // seven pairs and the carry; the reference sees only those pairs.
+        observe(bounded, state, range: 0..<25)
+        observe(whole, reference, range: 17..<25)
+        let first = draft(bounded, state, seed: 25)
+        let expected = draft(whole, reference, seed: 25)
+        #expect(first.asArray(Float.self) == expected.asArray(Float.self))
+        // Discard restores the whole trusted history (the carry included) for
+        // the next round, which still replays only the newest eight inputs.
+        bounded.discardRound(requestState: state)
+        #expect(state.committedInputCount == 25 && state.stagedInputCount == 0)
+        _ = draft(bounded, state, seed: 26)
+        settle(bounded, state)
+        let settled = try bounded.snapshotRequestState(state)
+        #expect(settled.cacheLayers[0].offset == 8)
+        #expect(settled.logicalInputBase == 18)
+        #expect(settled.committedInputCount == 26)
+        // A warm head is never bounded again.
+        observe(bounded, state, range: 26..<40)
+        _ = draft(bounded, state, seed: 40)
+        settle(bounded, state)
+        #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_moe_text", override: nil) == 4096)
+        #expect(Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+            modelType: "qwen4_exp_text", override: nil) == 0)
     }
 
     @Test func coldSkipDiscardRestoresTrustedHistoryForRetry() throws {

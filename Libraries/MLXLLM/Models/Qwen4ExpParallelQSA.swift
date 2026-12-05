@@ -16,12 +16,15 @@ enum Qwen4ExpParallelQSA {
         environment[flag, default: "1"] == "1"
     }
 
-    static func fullKVEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+    static func fullKVEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool
+    {
         environment[fullKVFlag, default: "1"] == "1"
     }
 
-    static func valuePartitions(requested: Int?, fallback: Int, compactKV: Bool = true,
-                                environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Int {
+    static func valuePartitions(
+        requested: Int?, fallback: Int, compactKV: Bool = true,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
         let configured = environment[valuePartitionsFlag]
         if requested == nil && configured == nil {
             return 32
@@ -55,44 +58,72 @@ enum Qwen4ExpParallelQSA {
             }
         """
 
-    private static let scores = MLXFast.metalKernel(
-        name: "qwen4_parallel_qk_scores",
-        inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-        outputNames: ["output"],
-        source: qwen4SparseGQASteelPrefix(qkOnly: true) + qwen4SparseGQASteelDotSource + scoreStore,
-        header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
-        ensureRowContiguous: true)
+    static func scoresSource(gqa: Int) -> String {
+        qwen4SparseGQASteelPrefix(qkOnly: true, gqa: gqa) + qwen4SparseGQASteelDotSource
+            + scoreStore
+    }
 
-    private static let values = MLXFast.metalKernel(
-        name: "qwen4_ordered_pv_from_scores",
-        inputNames: ["queries", "keys", "values", "selected", "q_offset", "score_bank"],
-        outputNames: ["output"],
-        source: qwen4SparseGQASteelPrefix() + scoreLoad + qwen4SparseGQASteelValueSource,
-        header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
-        ensureRowContiguous: true)
+    static func valuesSource(gqa: Int) -> String {
+        qwen4SparseGQASteelPrefix(gqa: gqa) + scoreLoad + qwen4SparseGQASteelValueSource
+    }
 
-    static func attend(inputs: [MLXArray], queryTokens: Int, outputPartitions: Int,
-                       valuePartitions requestedPartitions: Int?,
-                       compactKV: Bool,
-                       outputShape: [Int], dtype: DType) -> MLXArray {
+    private static func makeScores(gqa: Int) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: qwen4SparseGQAKernelName("qwen4_parallel_qk_scores", gqa: gqa),
+            inputNames: ["queries", "keys", "values", "selected", "q_offset"],
+            outputNames: ["output"],
+            source: scoresSource(gqa: gqa),
+            header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
+            ensureRowContiguous: true)
+    }
+
+    private static func makeValues(gqa: Int) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: qwen4SparseGQAKernelName("qwen4_ordered_pv_from_scores", gqa: gqa),
+            inputNames: ["queries", "keys", "values", "selected", "q_offset", "score_bank"],
+            outputNames: ["output"],
+            source: valuesSource(gqa: gqa),
+            header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
+            ensureRowContiguous: true)
+    }
+
+    private static let scoresGQA12 = makeScores(gqa: 12)
+    private static let valuesGQA12 = makeValues(gqa: 12)
+    private static let scoresGQA8 = makeScores(gqa: 8)
+    private static let valuesGQA8 = makeValues(gqa: 8)
+
+    static func attend(
+        inputs: [MLXArray], queryTokens: Int, outputPartitions: Int,
+        valuePartitions requestedPartitions: Int?,
+        compactKV: Bool,
+        outputShape: [Int], dtype: DType, gqa: Int = 12
+    ) -> MLXArray {
         precondition(
-            (1...Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(queryTokens)
-                && [1, 2, 4].contains(outputPartitions))
-        let partitions = valuePartitions(requested: requestedPartitions, fallback: outputPartitions,
-                                         compactKV: compactKV)
+            (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(queryTokens)
+                && [1, 2, 4].contains(outputPartitions) && qwen4SparseGQAGroups.contains(gqa))
+        let scores = gqa == 8 ? scoresGQA8 : scoresGQA12
+        let values = gqa == 8 ? valuesGQA8 : valuesGQA12
+        let partitions = valuePartitions(
+            requested: requestedPartitions, fallback: outputPartitions,
+            compactKV: compactKV)
         let valueTile = min(64, 256 / partitions)
         let keyTiles = (Qwen4ExpCompactQSA.slotsPerQuery + 63) / 64
-        let simdWidth = 32, warps = 2, kvHeads = 2
+        let simdWidth = 32
+        let warps = 2
+        let kvHeads = 2
         let common: [(String, any KernelTemplateArg)] = [
             ("T", dtype), ("BK", 64),
-            ("COMPACT_KV", compactKV), ("STRIDED_KV", false)]
-        let bank = scores(inputs, template: common + [("DC", 64), ("OPARTS", 1)],
+            ("COMPACT_KV", compactKV), ("STRIDED_KV", false),
+        ]
+        let bank = scores(
+            inputs, template: common + [("DC", 64), ("OPARTS", 1)],
             grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
             threadGroup: (simdWidth, warps, 1),
             outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
         // Each partition owns disjoint output columns. Key-tile traversal,
         // softmax and every column's MMA sequence remain unchanged.
-        let output = values(inputs + [bank], template: common + [("DC", valueTile), ("OPARTS", partitions)],
+        let output = values(
+            inputs + [bank], template: common + [("DC", valueTile), ("OPARTS", partitions)],
             grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
             threadGroup: (simdWidth, warps, 1),
             outputShapes: [outputShape], outputDTypes: [dtype])[0]
@@ -104,8 +135,9 @@ enum Qwen4ExpParallelQSA {
 public enum Qwen4ExpParallelQSAInvocation {
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4ParallelQSA")
-    private static let diagnoseFirstPlan = Qwen4ExpEnvironment.snapshot[
-        "DARKBLOOM_QWEN4_QSA_PARALLEL_SCORES_DIAGNOSTICS"] == "1"
+    private static let diagnoseFirstPlan =
+        Qwen4ExpEnvironment.snapshot[
+            "DARKBLOOM_QWEN4_QSA_PARALLEL_SCORES_DIAGNOSTICS"] == "1"
     nonisolated(unsafe) private static var calls = 0
     static func record(width: Int, partitions: Int) {
         let first = lock.withLock {
@@ -114,7 +146,9 @@ public enum Qwen4ExpParallelQSAInvocation {
         }
         if first && diagnoseFirstPlan {
             // Graph-path evidence only; completed outputs are verified separately.
-            logger.info("qwen4_parallel_scores first_planned_call=1 width=\(width, privacy: .public) output_partitions=\(partitions, privacy: .public)")
+            logger.info(
+                "qwen4_parallel_scores first_planned_call=1 width=\(width, privacy: .public) output_partitions=\(partitions, privacy: .public)"
+            )
         }
     }
     public static func snapshot() -> Int { lock.withLock { calls } }

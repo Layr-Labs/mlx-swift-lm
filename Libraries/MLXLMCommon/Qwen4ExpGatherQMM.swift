@@ -1,15 +1,55 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
-// Flash-Next routed MoE gather_qmm expert tiles (E=512, W4G64). Same
-// `affine_gather_qmm_gemma4_expert_tiles` microkernel Fusion/mlx-swift
-// compile for E=128/256, plus a JIT descriptor builder instantiated at
-// NE=512. Assignment counts are T×10 (80000 / 81920 at listing chunks),
-// which the Gemma classifier rejects. Kill: DARKBLOOM_QWEN4_GATHER_QMM=0.
-// 27B is E=256 and never matches.
+// Qwen4 routed MoE gather_qmm (W4G64). Up to 256 assignments of any bank
+// take the exact expert-indexed QMV (decode, MTP verify). Sorted prefill
+// takes the `affine_gather_qmm_gemma4_expert_tiles` microkernel Fusion/
+// mlx-swift compile for E=128/256, plus a JIT descriptor builder at the
+// qualified bank's NE (512 Flash-Next, 256 A3B). Assignment counts are
+// T×top-k, which the Gemma classifier rejects. Kill: DARKBLOOM_QWEN4_GATHER_QMM=0.
 
 import Foundation
 import MLX
 import MLXFast
+
+/// Routed-expert geometry of a qualified Qwen4 checkpoint, read from its
+/// configuration: hidden size, expert width, expert count and top-k. The
+/// Qwen4 expert kernels and the fused weighted unsort serve only these.
+public struct Qwen4ExpExpertGeometry: Sendable, Equatable, CustomStringConvertible {
+    public let hidden: Int
+    public let intermediate: Int
+    public let experts: Int
+    public let topK: Int
+
+    public init(hidden: Int, intermediate: Int, experts: Int, topK: Int) {
+        self.hidden = hidden
+        self.intermediate = intermediate
+        self.experts = experts
+        self.topK = topK
+    }
+
+    /// Qwen 3.8 Flash-Next (`qwen4_exp`).
+    public static let flashNext = Self(hidden: 2560, intermediate: 640, experts: 512, topK: 10)
+    /// Qwen4-35B-A3B (`qwen4_moe`).
+    public static let a3b = Self(hidden: 2048, intermediate: 512, experts: 256, topK: 8)
+    public static let qualified: [Self] = [.flashNext, .a3b]
+
+    /// The qualified geometry with exactly these values, or nil.
+    public static func matching(hidden: Int, intermediate: Int, experts: Int, topK: Int) -> Self? {
+        qualified.first {
+            $0.hidden == hidden && $0.intermediate == intermediate && $0.experts == experts
+                && $0.topK == topK
+        }
+    }
+
+    /// True when a qualified checkpoint routes over `experts` experts.
+    public static func isQualifiedBank(experts: Int) -> Bool {
+        qualified.contains { $0.experts == experts }
+    }
+
+    public var description: String {
+        "hidden=\(hidden) inter=\(intermediate) E=\(experts) topK=\(topK)"
+    }
+}
 
 public enum Qwen4ExpGatherQMMInvocation: Sendable {
     private static let lock = NSLock()
@@ -26,7 +66,8 @@ public enum Qwen4ExpGatherQMMInvocation: Sendable {
         public var missDtype: Int
         public var missSorted: Int
 
-        public init(native: Int, fallback: Int, missGeometry: Int, missDtype: Int, missSorted: Int) {
+        public init(native: Int, fallback: Int, missGeometry: Int, missDtype: Int, missSorted: Int)
+        {
             self.native = native
             self.fallback = fallback
             self.missGeometry = missGeometry
@@ -90,8 +131,20 @@ public enum Qwen4ExpGatherQMMInvocation: Sendable {
 
 enum Qwen4ExpGatherQMM: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_GATHER_QMM"
+    /// Flash-Next's expert count: its tile builder keeps the original name
+    /// and source.
     static let expertCount = 512
     static let minAssignments = 2048
+    /// Banks whose sorted prefill takes the expert tiles. A3B's 256-expert
+    /// bank prefills faster on the stock sorted gather (`gather_qmm_rhs`,
+    /// NAX on M5), so it keeps that; its decode still takes the QMV.
+    /// `DARKBLOOM_QWEN4_A3B_PREFILL_TILES=1` restores the tiles for A3B
+    /// (inverted polarity: unset keeps the stock gather, `=1` restores).
+    static var tileGeometries: [Qwen4ExpExpertGeometry] {
+        a3bPrefillTiles ? [.flashNext, .a3b] : [.flashNext]
+    }
+    static let a3bPrefillTiles: Bool =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_A3B_PREFILL_TILES"] == "1"
     static let bits = 4
     static let groupSize = 64
     static let blockM = 32
@@ -118,17 +171,19 @@ enum Qwen4ExpGatherQMM: Sendable {
     static func matchesGeometry(assignments: Int, inputDim: Int, outputDim: Int, experts: Int)
         -> Bool
     {
-        guard experts == expertCount else { return false }
         guard assignments >= minAssignments else { return false }
         guard inputDim > 0, outputDim > 0 else { return false }
         guard inputDim % groupSize == 0, inputDim % blockK == 0 else { return false }
         guard outputDim % blockN == 0 else { return false }
-        // Flash-Next fused gate_up [512, 1280, 2560], split gate/up [512, 640, 2560],
-        // down [512, 2560, 640].
-        let fused = inputDim == 2560 && outputDim == 1280
-        let split = inputDim == 2560 && outputDim == 640
-        let down = inputDim == 640 && outputDim == 2560
-        return fused || split || down
+        // Each tile bank: fused gate_up [E, 2I, H], split gate/up [E, I, H],
+        // down [E, H, I] (Flash-Next 512/2560/640).
+        return tileGeometries.contains { g in
+            guard experts == g.experts else { return false }
+            let fused = inputDim == g.hidden && outputDim == 2 * g.intermediate
+            let split = inputDim == g.hidden && outputDim == g.intermediate
+            let down = inputDim == g.intermediate && outputDim == g.hidden
+            return fused || split || down
+        }
     }
 
     static func tryMatmul(
@@ -146,7 +201,9 @@ enum Qwen4ExpGatherQMM: Sendable {
         let dead = disabled || !isEnabled()
         lock.unlock()
         if dead { return nil }
-        guard weight.ndim == 3, weight.dim(0) == expertCount else { return nil }
+        // Any expert count takes the exact per-row QMV below, so decode and
+        // MTP verify rows share one kernel. Only the prefill tiles check E.
+        guard weight.ndim == 3 else { return nil }
 
         guard let affineBiases,
             bits == Self.bits,
@@ -165,7 +222,12 @@ enum Qwen4ExpGatherQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let assignments = xCompute.size / max(inputDim, 1)
-        if assignments <= Qwen4ExpAffineQMV.maxAssignments,
+        // Unsorted rows (decode, verify, and exact multirow cohorts, which
+        // never sort) take the per-assignment QMV at any count, so a row's
+        // bits never depend on how many assignments share its call.
+        let assignmentLimit =
+            sorted ? Qwen4ExpAffineQMV.maxAssignments : Qwen4ExpAffineQMV.maxUnsortedAssignments
+        if assignments <= assignmentLimit,
             let y = Qwen4ExpAffineQMV.tryGather(
                 x: xCompute,
                 indices: indices,
@@ -174,25 +236,28 @@ enum Qwen4ExpGatherQMM: Sendable {
                 biases: affineBiases,
                 bits: bits,
                 groupSize: groupSize,
+                maximumAssignments: assignmentLimit,
                 environment: Qwen4ExpEnvironment.snapshot)
         {
             Qwen4ExpGatherQMMInvocation.recordNative()
             return y
         }
         if !sorted {
-            // Decode top-10 that missed QMV geometry stay on stock gather.
+            // Unsorted rows that missed the QMV geometry stay on stock gather.
             Qwen4ExpGatherQMMInvocation.recordMissSorted()
             return nil
         }
-        guard builderKernel != nil, tileKernel != nil else {
+        guard tileKernel != nil else {
             logMiss("kernel header missing")
             return nil
         }
 
         let experts = weight.dim(0)
         let outputDim = weight.dim(1)
-        guard matchesGeometry(
-            assignments: assignments, inputDim: inputDim, outputDim: outputDim, experts: experts)
+        guard
+            matchesGeometry(
+                assignments: assignments, inputDim: inputDim, outputDim: outputDim, experts: experts
+            )
         else {
             Qwen4ExpGatherQMMInvocation.recordMissGeometry()
             if assignments >= minAssignments {
@@ -217,14 +282,17 @@ enum Qwen4ExpGatherQMM: Sendable {
         }
 
         let x2d = xCompute.ndim == 2 ? xCompute : xCompute.reshaped([assignments, inputDim])
-        let idx = indices.dtype == .uint32 ? indices.flattened() : indices.asType(.uint32).flattened()
-        let maxTiles = (assignments + blockM - 1) / blockM + expertCount - 1
-        guard let builder = builderKernel, let tiles = tileKernel else { return nil }
+        let idx =
+            indices.dtype == .uint32 ? indices.flattened() : indices.asType(.uint32).flattened()
+        let maxTiles = (assignments + blockM - 1) / blockM + experts - 1
+        guard let builder = builderKernel(experts: experts), let tiles = tileKernel else {
+            return nil
+        }
 
         let built = builder(
             [idx, MLXArray(Int32(assignments))],
-            grid: (expertCount, 1, 1),
-            threadGroup: (expertCount, 1, 1),
+            grid: (experts, 1, 1),
+            threadGroup: (experts, 1, 1),
             outputShapes: [[maxTiles, 4], [2]],
             outputDTypes: [.uint32, .uint32])
         guard built.count == 2 else { return nil }
@@ -265,21 +333,38 @@ enum Qwen4ExpGatherQMM: Sendable {
         if didLogMiss { return }
         didLogMiss = true
         #if DEBUG
-            print("gatherQmm first-miss: \(message)")
+        print("gatherQmm first-miss: \(message)")
         #endif
     }
 }
 
-private let builderKernel: MLXFast.MLXFastKernel? = {
-    guard qwen4GatherQMMHeader() != nil else { return nil }
-    return MLXFast.metalKernel(
-        name: "qwen4_build_sorted_expert_tiles_e512",
-        inputNames: ["indices", "M"],
-        outputNames: ["descriptors", "count"],
-        source: qwen4GatherBuilderSource,
-        header: "",
-        ensureRowContiguous: true)
-}()
+/// The sorted-tile descriptor builder runs one thread per expert, so the
+/// expert count is a compile-time constant: one kernel per qualified bank.
+/// MLX caches compiled kernels by name, so each count has its own.
+func qwen4GatherBuilderName(experts: Int) -> String {
+    "qwen4_build_sorted_expert_tiles_e\(experts)"
+}
+
+private let qwen4GatherBuilderLock = NSLock()
+nonisolated(unsafe) private var qwen4GatherBuilders: [Int: MLXFast.MLXFastKernel] = [:]
+
+private func builderKernel(experts: Int) -> MLXFast.MLXFastKernel? {
+    guard Qwen4ExpExpertGeometry.isQualifiedBank(experts: experts),
+        qwen4GatherQMMHeader() != nil
+    else { return nil }
+    return qwen4GatherBuilderLock.withLock {
+        if let kernel = qwen4GatherBuilders[experts] { return kernel }
+        let kernel = MLXFast.metalKernel(
+            name: qwen4GatherBuilderName(experts: experts),
+            inputNames: ["indices", "M"],
+            outputNames: ["descriptors", "count"],
+            source: qwen4GatherBuilderSource(experts: experts),
+            header: "",
+            ensureRowContiguous: true)
+        qwen4GatherBuilders[experts] = kernel
+        return kernel
+    }
+}
 
 private let tileKernel: MLXFast.MLXFastKernel? = {
     guard let header = qwen4GatherQMMHeader() else { return nil }
@@ -292,8 +377,11 @@ private let tileKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-private let qwen4GatherBuilderSource = """
-    constexpr uint expert_count = 512;
+/// Builder body for `experts` threads. At 512 experts it is the original
+/// source byte for byte.
+func qwen4GatherBuilderSource(experts: Int) -> String {
+    """
+    constexpr uint expert_count = \(experts);
     constexpr uint BM = 32;
     constexpr uint simdgroup_count = expert_count / 32;
     const int M_i = (int)M;
@@ -385,6 +473,7 @@ private let qwen4GatherBuilderSource = """
       descriptors[slot * 4 + 3] = 0;
     }
     """
+}
 
 private let qwen4GatherTileSource = """
     constexpr int BM = 32;
@@ -442,89 +531,89 @@ private let qwen4GatherTileSource = """
 
 private let qwen4GatherQmmValueWrapper = """
 
-template <
-    typename T,
-    const int group_size,
-    const int bits,
-    const int BM,
-    const int BK,
-    const int BN>
-METAL_FUNC void qwen4_qmm_t_i32(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device T* y,
-    threadgroup T* Xs,
-    threadgroup T* Ws,
-    const int K,
-    const int N,
-    const int M,
-    uint3 tid,
-    uint simd_gid,
-    uint simd_lid) {
-  constexpr int WM = 2;
-  constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
+    template <
+        typename T,
+        const int group_size,
+        const int bits,
+        const int BM,
+        const int BK,
+        const int BN>
+    METAL_FUNC void qwen4_qmm_t_i32(
+        const device uint32_t* w,
+        const device T* scales,
+        const device T* biases,
+        const device T* x,
+        device T* y,
+        threadgroup T* Xs,
+        threadgroup T* Ws,
+        const int K,
+        const int N,
+        const int M,
+        uint3 tid,
+        uint simd_gid,
+        uint simd_lid) {
+      constexpr int WM = 2;
+      constexpr int WN = 2;
+      constexpr int pack_factor = get_pack_factor<bits, 8>();
+      constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+      constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  using mma_t = mlx::steel::
-      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T, BN, BK, BK_padded, 1, WM * WN * SIMD_SIZE, group_size, bits>;
+      using mma_t = mlx::steel::
+          BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+      using loader_x_t =
+          mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+      using loader_w_t = QuantizedBlockLoader<
+          T, BN, BK, BK_padded, 1, WM * WN * SIMD_SIZE, group_size, bits>;
 
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
+      const int K_w = K * bytes_per_pack / pack_factor;
+      const int K_g = K / group_size;
+      const int y_row = tid.y * BM;
+      const int y_col = tid.x * BN;
 
-  auto wl = (const device uint8_t*)w;
-  x += y_row * static_cast<int64_t>(K);
-  wl += y_col * K_w;
-  scales += y_col * K_g;
-  biases += y_col * K_g;
-  y += y_row * static_cast<int64_t>(N) + y_col;
+      auto wl = (const device uint8_t*)w;
+      x += y_row * static_cast<int64_t>(K);
+      wl += y_col * K_w;
+      scales += y_col * K_g;
+      biases += y_col * K_g;
+      y += y_row * static_cast<int64_t>(N) + y_col;
 
-  const short num_els = min(BM, M - y_row);
-  const short num_outs = min(BN, N - y_col);
-  loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
-  loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
-  mma_t mma_op(simd_gid, simd_lid);
+      const short num_els = min(BM, M - y_row);
+      const short num_outs = min(BN, N - y_col);
+      loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
+      loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
+      mma_t mma_op(simd_gid, simd_lid);
 
-  if (num_els < BM) {
-    for (int k = 0; k < K; k += BK) {
+      if (num_els < BM) {
+        for (int k = 0; k < K; k += BK) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          loader_x.load_safe(short2(BK, num_els));
+          loader_w.load_unsafe();
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          mma_op.mma(Xs, Ws);
+          loader_x.next();
+          loader_w.next();
+        }
+      } else {
+        for (int k = 0; k < K; k += BK) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          loader_x.load_unsafe();
+          loader_w.load_unsafe();
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          mma_op.mma(Xs, Ws);
+          loader_x.next();
+          loader_w.next();
+        }
+      }
+
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_safe(short2(BK, num_els));
-      loader_w.load_unsafe();
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-      loader_x.next();
-      loader_w.next();
+      if (num_els < BM || num_outs < BN) {
+        mma_op.store_result_safe(y, N, short2(num_outs, num_els));
+      } else {
+        mma_op.store_result(y, N);
+      }
     }
-  } else {
-    for (int k = 0; k < K; k += BK) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_unsafe();
-      loader_w.load_unsafe();
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-      loader_x.next();
-      loader_w.next();
-    }
-  }
 
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (num_els < BM || num_outs < BN) {
-    mma_op.store_result_safe(y, N, short2(num_outs, num_els));
-  } else {
-    mma_op.store_result(y, N);
-  }
-}
-
-"""
+    """
 
 private func qwen4GatherQMMHeader() -> String? {
     let gemm = Qwen4ExpMetalHeaders.gemm

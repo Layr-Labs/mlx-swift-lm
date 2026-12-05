@@ -138,6 +138,34 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
         XCTAssertThrowsError(try mapped.rowsUInt32(key: "weight", rows: [0, 1]))
     }
 
+    /// `MADV_RANDOM` at open and `MADV_WILLNEED` per in-range row, both off
+    /// with the kill switch; the copied rows never change.
+    func testPageAdviceIsCountedAndSwitchable() throws {
+        let flag = Qwen4ExpPLEMadvise.envFlag
+        XCTAssertTrue(Qwen4ExpPLEMadvise.isEnabled(environment: [:]))
+        XCTAssertFalse(Qwen4ExpPLEMadvise.isEnabled(environment: [flag: "0"]))
+        XCTAssertFalse(Qwen4ExpPLEMadvise.isEnabled(environment: [flag: "off"]))
+        XCTAssertTrue(Qwen4ExpPLEMadvise.isEnabled(environment: [flag: "1"]))
+        // Several pages, so the file is a real mapping.
+        let url = try makeSafeTensor(
+            entries: ["weight": ["dtype": "U32", "shape": [8192, 2], "data_offsets": [0, 65_536]]],
+            payload: uint32Data((0 ..< 16_384).map { UInt32($0) }))
+
+        let before = Qwen4ExpPLEMadvise.snapshot()
+        let advised = try Qwen4ExpSafeTensorMMap(url: url, advise: true)
+        XCTAssertEqual(Qwen4ExpPLEMadvise.snapshot().randomMappings, before.randomMappings + 1)
+        advised.adviseRows(key: "weight", rows: [3, 0, 8192, -1])
+        advised.adviseRows(key: "missing", rows: [0])
+        XCTAssertEqual(Qwen4ExpPLEMadvise.snapshot().willNeedRows, before.willNeedRows + 2)
+        XCTAssertEqual(try advised.rowsUInt32(key: "weight", rows: [3, 0]), [6, 7, 0, 1])
+
+        let quiet = Qwen4ExpPLEMadvise.snapshot()
+        let plain = try Qwen4ExpSafeTensorMMap(url: url, advise: false)
+        plain.adviseRows(key: "weight", rows: [3, 0])
+        XCTAssertEqual(Qwen4ExpPLEMadvise.snapshot(), quiet)
+        XCTAssertEqual(try plain.rowsUInt32(key: "weight", rows: [3, 0]), [6, 7, 0, 1])
+    }
+
     private func makeSafeTensor(
         entries: [String: Any],
         payload: Data

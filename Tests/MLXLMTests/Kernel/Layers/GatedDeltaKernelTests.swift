@@ -570,6 +570,71 @@ extension KernelTests {
             #expect(stateDifference <= Self.tolerance, "blocked prefill state \(stateDifference)")
         }
 
+        /// Narrower value blocks (more threadgroups) keep every bit of the
+        /// default 32-row block: each value row's arithmetic is unchanged.
+        @Test func blockedPrefillValueBlocksKeepTheBits() throws {
+            let problem = GDNKernelProblem(
+                batch: 1, steps: 96, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
+                seed: 12)
+            func run() -> (MLXArray, MLXArray) {
+                let (y, state) = gatedDeltaUpdate(
+                    q: problem.qArray, k: problem.kArray, v: problem.vArray,
+                    a: problem.aArray, b: problem.bArray,
+                    aLog: problem.aLogArray, dtBias: problem.dtBiasArray,
+                    state: problem.stateArray, useBlockedSeq: true)
+                eval(y, state)
+                return (y, state)
+            }
+            let reference = run()
+            for (block, deferY) in [("8", "0"), ("16", "0"), ("32", "1"), ("8", "1")] {
+                let variant = Qwen4ExpKernelSupport.withEnvironment([
+                    Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block,
+                    Qwen4ExpGDNBlockedSeq.deferYEnvFlag: deferY,
+                ]) {
+                    #expect(
+                        Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64)
+                            == (block == "32" ? 32 : Int(block)))
+                    #expect(Qwen4ExpGDNBlockedSeq.deferY() == (deferY == "1"))
+                    return run()
+                }
+                #expect(
+                    Qwen4ExpKernelSupport.bitPatterns(variant.0)
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.0),
+                    "y DB=\(block) deferY=\(deferY)")
+                #expect(
+                    Qwen4ExpKernelSupport.bitPatterns(variant.1)
+                        == Qwen4ExpKernelSupport.bitPatterns(reference.1),
+                    "state DB=\(block) deferY=\(deferY)")
+            }
+            #expect(
+                Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64, environment: [:]) == 32)
+        }
+
+        /// The opt-in software-pipelined prefill kernel (rounding change): off
+        /// by default, within fp32 rounding of the canonical blocked kernel.
+        @Test func pipelinedPrefillIsWithinRoundingOfTheBlockedKernel() throws {
+            #expect(!Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            let problem = GDNKernelProblem(
+                batch: 1, steps: 100, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
+                seed: 13)
+            let q = problem.qArray.asType(.bfloat16)
+            let k = problem.kArray.asType(.bfloat16)
+            let v = problem.vArray.asType(.bfloat16)
+            let (g, beta) = Qwen4ExpFusions.gdnGates(
+                a: problem.aArray.asType(.bfloat16), b: problem.bArray.asType(.bfloat16),
+                aLog: problem.aLogArray, dtBias: problem.dtBiasArray)
+            let state = problem.stateArray
+            let blocked = gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            let pipelined = gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            eval(blocked.0, blocked.1, pipelined.0, pipelined.1)
+            #expect(pipelined.0.shape == blocked.0.shape)
+            let dy = abs(pipelined.0.asType(.float32) - blocked.0.asType(.float32)).max()
+                .item(Float.self)
+            let ds = abs(pipelined.1 - blocked.1).max().item(Float.self)
+            #expect(dy <= 2e-2, "y \(dy)")
+            #expect(ds <= 1e-4, "state \(ds)")
+        }
+
         // MARK: - Stacked update
 
         @Test func stackedUpdateReturnsTheStateAfterEveryPosition() throws {

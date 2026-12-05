@@ -1,8 +1,8 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
 // Capability-gated Qwen4 sparse-GQA main attention. Fusion's production
-// primitive is Steel `qwen4_qsa_sparse_gqa` (24q/2kv/D256, WM=2, BK=64,
-// DC=64). `MLXFast.metalKernel` cannot `#include` mlx steel headers, so
+// primitive is Steel `qwen4_qsa_sparse_gqa` (24q or 16q over 2kv, D256,
+// WM=2, BK=64, DC=64; oMLX #5921 gqa12 + gqa8). `MLXFast.metalKernel` cannot `#include` mlx steel headers, so
 // `Qwen4ExpQSASteel.swift` copies the 8×8 MMA helpers. Default dispatches
 // that s64 kernel; `DARKBLOOM_QWEN4_QSA_STEEL=0` keeps scalar c8s.
 // sg8 (`simdgroup_half8x8` QK) JIT'd but 8K 20.5 s vs 16.3 s scalar —
@@ -140,7 +140,9 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
     /// (score tile ~1 GB × 12 QSA layers). Restore Fusion:
     /// `DARKBLOOM_QWEN4_QSA_QUERY_TILE=256`.
     public static let queryTileEnvFlag = "DARKBLOOM_QWEN4_QSA_QUERY_TILE"
-    public static let queryHeads = 24
+    /// Query heads with native kernels over the two KV heads: A3B 16
+    /// (GQA 8) and Flash-Next 24 (GQA 12), as oMLX #5921 instantiates.
+    public static let queryHeadCounts = [16, 24]
     public static let kvHeads = 2
     public static let headDim = 256
     public static let blockBudget = 512
@@ -175,7 +177,7 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
     public static func matchesGeometry(
         queryHeads: Int, kvHeads: Int, headDim: Int, selectedWidth: Int
     ) -> Bool {
-        queryHeads == Self.queryHeads
+        queryHeadCounts.contains(queryHeads)
             && kvHeads == Self.kvHeads
             && headDim == Self.headDim
             && selectedWidth == blockBudget
@@ -220,9 +222,10 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         queries: MLXArray, keys: MLXArray, values: MLXArray, selectedWidth: Int
     ) -> Bool {
         guard isEnabled(), !isDisabled else { return false }
-        guard matchesGeometry(
-            queryHeads: queries.dim(1), kvHeads: keys.dim(1),
-            headDim: queries.dim(3), selectedWidth: selectedWidth)
+        guard
+            matchesGeometry(
+                queryHeads: queries.dim(1), kvHeads: keys.dim(1),
+                headDim: queries.dim(3), selectedWidth: selectedWidth)
         else { return false }
         guard queries.ndim == 4, queries.dim(0) == 1, keys.ndim == 4,
             values.shape == keys.shape, keys.dim(0) == 1, keys.dim(3) == headDim,
@@ -232,8 +235,8 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         return true
     }
 
-    /// Fusion `_native_sparse_gqa_attention`: Q `[1,24,qL,256]`, KV `[1,2,kL,256]`,
-    /// selected `[1,qL,512]` → output `[1,qL,24,256]`.
+    /// Fusion `_native_sparse_gqa_attention`: Q `[1,H,qL,256]` with H 16 or
+    /// 24, KV `[1,2,kL,256]`, selected `[1,qL,512]` → output `[1,qL,H,256]`.
     static func attend(
         queries: MLXArray,
         keys: MLXArray,
@@ -251,19 +254,21 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         let kL = compactLogicalKeyTokens ?? keys.dim(2)
         if compactLogicalKeyTokens != nil {
             guard steelEnabled(),
-                  (1...Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
-                  keys.dim(2) == qL * Qwen4ExpCompactQSA.slotsPerQuery else { return nil }
+                (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
+                keys.dim(2) == qL * Qwen4ExpCompactQSA.slotsPerQuery
+            else { return nil }
         }
         // Explicit decode/verify experiments default to one partition.
         // Each partition repeats identical QK/softmax and owns disjoint output
         // dimensions, with the same ordered PV accumulation. No split-K sum.
         guard [1, 2, 4].contains(outputPartitions),
             outputPartitions == 1
-                || ((1...Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL)
+                || ((1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL)
                     && steelEnabled())
         else { return nil }
-        guard canAttend(
-            queries: queries, keys: keys, values: values, selectedWidth: blockBudget)
+        guard
+            canAttend(
+                queries: queries, keys: keys, values: values, selectedWidth: blockBudget)
         else { return nil }
         guard qOffset >= 0, qOffset + qL <= kL, qL > 0 else { return nil }
         // Fusion `mx.contiguous(native_blocks[:, None])` after the uint32
@@ -281,11 +286,18 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             return nil
         }
 
-        let offset = MLXArray(compactLogicalKeyTokens == nil
-            ? [Int32(clamping: qOffset)] : [Int32(clamping: qOffset), Int32(clamping: kL)])
-        let stridedKV = (preserveKVStrides ?? Qwen4ExpStridedQSA.enabled())
-            && Qwen4ExpStridedQSA.eligible(
-                queries: queries, keys: keys, values: values, compactLogicalKeyTokens: compactLogicalKeyTokens)
+        let offset = MLXArray(
+            compactLogicalKeyTokens == nil
+                ? [Int32(clamping: qOffset)] : [Int32(clamping: qOffset), Int32(clamping: kL)])
+        let stridedKV =
+            ((preserveKVStrides ?? Qwen4ExpStridedQSA.enabled())
+                && Qwen4ExpStridedQSA.eligible(
+                    queries: queries, keys: keys, values: values,
+                    compactLogicalKeyTokens: compactLogicalKeyTokens))
+            || ((preserveKVStrides ?? Qwen4ExpStridedQSA.prefillEnabled())
+                && Qwen4ExpStridedQSA.prefillEligible(
+                    queries: queries, keys: keys, values: values,
+                    compactLogicalKeyTokens: compactLogicalKeyTokens))
         // Only these small arrays are packed explicitly. KV pointer/stride
         // metadata comes from the evaluated views, not speculative host flags.
         let kernelQueries = stridedKV ? queries.contiguous() : queries
@@ -297,34 +309,38 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             ("COMPACT_KV", compactLogicalKeyTokens != nil),
             ("STRIDED_KV", stridedKV),
         ]
-        let outputShapes = [[1, queryHeads, qL, headDim]]
+        let gqa = queries.dim(1) / kvHeads
+        let outputShapes = [[1, queries.dim(1), qL, headDim]]
         let outputDTypes = [queries.dtype]
         let output: MLXArray
-        let parallelLayoutEnabled = compactLogicalKeyTokens != nil
+        let parallelLayoutEnabled =
+            compactLogicalKeyTokens != nil
             ? (parallelScores ?? Qwen4ExpParallelQSA.enabled())
             : (parallelFullKV ?? Qwen4ExpParallelQSA.fullKVEnabled())
         if parallelLayoutEnabled, steelEnabled(), !stridedKV,
-            (1...Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
+            (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
             tiles.keyTile == 64, tiles.dimensionTile == 64
         {
             output = Qwen4ExpParallelQSA.attend(
                 inputs: inputs, queryTokens: qL, outputPartitions: outputPartitions,
                 valuePartitions: parallelValuePartitions,
                 compactKV: compactLogicalKeyTokens != nil,
-                outputShape: outputShapes[0], dtype: queries.dtype)
+                outputShape: outputShapes[0], dtype: queries.dtype, gqa: gqa)
         } else if steelEnabled() {
-            let kernel = stridedKV ? qwen4SparseGQASteelStridedKernel : qwen4SparseGQASteelKernel
-            output = kernel(
-                inputs, template: template,
-                grid: (qL * steelSimdWidth, kvHeads * steelWarps, outputPartitions),
-                threadGroup: (steelSimdWidth, steelWarps, 1),
-                outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
+            let kernel = qwen4SparseGQASteel(gqa: gqa, preserveKVStrides: stridedKV)
+            output =
+                kernel(
+                    inputs, template: template,
+                    grid: (qL * steelSimdWidth, kvHeads * steelWarps, outputPartitions),
+                    threadGroup: (steelSimdWidth, steelWarps, 1),
+                    outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
         } else {
-            output = qwen4SparseGQAKernel(
-                inputs, template: [("T", queries.dtype)],
-                grid: (qL * 32, kvHeads, 1),
-                threadGroup: (32, 1, 1),
-                outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
+            output =
+                qwen4SparseGQAScalar(gqa: gqa)(
+                    inputs, template: [("T", queries.dtype)],
+                    grid: (qL * 32, kvHeads, 1),
+                    threadGroup: (32, 1, 1),
+                    outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
         }
         let needsStridedProof = stridedKV && Qwen4ExpStridedQSA.needsProof
         if !isProven || needsStridedProof {
@@ -334,7 +350,7 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             if needsStridedProof { Qwen4ExpStridedQSA.markProven() }
         }
         if stridedKV { Qwen4ExpStridedQSA.recordCall() }
-        if (2...Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
+        if (2 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
             outputPartitions > 1
         {
             Qwen4ExpVerifyPartitionInvocation.record(outputPartitions)
@@ -360,203 +376,205 @@ public enum Qwen4ExpVerifyPartitionInvocation {
     public static func snapshot() -> (two: Int, four: Int) { lock.withLock { (two, four) } }
 }
 
-/// One simdgroup owns one (query row, KV head) and updates all 12 GQA
+/// One simdgroup owns one (query row, KV head) and updates all GQA (8 or 12)
 /// query heads from a single K/V load. Each lane owns 8 *contiguous*
 /// head-dim elements (`d0 = lane * 8`) so fp16/bf16 can `uint4`-load
 /// 16 bytes. The previous stride-32 ownership issued 8 scalar gathers
 /// per token. Fusion's Steel MMA kernel still cannot drop into
-/// `MLXFast.metalKernel` (mlx steel headers).
-private let qwen4SparseGQAHeader = """
-    template <typename T>
-    inline void darkbloom_qwen4_qsa_load8(
-        const device T* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        for (int i = 0; i < 8; ++i) {
-            out[i] = float(ptr[ulong(i) * stride]);
-        }
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<half>(
-        const device half* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            uint4 packed = *((const device uint4*)(ptr));
-            ushort2 a = as_type<ushort2>(packed.x);
-            ushort2 b = as_type<ushort2>(packed.y);
-            ushort2 c = as_type<ushort2>(packed.z);
-            ushort2 d = as_type<ushort2>(packed.w);
-            out[0] = float(as_type<half>(a.x));
-            out[1] = float(as_type<half>(a.y));
-            out[2] = float(as_type<half>(b.x));
-            out[3] = float(as_type<half>(b.y));
-            out[4] = float(as_type<half>(c.x));
-            out[5] = float(as_type<half>(c.y));
-            out[6] = float(as_type<half>(d.x));
-            out[7] = float(as_type<half>(d.y));
-        } else {
+/// `MLXFast.metalKernel` (mlx steel headers). At GQA 12 the text is the
+/// original source byte for byte.
+func qwen4SparseGQAScalarHeader(gqa: Int) -> String {
+    """
+        template <typename T>
+        inline void darkbloom_qwen4_qsa_load8(
+            const device T* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
             for (int i = 0; i < 8; ++i) {
                 out[i] = float(ptr[ulong(i) * stride]);
             }
         }
-    }
 
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<bfloat16_t>(
-        const device bfloat16_t* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            uint4 packed = *((const device uint4*)(ptr));
-            ushort2 a = as_type<ushort2>(packed.x);
-            ushort2 b = as_type<ushort2>(packed.y);
-            ushort2 c = as_type<ushort2>(packed.z);
-            ushort2 d = as_type<ushort2>(packed.w);
-            out[0] = float(as_type<bfloat16_t>(a.x));
-            out[1] = float(as_type<bfloat16_t>(a.y));
-            out[2] = float(as_type<bfloat16_t>(b.x));
-            out[3] = float(as_type<bfloat16_t>(b.y));
-            out[4] = float(as_type<bfloat16_t>(c.x));
-            out[5] = float(as_type<bfloat16_t>(c.y));
-            out[6] = float(as_type<bfloat16_t>(d.x));
-            out[7] = float(as_type<bfloat16_t>(d.y));
-        } else {
-            for (int i = 0; i < 8; ++i) {
-                out[i] = float(ptr[ulong(i) * stride]);
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<half>(
+            const device half* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                uint4 packed = *((const device uint4*)(ptr));
+                ushort2 a = as_type<ushort2>(packed.x);
+                ushort2 b = as_type<ushort2>(packed.y);
+                ushort2 c = as_type<ushort2>(packed.z);
+                ushort2 d = as_type<ushort2>(packed.w);
+                out[0] = float(as_type<half>(a.x));
+                out[1] = float(as_type<half>(a.y));
+                out[2] = float(as_type<half>(b.x));
+                out[3] = float(as_type<half>(b.y));
+                out[4] = float(as_type<half>(c.x));
+                out[5] = float(as_type<half>(c.y));
+                out[6] = float(as_type<half>(d.x));
+                out[7] = float(as_type<half>(d.y));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
         }
-    }
 
-    template <>
-    inline void darkbloom_qwen4_qsa_load8<float>(
-        const device float* ptr,
-        ulong stride,
-        thread float out[8]
-    ) {
-        if (stride == 1) {
-            float4 a = *((const device float4*)(ptr));
-            float4 b = *((const device float4*)(ptr + 4));
-            out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
-            out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
-        } else {
-            for (int i = 0; i < 8; ++i) {
-                out[i] = float(ptr[ulong(i) * stride]);
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<bfloat16_t>(
+            const device bfloat16_t* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                uint4 packed = *((const device uint4*)(ptr));
+                ushort2 a = as_type<ushort2>(packed.x);
+                ushort2 b = as_type<ushort2>(packed.y);
+                ushort2 c = as_type<ushort2>(packed.z);
+                ushort2 d = as_type<ushort2>(packed.w);
+                out[0] = float(as_type<bfloat16_t>(a.x));
+                out[1] = float(as_type<bfloat16_t>(a.y));
+                out[2] = float(as_type<bfloat16_t>(b.x));
+                out[3] = float(as_type<bfloat16_t>(b.y));
+                out[4] = float(as_type<bfloat16_t>(c.x));
+                out[5] = float(as_type<bfloat16_t>(c.y));
+                out[6] = float(as_type<bfloat16_t>(d.x));
+                out[7] = float(as_type<bfloat16_t>(d.y));
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
         }
-    }
 
-    template <typename T>
-    inline void darkbloom_qwen4_qsa_store8(
-        device T* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        for (int i = 0; i < 8; ++i) {
-            ptr[i] = T(acc[i] * inv);
-        }
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<half>(
-        device half* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        ushort2 a = ushort2(
-            as_type<ushort>(half(acc[0] * inv)),
-            as_type<ushort>(half(acc[1] * inv)));
-        ushort2 b = ushort2(
-            as_type<ushort>(half(acc[2] * inv)),
-            as_type<ushort>(half(acc[3] * inv)));
-        ushort2 c = ushort2(
-            as_type<ushort>(half(acc[4] * inv)),
-            as_type<ushort>(half(acc[5] * inv)));
-        ushort2 d = ushort2(
-            as_type<ushort>(half(acc[6] * inv)),
-            as_type<ushort>(half(acc[7] * inv)));
-        uint4 packed;
-        packed.x = as_type<uint>(a);
-        packed.y = as_type<uint>(b);
-        packed.z = as_type<uint>(c);
-        packed.w = as_type<uint>(d);
-        *((device uint4*)(ptr)) = packed;
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<bfloat16_t>(
-        device bfloat16_t* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        ushort2 a = ushort2(
-            as_type<ushort>(bfloat16_t(acc[0] * inv)),
-            as_type<ushort>(bfloat16_t(acc[1] * inv)));
-        ushort2 b = ushort2(
-            as_type<ushort>(bfloat16_t(acc[2] * inv)),
-            as_type<ushort>(bfloat16_t(acc[3] * inv)));
-        ushort2 c = ushort2(
-            as_type<ushort>(bfloat16_t(acc[4] * inv)),
-            as_type<ushort>(bfloat16_t(acc[5] * inv)));
-        ushort2 d = ushort2(
-            as_type<ushort>(bfloat16_t(acc[6] * inv)),
-            as_type<ushort>(bfloat16_t(acc[7] * inv)));
-        uint4 packed;
-        packed.x = as_type<uint>(a);
-        packed.y = as_type<uint>(b);
-        packed.z = as_type<uint>(c);
-        packed.w = as_type<uint>(d);
-        *((device uint4*)(ptr)) = packed;
-    }
-
-    template <>
-    inline void darkbloom_qwen4_qsa_store8<float>(
-        device float* ptr,
-        thread const float acc[8],
-        float inv
-    ) {
-        *((device float4*)(ptr)) = float4(
-            acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
-        *((device float4*)(ptr + 4)) = float4(
-            acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
-    }
-
-    inline void darkbloom_qwen4_qsa_accumulate(
-        thread float acc[12][8],
-        thread float m[12],
-        thread float l[12],
-        thread const float q_reg[12][8],
-        thread const float k_reg[8],
-        thread const float v_reg[8],
-        float scale
-    ) {
-        for (uint h = 0; h < 12u; ++h) {
-            float local = 0.0f;
-            for (int i = 0; i < 8; ++i) {
-                local += q_reg[h][i] * k_reg[i];
+        template <>
+        inline void darkbloom_qwen4_qsa_load8<float>(
+            const device float* ptr,
+            ulong stride,
+            thread float out[8]
+        ) {
+            if (stride == 1) {
+                float4 a = *((const device float4*)(ptr));
+                float4 b = *((const device float4*)(ptr + 4));
+                out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+                out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out[i] = float(ptr[ulong(i) * stride]);
+                }
             }
-            float score = simd_sum(local) * scale;
-            float new_m = m[h] == -INFINITY ? score : max(m[h], score);
-            float alpha = m[h] == -INFINITY ? 0.0f : exp(m[h] - new_m);
-            float w = exp(score - new_m);
-            l[h] = l[h] * alpha + w;
-            for (int i = 0; i < 8; ++i) {
-                acc[h][i] = acc[h][i] * alpha + w * v_reg[i];
-            }
-            m[h] = new_m;
         }
-    }
-"""
 
-private let qwen4SparseGQAKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_sparse_gqa_c8s",
-    inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-    outputNames: ["output"],
-    source: """
+        template <typename T>
+        inline void darkbloom_qwen4_qsa_store8(
+            device T* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            for (int i = 0; i < 8; ++i) {
+                ptr[i] = T(acc[i] * inv);
+            }
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<half>(
+            device half* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            ushort2 a = ushort2(
+                as_type<ushort>(half(acc[0] * inv)),
+                as_type<ushort>(half(acc[1] * inv)));
+            ushort2 b = ushort2(
+                as_type<ushort>(half(acc[2] * inv)),
+                as_type<ushort>(half(acc[3] * inv)));
+            ushort2 c = ushort2(
+                as_type<ushort>(half(acc[4] * inv)),
+                as_type<ushort>(half(acc[5] * inv)));
+            ushort2 d = ushort2(
+                as_type<ushort>(half(acc[6] * inv)),
+                as_type<ushort>(half(acc[7] * inv)));
+            uint4 packed;
+            packed.x = as_type<uint>(a);
+            packed.y = as_type<uint>(b);
+            packed.z = as_type<uint>(c);
+            packed.w = as_type<uint>(d);
+            *((device uint4*)(ptr)) = packed;
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<bfloat16_t>(
+            device bfloat16_t* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            ushort2 a = ushort2(
+                as_type<ushort>(bfloat16_t(acc[0] * inv)),
+                as_type<ushort>(bfloat16_t(acc[1] * inv)));
+            ushort2 b = ushort2(
+                as_type<ushort>(bfloat16_t(acc[2] * inv)),
+                as_type<ushort>(bfloat16_t(acc[3] * inv)));
+            ushort2 c = ushort2(
+                as_type<ushort>(bfloat16_t(acc[4] * inv)),
+                as_type<ushort>(bfloat16_t(acc[5] * inv)));
+            ushort2 d = ushort2(
+                as_type<ushort>(bfloat16_t(acc[6] * inv)),
+                as_type<ushort>(bfloat16_t(acc[7] * inv)));
+            uint4 packed;
+            packed.x = as_type<uint>(a);
+            packed.y = as_type<uint>(b);
+            packed.z = as_type<uint>(c);
+            packed.w = as_type<uint>(d);
+            *((device uint4*)(ptr)) = packed;
+        }
+
+        template <>
+        inline void darkbloom_qwen4_qsa_store8<float>(
+            device float* ptr,
+            thread const float acc[8],
+            float inv
+        ) {
+            *((device float4*)(ptr)) = float4(
+                acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+            *((device float4*)(ptr + 4)) = float4(
+                acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
+        }
+
+        inline void darkbloom_qwen4_qsa_accumulate(
+            thread float acc[\(gqa)][8],
+            thread float m[\(gqa)],
+            thread float l[\(gqa)],
+            thread const float q_reg[\(gqa)][8],
+            thread const float k_reg[8],
+            thread const float v_reg[8],
+            float scale
+        ) {
+            for (uint h = 0; h < \(gqa)u; ++h) {
+                float local = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    local += q_reg[h][i] * k_reg[i];
+                }
+                float score = simd_sum(local) * scale;
+                float new_m = m[h] == -INFINITY ? score : max(m[h], score);
+                float alpha = m[h] == -INFINITY ? 0.0f : exp(m[h] - new_m);
+                float w = exp(score - new_m);
+                l[h] = l[h] * alpha + w;
+                for (int i = 0; i < 8; ++i) {
+                    acc[h][i] = acc[h][i] * alpha + w * v_reg[i];
+                }
+                m[h] = new_m;
+            }
+        }
+    """
+}
+
+/// Scalar c8s body for `gqa` query heads per KV head. At GQA 12 the text is
+/// the original source byte for byte.
+func qwen4SparseGQAScalarSource(gqa: Int) -> String {
+    """
         uint qi = threadgroup_position_in_grid.x;
         uint kv_head = threadgroup_position_in_grid.y;
         uint lane = thread_index_in_threadgroup;
@@ -566,18 +584,18 @@ private let qwen4SparseGQAKernel = MLXFast.metalKernel(
             return;
         }
 
-        uint head0 = kv_head * 12u;
+        uint head0 = kv_head * \(gqa)u;
         uint d0 = lane * 8u;
         int q_abs = int(q_offset[0]) + int(qi);
         int complete_blocks = (q_abs + 1) / 4;
         int valid_blocks = complete_blocks < 512 ? complete_blocks : 512;
         float scale = 1.0f / 16.0f;
 
-        float q_reg[12][8];
-        float acc[12][8];
-        float m[12];
-        float l[12];
-        for (uint h = 0; h < 12u; ++h) {
+        float q_reg[\(gqa)][8];
+        float acc[\(gqa)][8];
+        float m[\(gqa)];
+        float l[\(gqa)];
+        for (uint h = 0; h < \(gqa)u; ++h) {
             ulong q_base = ulong(head0 + h) * ulong(queries_strides[1])
                 + ulong(qi) * ulong(queries_strides[2])
                 + ulong(d0) * ulong(queries_strides[3]);
@@ -638,13 +656,33 @@ private let qwen4SparseGQAKernel = MLXFast.metalKernel(
             darkbloom_qwen4_qsa_accumulate(acc, m, l, q_reg, k_reg, v_reg, scale);
         }
 
-        for (uint h = 0; h < 12u; ++h) {
+        for (uint h = 0; h < \(gqa)u; ++h) {
             ulong o_base = ((ulong(head0 + h) * ulong(qL)) + ulong(qi)) * ulong(256)
                 + ulong(d0);
             float inv = l[h] > 0.0f ? 1.0f / l[h] : 0.0f;
             darkbloom_qwen4_qsa_store8(output + o_base, acc[h], inv);
         }
-    """,
-    header: qwen4SparseGQAHeader,
-    ensureRowContiguous: true
-)
+    """
+}
+
+private func makeQwen4SparseGQAScalar(gqa: Int) -> MLXFast.MLXFastKernel {
+    MLXFast.metalKernel(
+        name: qwen4SparseGQAKernelName("darkbloom_qwen4_qsa_sparse_gqa_c8s", gqa: gqa),
+        inputNames: ["queries", "keys", "values", "selected", "q_offset"],
+        outputNames: ["output"],
+        source: qwen4SparseGQAScalarSource(gqa: gqa),
+        header: qwen4SparseGQAScalarHeader(gqa: gqa),
+        ensureRowContiguous: true)
+}
+
+private let qwen4SparseGQAScalarGQA12 = makeQwen4SparseGQAScalar(gqa: 12)
+private let qwen4SparseGQAScalarGQA8 = makeQwen4SparseGQAScalar(gqa: 8)
+
+/// The scalar c8s kernel for `gqa` query heads per KV head (8 or 12).
+func qwen4SparseGQAScalar(gqa: Int) -> MLXFast.MLXFastKernel {
+    switch gqa {
+    case 8: return qwen4SparseGQAScalarGQA8
+    case 12: return qwen4SparseGQAScalarGQA12
+    default: preconditionFailure("Qwen4 sparse GQA has no scalar kernel for GQA \(gqa)")
+    }
+}

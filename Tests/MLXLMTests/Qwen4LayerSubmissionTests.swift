@@ -56,6 +56,41 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
             environment: [:]))
     }
 
+    /// Exact multirow targets submit `[B, T]` steps whose caches bind B rows;
+    /// one-request targets and the multirow kill switch keep one row.
+    func testExactMultirowStepsSubmitTheirBoundRows() throws {
+        let backend = try backend()
+        let first = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 32)
+        let second = try backend.makeSequenceState(
+            layerKinds: backend.layerKinds, promptLength: 0, maxLength: 32)
+        let caches = backend.makeLayerCaches()
+        for (index, cache) in caches.enumerated() {
+            cache.setRows([try XCTUnwrap(first[index]), try XCTUnwrap(second[index])])
+        }
+        defer {
+            for cache in caches { cache.setRows([]) }
+            backend.release(first)
+            backend.release(second)
+        }
+        for width in 1...6 {
+            let plan = try XCTUnwrap(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: width,
+                hasEmbeddings: false, hasPositions: false, caches: caches,
+                maximumRows: Qwen4ExpMultirow.maximumRows, environment: [:]))
+            XCTAssertEqual(plan.batchSize, 2)
+        }
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches, environment: [:]))
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 2, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches,
+            maximumRows: Qwen4ExpMultirow.maximumRows,
+            environment: [Qwen4ExpLayerSubmission.multirowFlag: "0"]))
+        // The bound row count must equal the step's rows.
+        XCTAssertNil(Qwen4ExpLayerSubmission.plan(batchSize: 3, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches,
+            maximumRows: Qwen4ExpMultirow.maximumRows, environment: [:]))
+    }
+
     func testDeferredHostInputsAreFilledBeforeSubmissionAndScopeRemainsOpen() throws {
         let backend = try backend()
         let (caches, rows) = try bound(backend)
@@ -90,6 +125,27 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
         XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot() - before, 2)
         scope.close(); scope.run()
         XCTAssertEqual(fills, 2)
+    }
+
+    func testSubmissionCadenceSubmitsEveryNthLayer() throws {
+        XCTAssertEqual(Qwen4ExpLayerSubmission.every(environment: [:]), 1)
+        for (raw, expected) in [("4", 4), (" 8 ", 8), ("0", 1), ("-2", 1), ("x", 1)] {
+            XCTAssertEqual(
+                Qwen4ExpLayerSubmission.every(
+                    environment: [Qwen4ExpLayerSubmission.everyFlag: raw]), expected, raw)
+        }
+        let backend = try backend()
+        let (caches, rows) = try bound(backend)
+        defer { Stream.gpu.synchronize(); for cache in caches { cache.setRows([]) }; backend.release(rows) }
+        let plan = try XCTUnwrap(Qwen4ExpLayerSubmission.plan(batchSize: 1, sequenceWidth: 1,
+            hasEmbeddings: false, hasPositions: false, caches: caches,
+            environment: [Qwen4ExpLayerSubmission.everyFlag: "3"]))
+        XCTAssertEqual(plan.every, 3)
+        let before = Qwen4ExpLayerSubmissionInvocation.snapshot()
+        let hidden = MLXArray.ones([1, 1, 4])
+        let submitted = (0 ..< 7).map { _ in plan.submit(hidden) }
+        XCTAssertEqual(submitted, [false, false, true, false, false, true, false])
+        XCTAssertEqual(Qwen4ExpLayerSubmissionInvocation.snapshot(), before + 2)
     }
 
     func testExistingAndDeferredLateFaultsPreventSubmission() throws {

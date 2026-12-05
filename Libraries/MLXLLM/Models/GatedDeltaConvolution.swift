@@ -19,6 +19,18 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// The Qwen4 (`qwen4L2`) Gated DeltaNet takes `GatedDeltaConvolution` for BF16
+/// decode and verify rows (at most 8 steps), as Qwen 3.5 does. Diagnostic
+/// only: `DARKBLOOM_QWEN4_GDN_FUSED_CONV=0` keeps the unfused ops.
+enum Qwen4ExpGDNFusedConvolution {
+    static let flag = "DARKBLOOM_QWEN4_GDN_FUSED_CONV"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+}
+
 enum GatedDeltaConvolution {
     /// Diagnostic only: `DARKBLOOM_GDN_FUSED_CONV=0` keeps the unfused ops.
     static let enabledByEnvironment: Bool =
@@ -29,7 +41,14 @@ enum GatedDeltaConvolution {
     /// `(convInput, silu(conv1d(convInput)))` for `convState [B, K-1, C]`,
     /// `inputs [B, S, C]` and the depthwise weight `[C, K, 1]`; nil where not
     /// covered (the unfused ops are the caller's).
-    static func apply(state: MLXArray, inputs: MLXArray, weight: MLXArray) -> (
+    ///
+    /// `preciseSigmoid`: the SiLU's sigmoid with `metal::precise::exp`, MLX's
+    /// `Sigmoid` functor, so the output equals the unfused depthwise conv +
+    /// compiled `silu` bit for bit (Qwen4). False keeps `metal::exp`, the
+    /// Qwen 3.5/3.6 canonical kernel's bits.
+    static func apply(
+        state: MLXArray, inputs: MLXArray, weight: MLXArray, preciseSigmoid: Bool = false
+    ) -> (
         convInput: MLXArray, output: MLXArray
     )? {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu,
@@ -48,7 +67,8 @@ enum GatedDeltaConvolution {
         let kept = taps - 1
         let outputs = kernel(
             [state, inputs, weight],
-            template: [("T", inputs.dtype), ("KS", taps), ("C", channels), ("S", steps)],
+            template: [("T", inputs.dtype), ("KS", taps), ("C", channels), ("S", steps),
+                ("PRECISE", preciseSigmoid)],
             grid: (channels, kept + steps, batch), threadGroup: (min(256, channels), 1, 1),
             outputShapes: [[batch, kept + steps, channels], [batch, steps, channels]],
             outputDTypes: [inputs.dtype, inputs.dtype])
@@ -67,6 +87,15 @@ enum GatedDeltaConvolution {
           template <typename U>
           U operator()(U x) thread {
             auto y = 1 / (1 + metal::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+
+        // MLX's `Sigmoid` functor exactly (`metal::precise::exp`).
+        struct GdnSigmoidPrecise {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
             return (x < 0) ? y : 1 - y;
           }
         };
@@ -98,7 +127,7 @@ enum GatedDeltaConvolution {
                 * w[c * w_strides[0] + i * w_strides[1]];
           }
           const T conv = static_cast<T>(acc);
-          const T sig = GdnSigmoid()(conv);
+          const T sig = PRECISE ? GdnSigmoidPrecise()(conv) : GdnSigmoid()(conv);
           const T activated = conv * sig;
           conv_out[(size_t(b) * S + t) * C + c] = activated;
         }
