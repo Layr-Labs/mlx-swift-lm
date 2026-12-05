@@ -80,7 +80,8 @@ extension Inkling2AttentionInputs {
     public func column(_ j: Int) -> Inkling2AttentionInputs {
         Inkling2AttentionInputs(
             queries: queries[0..., 0..., j ..< j + 1], keys: keys, values: values,
-            relativeLogits: relativeLogits[0..., 0..., j ..< j + 1],
+            relativeLogits: relativeLogits.ndim == 4
+                ? relativeLogits[0..., 0..., j ..< j + 1] : relativeLogits,
             relativeStates: relativeStates[0..., j ..< j + 1],
             relativeProjection: relativeProjection,
             sinks: sinks[0..., 0..., j ..< j + 1], positions: positions[0..., j ..< j + 1],
@@ -92,7 +93,8 @@ extension Inkling2AttentionInputs {
         func pick(_ x: MLXArray) -> MLXArray { x.dim(0) == 1 ? x : x[i ..< i + 1] }
         return Inkling2AttentionInputs(
             queries: pick(queries), keys: pick(keys), values: pick(values),
-            relativeLogits: pick(relativeLogits), relativeStates: pick(relativeStates),
+            relativeLogits: relativeLogits.ndim == 4 ? pick(relativeLogits) : relativeLogits,
+            relativeStates: pick(relativeStates),
             relativeProjection: relativeProjection, sinks: pick(sinks),
             positions: pick(positions), window: window, scale: scale, isPrefill: isPrefill)
     }
@@ -101,6 +103,9 @@ extension Inkling2AttentionInputs {
 /// One CBv2 step: positions from the slot caches' host offsets, conv states
 /// gathered from and staged into the rows' recurrent transactions.
 final class Inkling2EngineStepState: Inkling2StepState {
+    var needsRelativeLogits: Bool {
+        !(core is Inkling2KernelAttentionCore) || !Inkling2Kernels.lazyRelLogitsActive
+    }
     let positions: MLXArray
     let caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
@@ -111,7 +116,11 @@ final class Inkling2EngineStepState: Inkling2StepState {
     /// Verify windows stage every position's state (`stageCaptured`) so the
     /// engine can keep the accepted prefix.
     let capturesPositions: Bool
+    var capturesConvPositions: Bool { capturesPositions }
     private var inputs: [Int: [MLXArray]] = [:]
+    private var stridedInputs: [Int: (conv: [MLXArray], ssm: [MLXArray])] = [:]
+    private var zeroConv: MLXArray?
+    private var zeroSSM: MLXArray?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
 
     init(
@@ -174,6 +183,51 @@ final class Inkling2EngineStepState: Inkling2StepState {
         ]
         inputs[slot] = split
         return split
+    }
+
+    /// Per-row packed states (`conv`: `[1, k, 2*kv]`, `ssm`: `[1, k, 2*hidden]`)
+    /// for multi-slot (`B = 2..8`) layer kernels without launching `rowStateGatherKernel`.
+    func stridedStates(slot: Int) -> (conv: [MLXArray], ssm: [MLXArray])? {
+        guard Inkling2Kernels.stateStridedActive,
+            recurrentState.count >= 2, recurrentState.count <= 8
+        else { return nil }
+        if let cached = stridedInputs[slot] { return cached }
+        let k = configuration.convKernelSize - 1
+        guard k > 0 else { return nil }
+        let kv = channels(.key)
+        let hidden = channels(.postAttention)
+        let convShape = [1, k, 2 * kv]
+        let ssmShape = [1, k, 2 * hidden]
+        var convRows: [MLXArray] = []
+        var ssmRows: [MLXArray] = []
+        convRows.reserveCapacity(recurrentState.count)
+        ssmRows.reserveCapacity(recurrentState.count)
+        for evaluation in recurrentState {
+            let state = evaluation.inputState(modelLayerIndex: slot)
+            let c: MLXArray
+            if let existing = state?.conv {
+                c = existing
+            } else {
+                let z = zeroConv ?? MLXArray.zeros(convShape, dtype: dtype)
+                zeroConv = z
+                c = z
+            }
+            let s: MLXArray
+            if let existing = state?.ssm {
+                s = existing
+            } else {
+                let z = zeroSSM ?? MLXArray.zeros(ssmShape, dtype: dtype)
+                zeroSSM = z
+                s = z
+            }
+            guard c.shape == convShape, c.dtype == dtype, s.shape == ssmShape, s.dtype == dtype
+            else { return nil }
+            convRows.append(contiguous(c))
+            ssmRows.append(contiguous(s))
+        }
+        let result = (conv: convRows, ssm: ssmRows)
+        stridedInputs[slot] = result
+        return result
     }
 
     func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? {
@@ -316,6 +370,11 @@ extension Inkling2Model {
         capture: Set<Int> = [], capturesPositions: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let embeddings = inputEmbedding ?? model.embed(tokens)
+        if !Inkling2PrefillStep.active,
+            Inkling2PostPrefillCacheTrim.consumeIfPending(for: self)
+        {
+            Memory.clearCache()
+        }
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))
         let state = Inkling2EngineStepState(
@@ -323,8 +382,20 @@ extension Inkling2Model {
             recurrentState: recurrentState, length: embeddings.dim(1), positionIds: positionIds,
             core: pagedAttentionCore, dtype: activationDType,
             capturesPositions: capturesPositions)
+        let flushEvery =
+            (!Inkling2PrefillStep.active && embeddings.dim(1) > 1)
+            ? Self.activeVerifyFlushEvery : 0
+        let totalVisits = configuration.text.visitCount
+        let visitOutput: ((Int, MLXArray) -> Void)? =
+            flushEvery > 0
+            ? { visit, next in
+                if (visit + 1) % flushEvery == 0, visit + 1 < totalVisits {
+                    asyncEval(next)
+                }
+            } : nil
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
-            model(embeddings: embeddings, state: state, capture: capture)
+            model(
+                embeddings: embeddings, state: state, capture: capture, visitOutput: visitOutput)
         }
     }
 
@@ -436,13 +507,17 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
+        let prefillTokens = inputEmbedding?.dim(1) ?? inputs.dim(1)
+        if let threshold = Self.activePostPrefillClearCacheThreshold, prefillTokens >= threshold {
+            Inkling2PostPrefillCacheTrim.markPending(for: self)
+        }
         let hidden = Inkling2PrefillStep.$active.withValue(true) {
             cbv2Hidden(
                 inputs, inputEmbedding: inputEmbedding, cache: cache,
                 recurrentState: recurrentState, positionIds: positionIds
             ).hidden
         }
-        Inkling2Diagnostics.step(self, "prefill-built", inputEmbedding?.dim(1) ?? inputs.dim(1))
+        Inkling2Diagnostics.step(self, "prefill-built", prefillTokens)
         switch requirement {
         case .evaluationOnly:
             return hidden[0..., -1, 0 ..< 1]
@@ -494,5 +569,71 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+
+    static let verifyFlushEveryKey = "DARKBLOOM_INKLING2_VERIFY_FLUSH_EVERY"
+
+    static let defaultVerifyFlushEvery = 12
+
+    /// Mid-verify `asyncEval` cadence in visits (`0` disables; default `12`).
+    static let verifyFlushEvery: Int = parseVerifyFlushEvery(
+        ProcessInfo.processInfo.environment[verifyFlushEveryKey])
+
+    @TaskLocal static var verifyFlushEveryOverride: Int? = nil
+
+    static var activeVerifyFlushEvery: Int {
+        max(0, verifyFlushEveryOverride ?? verifyFlushEvery)
+    }
+
+    static func parseVerifyFlushEvery(_ raw: String?) -> Int {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+            let value = Int(raw)
+        else { return defaultVerifyFlushEvery }
+        return max(0, min(value, 48))
+    }
+
+    static let postPrefillClearCacheKey = "DARKBLOOM_INKLING2_POST_PREFILL_CLEAR_CACHE"
+    static let defaultPostPrefillClearCacheThreshold = 4096
+
+    /// Minimum prefill chunk tokens after which MLX's allocator cache is trimmed
+    /// on the transition to decode/verify (default off unless set via `1`/`true`
+    /// or an explicit positive integer threshold).
+    static let postPrefillClearCacheThreshold: Int? = parsePostPrefillClearCache(
+        ProcessInfo.processInfo.environment[postPrefillClearCacheKey])
+
+    @TaskLocal static var postPrefillClearCacheOverride: Int? = nil
+
+    static var activePostPrefillClearCacheThreshold: Int? {
+        if let override = postPrefillClearCacheOverride {
+            return override > 0 ? override : nil
+        }
+        return postPrefillClearCacheThreshold
+    }
+
+    static func parsePostPrefillClearCache(_ raw: String?) -> Int? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return nil }
+        if ["0", "false", "off", "no"].contains(raw) { return nil }
+        if ["1", "true", "on", "yes"].contains(raw) {
+            return defaultPostPrefillClearCacheThreshold
+        }
+        guard let value = Int(raw) else { return nil }
+        return value > 0 ? value : nil
+    }
+}
+
+private enum Inkling2PostPrefillCacheTrim {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var pendingModels: Set<ObjectIdentifier> = []
+
+    static func markPending(for model: Inkling2Model) {
+        let id = ObjectIdentifier(model)
+        lock.withLock { _ = pendingModels.insert(id) }
+    }
+
+    static func consumeIfPending(for model: Inkling2Model) -> Bool {
+        let id = ObjectIdentifier(model)
+        return lock.withLock { pendingModels.remove(id) != nil }
     }
 }

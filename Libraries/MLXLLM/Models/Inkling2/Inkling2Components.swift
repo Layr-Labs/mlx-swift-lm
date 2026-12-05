@@ -181,6 +181,23 @@ final class Inkling2MessageGate: Module {
     final class Fused: @unchecked Sendable { var weight: MLXArray? }
     private let _fused = Fused()
 
+    /// Exact BF16 copies of `(down, forget, gain)` for `Inkling2GateNAX`,
+    /// populated during `prepare()` or lazily on first prefill call.
+    struct NAXWeights {
+        let down: MLXArray
+        let forget: MLXArray
+        let gain: MLXArray
+        let sources: [MLXArray]
+    }
+
+    private final class NAXCache: @unchecked Sendable {
+        let lock = NSLock()
+        var checked = false
+        var weights: NAXWeights?
+        var sources: [MLXArray] = []
+    }
+    private let _nax = NAXCache()
+
     /// One product for both gates. Each column equals its separate product:
     /// the per-row gemv (K = 64) and the prefill kernel reduce a column the
     /// same way whatever the matrix height (Inkling2ConcatenatedProjectionTests).
@@ -200,7 +217,50 @@ final class Inkling2MessageGate: Module {
         _fused.weight = fused
     }
 
-    func invalidateFusedGates() { _fused.weight = nil }
+    func prepareNAXGates() {
+        _ = naxWeights()
+    }
+
+    func invalidateNAXGates() {
+        _nax.lock.withLock {
+            _nax.checked = false
+            _nax.weights = nil
+            _nax.sources = []
+        }
+    }
+
+    func naxWeights() -> NAXWeights? {
+        let currentSources = [down, forget, gain]
+        if let hit = _nax.lock.withLock({ () -> NAXWeights?? in
+            guard _nax.checked, _nax.sources.count == 3,
+                zip(_nax.sources, currentSources).allSatisfy({ $0 === $1 })
+            else { return nil }
+            return .some(_nax.weights)
+        }) {
+            return hit
+        }
+        let resolved: NAXWeights?
+        if let d = Inkling2GateNAX.exactBF16(down),
+            let f = Inkling2GateNAX.exactBF16(forget),
+            let g = Inkling2GateNAX.exactBF16(gain)
+        {
+            eval(d, f, g)
+            resolved = NAXWeights(down: d, forget: f, gain: g, sources: currentSources)
+        } else {
+            resolved = nil
+        }
+        _nax.lock.withLock {
+            _nax.checked = true
+            _nax.weights = resolved
+            _nax.sources = currentSources
+        }
+        return resolved
+    }
+
+    func invalidateFusedGates() {
+        _fused.weight = nil
+        invalidateNAXGates()
+    }
 
     override func update(
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
@@ -220,6 +280,12 @@ final class Inkling2MessageGate: Module {
     }
 
     func callAsFunction(_ h: MLXArray, message m: MLXArray) -> MLXArray {
+        if !Inkling2RowExact.active, Inkling2GateNAX.active, let w = naxWeights(),
+            let y = Inkling2GateNAX.applySingle(
+                h, message: m, down: w.down, forget: w.forget, gain: w.gain)
+        {
+            return y
+        }
         let h = h.asType(.float32)
         let m = m.asType(.float32)
         let mixed: MLXArray

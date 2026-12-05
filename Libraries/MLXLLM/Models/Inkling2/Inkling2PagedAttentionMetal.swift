@@ -1198,6 +1198,339 @@ enum Inkling2PagedAttentionMetal {
             }
         """#
 
+    /// Neural-accelerator split/direct kernel for multi-token decode/verify
+    /// (`2 <= L <= 16`). One threadgroup per `(row, kv head, partition)`, with
+    /// one simdgroup per query head `h = kvh * GQA + sg` owning all `L` queries
+    /// of that head (`NR = 1` for `L <= 8`, `NR = 2` for `9 <= L <= 16`). Reads
+    /// whole 16-token pages directly without threadgroup K/V staging.
+    static let naxSplitBody = naxSplitCore + "\n" + naxSplitEpilogue
+    static let naxDirectBody = naxSplitCore + "\n" + naxDirectEpilogue
+
+    static let naxSplitCore = #"""
+            constexpr int NF = D / 16;          // dim fragments
+            constexpr int NK = BK / 16;         // 16-key tiles per step (2 or 4)
+            constexpr int NH = BK == 64 ? 3 : 2;
+            constexpr int SW = NH * 32;         // scratch row stride (64 or 96)
+            const uint lane = thread_index_in_simdgroup;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_position_in_threadgroup.x;
+            const int L = TM ? q_shape[1] : q_shape[2];
+            const int QH = TM ? q_shape[2] : q_shape[1];
+            const int KVH = TM ? knew_shape[2] : knew_shape[1];
+            PAGES_DECL
+            const int kvh = threadgroup_position_in_grid.x;
+            const int h = kvh * GQA + (int)sg;
+            ITEM_DECL
+            const int maxp = tables_shape[1];
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0
+                && thread_position_in_grid.z == 0) {
+                fence[0] = wfence[0] + 1;
+            }
+            const device int32_t* info = rowinfo + b * 8;
+            const int qstart = info[0];
+            const int base = info[1];
+            const int tlen = info[2];
+            const int window = info[3];
+            const float scale_log2e = as_type<float>(info[4]);
+            if (HAS_WRITE && z == 0) {
+                ink2::write_new_tokens<T, S, D, 32 * GQA, TM>(
+                    b, kvh, KVH, L, 0, L - 1, knew, vnew, tables + (size_t)b * maxp, tlen, qstart,
+                    pages, tid);
+            }
+            const int p = ink2::lowest_key(qstart, base, window) / PTOK + z;
+            const int qfirst = qstart;
+            const int qlast = qstart + L - 1;
+            const int kmin = ink2::lowest_key(qfirst, base, window);
+            const int klo = max(p * PTOK, kmin);
+            const int khi = min((p + 1) * PTOK - 1, qlast);
+            if (klo > khi) return;
+            const short2 fc = na::coord(lane);
+            int qpos[2] = {-1, -1};
+            int lo[2] = {0x7fffffff, 0x7fffffff};
+            bool present[2] = {false, false};
+            const device T* qrow[2] = {nullptr, nullptr};
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < NR; r++) {
+                const int i = fc.y + r * 8;
+                present[r] = i < L;
+                if (present[r]) {
+                    qpos[r] = qstart + i;
+                    lo[r] = ink2::lowest_key(qpos[r], base, window);
+                    qrow[r] = q + (size_t)ink2::io_row<TM>(b, h, i, QH, L) * D;
+                }
+            }
+            const int kall_lo = ink2::lowest_key(qlast, base, window);
+            const int kall_hi = qfirst;
+            vec<T, 8> qf[NF];
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < NF; c++) {
+                qf[c] = vec<T, 8>(T(0));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < NR; r++) {
+                    if (present[r]) {
+                        const vec<T, 4> x =
+                            *reinterpret_cast<const device vec<T, 4>*>(qrow[r] + c * 16 + fc.x);
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) qf[c][r * 4 + e] = x[e];
+                    }
+                }
+            }
+            vec<T, 8> rf = vec<T, 8>(T(0));
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < NR; r++) {
+                if (BIAS == 1 && present[r]) {
+                    const uint row = ink2::io_row<TM>(b, h, fc.y + r * 8, QH, L);
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) {
+                        const int t = fc.x + e;
+                        rf[r * 4 + e] = t < DREL ? T(rel[(size_t)row * DREL + t]) : T(0);
+                    }
+                }
+            }
+            vec<float, 8> o[NF];
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < NF; c++) o[c] = 0.0f;
+            float m[2] = {-FLT_MAX, -FLT_MAX};
+            float l[2] = {0.0f, 0.0f};
+            threadgroup float scratch_all[GQA * 8 * NR * SW];
+            threadgroup float* scratch = scratch_all + sg * 8 * NR * SW;
+            const device int32_t* table = tables + (size_t)b * maxp;
+            const size_t head = (size_t)kvh * S * D;
+            const int dense_stride = TM ? KVH * D : D;
+            const device T* kn = knew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            const device T* vn = vnew + (size_t)ink2::io_row<TM>(b, kvh, 0, KVH, L) * D;
+            for (int k0 = (klo / BK) * BK; k0 <= khi; k0 += BK) {
+                const bool interior = k0 >= kall_lo && k0 + BK - 1 <= kall_hi;
+                const device T* kp[2 * NK];
+                const device T* vp[2 * NK];
+                if (k0 >= klo && k0 + BK - 1 < qstart) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int pg = 0; pg < BK / S; pg++) {
+                        const int entry = table[(k0 / S + pg) % tlen];
+                        kp[pg * 2] = pages.key_page(entry) + head + fc.y * D;
+                        vp[pg * 2] = pages.value_page(entry) + head + fc.y * D;
+                        kp[pg * 2 + 1] = kp[pg * 2] + 8 * D;
+                        vp[pg * 2 + 1] = vp[pg * 2] + 8 * D;
+                    }
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (int j = 0; j < 2 * NK; j++) {
+                        const int pos = k0 + fc.y + j * 8;
+                        kp[j] = nullptr;
+                        vp[j] = nullptr;
+                        if (pos >= klo && pos <= khi) {
+                            if (pos >= qstart) {
+                                kp[j] = kn + (size_t)(pos - qstart) * dense_stride;
+                                vp[j] = vn + (size_t)(pos - qstart) * dense_stride;
+                            } else {
+                                const int entry = table[(pos / S) % tlen];
+                                kp[j] = pages.key_page(entry) + head + (pos % S) * D;
+                                vp[j] = pages.value_page(entry) + head + (pos % S) * D;
+                            }
+                        }
+                    }
+                }
+                vec<float, 8> s[NK];
+                _Pragma("clang loop unroll(full)")
+                for (int kt = 0; kt < NK; kt++) s[kt] = 0.0f;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kh = 0; kh < NK / 2; kh++) {
+                        vec<T, 8> ka, kb;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const device T* ptrA = kp[kh * 4 + r];
+                            const device T* ptrB = kp[kh * 4 + 2 + r];
+                            const vec<T, 4> x = ptrA
+                                ? *reinterpret_cast<const device vec<T, 4>*>(ptrA + c * 16 + fc.x)
+                                : vec<T, 4>(0);
+                            const vec<T, 4> y = ptrB
+                                ? *reinterpret_cast<const device vec<T, 4>*>(ptrB + c * 16 + fc.x)
+                                : vec<T, 4>(0);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) { ka[r * 4 + e] = x[e]; kb[r * 4 + e] = y[e]; }
+                        }
+                        na::mma<float, T, T, true>(s[kh * 2], s[kh * 2 + 1], qf[c], ka, kb);
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int kt = 0; kt < NK; kt++) s[kt] *= scale_log2e;
+                const int dbase = qfirst - (k0 + BK - 1);
+                if (BIAS == 1 && dbase < REL) {
+                    vec<float, 8> acc[2 * NH];
+                    _Pragma("clang loop unroll(full)")
+                    for (int u = 0; u < 2 * NH; u++) acc[u] = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int hh = 0; hh < NH; hh++) {
+                        vec<T, 8> p0, p1;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const int t = fc.y + r * 8;
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int d0 = dbase + hh * 32 + fc.x + e;
+                                const int d1 = d0 + 16;
+                                p0[r * 4 + e] = (t < DREL && d0 >= 0 && d0 < REL)
+                                    ? T(proj[t * REL + d0]) : T(0);
+                                p1[r * 4 + e] = (t < DREL && d1 >= 0 && d1 < REL)
+                                    ? T(proj[t * REL + d1]) : T(0);
+                            }
+                        }
+                        na::mma<float, T, T, false>(acc[hh * 2], acc[hh * 2 + 1], rf, p0, p1);
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int hh = 0; hh < NH; hh++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < NR; r++) {
+                            const int row = fc.y + r * 8;
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                scratch[row * SW + hh * 32 + fc.x + e] = acc[hh * 2][r * 4 + e];
+                                scratch[row * SW + hh * 32 + 16 + fc.x + e] =
+                                    acc[hh * 2 + 1][r * 4 + e];
+                            }
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < NR; r++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int d = qpos[r] - (k0 + kt * 16 + fc.x + e);
+                                if (d >= 0 && d < REL) {
+                                    s[kt][r * 4 + e] += scratch[(fc.y + r * 8) * SW
+                                        + clamp(d - dbase, 0, SW - 1)] * na::kLog2e;
+                                }
+                            }
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (!interior) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < NR; r++) {
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) {
+                                const int k = k0 + kt * 16 + fc.x + e;
+                                const bool ok = present[r] && k >= lo[r] && k <= qpos[r];
+                                s[kt][r * 4 + e] = ok ? s[kt][r * 4 + e] : -INFINITY;
+                            }
+                        }
+                    }
+                }
+                float corr[2] = {1.0f, 1.0f};
+                vec<float, 8> pvec[NK];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < NR; r++) {
+                    float tmax = -INFINITY;
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        tmax = max(tmax, max(max(s[kt][r * 4], s[kt][r * 4 + 1]),
+                                             max(s[kt][r * 4 + 2], s[kt][r * 4 + 3])));
+                    }
+                    tmax = max(tmax, simd_shuffle_xor(tmax, ushort(1)));
+                    tmax = max(tmax, simd_shuffle_xor(tmax, ushort(8)));
+                    const float mn = max(m[r], tmax);
+                    corr[r] = fast::exp2(m[r] - mn);
+                    float ps = 0.0f;
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) {
+                            const float pv = fast::exp2(s[kt][r * 4 + e] - mn);
+                            pvec[kt][r * 4 + e] = pv;
+                            ps += pv;
+                        }
+                    }
+                    ps += simd_shuffle_xor(ps, ushort(1));
+                    ps += simd_shuffle_xor(ps, ushort(8));
+                    l[r] = fma(l[r], corr[r], ps);
+                    m[r] = mn;
+                }
+                if (NR == 1) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) pvec[kt][4 + e] = 0.0f;
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < NR; r++) {
+                        _Pragma("clang loop unroll(full)")
+                        for (int e = 0; e < 4; e++) o[c][r * 4 + e] *= corr[r];
+                    }
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c += 2) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int kt = 0; kt < NK; kt++) {
+                        vec<T, 8> va, vb;
+                        _Pragma("clang loop unroll(full)")
+                        for (int r = 0; r < 2; r++) {
+                            const device T* src = vp[kt * 2 + r];
+                            const vec<T, 4> x = src
+                                ? *reinterpret_cast<const device vec<T, 4>*>(src + c * 16 + fc.x)
+                                : vec<T, 4>(0);
+                            const vec<T, 4> y = src
+                                ? *reinterpret_cast<const device vec<T, 4>*>(
+                                    src + (c + 1) * 16 + fc.x)
+                                : vec<T, 4>(0);
+                            _Pragma("clang loop unroll(full)")
+                            for (int e = 0; e < 4; e++) { va[r * 4 + e] = x[e]; vb[r * 4 + e] = y[e]; }
+                        }
+                        na::mma<float, float, T, false>(o[c], o[c + 1], pvec[kt], va, vb);
+                    }
+                }
+            }
+        """#
+
+    static let naxSplitEpilogue = #"""
+            const size_t slots = (size_t)nrows * QH * L * maxparts;
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < NR; r++) {
+                const bool publish =
+                    present[r] && lo[r] <= (p + 1) * PTOK - 1 && qpos[r] >= p * PTOK;
+                if (!publish) continue;
+                const int i = fc.y + r * 8;
+                const size_t slot = ((size_t)(b * QH + h) * L + i) * maxparts + z;
+                device float* dst = partials + slot * D;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) dst[c * 16 + fc.x + e] = o[c][r * 4 + e];
+                }
+                if (fc.x == 0) {
+                    partials[slots * D + slot * 2] = m[r];
+                    partials[slots * D + slot * 2 + 1] = l[r];
+                }
+            }
+        """#
+
+    static let naxDirectEpilogue = #"""
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < NR; r++) {
+                if (!present[r]) continue;
+                const int i = fc.y + r * 8;
+                const float2 f = ink2::sink_factors(
+                    m[r], l[r], float(sinks[ink2::io_row<TM>(b, h, i, QH, L)]));
+                device T* orow = out + ((size_t)(b * L + i) * QH + h) * D;
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < NF; c++) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 4; e++) {
+                        orow[c * 16 + fc.x + e] = T(ink2::finish_value(o[c][r * 4 + e], f));
+                    }
+                }
+            }
+        """#
+
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
     /// query tile of QPT queries); pages are staged once for all its blocks,
     /// partitions run in order and merge in registers.

@@ -851,6 +851,944 @@ extension KernelTests {
             let cos = Self.cosine(ours, plain)
             print("INKLING2_KERNELS module \(format) kernel vs plain cosine \(cos)")
             #expect(cos >= 0.9999)
+
+            // Verify fused `selectAndPlan` produces bit-exact MoE outputs vs separate `select` + `plan`.
+            let fusedMoe = Inkling2RowExact.$active.withValue(true) {
+                Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(true) { moe(x) }
+                }
+            }
+            let unfusedMoe = Inkling2RowExact.$active.withValue(true) {
+                Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(false) { moe(x) }
+                }
+            }
+            eval(fusedMoe, unfusedMoe)
+            #expect(Self.bitsEqual(fusedMoe, unfusedMoe))
+        }
+
+        /// Fused `selectAndPlan` produces the exact `indices`, `weights`,
+        /// `selection`, `items` and `order` bits of separate `select` +
+        /// `planRouting` across multi-row shapes, non-32-multiple experts,
+        /// single-wave vs multi-wave row loops, and tie/saturation edges.
+        @Test func selectAndPlanMatchesSelectAndPlanBitForBit() throws {
+            for (experts, topK) in [(8, 2), (40, 4), (128, 8), (256, 8)] {
+                let router = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                SyntheticModel.randomize(router, seed: UInt64(experts * 31 + topK))
+                eval(router)
+
+                for rows in [2, 3, 8, 9, 16, 33] {
+                    var logits = MLXRandom.normal(
+                        [rows, experts], key: MLXRandom.key(UInt64(rows * 100 + experts)))
+                    // Inject ties and saturated logits on edge rows.
+                    logits[0, 0 ..< min(experts, 6)] = MLXArray(
+                        [Float](
+                            repeating: 0.25, count: min(experts, 6)))
+                    logits[1, 0] = MLXArray(Float(100.0))
+                    if experts > 1 { logits[1, 1] = MLXArray(Float(-100.0)) }
+                    if experts > 2 { logits[1, 2] = MLXArray(Float(-0.0)) }
+                    eval(logits)
+
+                    let (refIdx, refWts, refSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let pairs = rows * topK
+                    let slots = min(experts, pairs) + pairs / 64
+                    let refPlan = Inkling2Kernels.planRouting(
+                        refIdx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    let fused = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)
+                        }
+                    }
+                    #expect(fused != nil, "experts=\(experts) rows=\(rows)")
+                    guard let fused else { continue }
+                    eval(refIdx, refWts, refSel, refPlan[0], refPlan[1])
+                    eval(
+                        fused.indices, fused.weights, fused.selection, fused.plan[0], fused.plan[1])
+
+                    #expect(
+                        Self.bitsEqual(fused.indices, refIdx),
+                        "indices mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.weights, refWts),
+                        "weights mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.selection, refSel),
+                        "selection mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.plan[0], refPlan[0]),
+                        "items mismatch experts=\(experts) rows=\(rows)")
+                    #expect(
+                        Self.bitsEqual(fused.plan[1], refPlan[1]),
+                        "order mismatch experts=\(experts) rows=\(rows)")
+                }
+            }
+        }
+
+        /// `INKLING2_KERNELS_BENCH=1`: A/B latency of fused multi-row
+        /// `selectAndPlan` vs unfused `select` + `planRouting` at real shapes
+        /// (`experts = 128`, `topK = 8`), verifying bit-exactness on all five outputs.
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["INKLING2_KERNELS_BENCH"] == "1"))
+        func benchSelectAndPlan() throws {
+            let experts = 128
+            let topK = 8
+            let router = Inkling2Router(
+                hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+            SyntheticModel.randomize(router, seed: 42)
+            eval(router)
+
+            for rows in [2, 4, 8, 16, 32] {
+                let pairs = rows * topK
+                let slots = min(experts, pairs) + pairs / Inkling2Kernels.pairsPerChunk
+                let logits = MLXRandom.normal(
+                    [rows, experts], key: MLXRandom.key(UInt64(900 + rows)))
+                eval(logits)
+
+                let (refIdx, refWts, refSel) = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.select(router, logits: logits)
+                }
+                let refPlan = Inkling2Kernels.planRouting(
+                    refIdx, experts: experts, topK: topK, rows: rows, slots: slots)
+                let fusedCheck = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                        Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                    }
+                }
+                eval(refIdx, refWts, refSel, refPlan[0], refPlan[1])
+                eval(
+                    fusedCheck.indices, fusedCheck.weights, fusedCheck.selection,
+                    fusedCheck.plan[0], fusedCheck.plan[1])
+                #expect(Self.bitsEqual(fusedCheck.indices, refIdx))
+                #expect(Self.bitsEqual(fusedCheck.weights, refWts))
+                #expect(Self.bitsEqual(fusedCheck.selection, refSel))
+                #expect(Self.bitsEqual(fusedCheck.plan[0], refPlan[0]))
+                #expect(Self.bitsEqual(fusedCheck.plan[1], refPlan[1]))
+
+                func time48(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 3 {
+                        var outs: [MLXArray] = []
+                        for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                        eval(outs)
+                    }
+                    let start = Date()
+                    let n = 25
+                    for _ in 0 ..< n {
+                        var outs: [MLXArray] = []
+                        for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                        eval(outs)
+                    }
+                    return Date().timeIntervalSince(start) / Double(n) * 1000
+                }
+
+                func time1(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 10 { eval(body()) }
+                    let start = Date()
+                    let n = 100
+                    for _ in 0 ..< n { eval(body()) }
+                    return Date().timeIntervalSince(start) / Double(n) * 1_000_000
+                }
+
+                let fused48 = time48 {
+                    let r = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                        }
+                    }
+                    return [r.indices, r.weights, r.plan[0], r.plan[1]]
+                }
+                let unfused48 = time48 {
+                    let (idx, wts, _) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let plan = Inkling2Kernels.planRouting(
+                        idx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    return [idx, wts, plan[0], plan[1]]
+                }
+                let fused1 = time1 {
+                    let r = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                            Inkling2Kernels.selectAndPlan(router, logits: logits)!
+                        }
+                    }
+                    return [r.indices, r.weights, r.plan[0], r.plan[1]]
+                }
+                let unfused1 = time1 {
+                    let (idx, wts, _) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.select(router, logits: logits)
+                    }
+                    let plan = Inkling2Kernels.planRouting(
+                        idx, experts: experts, topK: topK, rows: rows, slots: slots)
+                    return [idx, wts, plan[0], plan[1]]
+                }
+                let speedup = unfused48 / fused48
+                let saved48 = unfused48 - fused48
+                print(
+                    String(
+                        format:
+                            "INKLING2_BENCH selectAndPlan rows=%d fused_48x_ms=%.3f unfused_48x_ms=%.3f speedup=%.2fx saved_48x_ms=%.3f fused_1x_us=%.1f unfused_1x_us=%.1f bits_equal=true",
+                        rows, fused48, unfused48, speedup, saved48, fused1, unfused1))
+            }
+        }
+
+        @Test func gateTailFusedIsBitExact() throws {
+            let model = try Inkling2ModelTests.makeModel(seed: 51)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            let c = model.model.configuration
+            let layer = model.model.layers[c.loop.coreStart]
+            let h = c.hiddenSize
+            guard let controllers = layer.controllers else {
+                Issue.record("loop layer without message gates")
+                return
+            }
+            for rows in [4, 8] {
+                for (gates, msg0, normW) in [
+                    ([controllers.mlp], 3, layer.mlpNorm.weight),
+                    (
+                        [controllers.query, controllers.key, controllers.value], 0,
+                        (layer.inputNorm ?? layer.queryNorm!).weight
+                    ),
+                ] {
+                    let nn = gates.count
+                    let pre = MLXRandom.normal(
+                        [nn, rows, 2 * h], key: MLXRandom.key(UInt64(500 + rows + nn))
+                    )
+                    .asType(.bfloat16)
+                    let hg = MLXRandom.normal(
+                        [nn, rows, h], key: MLXRandom.key(UInt64(510 + rows + nn)))
+                    let msg = MLXRandom.normal(
+                        [rows, 4, h], key: MLXRandom.key(UInt64(520 + rows + nn))
+                    )
+                    .asType(.bfloat16)
+                    let norms = Array(repeating: normW, count: nn)
+                    let ref = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.messageGatesPartial(
+                                gates, pre: pre, hg: hg, messages: msg, msg0: msg0, norms: norms,
+                                dtype: .bfloat16, rows: rows, hidden: h
+                            ).map {
+                                Inkling2Kernels.gateTailScale(
+                                    $0, norms: norms, eps: 1e-6, dtype: .bfloat16, rows: rows,
+                                    hidden: h)
+                            }
+                        })
+                    let got = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$gateTailFusedOverride.withValue(true) {
+                                Inkling2Kernels.messageGatesFused(
+                                    gates, pre: pre, hg: hg, messages: msg, msg0: msg0,
+                                    norms: norms, eps: 1e-6, dtype: .bfloat16, rows: rows,
+                                    hidden: h)
+                            }
+                        })
+                    eval(ref, got)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(got, ref),
+                        "gateTailFused rows=\(rows) nn=\(nn)")
+                }
+            }
+        }
+
+        @Test func postMLPFastGateRelLogitsAndRouterSkipSelAreBitExact() async throws {
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = 128
+            text["head_dim"] = 128
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["d_rel"] = 16
+            text["sliding_window_size"] = 24
+            text["rel_extent"] = 32
+            text["log_scaling_n_floor"] = 16
+            base["text_config"] = text
+            let model = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, base))
+            SyntheticModel.randomize(model, seed: 61)
+            try model.prepare()
+
+            func forwardWithModes(
+                postMLP: Bool, gateTail: Bool, lazyRel: Bool, skipSel: Bool
+            ) -> [MLXArray] {
+                let state = Inkling2ModelTests.IncrementalState()
+                let prompt = Inkling2ModelTests.tokens(64, count: 16)
+                let step1 = Inkling2ModelTests.tokens(65, count: 1)
+                let verify8 = Inkling2ModelTests.tokens(66, count: 8)
+                return Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                        Inkling2Kernels.$postMLPFastOverride.withValue(postMLP) {
+                            Inkling2Kernels.$gateTailFusedOverride.withValue(gateTail) {
+                                Inkling2Kernels.$lazyRelLogitsOverride.withValue(lazyRel) {
+                                    Inkling2Kernels.$routerSkipSelOverride.withValue(skipSel) {
+                                        Inkling2RowExact.$active.withValue(true) {
+                                            state.begin(16)
+                                            let a = model.forward(prompt, state: state).logits
+                                            state.end(16)
+                                            state.begin(1)
+                                            let b = model.forward(step1, state: state).logits
+                                            state.end(1)
+                                            state.begin(8)
+                                            let c = model.forward(verify8, state: state).logits
+                                            state.end(8)
+                                            eval(a, b, c)
+                                            return [a, b, c]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ref = forwardWithModes(
+                postMLP: false, gateTail: false, lazyRel: false, skipSel: false)
+            let got = forwardWithModes(
+                postMLP: true, gateTail: true, lazyRel: true, skipSel: true)
+            for (i, (r, g)) in zip(ref, got).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "combined new kernels step \(i)")
+            }
+
+            // Also verify `Inkling2KernelAttentionCore` (CBv2 EngineV2 path) with lazyRelLogits ON vs OFF.
+            let bfModel = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, base))
+            SyntheticModel.randomize(bfModel, seed: 62)
+            bfModel.update(
+                parameters: ModuleParameters.unflattened(
+                    bfModel.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try bfModel.prepare()
+            eval(bfModel)
+
+            func runCBv2(allOn: Bool) async throws -> [Int] {
+                let kinds = bfModel.cbv2LayerKinds
+                let backend = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: PagedKVPoolConfig(
+                        capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                        nominalMaxSequenceLength: 64, segmentSizeBytes: 8 << 20,
+                        layerDTypes: Array(repeating: .bfloat16, count: kinds.count)))
+                let pagedCaches = backend.makeLayerCaches()
+                let caches = bfModel.newCacheV2 { index, _ in pagedCaches[index] }
+                let engine = EngineV2(
+                    model: CBv2SteppableLanguageModelAdapter(bfModel),
+                    layerKinds: kinds,
+                    backend: backend,
+                    cacheProvider: CBv2LayerCacheBank(caches: caches),
+                    sampler: CBv2GreedySampler(),
+                    schedulerConfig: CBv2SchedulerConfig(
+                        maxConcurrentRequests: 2, maxBatchedTokensPerStep: 64,
+                        prefillChunkSize: 32),
+                    admissionConfig: .init(watermarkFraction: 0))
+                let prompt = (0 ..< 16).map { ($0 * 7 + 3) % bfModel.vocabularySize }
+                let tokens: [Int] = try await Inkling2Kernels.$postMLPFastOverride.withValue(allOn)
+                {
+                    try await Inkling2Kernels.$gateTailFusedOverride.withValue(allOn) {
+                        try await Inkling2Kernels.$lazyRelLogitsOverride.withValue(allOn) {
+                            try await Inkling2Kernels.$routerSkipSelOverride.withValue(allOn) {
+                                let stream = try engine.submit(
+                                    CBv2Request(
+                                        id: CBv2RequestID(1), promptTokens: prompt,
+                                        sampling: CBv2SamplingParams(temperature: 0),
+                                        maxTokens: 12, stopTokens: [],
+                                        prefixCacheEnabled: false))
+                                var out: [Int] = []
+                                for await event in stream {
+                                    if case .delta(_, let dt, _) = event {
+                                        out.append(contentsOf: dt)
+                                    }
+                                }
+                                return out
+                            }
+                        }
+                    }
+                }
+                await engine.shutdown()
+                return tokens
+            }
+            let offTokens = try await runCBv2(allOn: false)
+            let onTokens = try await runCBv2(allOn: true)
+            #expect(offTokens.count == 12)
+            #expect(onTokens == offTokens, "CBv2 lazyRelLogits + fast kernels token parity")
+        }
+
+        /// Swapped grouped expert grid and TG sizes (64, 128, 256) with shared weight decode
+        /// (`blockFrom = 2`) produce bit-exact results across `.nvfp4`, `.mxfp8`, and `.dense`.
+        @Test(arguments: [Inkling2ExpertFormat.nvfp4, .mxfp8, .dense])
+        func groupedExpertSwappedAndTGsAreBitExact(format: Inkling2ExpertFormat) throws {
+            let savedFrom = Inkling2Kernels.expertGroupBlockFrom
+            let savedTileAt = Inkling2Kernels.expertGroupTileAt
+            let savedSwapped = Inkling2Kernels.expertGroupSwapped
+            let savedTG = Inkling2Kernels.expertGroupTG
+            defer {
+                Inkling2Kernels.expertGroupBlockFrom = savedFrom
+                Inkling2Kernels.expertGroupTileAt = savedTileAt
+                Inkling2Kernels.expertGroupSwapped = savedSwapped
+                Inkling2Kernels.expertGroupTG = savedTG
+            }
+            let hidden = 256
+            let intermediate = 128
+            let experts = 32
+            let topK = 4
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = hidden
+            text["intermediate_size"] = intermediate
+            text["n_routed_experts"] = experts
+            text["num_experts_per_tok"] = topK
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["head_dim"] = 64
+            base["text_config"] = text
+            let c = try SyntheticModel.configuration(Inkling2Configuration.self, base).text
+            let moe = Inkling2SparseMoE(c, format: format)
+            SyntheticModel.randomize(moe, seed: 73)
+            if format != .dense {
+                let make =
+                    format == .nvfp4
+                    ? Inkling2ComponentTests.nvfp4Bank : Inkling2ComponentTests.mxfp8Bank
+                let converted = try Inkling2Checkpoint.convertExperts(
+                    Inkling2ComponentTests.checkpoint(
+                        "w13", make(experts, 2 * intermediate, hidden, 71).tensors
+                    ).merging(
+                        Inkling2ComponentTests.checkpoint(
+                            "w2", make(experts, hidden, intermediate, 72).tensors)
+                    ) { a, _ in a }, configuration: c, layer: "test")
+                try moe.experts.update(
+                    parameters: ModuleParameters.unflattened(Array(converted)), verify: [.all])
+            } else {
+                moe.experts.update(
+                    parameters: ModuleParameters.unflattened(
+                        moe.experts.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }
+                    ))
+            }
+            for rows in [2, 4, 8, 16] {
+                let x =
+                    (MLXRandom.normal([1, rows, hidden], key: MLXRandom.key(UInt64(80 + rows)))
+                    * 0.5).asType(.bfloat16)
+                let ref: MLXArray = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.expertGroupBlockFrom = 9
+                        Inkling2Kernels.expertGroupTileAt = 0
+                        Inkling2Kernels.expertGroupSwapped = false
+                        Inkling2Kernels.expertGroupTG = 256
+                        return moe(x)
+                    }
+                }
+                eval(ref)
+                for swapped in [false, true] {
+                    for tg in [64, 128, 256] {
+                        let got: MLXArray = Inkling2RowExact.$active.withValue(true) {
+                            Inkling2Kernels.$override.withValue(true) {
+                                Inkling2Kernels.expertGroupBlockFrom = 2
+                                Inkling2Kernels.expertGroupTileAt = 0
+                                Inkling2Kernels.expertGroupSwapped = swapped
+                                Inkling2Kernels.expertGroupTG = tg
+                                return moe(x)
+                            }
+                        }
+                        eval(got)
+                        #expect(
+                            Self.bitsEqual(got, ref),
+                            "\(format) rows=\(rows) swapped=\(swapped) tg=\(tg)")
+                    }
+                }
+            }
+        }
+
+        /// Multi-row 1-pass parallel rank-select (`DARKBLOOM_INKLING2_ROUTER_RANK_SELECT`)
+        /// produces bit-exact `indices`, `weights`, `selection`, `items`, and `order` vs
+        /// the 8-round sequential `selectRowBody` across `rows = 1, 2, 4, 8`, including
+        /// adversarial exact-tie scores and non-finite/edge values.
+        @Test func routerRankSelectIsBitExact() throws {
+            let cases: [(experts: Int, topK: Int)] = [
+                (8, 2), (40, 4), (48, 36), (128, 8), (256, 8),
+            ]
+            for (experts, topK) in cases {
+                let router = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                SyntheticModel.randomize(router, seed: UInt64(experts * 37 + topK))
+                eval(router)
+
+                // Inject adversarial bias edge cases (exact ties, signed zero, infinities).
+                var biasArray = router.bias.asType(.float32).asArray(Float.self)
+                if experts >= 4 {
+                    biasArray[0] = -0.0
+                    biasArray[1] = 0.0
+                }
+                let advBiasRouter = Inkling2Router(
+                    hidden: 64, experts: experts, topK: topK, routeScale: 2.5)
+                try advBiasRouter.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("weight", router.weight),
+                        ("bias", MLXArray(biasArray, [experts])),
+                    ]), verify: [.all])
+                eval(advBiasRouter)
+
+                for rows in [1, 2, 4, 8] {
+                    var hostLogits = MLXRandom.normal(
+                        [rows, experts], key: MLXRandom.key(UInt64(rows * 1009 + experts))
+                    ).asArray(Float.self)
+
+                    // Row 0: adversarial exact ties (including signed zeros and large values).
+                    for e in 0 ..< min(experts, 10) {
+                        hostLogits[e] = e % 2 == 0 ? 0.0 : -0.0
+                    }
+                    if experts > 12 {
+                        for e in 10 ..< min(experts, 18) {
+                            hostLogits[e] = 0.375
+                        }
+                    }
+                    // Row 1+: non-finite & extreme values (+inf, -inf, +/-greatestFinite, NaN).
+                    if rows >= 2 {
+                        let base = experts
+                        hostLogits[base + 0] = Float.infinity
+                        hostLogits[base + 1] = -Float.infinity
+                        if experts > 2 { hostLogits[base + 2] = Float.greatestFiniteMagnitude }
+                        if experts > 3 { hostLogits[base + 3] = -Float.greatestFiniteMagnitude }
+                        if experts > 4 && experts - topK >= 2 {
+                            hostLogits[base + 4] = Float.nan
+                            hostLogits[base + 5] = Float.nan
+                        }
+                    }
+                    // Row 2+: all exact ties across every expert.
+                    if rows >= 3 {
+                        let base = 2 * experts
+                        for e in 0 ..< experts { hostLogits[base + e] = -0.25 }
+                    }
+                    // Row 3+: fewer than topK valid (> -inf) experts (exercises fallback).
+                    if rows >= 4 {
+                        let base = 3 * experts
+                        for e in 0 ..< experts { hostLogits[base + e] = Float.nan }
+                        hostLogits[base + 0] = 0.5
+                    }
+
+                    let logits = MLXArray(hostLogits, [rows, experts])
+                    eval(logits)
+
+                    let (offIdx, offWts, offSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$routerRankSelectOverride.withValue(false) {
+                            Inkling2Kernels.select(advBiasRouter, logits: logits)
+                        }
+                    }
+                    let (onIdx, onWts, onSel) = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$routerRankSelectOverride.withValue(true) {
+                            Inkling2Kernels.select(advBiasRouter, logits: logits)
+                        }
+                    }
+                    eval(offIdx, offWts, offSel, onIdx, onWts, onSel)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onIdx, offIdx),
+                        "select indices mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onWts, offWts),
+                        "select weights mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(onSel, offSel),
+                        "select selection mismatch experts=\(experts) topK=\(topK) rows=\(rows)")
+
+                    if rows >= 2 && rows * topK <= 2048 {
+                        let offPlan = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                                Inkling2Kernels.$routerRankSelectOverride.withValue(false) {
+                                    Inkling2Kernels.selectAndPlan(advBiasRouter, logits: logits)
+                                }
+                            }
+                        }
+                        let onPlan = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$selectAndPlanOverride.withValue(true) {
+                                Inkling2Kernels.$routerRankSelectOverride.withValue(true) {
+                                    Inkling2Kernels.selectAndPlan(advBiasRouter, logits: logits)
+                                }
+                            }
+                        }
+                        let offP = try #require(offPlan)
+                        let onP = try #require(onPlan)
+                        eval(
+                            offP.indices, offP.weights, offP.selection, offP.plan[0], offP.plan[1],
+                            onP.indices, onP.weights, onP.selection, onP.plan[0], onP.plan[1])
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.indices, offP.indices),
+                            "selectAndPlan indices mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.weights, offP.weights),
+                            "selectAndPlan weights mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.selection, offP.selection),
+                            "selectAndPlan selection mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.plan[0], offP.plan[0]),
+                            "selectAndPlan items mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                        #expect(
+                            Inkling2ProjectionFusionTests.bitsEqual(onP.plan[1], offP.plan[1]),
+                            "selectAndPlan order mismatch experts=\(experts) topK=\(topK) rows=\(rows)"
+                        )
+                    }
+                }
+            }
+        }
+
+        /// Strided per-slot conv/SSM state (`DARKBLOOM_INKLING2_STATE_STRIDED`) in
+        /// multi-slot CBv2 decode (`B = 2, 4, 8`) produces bit-exact logits and
+        /// committed conv/SSM states across all slots vs `rowStateGatherKernel`.
+        @Test(arguments: [2, 4, 8])
+        func stateStridedMultiSlotDecodeIsBitExact(batchSize: Int) throws {
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = 128
+            text["head_dim"] = 128
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["d_rel"] = 16
+            text["sliding_window_size"] = 24
+            text["rel_extent"] = 32
+            text["log_scaling_n_floor"] = 16
+            base["text_config"] = text
+            let model = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, base))
+            SyntheticModel.randomize(model, seed: UInt64(700 + batchSize))
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try model.prepare()
+            eval(model)
+
+            let kinds = model.cbv2LayerKinds
+            let slotCount = kinds.count
+            let vocab = model.vocabularySize
+
+            func runMultiSlot(stateStrided: Bool) throws -> (
+                logits: [MLXArray], convStates: [MLXArray], ssmStates: [MLXArray]
+            ) {
+                let backend = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: PagedKVPoolConfig(
+                        capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                        nominalMaxSequenceLength: 64, segmentSizeBytes: 8 << 20,
+                        layerDTypes: Array(repeating: .bfloat16, count: slotCount)))
+                let caches = backend.makeLayerCaches()
+                let kvCaches: [KVCache] = caches.map { $0 as KVCache }
+                var seqRows: [[CBv2SequenceKV]] = []
+                var reqStates: [CBv2RecurrentRequestState] = []
+                for r in 0 ..< batchSize {
+                    // Leave the last row unprefilled so decode step 0 mixes fresh and prefilled slots.
+                    let promptLen = r == batchSize - 1 ? 0 : 4 + r * 2
+                    let rows = try backend.makeSequenceState(
+                        layerKinds: kinds, promptLength: promptLen, maxLength: 48
+                    ).map { $0! }
+                    seqRows.append(rows)
+                    let reqState = try CBv2RecurrentRequestState(spec: model.cbv2RecurrentStateSpec)
+                    reqStates.append(reqState)
+                    if promptLen > 0 {
+                        for slot in 0 ..< slotCount {
+                            caches[slot].setRows([rows[slot]])
+                        }
+                        let prompt = MLXArray(
+                            (0 ..< promptLen).map { Int32(($0 * 5 + r * 11 + 1) % vocab) },
+                            [1, promptLen])
+                        let evalR = try reqState.bind()
+                        _ = Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                                model.cbv2RecurrentPrefill(
+                                    prompt, inputEmbedding: nil, cache: kvCaches,
+                                    recurrentState: [evalR], positionIds: nil,
+                                    requirement: .evaluationOnly)
+                            }
+                        }
+                        eval(try evalR.evaluate())
+                        try evalR.commit()
+                    }
+                }
+
+                var stepLogits: [MLXArray] = []
+                for step in 0 ..< 4 {
+                    for slot in 0 ..< slotCount {
+                        caches[slot].setRows((0 ..< batchSize).map { seqRows[$0][slot] })
+                    }
+                    let stepTokens = MLXArray(
+                        (0 ..< batchSize).map { Int32(($0 * 13 + step * 7 + 3) % vocab) },
+                        [batchSize, 1])
+                    let evals = try reqStates.map { try $0.bind() }
+                    let logits = Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                            Inkling2Kernels.$stateStridedOverride.withValue(stateStrided) {
+                                model.cbv2Forward(
+                                    stepTokens, caches: kvCaches, recurrentState: evals,
+                                    positionIds: nil)
+                            }
+                        }
+                    }
+                    let evalTargets = try evals.flatMap { try $0.evaluate() } + [logits]
+                    eval(evalTargets)
+                    for e in evals { try e.commit() }
+                    stepLogits.append(logits)
+                }
+
+                // Also verify multi-token captured step (`capturesPositions: true`) under stateStrided.
+                for slot in 0 ..< slotCount {
+                    caches[slot].setRows((0 ..< batchSize).map { seqRows[$0][slot] })
+                }
+                let verifyTokens = MLXArray(
+                    (0 ..< (batchSize * 3)).map { Int32(($0 * 3 + 9) % vocab) },
+                    [batchSize, 3])
+                let capEvals = try reqStates.map { try $0.bind() }
+                let (capLogits, _) = Inkling2Kernels.$override.withValue(true) {
+                    Inkling2Kernels.$fusedLayerOverride.withValue(true) {
+                        Inkling2Kernels.$stateStridedOverride.withValue(stateStrided) {
+                            model.cbv2ForwardCapturing(
+                                verifyTokens, caches: kvCaches, recurrentState: capEvals,
+                                positionIds: nil, captureVisits: [], capturesPositions: true)
+                        }
+                    }
+                }
+                let capTargets = try capEvals.flatMap { try $0.evaluate() } + [capLogits]
+                eval(capTargets)
+                for e in capEvals { try e.commit(keepPositions: 2) }
+                stepLogits.append(capLogits)
+
+                var convStates: [MLXArray] = []
+                var ssmStates: [MLXArray] = []
+                convStates.reserveCapacity(batchSize * slotCount)
+                ssmStates.reserveCapacity(batchSize * slotCount)
+                for reqState in reqStates {
+                    for slot in 0 ..< slotCount {
+                        let layerState = try #require(reqState.state(modelLayerIndex: slot))
+                        convStates.append(try #require(layerState.conv))
+                        ssmStates.append(try #require(layerState.ssm))
+                    }
+                }
+                eval(convStates + ssmStates)
+
+                for rows in seqRows { backend.release(rows.map { Optional($0) }) }
+                for reqState in reqStates { try reqState.release() }
+                return (stepLogits, convStates, ssmStates)
+            }
+
+            let off = try runMultiSlot(stateStrided: false)
+            let on = try runMultiSlot(stateStrided: true)
+
+            #expect(on.logits.count == off.logits.count)
+            for (step, (g, r)) in zip(on.logits, off.logits).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) logits mismatch at step \(step)")
+            }
+            for (idx, (g, r)) in zip(on.convStates, off.convStates).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) conv state mismatch at entry \(idx)")
+            }
+            for (idx, (g, r)) in zip(on.ssmStates, off.ssmStates).enumerated() {
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(g, r),
+                    "state_strided B=\(batchSize) ssm state mismatch at entry \(idx)")
+            }
+        }
+
+        /// Specialized 8-lane grouped MoE verify kernels (`DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2`)
+        /// for `rows = 2...8` match the existing grouped GEMVs (`expertGroup8lV2Override = false`)
+        /// AND single-row `M = 1` outputs bit-for-bit across `.nvfp4`, `.mxfp8`, and `.dense`.
+        @Test(arguments: [Inkling2ExpertFormat.nvfp4, .mxfp8, .dense])
+        func expertGroup8lV2IsBitExact(format: Inkling2ExpertFormat) throws {
+            let (experts, hidden, intermediate, topK) = (32, 256, 128, 8)
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = hidden
+            text["intermediate_size"] = intermediate
+            text["moe_intermediate_size"] = intermediate
+            text["n_routed_experts"] = experts
+            text["num_experts_per_tok"] = topK
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["head_dim"] = 64
+            base["text_config"] = text
+            let c = try SyntheticModel.configuration(Inkling2Configuration.self, base).text
+            let moe = Inkling2SparseMoE(c, format: format)
+            SyntheticModel.randomize(moe, seed: 173)
+            if format != .dense {
+                let make =
+                    format == .nvfp4
+                    ? Inkling2ComponentTests.nvfp4Bank : Inkling2ComponentTests.mxfp8Bank
+                let converted = try Inkling2Checkpoint.convertExperts(
+                    Inkling2ComponentTests.checkpoint(
+                        "w13", make(experts, 2 * intermediate, hidden, 171).tensors
+                    ).merging(
+                        Inkling2ComponentTests.checkpoint(
+                            "w2", make(experts, hidden, intermediate, 172).tensors)
+                    ) { a, _ in a }, configuration: c, layer: "test")
+                try moe.experts.update(
+                    parameters: ModuleParameters.unflattened(Array(converted)), verify: [.all])
+            } else {
+                moe.experts.update(
+                    parameters: ModuleParameters.unflattened(
+                        moe.experts.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }
+                    ))
+            }
+            for rows in [2, 3, 5, 8] {
+                let x =
+                    (MLXRandom.normal([1, rows, hidden], key: MLXRandom.key(UInt64(180 + rows)))
+                    * 0.5).asType(.bfloat16)
+                let got = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$expertGroup8lV2Override.withValue(true) { moe(x) }
+                    }
+                }
+                let ref = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$expertGroup8lV2Override.withValue(false) { moe(x) }
+                    }
+                }
+                let singleRow = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$expertGroup8lV2Override.withValue(false) {
+                            moe(x[0..., 0 ..< 1, 0...])
+                        }
+                    }
+                }
+                eval(got, ref, singleRow)
+                #expect(
+                    Self.bitsEqual(got, ref),
+                    "8l_v2 vs fallback mismatch \(format) rows=\(rows)")
+                #expect(
+                    Self.bitsEqual(got[0..., 0 ..< 1, 0...], singleRow),
+                    "8l_v2 row-0 vs M=1 mismatch \(format) rows=\(rows)")
+            }
+        }
+
+        /// Fused few-row (`2...8`) message-gate down, fused tail + RMS norm, and router
+        /// kernels (`DARKBLOOM_INKLING2_GATE_FEW`) match the unfused baseline bit-for-bit.
+        @Test func gateFewIsBitExact() throws {
+            let model = try Inkling2ModelTests.makeModel(seed: 151)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            let c = model.model.configuration
+            let layer = model.model.layers[c.loop.coreStart]
+            let h = c.hiddenSize
+            guard let controllers = layer.controllers else {
+                Issue.record("loop layer without message gates")
+                return
+            }
+            for rows in [2, 3, 5, 8] {
+                for (gates, msg0, normW) in [
+                    ([controllers.mlp], 3, layer.mlpNorm.weight),
+                    (
+                        [controllers.query, controllers.key, controllers.value], 0,
+                        (layer.inputNorm ?? layer.queryNorm!).weight
+                    ),
+                ] {
+                    let nn = gates.count
+                    let pre = MLXRandom.normal(
+                        [nn, rows, 2 * h], key: MLXRandom.key(UInt64(700 + rows * 10 + nn))
+                    ).asType(.bfloat16)
+                    let hg = MLXRandom.normal(
+                        [nn, rows, h], key: MLXRandom.key(UInt64(710 + rows * 10 + nn)))
+                    let msg = MLXRandom.normal(
+                        [rows, 4, h], key: MLXRandom.key(UInt64(720 + rows * 10 + nn))
+                    ).asType(.bfloat16)
+                    let norms = Array(repeating: normW, count: nn)
+
+                    let downOn = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$gateFewOverride.withValue(true) {
+                                Inkling2Kernels.gateDownFew(gates, pre: pre, outType: .bfloat16)
+                            }
+                        })
+                    let downOff = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.segmentedProduct(
+                                (0 ..< nn).map { pre[$0] },
+                                (0 ..< nn).map {
+                                    Inkling2Kernels.Segment(input: $0, weight: gates[$0].down)
+                                },
+                                outType: .bfloat16)
+                        })
+                    eval(downOn, downOff)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(downOn, downOff),
+                        "gateDownFew rows=\(rows) nn=\(nn)")
+
+                    let tailRef = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$gateFewOverride.withValue(false) {
+                                Inkling2Kernels.messageGatesPartial(
+                                    gates, pre: pre, hg: hg, messages: msg, msg0: msg0,
+                                    norms: norms,
+                                    dtype: .bfloat16, rows: rows, hidden: h
+                                ).map {
+                                    Inkling2Kernels.gateTailScale(
+                                        $0, norms: norms, eps: 1e-6, dtype: .bfloat16, rows: rows,
+                                        hidden: h)
+                                }
+                            }
+                        })
+                    let tailFew = try #require(
+                        Inkling2Kernels.$override.withValue(true) {
+                            Inkling2Kernels.$gateFewOverride.withValue(true) {
+                                Inkling2Kernels.messageGatesFusedFew(
+                                    gates, pre: pre, hg: hg, messages: msg, msg0: msg0,
+                                    norms: norms, eps: 1e-6, dtype: .bfloat16, rows: rows,
+                                    hidden: h)
+                            }
+                        })
+                    eval(tailRef, tailFew)
+                    #expect(
+                        Inkling2ProjectionFusionTests.bitsEqual(tailFew, tailRef),
+                        "messageGatesFusedFew rows=\(rows) nn=\(nn)")
+                }
+
+                let routerW = layer.mlp.router.weight.asType(.bfloat16)
+                let mlpX = MLXRandom.normal(
+                    [rows, h], key: MLXRandom.key(UInt64(750 + rows))
+                ).asType(.bfloat16)
+                let routerOn = try #require(
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.$gateFewOverride.withValue(true) {
+                            Inkling2Kernels.routerFew(mlpX, weight: routerW)
+                        }
+                    })
+                let routerOff = try #require(
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Kernels.segmentedProduct(
+                            [mlpX], [Inkling2Kernels.Segment(input: 0, weight: routerW)],
+                            outType: .float32)
+                    })
+                eval(routerOn, routerOff)
+                #expect(
+                    Inkling2ProjectionFusionTests.bitsEqual(routerOn, routerOff),
+                    "routerFew rows=\(rows)")
+            }
         }
     }
 }

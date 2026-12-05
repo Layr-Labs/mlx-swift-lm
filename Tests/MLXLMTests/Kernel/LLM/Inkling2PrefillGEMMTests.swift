@@ -119,5 +119,22 @@ extension KernelTests {
             #expect(Self.equal(on, direct))
             #expect(Self.equal(off, padded))
         }
+
+        /// Prefill GEMM CTA swizzle (`DARKBLOOM_INKLING2_PREFILL_GEMM_SWZ`) preserves
+        /// exact output bits across real projection shapes.
+        @Test func swizzlePreservesExactBits() throws {
+            for (n, k) in [(8600, 2304), (6552, 2304), (1056, 2304)] {
+                let (x, w) = Self.operands(n, k, rows: 160)
+                let ref = Inkling2PrefillGEMM.$swizzleOverride.withValue(0) {
+                    Self.product(x, w)
+                }
+                for swz in [2, 4, 8] {
+                    let got = Inkling2PrefillGEMM.$swizzleOverride.withValue(swz) {
+                        Self.product(x, w)
+                    }
+                    #expect(Self.equal(got, ref), "gemm swizzle \(swz) for \(n)x\(k)")
+                }
+            }
+        }
     }
 }

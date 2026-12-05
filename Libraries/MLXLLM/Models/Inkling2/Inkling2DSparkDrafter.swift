@@ -29,13 +29,15 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     var refusesPrefixCaptureForTesting = false
     /// Certified draft selection over the target's certified head
     /// (`Inkling2DSparkCertifiedUnembed`): the full product's drafts from the
-    /// int6 proxy and the rows in reach. Off unless
-    /// `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=1`: it saves about 0.6 ms of GPU
-    /// per round but adds more host build than that to the exposed draft
-    /// build, so rounds were not faster (M5 Max, 2026-11-21). Tests set
-    /// `certifiedOverride`.
+    /// int6 proxy and the rows in reach. On by default after M5 Ultra A/B
+    /// verification; `DARKBLOOM_INKLING2_DSPARK_CERTIFIED=0` turns it off.
+    /// Tests set `certifiedOverride`.
     @TaskLocal static var certifiedOverride: Bool? = nil
-    static let certifiedFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_CERTIFIED")
+    static let certifiedFromEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_CERTIFIED"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
     static var certifiedUnembedEnabled: Bool { certifiedOverride ?? certifiedFromEnvironment }
 
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
@@ -43,6 +45,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
         return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }
+
+    /// Flush accepted context K/V immediately on `finalizeRound` so
+    /// `contextKV` + paged append run before the next round's `draftBlock`.
+    /// On by default; `DARKBLOOM_INKLING2_DSPARK_EAGER_FLUSH=0` defers
+    /// flushing to `beginRound`.
+    @TaskLocal static var eagerFlushOverride: Bool? = nil
+    static let eagerFlushFromEnvironment: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_EAGER_FLUSH"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+    static var eagerFlushEnabled: Bool { eagerFlushOverride ?? eagerFlushFromEnvironment }
 
     /// Submit the round's context writes, block forward and base-logit bounds
     /// before building the Markov chain, so the GPU starts them while the host
@@ -510,6 +524,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             (keys: $0.keys, values: $0.values, mask: nil)
                         })
                 }, axis: 0)
+        } else if batch > 1, model.canPackRowContexts(rowContexts) {
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, rowContexts: rowContexts)
         } else {
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
                 Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
@@ -596,10 +613,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let values = concatenated(
             zip(rows, lengths).map { pad($0.0.values, $0.1) }, axis: 0)
         guard lengths.contains(where: { $0 != longest }) else { return (keys, values, nil) }
-        let columns = MLXArray(Int32(0) ..< Int32(longest + block)).reshaped(1, -1)
-        let limits = MLXArray(lengths.map { Int32($0) }).reshaped(-1, 1)
-        let visible = (columns .< limits) .|| (columns .>= Int32(longest))
-        return (keys, values, visible.reshaped(rows.count, 1, 1, longest + block))
+        return (
+            keys, values,
+            Inkling2DSparkModel.contextMask(lengths: lengths, longest: longest, block: block)
+        )
     }
 
     public func evaluationTargets(for requestState: any CBv2MTPRequestState) -> [MLXArray] {
@@ -623,6 +640,13 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         if n > 0 { s.pending.append(committedTargetHidden) }
         s.committedInputCount += confirmedInputTokens
         clearRound(s)
+        if Self.eagerFlushEnabled, !s.pending.isEmpty, s.paged != nil {
+            flushContext(s)
+            let targets = s.arrays
+            if !targets.isEmpty {
+                asyncEval(targets)
+            }
+        }
     }
 
     /// Context writes are committed target truth and stay; the seed row they
@@ -661,16 +685,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
     /// The engine configuration the drafter ships with: on, up to the
     /// checkpoint's full block (7 drafts), up to eight speculating rows, one
-    /// verify window per round. `adaptive` lets the engine's marginal policy
-    /// pick each round's depth from the request's measured acceptance and the
-    /// measured cost of each window depth (down to plain decode where drafting
-    /// does not pay); otherwise every round drafts `maxDraftTokens`. The exactness of
-    /// the window is the target's claim (`requiredVerificationMode`).
+    /// verify window per round. `adaptive` (off by default) lets the engine's
+    /// marginal policy pick each round's depth from the request's measured
+    /// acceptance and the measured cost of each window depth (down to plain
+    /// decode where drafting does not pay); by default (`adaptive = false`)
+    /// every round drafts `maxDraftTokens`. The exactness of the window is the
+    /// target's claim (`requiredVerificationMode`).
     /// `coupledProposals` (off by default) lets sampled rows under exact
     /// acceptance propose their verify draw's keyed race instead of the
     /// argmax; output is unchanged.
     public static func defaultMTPConfig(
-        maxDraftTokens: Int = 7, adaptive: Bool = true, maxSpeculativeRows: Int = 8,
+        maxDraftTokens: Int = 7, adaptive: Bool = false, maxSpeculativeRows: Int = 8,
         coupledProposals: Bool = false
     ) -> CBv2MTPConfig {
         CBv2MTPConfig(

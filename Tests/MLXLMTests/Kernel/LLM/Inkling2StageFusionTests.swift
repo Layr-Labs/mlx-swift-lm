@@ -293,5 +293,393 @@ extension KernelTests {
                 }
             }
         }
+
+        /// Fused prefill `convolveAndMix` matches `Inkling2StageFusion.convolution`
+        /// followed by `Inkling2ResidualMix.mix` bit-for-bit on `mlpIn`, `residual`,
+        /// and carried `.postAttention` state across boundary flags, block counts,
+        /// widths (`128`, `2304`), and sequence lengths; plus full-model parity.
+        @Test func postAttentionConvolveAndMixIsBitExact() throws {
+            for h in [128, 2304] {
+                let conv = try Self.module(channels: h, dtype: .bfloat16, seed: UInt64(h + 11))
+                let query = MLXRandom.normal([h], key: MLXRandom.key(UInt64(h + 12)))
+                eval(conv, query)
+
+                for blockCount in [0, 1, 4] {
+                    for boundary in [false, true] {
+                        for (b, l) in [(1, 1), (1, 17), (2, 13)] {
+                            if h == 2304 && (blockCount == 1 || l == 17) { continue }
+                            let seed = UInt64(
+                                h * 1000 + blockCount * 100 + l * 10 + (boundary ? 1 : 0))
+                            let attended = Self.values(
+                                b, l, h, dtype: .bfloat16, layout: 1, sigma: 1.1, seed: seed)
+                            let hidden = Self.values(
+                                b, l, h, dtype: .bfloat16, layout: 0, sigma: 1.3, seed: seed + 1)
+                            let prev = Self.values(
+                                b, 3, h, dtype: .bfloat16, layout: 2, sigma: 0.8, seed: seed + 2)
+                            let blocks = (0 ..< blockCount).map { i in
+                                Self.values(
+                                    b, l, h, dtype: .bfloat16, layout: 0, sigma: 1.0,
+                                    seed: seed + 10 + UInt64(i))
+                            }
+                            eval([attended, hidden, prev] + blocks)
+
+                            let stRef = ConvState()
+                            stRef.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                            let stFused = ConvState()
+                            stFused.states[Inkling2ConvKind.postAttention.rawValue] = prev
+
+                            let stage = try #require(
+                                Self.fused(true) {
+                                    Inkling2StageFusion.convolution(
+                                        conv, attended, tail: boundary ? .widened : .added(hidden),
+                                        slot: 0, kind: .postAttention, state: stRef)
+                                })
+                            let refMix = Inkling2ResidualMix.$override.withValue(true) {
+                                Inkling2ResidualMix.mix(
+                                    queries: query, states: blocks + [stage.output])
+                            }[.ellipsis, 0, 0...]
+
+                            let fused = try #require(
+                                Inkling2RowExact.$active.withValue(false) {
+                                    Self.fused(true) {
+                                        Inkling2ResidualMix.$override.withValue(true) {
+                                            Inkling2ResidualMix.$postAttentionMixOverride.withValue(
+                                                true
+                                            ) {
+                                                Inkling2ResidualMix.convolveAndMix(
+                                                    conv, attended, hidden: hidden,
+                                                    isBlockBoundary: boundary, blocks: blocks,
+                                                    query: query, slot: 0, kind: .postAttention,
+                                                    state: stFused)
+                                            }
+                                        }
+                                    }
+                                })
+                            eval(
+                                refMix, stage.output, stage.next, fused.mlpIn, fused.residual,
+                                stFused.states[Inkling2ConvKind.postAttention.rawValue]!)
+
+                            #expect(
+                                Self.bitsEqual(fused.residual, stage.output),
+                                "residual h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                            #expect(
+                                Self.bitsEqual(fused.mlpIn, refMix),
+                                "mlpIn h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                            #expect(
+                                Self.bitsEqual(
+                                    stFused.states[Inkling2ConvKind.postAttention.rawValue]!,
+                                    stage.next),
+                                "next h=\(h) blk=\(blockCount) bnd=\(boundary) l=\(l)")
+                        }
+                    }
+                }
+            }
+
+            // Full model prefill parity with `postAttentionMixOverride` on vs off.
+            let model = try Inkling2ModelTests.makeModel(seed: 71)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            try model.prepare()
+            let tokens = Inkling2ModelTests.tokens(9, count: 61)
+            let on = Inkling2RowExact.$active.withValue(false) {
+                Self.fused(true) {
+                    Inkling2ResidualMix.$postAttentionMixOverride.withValue(true) {
+                        model.forwardNoCache(tokens).logits
+                    }
+                }
+            }
+            let off = Inkling2RowExact.$active.withValue(false) {
+                Self.fused(true) {
+                    Inkling2ResidualMix.$postAttentionMixOverride.withValue(false) {
+                        model.forwardNoCache(tokens).logits
+                    }
+                }
+            }
+            eval(on, off)
+            #expect(Self.bitsEqual(on, off))
+        }
+
+        /// `INKLING2_STAGE_BENCH=1`: A/B latency of fused `convolveAndMix` vs
+        /// unfused `Inkling2StageFusion.convolution` + `Inkling2ResidualMix.mix`
+        /// at real Inkling-2-Mini shapes (`H=2304`, `S=5`, `K=4`).
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["INKLING2_STAGE_BENCH"] == "1"))
+        func benchPostAttentionConvolveAndMix() throws {
+            let (h, kernel, blockCount) = (2304, 4, 4)
+            let conv = try Self.module(channels: h, dtype: .bfloat16, seed: 81)
+            let query = MLXRandom.normal([h], key: MLXRandom.key(82))
+            eval(conv, query)
+
+            for l in [64, 512, 2048] {
+                let seed = UInt64(3000 + l)
+                let attended = Self.values(
+                    1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.1, seed: seed)
+                let hidden = Self.values(
+                    1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.3, seed: seed + 1)
+                let prev = Self.values(
+                    1, kernel - 1, h, dtype: .bfloat16, layout: 0, sigma: 0.8, seed: seed + 2)
+                let blocks = (0 ..< blockCount).map { i in
+                    Self.values(
+                        1, l, h, dtype: .bfloat16, layout: 0, sigma: 1.0,
+                        seed: seed + 10 + UInt64(i))
+                }
+                eval([attended, hidden, prev] + blocks)
+
+                func runFused() -> [MLXArray] {
+                    let st = ConvState()
+                    st.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                    let r = Inkling2RowExact.$active.withValue(false) {
+                        Self.fused(true) {
+                            Inkling2ResidualMix.$override.withValue(true) {
+                                Inkling2ResidualMix.$postAttentionMixOverride.withValue(true) {
+                                    Inkling2ResidualMix.convolveAndMix(
+                                        conv, attended, hidden: hidden, isBlockBoundary: false,
+                                        blocks: blocks, query: query, slot: 0,
+                                        kind: .postAttention, state: st)!
+                                }
+                            }
+                        }
+                    }
+                    return [
+                        r.mlpIn, r.residual, st.states[Inkling2ConvKind.postAttention.rawValue]!,
+                    ]
+                }
+
+                func runUnfused() -> [MLXArray] {
+                    let st = ConvState()
+                    st.states[Inkling2ConvKind.postAttention.rawValue] = prev
+                    let stage = Self.fused(true) {
+                        Inkling2StageFusion.convolution(
+                            conv, attended, tail: .added(hidden), slot: 0,
+                            kind: .postAttention, state: st)!
+                    }
+                    let mix = Inkling2ResidualMix.$override.withValue(true) {
+                        Inkling2ResidualMix.mix(queries: query, states: blocks + [stage.output])
+                    }[.ellipsis, 0, 0...]
+                    return [mix, stage.output, stage.next]
+                }
+
+                let a = runFused()
+                let b = runUnfused()
+                eval(a + b)
+                for i in 0 ..< 3 { #expect(Self.bitsEqual(a[i], b[i])) }
+
+                func measure(_ body: () -> [MLXArray]) -> Double {
+                    for _ in 0 ..< 5 { eval(body()) }
+                    let start = Date()
+                    let n = 30
+                    for _ in 0 ..< n { eval(body()) }
+                    return Date().timeIntervalSince(start) / Double(n) * 1000
+                }
+
+                let fusedMs = measure(runFused)
+                let unfusedMs = measure(runUnfused)
+                if l == 64 {
+                    func measure48(_ body: () -> [MLXArray]) -> Double {
+                        for _ in 0 ..< 2 {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        let start = Date()
+                        let n = 15
+                        for _ in 0 ..< n {
+                            var outs: [MLXArray] = []
+                            for _ in 0 ..< 48 { outs.append(contentsOf: body()) }
+                            eval(outs)
+                        }
+                        return Date().timeIntervalSince(start) / Double(n) * 1000
+                    }
+                    let fused48 = measure48(runFused)
+                    let unfused48 = measure48(runUnfused)
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH postAttentionConvolveAndMix l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f fused_48x_ms=%.3f unfused_48x_ms=%.3f speedup_48x=%.2fx bits_equal=true",
+                            l, fusedMs, unfusedMs, unfusedMs / fusedMs, unfusedMs - fusedMs,
+                            fused48, unfused48, unfused48 / fused48))
+                } else {
+                    print(
+                        String(
+                            format:
+                                "INKLING2_BENCH postAttentionConvolveAndMix l=%d fused_ms=%.3f unfused_ms=%.3f speedup=%.2fx saved_ms=%.3f bits_equal=true",
+                            l, fusedMs, unfusedMs, unfusedMs / fusedMs, unfusedMs - fusedMs))
+                }
+            }
+        }
+
+        /// NAX prefill message gates (`DARKBLOOM_INKLING2_GATE_NAX`): matches
+        /// `Inkling2MessageGate` for `J=1` and `J=3` (`AJ=1` shared and `AJ=3`
+        /// separate), preserves chunk invariance across prefill lengths, and
+        /// falls back cleanly when row-exact mode is active.
+        @Test(.enabled(if: Inkling2PagedAttention.neuralAcceleratorsAvailable))
+        func gateNaxMatchesReferenceAndChunkInvariance() throws {
+            let (s, d, rank) = (73, 128, 32)
+            func makeGate(seed: UInt64) throws -> Inkling2MessageGate {
+                let g = Inkling2MessageGate(hidden: d, rank: rank)
+                let down = (MLXRandom.normal([rank, 2 * d], key: MLXRandom.key(seed)) * 0.2)
+                    .asType(.bfloat16)
+                let forget = (MLXRandom.normal([d, rank], key: MLXRandom.key(seed + 1)) * 0.2)
+                    .asType(.bfloat16).asType(.float32)
+                let gain = (MLXRandom.normal([d, rank], key: MLXRandom.key(seed + 2)) * 0.2)
+                    .asType(.bfloat16).asType(.float32)
+                try g.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("down_weight", down), ("forget_weight", forget), ("gain_weight", gain),
+                    ]), verify: .all)
+                return g
+            }
+
+            let gates = try (0 ..< 3).map { try makeGate(seed: UInt64(400 + $0 * 10)) }
+            let h = Self.values(1, s, d, dtype: .bfloat16, layout: 0, sigma: 1.0, seed: 450)
+                .reshaped(s, d)
+            let m3 = (MLXRandom.normal([3, s, d], key: MLXRandom.key(451)) * 1.1).asType(.bfloat16)
+            eval(h, m3)
+
+            // J=1 (`applySingle`) parity + fallback for non-BF16-exact weights.
+            let ref0 = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(false) {
+                    gates[0](h.reshaped(1, s, d), message: m3[0 ..< 1])
+                }
+            }
+            let nax0 = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    gates[0](h.reshaped(1, s, d), message: m3[0 ..< 1])
+                }
+            }
+            eval(ref0, nax0)
+            let maxAbs0 = abs(nax0.asType(.float32) - ref0.asType(.float32)).max().item(Float.self)
+            let scale0 = max(1e-6, abs(ref0.asType(.float32)).max().item(Float.self))
+            let cos0 =
+                (nax0.asType(.float32) * ref0.asType(.float32)).sum().item(Float.self)
+                / (sqrt((nax0.asType(.float32) * nax0.asType(.float32)).sum())
+                * sqrt((ref0.asType(.float32) * ref0.asType(.float32)).sum())).item(Float.self)
+            #expect(
+                cos0 >= 0.9999 && maxAbs0 / scale0 < 3e-2, "gateNax J=1 rel=\(maxAbs0 / scale0)")
+
+            // J=3 (`apply` with AJ=1 shared AND AJ=3 separate) parity against `Inkling2MessageGate`.
+            let h3 = MLXRandom.normal([3, s, d], key: MLXRandom.key(452)).asType(.bfloat16)
+            eval(h3)
+            let downS = stacked(gates.map { $0.down })
+            let forgetS = stacked(gates.map { $0.forget.asType(.bfloat16) })
+            let gainS = stacked(gates.map { $0.gain.asType(.bfloat16) })
+            for aj in [1, 3] {
+                let hIn = aj == 1 ? h.reshaped(1, s, d) : h3
+                let refs3 = (0 ..< 3).map { j in
+                    let hj = (aj == 1 ? h.reshaped(1, s, d) : h3[j ..< j + 1].reshaped(1, s, d))
+                    return Inkling2RowExact.$active.withValue(false) {
+                        Inkling2GateNAX.$override.withValue(false) {
+                            gates[j](hj, message: m3[j ..< j + 1])
+                        }
+                    }.reshaped(s, d)
+                }
+                let ref3 = stacked(refs3, axis: 0)
+                let nax3 = Inkling2RowExact.$active.withValue(false) {
+                    Inkling2GateNAX.$override.withValue(true) {
+                        Inkling2GateNAX.apply(
+                            h: hIn, m: m3, down: downS, forget: forgetS, gain: gainS)!
+                    }
+                }
+                eval(ref3, nax3)
+                let d3 = abs(nax3 - ref3.asType(.float32)).max().item(Float.self)
+                let s3 = max(1e-6, abs(ref3.asType(.float32)).max().item(Float.self))
+                let c3 =
+                    (nax3 * ref3.asType(.float32)).sum().item(Float.self)
+                    / (sqrt((nax3 * nax3).sum())
+                    * sqrt((ref3.asType(.float32) * ref3.asType(.float32)).sum())).item(
+                        Float.self)
+                #expect(
+                    c3 >= 0.9999 && d3 / s3 < 3e-2, "gateNax J=3 AJ=\(aj) rel=\(d3 / s3) cos=\(c3)")
+            }
+
+            // Chunk invariance across single-call vs split prefill for J=3 (`AJ=1`).
+            let whole = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h.reshaped(1, s, d), m: m3, down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let head = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h[0 ..< 64].reshaped(1, 64, d), m: m3[0..., 0 ..< 64, 0...],
+                        down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let tail = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) {
+                    Inkling2GateNAX.apply(
+                        h: h[64...].reshaped(1, s - 64, d), m: m3[0..., 64..., 0...],
+                        down: downS, forget: forgetS, gain: gainS)!
+                }
+            }
+            let joined = concatenated([head, tail], axis: 1)
+            eval(whole, joined)
+            #expect(Self.bitsEqual(whole, joined), "gateNax chunk invariance mismatch")
+
+            // Full model prefill (`gateNaxOverride` true vs false) parity and row-exact fallback,
+            // sized (`hidden_size = 128`, `gate_rank = 32`) so `Inkling2GateNAX` executes on all loop layers.
+            var rawBase = Inkling2ModelTests.base
+            var rawText = rawBase["text_config"] as! [String: Any]
+            var rawLoop = rawText["loop_config"] as! [String: Any]
+            rawText["hidden_size"] = 128
+            rawText["head_dim"] = 32
+            rawText["intermediate_size"] = 64
+            rawText["n_routed_experts"] = 2
+            rawText["num_experts_per_tok"] = 2
+            rawLoop["gate_rank"] = 32
+            rawText["loop_config"] = rawLoop
+            rawBase["text_config"] = rawText
+            let naxConfig = try SyntheticModel.configuration(Inkling2Configuration.self, rawBase)
+            let model = Inkling2Model(naxConfig)
+            SyntheticModel.randomize(model, seed: 460)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        let name = $0.0
+                        let arr = $0.1
+                        if name.hasSuffix(".forget_weight") || name.hasSuffix(".gain_weight") {
+                            return (name, arr.asType(.bfloat16).asType(.float32))
+                        }
+                        return (
+                            name,
+                            arr.dtype == .float32 && !Inkling2Checkpoint.keepsFP32(name)
+                                ? arr.asType(.bfloat16) : arr
+                        )
+                    }))
+            try model.prepare()
+            let tokens = Inkling2ModelTests.tokens(13, count: 65)
+            let on = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(true) { model.forwardNoCache(tokens).logits }
+            }
+            let off = Inkling2RowExact.$active.withValue(false) {
+                Inkling2GateNAX.$override.withValue(false) { model.forwardNoCache(tokens).logits }
+            }
+            eval(on, off)
+            let diff = abs(on.asType(.float32) - off.asType(.float32)).max().item(Float.self)
+            let scale = max(1, abs(off.asType(.float32)).max().item(Float.self))
+            let cosM =
+                (on.asType(.float32) * off.asType(.float32)).sum().item(Float.self)
+                / (sqrt((on.asType(.float32) * on.asType(.float32)).sum())
+                * sqrt((off.asType(.float32) * off.asType(.float32)).sum())).item(Float.self)
+            #expect(
+                cosM >= 0.999 && diff / scale < 5e-2,
+                "full model gateNax diff/scale=\(diff / scale) cos=\(cosM)")
+
+            let exactOn = Inkling2RowExact.$active.withValue(true) {
+                Inkling2GateNAX.$override.withValue(true) { model.forwardNoCache(tokens).logits }
+            }
+            let exactOff = Inkling2RowExact.$active.withValue(true) {
+                Inkling2GateNAX.$override.withValue(false) { model.forwardNoCache(tokens).logits }
+            }
+            eval(exactOn, exactOff)
+            #expect(Self.bitsEqual(exactOn, exactOff))
+        }
     }
 }

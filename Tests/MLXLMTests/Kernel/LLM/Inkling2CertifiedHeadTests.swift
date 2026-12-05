@@ -1,9 +1,10 @@
 import Foundation
 import MLX
-import MLXLMCommon
+import MLXNN
 import Testing
 
 @testable import MLXLLM
+@testable import MLXLMCommon
 
 /// Inkling 2 certified head on a synthetic unembedding: tokens and non-finite flags equal those of
 /// the full product (`softcap(rowProduct(h, W))`, MLX `argMax`, the engine's non-finite rule) for
@@ -326,6 +327,63 @@ extension KernelTests {
                 for j in [0, 1, Self.n - 1] where !listed.contains(j) {
                     #expect(lowerListed[j] == -.infinity)
                 }
+            }
+        }
+
+        @Test func rectangularVerifyCertifiedLogitsAreBitExact() throws {
+            var base = Inkling2ModelTests.base
+            var text = base["text_config"] as! [String: Any]
+            text["hidden_size"] = 256
+            text["head_dim"] = 64
+            text["num_attention_heads"] = 4
+            text["num_key_value_heads"] = 2
+            text["vocab_size"] = 512
+            text["unpadded_vocab_size"] = 512
+            base["text_config"] = text
+            let model = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, base))
+            SyntheticModel.randomize(model, seed: 88)
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            eval(model)
+            let hiddenSize = model.configuration.text.hiddenSize
+            let vocab = model.cbv2CertifiedVocabularySize
+            for (batch, width) in [(1, 8), (2, 4)] {
+                let h =
+                    (MLXRandom.normal(
+                        [batch, width, hiddenSize], key: MLXRandom.key(UInt64(900 + batch))) * 2)
+                    .asType(.bfloat16)
+                eval(h)
+                let fullLogits = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) { model.logits(h) }
+                }
+                let expectedTokens = argMax(fullLogits, axis: -1).asType(.int32)
+                let expectedFlags = CBv2NonFiniteLogits.flags(fullLogits, keptAxes: 2)
+                let totalRows = batch * width
+                let req = CBv2CertifiedTokenRequest(
+                    vocabularySize: vocab, greedy: Array(repeating: true, count: totalRows),
+                    temperature: nil, noise: nil)
+                let placeholder = Inkling2RowExact.$active.withValue(true) {
+                    Inkling2Kernels.$override.withValue(true) {
+                        Inkling2Model.$certifiedVerifyOverride.withValue(true) {
+                            CBv2CertifiedTokenRequest.$current.withValue(req) { model.logits(h) }
+                        }
+                    }
+                }
+                #expect(req.isFulfilled, "batch=\(batch) width=\(width)")
+                #expect(placeholder.shape == [batch, width, 1])
+                let gotTokens = try #require(req.tokens).reshaped([batch, width])
+                let gotFlags = try #require(req.nonFinite).reshaped([batch, width])
+                eval(expectedTokens, expectedFlags, gotTokens, gotFlags)
+                #expect(arrayEqual(gotTokens, expectedTokens).item(Bool.self))
+                #expect(arrayEqual(gotFlags, expectedFlags).item(Bool.self))
             }
         }
     }

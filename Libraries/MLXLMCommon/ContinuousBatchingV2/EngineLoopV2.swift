@@ -618,7 +618,19 @@ final class CBv2InFlightStep {
     /// finalized by `finalizeMTPRound`). MTP rounds NEVER chain: the
     /// chained path's finalize loop and `deferredReleases` assume exactly
     /// one sample per row, so `engineStep` guards on this before offering
-    /// the step as a chain base.
+    /// the step as a chain base. Beyond single-sample mechanics, inter-round
+    /// MTP chaining has hard correctness hazards:
+    ///  1. Verify rows write `1 + k` speculative target KV positions and
+    ///     advance scheduler cursors optimistically; rejected suffixes
+    ///     (`1 + k - confirmed`) and the next round's anchor/carry hidden
+    ///     column are unknown until `verify.acceptancePacket` is read back
+    ///     on the host (including stop/length/grammar limits), so any
+    ///     successor reading target KV before rollback would corrupt history.
+    ///  2. Stateful drafter ownership is detached into `mtpRound` until
+    ///     `finalizeMTPRound` commits `finalizeRound`/`restoreAssistantState`
+    ///     and `storeCarry`, and verify rows require `sampler.mtpRoundDidCommit`
+    ///     before another `sample` runs. Depth-zero ordinary decode already
+    ///     chains safely via `executeMixed` (`mtpRound == nil`).
     var mtpRound: CBv2MTPRoundInFlight?
     /// Ordinary decode rows feeding persistent MTP history at finalize. Not
     /// an MTP round: the step still permits a chained successor.

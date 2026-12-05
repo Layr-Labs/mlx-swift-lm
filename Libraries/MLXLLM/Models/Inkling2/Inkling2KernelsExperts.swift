@@ -146,6 +146,7 @@ extension Inkling2Kernels {
             base += total;
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        const int ntile = int(threadgroup_position_in_grid.x);
         threadgroup const ushort* ink2_list = ink2_pairs;
         """
 
@@ -169,12 +170,16 @@ extension Inkling2Kernels {
     private static let plannedGroupPreamble = """
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
-        const int expert = items[int(threadgroup_position_in_grid.y) * 3];
+        const int item = SWAPPED
+            ? int(threadgroup_position_in_grid.x) : int(threadgroup_position_in_grid.y);
+        const int ntile = SWAPPED
+            ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
+        const int expert = items[item * 3];
         if (expert < 0) {
             return;
         }
-        const auto ink2_list = order + items[int(threadgroup_position_in_grid.y) * 3 + 1];
-        const int pairs = items[int(threadgroup_position_in_grid.y) * 3 + 2];
+        const auto ink2_list = order + items[item * 3 + 1];
+        const int pairs = items[item * 3 + 2];
         """
 
     /// One simdgroup's MMA product of a work item's tile with RB blocks of
@@ -284,17 +289,9 @@ extension Inkling2Kernels {
 
     private static let expertHeader = header
 
-    /// Groups a step's (row, slot) pairs by expert once: `order` lists the pairs
-    /// by ascending expert, then ascending pair; `items` has one (expert, first,
-    /// count) row per chunk of up to 64 pairs, in that order, and expert -1
-    /// past the last chunk. One threadgroup; thread (e, s) owns expert e on the
-    /// s-th contiguous slice of the pairs.
-    private static let planKernel = MLXFast.metalKernel(
-        name: "inkling2_experts_plan",
-        inputNames: ["idx"],
-        outputNames: ["items", "order"],
-        source: """
-            constexpr int S = (1024 / E) > 0 ? (1024 / E) : 1;
+    private static func planBody(sourceIdx: String, sliceThreads: String) -> String {
+        """
+            constexpr int S = (\(sliceThreads) / E) > 0 ? (\(sliceThreads) / E) : 1;
             constexpr int EPL = (E + 31) / 32;
             threadgroup int ink2_slice[E * S];
             threadgroup int ink2_total[E];
@@ -304,13 +301,12 @@ extension Inkling2Kernels {
             const int tid = int(thread_index_in_threadgroup);
             const int e = tid / S;
             const int s = tid % S;
-            const int assignments = idx_shape[0] * TOPK;
             const int lo = (assignments * s) / S;
             const int hi = (assignments * (s + 1)) / S;
             if (e < E) {
                 int c = 0;
                 for (int i = lo; i < hi; i++) {
-                    c += idx[i] == uint(e) ? 1 : 0;
+                    c += \(sourceIdx)[i] == uint(e) ? 1 : 0;
                 }
                 ink2_slice[tid] = c;
             }
@@ -355,7 +351,7 @@ extension Inkling2Kernels {
                     at += ink2_slice[e * S + j];
                 }
                 for (int i = lo; i < hi; i++) {
-                    if (idx[i] == uint(e)) {
+                    if (\(sourceIdx)[i] == uint(e)) {
                         order[at++] = i;
                     }
                 }
@@ -374,7 +370,21 @@ extension Inkling2Kernels {
                 items[row * 3 + 1] = 0;
                 items[row * 3 + 2] = 0;
             }
-            """)
+        """
+    }
+
+    /// Groups a step's (row, slot) pairs by expert once: `order` lists the pairs
+    /// by ascending expert, then ascending pair; `items` has one (expert, first,
+    /// count) row per chunk of up to 64 pairs, in that order, and expert -1
+    /// past the last chunk. One threadgroup; thread (e, s) owns expert e on the
+    /// s-th contiguous slice of the pairs.
+    private static let planKernel = MLXFast.metalKernel(
+        name: "inkling2_experts_plan",
+        inputNames: ["idx"],
+        outputNames: ["items", "order"],
+        source: """
+            const int assignments = idx_shape[0] * TOPK;
+            """ + planBody(sourceIdx: "idx", sliceThreads: "1024"))
 
     /// Which one-row expert GEMVs run: 2 (default) shares each input load and
     /// decode between two weight rows per lane; 1 keeps one row per chain
@@ -443,20 +453,49 @@ extension Inkling2Kernels {
         Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FORM"] ?? "")
         ?? 4
     /// Work items of this many pairs or more of the blocked grouped GEMVs run
-    /// as MMA tiles inside the same launch (0: none): a tile costs the same
-    /// for one to eight pairs, a GEMV grows with each pair.
+    /// as MMA tiles inside the same launch (0: none): disabled by default
+    /// after M5 Ultra verification showed blocked GEMV wins at verify rows.
     /// `DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT`.
     nonisolated(unsafe) static var expertGroupTileAt = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 4)
-    /// Fewest rows of a step the blocked grouped GEMVs take: smaller steps
-    /// keep the grouped GEMVs without blocks (measured as good or better up
-    /// to 8 rows). `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT", default: 0)
+    /// Fewest rows of a step the blocked grouped GEMVs take: 2 enables
+    /// shared weight decode for all verify windows (`rows >= 2`).
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_FROM`.
     nonisolated(unsafe) static var expertGroupBlockFrom = expertGroupKnob(
-        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 9)
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM", default: 2)
     /// Most rows of a step the blocked grouped GEMVs take (the tiles take
     /// larger steps). `DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`.
     nonisolated(unsafe) static var expertGroupBlockRows = expertGroupKnob(
         "DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS", default: 32)
+    /// Swap planned grouped GEMV grid axes (`slots` along `x`, output tiles
+    /// along `y`). `DARKBLOOM_INKLING2_EXPERT_GROUP_SWAPPED=0` keeps output tiles
+    /// along `x`.
+    nonisolated(unsafe) static var expertGroupSwapped =
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_SWAPPED"] != "0"
+    /// Threadgroup size of non-mixed planned grouped expert GEMVs (64, 128, or
+    /// 256). `DARKBLOOM_INKLING2_EXPERT_GROUP_TG`.
+    nonisolated(unsafe) static var expertGroupTG = expertGroupKnob(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TG", default: 128)
+    /// `DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2=1` enables the 8-lane quarter
+    /// grouped expert GEMVs (`ups8lV2Kernel` / `downs8lV2Kernel`); defaulted
+    /// off after M5U A/B regression vs existing grouped GEMVs.
+    static let expertGroup8lV2Enabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2"]?
+            .lowercased()
+        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+    }()
+    /// Test hook: overrides `expertGroup8lV2Enabled` for the current task.
+    @TaskLocal static var expertGroup8lV2Override: Bool? = nil
+    static var expertGroup8lV2Active: Bool {
+        active && (expertGroup8lV2Override ?? expertGroup8lV2Enabled)
+    }
+    /// Simdgroups per threadgroup (`4` or `8`, default `4`) for the 8-lane
+    /// quarter grouped expert GEMVs. `DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2_SGS`.
+    nonisolated(unsafe) static var expertGroup8lV2Sgs: Int = {
+        let v = Int(
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_8L_V2_SGS"] ?? "")
+        return (v == 4 || v == 8) ? v! : 4
+    }()
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -466,6 +505,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_EXPERT_GROUP_TILE_AT": 0 ... pairsPerChunk,
         "DARKBLOOM_INKLING2_EXPERT_GROUP_FROM": 2 ... 64,
         "DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS": expertGroupMaxRows ... 64,
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_TG": 64 ... 256,
     ]
 
     /// The knob `name` from `environment`, or `fallback` when it is unset,
@@ -1107,6 +1147,117 @@ extension Inkling2Kernels {
                 }
                 return t;
             }
+
+            // Register-safe selection from a small per-thread array of MAXBM entries.
+            template <int MAXBM>
+            inline int ink2e_pick_at(thread const int* arr, uint m) {
+                int v = arr[0];
+                #pragma unroll
+                for (int i = 1; i < MAXBM; i++) {
+                    if (m == uint(i)) {
+                        v = arr[i];
+                    }
+                }
+                return v;
+            }
+
+            // Cooperatively stage ELEMS elements of T per pair (for cnt pairs)
+            // from device memory into tg_x[m][0 ..< ELEMS] (stride 256), preserving
+            // exact T bits via uint4 copies when sizeof(T) == 2.
+            template <typename T, int ELEMS, int MAXBM>
+            inline void ink2e_stage_x(
+                const device T* x, thread const int* r_arr, int cnt, int k_base, int K,
+                uint tid, uint nt, threadgroup T* tg_x) {
+                if constexpr (sizeof(T) == 2) {
+                    constexpr uint U4_PR = uint(ELEMS) / 8u;
+                    const uint total = uint(cnt) * U4_PR;
+                    for (uint idx = tid; idx < total; idx += nt) {
+                        const uint m = idx / U4_PR;
+                        const uint c8 = idx % U4_PR;
+                        const int r = ink2e_pick_at<MAXBM>(r_arr, m);
+                        ((threadgroup uint4*)(tg_x + m * 256u))[c8] =
+                            ((const device uint4*)(x + size_t(r) * size_t(K) + size_t(k_base)))[c8];
+                    }
+                } else {
+                    constexpr uint F4_PR = uint(ELEMS) / 4u;
+                    const uint total = uint(cnt) * F4_PR;
+                    for (uint idx = tid; idx < total; idx += nt) {
+                        const uint m = idx / F4_PR;
+                        const uint c4 = idx % F4_PR;
+                        const int r = ink2e_pick_at<MAXBM>(r_arr, m);
+                        ((threadgroup float4*)(tg_x + m * 256u))[c4] =
+                            ((const device float4*)(x + size_t(r) * size_t(K) + size_t(k_base)))[c4];
+                    }
+                }
+            }
+
+            // Read superblock `sub` (32 elements of T) from a staged tg_x row
+            // widened to FP32 identically to ink2_load8<T>.
+            template <typename T>
+            inline void ink2e_tg_inputs(const threadgroup T* tg_row, int sub, thread float* v) {
+                if constexpr (sizeof(T) == 2) {
+                    const threadgroup uint4* xp = (const threadgroup uint4*)(tg_row + sub * 32);
+                    #pragma unroll
+                    for (int b = 0; b < 4; b++) {
+                        ink2e_unpack8<T>(xp[b], v + b * 8);
+                    }
+                } else {
+                    const threadgroup float4* xp = (const threadgroup float4*)(tg_row + sub * 32);
+                    #pragma unroll
+                    for (int b = 0; b < 8; b++) {
+                        const float4 f = xp[b];
+                        v[b * 4 + 0] = f.x;
+                        v[b * 4 + 1] = f.y;
+                        v[b * 4 + 2] = f.z;
+                        v[b * 4 + 3] = f.w;
+                    }
+                }
+            }
+
+            // Accumulate superblock sb of two consecutive weight rows across
+            // cnt staged tg_x rows in exact ink2e_inorder_step / ink2e_decode
+            // k-slot FMA order.
+            template <typename T, typename WT, int FMT, int K, int IO, int MAXBM>
+            inline void ink2e_tg_superblock(
+                const threadgroup T* tg_x, int cnt, int sub,
+                const device WT* row0_ptr, const device uchar* srow0_ptr, int sb, thread float* acc) {
+                const size_t rs = ink2_row_stride<FMT, K>();
+                const size_t ss = FMT == 0 ? size_t(0) : ink2_scale_stride<FMT, K>();
+                ink2e_sb<WT, FMT> cur[2];
+                cur[0] = ink2e_load<WT, FMT>(row0_ptr, srow0_ptr, sb);
+                cur[1] = ink2e_load<WT, FMT>(row0_ptr + rs, srow0_ptr + ss, sb);
+                if constexpr (IO == 1 && FMT == 1 && sizeof(T) == 2) {
+                    #pragma unroll
+                    for (int m = 0; m < MAXBM; m++) {
+                        if (m < cnt) {
+                            const threadgroup uint4* xp =
+                                (const threadgroup uint4*)(tg_x + m * 256 + sub * 32);
+                            const uint4 xr[4] = {xp[0], xp[1], xp[2], xp[3]};
+                            ink2e_inorder_step<T, WT, 2>(xr, cur, acc + m * 2);
+                        }
+                    }
+                } else {
+                    float wv[2][32];
+                    ink2e_decode<WT, FMT>(cur[0], wv[0]);
+                    ink2e_decode<WT, FMT>(cur[1], wv[1]);
+                    #pragma unroll
+                    for (int m = 0; m < MAXBM; m++) {
+                        if (m < cnt) {
+                            float xv[32];
+                            ink2e_tg_inputs<T>(tg_x + m * 256, sub, xv);
+                            #pragma unroll
+                            for (int j = 0; j < 4; j++) {
+                                #pragma unroll
+                                for (int c = 0; c < 8; c++) {
+                                    const int k = (c / 2) * 8 + 2 * j + (c & 1);
+                                    acc[m * 2 + 0] = fma(wv[0][k], xv[k], acc[m * 2 + 0]);
+                                    acc[m * 2 + 1] = fma(wv[1][k], xv[k], acc[m * 2 + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             """
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
@@ -1195,7 +1346,7 @@ extension Inkling2Kernels {
         const int local = int(tid) / SK;
         const int hsel = RU == 1 ? local % 2 : 0;
         const int perTile = int(nt) / SK / (3 - RU);
-        const int i = int(threadgroup_position_in_grid.x) * perTile + local / (3 - RU);
+        const int i = ntile * perTile + local / (3 - RU);
         const bool valid = i < N / 2;
         const size_t r0 = size_t(expert) * N + size_t(2 * (valid ? i : 0) + hsel);
         float acc[MAXP * RU];
@@ -1244,7 +1395,7 @@ extension Inkling2Kernels {
         const int local = int(tid) / SK;
         const int hsel = RU == 1 ? local % 2 : 0;
         const int perTile = int(nt) / SK / (3 - RU);
-        const int i = int(threadgroup_position_in_grid.x) * perTile + local / (3 - RU);
+        const int i = ntile * perTile + local / (3 - RU);
         const bool valid = i < N / 2;
         const size_t r0 = size_t(expert) * N + size_t(2 * (valid ? i : 0) + hsel);
         const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
@@ -1282,7 +1433,7 @@ extension Inkling2Kernels {
     private static let downGroupBlocksBody = """
 
         const int sub = int(tid) % SK;
-        const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
+        const int n = ntile * (int(nt) / SK) + int(tid) / SK;
         const bool valid = n < N;
         const size_t r0 = size_t(expert) * N + size_t(valid ? n : 0);
         const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
@@ -1332,7 +1483,7 @@ extension Inkling2Kernels {
             const int rb = pairs <= 8 ? 1 : pairs <= 16 ? 2 : pairs <= 32 ? 4 : 8;
             const int cols = rb * 8;
             for (int tt = 0; tt < TPT; tt++) {
-                const int tile = int(threadgroup_position_in_grid.x) * TPT + tt;
+                const int tile = ntile * TPT + tt;
                 if (tile * 8 >= N) {
                     break;
                 }
@@ -1377,7 +1528,7 @@ extension Inkling2Kernels {
     private static let downGroupBody = """
 
         const int sub = int(tid) % SK;
-        const int n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
+        const int n = ntile * (int(nt) / SK) + int(tid) / SK;
         const bool valid = n < N;
         const size_t r0 = size_t(expert) * N + size_t(valid ? n : 0);
         float acc[MAXP];
@@ -1509,6 +1660,138 @@ extension Inkling2Kernels {
         source: expertSource(up: false, planned: true),
         header: expertHeader)
 
+    /// Eight-lane-per-quarter planned grouped expert kernel (`ups8lV2Kernel`
+    /// and `downs8lV2Kernel`): threadgroup `(32, SGS, 1)`, each quarter owns
+    /// one `(gate, up)` pair (`up: true`) or two consecutive output rows
+    /// (`up: false`). `cnt == 1` runs barrierless L1-direct `ink2e_chains`;
+    /// `cnt >= 2` stages exact `T` rows into TG-SRAM and runs `ink2e_chains`
+    /// arithmetic bit-for-bit.
+    private static func group8lV2Source(up: Bool) -> String {
+        let rowExpr = up ? "rowGroup * 4 + int(qtr)" : "(rowGroup * 4 + int(qtr)) * 2"
+        let rowSafeExpr = up ? "min(row0, N / 2 - 1)" : "min(row0, N - 2)"
+        let weightRowExpr = up ? "size_t(2 * rowSafe)" : "size_t(rowSafe)"
+        let rArrExpr = up ? "p_arr[m] / TOPK" : "p_arr[m]"
+        let rArr0Expr = up ? "p_arr[0] / TOPK" : "p_arr[0]"
+        let epilogue =
+            up
+            ? """
+                if (int(sub) < cnt && row0 < N / 2) {
+                    const int pair = ink2e_pick_at<MAXBM>(p_arr, sub);
+                    const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
+                    float g = float(static_cast<T>(v0 * inv));
+                    float u = float(static_cast<T>(v1 * inv));
+                    const float gated = (metal::precise::tanh(g / caps[0]) * caps[0])
+                        * (1.0f / (1.0f + metal::precise::exp(-g)));
+                    const float a = gated * (metal::precise::tanh(u / caps[1]) * caps[1]);
+                    out[size_t(pair) * size_t(N / 2) + size_t(row0)] = static_cast<T>(a);
+                }
+            """
+            : """
+                if (int(sub) < cnt && row0 < N) {
+                    const int pair = ink2e_pick_at<MAXBM>(p_arr, sub);
+                    const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
+                    out[size_t(pair) * size_t(N) + size_t(row0)] = static_cast<T>(v0 * inv);
+                    out[size_t(pair) * size_t(N) + size_t(row0) + 1] = static_cast<T>(v1 * inv);
+                }
+            """
+        return """
+            const uint lane = thread_index_in_simdgroup;
+            const uint sub = lane & 7u;
+            const uint qtr = lane >> 3;
+            const uint sg = thread_position_in_threadgroup.y;
+            const uint tid = sg * 32u + lane;
+            const int outDim = N / 8;
+            const uint nt = SWAPPED ? uint(SGS) * 32u : min(uint(SGS), uint(outDim) - threadgroup_position_in_grid.y * uint(SGS)) * 32u;
+            const int tile = SWAPPED ? int(threadgroup_position_in_grid.y) : int(threadgroup_position_in_grid.x);
+            const int rowGroup = SWAPPED ? (int(threadgroup_position_in_grid.x) * SGS + int(sg)) : int(thread_position_in_grid.y);
+            const int row0 = \(rowExpr);
+            const int expert = items[tile * 3];
+            if (expert < 0) {
+                return;
+            }
+            const int first = items[tile * 3 + 1];
+            const int cnt = items[tile * 3 + 2];
+
+            int p_arr[MAXBM];
+            int r_arr[MAXBM];
+            p_arr[0] = order[first];
+            r_arr[0] = \(rArr0Expr);
+            #pragma unroll
+            for (int m = 1; m < MAXBM; m++) {
+                p_arr[m] = m < cnt ? order[first + m] : p_arr[0];
+                r_arr[m] = \(rArrExpr);
+            }
+
+            const int rowSafe = \(rowSafeExpr);
+            const size_t r0 = size_t(expert) * size_t(N) + \(weightRowExpr);
+            const device WT* row0_ptr = w + r0 * ink2_row_stride<FMT, K>();
+            const device uchar* srow0_ptr = sc + (FMT == 0 ? size_t(0) : r0 * ink2_scale_stride<FMT, K>());
+
+            threadgroup T tg_x[MAXBM][256] __attribute__((aligned(16)));
+            float acc[MAXBM * 2];
+            #pragma unroll
+            for (int i = 0; i < MAXBM * 2; i++) {
+                acc[i] = 0.0f;
+            }
+
+            if (cnt == 1) {
+                ink2e_chains<T, ink2e_xdev<T>, WT, FMT, K, SK, 2, IO>(
+                    ink2e_xdev<T>{x + size_t(r_arr[0]) * size_t(K)}, row0_ptr, srow0_ptr, int(sub), acc);
+            } else {
+                int k_base = 0;
+                for (; k_base + 256 <= K; k_base += 256) {
+                    ink2e_stage_x<T, 256, MAXBM>(x, r_arr, cnt, k_base, K, tid, nt, &tg_x[0][0]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    ink2e_tg_superblock<T, WT, FMT, K, IO, MAXBM>(
+                        &tg_x[0][0], cnt, int(sub), row0_ptr, srow0_ptr, k_base / 32 + int(sub), acc);
+                    if (k_base + 256 < K) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                }
+                if constexpr (K % 256 != 0) {
+                    constexpr int REM = K % 256;
+                    ink2e_stage_x<T, REM, MAXBM>(x, r_arr, cnt, k_base, K, tid, nt, &tg_x[0][0]);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (int(sub) < REM / 32) {
+                        ink2e_tg_superblock<T, WT, FMT, K, IO, MAXBM>(
+                            &tg_x[0][0], cnt, int(sub), row0_ptr, srow0_ptr, k_base / 32 + int(sub), acc);
+                    }
+                }
+            }
+
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < MAXBM; m++) {
+                if (m < cnt) {
+                    const float t0 = ink2e_chain_total<SK>(acc[m * 2]);
+                    const float t1 = ink2e_chain_total<SK>(acc[m * 2 + 1]);
+                    const float b0 = simd_shuffle(t0, ushort(qtr * 8u));
+                    const float b1 = simd_shuffle(t1, ushort(qtr * 8u));
+                    if (int(sub) == m) {
+                        v0 = b0;
+                        v1 = b1;
+                    }
+                }
+            }
+            \(epilogue)
+            """
+    }
+
+    private static let ups8lV2Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_ups_8l_v2",
+        inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
+        outputNames: ["out"],
+        source: group8lV2Source(up: true),
+        header: expertsGemvHeader)
+
+    private static let downs8lV2Kernel = MLXFast.metalKernel(
+        name: "inkling2_experts_downs_8l_v2",
+        inputNames: ["x", "items", "order", "w", "sc", "gs"],
+        outputNames: ["out"],
+        source: group8lV2Source(up: false),
+        header: expertsGemvHeader)
+
     /// Each row's `TOPK` expert outputs times their route weights, summed in
     /// FP32 in ascending expert order from zero (the reference's `index_add_`
     /// order), rounded to T.
@@ -1612,11 +1895,13 @@ extension Inkling2Kernels {
     /// in `x.dtype`, or nil when the kernels are off or do not cover the input.
     public static func expertProduct(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Inkling2ExpertWeights,
-        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
+        routingPlan: [MLXArray]? = nil
     ) -> MLXArray? {
         guard weights.shape == indices.shape,
             let projected = expertsUpDown(
-                x, indices: indices, gateUp: gateUp, down: down, gateCap: gateCap, upCap: upCap)
+                x, indices: indices, gateUp: gateUp, down: down, gateCap: gateCap, upCap: upCap,
+                routingPlan: routingPlan)
         else { return nil }
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let idx = indices.dtype == .uint32 ? indices : indices.asType(.uint32)
@@ -1632,12 +1917,74 @@ extension Inkling2Kernels {
         return combineLaunch([projected, idx, w])[0]
     }
 
+    /// Whether the 8-lane quarter planned grouped GEMVs (`ups8lV2Kernel` and
+    /// `downs8lV2Kernel`) cover a step of `rows` rows.
+    private static func usesExpertGroup8lV2(
+        rows: Int, hidden: Int, intermediate: Int, upOperand: DType, downOperand: DType
+    ) -> Bool {
+        expertGroup8lV2Active && expertGroupGemv && expertGroupPlanned
+            && rows >= 2 && rows <= 8
+            && upOperand != .float32 && downOperand != .float32
+            && gemvSite("up") && gemvSite("down")
+            && hidden >= 32 && hidden % 32 == 0 && hidden % 8 == 0
+            && intermediate >= 32 && intermediate % 32 == 0 && intermediate % 4 == 0
+    }
+
+    /// Whether `expertsUpDown` for `rows` uses the `[items, order]` plan.
+    static func usesExpertPlan(
+        rows: Int, topK: Int, hidden: Int, dtype: DType,
+        gateUp: Inkling2ExpertWeights, down: Inkling2ExpertWeights
+    ) -> Bool {
+        guard active, rows >= 2,
+            covers(rows: rows, topK: topK, hidden: hidden, dtype: dtype, gateUp: gateUp, down: down)
+        else { return false }
+        let pairs = rows * topK
+        let intermediate = gateUp.outputs / 2
+        let upOperand = operandType(
+            x: dtype, weight: gateUp.weight.dtype, dense: gateUp.format == .dense)
+        let downOperand = operandType(
+            x: dtype, weight: down.weight.dtype, dense: down.format == .dense)
+        let use8lV2 = usesExpertGroup8lV2(
+            rows: rows, hidden: hidden, intermediate: intermediate,
+            upOperand: upOperand, downOperand: downOperand)
+        let blockForm = [1, 3, 4].contains(expertGroupBlockForm) ? expertGroupBlockForm : 2
+        let block =
+            expertGroupPlanned && (1 ... (blockForm == 1 ? 8 : 4)).contains(expertGroupBlock)
+                && rows >= expertGroupBlockFrom
+            ? expertGroupBlock : 0
+        let groupRows =
+            block > 0 ? max(expertGroupMaxRows, expertGroupBlockRows) : expertGroupMaxRows
+        let takesGroup =
+            use8lV2
+            || (expertGroupGemv && rows <= groupRows && (block > 0 || pairs <= pairsPerChunk)
+                && upOperand != .float32 && downOperand != .float32
+                && gemvSite("up") && gemvSite("down"))
+        return takesGroup ? expertGroupPlanned : (pairs > planThreshold)
+    }
+
+    /// Launches `planKernel` to produce `[items, order]` from `idx` `[R, topK]`.
+    static func planRouting(
+        _ idx: MLXArray, experts: Int, topK: Int, rows: Int, slots: Int
+    ) -> [MLXArray] {
+        let pairs = rows * topK
+        let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
+        let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
+        let planLaunch = launches.launch(planKey) {
+            planKernel.prepare(
+                template: [("E", experts), ("TOPK", topK), ("ITEMS", slots)],
+                grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
+                outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
+        }
+        return planLaunch([idx])
+    }
+
     /// Gate/up with the activation and the down projection of every (row,
     /// slot) pair: `[R * topK, H]` in `x.dtype`, pair `r * topK + s` at row
     /// `r * topK + s` (no combine).
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
-        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
+        down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
+        routingPlan: [MLXArray]? = nil
     ) -> MLXArray? {
         guard active, x.ndim == 2, indices.ndim == 2, indices.dim(0) == x.dim(0),
             covers(
@@ -1761,6 +2108,66 @@ extension Inkling2Kernels {
                     [x, idx] + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
         }
 
+        // Steps of 2 to 8 rows: 8-lane-per-quarter grouped GEMVs (barrierless
+        // L1-direct for cnt == 1, TG-SRAM T staging for cnt >= 2; same bits as
+        // gateUpGemv2Kernel / downGemv2Kernel).
+        if usesExpertGroup8lV2(
+            rows: rows, hidden: hidden, intermediate: intermediate,
+            upOperand: upOperand, downOperand: downOperand)
+        {
+            let sgs = expertGroup8lV2Sgs == 8 ? 8 : 4
+            let maxBM = min(8, rows)
+            let groupRouting =
+                routingPlan
+                ?? planRouting(idx, experts: experts, topK: topK, rows: rows, slots: slots)
+            let qtrInter = intermediate / 4
+            let upSwapped = expertGroupSwapped && qtrInter % sgs == 0
+            let upKey = LaunchKey(
+                kernel: 56 + flags + (upSwapped ? 1_000_000 : 0) + sgs * 10_000_000,
+                dtype: x.dtype, weightType: gateUp.weight.dtype,
+                a: gateUp.formatCode, b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
+            let upLaunch = launches.launch(upKey) {
+                ups8lV2Kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", gateUp.weight.dtype),
+                        ("FMT", gateUp.formatCode), ("N", gateUp.outputs), ("K", hidden),
+                        ("TOPK", topK), ("SK", expertSK(hidden)),
+                        ("IO", inOrder(gateUp) ? 1 : 0),
+                        ("SGS", sgs), ("MAXBM", maxBM), ("SWAPPED", upSwapped ? 1 : 0),
+                    ],
+                    grid: upSwapped
+                        ? (32 * (qtrInter / sgs), sgs * slots, 1)
+                        : (32 * slots, qtrInter, 1),
+                    threadGroup: (32, sgs, 1),
+                    outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
+            }
+            let activated = upLaunch(
+                [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
+
+            let octHidden = hidden / 8
+            let downSwapped = expertGroupSwapped && octHidden % sgs == 0
+            let downKey = LaunchKey(
+                kernel: 57 + flags + (downSwapped ? 1_000_000 : 0) + sgs * 10_000_000,
+                dtype: x.dtype, weightType: down.weight.dtype,
+                a: down.formatCode, b: hidden, c: intermediate, d: experts, e: topK, f: rows)
+            let downLaunch = launches.launch(downKey) {
+                downs8lV2Kernel.prepare(
+                    template: [
+                        ("T", x.dtype), ("WT", down.weight.dtype),
+                        ("FMT", down.formatCode), ("N", hidden), ("K", intermediate),
+                        ("SK", expertSK(intermediate)),
+                        ("IO", inOrder(down) ? 1 : 0),
+                        ("SGS", sgs), ("MAXBM", maxBM), ("SWAPPED", downSwapped ? 1 : 0),
+                    ],
+                    grid: downSwapped
+                        ? (32 * (octHidden / sgs), sgs * slots, 1)
+                        : (32 * slots, octHidden, 1),
+                    threadGroup: (32, sgs, 1),
+                    outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
+            }
+            return downLaunch([activated] + groupRouting + inputs(down))[0]
+        }
+
         // Steps of 2 to 8 rows: grouped GEMVs (same bits as the tiles). Blocks of pairs
         // (planned items only) lift their row limit: the mixed launches of 9 to 32 rows.
         let block =
@@ -1773,30 +2180,31 @@ extension Inkling2Kernels {
             upOperand != .float32, downOperand != .float32, gemvSite("up"), gemvSite("down")
         {
             let gru = expertGroupUpRowsPerLane == 1 && 2 * expertSK(hidden) <= 32 ? 1 : 2
-            let upPerTile = 256 / expertSK(hidden) / (3 - gru)
-            let downPerTile = 256 / expertSK(intermediate)
             // Work items: gathered in every threadgroup, or once by the `plan` launch.
             let groupPlanned = expertGroupPlanned
             // Items of `tileAt` pairs or more as MMA tiles (threadgroups of eight simdgroups).
             let tileAt =
                 block > 0 && expertGroupTileAt >= 2 && expertSK(hidden) == 8
                     && expertSK(intermediate) == 8 ? min(expertGroupTileAt, 99) : 0
+            let requestedTG =
+                [64, 128, 256].contains(expertGroupTG) ? expertGroupTG : 128
+            let tg = (groupPlanned && tileAt == 0) ? requestedTG : 256
+            let upPerTile = tg / expertSK(hidden) / (3 - gru)
+            let downPerTile = tg / expertSK(intermediate)
+            let swapped = groupPlanned && expertGroupSwapped
             let maxPairs =
                 block > 0 ? min(block, rows, tileAt > 0 ? tileAt - 1 : rows) : rows
             var groupRouting: [MLXArray] = [idx]
             if groupPlanned {
-                let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
-                let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
-                let planLaunch = launches.launch(planKey) {
-                    planKernel.prepare(
-                        template: [("E", experts), ("TOPK", topK), ("ITEMS", slots)],
-                        grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
-                        outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
-                }
-                groupRouting = planLaunch([idx])
+                groupRouting =
+                    routingPlan
+                    ?? planRouting(
+                        idx, experts: experts, topK: topK, rows: rows, slots: slots)
             }
+            let upTiles = (intermediate + upPerTile - 1) / upPerTile
             let upKey = LaunchKey(
-                kernel: 54 + flags, dtype: x.dtype, weightType: gateUp.weight.dtype,
+                kernel: 54 + flags + (swapped ? 1_000_000 : 0) + (tg / 64) * 10_000_000,
+                dtype: x.dtype, weightType: gateUp.weight.dtype,
                 a: gateUp.formatCode + 10 * gru + (groupPlanned ? 100 : 0) + 1000 * block
                     + 10_000 * tileAt + (block > 0 ? 1_000_000 * blockForm : 0),
                 b: gateUp.outputs, c: hidden, d: experts, e: topK, f: rows)
@@ -1808,16 +2216,18 @@ extension Inkling2Kernels {
                         : groupPlanned ? plannedGateUpGroupKernel : gateUpGroupKernel).prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: block > 0)
-                            + [("RU", gru), ("MAXP", maxPairs)]
+                            + [("RU", gru), ("MAXP", maxPairs), ("SWAPPED", swapped ? 1 : 0)]
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", upPerTile / 4)] : []),
-                        grid: ((intermediate + upPerTile - 1) / upPerTile * 256, slots, 1),
-                        threadGroup: (256, 1, 1),
+                        grid: swapped ? (slots * tg, upTiles, 1) : (upTiles * tg, slots, 1),
+                        threadGroup: (tg, 1, 1),
                         outputShapes: [[pairs, intermediate]], outputDTypes: [x.dtype])
             }
             let activated = upLaunch(
                 [x] + groupRouting + inputs(gateUp) + [constants.caps(gateCap, upCap)])[0]
+            let downTiles = (hidden + downPerTile - 1) / downPerTile
             let downKey = LaunchKey(
-                kernel: 55 + flags, dtype: x.dtype, weightType: down.weight.dtype,
+                kernel: 55 + flags + (swapped ? 1_000_000 : 0) + (tg / 64) * 10_000_000,
+                dtype: x.dtype, weightType: down.weight.dtype,
                 a: down.formatCode + (groupPlanned ? 100 : 0) + 1000 * block + 10_000 * tileAt
                     + (block > 0 ? 1_000_000 * blockForm : 0),
                 b: hidden, c: intermediate, d: experts, e: topK, f: rows)
@@ -1829,10 +2239,10 @@ extension Inkling2Kernels {
                         : groupPlanned ? plannedDownGroupKernel : downGroupKernel).prepare(
                         template: template(
                             down, n: hidden, k: intermediate, pf: 1, shared: block > 0)
-                            + [("MAXP", maxPairs)]
+                            + [("MAXP", maxPairs), ("SWAPPED", swapped ? 1 : 0)]
                             + (tileAt > 0 ? [("TILEAT", tileAt), ("TPT", downPerTile / 8)] : []),
-                        grid: ((hidden + downPerTile - 1) / downPerTile * 256, slots, 1),
-                        threadGroup: (256, 1, 1),
+                        grid: swapped ? (slots * tg, downTiles, 1) : (downTiles * tg, slots, 1),
+                        threadGroup: (tg, 1, 1),
                         outputShapes: [[pairs, hidden]], outputDTypes: [x.dtype])
             }
             return downLaunch([activated] + groupRouting + inputs(down))[0]
@@ -1843,15 +2253,9 @@ extension Inkling2Kernels {
         let planned = pairs > planThreshold
         var routing: [MLXArray] = [idx]
         if planned {
-            let planThreads = min(1024, (experts * max(1, 1024 / experts) + 31) / 32 * 32)
-            let planKey = LaunchKey(kernel: 3, dtype: .uint32, a: experts, b: topK, c: rows)
-            let planLaunch = launches.launch(planKey) {
-                planKernel.prepare(
-                    template: [("E", experts), ("TOPK", topK), ("ITEMS", slots)],
-                    grid: (planThreads, 1, 1), threadGroup: (planThreads, 1, 1),
-                    outputShapes: [[slots * 3], [pairs]], outputDTypes: [.int32, .int32])
-            }
-            routing = planLaunch([idx])
+            routing =
+                routingPlan
+                ?? planRouting(idx, experts: experts, topK: topK, rows: rows, slots: slots)
         }
 
         let upTiles = (gateUp.outputs + tm * nsg - 1) / (tm * nsg)
@@ -1950,7 +2354,9 @@ extension Inkling2Kernels {
                     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                     score[j] = x < 0.0f ? y : 1.0f - y;
                     sel[j] = score[j] + bias[e];
-                    selection[size_t(row) * E + e] = sel[j];
+                    if (EMIT_SEL) {
+                        selection[size_t(row) * E + e] = sel[j];
+                    }
                 } else {
                     score[j] = 0.0f;
                     sel[j] = -INFINITY;
@@ -1994,66 +2400,169 @@ extension Inkling2Kernels {
             """,
         header: header)
 
-    /// The select of `selectKernel` on simdgroup 0 for one row whose FP32
-    /// logits are `lg[e]` (same code, same bits).
-    private static let selectBody = """
-
-        {
-            constexpr int EPL = (E + 31) / 32;
-            const int row = 0;
-            const int lane = int(thread_index_in_simdgroup);
-            float score[EPL];
-            float sel[EPL];
-            for (int j = 0; j < EPL; j++) {
-                const int e = lane + 32 * j;
-                if (e < E) {
-                    const float x = SELECT_LOGIT(e);
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    score[j] = x < 0.0f ? y : 1.0f - y;
-                    sel[j] = score[j] + bias[e];
-                    selection[size_t(row) * E + e] = sel[j];
-                } else {
-                    score[j] = 0.0f;
-                    sel[j] = -INFINITY;
+    /// The select of `selectKernel` on one simdgroup for one row whose FP32
+    /// logits are `SELECT_LOGIT(e)`. With `allowRank` and `RANK_SELECT`,
+    /// runs a 1-pass simdgroup rank-select (bit-identical to the 8-round
+    /// sequential loop, falling back to it when fewer than `TOPK` experts
+    /// exceed `-INFINITY`).
+    private static func selectRowBody(
+        rowExpr: String, recordSharedIndex: Bool, allowRank: Bool = false
+    ) -> String {
+        let sharedWrite =
+            recordSharedIndex
+            ? "\n                        tg_idx[row * TOPK + k] = uint(winner);" : ""
+        let sharedRankWrite =
+            recordSharedIndex
+            ? "\n                            tg_idx[row * TOPK + k] = uint(e);" : ""
+        let rankFastPath =
+            allowRank
+            ? """
+                bool useRank = false;
+                if constexpr (RANK_SELECT) {
+                    int myValid = 0;
+                    for (int j = 0; j < EPL; j++) {
+                        const int e = lane + 32 * j;
+                        if (e < E && !metal::isnan(sel[j]) && sel[j] > -INFINITY) {
+                            myValid++;
+                        }
+                    }
+                    useRank = simd_sum(myValid) >= TOPK;
                 }
-            }
-            float picked[TOPK];
-            for (int k = 0; k < TOPK; k++) {
-                float best = -INFINITY;
-                int bestE = E;
+                if (useRank) {
+                    int rank[EPL];
+                    float rsel[EPL];
+                    for (int j = 0; j < EPL; j++) {
+                        rank[j] = 0;
+                        rsel[j] = metal::isnan(sel[j]) ? -INFINITY : sel[j];
+                    }
+                    for (int j2 = 0; j2 < EPL; j2++) {
+                        const float sj2 = rsel[j2];
+                        const int pEnd = min(32, E - 32 * j2);
+                        for (int p = 0; p < pEnd; p++) {
+                            const float u = simd_shuffle(sj2, ushort(p));
+                            const int peerE = p + 32 * j2;
+                            for (int j = 0; j < EPL; j++) {
+                                const int e = lane + 32 * j;
+                                rank[j] += (u > rsel[j] || (u == rsel[j] && peerE < e)) ? 1 : 0;
+                            }
+                        }
+                    }
+                    if constexpr (TOPK <= 32) {
+                        threadgroup float* rowPick = tg_pick + sg * TOPK;
+                        for (int j = 0; j < EPL; j++) {
+                            const int e = lane + 32 * j;
+                            if (e < E && rank[j] < TOPK) {
+                                const int k = rank[j];
+                                indices[row * TOPK + k] = uint(e);\(sharedRankWrite)
+                                rowPick[k] = score[j];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        if (lane == 0) {
+                            float total = 0.0f;
+                            for (int k = 0; k < TOPK; k++) {
+                                total += rowPick[k];
+                            }
+                            total += params[1];
+                            for (int k = 0; k < TOPK; k++) {
+                                weights[row * TOPK + k] = rowPick[k] / total * params[0];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    } else {
+                        float picked[TOPK];
+                        for (int k = 0; k < TOPK; k++) {
+                            float s = 0.0f;
+                            for (int j = 0; j < EPL; j++) {
+                                const int e = lane + 32 * j;
+                                if (e < E && rank[j] == k) {
+                                    s = score[j];
+                                    indices[row * TOPK + k] = uint(e);\(sharedRankWrite)
+                                }
+                            }
+                            picked[k] = simd_sum(s);
+                        }
+                        if (lane == 0) {
+                            float total = 0.0f;
+                            for (int k = 0; k < TOPK; k++) {
+                                total += picked[k];
+                            }
+                            total += params[1];
+                            for (int k = 0; k < TOPK; k++) {
+                                weights[row * TOPK + k] = picked[k] / total * params[0];
+                            }
+                        }
+                    }
+                } else
+            """
+            : ""
+        return """
+                constexpr int EPL = (E + 31) / 32;
+                const int row = \(rowExpr);
+                const int lane = int(thread_index_in_simdgroup);
+                float score[EPL];
+                float sel[EPL];
                 for (int j = 0; j < EPL; j++) {
                     const int e = lane + 32 * j;
-                    if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
-                        best = sel[j];
-                        bestE = e;
-                    }
-                }
-                const float top = simd_max(best);
-                const int winner = simd_min(best == top ? bestE : E);
-                float s = 0.0f;
-                for (int j = 0; j < EPL; j++) {
-                    if (lane + 32 * j == winner) {
-                        s = score[j];
+                    if (e < E) {
+                        const float x = SELECT_LOGIT(e);
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                        score[j] = x < 0.0f ? y : 1.0f - y;
+                        sel[j] = score[j] + bias[e];
+                        if (EMIT_SEL) {
+                            selection[size_t(row) * E + e] = sel[j];
+                        }
+                    } else {
+                        score[j] = 0.0f;
                         sel[j] = -INFINITY;
                     }
                 }
-                picked[k] = simd_sum(s);
-                if (lane == 0) {
-                    indices[row * TOPK + k] = uint(winner);
+                \(rankFastPath) {
+                    float picked[TOPK];
+                    for (int k = 0; k < TOPK; k++) {
+                        float best = -INFINITY;
+                        int bestE = E;
+                        for (int j = 0; j < EPL; j++) {
+                            const int e = lane + 32 * j;
+                            if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
+                                best = sel[j];
+                                bestE = e;
+                            }
+                        }
+                        const float top = simd_max(best);
+                        const int winner = simd_min(best == top ? bestE : E);
+                        float s = 0.0f;
+                        for (int j = 0; j < EPL; j++) {
+                            if (lane + 32 * j == winner) {
+                                s = score[j];
+                                sel[j] = -INFINITY;
+                            }
+                        }
+                        picked[k] = simd_sum(s);
+                        if (lane == 0) {
+                            indices[row * TOPK + k] = uint(winner);\(sharedWrite)
+                        }
+                    }
+                    if (lane == 0) {
+                        float total = 0.0f;
+                        for (int k = 0; k < TOPK; k++) {
+                            total += picked[k];
+                        }
+                        total += params[1];
+                        for (int k = 0; k < TOPK; k++) {
+                            weights[row * TOPK + k] = picked[k] / total * params[0];
+                        }
+                    }
                 }
+            """
+    }
+
+    private static let selectBody = """
+
+        {
+        """ + selectRowBody(rowExpr: "0", recordSharedIndex: false) + """
             }
-            if (lane == 0) {
-                float total = 0.0f;
-                for (int k = 0; k < TOPK; k++) {
-                    total += picked[k];
-                }
-                total += params[1];
-                for (int k = 0; k < TOPK; k++) {
-                    weights[row * TOPK + k] = picked[k] / total * params[0];
-                }
-            }
-        }
-        """
+            """
 
     /// One-row router in one launch over E / OPG threadgroups: each stages its
     /// OPG weight rows and the input in threadgroup memory (all loads in
@@ -2167,7 +2676,9 @@ extension Inkling2Kernels {
                     const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
                     const float score = x < 0.0f ? y : 1.0f - y;
                     const float sel = score + myBias;
-                    selection[tid] = sel;
+                    if (EMIT_SEL) {
+                        selection[tid] = sel;
+                    }
                     ink2_sel[tid] = metal::isnan(sel) ? -INFINITY : sel;
                     ink2_score[tid] = score;
                 }
@@ -2266,11 +2777,31 @@ extension Inkling2Kernels {
 
     private static let routerWorkspaces = RouterWorkspaces()
 
+    /// `DARKBLOOM_INKLING2_ROUTER_SKIP_SEL=0` always materializes `[R, E]`
+    /// selection scores even when router-selection diagnostics are inactive.
+    static let routerSkipSelEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_SKIP_SEL"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Test hook: overrides `routerSkipSelEnabled` for the current task.
+    @TaskLocal static var routerSkipSelOverride: Bool? = nil
+
+    static var routerSkipSelActive: Bool {
+        active && (routerSkipSelOverride ?? routerSkipSelEnabled)
+    }
+
+    /// Whether router launches should write full `[R, E]` selection scores.
+    static var shouldEmitRouterSelection: Bool {
+        !routerSkipSelActive || Inkling2Diagnostics.routerSelection != nil
+    }
+
     /// The fused one-launch router of one row (`routerFusedKernel`), or nil
     /// when it does not cover the shapes.
-    static func routerFusedOneRow(_ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray)
-        -> (MLXArray, MLXArray, MLXArray)?
-    {
+    static func routerFusedOneRow(
+        _ router: Inkling2Router, _ x: MLXArray, weight w: MLXArray, emitSelection: Bool = true
+    ) -> (MLXArray, MLXArray, MLXArray)? {
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         let sk = segmentedSplitK(k, outputs: experts)
         let opg = fusedRouterOutputsPerGroup
@@ -2286,16 +2817,18 @@ extension Inkling2Kernels {
         let rank = fusedRouterRank != 0
         var key = LaunchKey(
             kernel: 52, dtype: x.dtype, weightType: w.dtype, a: experts, b: topK, c: k)
-        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot
+        key.d = (rank ? 1 : 0) + 2 * opg + 100 * slot + (emitSelection ? 1000 : 0)
         let launch = launches.launch(key) {
             routerFusedKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("E", experts),
                     ("TOPK", topK), ("OPG", opg), ("NT", threads), ("RANK", rank),
-                    ("SLOT", slot),
+                    ("SLOT", slot), ("EMIT_SEL", emitSelection),
                 ],
                 grid: (experts / opg * threads, 1, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[1, topK], [1, topK], [1, experts], [1, experts]],
+                outputShapes: [
+                    [1, topK], [1, topK], emitSelection ? [1, experts] : [1], [1, experts],
+                ],
                 outputDTypes: [.uint32, .float32, .float32, .float32])
         }
         let out = launch([
@@ -2307,28 +2840,35 @@ extension Inkling2Kernels {
     /// The router of one row in one launch: the fused multi-threadgroup router
     /// (default), else the one-threadgroup GEMV + select on the `router` GEMV
     /// site; nil when neither applies.
-    static func routerSelectOneRow(_ router: Inkling2Router, _ x: MLXArray)
-        -> (MLXArray, MLXArray, MLXArray)?
-    {
+    static func routerSelectOneRow(
+        _ router: Inkling2Router, _ x: MLXArray, emitSelection: Bool = true
+    ) -> (MLXArray, MLXArray, MLXArray)? {
         let w = halfCopiesForRouter(router.weight)
         let (experts, k, topK) = (w.dim(0), w.dim(1), router.topK)
         guard x.ndim == 2, x.dim(0) == 1, x.dim(1) == k, x.dtype == w.dtype else { return nil }
-        if fusedRouter, let fused = routerFusedOneRow(router, x, weight: w) { return fused }
+        if fusedRouter,
+            let fused = routerFusedOneRow(
+                router, x, weight: w, emitSelection: emitSelection)
+        {
+            return fused
+        }
         let sk = segmentedSplitK(k, outputs: experts)
         let opt = operandType(x: x.dtype, weight: w.dtype, dense: true)
         guard gemvSite("router"), x.ndim == 2, x.dim(0) == 1, x.dim(1) == k, x.dtype == w.dtype,
             opt != .float32, k % 32 == 0, experts * sk <= 1024, experts >= topK
         else { return nil }
-        let key = LaunchKey(kernel: 42, dtype: x.dtype, weightType: opt, a: experts, b: topK, c: k)
+        let key = LaunchKey(
+            kernel: 42, dtype: x.dtype, weightType: opt, a: experts, b: topK, c: k,
+            d: emitSelection ? 1 : 0)
         let threads = (experts * sk + 31) / 32 * 32
         let launch = launches.launch(key) {
             routerSelectKernel.prepare(
                 template: [
                     ("T", x.dtype), ("WT", w.dtype), ("K", k), ("SK", sk), ("OPT", opt),
-                    ("E", experts), ("TOPK", topK),
+                    ("E", experts), ("TOPK", topK), ("EMIT_SEL", emitSelection),
                 ],
                 grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
-                outputShapes: [[1, topK], [1, topK], [1, experts]],
+                outputShapes: [[1, topK], [1, topK], emitSelection ? [1, experts] : [1]],
                 outputDTypes: [.uint32, .float32, .float32])
         }
         let out = launch([
@@ -2342,60 +2882,74 @@ extension Inkling2Kernels {
         inputNames: ["logits", "bias", "params"],
         outputNames: ["indices", "weights", "selection"],
         source: """
-            constexpr int EPL = (E + 31) / 32;
-            const int row = int(threadgroup_position_in_grid.x);
-            const int lane = int(thread_index_in_simdgroup);
-            float score[EPL];
-            float sel[EPL];
-            for (int j = 0; j < EPL; j++) {
-                const int e = lane + 32 * j;
-                if (e < E) {
-                    const float x = logits[size_t(row) * E + e];
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    score[j] = x < 0.0f ? y : 1.0f - y;
-                    sel[j] = score[j] + bias[e];
-                    selection[size_t(row) * E + e] = sel[j];
-                } else {
-                    score[j] = 0.0f;
-                    sel[j] = -INFINITY;
-                }
-            }
-            float picked[TOPK];
-            for (int k = 0; k < TOPK; k++) {
-                float best = -INFINITY;
-                int bestE = E;
-                for (int j = 0; j < EPL; j++) {
-                    const int e = lane + 32 * j;
-                    if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
-                        best = sel[j];
-                        bestE = e;
+            const int sg = 0;
+            threadgroup float tg_pick[(RANK_SELECT && TOPK <= 32) ? TOPK : 1];
+            #define SELECT_LOGIT(e) logits[size_t(row) * E + (e)]
+            {
+            """
+                + selectRowBody(
+                    rowExpr: "int(threadgroup_position_in_grid.x)", recordSharedIndex: false,
+                    allowRank: true)
+                    + """
                     }
+                    #undef SELECT_LOGIT
+                    """)
+
+    /// Fused multi-row router selection + expert assignment plan (`items`, `order`)
+    /// in a single threadgroup launch, avoiding the global round-trip of `indices`.
+    /// Bit-identical to `selectKernel` followed by `planKernel`.
+    private static let selectAndPlanKernel = MLXFast.metalKernel(
+        name: "inkling2_router_select_plan",
+        inputNames: ["logits", "bias", "params"],
+        outputNames: ["indices", "weights", "selection", "items", "order"],
+        source: """
+            constexpr int NSG = NT / 32;
+            constexpr int ACTIVE_SG = NSG < R ? NSG : R;
+            threadgroup uint tg_idx[R * TOPK];
+            threadgroup float tg_pick[(RANK_SELECT && TOPK <= 32) ? (ACTIVE_SG * TOPK) : 1];
+            const int sg = int(simdgroup_index_in_threadgroup);
+            #define SELECT_LOGIT(e) logits[size_t(row) * E + (e)]
+            for (int r_idx = sg; r_idx < R; r_idx += NSG) {
+            """ + selectRowBody(rowExpr: "r_idx", recordSharedIndex: true, allowRank: true)
+                + """
                 }
-                const float top = simd_max(best);
-                const int winner = simd_min(best == top ? bestE : E);
-                float s = 0.0f;
-                for (int j = 0; j < EPL; j++) {
-                    if (lane + 32 * j == winner) {
-                        s = score[j];
-                        sel[j] = -INFINITY;
+                #undef SELECT_LOGIT
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                {
+                    const int assignments = R * TOPK;
+                """ + planBody(sourceIdx: "tg_idx", sliceThreads: "NT")
+                    + """
                     }
-                }
-                picked[k] = simd_sum(s);
-                if (lane == 0) {
-                    indices[row * TOPK + k] = uint(winner);
-                }
-            }
-            if (lane == 0) {
-                float total = 0.0f;
-                for (int k = 0; k < TOPK; k++) {
-                    total += picked[k];
-                }
-                total += params[1];
-                for (int k = 0; k < TOPK; k++) {
-                    weights[row * TOPK + k] = picked[k] / total * params[0];
-                }
-            }
-            """)
+                    """)
+
+    /// `DARKBLOOM_INKLING2_ROUTER_RANK_SELECT=0` restores the 8-round
+    /// sequential `simd_max`/`simd_min`/`simd_sum` loop in `selectRowBody`.
+    static let routerRankSelectEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_RANK_SELECT"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Test hook: overrides `routerRankSelectEnabled` for the current task.
+    @TaskLocal static var routerRankSelectOverride: Bool? = nil
+
+    static var routerRankSelectActive: Bool {
+        active && (routerRankSelectOverride ?? routerRankSelectEnabled)
+    }
+
+    /// `DARKBLOOM_INKLING2_SELECT_PLAN=0` keeps separate `select` and `plan` launches.
+    static let selectAndPlanEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SELECT_PLAN"]?
+            .lowercased()
+        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    }()
+
+    /// Test hook: overrides `selectAndPlanEnabled` for the current task.
+    @TaskLocal static var selectAndPlanOverride: Bool? = nil
+
+    static var selectAndPlanActive: Bool {
+        active && (selectAndPlanOverride ?? selectAndPlanEnabled)
+    }
 
     /// Router of a row-exact step: the module's FP32 logits (per-row FP32
     /// products, as in prefill), then the fused select. Returns indices
@@ -2405,21 +2959,68 @@ extension Inkling2Kernels {
     }
 
     /// The fused select over FP32 router logits `[R, E]`.
-    static func select(_ router: Inkling2Router, logits: MLXArray) -> (MLXArray, MLXArray, MLXArray)
-    {
+    static func select(
+        _ router: Inkling2Router, logits: MLXArray, emitSelection: Bool = true
+    ) -> (MLXArray, MLXArray, MLXArray) {
         let (rows, experts, topK) = (logits.dim(0), router.weight.dim(0), router.topK)
-        let key = LaunchKey(kernel: 9, dtype: .float32, a: experts, b: topK, c: rows)
+        let rankSelect = routerRankSelectActive
+        let key = LaunchKey(
+            kernel: 9, dtype: .float32, a: experts, b: topK, c: rows,
+            d: (emitSelection ? 1 : 0) + (rankSelect ? 2 : 0))
         let launch = launches.launch(key) {
             selectKernel.prepare(
-                template: [("E", experts), ("TOPK", topK)], grid: (32 * rows, 1, 1),
+                template: [
+                    ("E", experts), ("TOPK", topK), ("EMIT_SEL", emitSelection),
+                    ("RANK_SELECT", rankSelect),
+                ],
+                grid: (32 * rows, 1, 1),
                 threadGroup: (32, 1, 1),
-                outputShapes: [[rows, topK], [rows, topK], [rows, experts]],
+                outputShapes: [
+                    [rows, topK], [rows, topK], emitSelection ? [rows, experts] : [1],
+                ],
                 outputDTypes: [.uint32, .float32, .float32])
         }
         let out = launch([
             logits, router.bias.asType(.float32), constants.routeParams(router.routeScale),
         ])
         return (out[0], out[1], out[2])
+    }
+
+    /// Fused select + expert plan for multi-row steps (`rows >= 2`). Returns nil
+    /// when disabled or outside shared-memory bounds.
+    static func selectAndPlan(
+        _ router: Inkling2Router, logits: MLXArray, emitSelection: Bool = true
+    ) -> (
+        indices: MLXArray, weights: MLXArray, selection: MLXArray, plan: [MLXArray]
+    )? {
+        guard selectAndPlanActive, logits.ndim == 2, logits.dtype == .float32 else { return nil }
+        let (rows, experts, topK) = (logits.dim(0), router.weight.dim(0), router.topK)
+        let pairs = rows * topK
+        guard rows >= 2, experts > 0, experts <= 1024, topK > 0, topK <= experts, pairs <= 2048
+        else { return nil }
+        let slots = min(experts, pairs) + pairs / pairsPerChunk
+        let threads = min(1024, (max(rows * 32, experts) + 31) / 32 * 32)
+        let rankSelect = routerRankSelectActive
+        let key = LaunchKey(
+            kernel: 10, dtype: .float32, a: experts, b: topK, c: rows, d: slots,
+            e: threads, f: (emitSelection ? 1 : 0) + (rankSelect ? 2 : 0))
+        let launch = launches.launch(key) {
+            selectAndPlanKernel.prepare(
+                template: [
+                    ("E", experts), ("TOPK", topK), ("R", rows), ("ITEMS", slots),
+                    ("NT", threads), ("EMIT_SEL", emitSelection), ("RANK_SELECT", rankSelect),
+                ],
+                grid: (threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [
+                    [rows, topK], [rows, topK], emitSelection ? [rows, experts] : [1],
+                    [slots * 3], [pairs],
+                ],
+                outputDTypes: [.uint32, .float32, .float32, .int32, .int32])
+        }
+        let out = launch([
+            logits, router.bias.asType(.float32), constants.routeParams(router.routeScale),
+        ])
+        return (out[0], out[1], out[2], [out[3], out[4]])
     }
 
     /// `Inkling2SparseMoE` through the grouped kernels: the module's FP32 router
@@ -2437,13 +3038,31 @@ extension Inkling2Kernels {
                 rows: flat.dim(0), topK: router.topK, hidden: flat.dim(1), dtype: x.dtype,
                 gateUp: gateUp, down: down)
         else { return nil }
-        let (indices, routeWeights, selection) = route(router, flat)
+        let indices: MLXArray
+        let routeWeights: MLXArray
+        let selection: MLXArray
+        let routingPlan: [MLXArray]?
+        let logits = Inkling2RowExact.fp32Rows(flat, router.weight)
+        let emitSel = shouldEmitRouterSelection
+        if usesExpertPlan(
+            rows: flat.dim(0), topK: router.topK, hidden: flat.dim(1), dtype: x.dtype,
+            gateUp: gateUp, down: down),
+            let fused = selectAndPlan(router, logits: logits, emitSelection: emitSel)
+        {
+            (indices, routeWeights, selection, routingPlan) = (
+                fused.indices, fused.weights, fused.selection, fused.plan
+            )
+        } else {
+            (indices, routeWeights, selection) = select(
+                router, logits: logits, emitSelection: emitSel)
+            routingPlan = nil
+        }
         Inkling2Diagnostics.routerIndices?(indices)
-        Inkling2Diagnostics.routerSelection?(selection)
+        if emitSel { Inkling2Diagnostics.routerSelection?(selection) }
         Inkling2Diagnostics.section?("router", [indices, routeWeights])
         return expertProduct(
             flat, indices: indices, weights: routeWeights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, routingPlan: routingPlan
         )?.reshaped(shape)
     }
 }
