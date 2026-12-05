@@ -136,7 +136,9 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
                         CBv2RecurrentLayerState(
                             conv: MLXRandom.normal([1, gdn0.convKernelSize - 1, gdn0.convDim])
                                 .asType(.bfloat16),
-                            ssm: (MLXRandom.normal([1, gdn0.numVHeads, gdn0.headVDim, gdn0.headKDim])
+                            ssm: (MLXRandom.normal([
+                                1, gdn0.numVHeads, gdn0.headVDim, gdn0.headKDim,
+                            ])
                                 * 0.1).asType(.float32))
                     }
                 }
@@ -270,7 +272,9 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
                 }
                 report("qmv \(inputs)x\(outputs) \(variant.rawValue)", layers: banks.count, costs)
             }
-            print("qwen4 row cost qmv \(inputs)x\(outputs): multi-token rows differing from grouped: \(mismatches)")
+            print(
+                "qwen4 row cost qmv \(inputs)x\(outputs): multi-token rows differing from grouped: \(mismatches)"
+            )
         }
     }
 
@@ -309,11 +313,14 @@ final class Qwen4MultirowRowCostProfileTests: XCTestCase {
         try XCTSkipUnless(enabled, "QWEN4_ROW_COST_PROFILE=1 runs the profile")
         // QSA q/k/v/indexer fold at its production packing, 12 layers.
         let folds: [[Linear]] = (0 ..< 12).map { layer in
-            let linears: [Linear] = withRandomState(MLXRandom.RandomState(seed: UInt64(800 + layer))) {
+            let linears: [Linear] = withRandomState(
+                MLXRandom.RandomState(seed: UInt64(800 + layer))
+            ) {
                 [8_192, 512, 512, 640].map { Linear(2_048, $0, bias: false) }
             }
             for linear in linears {
-                linear.update(parameters: linear.parameters().mapValues { ($0 * 0.5).asType(.bfloat16) })
+                linear.update(
+                    parameters: linear.parameters().mapValues { ($0 * 0.5).asType(.bfloat16) })
             }
             let quantized = linears.map { QuantizedLinear($0, groupSize: 64, bits: 8) as Linear }
             for projection in quantized { eval(projection) }

@@ -763,7 +763,8 @@ extension Qwen4ExpHCFused {
                 ? qwen4HCNormHybridWideSource(rows: rows)
                     .replacingOccurrences(
                         of: "const uint tg = threadgroup_position_in_grid.y;",
-                        with: "const uint tg = threadgroup_position_in_grid.z;")
+                        with: "const uint tg = threadgroup_position_in_grid.z;"
+                    )
                     .replacingOccurrences(
                         of: "const uint tok = threadgroup_position_in_grid.z;",
                         with: "const uint tok = threadgroup_position_in_grid.y;")

@@ -943,7 +943,8 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                         aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
                         normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
                         valueHeads: 32))
-                eval(own.normed, own.convStack, own.stateStack, joined.normed, joined.convStack,
+                eval(
+                    own.normed, own.convStack, own.stateStack, joined.normed, joined.convStack,
                     joined.stateStack)
                 let label = "rows=\(rows) S=\(steps)"
                 assertBitIdentical(own.normed, joined.normed, "output \(label)")
@@ -1175,7 +1176,8 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             let tiled = try XCTUnwrap(Qwen4ExpQSAProjectionFold.project(x, quantized))
             for index in 0 ..< 4 {
                 eval(batched[index], tiled[index])
-                assertBitIdentical(batched[index], tiled[index], "adjacent vs tiled \(index) rows=\(rows)")
+                assertBitIdentical(
+                    batched[index], tiled[index], "adjacent vs tiled \(index) rows=\(rows)")
             }
             for row in 0 ..< rows {
                 let one = try XCTUnwrap(

@@ -22,7 +22,8 @@ struct PagedRowsVectorSDPATests {
         let total = counts.reduce(0, +) + 5
         let (queries, keys, values) = withRandomState(MLXRandom.RandomState(seed: seed)) {
             (
-                (MLXRandom.normal([counts.count, queryHeads, 1, headDim]) * magnitude).asType(dtype),
+                (MLXRandom.normal([counts.count, queryHeads, 1, headDim]) * magnitude).asType(
+                    dtype),
                 (MLXRandom.normal([1, kvHeads, total, headDim]) * 1.5).asType(dtype),
                 MLXRandom.normal([1, kvHeads, total, headDim]).asType(dtype)
             )

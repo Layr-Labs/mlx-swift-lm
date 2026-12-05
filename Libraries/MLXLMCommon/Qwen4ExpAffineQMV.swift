@@ -1775,55 +1775,55 @@ private let moeFrontRoutedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     ensureRowContiguous: true)
 
 private let qwen4MultiQMVSource = """
-        constexpr int BN = 8;
-        uint n_tile = threadgroup_position_in_grid.y;
-        uint b_idx = threadgroup_position_in_grid.z;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        const device T* x_row = x + int(b_idx) * K_SIZE;
-        float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (int(n_tile) < T1) {
-          int out_row = int(n_tile) * BN + int(sg) * 4;
-          if (out_row >= N0) { return; }
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N0>(
-              x_row, w0, s0, b0, out_row, lane, result);
-          for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            float r = simd_sum(result[row]);
-            if (lane == 0 && n < N0) { y0[int(b_idx) * N0 + n] = T(r); }
-          }
-        } else if (int(n_tile) < T2) {
-          int out_row = (int(n_tile) - T1) * BN + int(sg) * 4;
-          if (out_row >= N1) { return; }
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N1>(
-              x_row, w1, s1, b1, out_row, lane, result);
-          for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            float r = simd_sum(result[row]);
-            if (lane == 0 && n < N1) { y1[int(b_idx) * N1 + n] = T(r); }
-          }
-        } else if (int(n_tile) < T3) {
-          int out_row = (int(n_tile) - T2) * BN + int(sg) * 4;
-          if (out_row >= N2) { return; }
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N2>(
-              x_row, w2, s2, b2, out_row, lane, result);
-          for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            float r = simd_sum(result[row]);
-            if (lane == 0 && n < N2) { y2[int(b_idx) * N2 + n] = T(r); }
-          }
-        } else {
-          int out_row = (int(n_tile) - T3) * BN + int(sg) * 4;
-          if (out_row >= N3) { return; }
-          qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N3>(
-              x_row, w3, s3, b3, out_row, lane, result);
-          for (int row = 0; row < 4; ++row) {
-            int n = out_row + row;
-            float r = simd_sum(result[row]);
-            if (lane == 0 && n < N3) { y3[int(b_idx) * N3 + n] = T(r); }
-          }
-        }
-        """
+    constexpr int BN = 8;
+    uint n_tile = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    const device T* x_row = x + int(b_idx) * K_SIZE;
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (int(n_tile) < T1) {
+      int out_row = int(n_tile) * BN + int(sg) * 4;
+      if (out_row >= N0) { return; }
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N0>(
+          x_row, w0, s0, b0, out_row, lane, result);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(result[row]);
+        if (lane == 0 && n < N0) { y0[int(b_idx) * N0 + n] = T(r); }
+      }
+    } else if (int(n_tile) < T2) {
+      int out_row = (int(n_tile) - T1) * BN + int(sg) * 4;
+      if (out_row >= N1) { return; }
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N1>(
+          x_row, w1, s1, b1, out_row, lane, result);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(result[row]);
+        if (lane == 0 && n < N1) { y1[int(b_idx) * N1 + n] = T(r); }
+      }
+    } else if (int(n_tile) < T3) {
+      int out_row = (int(n_tile) - T2) * BN + int(sg) * 4;
+      if (out_row >= N2) { return; }
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N2>(
+          x_row, w2, s2, b2, out_row, lane, result);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(result[row]);
+        if (lane == 0 && n < N2) { y2[int(b_idx) * N2 + n] = T(r); }
+      }
+    } else {
+      int out_row = (int(n_tile) - T3) * BN + int(sg) * 4;
+      if (out_row >= N3) { return; }
+      qwen4_qmv_rows<T, BITS, GS, PACKS_PER_THREAD, K_SIZE, N3>(
+          x_row, w3, s3, b3, out_row, lane, result);
+      for (int row = 0; row < 4; ++row) {
+        int n = out_row + row;
+        float r = simd_sum(result[row]);
+        if (lane == 0 && n < N3) { y3[int(b_idx) * N3 + n] = T(r); }
+      }
+    }
+    """
 
 private let multiKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_affine_qmv_multi",
@@ -1848,7 +1848,8 @@ private func qwen4RowsAdjacent(_ source: String, tile: String) -> String {
     source
         .replacingOccurrences(
             of: "uint \(tile) = threadgroup_position_in_grid.y;",
-            with: "uint \(tile) = threadgroup_position_in_grid.z;")
+            with: "uint \(tile) = threadgroup_position_in_grid.z;"
+        )
         .replacingOccurrences(
             of: "uint b_idx = threadgroup_position_in_grid.z;",
             with: "uint b_idx = threadgroup_position_in_grid.y;")
@@ -1856,8 +1857,10 @@ private func qwen4RowsAdjacent(_ source: String, tile: String) -> String {
 
 private let moeFrontRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_front_rows",
-    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-        "w_r", "s_r", "b_r", "idx"],
+    inputNames: [
+        "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "idx",
+    ],
     outputNames: ["y", "yl", "yr"],
     source: qwen4RowsAdjacent(
         qwen4MoEFrontSourceTemplate.replacingOccurrences(
@@ -1897,7 +1900,8 @@ private let qwen4MoEFrontExpertOrderSource = qwen4RowsAdjacent(
                           const int slot = simd_max(found) - 1;
                           const int out_row = (t / TOPK) * BN + (SPLIT ? 0 : int(sg) * 4);
                           const device T* x_row = x + (slot / TOPK) * K_SIZE;
-                """)
+                """
+        )
         .replacingOccurrences(of: "/*EXPERT*/", with: "          const uint expert = idx[slot];"),
     tile: "n_tile")
 
@@ -1905,8 +1909,10 @@ private let moeFrontExpertOrderKernel: MLXFast.MLXFastKernel? =
     qwen4MoEFrontExpertOrderSource.contains("const int position = ")
     ? MLXFast.metalKernel(
         name: "qwen4_moe_front_expert_order",
-        inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-            "w_r", "s_r", "b_r", "idx"],
+        inputNames: [
+            "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+            "w_r", "s_r", "b_r", "idx",
+        ],
         outputNames: ["y", "yl", "yr"],
         source: qwen4MoEFrontExpertOrderSource,
         header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
@@ -1914,8 +1920,10 @@ private let moeFrontExpertOrderKernel: MLXFast.MLXFastKernel? =
 
 private let moeFrontRoutedRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_front_routed_rows",
-    inputNames: ["x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
-        "w_r", "s_r", "b_r", "logits"],
+    inputNames: [
+        "x", "w_g", "s_g", "b_g", "w_u", "s_u", "b_u", "w_l", "s_l", "b_l",
+        "w_r", "s_r", "b_r", "logits",
+    ],
     outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
     source: qwen4RowsAdjacent(
         """
@@ -1924,8 +1932,9 @@ private let moeFrontRoutedRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKern
         threadgroup float r_probs[256];
         threadgroup uint r_ids[8];
         threadgroup bfloat r_scores[8];
-        """ + qwen4MoEFrontSourceTemplate.replacingOccurrences(
-            of: "/*EXPERT*/", with: qwen4FrontRouteSource),
+        """
+            + qwen4MoEFrontSourceTemplate.replacingOccurrences(
+                of: "/*EXPERT*/", with: qwen4FrontRouteSource),
         tile: "n_tile"),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
@@ -2002,63 +2011,63 @@ private let qwen4MoETailSource = """
 // `qwen4_qmv_rows` and `simd_sum` as `qwen4MoETailSource`; the combine then
 // takes the rounded values in slot order, so the output is that kernel's.
 private let qwen4MoETailParallelSource = """
-        constexpr int PF_R = qmv_pack_factor<BITS_R>();
-        constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
-        uint quad = threadgroup_position_in_grid.y;
-        uint b_idx = threadgroup_position_in_grid.z;
-        uint sg = simdgroup_index_in_threadgroup;
-        uint lane = thread_index_in_simdgroup;
-        int out_row = int(quad) * 4;
-        threadgroup T routed_tg[TOPK * 4];
-        threadgroup T shared_tg[4];
-        if (int(sg) < TOPK) {
-          const int k = int(sg);
-          const size_t expert_w_bytes = size_t(N_SIZE) * size_t(K_SIZE * BP_R / PF_R);
-          const size_t expert_g = size_t(N_SIZE) * size_t(K_SIZE / GS_R);
-          const int slot = int(b_idx) * TOPK + k;
-          const uint expert = idx[slot];
-          const device uint32_t* we = (const device uint32_t*)(
-              (const device uint8_t*)w_r + size_t(expert) * expert_w_bytes);
-          float rr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          qwen4_qmv_rows<T, BITS_R, GS_R, PPT_R, K_SIZE, N_SIZE>(
-              xr + slot * K_SIZE, we, s_r + size_t(expert) * expert_g,
-              b_r + size_t(expert) * expert_g, out_row, lane, rr);
-          for (int row = 0; row < 4; ++row) {
-            const T routed_v = T(simd_sum(rr[row]));
-            if (lane == 0) {
-              routed_tg[k * 4 + row] = routed_v;
-            }
-          }
-        } else {
-          float sh[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-          qwen4_qmv_rows<T, BITS_S, GS_S, PPT_S, K_SIZE, N_SIZE>(
-              xs + int(b_idx) * K_SIZE, w_s, s_s, b_s, out_row, lane, sh);
-          for (int row = 0; row < 4; ++row) {
-            const T shared_v = T(simd_sum(sh[row]));
-            if (lane == 0) {
-              shared_tg[row] = shared_v;
-            }
-          }
+    constexpr int PF_R = qmv_pack_factor<BITS_R>();
+    constexpr int BP_R = qmv_bytes_per_pack<BITS_R>();
+    uint quad = threadgroup_position_in_grid.y;
+    uint b_idx = threadgroup_position_in_grid.z;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    int out_row = int(quad) * 4;
+    threadgroup T routed_tg[TOPK * 4];
+    threadgroup T shared_tg[4];
+    if (int(sg) < TOPK) {
+      const int k = int(sg);
+      const size_t expert_w_bytes = size_t(N_SIZE) * size_t(K_SIZE * BP_R / PF_R);
+      const size_t expert_g = size_t(N_SIZE) * size_t(K_SIZE / GS_R);
+      const int slot = int(b_idx) * TOPK + k;
+      const uint expert = idx[slot];
+      const device uint32_t* we = (const device uint32_t*)(
+          (const device uint8_t*)w_r + size_t(expert) * expert_w_bytes);
+      float rr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS_R, GS_R, PPT_R, K_SIZE, N_SIZE>(
+          xr + slot * K_SIZE, we, s_r + size_t(expert) * expert_g,
+          b_r + size_t(expert) * expert_g, out_row, lane, rr);
+      for (int row = 0; row < 4; ++row) {
+        const T routed_v = T(simd_sum(rr[row]));
+        if (lane == 0) {
+          routed_tg[k * 4 + row] = routed_v;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0 || lane != 0) {
-          return;
+      }
+    } else {
+      float sh[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      qwen4_qmv_rows<T, BITS_S, GS_S, PPT_S, K_SIZE, N_SIZE>(
+          xs + int(b_idx) * K_SIZE, w_s, s_s, b_s, out_row, lane, sh);
+      for (int row = 0; row < 4; ++row) {
+        const T shared_v = T(simd_sum(sh[row]));
+        if (lane == 0) {
+          shared_tg[row] = shared_v;
         }
-        T acc[4] = {T(0.0f), T(0.0f), T(0.0f), T(0.0f)};
-        for (int k = 0; k < TOPK; ++k) {
-          const T score = scores[int(b_idx) * TOPK + k];
-          for (int row = 0; row < 4; ++row) {
-            const T product = T(float(routed_tg[k * 4 + row]) * float(score));
-            acc[row] = T(float(acc[row]) + float(product));
-          }
-        }
-        const T g = gate[b_idx];
-        const T s = Qwen4SharedSigmoid()(g);
-        for (int row = 0; row < 4; ++row) {
-          const T weighted = s * shared_tg[row];
-          y[int(b_idx) * N_SIZE + out_row + row] = acc[row] + weighted;
-        }
-        """
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0 || lane != 0) {
+      return;
+    }
+    T acc[4] = {T(0.0f), T(0.0f), T(0.0f), T(0.0f)};
+    for (int k = 0; k < TOPK; ++k) {
+      const T score = scores[int(b_idx) * TOPK + k];
+      for (int row = 0; row < 4; ++row) {
+        const T product = T(float(routed_tg[k * 4 + row]) * float(score));
+        acc[row] = T(float(acc[row]) + float(product));
+      }
+    }
+    const T g = gate[b_idx];
+    const T s = Qwen4SharedSigmoid()(g);
+    for (int row = 0; row < 4; ++row) {
+      const T weighted = s * shared_tg[row];
+      y[int(b_idx) * N_SIZE + out_row + row] = acc[row] + weighted;
+    }
+    """
 
 private let moeTailParallelKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_moe_tail_parallel",
