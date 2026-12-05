@@ -188,7 +188,9 @@ struct Qwen4MultirowEngineTests {
         // Steady multirow steps reuse each GDN layer's batched states (the
         // previous step's outputs) instead of concatenating the rows' copies.
         let gdn = Qwen4GDNRowBatch.snapshot()
-        print("qwen4 GDN row batch mtp=\(mtp): hits \(gdn.hits - gdnBefore.hits) misses \(gdn.misses - gdnBefore.misses)")
+        print(
+            "qwen4 GDN row batch mtp=\(mtp): hits \(gdn.hits - gdnBefore.hits) misses \(gdn.misses - gdnBefore.misses)"
+        )
         if !mtp {
             #expect(gdn.hits - gdnBefore.hits > gdn.misses - gdnBefore.misses)
         }

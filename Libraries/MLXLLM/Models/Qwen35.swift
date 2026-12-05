@@ -1251,12 +1251,12 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
                     normWeight: norm.weight, eps: norm.eps,
                     keyHeads: numKHeads, valueHeads: numVHeads) : nil)
-            ?? Qwen4ExpGDNFusedStep.apply(
-                qkv: qkv, z: z, a: a, b: b, convState: convState,
-                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
-                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
-                normWeight: norm.weight, eps: norm.eps,
-                keyHeads: numKHeads, valueHeads: numVHeads)
+                ?? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads)
         }
         // Exact multirow decode rows take the same launch: one threadgroup per
         // (row, value head), each row with its own state and the one-row
@@ -1382,12 +1382,12 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
                     normWeight: norm.weight, eps: norm.eps,
                     keyHeads: numKHeads, valueHeads: numVHeads) : nil)
-            ?? Qwen4ExpGDNFusedStep.apply(
-                qkv: qkv, z: z, a: a, b: b, convState: convState,
-                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
-                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
-                normWeight: norm.weight, eps: norm.eps,
-                keyHeads: numKHeads, valueHeads: numVHeads)
+                ?? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads)
         }
         if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1 || Qwen4GDNRowBatch.fusedStep,
             qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
