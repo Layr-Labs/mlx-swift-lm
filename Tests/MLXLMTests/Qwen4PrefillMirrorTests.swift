@@ -180,7 +180,7 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
     /// verify rounds could match a window's offset by count while holding
     /// rolled-back draft rows).
     func testMirrorIsDroppedPastThePromptAndNeverServesAVerifyWindow() throws {
-        let kind = CBv2LayerKind(attention: .full, headDim: 8, kvHeads: 1, queryHeads: 1)
+        let kind = CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)
         let backend = try PagedKVBackend(
             layerKinds: [kind],
             config: .init(
@@ -197,7 +197,7 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         }
         cache.prefillMirrorAllowed = true
         func kv(_ n: Int, _ seed: Float) -> MLXArray {
-            (MLXArray(0 ..< Int32(n * 8)).asType(.float32).reshaped([1, 1, n, 8]) * 0.03125
+            (MLXArray(0 ..< Int32(n * 64)).asType(.float32).reshaped([1, 1, n, 64]) * 0.03125
                 + seed).asType(.bfloat16)
         }
         func bits(_ a: MLXArray) -> [UInt32] { Qwen4ExpKernelSupport.bitPatterns(a) }
