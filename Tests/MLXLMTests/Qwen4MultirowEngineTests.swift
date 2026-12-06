@@ -167,6 +167,8 @@ struct Qwen4MultirowEngineTests {
         Qwen4ExpBatchedQSAInvocation.reset()
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot().calls
         let sharedBefore = PagedSharedRowTransfersInvocation.snapshot().calls
+        let rowsSDPABefore = PagedRowsVectorSDPA.snapshot()
+        let gdnBefore = Qwen4GDNRowBatch.snapshot()
         let together = try engine(target: target, rows: 4, mtp: mtp)
         let streams = try requests().map { (id: $0.id, stream: try together.submit($0)) }
         var actual: [CBv2RequestID: [Int]] = [:]
@@ -183,8 +185,21 @@ struct Qwen4MultirowEngineTests {
             #expect(actual[request.id] == expected[request.id], "mtp=\(mtp) \(request.id)")
         }
         #expect(Qwen4ExpBatchedQSAInvocation.snapshot().maximumBatch >= 2)
+        // Steady multirow steps reuse each GDN layer's batched states (the
+        // previous step's outputs) instead of concatenating the rows' copies.
+        let gdn = Qwen4GDNRowBatch.snapshot()
+        print(
+            "qwen4 GDN row batch mtp=\(mtp): hits \(gdn.hits - gdnBefore.hits) misses \(gdn.misses - gdnBefore.misses)"
+        )
+        if !mtp {
+            #expect(gdn.hits - gdnBefore.hits > gdn.misses - gdnBefore.misses)
+        }
         if budget > 128 {
             #expect(PagedSharedRowTransfersInvocation.snapshot().calls > sharedBefore)
+            if !mtp {
+                // Dense rows attended in one rows-SDPA launch per layer.
+                #expect(PagedRowsVectorSDPA.snapshot() > rowsSDPABefore)
+            }
         }
         if mtp {
             let metrics = try #require(together.mtpMetricsSnapshot())

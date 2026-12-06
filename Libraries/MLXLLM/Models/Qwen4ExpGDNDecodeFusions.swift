@@ -353,6 +353,68 @@ enum Qwen4ExpGDNFusedStep {
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
         normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
     ) -> Output? {
+        guard qkv.ndim == 3, convState.ndim == 3, convState.dtype == .bfloat16,
+            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
+            convState.dim(1) == 3,
+            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32
+        else { return nil }
+        return launch(
+            kernel, convStates: [convState], states: [ssm], qkv: qkv, z: z, a: a, b: b,
+            convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
+            normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
+    }
+
+    /// Several rows (exact multirow decode rows, MTP cohort verify windows)
+    /// whose FP32 states are separate arrays: each row's threadgroups read
+    /// its own state `[1, HV, 128, 128]` in place instead of a `[B, ...]`
+    /// concatenation of copies (about 2 MiB a row a layer); the small conv
+    /// states stay one `[B, K-1, C]` input. The arithmetic is the launch's
+    /// own, so every value is the concatenated launch's. Two to
+    /// `maximumStateRows` rows (the launch's buffer table holds eight state
+    /// inputs). `DARKBLOOM_QWEN4_GDN_ROW_STATES=0` keeps the concatenation.
+    static func apply(
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
+        convState: MLXArray, convWeight: MLXArray, ssmRows: [MLXArray],
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
+        guard rowStates, qkv.ndim == 3, (2 ... maximumStateRows).contains(qkv.dim(0)),
+            convState.ndim == 3, convState.dtype == .bfloat16,
+            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
+            convState.dim(1) == 3,
+            ssmRows.count == qkv.dim(0),
+            ssmRows.allSatisfy({
+                $0.shape == [1, valueHeads, 128, 128] && $0.dtype == .float32
+            })
+        else { return nil }
+        // The kernel indexes each state row-major: `contiguous` shares a
+        // row-contiguous row's buffer (no copy) and copies any other.
+        // Unused slots repeat row 0's state (never read).
+        let rows = ssmRows.map { contiguous($0) }
+        let pad = maximumStateRows - rows.count
+        return launch(
+            rowsKernel, convStates: [convState],
+            states: rows + Array(repeating: rows[0], count: pad), qkv: qkv, z: z, a: a,
+            b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
+            normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
+    }
+
+    static let maximumStateRows = 8
+    static let rowStatesByEnvironment: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_ROW_STATES"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var rowStatesOverride: Bool?
+    static var rowStates: Bool { rowStatesOverride ?? rowStatesByEnvironment }
+
+    private static func launch(
+        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
         guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
             Qwen4ExpGDNGatedNorm.isEnabled, Qwen4ExpGDNFusedConvolution.enabled(),
@@ -360,9 +422,7 @@ enum Qwen4ExpGDNFusedStep {
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
             qkv.ndim == 3, (1 ... 16).contains(qkv.dim(1)), qkv.dtype == .bfloat16,
-            convState.ndim == 3, convState.dtype == .bfloat16,
-            convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
-            convState.dim(1) == 3, convWeight.ndim == 3, convWeight.dim(1) == 4,
+            convWeight.ndim == 3, convWeight.dim(1) == 4,
             convWeight.dim(2) == 1, convWeight.dim(0) == qkv.dim(2),
             convWeight.dtype == .bfloat16,
             keyHeads >= 1, valueHeads % keyHeads == 0,
@@ -373,7 +433,6 @@ enum Qwen4ExpGDNFusedStep {
             a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
             aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
-            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32,
             normWeight.shape == [128], normWeight.dtype == .bfloat16,
             qScale.dtype == .bfloat16, qScale.size == 1
         else { return nil }
@@ -382,10 +441,8 @@ enum Qwen4ExpGDNFusedStep {
         let channels = qkv.dim(2)
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let outputs = kernel(
-            [
-                qkv, z, a, b, convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]),
-                normWeight, epsilon,
-            ],
+            [qkv, z, a, b] + convStates + [convWeight] + states
+                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon],
             template: [
                 ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
                 ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup),
@@ -412,254 +469,298 @@ enum Qwen4ExpGDNFusedStep {
             "nw", "eps",
         ],
         outputNames: ["y", "conv_stack", "state_stack"],
-        source: """
-            constexpr int D = 128;
-            constexpr int N_READS = 4;
-            constexpr int KEPT = 3;
-            constexpr int n_per_t = D / 32;
-            constexpr uint NSG = uint(D / RPS);
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint n = threadgroup_position_in_grid.z;
-            const uint bb = n / uint(HV);
-            const uint hv = n % uint(HV);
+        source: source, header: header, ensureRowContiguous: false)
+
+    /// `kernel` with each row's FP32 state read from its own row-contiguous
+    /// input (`state_in0...state_in7`, row `bb` from slot `bb`).
+    private static let rowsKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_rows",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+            + (0 ..< maximumStateRows).map { "state_in\($0)" }
+            + ["alog", "dtb", "qs", "nw", "eps"],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: rowsSource, header: header, ensureRowContiguous: false)
+
+    private static let rowsSource: String = {
+        let select = (1 ..< maximumStateRows).map { row in
+            "      case \(row): row_state = state_in\(row); break;"
+        }.joined(separator: "\n")
+        let prologue = """
             const uint hk = hv / uint(HV / HK);
-            threadgroup T tq[S * D];
-            threadgroup T tk[S * D];
-            threadgroup T tv[S * D];
-            threadgroup T ty[S * D];
-            threadgroup float tg_g[S];
-            threadgroup float tg_beta[S];
-
-            // SIMD group s < S's gated-norm inputs (z gate and norm weight),
-            // loaded up front.
-            T z_pre[N_READS];
-            T w_pre[N_READS];
-            if (sg < uint(S)) {
-              for (int i = 0; i < N_READS; i++) {
-                const uint e = lane * N_READS + uint(i);
-                z_pre[i] = zg[bb * zg_strides[0] + sg * zg_strides[1] + hv * zg_strides[2]
-                    + e * zg_strides[3]];
-                w_pre[i] = nw[e * nw_strides[0]];
-              }
+            // This row's own FP32 state (slot bb), row-major [1, HV, D, D].
+            const device float* row_state = state_in0;
+            switch (bb) {
+            \(select)
+              default: break;
             }
-            // This SIMD group's four value rows of the FP32 state, loaded before
-            // the conv prework so their latency overlaps it.
-            float state_rows[RPS][n_per_t];
-            for (int r = 0; r < RPS; ++r) {
-              const uint dv_row = sg + NSG * uint(r);
-              for (int i = 0; i < n_per_t; ++i) {
-                auto s_idx = n_per_t * lane + i;
-                state_rows[r][i] = static_cast<float>(state_in[
-                    bb * state_in_strides[0] + hv * state_in_strides[1]
-                    + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]);
-              }
-            }
+            """
+        var rows = source
+        let replacements: [(String, String)] = [
+            ("const uint hk = hv / uint(HV / HK);", prologue),
+            (
+                "state_in[\n        bb * state_in_strides[0] + hv * state_in_strides[1]\n"
+                    + "        + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]",
+                "row_state[(size_t(hv) * D + dv_row) * D + s_idx]"
+            ),
+        ]
+        for (old, new) in replacements {
+            precondition(
+                rows.components(separatedBy: old).count == 2,
+                "Qwen4 GDN window step source must read its state exactly once")
+            rows = rows.replacingOccurrences(of: old, with: new)
+        }
+        return rows
+    }()
 
-            // The prework of every (position, q/k/v) pair is its own task, one
-            // SIMD group each (a position's q, k and v in SIMD groups 3s,
-            // 3s + 1, 3s + 2), so a verify window's positions run in parallel;
-            // SIMD group 31 computes the gates.
-            for (uint task = sg; task < 3 * uint(S); task += NSG) {
-              const int s = int(task / 3);
-              const uint which = task % 3;
-              const bool is_q = which == 0;
-              const bool is_k = which == 1;
-              const uint channel_base = is_q ? hk * uint(D)
-                  : (is_k ? uint(HK) * uint(D) + hk * uint(D)
-                          : 2 * uint(HK) * uint(D) + hv * uint(D));
-              const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
-              {
-                T x[N_READS];
-                for (int i = 0; i < N_READS; i++) {
-                  const uint c = channel_base + lane * N_READS + uint(i);
-                  // GatedDeltaConvolution: [state; x] rows read through their
-                  // strides, float accumulation over the taps, SiLU at T.
-                  float acc = 0.0;
-                  for (int tap = 0; tap < KEPT + 1; ++tap) {
-                    const int r = s + tap;
-                    const T row_v = r < KEPT
-                        ? st[bb * st_strides[0] + r * st_strides[1] + c * st_strides[2]]
-                        : qkv[bb * qkv_strides[0] + (r - KEPT) * qkv_strides[1]
-                              + c * qkv_strides[2]];
-                    acc += static_cast<float>(row_v) * cw[c * cw_strides[0] + tap * cw_strides[1]];
-                  }
-                  const T conv = static_cast<T>(acc);
-                  const T sig = Qwen4StepConvSigmoid()(conv);
-                  x[i] = conv * sig;
-                  if (write_conv) {
-                    // The conv state after position s: rows s+1 ..< s+1+KEPT.
-                    for (int r = 0; r < KEPT; ++r) {
-                      const int j = s + 1 + r;
-                      conv_stack[((size_t(bb) * S + s) * KEPT + r) * C + c] = j < KEPT
-                          ? st[bb * st_strides[0] + j * st_strides[1] + c * st_strides[2]]
-                          : qkv[bb * qkv_strides[0] + (j - KEPT) * qkv_strides[1]
-                                + c * qkv_strides[2]];
-                    }
-                  }
+    private static let source = """
+        constexpr int D = 128;
+        constexpr int N_READS = 4;
+        constexpr int KEPT = 3;
+        constexpr int n_per_t = D / 32;
+        constexpr uint NSG = uint(D / RPS);
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint n = threadgroup_position_in_grid.z;
+        const uint bb = n / uint(HV);
+        const uint hv = n % uint(HV);
+        const uint hk = hv / uint(HV / HK);
+        threadgroup T tq[S * D];
+        threadgroup T tk[S * D];
+        threadgroup T tv[S * D];
+        threadgroup T ty[S * D];
+        threadgroup float tg_g[S];
+        threadgroup float tg_beta[S];
+
+        // SIMD group s < S's gated-norm inputs (z gate and norm weight),
+        // loaded up front.
+        T z_pre[N_READS];
+        T w_pre[N_READS];
+        if (sg < uint(S)) {
+          for (int i = 0; i < N_READS; i++) {
+            const uint e = lane * N_READS + uint(i);
+            z_pre[i] = zg[bb * zg_strides[0] + sg * zg_strides[1] + hv * zg_strides[2]
+                + e * zg_strides[3]];
+            w_pre[i] = nw[e * nw_strides[0]];
+          }
+        }
+        // This SIMD group's four value rows of the FP32 state, loaded before
+        // the conv prework so their latency overlaps it.
+        float state_rows[RPS][n_per_t];
+        for (int r = 0; r < RPS; ++r) {
+          const uint dv_row = sg + NSG * uint(r);
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * lane + i;
+            state_rows[r][i] = static_cast<float>(state_in[
+                bb * state_in_strides[0] + hv * state_in_strides[1]
+                + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]);
+          }
+        }
+
+        // The prework of every (position, q/k/v) pair is its own task, one
+        // SIMD group each (a position's q, k and v in SIMD groups 3s,
+        // 3s + 1, 3s + 2), so a verify window's positions run in parallel;
+        // SIMD group 31 computes the gates.
+        for (uint task = sg; task < 3 * uint(S); task += NSG) {
+          const int s = int(task / 3);
+          const uint which = task % 3;
+          const bool is_q = which == 0;
+          const bool is_k = which == 1;
+          const uint channel_base = is_q ? hk * uint(D)
+              : (is_k ? uint(HK) * uint(D) + hk * uint(D)
+                      : 2 * uint(HK) * uint(D) + hv * uint(D));
+          const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0;
+          {
+            T x[N_READS];
+            for (int i = 0; i < N_READS; i++) {
+              const uint c = channel_base + lane * N_READS + uint(i);
+              // GatedDeltaConvolution: [state; x] rows read through their
+              // strides, float accumulation over the taps, SiLU at T.
+              float acc = 0.0;
+              for (int tap = 0; tap < KEPT + 1; ++tap) {
+                const int r = s + tap;
+                const T row_v = r < KEPT
+                    ? st[bb * st_strides[0] + r * st_strides[1] + c * st_strides[2]]
+                    : qkv[bb * qkv_strides[0] + (r - KEPT) * qkv_strides[1]
+                          + c * qkv_strides[2]];
+                acc += static_cast<float>(row_v) * cw[c * cw_strides[0] + tap * cw_strides[1]];
+              }
+              const T conv = static_cast<T>(acc);
+              const T sig = Qwen4StepConvSigmoid()(conv);
+              x[i] = conv * sig;
+              if (write_conv) {
+                // The conv state after position s: rows s+1 ..< s+1+KEPT.
+                for (int r = 0; r < KEPT; ++r) {
+                  const int j = s + 1 + r;
+                  conv_stack[((size_t(bb) * S + s) * KEPT + r) * C + c] = j < KEPT
+                      ? st[bb * st_strides[0] + j * st_strides[1] + c * st_strides[2]]
+                      : qkv[bb * qkv_strides[0] + (j - KEPT) * qkv_strides[1]
+                            + c * qkv_strides[2]];
                 }
-                if (is_q || is_k) {
-                  // Qwen4ExpGDNL2QK.
-                  T total = static_cast<T>(0);
-                  for (int i = 0; i < N_READS; i++) {
-                    const T squared = x[i] * x[i];
-                    total = squared + total;
-                  }
-                  total = static_cast<T>(simd_sum(static_cast<float>(total)));
-                  total = static_cast<T>(0) + total;
-                  const T shifted = total + static_cast<T>(1e-6f);
-                  const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
-                  const T scale = qs[0];
-                  for (int i = 0; i < N_READS; i++) {
-                    T yv = x[i] * inv;
-                    if (is_q) {
-                      yv = yv * scale;
-                      tq[s * D + lane * N_READS + i] = yv;
-                    } else {
-                      tk[s * D + lane * N_READS + i] = yv;
-                    }
-                  }
+              }
+            }
+            if (is_q || is_k) {
+              // Qwen4ExpGDNL2QK.
+              T total = static_cast<T>(0);
+              for (int i = 0; i < N_READS; i++) {
+                const T squared = x[i] * x[i];
+                total = squared + total;
+              }
+              total = static_cast<T>(simd_sum(static_cast<float>(total)));
+              total = static_cast<T>(0) + total;
+              const T shifted = total + static_cast<T>(1e-6f);
+              const T inv = static_cast<T>(metal::precise::rsqrt(static_cast<float>(shifted)));
+              const T scale = qs[0];
+              for (int i = 0; i < N_READS; i++) {
+                T yv = x[i] * inv;
+                if (is_q) {
+                  yv = yv * scale;
+                  tq[s * D + lane * N_READS + i] = yv;
                 } else {
-                  for (int i = 0; i < N_READS; i++) {
-                    tv[s * D + lane * N_READS + i] = x[i];
-                  }
+                  tk[s * D + lane * N_READS + i] = yv;
                 }
               }
+            } else {
+              for (int i = 0; i < N_READS; i++) {
+                tv[s * D + lane * N_READS + i] = x[i];
+              }
             }
-            if (sg == NSG - 1 && lane < uint(S)) {
-              // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
-              const uint s = lane;
-              const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
-              const T bv = gb[bb * gb_strides[0] + s * gb_strides[1] + hv * gb_strides[2]];
-              const T sum = av + dtb[hv * dtb_strides[0]];
-              const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
-              const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
-              const float scaled = decay * static_cast<float>(sp);
-              tg_g[s] = metal::precise::exp(scaled);
-              tg_beta[s] = static_cast<float>(Qwen4StepSigmoid()(bv));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+        }
+        if (sg == NSG - 1 && lane < uint(S)) {
+          // Qwen4ExpGDNL2QK.applyWithGates' gate threadgroups, position lane.
+          const uint s = lane;
+          const T av = ga[bb * ga_strides[0] + s * ga_strides[1] + hv * ga_strides[2]];
+          const T bv = gb[bb * gb_strides[0] + s * gb_strides[1] + hv * gb_strides[2]];
+          const T sum = av + dtb[hv * dtb_strides[0]];
+          const T sp = Qwen4StepLogAddExp()(sum, static_cast<T>(0));
+          const float decay = -metal::precise::exp(static_cast<float>(alog[hv * alog_strides[0]]));
+          const float scaled = decay * static_cast<float>(sp);
+          tg_g[s] = metal::precise::exp(scaled);
+          tg_beta[s] = static_cast<float>(Qwen4StepSigmoid()(bv));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // gated_delta_step over the positions, four value rows per SIMD
-            // group, the rows interleaved (each row's operations unchanged,
-            // so their simd_sums overlap).
-            {
-              const uint dk_idx = lane;
-              float state[RPS][n_per_t];
-              for (int r = 0; r < RPS; ++r) {
+        // gated_delta_step over the positions, four value rows per SIMD
+        // group, the rows interleaved (each row's operations unchanged,
+        // so their simd_sums overlap).
+        {
+          const uint dk_idx = lane;
+          float state[RPS][n_per_t];
+          for (int r = 0; r < RPS; ++r) {
+            for (int i = 0; i < n_per_t; ++i) {
+              state[r][i] = state_rows[r][i];
+            }
+          }
+          for (int s = 0; s < S; ++s) {
+            const float g_v = tg_g[s];
+            const float beta_v = tg_beta[s];
+            const threadgroup T* k_ = tk + s * D;
+            const threadgroup T* q_ = tq + s * D;
+            float kv_mem[RPS];
+            for (int r = 0; r < RPS; ++r) {
+              kv_mem[r] = 0.0f;
+              {
+                #pragma clang fp reassociate(off)
+                #pragma clang fp contract(off)
+                float kv_compensation = 0.0f;
                 for (int i = 0; i < n_per_t; ++i) {
-                  state[r][i] = state_rows[r][i];
-                }
-              }
-              for (int s = 0; s < S; ++s) {
-                const float g_v = tg_g[s];
-                const float beta_v = tg_beta[s];
-                const threadgroup T* k_ = tk + s * D;
-                const threadgroup T* q_ = tq + s * D;
-                float kv_mem[RPS];
-                for (int r = 0; r < RPS; ++r) {
-                  kv_mem[r] = 0.0f;
-                  {
-                    #pragma clang fp reassociate(off)
-                    #pragma clang fp contract(off)
-                    float kv_compensation = 0.0f;
-                    for (int i = 0; i < n_per_t; ++i) {
-                      auto s_idx = n_per_t * dk_idx + i;
-                      state[r][i] = state[r][i] * g_v;
-                      auto product = state[r][i] * k_[s_idx];
-                      auto corrected = product - kv_compensation;
-                      auto next_sum = kv_mem[r] + corrected;
-                      kv_compensation = (next_sum - kv_mem[r]) - corrected;
-                      kv_mem[r] = next_sum;
-                    }
-                  }
-                }
-                for (int r = 0; r < RPS; ++r) {
-                  kv_mem[r] = simd_sum(kv_mem[r]);
-                }
-                float out[RPS];
-                for (int r = 0; r < RPS; ++r) {
-                  const uint dv_idx = sg + NSG * uint(r);
-                  auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;
-                  out[r] = 0.0f;
-                  for (int i = 0; i < n_per_t; ++i) {
-                    auto s_idx = n_per_t * dk_idx + i;
-                    state[r][i] = state[r][i] + k_[s_idx] * delta;
-                    out[r] += state[r][i] * q_[s_idx];
-                  }
-                }
-                for (int r = 0; r < RPS; ++r) {
-                  out[r] = simd_sum(out[r]);
-                }
-                for (int r = 0; r < RPS; ++r) {
-                  const uint dv_idx = sg + NSG * uint(r);
-                  if (lane == 0) {
-                    ty[s * D + dv_idx] = static_cast<T>(out[r]);
-                  }
-                  device float* o_state = state_stack
-                      + ((size_t(bb) * S + s) * HV + hv) * D * D + size_t(dv_idx) * D;
-                  for (int i = 0; i < n_per_t; ++i) {
-                    auto s_idx = n_per_t * dk_idx + i;
-                    o_state[s_idx] = static_cast<float>(state[r][i]);
-                  }
+                  auto s_idx = n_per_t * dk_idx + i;
+                  state[r][i] = state[r][i] * g_v;
+                  auto product = state[r][i] * k_[s_idx];
+                  auto corrected = product - kv_compensation;
+                  auto next_sum = kv_mem[r] + corrected;
+                  kv_compensation = (next_sum - kv_mem[r]) - corrected;
+                  kv_mem[r] = next_sum;
                 }
               }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int r = 0; r < RPS; ++r) {
+              kv_mem[r] = simd_sum(kv_mem[r]);
+            }
+            float out[RPS];
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_idx = sg + NSG * uint(r);
+              auto delta = (tv[s * D + dv_idx] - kv_mem[r]) * beta_v;
+              out[r] = 0.0f;
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * dk_idx + i;
+                state[r][i] = state[r][i] + k_[s_idx] * delta;
+                out[r] += state[r][i] * q_[s_idx];
+              }
+            }
+            for (int r = 0; r < RPS; ++r) {
+              out[r] = simd_sum(out[r]);
+            }
+            for (int r = 0; r < RPS; ++r) {
+              const uint dv_idx = sg + NSG * uint(r);
+              if (lane == 0) {
+                ty[s * D + dv_idx] = static_cast<T>(out[r]);
+              }
+              device float* o_state = state_stack
+                  + ((size_t(bb) * S + s) * HV + hv) * D * D + size_t(dv_idx) * D;
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * dk_idx + i;
+                o_state[s_idx] = static_cast<float>(state[r][i]);
+              }
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (sg < uint(S)) {
-              // Qwen4ExpGDNGatedNorm, position sg.
-              const uint s = sg;
-              const uint base = lane * N_READS;
-              float thread_x[N_READS];
-              float acc = 0;
-              for (int i = 0; i < N_READS; i++) {
-                thread_x[i] = ty[s * D + base + i];
-                acc += thread_x[i] * thread_x[i];
-              }
-              acc = simd_sum(acc);
-              acc = simd_sum(lane == 0 ? acc : 0.0f);
-              const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
-              for (int i = 0; i < N_READS; i++) {
-                const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
-                const T zv = z_pre[i];
-                const float g = Qwen4StepSigmoid()(static_cast<float>(zv));
-                y[((size_t(bb) * S + s) * HV + hv) * D + base + i] =
-                    static_cast<T>(g * static_cast<float>(normed));
-              }
+        if (sg < uint(S)) {
+          // Qwen4ExpGDNGatedNorm, position sg.
+          const uint s = sg;
+          const uint base = lane * N_READS;
+          float thread_x[N_READS];
+          float acc = 0;
+          for (int i = 0; i < N_READS; i++) {
+            thread_x[i] = ty[s * D + base + i];
+            acc += thread_x[i] * thread_x[i];
+          }
+          acc = simd_sum(acc);
+          acc = simd_sum(lane == 0 ? acc : 0.0f);
+          const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+          for (int i = 0; i < N_READS; i++) {
+            const T normed = w_pre[i] * static_cast<T>(thread_x[i] * inv_mean);
+            const T zv = z_pre[i];
+            const float g = Qwen4StepSigmoid()(static_cast<float>(zv));
+            y[((size_t(bb) * S + s) * HV + hv) * D + base + i] =
+                static_cast<T>(g * static_cast<float>(normed));
+          }
+        }
+        """
+
+    private static let header = """
+        // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
+        // SiLU equals the unfused depthwise conv + compiled `silu`.
+        struct Qwen4StepConvSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        struct Qwen4StepSigmoid {
+          template <typename U>
+          U operator()(U x) thread {
+            auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+            return (x < 0) ? y : 1 - y;
+          }
+        };
+        struct Qwen4StepLogAddExp {
+          template <typename U>
+          U operator()(U x, U y) thread {
+            if (metal::isnan(x) || metal::isnan(y)) {
+              return metal::numeric_limits<U>::quiet_NaN();
             }
-            """,
-        header: """
-            // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
-            // SiLU equals the unfused depthwise conv + compiled `silu`.
-            struct Qwen4StepConvSigmoid {
-              template <typename U>
-              U operator()(U x) thread {
-                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-                return (x < 0) ? y : 1 - y;
-              }
-            };
-            struct Qwen4StepSigmoid {
-              template <typename U>
-              U operator()(U x) thread {
-                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-                return (x < 0) ? y : 1 - y;
-              }
-            };
-            struct Qwen4StepLogAddExp {
-              template <typename U>
-              U operator()(U x, U y) thread {
-                if (metal::isnan(x) || metal::isnan(y)) {
-                  return metal::numeric_limits<U>::quiet_NaN();
-                }
-                constexpr U inf = metal::numeric_limits<U>::infinity();
-                U maxval = metal::max(x, y);
-                U minval = metal::min(x, y);
-                return (minval == -inf || maxval == inf)
-                    ? maxval
-                    : (maxval + log1p(metal::exp(minval - maxval)));
-              }
-            };
-            """,
-        ensureRowContiguous: false)
+            constexpr U inf = metal::numeric_limits<U>::infinity();
+            U maxval = metal::max(x, y);
+            U minval = metal::min(x, y);
+            return (minval == -inf || maxval == inf)
+                ? maxval
+                : (maxval + log1p(metal::exp(minval - maxval)));
+          }
+        };
+        """
+
 }
