@@ -446,6 +446,14 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// a round displaces chained steps, which pipeline graph construction.
     /// Default false.
     var pricesCohortPlainStepsAsChained: Bool { get }
+    /// Opt in, with `pricesCohortPlainStepsAsChained`, to hold a cohort bucket
+    /// at depth zero, exploration included, while its measured depth-one
+    /// round costs at least two chained plain steps
+    /// (`CBv2MTPRawCostEstimator.cohortDraftingCannotPay`), letting one plan
+    /// through every `CBv2MTPRoundDriver.cohortBreakEvenRecheckInterval` held
+    /// plans so the estimate can recover. Tokens are the target's at any
+    /// depth. Default false.
+    var holdsUnprofitableCohortsAtDepthZero: Bool { get }
     func makeRequestState() -> any CBv2MTPRequestState
     /// Bind the admitted request's complete logical bound before the state
     /// allocates request-owned storage. Stateful assistants whose allocator
@@ -541,6 +549,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
     public var pricesCohortPlainStepsAsChained: Bool { false }
+    public var holdsUnprofitableCohortsAtDepthZero: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,

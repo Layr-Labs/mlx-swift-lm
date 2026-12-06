@@ -1240,13 +1240,23 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             ?? (ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0))
         // Qwen4 one-token step: conv, q/k norm, gates, recurrence and gated
         // norm in one launch (`Qwen4ExpGDNFusedStep`, the same values).
+        // Rows whose batched states were not reused hand the launch their own
+        // FP32 state arrays (no concatenation copy; that concatenation above
+        // is then never evaluated).
         func fusedStep(_ qkv: MLXArray) -> Qwen4ExpGDNFusedStep.Output? {
-            Qwen4ExpGDNFusedStep.apply(
-                qkv: qkv, z: z, a: a, b: b, convState: convState,
-                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
-                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
-                normWeight: norm.weight, eps: norm.eps,
-                keyHeads: numKHeads, valueHeads: numVHeads)
+            (reused == nil && B > 1
+                ? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssmRows: ssmRows, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads) : nil)
+                ?? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads)
         }
         // Exact multirow decode rows take the same launch: one threadgroup per
         // (row, value head), each row with its own state and the one-row
@@ -1361,13 +1371,23 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         // An exact multirow cohort's rows take the same launch, each row's
         // threadgroups with its own state, and each row stages its own stacks
         // (`Qwen4GDNRowBatch.fusedStep`).
+        // A cohort's rows hand the launch their own committed FP32 states (no
+        // concatenation copy; that concatenation above is then never
+        // evaluated).
         func windowStep(_ qkv: MLXArray) -> Qwen4ExpGDNFusedStep.Output? {
-            Qwen4ExpGDNFusedStep.apply(
-                qkv: qkv, z: z, a: a, b: b, convState: convState,
-                convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
-                qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
-                normWeight: norm.weight, eps: norm.eps,
-                keyHeads: numKHeads, valueHeads: numVHeads)
+            (B > 1
+                ? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssmRows: ssmRows, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads) : nil)
+                ?? Qwen4ExpGDNFusedStep.apply(
+                    qkv: qkv, z: z, a: a, b: b, convState: convState,
+                    convWeight: conv1d.weight, ssm: ssmState, aLog: aLog, dtBias: dtBias,
+                    qScale: Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k,
+                    normWeight: norm.weight, eps: norm.eps,
+                    keyHeads: numKHeads, valueHeads: numVHeads)
         }
         if !exactTargetVerify, preferCapturedStacks || S < 3, B == 1 || Qwen4GDNRowBatch.fusedStep,
             qkNormalization == .qwen4L2, Qwen4ExpGDNStackedVerify.isEnabled(),
@@ -2088,10 +2108,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_ROUTER"] != "0"
         var gates: MLXArray
         if qwen4BatchedDecode {
-            gates = qwen4CanonicalBatchedRouterProjection(gate, x)
+            gates =
+                Qwen4ExpRouterGEMV.applyRows(gate, x)
+                ?? qwen4CanonicalBatchedRouterProjection(gate, x)
         } else if qwen4CohortVerify {
             gates =
-                qwen4RowExactRouterProjection(gate, x)
+                Qwen4ExpRouterGEMV.applyRows(gate, x)
+                ?? qwen4RowExactRouterProjection(gate, x)
                 ?? concatenated(
                     (0 ..< x.dim(0)).map { row in
                         qwen35A3BExactTimewiseProjection(gate, x[row ..< row + 1])
@@ -2118,6 +2141,9 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
+            !Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(
+                multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                tokenRows: x.dim(0) * x.dim(1)),
             x.dim(0) * x.dim(1)
                 <= Qwen4ExpMoEDecodeFolds.rowLimit(
                     multirow: qwen4BatchedDecode || qwen4CohortVerify),
@@ -2160,16 +2186,20 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // projections, weighted sum and gated shared combine in one more.
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
             Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
-            flatIndices.size < 64, flatIndices.ndim == 2,
-            flatIndices.dim(0) <= Qwen4ExpMoEDecodeFolds.maxRows,
+            flatIndices.size < 64 || qwen4BatchedDecode || qwen4CohortVerify,
+            flatIndices.ndim == 2,
+            flatIndices.dim(0)
+                <= Qwen4ExpMoEDecodeFolds.rowLimit(
+                    multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices),
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices,
+                multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
                 down: front.down, flatIndices: flatIndices,
                 weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
-                outputShape: tokenShape)
+                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify)
         {
             return tail
         }
@@ -3808,7 +3838,22 @@ final class Qwen4GDNRowBatch {
     private var convRows: [MLXArray] = []
     private var ssmRows: [MLXArray] = []
 
+    /// Multirow lookups that reused (hit) or rebuilt (miss) a layer's batched
+    /// states (tests and diagnostics).
+    private static let statsLock = NSLock()
+    nonisolated(unsafe) private static var hits = 0
+    nonisolated(unsafe) private static var misses = 0
+    static func snapshot() -> (hits: Int, misses: Int) { statsLock.withLock { (hits, misses) } }
+
     func batched(for states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
+        let found = lookUp(states)
+        Self.statsLock.withLock {
+            if found == nil { Self.misses += 1 } else { Self.hits += 1 }
+        }
+        return found
+    }
+
+    private func lookUp(_ states: [CBv2RecurrentLayerState?]) -> (conv: MLXArray, ssm: MLXArray)? {
         guard let conv, let ssm, states.count == convRows.count, states.count == ssmRows.count
         else { return nil }
         for (index, state) in states.enumerated() {

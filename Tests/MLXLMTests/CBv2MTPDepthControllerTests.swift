@@ -776,6 +776,48 @@ struct CBv2MTPDepthControllerTests {
         #expect(estimator.staleProbeDepth(upTo: 1, interval: 2) == nil)
     }
 
+    /// Cohort break-even: once the chained plain step is established, a
+    /// measured depth-one round of at least two chained steps means drafting
+    /// cannot pay at any acceptance; below that, or without either estimate,
+    /// drafting stays possible.
+    @Test func cohortDraftingCannotPayOnceARoundCostsTwoChainedSteps() {
+        var estimator = CBv2MTPRawCostEstimator()
+        #expect(!estimator.cohortDraftingCannotPay)
+        estimator.observe(depth: 0, rawWallTimeNanos: 140)
+        estimator.observe(depth: 1, rawWallTimeNanos: 999)  // warm-up, not a sample
+        estimator.observe(depth: 1, rawWallTimeNanos: 260)
+        // Isolated probe only (no chained cadence yet): undecided.
+        #expect(!estimator.cohortDraftingCannotPay)
+        for _ in 0 ..< 3 { estimator.observeChainedBaseline(nanos: 130) }
+        // 260 >= 2 x 130: a round can never pay.
+        #expect(estimator.cohortDraftingCannotPay)
+
+        var cheaper = CBv2MTPRawCostEstimator()
+        cheaper.observe(depth: 0, rawWallTimeNanos: 140)
+        cheaper.observe(depth: 1, rawWallTimeNanos: 999)
+        cheaper.observe(depth: 1, rawWallTimeNanos: 250)
+        for _ in 0 ..< 3 { cheaper.observeChainedBaseline(nanos: 130) }
+        // 250 < 260: full acceptance would still pay.
+        #expect(!cheaper.cohortDraftingCannotPay)
+
+        // Acceptance-based bar: a 1.8x round pays only above 80% first-draft
+        // acceptance.
+        var measured = CBv2MTPRawCostEstimator()
+        measured.observe(depth: 0, rawWallTimeNanos: 140)
+        measured.observe(depth: 1, rawWallTimeNanos: 999)
+        measured.observe(depth: 1, rawWallTimeNanos: 234)
+        for _ in 0 ..< 3 { measured.observeChainedBaseline(nanos: 130) }
+        #expect(!measured.cohortDraftingCannotPay)
+        #expect(measured.cohortDraftingCannotPay(gain: 0.75))
+        #expect(!measured.cohortDraftingCannotPay(gain: 0.85))
+        #expect(!measured.cohortDraftingCannotPay(gain: .nan))
+
+        var unmeasured = CBv2MTPRawCostEstimator()
+        unmeasured.observe(depth: 0, rawWallTimeNanos: 140)
+        for _ in 0 ..< 3 { unmeasured.observeChainedBaseline(nanos: 130) }
+        #expect(!unmeasured.cohortDraftingCannotPay)
+    }
+
     @Test func steadyStateProbeStillRejectsGenuinelyExpensiveHeads() {
         var estimator = CBv2MTPRawCostEstimator()
         #expect(!estimator.needsSteadyStateProbe(depth: 1))
