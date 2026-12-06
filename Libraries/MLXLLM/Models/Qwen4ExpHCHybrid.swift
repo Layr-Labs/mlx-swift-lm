@@ -6,10 +6,11 @@
 // `block_inject_weight` bank (N=4, K=10240) as one latency-bound simdgroup
 // (~95 µs in situ on M3 Ultra — the single most expensive kernel in every
 // hyper-connection read, twice per layer). Fusion's kernel keeps MLX's
-// literal traversals — the 320 `input_mix_weight_down` rows use
-// `qmv_fast`, the 4 inject rows use the standalone-N=4 general `qmv` — in
-// one dispatch, so both raw projections are bit-identical to the two
-// canonical dispatches while the inject simdgroups overlap the down rows.
+// literal traversals — the low-rank `input_mix_weight_down` rows (320 on
+// Flash-Next, 256 on A3B; oMLX #5921 `ROWS`) use `qmv_fast`, the 4 inject
+// rows use the standalone-N=4 general `qmv` — in one dispatch, so both raw
+// projections are bit-identical to the two canonical dispatches while the
+// inject simdgroups overlap the down rows.
 //
 // Darkbloom extension: `DOWN_BITS` / `INJECT_BITS` are separate template
 // arguments because 5 of the 96 oQ4e hyper-connection modules carry
@@ -64,14 +65,18 @@ public enum Qwen4ExpHCHybridInvocation: Sendable {
 public enum Qwen4ExpHCHybrid: Sendable {
     public static let envFlag = "DARKBLOOM_QWEN4_HC_HYBRID"
 
-    /// Fusion's geometry contract: the kernel hard-codes 40 down
-    /// threadgroups × 8 rows and the `combined[320 + row]` inject offset.
+    /// Fusion's geometry contract (oMLX #5921 `ROWS`): `ROWS / 8` down
+    /// threadgroups × 8 rows, then one inject threadgroup writing
+    /// `combined[ROWS + row]`. Flash-Next is ROWS 320 over K 10240, A3B
+    /// ROWS 256 over K 8192.
     public static let hcCount = 4
-    public static let hiddenSize = 2560
-    public static let streamWidth = hcCount * hiddenSize
-    public static let lowRank = 320
     public static let groupSize = 64
     public static let supportedBits: Set<Int> = [4, 5, 6, 8]
+    /// The down rows always take MLX's two-pack `qmv_fast` traversal, whose
+    /// 4/5-bit block is 512 values, so K must be a multiple of 512.
+    static let widestBlock = 512
+    /// Flash-Next low rank: its kernel keeps the original name and source.
+    static let flashNextLowRank = 320
 
     public static func isEnabled(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
@@ -81,10 +86,56 @@ public enum Qwen4ExpHCHybrid: Sendable {
         return !["0", "false", "off", "no"].contains(raw)
     }
 
-    /// Fusion `compatible_projections`: both banks are plain affine
-    /// `QuantizedLinear` (no bias), group 64, supported bits, bf16 scales,
-    /// and the exact `[320, packed]` / `[4, packed]` shapes.
-    static func compatible(down: Linear, injection: Linear) -> (QuantizedLinear, QuantizedLinear)? {
+    /// `DARKBLOOM_QWEN4_HC_TOKEN_GROUPED`: a window of 2 ... `maxGroupedTokens`
+    /// tokens runs every token's two simdgroups for one row tile in ONE
+    /// threadgroup (the hybrid down/inject and the HC up-mix kernels), so the
+    /// tokens read each weight tile together on one GPU core instead of
+    /// re-streaming the bank per token. Each simdgroup runs the per-token
+    /// source with only its token and simdgroup index reads changed: the same
+    /// arithmetic for every output. One token keeps its kernel. On unless
+    /// `0/false/no/off`. Read once.
+    public static let tokenGrouped: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_TOKEN_GROUPED"]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Widest grouped window: 2 simdgroups of 32 lanes per token, 512 lanes.
+    public static let maxGroupedTokens = 8
+
+    static func groups(tokens: Int, override: Bool?) -> Bool {
+        (override ?? tokenGrouped) && (2 ... maxGroupedTokens).contains(tokens)
+    }
+
+    /// `source` with its token read (`threadgroup_position_in_grid.z`) and
+    /// simdgroup read replaced by the grouped layout: simdgroup 2t + s of the
+    /// threadgroup is token t's simdgroup s.
+    static func groupedSource(_ source: String, token: String, simdgroup: String) -> String {
+        precondition(
+            source.components(separatedBy: token).count == 2
+                && source.components(separatedBy: simdgroup).count == 2,
+            "Qwen4 HC source must read its token and simdgroup indices exactly once")
+        return
+            source
+            .replacingOccurrences(
+                of: token,
+                with: token.replacingOccurrences(
+                    of: "threadgroup_position_in_grid.z", with: "simdgroup_index_in_threadgroup / 2"
+                )
+            )
+            .replacingOccurrences(
+                of: simdgroup,
+                with: simdgroup.replacingOccurrences(
+                    of: "simdgroup_index_in_threadgroup", with: "simdgroup_index_in_threadgroup % 2"
+                ))
+    }
+
+    /// Fusion `compatible_projections` (oMLX #5921): both banks are plain
+    /// affine `QuantizedLinear` (no bias), group 64, supported bits, bf16
+    /// scales; the down bank is `[ROWS, packed(K)]` with ROWS a multiple of 8
+    /// and K a multiple of 512, the inject bank `[4, packed(K)]`.
+    static func compatible(down: Linear, injection: Linear)
+        -> (down: QuantizedLinear, injection: QuantizedLinear, rows: Int, width: Int)?
+    {
         guard let d = down as? QuantizedLinear, let i = injection as? QuantizedLinear,
             ObjectIdentifier(type(of: d)) == ObjectIdentifier(QuantizedLinear.self),
             ObjectIdentifier(type(of: i)) == ObjectIdentifier(QuantizedLinear.self),
@@ -92,54 +143,69 @@ public enum Qwen4ExpHCHybrid: Sendable {
             d.mode == .affine, i.mode == .affine,
             d.groupSize == groupSize, i.groupSize == groupSize,
             supportedBits.contains(d.bits), supportedBits.contains(i.bits),
-            let dBiases = d.biases, let iBiases = i.biases
+            let dBiases = d.biases, let iBiases = i.biases,
+            d.weight.ndim == 2
         else { return nil }
-        let scaleCols = streamWidth / groupSize
+        let rows = d.weight.dim(0)
+        let width = d.weight.dim(1) * 32 / d.bits
+        guard rows > 0, rows.isMultiple(of: 8), width > 0, width.isMultiple(of: widestBlock)
+        else { return nil }
+        let scaleCols = width / groupSize
         guard d.weight.dtype == .uint32, i.weight.dtype == .uint32,
-            d.weight.shape == [lowRank, streamWidth * d.bits / 32],
-            i.weight.shape == [hcCount, streamWidth * i.bits / 32],
-            d.scales.shape == [lowRank, scaleCols], i.scales.shape == [hcCount, scaleCols],
+            d.weight.shape == [rows, width * d.bits / 32],
+            i.weight.shape == [hcCount, width * i.bits / 32],
+            d.scales.shape == [rows, scaleCols], i.scales.shape == [hcCount, scaleCols],
             dBiases.shape == d.scales.shape, iBiases.shape == i.scales.shape,
             d.scales.dtype == .bfloat16, dBiases.dtype == .bfloat16,
             i.scales.dtype == .bfloat16, iBiases.dtype == .bfloat16
         else { return nil }
-        return (d, i)
+        return (d, i, rows, width)
     }
 
     /// Widest window the one-dispatch hybrid serves (Lightning verify 1+k).
     static let maxTokens = 16
+    /// Window of folded decode rows (Qwen4 exact multirow): every token is
+    /// its own grid slice, so the limit only bounds the launch.
+    static let maxFoldedTokens = 128
 
-    static func eligible(_ x: MLXArray) -> Bool {
+    static func eligible(_ x: MLXArray, width: Int, maxTokens: Int = maxTokens) -> Bool {
         x.ndim == 3 && x.dim(0) == 1 && (1 ... maxTokens).contains(x.dim(1))
-            && x.dim(2) == streamWidth && x.dtype == .bfloat16
+            && x.dim(2) == width && x.dtype == .bfloat16
     }
 
-    /// Fusion `hybrid_projection`: `[1, T, 324]` = `down(x) ++ inject(x)` for
-    /// B1 bf16 windows up to `maxTokens` (one threadgroup grid slice per
+    /// Fusion `hybrid_projection`: `[1, T, ROWS + 4]` = `down(x) ++ inject(x)`
+    /// for B1 bf16 windows up to `maxTokens` (one threadgroup grid slice per
     /// token), or nil (caller keeps the two canonical dispatches). Column t
     /// of a window equals the T=1 launch on row t bit for bit.
     static func apply(
-        _ x: MLXArray, down: Linear, injection: Linear,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        _ x: MLXArray, down: Linear, injection: Linear, maxTokens: Int = maxTokens,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        tokenGrouped: Bool? = nil
     ) -> MLXArray? {
-        guard isEnabled(environment: environment), eligible(x),
-            let (d, i) = compatible(down: down, injection: injection),
-            let dBiases = d.biases, let iBiases = i.biases
+        guard isEnabled(environment: environment),
+            let bank = compatible(down: down, injection: injection),
+            eligible(x, width: bank.width, maxTokens: maxTokens),
+            let dBiases = bank.down.biases, let iBiases = bank.injection.biases
         else {
             Qwen4ExpHCHybridInvocation.recordFallback()
             return nil
         }
-        let outputs = qwen4HCHybridKernel(
+        let d = bank.down
+        let i = bank.injection
+        let tokens = x.dim(1)
+        let grouped = groups(tokens: tokens, override: tokenGrouped)
+        let outputs = kernel(rows: bank.rows, grouped: grouped)(
             [x, d.weight, d.scales, dBiases, i.weight, i.scales, iBiases],
             template: [
                 ("T", x.dtype),
                 ("DOWN_BITS", d.bits),
                 ("INJECT_BITS", i.bits),
-                ("K", streamWidth),
+                ("K", bank.width),
             ],
-            grid: (32, 82, x.dim(1)),
-            threadGroup: (32, 2, 1),
-            outputShapes: [[1, x.dim(1), lowRank + hcCount]],
+            grid: grouped
+                ? (32, 2 * tokens * (bank.rows / 8 + 1), 1) : (32, 2 * (bank.rows / 8 + 1), tokens),
+            threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
+            outputShapes: [[1, tokens, bank.rows + hcCount]],
             outputDTypes: [x.dtype])
         guard let combined = outputs.first else {
             Qwen4ExpHCHybridInvocation.recordFallback()
@@ -148,15 +214,39 @@ public enum Qwen4ExpHCHybrid: Sendable {
         Qwen4ExpHCHybridInvocation.recordNative()
         return combined
     }
-}
 
-private let qwen4HCHybridKernel = MLXFast.metalKernel(
-    name: "qwen4_hc_hybrid_qmv",
-    inputNames: ["x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-    outputNames: ["combined"],
-    source: qwen4HCHybridSource,
-    header: qwen4HCHybridHeader,
-    ensureRowContiguous: true)
+    /// Flash-Next keeps the original kernel name; every other ROWS gets its
+    /// own name because MLX caches compiled kernels by name.
+    static func kernelName(rows: Int) -> String {
+        rows == flashNextLowRank ? "qwen4_hc_hybrid_qmv" : "qwen4_hc_hybrid_qmv_r\(rows)"
+    }
+
+    private static let kernelLock = NSLock()
+    nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var groupedKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+    static func kernel(rows: Int, grouped: Bool = false) -> MLXFast.MLXFastKernel {
+        kernelLock.withLock {
+            if let kernel = (grouped ? groupedKernels : kernels)[rows] { return kernel }
+            let kernel = MLXFast.metalKernel(
+                name: kernelName(rows: rows) + (grouped ? "_tg" : ""),
+                inputNames: [
+                    "x", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b",
+                ],
+                outputNames: ["combined"],
+                source: grouped
+                    ? groupedSource(
+                        qwen4HCHybridSource(rows: rows),
+                        token: "const uint tok = threadgroup_position_in_grid.z;",
+                        simdgroup: "const uint sg = simdgroup_index_in_threadgroup;")
+                    : qwen4HCHybridSource(rows: rows),
+                header: qwen4HCHybridHeader,
+                ensureRowContiguous: true)
+            if grouped { groupedKernels[rows] = kernel } else { kernels[rows] = kernel }
+            return kernel
+        }
+    }
+}
 
 // MLX is Copyright © 2023 Apple Inc. and licensed under the MIT License:
 //
@@ -169,7 +259,7 @@ private let qwen4HCHybridKernel = MLXFast.metalKernel(
 // following conditions: The above copyright notice and this permission
 // notice shall be included in all copies or substantial portions of the
 // Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
-private let qwen4HCHybridHeader = """
+let qwen4HCHybridHeader = """
     using namespace metal;
 
     template <int bits>
@@ -327,7 +417,10 @@ private let qwen4HCHybridHeader = """
     }
     """
 
-private let qwen4HCHybridSource = """
+/// Kernel body for a `rows`-row down bank. At Flash-Next's 320 rows it is the
+/// original Fusion source byte for byte (`Qwen4ExpHCHybridTests` pins it).
+func qwen4HCHybridSource(rows: Int) -> String {
+    """
     const uint tg = threadgroup_position_in_grid.y;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -336,13 +429,13 @@ private let qwen4HCHybridSource = """
     // single-token launches (the T=1 decode path).
     const uint tok = threadgroup_position_in_grid.z;
     x += tok * K;
-    combined += tok * 324;
+    combined += tok * \(rows + 4);
     constexpr int PF = hc_pack_factor<DOWN_BITS>();
     constexpr int BP = hc_bytes_per_pack<DOWN_BITS>();
     constexpr int GROUPS = K / 64;
     constexpr int ROW_BYTES = K * BP / PF;
 
-    if (tg < 40) {
+    if (tg < \(rows / 8)) {
         constexpr int PPT = 2;
         constexpr int VPT = PF * PPT;
         constexpr int BLOCK = VPT * 32;
@@ -419,6 +512,7 @@ private let qwen4HCHybridSource = """
             float(bp[row * GROUPS]),
             sum);
         result[row] = simd_sum(result[row]);
-        if (lane == 0) combined[320 + row] = T(result[row]);
+        if (lane == 0) combined[\(rows) + row] = T(result[row]);
     }
     """
+}

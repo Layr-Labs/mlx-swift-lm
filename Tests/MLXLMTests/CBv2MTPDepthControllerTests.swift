@@ -688,6 +688,94 @@ struct CBv2MTPDepthControllerTests {
                 headStepCostRatio: extremeRatio) == 0)
     }
 
+    /// A cohort's chained depth-zero cadence replaces the isolated probe as
+    /// the plain-step cost once it has three samples; round costs stay.
+    @Test func chainedBaselinePricesThePlainStepOnceEstablished() {
+        var estimator = CBv2MTPRawCostEstimator()
+        estimator.observe(depth: 0, rawWallTimeNanos: 120)
+        estimator.observe(depth: 1, rawWallTimeNanos: 999)
+        estimator.observe(depth: 1, rawWallTimeNanos: 180)
+        #expect(abs(estimator.headStepCostRatio - 0.5) < 1e-12)
+        estimator.observeChainedBaseline(nanos: 100)
+        estimator.observeChainedBaseline(nanos: 100)
+        #expect(abs(estimator.headStepCostRatio - 0.5) < 1e-12)
+        #expect(estimator.chainedBaselineSamples == 2)
+        estimator.observeChainedBaseline(nanos: 100)
+        #expect(abs(estimator.headStepCostRatio - 0.8) < 1e-12)
+        #expect(estimator.costRatios(upTo: 1) == [1.0, 1.8])
+        estimator.observeChainedBaseline(nanos: .nan)
+        estimator.observeChainedBaseline(nanos: 0)
+        #expect(estimator.chainedBaselineSamples == 3)
+        // With per-row acceptance 0.75 a depth-one round pays against the
+        // isolated probe (1.75 / 1.5) but not against chained steps (1.75 / 1.8).
+        let rows = (0 ..< 4).map { _ in
+            CBv2MTPMarginalDepthPolicy.BatchRow(
+                remainingTokens: 64, acceptanceProbabilities: [0.75, 0.75, 0.75, 0.75],
+                previousTargetTopTwoMargin: nil)
+        }
+        #expect(
+            CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
+                offeredDepth: 1, verificationLimit: 1, rows: rows, fixedTokenRows: 0,
+                costRatios: [1.0, 1.5]) == 1)
+        #expect(
+            CBv2MTPMarginalDepthPolicy.selectBatchDepthByCost(
+                offeredDepth: 1, verificationLimit: 1, rows: rows, fixedTokenRows: 0,
+                costRatios: estimator.costRatios(upTo: 1)) == 0)
+    }
+
+    @Test func rawCostEstimatorCanTreatTheFirstPlainStepAsAWarmup() {
+        var estimator = CBv2MTPRawCostEstimator(refreshesColdEstimates: true)
+        let cold = estimator.observe(depth: 0, rawWallTimeNanos: 120)
+        #expect(!cold)
+        // No baseline yet: no steady-state probe, bootstrap slope and curve.
+        #expect(!estimator.needsSteadyStateProbe(depth: 1))
+        #expect(
+            estimator.headStepCostRatio
+                == CBv2MTPRawCostEstimator.bootstrapHeadStepCostRatio)
+        #expect(estimator.sampleCount(depth: 0) == 0)
+        let warm = estimator.observe(depth: 0, rawWallTimeNanos: 12)
+        #expect(warm)
+        #expect(estimator.sampleCount(depth: 0) == 1)
+        #expect(estimator.needsSteadyStateProbe(depth: 1))
+        let warmup = estimator.observe(depth: 1, rawWallTimeNanos: 900)
+        #expect(!warmup)
+        let steady = estimator.observe(depth: 1, rawWallTimeNanos: 15)
+        #expect(steady)
+        #expect(abs(estimator.headStepCostRatio - 0.25) < 1e-12)
+        #expect(abs(estimator.costRatios(upTo: 1)[1] - 1.25) < 1e-12)
+
+        var defaultEstimator = CBv2MTPRawCostEstimator()
+        let kept = defaultEstimator.observe(depth: 0, rawWallTimeNanos: 120)
+        #expect(kept)
+        #expect(defaultEstimator.sampleCount(depth: 0) == 1)
+        #expect(defaultEstimator.staleProbeDepth(upTo: 4, interval: 0) == nil)
+    }
+
+    @Test func refreshingEstimatorSnapsDownAndNamesStaleDepths() {
+        var estimator = CBv2MTPRawCostEstimator(refreshesColdEstimates: true)
+        estimator.observe(depth: 0, rawWallTimeNanos: 100)
+        estimator.observe(depth: 0, rawWallTimeNanos: 10)
+        estimator.observe(depth: 1, rawWallTimeNanos: 99)
+        estimator.observe(depth: 1, rawWallTimeNanos: 13)
+        estimator.observe(depth: 2, rawWallTimeNanos: 99)
+        estimator.observe(depth: 2, rawWallTimeNanos: 50)
+        // Clamped noise above, an outright replacement below half.
+        estimator.observe(depth: 2, rawWallTimeNanos: 60)
+        #expect(abs(estimator.costRatios(upTo: 2)[2] - 5.3) < 1e-9)
+        estimator.observe(depth: 2, rawWallTimeNanos: 16)
+        #expect(abs(estimator.costRatios(upTo: 2)[2] - 1.6) < 1e-9)
+        // Ages count isolated samples at any depth since a depth's own last
+        // one: depth 1 is four samples old, depth 2 none.
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 5) == nil)
+        estimator.observe(depth: 0, rawWallTimeNanos: 10)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 5) == 1)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 1) == 1)
+        #expect(estimator.staleProbeDepth(upTo: 0, interval: 1) == nil)
+        estimator.observe(depth: 1, rawWallTimeNanos: 13)
+        #expect(estimator.staleProbeDepth(upTo: 4, interval: 2) == 2)
+        #expect(estimator.staleProbeDepth(upTo: 1, interval: 2) == nil)
+    }
+
     @Test func steadyStateProbeStillRejectsGenuinelyExpensiveHeads() {
         var estimator = CBv2MTPRawCostEstimator()
         #expect(!estimator.needsSteadyStateProbe(depth: 1))
@@ -881,6 +969,40 @@ struct CBv2MTPDepthControllerTests {
             rejectionObserved: false,
             endedByTruncation: true)
         #expect(truncated.probabilities[2] == truncatedNextPosition)
+    }
+
+    /// A drafter's `fullAcceptanceOptimismLimit` stops the transfer at that
+    /// position; without a limit (every drafter but Qwen4 MoE) a fully
+    /// accepted round still raises every next position, the third included.
+    @Test func fullAcceptanceOptimismStopsAtTheDrafterLimit() {
+        var limited = CBv2MTPRequestAcceptanceState()
+        var unlimited = CBv2MTPRequestAcceptanceState()
+        let initial = limited.probabilities
+        for _ in 0 ..< 4 {
+            limited.observe(
+                draftedDepth: 2, acceptedDepth: 2, rejectionObserved: false, optimismLimit: 2)
+            unlimited.observe(draftedDepth: 2, acceptedDepth: 2, rejectionObserved: false)
+        }
+        #expect(limited.probabilities[2] == initial[2])
+        #expect(unlimited.probabilities[2] > initial[2])
+        #expect(limited.probabilities[0] == unlimited.probabilities[0])
+        #expect(limited.probabilities[1] == unlimited.probabilities[1])
+        // Below the limit the optimism still applies: a one-draft round lends
+        // the second position the same step with or without the limit.
+        var one = CBv2MTPRequestAcceptanceState()
+        var oneUnlimited = CBv2MTPRequestAcceptanceState()
+        one.observe(draftedDepth: 1, acceptedDepth: 1, rejectionObserved: false, optimismLimit: 2)
+        oneUnlimited.observe(draftedDepth: 1, acceptedDepth: 1, rejectionObserved: false)
+        #expect(one == oneUnlimited)
+        #expect(one.probabilities[1] > initial[1])
+        // The third position still learns from its own outcomes.
+        limited.observe(
+            draftedDepth: 3, acceptedDepth: 3, rejectionObserved: false, optimismLimit: 2)
+        #expect(limited.probabilities[2] > initial[2])
+        // The protocol default keeps every other drafter unlimited.
+        #expect(
+            MTPControllerTestDrafter(target: MTPControllerTestModel()).fullAcceptanceOptimismLimit
+                == nil)
     }
 
     @Test func acceptanceStateHasPerRequestValueIsolation() {

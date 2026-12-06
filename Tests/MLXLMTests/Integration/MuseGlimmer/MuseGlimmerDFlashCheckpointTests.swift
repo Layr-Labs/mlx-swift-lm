@@ -104,6 +104,7 @@ struct MuseGlimmerDFlashCheckpointTests {
             try engine.submit(request(1, prompt, sampling, receipt: 1001)))
         let rounds = engine.mtpMetricsSnapshot()?.rounds ?? 0
         #expect(result.finishReason == .length && result.tokens.count == Self.maxTokens)
+        store.finishPublicationCallbacks(engine: engine)
         #expect(engine.admissionForTesting.bytesReserved == 0)
         await engine.shutdown()
         #expect(backend.bytesWired == 0)
@@ -183,6 +184,7 @@ struct MuseGlimmerDFlashCheckpointTests {
                             #expect(engine.loopForTesting.mtp?.requestStateCountForTesting == 0)
                         }
                         #expect(scripted.states.allSatisfy { $0.released })
+                        reopened.finishPublicationCallbacks(engine: engine)
                         #expect(engine.admissionForTesting.bytesReserved == 0)
                         await engine.shutdown()
                         #expect(backend.bytesWired == 0)

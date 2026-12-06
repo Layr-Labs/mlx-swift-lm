@@ -1,0 +1,3 @@
+### Native Qwen4 chat encoder
+
+`Qwen4ChatEncoder` builds Qwen4-35B-A3B (`qwen4_moe`) prompts the way the model's Python encoder (`encoding_qwen4.py`) does: ordered segments, each tokenized on its own, with special tokens recognised only in protocol scaffolding. Tool schemas, tool-call arguments and non-string content print as Python `json.dumps(ensure_ascii=False)` from ordered `Qwen4ChatJSON` input. It matches the reference text and segments in all 678 golden cases, and its token IDs in 568/672 cases on swift-transformers 1.3.3 and 672/672 with 1.4.0's tokenizer fixes. `Qwen4ReservedTokenLogitProcessor` keeps the 243 reserved IDs (248077–248319) from being sampled.

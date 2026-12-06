@@ -201,8 +201,16 @@ extension KernelTests {
                 _ = Profile.stage("moe") { x * 2 }
                 _ = Profile.stageKV("qsa.kv_read") { [(keys: x, values: x)] }
                 _ = Profile.stage3("mlp_hc") { (x, x, x) }
+                var submitted = false
+                Profile.timed("submit") { submitted = true }
+                #expect(submitted)
                 #expect(sample.stageNs["moe"] != nil)
                 #expect(sample.stageNs["mlp_hc"] != nil)
+                #expect(sample.stageNs["submit"] != nil)
+                // Thread CPU time is recorded beside wall time for every stage.
+                #expect(sample.stageCpuNs["moe"] != nil)
+                #expect(sample.stageCpuNs["submit"] != nil)
+                #expect(Profile.cpuNow() >= sample.cpuStart)
                 Profile.endFine(sample, logits: x, totalStart: started)
                 #expect(Support.isNil(Profile.current))
             }

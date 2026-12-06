@@ -115,6 +115,18 @@ public enum Qwen4ExpAffineQMMInvocation: Sendable {
     }
 }
 
+/// The Qwen4 shared expert's `silu(gate) * up` as one compiled kernel (with
+/// `Qwen4ExpFusions`). Diagnostic only: `DARKBLOOM_QWEN4_SHARED_SWIGLU=0`
+/// keeps the two kernels (the same values).
+enum Qwen4ExpSharedSwiGLU {
+    static let flag = "DARKBLOOM_QWEN4_SHARED_SWIGLU"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+}
+
 enum Qwen4ExpAffineQMM: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_AFFINE_QMM"
     static let q8MinTokensEnv = "DARKBLOOM_QWEN4_AFFINE_Q8_MIN_TOKENS"
@@ -252,7 +264,13 @@ enum Qwen4ExpAffineQMM: Sendable {
     }
 
     static func applyMLP(gate: Linear, up: Linear, down: Linear, x: MLXArray) -> MLXArray {
-        let gated = silu(apply(gate, x)) * apply(up, x)
+        // `silu(gate) * up` as one compiled kernel when compiled elementwise
+        // chains are on: silu's own traced ops then the product, each at the
+        // activation dtype (`Qwen35DecodeFusions.siluMultiply`), the same values.
+        let gated =
+            Qwen4ExpFusions.isEnabled && Qwen4ExpSharedSwiGLU.enabled()
+            ? Qwen35DecodeFusions.siluMultiply(apply(gate, x), apply(up, x))
+            : silu(apply(gate, x)) * apply(up, x)
         return apply(down, gated)
     }
 
@@ -273,7 +291,8 @@ enum Qwen4ExpAffineQMM: Sendable {
         else {
             Qwen4ExpAffineQMMInvocation.recordMissType()
             logMiss(
-                "not affine QuantizedLinear dtype=\(x.dtype) ndim=\(x.ndim) type=\(type(of: linear))")
+                "not affine QuantizedLinear dtype=\(x.dtype) ndim=\(x.ndim) type=\(type(of: linear))"
+            )
             return nil
         }
 
@@ -305,10 +324,11 @@ enum Qwen4ExpAffineQMM: Sendable {
             logMiss("kernel header missing")
             return nil
         }
-        guard matchesGeometry(
-            tokens: tokens, inputDim: inputDim, outputDim: outputDim,
-            bits: quantized.bits, groupSize: quantized.groupSize,
-            environment: environment)
+        guard
+            matchesGeometry(
+                tokens: tokens, inputDim: inputDim, outputDim: outputDim,
+                bits: quantized.bits, groupSize: quantized.groupSize,
+                environment: environment)
         else {
             Qwen4ExpAffineQMMInvocation.recordMissGeometry()
             if tokens >= minTokens {
@@ -421,7 +441,7 @@ enum Qwen4ExpAffineQMM: Sendable {
         if didLogMiss { return }
         didLogMiss = true
         #if DEBUG
-            print("affineQmm first-miss: \(message)")
+        print("affineQmm first-miss: \(message)")
         #endif
     }
 }
@@ -459,89 +479,89 @@ private let qwen4AffineQMMSource = """
 
 private let qwen4QmmValueWrapper = """
 
-template <
-    typename T,
-    const int group_size,
-    const int bits,
-    const int BM,
-    const int BK,
-    const int BN>
-METAL_FUNC void qwen4_qmm_t_i32(
-    const device uint32_t* w,
-    const device T* scales,
-    const device T* biases,
-    const device T* x,
-    device T* y,
-    threadgroup T* Xs,
-    threadgroup T* Ws,
-    const int K,
-    const int N,
-    const int M,
-    uint3 tid,
-    uint simd_gid,
-    uint simd_lid) {
-  constexpr int WM = 2;
-  constexpr int WN = 2;
-  constexpr int pack_factor = get_pack_factor<bits, 8>();
-  constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
-  constexpr int BK_padded = (BK + 16 / sizeof(T));
+    template <
+        typename T,
+        const int group_size,
+        const int bits,
+        const int BM,
+        const int BK,
+        const int BN>
+    METAL_FUNC void qwen4_qmm_t_i32(
+        const device uint32_t* w,
+        const device T* scales,
+        const device T* biases,
+        const device T* x,
+        device T* y,
+        threadgroup T* Xs,
+        threadgroup T* Ws,
+        const int K,
+        const int N,
+        const int M,
+        uint3 tid,
+        uint simd_gid,
+        uint simd_lid) {
+      constexpr int WM = 2;
+      constexpr int WN = 2;
+      constexpr int pack_factor = get_pack_factor<bits, 8>();
+      constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+      constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  using mma_t = mlx::steel::
-      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
-  using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T, BN, BK, BK_padded, 1, WM * WN * SIMD_SIZE, group_size, bits>;
+      using mma_t = mlx::steel::
+          BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+      using loader_x_t =
+          mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+      using loader_w_t = QuantizedBlockLoader<
+          T, BN, BK, BK_padded, 1, WM * WN * SIMD_SIZE, group_size, bits>;
 
-  const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
-  const int y_row = tid.y * BM;
-  const int y_col = tid.x * BN;
+      const int K_w = K * bytes_per_pack / pack_factor;
+      const int K_g = K / group_size;
+      const int y_row = tid.y * BM;
+      const int y_col = tid.x * BN;
 
-  auto wl = (const device uint8_t*)w;
-  x += y_row * static_cast<int64_t>(K);
-  wl += y_col * K_w;
-  scales += y_col * K_g;
-  biases += y_col * K_g;
-  y += y_row * static_cast<int64_t>(N) + y_col;
+      auto wl = (const device uint8_t*)w;
+      x += y_row * static_cast<int64_t>(K);
+      wl += y_col * K_w;
+      scales += y_col * K_g;
+      biases += y_col * K_g;
+      y += y_row * static_cast<int64_t>(N) + y_col;
 
-  const short num_els = min(BM, M - y_row);
-  const short num_outs = min(BN, N - y_col);
-  loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
-  loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
-  mma_t mma_op(simd_gid, simd_lid);
+      const short num_els = min(BM, M - y_row);
+      const short num_outs = min(BN, N - y_col);
+      loader_x_t loader_x(x, K, Xs, simd_gid, simd_lid);
+      loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
+      mma_t mma_op(simd_gid, simd_lid);
 
-  if (num_els < BM) {
-    for (int k = 0; k < K; k += BK) {
+      if (num_els < BM) {
+        for (int k = 0; k < K; k += BK) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          loader_x.load_safe(short2(BK, num_els));
+          loader_w.load_unsafe();
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          mma_op.mma(Xs, Ws);
+          loader_x.next();
+          loader_w.next();
+        }
+      } else {
+        for (int k = 0; k < K; k += BK) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          loader_x.load_unsafe();
+          loader_w.load_unsafe();
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          mma_op.mma(Xs, Ws);
+          loader_x.next();
+          loader_w.next();
+        }
+      }
+
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_safe(short2(BK, num_els));
-      loader_w.load_unsafe();
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-      loader_x.next();
-      loader_w.next();
+      if (num_els < BM || num_outs < BN) {
+        mma_op.store_result_safe(y, N, short2(num_outs, num_els));
+      } else {
+        mma_op.store_result(y, N);
+      }
     }
-  } else {
-    for (int k = 0; k < K; k += BK) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      loader_x.load_unsafe();
-      loader_w.load_unsafe();
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      mma_op.mma(Xs, Ws);
-      loader_x.next();
-      loader_w.next();
-    }
-  }
 
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (num_els < BM || num_outs < BN) {
-    mma_op.store_result_safe(y, N, short2(num_outs, num_els));
-  } else {
-    mma_op.store_result(y, N);
-  }
-}
-
-"""
+    """
 
 private func qwen4AffineQMMHeader() -> String? {
     let gemm = Qwen4ExpMetalHeaders.gemm

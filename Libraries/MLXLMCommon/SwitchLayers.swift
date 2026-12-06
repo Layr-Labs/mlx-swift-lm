@@ -143,7 +143,8 @@ private let weightedExpertUnsortKernel: MLXFast.MLXFastKernel = MLXFast.metalKer
 /// Accepted layouts are bfloat16 `[tokens * K, hidden]` with `hidden % 64 == 0`,
 /// uint32 inverse order, and bfloat16 `[tokens, K]` with `K >= 1` and at least
 /// 64 assignments (the SwitchGLU sorted-prefill threshold). Gemma 4 uses
-/// `K = 8` / hidden 2816; Flash-Next Qwen4 uses `K = 10` / hidden 2560.
+/// `K = 8` / hidden 2816; Qwen4 uses `K = 10` / hidden 2560 (Flash-Next) and
+/// `K = 8` / hidden 2048 (A3B).
 /// Callers must use the legacy scatter + weighted sum for every other dtype,
 /// shape, or layout.
 public func weightedExpertUnsort(
@@ -308,7 +309,8 @@ public enum SwitchGLUWeightedReductionProfile: Sendable {
     case mimoV26FP32
     case gemma4ProductionGeGLU
     case qwen35ProductionSwiGLU
-    /// Flash-Next oQ4e: hidden 2560, expert width 640, 512 experts, top-10.
+    /// Qwen4 checkpoints in `Qwen4ExpExpertGeometry.qualified`: Flash-Next
+    /// (2560/640, 512 experts, top-10) and A3B (2048/512, 256 experts, top-8).
     case qwen4ProductionSwiGLU
 }
 
@@ -980,16 +982,15 @@ open class SwitchGLU: Module {
                 && indices.size >= 64
         case .qwen4ProductionSwiGLU:
             return Qwen4WeightedExpertUnsort.isEnabled()
-                && inputDims == 2560
-                && hiddenDims == 640
-                && numExperts == 512
+                && indices.ndim == 2
+                && Qwen4ExpExpertGeometry.matching(
+                    hidden: inputDims, intermediate: hiddenDims, experts: numExperts,
+                    topK: indices.dim(1)) != nil
                 && isSiluActivation
                 && x.ndim == 2
-                && x.dim(1) == 2560
+                && x.dim(1) == inputDims
                 && x.dtype == .bfloat16
-                && indices.ndim == 2
                 && indices.dim(0) == x.dim(0)
-                && indices.dim(1) == 10
                 && (indices.dtype == .uint32 || indices.dtype == .int32)
                 && weights.ndim == 2
                 && weights.shape == indices.shape
@@ -1244,7 +1245,7 @@ open class SwitchGLU: Module {
     /// Always-called expert projection + weighted reduction entry point.
     ///
     /// When the experiment is enabled, only the exact sorted production Gemma
-    /// (`K=8`) or Flash-Next Qwen4 (`K=10`) prefill contract reduces directly
+    /// (`K=8`) or qualified Qwen4 (`K=10`, `K=8`) prefill contract reduces directly
     /// to `[tokens, hidden]`. Disabled, decode/small-assignment, generic,
     /// custom-activation, dtype/layout, and near-geometry calls retain
     /// scatter/unsort followed by ``weightedExpertSum``.
@@ -1634,8 +1635,11 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         {
             result = tiled
         } else {
-            if nativeQwen4, sortedIndices,
-                weight.ndim == 3, weight.dim(0) == Qwen4ExpGatherQMM.expertCount,
+            let qualifiedQwen4Bank =
+                nativeQwen4 && weight.ndim == 3
+                && Qwen4ExpExpertGeometry.isQualifiedBank(experts: weight.dim(0))
+            if qualifiedQwen4Bank, sortedIndices,
+                Qwen4ExpGatherQMM.tileGeometries.contains(where: { $0.experts == weight.dim(0) }),
                 x.ndim >= 2, x.size / max(x.dim(-1), 1) >= Qwen4ExpGatherQMM.minAssignments
             {
                 Qwen4ExpGatherQMMInvocation.recordFallback()
@@ -1652,7 +1656,7 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
                 bits: self.bits,
                 mode: mode,
                 sortedIndices: sortedIndices && indexAligned)
-            if nativeQwen4, weight.dim(0) == Qwen4ExpGatherQMM.expertCount {
+            if qualifiedQwen4Bank {
                 result = Qwen4ExpActivation.keep(result)
             }
         }
@@ -1672,5 +1676,81 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
         }
 
         return result
+    }
+}
+
+extension SwitchGLU {
+    /// Qwen4 decode front/tail: the fused gate/up bank and the down bank, for
+    /// unsorted calls whose gate/up takes the stock gather QMV and whose down
+    /// projection takes the indexed QMV (the same guards as
+    /// `qwen4UnsortedActivatedRows`); nil otherwise.
+    package func qwen4DecodeBanks(_ indices: MLXArray) -> (
+        gateUp: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)
+    )? {
+        guard admitsFusedRoutes, weightedReductionProfile == .qwen4ProductionSwiGLU,
+            !mimoV26NAXGather, isSiluActivation, transformsAreIdentity,
+            indices.size
+                < (SwitchGLUSortScope.minimumAssignments ?? switchSortMinimumAssignments),
+            let gateUp = gateUpProj as? QuantizedSwitchLinear,
+            ObjectIdentifier(type(of: gateUp)) == ObjectIdentifier(QuantizedSwitchLinear.self),
+            gateUp.bias == nil, gateUp.mode == .affine, let gateUpBiases = gateUp.biases,
+            gateUp.globalScales == nil,
+            let down = downProj as? QuantizedSwitchLinear,
+            ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedSwitchLinear.self),
+            down.bias == nil, down.mode == .affine, let downBiases = down.biases,
+            down.bits == Qwen4ExpGatherQMM.bits, down.groupSize == Qwen4ExpGatherQMM.groupSize,
+            down.weight.dtype == .uint32, down.weight.ndim == 3,
+            down.scales.dtype == .bfloat16, downBiases.dtype == .bfloat16,
+            Qwen4ExpGatherQMM.isEnabled()
+        else { return nil }
+        return (
+            (gateUp.weight, gateUp.scales, gateUpBiases, gateUp.bits, gateUp.groupSize),
+            (down.weight, down.scales, downBiases, down.bits, down.groupSize)
+        )
+    }
+
+    /// Base `SwitchGLU` keeps the identity input/hidden hooks.
+    private var transformsAreIdentity: Bool { admitsFusedRoutes }
+
+    /// Qwen4 decode tail (`Qwen4ExpAffineQMV.tryMoETail`): the activated
+    /// expert rows, i.e. the routed down projection's input, built with
+    /// `projectExperts`' own unsorted ops (expand, fused gate/up projection,
+    /// the two halves, the activation product). Also returns the routed down
+    /// bank's packing. Nil where `projectExperts` would sort, take a
+    /// model-specific route, or where the down bank would not take the
+    /// indexed QMV (`Qwen4ExpGatherQMM` 4-bit g64 affine BF16, no bias).
+    package func qwen4UnsortedActivatedRows(_ x: MLXArray, _ indices: MLXArray) -> (
+        activated: MLXArray,
+        down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)
+    )? {
+        guard admitsFusedRoutes, weightedReductionProfile == .qwen4ProductionSwiGLU,
+            !mimoV26NAXGather, isSiluActivation, let gateUpProj,
+            indices.size
+                < (SwitchGLUSortScope.minimumAssignments ?? switchSortMinimumAssignments),
+            let down = downProj as? QuantizedSwitchLinear,
+            ObjectIdentifier(type(of: down)) == ObjectIdentifier(QuantizedSwitchLinear.self),
+            down.bias == nil, down.mode == .affine, let downBiases = down.biases,
+            down.bits == Qwen4ExpGatherQMM.bits, down.groupSize == Qwen4ExpGatherQMM.groupSize,
+            down.weight.dtype == .uint32, down.weight.ndim == 3,
+            down.scales.dtype == .bfloat16, downBiases.dtype == .bfloat16,
+            Qwen4ExpGatherQMM.isEnabled()
+        else { return nil }
+        var expanded = MLX.expandedDimensions(x, axes: [-2, -3])
+        expanded = transformInput(expanded)
+        let xGateUp = projectExpert(
+            gateUpProj, expanded, indices, sortedIndices: false,
+            hostRowIndices: suppliesHostRowIndices)
+        let xGate = xGateUp[.ellipsis, ..<hiddenDims]
+        let xUp = xGateUp[.ellipsis, hiddenDims...]
+        var activated: MLXArray
+        if let activationProduct {
+            activated = activationProduct(xGate, xUp)
+        } else {
+            activated = compiledSwiGLU(xGate, xUp)
+        }
+        activated = transformHidden(activated)
+        guard activated.dtype == .bfloat16 else { return nil }
+        return (activated, (down.weight, down.scales, downBiases, down.bits, down.groupSize))
     }
 }

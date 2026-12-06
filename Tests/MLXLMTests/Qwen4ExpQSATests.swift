@@ -98,9 +98,16 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertTrue(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 24, kvHeads: 2, headDim: 256, selectedWidth: 512))
-        XCTAssertFalse(
+        // A3B: 16 query heads over 2 KV heads (GQA 8).
+        XCTAssertTrue(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 16, kvHeads: 2, headDim: 256, selectedWidth: 512))
+        XCTAssertFalse(
+            Qwen4ExpNativeSparseGQA.matchesGeometry(
+                queryHeads: 32, kvHeads: 2, headDim: 256, selectedWidth: 512))
+        XCTAssertFalse(
+            Qwen4ExpNativeSparseGQA.matchesGeometry(
+                queryHeads: 16, kvHeads: 1, headDim: 256, selectedWidth: 512))
         XCTAssertFalse(
             Qwen4ExpNativeSparseGQA.matchesGeometry(
                 queryHeads: 24, kvHeads: 2, headDim: 128, selectedWidth: 512))
@@ -179,6 +186,73 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 1).threads, 64)
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 16).threads, 64)
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 17).threads, 128)
+    }
+
+    /// The rounding-change opt-ins: on only for an on value, and only in a
+    /// debug build or one compiled with -DDARKBLOOM_QWEN4_ALLOW_INEXACT.
+    func testInexactOptInsNeedADebugOrAllowBuild() {
+        #if DEBUG || DARKBLOOM_QWEN4_ALLOW_INEXACT
+        XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
+        #else
+        XCTAssertFalse(Qwen4ExpInexactOptIn.honoredInThisBuild)
+        #endif
+        for flag in [
+            Qwen4ExpQSANax.envFlag, Qwen4ExpQSAIndexerNax.envFlag, Qwen4ExpGDNPipelined.envFlag,
+        ] {
+            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [:]), flag)
+            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "0"]), flag)
+            XCTAssertEqual(
+                Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "1"]),
+                Qwen4ExpInexactOptIn.honoredInThisBuild, flag)
+        }
+        XCTAssertEqual(
+            Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: "on"]),
+            Qwen4ExpInexactOptIn.honoredInThisBuild)
+        XCTAssertEqual(
+            Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "1"]),
+            Qwen4ExpInexactOptIn.honoredInThisBuild)
+    }
+
+    /// The opt-in tensor-unit indexer scores (prefill query tiles): off by
+    /// default; within fp32 rounding of the JIT kernel, with the same masked
+    /// blocks, and the same top-512 selection on a random problem.
+    func testNaxIndexerScoresAreWithinRoundingOfTheJITKernel() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        XCTAssertFalse(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+        let queries = (MLXRandom.normal([1, 100, 4, 128], key: MLXRandom.key(71)) * 0.3)
+            .asType(.bfloat16)
+        let pooled = (MLXRandom.normal([1, 1003, 128], key: MLXRandom.key(72)) * 0.3)
+            .asType(.bfloat16)
+        eval(queries, pooled)
+        let offset = 3900
+        let jit = try XCTUnwrap(
+            Qwen4ExpNativeIndexer.scores(
+                queries: queries, pooledKeys: pooled, maskQOffset: offset))
+        eval(jit)
+        try Qwen4ExpKernelSupport.withEnvironment([Qwen4ExpQSAIndexerNax.envFlag: "1"]) {
+            guard Qwen4ExpHCPrefillNax.available else { return }
+            let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
+            let nax = try XCTUnwrap(
+                Qwen4ExpNativeIndexer.scores(
+                    queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            eval(nax)
+            XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
+            XCTAssertEqual(nax.shape, jit.shape)
+            let sentinel = -Float.greatestFiniteMagnitude
+            let masked = jit .== MLXArray(sentinel)
+            XCTAssertTrue(((nax .== MLXArray(sentinel)) .== masked).all().item(Bool.self))
+            let difference = MLX.where(masked, MLXArray(Float(0)), abs(nax - jit)).max()
+                .item(Float.self)
+            XCTAssertLessThanOrEqual(difference, 1e-4)
+            let jitTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(jit))
+            let naxTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(nax))
+            eval(jitTop, naxTop)
+            let agreement = (sorted(jitTop, axis: -1) .== sorted(naxTop, axis: -1)).asType(
+                .float32
+            ).mean().item(Float.self)
+            XCTAssertGreaterThanOrEqual(agreement, 0.99)
+        }
     }
 
     func testNativeIndexerGeometryIsFusionContract() {

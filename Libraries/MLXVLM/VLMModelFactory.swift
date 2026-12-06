@@ -97,6 +97,7 @@ public enum VLMTypeRegistry {
         "prism_hadamard_qwen35": { try PrismHadamardQwen35(configurationData: $0) },
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen4_exp": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
+        "qwen4_moe": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
         "qwen3_8": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_8_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
@@ -559,6 +560,7 @@ public final class VLMModelFactory: GenericModelFactory {
 
             let baseProcessor = try await processorRegistry.createModel(
                 configuration: baseConfig.modelType == "qwen4_exp"
+                    || baseConfig.modelType == "qwen4_moe"
                     ? Qwen4ExpProcessorFiles.combined(
                         directory: modelDirectory, fallbackImage: processorConfiguration.data)
                     : processorConfiguration.data,
@@ -616,7 +618,7 @@ extension VLMModelFactory {
     ) -> String {
         switch modelType {
         case "mistral3": "Mistral3Processor"
-        case "qwen4_exp": "Qwen4ExpProcessor"
+        case "qwen4_exp", "qwen4_moe": "Qwen4ExpProcessor"
         case "prism_hadamard_qwen35":
             prismImageProfile == .checkpoint9B ? "PrismHadamardImageProcessor" : "Qwen3VLProcessor"
         default: declaredClass

@@ -8,6 +8,16 @@ extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
         model.batchingPolicy.read { model.currentBatchedQSAPolicy }
     }
 
+    /// Exact multirow targets (`Qwen4ExpMultirow`) admit eight rows; the
+    /// Flash-Next opt-in keeps its four-row candidate.
+    public var cbv2Qwen4MaximumBatchRows: Int {
+        guard cbv2Qwen4BatchedAttentionEnabled else { return 1 }
+        return model.exactMultirow
+            ? Qwen4ExpMultirow.maximumRows : CBv2Qwen4BatchPolicy.maximumCandidateRows
+    }
+
+    public var cbv2Qwen4BatchesByDefault: Bool { model.exactMultirow }
+
     /// Construction/load-time only, before this model is attached to a live
     /// engine. This is the same policy bit every QSA layer actually reads.
     public func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws {
@@ -19,8 +29,10 @@ extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
     }
 
     private func configureBatching(enabled: Bool, seal: Bool) throws {
-        try model.batchingPolicy.configure(enabled: enabled, seal: seal,
-            current: { model.currentBatchedQSAPolicy }) {
+        try model.batchingPolicy.configure(
+            enabled: enabled, seal: seal,
+            current: { model.currentBatchedQSAPolicy }
+        ) {
             for layer in model.layers { layer.selfAttn?.batchedQSAEnabled = enabled }
         }
     }
@@ -29,6 +41,14 @@ extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
 extension Qwen4ExpModel: CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4BatchedAttentionEnabled: Bool {
         languageModel.cbv2Qwen4BatchedAttentionEnabled
+    }
+
+    public var cbv2Qwen4MaximumBatchRows: Int {
+        languageModel.cbv2Qwen4MaximumBatchRows
+    }
+
+    public var cbv2Qwen4BatchesByDefault: Bool {
+        languageModel.cbv2Qwen4BatchesByDefault
     }
 
     public func cbv2ConfigureQwen4BatchedAttention(enabled: Bool) throws {
@@ -70,6 +90,236 @@ final class Qwen4ExpBatchedQSAPolicyState {
     }
 }
 
+/// Exact multirow decode for the 35B-A3B (`qwen4_moe*`): up to
+/// `maximumRows` decode rows share one target forward and every row keeps
+/// the bytes of its own one-row call (the Qwen batching contract).
+///
+/// Row-invariant by construction: the affine QMV and gather QMV kernels
+/// (one grid slice per vector), PLE, GDN and the per-row sparse attention
+/// views. Shape-dependent pieces are routed so a row cannot see its
+/// batchmates: decode-shaped MoE calls never sort their assignments (the
+/// sorted reduction rounds differently from the unsorted one), and the
+/// hyper-connection mixers fold `[B, 1, W]` rows into the window
+/// `[1, B, W]` of their per-token kernels (column t of a window equals the
+/// T = 1 launch on row t) or run each row through its own call.
+///
+/// Default on for `qwen4_moe*` targets only; Flash-Next (`qwen4_exp*`)
+/// keeps its single-row default and the four-row opt-in.
+/// `DARKBLOOM_QWEN4_MULTIROW=0` restores the previous behaviour for every
+/// Qwen4 target (read once per process).
+public enum Qwen4ExpMultirow {
+    public static let environmentKey = "DARKBLOOM_QWEN4_MULTIROW"
+    /// Tests only: harvest bank rows' index history before the bank call
+    /// writes their K/V (the ordering that lost the history), to exercise
+    /// the refusal of a batched window that has no history to select from.
+    nonisolated(unsafe) static var harvestsBankRowsBeforeTheWriteForTesting = false
+    /// Rows one exact multirow forward accepts.
+    public static let maximumRows = 8
+
+    public static func isEnabled(
+        modelType: String?,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw == "0" || raw == "false" || raw == "no" || raw == "off" { return false }
+        guard let modelType else { return false }
+        return modelType.hasPrefix("qwen4_moe")
+    }
+
+    /// Widest MTP verify window a cohort row carries (1 + the five-step
+    /// draft chain), with headroom.
+    public static let maximumWindow = 8
+
+    /// Dense rows share their rotary embeddings and index-query math
+    /// (`Qwen4ExpAttention.attendRowsDense`); `DARKBLOOM_QWEN4_MULTIROW_DENSE=0`
+    /// keeps the per-row path.
+    /// Prompts are cut on one grid alone or in company
+    /// (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`);
+    /// `DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL=0` keeps the historical
+    /// planning (a lone request's solo stripe, plain chunks beside others).
+    static var companyInvariantPrefill: Bool {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+
+    /// Dense rows of a paged bank attend in one bank call (shared K/V write
+    /// and read passes); `DARKBLOOM_QWEN4_MULTIROW_BANK=0` attends row by row
+    /// through the views.
+    static let bankAttention: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_BANK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Dense rows append their QSA index windows to one cohort bank per
+    /// layer (`Qwen4ExpIndexRowBatch`); `DARKBLOOM_QWEN4_INDEX_ROW_BATCH=0`
+    /// appends row by row.
+    static let indexRowBatch: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_INDEX_ROW_BATCH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Exact multirow decode rows take the one-request QSA folds: the q, k,
+    /// v and indexer projections in one launch and the q/k norms with each
+    /// row's rotary in one launch (`Qwen4ExpQSAProjectionFold`,
+    /// `Qwen4ExpQSAQKKernel`), every row a token row with its one-row bits.
+    /// `DARKBLOOM_QWEN4_MULTIROW_QSA_FOLDS=0` keeps the separate launches.
+    static let qsaFolds: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_QSA_FOLDS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    static let denseRows: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
+    static func isMultirowDecode(_ x: MLXArray) -> Bool {
+        x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
+    }
+
+    /// Multirow decode rows or MTP cohort verify windows `[B, T, ...]`:
+    /// `2 ... maximumRows` rows of `1 ... maximumWindow` tokens. Qwen4 has no
+    /// packed prefill, so a multirow call is never a prompt chunk.
+    static func isMultirowWindow(_ x: MLXArray) -> Bool {
+        x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
+            && (1 ... maximumWindow).contains(x.dim(1))
+    }
+}
+
+/// The QSA index history (raw index keys and positions) of an exact multirow
+/// cohort's dense rows in one bank per layer: `[B, capacity, D]` keys and
+/// `[B, capacity]` positions. Each step writes every row's window at its own
+/// offset with one scatter per array, instead of two writes per row, and
+/// hands each row a `[1, capacity, ...]` view of its bank row. The values a
+/// row holds are exactly those its own appends would hold; only the backing
+/// is shared. The bank is reused while the same rows come back holding the
+/// views it handed out; otherwise it is rebuilt from the rows' histories (one
+/// copy per row).
+final class Qwen4ExpIndexRowBatch {
+    private var keys: MLXArray?
+    private var positions: MLXArray?
+    private var owners: [ObjectIdentifier] = []
+    private var handed: [(keys: MLXArray, positions: MLXArray)] = []
+
+    /// Append `rawKeys` `[B, L, D]` and text `positions` `[B, L]` at each row's
+    /// `offsets[row]` with `updateIndexer`'s frontier rules. False (nothing
+    /// written) where a row needs the one-row path: no committed history,
+    /// the first window, multimodal positions or a different layout.
+    func append(
+        views: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
+        offsets: [Int], length: Int, rawKeys: MLXArray, positions window: MLXArray,
+        compressRatio: Int
+    ) -> Bool {
+        let rows = views.count
+        guard rows > 1, offsets.count == rows, length > 0,
+            rawKeys.ndim == 3, rawKeys.dim(0) == rows, rawKeys.dim(1) == length,
+            window.ndim == 2, window.dim(0) == rows, window.dim(1) == length,
+            Qwen4ExpIndexCapacity.isEnabled()
+        else { return false }
+        let width = rawKeys.dim(2)
+        var owners: [ObjectIdentifier] = []
+        owners.reserveCapacity(rows)
+        for (row, view) in views.enumerated() {
+            guard let layer = view as? PagedLayerCache, layer.rows.count == 1 else { return false }
+            if view.qwen4IndexKeys == nil {
+                _ = CBv2Qwen4IndexerBind.restore(view, from: layer.rows[0])
+            }
+            guard offsets[row] > 0,
+                let keys = view.qwen4IndexKeys, let stored = view.qwen4IndexPositionIds,
+                keys.ndim == 3, keys.dim(0) == 1, keys.dim(2) == width,
+                keys.dtype == rawKeys.dtype,
+                stored.ndim == 2, stored.dim(0) == 1, stored.dtype == window.dtype,
+                CBv2Qwen4IndexerFrontier.covers(
+                    offsets[row], count: view.qwen4IndexTokenCount, keys: keys,
+                    positions: stored)
+            else { return false }
+            owners.append(ObjectIdentifier(layer.rows[0]))
+        }
+        for (row, view) in views.enumerated() {
+            Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+                cache: view, committedTokens: offsets[row], compressRatio: compressRatio)
+        }
+        let ends = offsets.map { $0 + length }
+        let needed = ends.max() ?? 0
+        var bankKeys: MLXArray
+        var bankPositions: MLXArray
+        if let keys, let positions, owners == self.owners, handed.count == rows,
+            zip(views, handed).allSatisfy({
+                $0.qwen4IndexKeys === $1.keys && $0.qwen4IndexPositionIds === $1.positions
+            })
+        {
+            if keys.dim(1) >= needed {
+                bankKeys = keys
+                bankPositions = positions
+            } else {
+                let capacity = Qwen4ExpIndexCapacity.growthCapacity(
+                    current: keys.dim(1), needed: needed, step: Qwen4ExpPooledIndex.tokenStep)
+                bankKeys = MLXArray.zeros([rows, capacity, width], dtype: keys.dtype)
+                bankKeys[0..., 0 ..< keys.dim(1), 0...] = keys
+                bankPositions = MLXArray.zeros([rows, capacity], dtype: positions.dtype)
+                bankPositions[0..., 0 ..< positions.dim(1)] = positions
+            }
+        } else {
+            let capacity = Qwen4ExpIndexCapacity.growthCapacity(
+                current: 0, needed: needed, step: Qwen4ExpPooledIndex.tokenStep)
+            bankKeys = MLXArray.zeros([rows, capacity, width], dtype: rawKeys.dtype)
+            bankPositions = MLXArray.zeros([rows, capacity], dtype: window.dtype)
+            for (row, view) in views.enumerated() {
+                let offset = offsets[row]
+                bankKeys[row ..< row + 1, 0 ..< offset, 0...] =
+                    view.qwen4IndexKeys![0..., 0 ..< offset, 0...]
+                bankPositions[row ..< row + 1, 0 ..< offset] =
+                    view.qwen4IndexPositionIds![0..., 0 ..< offset]
+            }
+        }
+        let capacity = bankKeys.dim(1)
+        var slots: [Int32] = []
+        slots.reserveCapacity(rows * length)
+        for row in 0 ..< rows {
+            for column in 0 ..< length {
+                slots.append(Int32(row * capacity + offsets[row] + column))
+            }
+        }
+        let index = MLXArray(slots)
+        var flatKeys = bankKeys.reshaped(rows * capacity, width)
+        flatKeys[index] = rawKeys.reshaped(rows * length, width)
+        bankKeys = flatKeys.reshaped(rows, capacity, width)
+        var flatPositions = bankPositions.reshaped(rows * capacity)
+        flatPositions[index] = window.reshaped(rows * length)
+        bankPositions = flatPositions.reshaped(rows, capacity)
+        var handed: [(keys: MLXArray, positions: MLXArray)] = []
+        handed.reserveCapacity(rows)
+        for (row, view) in views.enumerated() {
+            let rowKeys = bankKeys[row ..< row + 1]
+            let rowPositions = bankPositions[row ..< row + 1]
+            view.qwen4IndexKeys = rowKeys
+            view.qwen4IndexPositionIds = rowPositions
+            view.qwen4IndexTokenCount = ends[row]
+            handed.append((rowKeys, rowPositions))
+        }
+        self.keys = bankKeys
+        self.positions = bankPositions
+        self.owners = owners
+        self.handed = handed
+        Qwen4ExpIndexRowBatchInvocation.record(rows: rows)
+        return true
+    }
+}
+
+enum Qwen4ExpIndexRowBatchInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    static func record(rows: Int) { lock.withLock { calls += 1 } }
+    static func snapshot() -> Int { lock.withLock { calls } }
+}
+
 /// Experimental multirow QSA. Production admission uses this same exact
 /// opt-in spelling; absence never enables an unqualified batching path.
 enum Qwen4ExpBatchedQSA {
@@ -86,16 +336,19 @@ enum Qwen4ExpBatchedQSA {
         // request from its original offset-based RoPE to explicit M-RoPE.
         // Never infer absence by comparing plane values: genuine media
         // decode positions may also have three identical planes.
+        // No positions: offset-based RoPE whatever the scope says (a cohort's
+        // draft step runs outside the target's position scope).
+        guard let positions else { return nil }
         if CBv2Qwen4PositionScope.explicitPosition(row: row, batch: batch) == false {
             return nil
         }
-        guard let positions else { return nil }
         precondition(row >= 0 && row < batch)
         if positions.ndim == 2, positions.shape == [batch, length] {
             return positions[row ..< row + 1, 0...]
         }
-        precondition(positions.ndim == 3 && positions.shape == [3, batch, length],
-                     "Qwen4 batched positions must retain a distinct request axis")
+        precondition(
+            positions.ndim == 3 && positions.shape == [3, batch, length],
+            "Qwen4 batched positions must retain a distinct request axis")
         return positions[0..., row ..< row + 1, 0...]
     }
 }
@@ -105,8 +358,9 @@ enum Qwen4ExpBatchedQSA {
 public enum Qwen4ExpBatchedQSAInvocation {
     private static let lock = NSLock()
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4BatchedQSA")
-    private static let diagnose = Qwen4ExpEnvironment.snapshot[
-        "DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS"] == "1"
+    private static let diagnose =
+        Qwen4ExpEnvironment.snapshot[
+            "DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS"] == "1"
     nonisolated(unsafe) private static var calls = 0
     nonisolated(unsafe) private static var maximumBatch = 0
 
