@@ -63,7 +63,7 @@ struct StreamingHarmonyReasoningParser: Sendable {
         ) {
             appendContent(String(buffer[..<marker.lowerBound]), to: &output)
             let matchedMarker = String(buffer[marker])
-            buffer.removeSubrange(buffer.startIndex..<marker.upperBound)
+            buffer = String(buffer[marker.upperBound...])
             if matchedMarker == channelMarker {
                 channel.removeAll(keepingCapacity: true)
                 state = .channel
@@ -81,9 +81,9 @@ struct StreamingHarmonyReasoningParser: Sendable {
     }
 
     private mutating func drainChannel(final: Bool, shouldContinue: inout Bool) {
-        if let messageStart = buffer.range(of: messageMarker) {
+        if let messageStart = markerRange(of: messageMarker, in: buffer) {
             channel += String(buffer[..<messageStart.lowerBound])
-            buffer.removeSubrange(buffer.startIndex..<messageStart.upperBound)
+            buffer = String(buffer[messageStart.upperBound...])
             state = .message
             return
         }
@@ -112,7 +112,7 @@ struct StreamingHarmonyReasoningParser: Sendable {
         ) {
             appendMessage(String(buffer[..<marker.lowerBound]), to: &output)
             let matchedMarker = String(buffer[marker])
-            buffer.removeSubrange(buffer.startIndex..<marker.upperBound)
+            buffer = String(buffer[marker.upperBound...])
             if matchedMarker != roleMarker {
                 channel.removeAll(keepingCapacity: true)
                 state = .outside

@@ -117,6 +117,15 @@ extension EngineLoopV2 {
         // Plain prompt/decode observations may own request-state arrays that
         // the just-fenced target graph referenced. Restore or release them
         // only now, never at cancellation time while evaluation is live.
+        // A drafter that opts in (`compactsStepObservedHistory`) rewrites
+        // their queued history as ordinary-decode history does: these rows'
+        // views keep this step's shared decode buffer alive, and a row that
+        // never drafts (a protected span beside drafting rows) queues one a
+        // step until it does.
+        let observationDrafter = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+        let compactsObservations = observationDrafter?.compactsStepObservedHistory == true
+        var maintenance: [MLXArray] = []
+        var maintained = Set<ObjectIdentifier>()
         for observation in round.committedObservationRows {
             if step.discard.contains(observation.id)
                 || scheduler.record(for: observation.id) == nil
@@ -126,6 +135,24 @@ extension EngineLoopV2 {
             } else {
                 mtp.restoreAssistantState(
                     observation.assistantState, for: observation.id)
+                if compactsObservations, let observationDrafter,
+                    maintained.insert(ObjectIdentifier(observation.assistantState)).inserted
+                {
+                    maintenance.append(
+                        contentsOf: observationDrafter.historyMaintenanceTargets(
+                            requestState: observation.assistantState))
+                }
+            }
+        }
+        // Inputs are this and earlier finished steps' arrays: a copy submitted
+        // without waiting and without splitting any step's graph.
+        if !maintenance.isEmpty {
+            let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+            asyncEval(maintenance)
+            if CBv2StepProfiler.enabled {
+                CBv2StepProfiler.record(
+                    "v2.mtp.step.history.maintenance",
+                    seconds: CFAbsoluteTimeGetCurrent() - start)
             }
         }
 
@@ -372,8 +399,9 @@ extension EngineLoopV2 {
             let grammarRows = outcomes.filter {
                 $0.rec.request.tokenConstraint != nil && $0.metadata.freeSpan == nil
             }
-            guard
-                let prefixes = mtpSampleAndConfirmConstrainedPrefixes(
+            // Column-by-column grammar sampling: one host read per verified column.
+            let sampledPrefixes = CBv2StepProfiler.time("v2.mtp.grammar.columns") {
+                mtpSampleAndConfirmConstrainedPrefixes(
                     logits: logits,
                     rows: grammarRows.map {
                         CBv2MTPGrammarRow(
@@ -386,7 +414,8 @@ extension EngineLoopV2 {
                     draftPacket: Array(host.prefix(draftCount)), depth: k,
                     commonLimit: commonEmitted, independentWidths: perRowWidth, step: step,
                     nativeCommitHeld: &nativeCommitHeld)
-            else { return }
+            }
+            guard let prefixes = sampledPrefixes else { return }
             for index in outcomes.indices.reversed() {
                 guard let prefix = prefixes[outcomes[index].metadata.id] else { continue }
                 if prefix.nonFinite {

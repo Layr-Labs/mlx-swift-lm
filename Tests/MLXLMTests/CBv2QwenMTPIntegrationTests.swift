@@ -531,6 +531,9 @@ struct CBv2QwenMTPIntegrationTests {
                 config: .init(
                     enabled: true, maxDraftTokens: 4,
                     maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        // The opt-in refresh alone (the cold-outlier refresh would probe
+        // depth 2 sooner).
+        driver.coldRefreshEnabled = false
         let id = CBv2RequestID(7)
         func record(depth: Int, nanos: UInt64) {
             let decision = CBv2MTPDepthDecision(
@@ -572,6 +575,136 @@ struct CBv2QwenMTPIntegrationTests {
         // The warm re-measurement replaces the cold estimate outright.
         record(depth: 2, nanos: 18_000_000)
         #expect(depth() > 0)
+    }
+
+    /// One scripted single-row request on a fresh driver whose drafter has no
+    /// opt-in refresh (as Qwen 3.5/3.6). Each plan takes the marginal policy's
+    /// depth, except that a plan parked at zero runs the controller's
+    /// `explore_deeper` depth-1 round after 8, 16, 32 ... (at most 256)
+    /// parked plans. Depth-zero plans chain, as with depth-zero chaining, so
+    /// they give no isolated cost sample. Returns every plan's depth.
+    private static func scriptedPlanDepths(
+        coldRefresh: Bool, plans: Int,
+        cost: @escaping (_ plan: Int, _ depth: Int) -> Double,
+        accepted: @escaping (_ plan: Int, _ depth: Int) -> Int
+    ) throws -> (depths: [Int], fallbacks: [String: Int]) {
+        let model = QwenMTPFixtureModel()
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 4,
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+        driver.coldRefreshEnabled = coldRefresh
+        let id = CBv2RequestID(9)
+        let record = { (plan: Int, depth: Int, reason: String) in
+            let decision = CBv2MTPDepthDecision(
+                depth: depth, decodeRowBucket: 1, reason: reason,
+                isExploration: reason != "marginal_policy")
+            driver.recordStepCost(
+                .init(
+                    decision: decision, actualDepth: depth, costEligible: true,
+                    chained: depth == 0 && reason == "marginal_policy", seedOnly: false),
+                wallTimeNanos: UInt64(cost(plan, depth) * 1e6), finalizedPlainWork: depth == 0,
+                finalizedSeedIDs: [], finalizedVerification: depth > 0, claimedSeedCostNanos: 0)
+            guard depth > 0 else { return }
+            let count = min(max(accepted(plan, depth), 0), depth)
+            driver.observeRequestAcceptance(
+                id: id, draftedDepth: depth, acceptedDepth: count,
+                rejectionObserved: count < depth, endedByTruncation: false)
+        }
+        record(0, 0, "warmup_baseline")
+        var depths: [Int] = []
+        var parked = 0
+        var exploreInterval = 8
+        for plan in 0 ..< plans {
+            var depth = driver.marginalDepth(
+                for: id, offeredDepth: 4, remainingTokens: 100_000, verificationLimit: 7,
+                decodeRowBucket: 1)
+            var reason = "marginal_policy"
+            if depth == 0 {
+                parked += 1
+                if parked >= exploreInterval {
+                    depth = 1
+                    reason = "explore_deeper"
+                    parked = 0
+                    exploreInterval = min(2 * exploreInterval, 256)
+                }
+            } else {
+                parked = 0
+                exploreInterval = 8
+            }
+            depths.append(depth)
+            record(plan, depth, reason)
+        }
+        return (depths, driver.metricsSnapshot().controllerFallbacks)
+    }
+
+    @Test("the cold-outlier refresh leaves warm depth decisions unchanged")
+    func coldRefreshKeepsWarmDecisions() throws {
+        // Warm round costs (Qwen 3.6 35B, ms) with deterministic jitter and a
+        // slowly growing context.
+        let jitter: [Double] = [1.0, 0.92, 1.13, 0.86, 1.2, 0.97, 1.05, 0.9, 1.17]
+        let warm = { (plan: Int, depth: Int) -> Double in
+            let round: Double = 9.1 * (1.0 + 0.27 * Double(depth))
+            let context: Double = 1.0 + Double(plan) / 4000.0
+            return round * jitter[plan % jitter.count] * context
+        }
+        // Long accepted stretches with a rejection every fifth round, then a
+        // stretch rejected at the first draft (the policy parks at zero),
+        // then acceptance again (it drafts again).
+        let accepted = { (plan: Int, depth: Int) -> Int in
+            switch plan {
+            case 150 ..< 200: return 0
+            default: return plan % 5 == 0 ? 1 : depth
+            }
+        }
+        let on = try Self.scriptedPlanDepths(
+            coldRefresh: true, plans: 500, cost: warm, accepted: accepted)
+        let off = try Self.scriptedPlanDepths(
+            coldRefresh: false, plans: 500, cost: warm, accepted: accepted)
+        #expect(on.depths == off.depths)
+        #expect(on.fallbacks["cold_refresh"] == nil)
+        // The script covers deep drafting, a parked stretch and its recovery.
+        #expect(on.depths[0 ..< 150].contains { $0 >= 3 })
+        #expect(on.depths[150 ..< 250].filter { $0 == 0 }.count >= 20)
+        #expect(on.depths[400...].contains { $0 > 0 })
+    }
+
+    @Test("a cold depth-1 estimate is re-measured while plain steps chain")
+    func coldRefreshRecoversAParkedPolicy() throws {
+        // Cold Metal pipeline cache: each window width's first rounds
+        // compile kernels (Qwen 3.6 35B on an M5 Ultra: depth 1 at 150, 90
+        // and 35 ms against a warm 11.6). Plain steps are warm.
+        func coldCost() -> (Int, Int) -> Double {
+            var seen: [Int: Int] = [:]
+            let coldDepthOne: [Double] = [150, 90, 35]
+            return { (_: Int, depth: Int) -> Double in
+                seen[depth, default: 0] += 1
+                let n = seen[depth] ?? 1
+                let warm: Double = 9.1 * (1.0 + 0.27 * Double(depth))
+                switch depth {
+                case 0: return warm
+                case 1: return n <= 3 ? coldDepthOne[n - 1] : warm
+                default: return n <= 2 ? 4.5 * warm : warm
+                }
+            }
+        }
+        let on = try Self.scriptedPlanDepths(
+            coldRefresh: true, plans: 400, cost: coldCost(), accepted: { $1 })
+        let off = try Self.scriptedPlanDepths(
+            coldRefresh: false, plans: 400, cost: coldCost(), accepted: { $1 })
+        // Without it the policy stays parked: only the controller's backed-off
+        // explorations draft.
+        #expect(off.depths[100...].filter { $0 > 0 }.count <= 3)
+        #expect(off.fallbacks["cold_refresh"] == nil)
+        // With it the outliers are re-measured within the request and the
+        // policy drafts again, deeper than depth 1 too.
+        #expect(on.depths[100...].filter { $0 > 0 }.count >= 250)
+        #expect(on.depths[100...].contains { $0 >= 3 })
+        #expect((on.fallbacks["cold_refresh"] ?? 0) >= 2)
     }
 
     @Test("a context-copy proposal sets the round depth and sees the carry token")
@@ -819,6 +952,28 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(retry.usage?.prefixCachePrefillTokensSaved == chunk)
         await engine.shutdown()
         #expect(cache.stats.retainedBytes == 0)
+    }
+
+    @Test("a folded-ahead window counts as a prefold window, never as a controller reason")
+    func prefoldWindowIsNotAFallback() throws {
+        let model = QwenMTPFixtureModel(captureWindows: true)
+        let drafter = QwenMTPFixtureDrafter(
+            target: model, correctionOffset: 0, verification: .rectangular, maxDraft: 2)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: .init(
+                    enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 1,
+                    fixedDraftTokens: 2, verificationMode: .rectangular,
+                    maxAutomaticRectangularTokens: 4)))
+        let before = driver.metricsSnapshot()
+        #expect(before.prefoldWindows == 0)
+        driver.recordPrefoldWindow()
+        driver.recordPrefoldWindow()
+        let after = driver.metricsSnapshot()
+        #expect(after.prefoldWindows == 2)
+        #expect(after.controllerFallbacks == before.controllerFallbacks)
+        #expect(after.controllerFallbacks["prefold"] == nil)
     }
 
     @Test("policy is forced to serial B1 depth one")

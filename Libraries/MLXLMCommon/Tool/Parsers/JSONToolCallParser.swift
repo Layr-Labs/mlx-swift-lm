@@ -65,6 +65,9 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
     }
 
     private func parseToolCall(from data: Data) -> ToolCall? {
+        if case .object(let object)? = byteOrderMarkPreservingJSON(data) {
+            return parseToolCall(from: object, data: data)
+        }
         guard var jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             return nil
@@ -88,10 +91,55 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
         guard
             let name = jsonObject["name"] as? String,
             let object = jsonObject["arguments"] as? [String: Any],
-            let data = try? JSONSerialization.data(withJSONObject: object),
-            let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+            let argumentsData = try? JSONSerialization.data(withJSONObject: object),
+            let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: argumentsData)
         else { return nil }
 
-        return ToolCall(function: .init(name: name, arguments: arguments), id: id)
+        return ToolCall(function: Self.function(name: name, arguments: arguments, call: data), id: id)
+    }
+
+    /// The call's function, its arguments in the order the model wrote them
+    /// when `ToolArgumentOrder` and `ToolParserFixes` are on (F7 for JSON:
+    /// `JSONMemberOrder`); otherwise, or when the written members cannot be
+    /// read back to exactly these arguments, the dictionary (key-sorted).
+    static func function(name: String, arguments: [String: JSONValue], call: Data) -> ToolCall.Function {
+        if ToolArgumentOrder.isEnabled, ToolParserFixes.isEnabled,
+            let names = JSONMemberOrder.argumentNames(inCall: call),
+            let pairs = JSONMemberOrder.pairs(arguments, in: names),
+            let function = try? ToolCall.Function(name: name, argumentPairs: pairs)
+        {
+            return function
+        }
+        return .init(name: name, arguments: arguments)
+    }
+
+    /// The same reading of a call decoded with `JSONDecoder`, which keeps a
+    /// leading U+FEFF in its strings (`byteOrderMarkPreservingJSON`).
+    private func parseToolCall(from object: [String: JSONValue], data: Data) -> ToolCall? {
+        var object = object
+        var id: String? = if case .string(let id)? = object["id"] { id } else { nil }
+        if case .object(let function)? = object["function"] {
+            if id == nil, case .string(let functionID)? = function["id"] { id = functionID }
+            object = function
+        }
+        var arguments: [String: JSONValue]
+        switch object["arguments"] {
+        case .object(let members)?:
+            arguments = members
+        case .string(let text)?:
+            if case .object(let members)? = byteOrderMarkPreservingJSON(Data(text.utf8)) {
+                arguments = members
+            } else if let members = try? JSONDecoder().decode(
+                [String: JSONValue].self, from: Data(text.utf8))
+            {
+                arguments = members
+            } else {
+                return nil
+            }
+        default:
+            return nil
+        }
+        guard case .string(let name)? = object["name"] else { return nil }
+        return ToolCall(function: Self.function(name: name, arguments: arguments, call: data), id: id)
     }
 }

@@ -52,6 +52,10 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var reservedPages: Int
     /// Hard bound on `absoluteOffset` (from the request's maxLength).
     public let maxLength: Int
+    /// The prompt length the row was admitted with (`PagedKVBackend
+    /// .makeSequenceState`); nil for rows made another way. Read only by
+    /// Qwen4's charged prefill mirror, which holds the prompt and nothing more.
+    public internal(set) var admittedPromptLength: Int?
 
     /// Physical page ids. Full: index == logical page. Windowed: index ==
     /// logical page % ringPages.
@@ -695,6 +699,59 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             group: group, plan: selectedGatherPlan!, indices: indices, length: absoluteOffset)
     }
 
+    /// `gatherSelected(Qwen4ExpCompactQSA.tokenIndices(selected, queryOffset,
+    /// keyTokens))` with the slots computed in the gather kernel
+    /// (`PagedSelectedBlockGather`). Unquantized groups only.
+    var supportsQwen4SelectedBlockGather: Bool {
+        supportsQwen4SelectedGather && groupKey.quantization == nil
+    }
+
+    func gatherSelectedBlocks(_ selected: MLXArray, queryOffset: Int, keyTokens: Int)
+        -> (keys: MLXArray, values: MLXArray)
+    {
+        precondition(supportsQwen4SelectedBlockGather)
+        let group = pool.group(groupKey)
+        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
+            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
+            selectedGatherPlanVersion = tableVersion
+        }
+        return PagedSelectedBlockGather.gather(
+            group: group, plan: selectedGatherPlan!, selected: selected,
+            queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset)
+    }
+
+    /// Tests: the table version the selected-gather plan was built for (-1
+    /// before the first selected gather) and its segments.
+    var selectedGatherPlanForTesting: (version: Int, segmentIDs: [Int]?) {
+        (selectedGatherPlanVersion, selectedGatherPlan?.segmentIDs)
+    }
+
+    /// Whether `gatherSelectedBlocks(_:queryOffset:keyTokens:into:)` can take
+    /// this row (`PagedSelectedBlockGather.accepts`). Checked before the write.
+    func canGatherSelectedBlocks(into batch: PagedSelectedBlockBatch) -> Bool {
+        supportsQwen4SelectedBlockGather
+            && PagedSelectedBlockGather.accepts(group: pool.group(groupKey), batch: batch)
+    }
+
+    /// `gatherSelectedBlocks` of one decode query written into the next slot
+    /// of `batch` (the same rows; Qwen4 A3B batched sparse rows). Returns the
+    /// slot.
+    func gatherSelectedBlocks(
+        _ selected: MLXArray, queryOffset: Int, keyTokens: Int,
+        into batch: PagedSelectedBlockBatch
+    ) -> Int {
+        precondition(canGatherSelectedBlocks(into: batch))
+        let group = pool.group(groupKey)
+        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
+            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
+            selectedGatherPlanVersion = tableVersion
+        }
+        return PagedSelectedBlockGather.gather(
+            group: group, plan: selectedGatherPlan!, selected: selected,
+            queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset,
+            into: batch)
+    }
+
     /// Oldest absolute position this row still physically holds.
     ///
     /// Same concept, same name, as `CBv2WindowedSequenceKV
@@ -754,7 +811,12 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// Refusing a `ringPages + 1` span would abort the daemon on reads that
     /// are byte-exact. `CBv2PagedGatherRangeGuardTests` pins both halves,
     /// including the 66-page / 1,026-token case at gemma-4 geometry.
-    func gatherRange(start: Int, count: Int) -> (keys: MLXArray, values: MLXArray) {
+    ///
+    /// `views` (Qwen4's prompt-chunk gather): a segmented pool returns K and V
+    /// as views of its one combined gather (`PagedKVPool.gather`).
+    func gatherRange(start: Int, count: Int, views: Bool = false) -> (
+        keys: MLXArray, values: MLXArray
+    ) {
         guard pool.authorizeAttentionRead(row: self, start: start, count: count) else {
             return (
                 MLXArray.zeros([1, groupKey.kvHeads, 0, groupKey.headDim], dtype: groupKey.dtype),
@@ -780,7 +842,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
                 let k = native.keys.expandedDimensions(axis: 0)
                 let v = native.values.expandedDimensions(axis: 0)
                 guard nativeStart > start else { return (k, v) }
-                let older = gatherRange(start: start, count: nativeStart - start)
+                let older = gatherRange(start: start, count: nativeStart - start, views: views)
                 return (
                     concatenated([older.keys, k], axis: 2),
                     concatenated([older.values, v], axis: 2)
@@ -797,7 +859,32 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             pages.append(table[idx])
         }
         return pool.gather(
-            group: groupKey, pages: pages, firstSlot: start % s, count: count)
+            group: groupKey, pages: pages, firstSlot: start % s, count: count, views: views)
+    }
+
+    /// Whether `gatherRangeCovering` can read this row (any in-range span).
+    var supportsRangeCovering: Bool {
+        supportsQwen4SelectedGather && ringPages == nil && !pool.usesStepOwnedAttention
+            && PagedCoveringRangeGather.accepts(group: pool.group(groupKey))
+    }
+
+    /// `gatherRange(start:count:)` of a windowless, unquantized row of a
+    /// segmented pool, read by `PagedCoveringRangeGather` (no zero-filled
+    /// destination; K and V views of one output; the same rows, witness and
+    /// fence). Nil, before any dispatch, where not covered (Qwen4 A3B dense
+    /// decode reads, `PagedLayerCache.qwen4AttendDense`).
+    func gatherRangeCovering(start: Int, count: Int) -> (keys: MLXArray, values: MLXArray)? {
+        let group = pool.group(groupKey)
+        guard count > 0, supportsRangeCovering,
+            start >= baseOffset, start >= oldestValidPosition, start + count <= absoluteOffset
+        else { return nil }
+        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
+            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
+            selectedGatherPlanVersion = tableVersion
+        }
+        return PagedCoveringRangeGather.gather(
+            group: group, plan: selectedGatherPlan!, start: start, count: count,
+            length: absoluteOffset)
     }
 
     /// Bytes `gatherRange` returns for `count` positions of an unquantized

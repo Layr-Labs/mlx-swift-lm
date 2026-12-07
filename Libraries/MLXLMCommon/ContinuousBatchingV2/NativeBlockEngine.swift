@@ -64,8 +64,11 @@ public final class CBv2NativeBlockEngine: CBv2Engine, @unchecked Sendable {
         init(control: Control, session: any CBv2NativeBlockSession, tokenizer: any Tokenizer) {
             self.control = control
             self.session = session
+            // The request's stop scope, as EngineV2's detokenizer takes it; a
+            // request without one matches stops over the whole output.
             decoder = CBv2NativeBlockTextDecoder(
-                tokenizer: tokenizer, stopStrings: control.request.stopStrings)
+                tokenizer: tokenizer, stopStrings: control.request.stopStrings,
+                stopScope: control.request.stopStringScope)
             timing.admittedNanos = max(1, DispatchTime.now().uptimeNanoseconds &- control.submitted)
         }
     }

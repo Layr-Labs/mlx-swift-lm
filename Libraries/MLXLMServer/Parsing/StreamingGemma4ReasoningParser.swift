@@ -60,20 +60,20 @@ struct StreamingGemma4ReasoningParser: Sendable {
     ) {
         if Self.reopenedThoughtsEnabled {
             // Decide the optional bare prefix once, before emitting any content.
-            if !final && thoughtPrefix.hasPrefix(buffer) && buffer != thoughtPrefix {
+            if !final && isPrefix(buffer, ofMarker: thoughtPrefix) && buffer != thoughtPrefix {
                 shouldContinue = false
                 return
             }
-            if buffer.hasPrefix(thoughtPrefix) {
-                buffer = String(buffer.dropFirst(thoughtPrefix.count))
+            if startsWithMarker(buffer, thoughtPrefix) {
+                buffer = droppingMarker(thoughtPrefix, from: buffer)
             }
             state = .content
             drainChannelContent(final: final, output: &output, shouldContinue: &shouldContinue)
             return
         }
-        if let openRange = buffer.range(of: openTag) {
+        if let openRange = markerRange(of: openTag, in: buffer) {
             appendContent(String(buffer[..<openRange.lowerBound]), to: &output)
-            buffer.removeSubrange(buffer.startIndex ..< openRange.upperBound)
+            buffer = String(buffer[openRange.upperBound...])
             state = .thinking
             strippedThoughtPrefix = false
             return
@@ -81,8 +81,8 @@ struct StreamingGemma4ReasoningParser: Sendable {
 
         if final {
             // No channel marker found -- strip bare thought\n prefix and emit as content
-            if buffer.hasPrefix(thoughtPrefix) {
-                buffer = String(buffer.dropFirst(thoughtPrefix.count))
+            if startsWithMarker(buffer, thoughtPrefix) {
+                buffer = droppingMarker(thoughtPrefix, from: buffer)
             }
             appendContent(buffer, to: &output)
             buffer.removeAll(keepingCapacity: true)
@@ -108,14 +108,14 @@ struct StreamingGemma4ReasoningParser: Sendable {
         // Strip "thought\n" prefix once after entering thinking state
         if !strippedThoughtPrefix {
             let emptyThought = "thought" + closeTag
-            if Self.reopenedThoughtsEnabled && buffer.hasPrefix(emptyThought) {
-                buffer = String(buffer.dropFirst("thought".count))
+            if Self.reopenedThoughtsEnabled && startsWithMarker(buffer, emptyThought) {
+                buffer = droppingMarker("thought", from: buffer)
                 strippedThoughtPrefix = true
-            } else if Self.reopenedThoughtsEnabled && !final && emptyThought.hasPrefix(buffer) {
+            } else if Self.reopenedThoughtsEnabled && !final && isPrefix(buffer, ofMarker: emptyThought) {
                 shouldContinue = false
                 return
-            } else if buffer.hasPrefix(thoughtPrefix) {
-                buffer = String(buffer.dropFirst(thoughtPrefix.count))
+            } else if startsWithMarker(buffer, thoughtPrefix) {
+                buffer = droppingMarker(thoughtPrefix, from: buffer)
                 strippedThoughtPrefix = true
             } else if !final && buffer.count < thoughtPrefix.count {
                 // Could be a partial "thought\n" -- wait for more data
@@ -126,9 +126,9 @@ struct StreamingGemma4ReasoningParser: Sendable {
             }
         }
 
-        if let closeRange = buffer.range(of: closeTag) {
+        if let closeRange = markerRange(of: closeTag, in: buffer) {
             appendReasoning(String(buffer[..<closeRange.lowerBound]), to: &output)
-            buffer.removeSubrange(buffer.startIndex ..< closeRange.upperBound)
+            buffer = String(buffer[closeRange.upperBound...])
             state = .content
             return
         }
@@ -154,7 +154,7 @@ struct StreamingGemma4ReasoningParser: Sendable {
         if final {
             // Clean trailing markers
             for marker in trailingMarkers {
-                buffer = buffer.replacingOccurrences(of: marker, with: "")
+                buffer = removingMarker(marker, from: buffer)
             }
             appendContent(buffer, to: &output)
             buffer.removeAll(keepingCapacity: true)
@@ -185,7 +185,7 @@ struct StreamingGemma4ReasoningParser: Sendable {
             let opensThought = buffer[range] == openTag
             let opensTool = buffer[range] == toolStart
             appendContent(String(buffer[..<range.lowerBound]), to: &output)
-            buffer.removeSubrange(buffer.startIndex ..< range.upperBound)
+            buffer = String(buffer[range.upperBound...])
             if opensThought {
                 state = .thinking
                 strippedThoughtPrefix = false
@@ -211,7 +211,7 @@ struct StreamingGemma4ReasoningParser: Sendable {
             if toolFrame.consume(buffer.unicodeScalars[index]) {
                 let end = buffer.unicodeScalars.index(after: index)
                 appendContent(String(buffer[..<end]), to: &output)
-                buffer.removeSubrange(buffer.startIndex ..< end)
+                buffer = String(buffer[end...])
                 state = .content
                 return
             }

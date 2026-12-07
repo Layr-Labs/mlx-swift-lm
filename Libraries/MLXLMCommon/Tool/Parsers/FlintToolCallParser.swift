@@ -8,13 +8,37 @@ public struct FlintToolCallParser: ToolCallParser, Sendable {
     public init() {}
 
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
-        let frame = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard frame.hasPrefix(FlintToolMarkers.start), frame.hasSuffix(FlintToolMarkers.end) else {
-            return nil
+        // With `ToolParserFixes` the frame is walked by Unicode scalar: a
+        // `Character` joins a combining mark, ZWJ or VS16 at the start of a
+        // value with the `>` of `<arg_value>` (and CR with LF), which hid the
+        // marker and lost the call.
+        let byScalar = ToolParserFixes.isEnabled
+        func starts(_ text: Substring, with marker: String) -> Bool {
+            byScalar ? text.unicodeScalars.starts(with: marker.unicodeScalars) : text.hasPrefix(marker)
         }
-        let body = String(
-            frame.dropFirst(FlintToolMarkers.start.count).dropLast(FlintToolMarkers.end.count))
-        let nameEnd = body.firstIndex(of: "<") ?? body.endIndex
+        func dropping(_ marker: String, from text: Substring) -> Substring {
+            guard byScalar else { return text.dropFirst(marker.count) }
+            return text[text.unicodeScalars.index(text.startIndex, offsetBy: marker.unicodeScalars.count)...]
+        }
+        let frame = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body: String
+        if byScalar {
+            let scalars = frame.unicodeScalars
+            let start = FlintToolMarkers.start.unicodeScalars, end = FlintToolMarkers.end.unicodeScalars
+            guard scalars.count >= start.count + end.count, scalars.starts(with: start),
+                scalars.reversed().starts(with: end.reversed())
+            else { return nil }
+            body = String(
+                frame[scalars.index(scalars.startIndex, offsetBy: start.count) ..< scalars.index(
+                    scalars.endIndex, offsetBy: -end.count)])
+        } else {
+            guard frame.hasPrefix(FlintToolMarkers.start), frame.hasSuffix(FlintToolMarkers.end) else {
+                return nil
+            }
+            body = String(
+                frame.dropFirst(FlintToolMarkers.start.count).dropLast(FlintToolMarkers.end.count))
+        }
+        let nameEnd = (byScalar ? body.unicodeScalars.firstIndex(of: "<") : body.firstIndex(of: "<")) ?? body.endIndex
         let name = String(body[..<nameEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty,
             name.range(of: "^[A-Za-z_][A-Za-z0-9_.-]*$", options: .regularExpression) != nil
@@ -22,18 +46,28 @@ public struct FlintToolCallParser: ToolCallParser, Sendable {
         var remaining = body[nameEnd...]
         var arguments: [String: any Sendable] = [:]
         while !remaining.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            remaining = remaining.drop(while: {
-                $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t"
-            })
-            guard remaining.hasPrefix(FlintToolMarkers.keyStart),
-                let keyEnd = remaining.range(of: FlintToolMarkers.keyEnd)
+            if byScalar {
+                let scalars = remaining.unicodeScalars
+                let first =
+                    scalars.firstIndex { !($0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t") }
+                    ?? scalars.endIndex
+                remaining = remaining[first...]
+            } else {
+                remaining = remaining.drop(while: {
+                    $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t"
+                })
+            }
+            guard starts(remaining, with: FlintToolMarkers.keyStart),
+                let keyEnd = remaining.range(of: FlintToolMarkers.keyEnd, options: byScalar ? .literal : [])
             else { return nil }
-            let key = String(
-                remaining.dropFirst(FlintToolMarkers.keyStart.count)[..<keyEnd.lowerBound])
-            guard !key.isEmpty, !key.contains("<"), arguments[key] == nil else { return nil }
+            let keyStart = dropping(FlintToolMarkers.keyStart, from: remaining).startIndex
+            guard keyStart <= keyEnd.lowerBound else { return nil }
+            let key = String(remaining[keyStart ..< keyEnd.lowerBound])
+            guard !key.isEmpty, !(byScalar ? key.unicodeScalars.contains("<") : key.contains("<")), arguments[key] == nil
+            else { return nil }
             remaining = remaining[keyEnd.upperBound...]
-            guard remaining.hasPrefix(FlintToolMarkers.valueStart) else { return nil }
-            remaining = remaining.dropFirst(FlintToolMarkers.valueStart.count)
+            guard starts(remaining, with: FlintToolMarkers.valueStart) else { return nil }
+            remaining = dropping(FlintToolMarkers.valueStart, from: remaining)
             // Find the argument terminator using the same JSON-aware lexer as
             // streaming. A quoted terminator inside an object is data.
             let rawString = isStringType(funcName: name, argName: key, tools: tools)

@@ -1,0 +1,263 @@
+import Foundation
+import MLX
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+/// `Qwen4ExpBatchedSparseQSA` (`DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH`): exact
+/// multirow sparse decode rows gather their selected K/V into one shared
+/// destination (`PagedSelectedBlockBatch`) and attend in one batched pair of
+/// launches. The batched kernels keep every row's one-row bits; each row's
+/// slot holds exactly the bytes of its own gather; and the batch path's
+/// `PagedLayerCache` / `PagedSequenceKV` siblings keep the write, position
+/// and plan-cache bookkeeping of the per-row path step for step. Rows ==
+/// solo through the engine is `Qwen4MultirowEngineTests
+/// .testSparseDecodeRowsAttendInOneBatchWithRowsAloneTokens`.
+@Suite("Qwen4 batched sparse rows", .serialized)
+struct Qwen4ExpBatchedSparseQSATests {
+    typealias Batched = Qwen4ExpBatchedSparseQSA
+
+    static func bytes(_ a: MLXArray) -> [UInt8] {
+        eval(a)
+        return [UInt8](a.asData(access: .copy).data)
+    }
+
+    /// The batched score and value kernels against the one-row kernels, bit
+    /// for bit: A3B's GQA 8 and Flash-Next's 12, bf16 and fp16, the default
+    /// 32 value partitions and 8; one row; and a full eight-row cohort with
+    /// every tail residue, a row whose selection is short of 512 blocks
+    /// (2,046) and rows from the budget crossover to 130K.
+    @Test func batchedKernelsKeepEveryRowsOneRowBits() {
+        for (gqa, dtype, partitions) in [
+            (8, DType.bfloat16, 32), (8, .float16, 32), (12, .bfloat16, 32), (8, .bfloat16, 8),
+        ] {
+            #expect(
+                Batched.check(gqa: gqa, dtype: dtype, partitions: partitions),
+                "gqa \(gqa) \(dtype) partitions \(partitions)")
+        }
+        #expect(Batched.check(gqa: 8, dtype: .bfloat16, partitions: 32, rowOffsets: [2_051]))
+        #expect(
+            Batched.check(
+                gqa: 8, dtype: .bfloat16, partitions: 32,
+                rowOffsets: [2_046, 2_051, 2_052, 2_053, 4_441, 16_389, 65_536, 130_001]))
+    }
+
+    @Test func switchAndModelGate() {
+        let key = Batched.environmentKey
+        #expect(key == "DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH")
+        #expect(Batched.applies(modelType: "qwen4_moe", environment: [:]))
+        #expect(Batched.applies(modelType: "qwen4_moe_text", environment: [:]))
+        #expect(!Batched.applies(modelType: "qwen4_exp", environment: [:]))
+        #expect(!Batched.applies(modelType: "qwen3_5_moe", environment: [key: "1"]))
+        #expect(!Batched.applies(modelType: nil, environment: [:]))
+        for on in ["1", "true", "yes", "on", " ON "] {
+            #expect(Batched.applies(modelType: "qwen4_exp", environment: [key: on]), "\(on)")
+        }
+        for off in ["0", "false", "no", "off", " OFF "] {
+            #expect(!Batched.applies(modelType: "qwen4_moe", environment: [key: off]), "\(off)")
+        }
+        Batched.$enabledOverride.withValue(false) {
+            #expect(!Batched.applies(modelType: "qwen4_moe", environment: [:]))
+        }
+        Batched.$enabledOverride.withValue(true) {
+            #expect(Batched.applies(modelType: "qwen4_moe", environment: [key: "0"]))
+            #expect(!Batched.applies(modelType: "qwen4_exp", environment: [:]))
+        }
+    }
+
+    /// Another GPU checks nothing and defers nothing.
+    @Test func otherGPUsKeepThePerRowPath() {
+        Batched.$architectureOverride.withValue("applegpu_g99x") {
+            #expect(!Batched.architectureVerified)
+            let result = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
+            #expect(result.checked == 0 && result.failed == 0)
+        }
+        // No pending collector: no deferral either.
+        let backend = try? PagedKVBackend(
+            layerKinds: [Self.kind],
+            config: .init(capacityBytes: 8 << 20, dtype: .bfloat16, segmentSizeBytes: 1 << 20))
+        if let layer = backend?.makeLayerCaches().first {
+            let q = MLXArray.zeros([1, 16, 1, 256], dtype: .bfloat16)
+            let kv = MLXArray.zeros([1, 2, 1, 256], dtype: .bfloat16)
+            #expect(Batched.deferral(queries: q, keys: kv, values: kv, cache: layer) == nil)
+        }
+    }
+
+    static let kind = CBv2LayerKind(attention: .full, headDim: 256, kvHeads: 2, queryHeads: 16)
+
+    static func randomKV(_ shape: [Int], seed: UInt64) -> (MLXArray, MLXArray) {
+        let keys = MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16)
+        let values = MLXRandom.normal(shape, key: MLXRandom.key(seed + 1)).asType(.bfloat16)
+        eval(keys, values)
+        return (keys, values)
+    }
+
+    static func decodeSelection(length: Int, seed: UInt64) -> MLXArray {
+        Qwen4SelectedBlockGatherTests.selectedBlocks(offset: length - 1, width: 1, seed: seed)
+    }
+
+    /// Rows of different lengths (one over more segments than a pass binds,
+    /// one at the budget crossover) gathered into one batch with a spare
+    /// slot: each slot holds exactly the bytes of the row's own gather.
+    @Test func batchGatherWritesEachRowsOwnGatherIntoItsSlot() throws {
+        let lengths = [16_389, 4_441, 2_052]
+        let backend = try PagedKVBackend(
+            layerKinds: [Self.kind],
+            config: .init(
+                capacityBytes: 128 << 20, dtype: .bfloat16, maxPrefillChunk: 16_389,
+                nominalMaxSequenceLength: 16_389, segmentSizeBytes: 1 << 20))
+        var rows: [PagedSequenceKV] = []
+        var states: [[CBv2SequenceKV?]] = []
+        defer { states.forEach { backend.release($0) } }
+        for (index, length) in lengths.enumerated() {
+            let state = try backend.makeSequenceState(
+                layerKinds: [Self.kind], promptLength: 0, maxLength: length)
+            states.append(state)
+            let row = try #require(state[0] as? PagedSequenceKV)
+            let (keys, values) = Self.randomKV([2, length, 256], seed: 7_100 + UInt64(index) * 2)
+            row.write(keys: keys, values: values)
+            rows.append(row)
+        }
+        let batch = PagedSelectedBlockBatch(capacity: lengths.count + 1)
+        var alone: [(keys: MLXArray, values: MLXArray)] = []
+        for (index, row) in rows.enumerated() {
+            let length = lengths[index]
+            let selected = Self.decodeSelection(length: length, seed: 7_200 + UInt64(index))
+            alone.append(
+                row.gatherSelectedBlocks(selected, queryOffset: length - 1, keyTokens: length))
+            #expect(row.canGatherSelectedBlocks(into: batch))
+            let slot = row.gatherSelectedBlocks(
+                selected, queryOffset: length - 1, keyTokens: length, into: batch)
+            #expect(slot == index)
+        }
+        let gathered = try #require(batch.gathered())
+        #expect(gathered.keys.shape == [lengths.count, 2, 2051, 256])
+        for index in rows.indices {
+            let slot = index ..< index + 1
+            #expect(
+                Self.bytes(gathered.keys[slot]) == Self.bytes(alone[index].keys), "keys \(index)")
+            #expect(
+                Self.bytes(gathered.values[slot]) == Self.bytes(alone[index].values),
+                "values \(index)")
+        }
+    }
+
+    /// The parent's bookkeeping contract: two identical pools, two rows each,
+    /// decoding eight steps through per-row `PagedLayerCache` views (as the
+    /// batch scope makes them), one through
+    /// `qwen4UpdateAndGatherSelectedBlocks` and one through its batch
+    /// sibling. Row 0 and row 1 each cross a page boundary (row 0's new page outside its first segments; the counts are
+    /// printed). After every step both keep the same positions (host and
+    /// device), cursor, page table and version, selected-gather plan cache
+    /// (version and segments), group write fence, and gathered bytes.
+    @Test func batchPathKeepsTheRowsPositionsAndPlanCacheStepForStep() throws {
+        let lengths = [2_557, 2_093]
+        let steps = 8
+        struct Pool {
+            let backend: PagedKVBackend
+            var states: [[CBv2SequenceKV?]] = []
+            var rows: [PagedSequenceKV] = []
+            var layers: [PagedLayerCache] = []
+        }
+        func make() throws -> Pool {
+            var pool = Pool(
+                backend: try PagedKVBackend(
+                    layerKinds: [Self.kind],
+                    config: .init(
+                        capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 4_096,
+                        nominalMaxSequenceLength: 4_096, segmentSizeBytes: 1 << 20)))
+            for (index, length) in lengths.enumerated() {
+                let state = try pool.backend.makeSequenceState(
+                    layerKinds: [Self.kind], promptLength: 0, maxLength: 4_096)
+                pool.states.append(state)
+                let row = try #require(state[0] as? PagedSequenceKV)
+                let (keys, values) = Self.randomKV(
+                    [2, length, 256], seed: 8_100 + UInt64(index) * 2)
+                row.write(keys: keys, values: values)
+                let layer = try #require(pool.backend.makeLayerCaches().first)
+                layer.setRetainsChunkForBorrowers(false)
+                layer.setRows([row])
+                pool.rows.append(row)
+                pool.layers.append(layer)
+            }
+            return pool
+        }
+        let perRow = try make()
+        let batched = try make()
+        defer {
+            perRow.states.forEach { perRow.backend.release($0) }
+            batched.states.forEach { batched.backend.release($0) }
+        }
+        let firstVersions = perRow.rows.map(\.tableVersion)
+        let firstSegments = perRow.rows.map {
+            PagedSelectedGather.prepare(
+                group: perRow.backend.pool.group($0.groupKey), pages: $0.table
+            ).segmentIDs.count
+        }
+        for step in 0 ..< steps {
+            let batch = PagedSelectedBlockBatch(capacity: lengths.count)
+            var alone: [(keys: MLXArray, values: MLXArray)] = []
+            for index in lengths.indices {
+                let offset = lengths[index] + step
+                let (keys, values) = Self.randomKV(
+                    [1, 2, 1, 256], seed: 9_000 + UInt64(step * 10 + index) * 2)
+                let selected = Self.decodeSelection(
+                    length: offset + 1, seed: 9_500 + UInt64(step * 10 + index)
+                ).asType(.int32)
+                let a = perRow.layers[index]
+                let b = batched.layers[index]
+                #expect(a.qwen4CanGatherSelectedBlocks(keys: keys, values: values))
+                #expect(b.qwen4CanGatherSelectedBlocks(keys: keys, values: values, into: batch))
+                alone.append(
+                    a.qwen4UpdateAndGatherSelectedBlocks(
+                        keys: keys, values: values, selectedBlocks: selected, queryOffset: offset))
+                let slot = b.qwen4UpdateAndGatherSelectedBlocks(
+                    keys: keys, values: values, selectedBlocks: selected, queryOffset: offset,
+                    into: batch)
+                #expect(slot == index)
+            }
+            let gathered = try #require(batch.gathered())
+            for index in lengths.indices {
+                let a = perRow.layers[index]
+                let b = batched.layers[index]
+                let rowA = perRow.rows[index]
+                let rowB = batched.rows[index]
+                let label = "step \(step) row \(index)"
+                let expected = Int32(lengths[index] + step + 1)
+                #expect(a.hostPositionOffsets == [expected], "\(label)")
+                #expect(b.hostPositionOffsets == a.hostPositionOffsets, "\(label)")
+                #expect(
+                    b.positionOffsets.asArray(Int32.self) == a.positionOffsets.asArray(Int32.self),
+                    "\(label)")
+                #expect(rowB.absoluteOffset == rowA.absoluteOffset, "\(label)")
+                #expect(rowA.absoluteOffset == Int(expected), "\(label)")
+                #expect(rowB.table == rowA.table, "\(label)")
+                #expect(rowB.tableVersion == rowA.tableVersion, "\(label)")
+                let planA = rowA.selectedGatherPlanForTesting
+                let planB = rowB.selectedGatherPlanForTesting
+                #expect(planA.version == rowA.tableVersion, "\(label)")
+                #expect(planB.version == planA.version, "\(label)")
+                #expect(planB.segmentIDs == planA.segmentIDs, "\(label)")
+                let slot = index ..< index + 1
+                #expect(
+                    Self.bytes(gathered.keys[slot]) == Self.bytes(alone[index].keys), "\(label)")
+                #expect(
+                    Self.bytes(gathered.values[slot]) == Self.bytes(alone[index].values),
+                    "\(label)")
+            }
+            let fenceA = perRow.backend.pool.group(perRow.rows[0].groupKey).writeFence
+            let fenceB = batched.backend.pool.group(batched.rows[0].groupKey).writeFence
+            #expect(fenceB.item(Int32.self) == fenceA.item(Int32.self), "step \(step) fence")
+        }
+        // Both rows crossed a page boundary (a new page: a new table version
+        // and plan); row 0's new page also lies outside its first segments.
+        #expect(perRow.rows[0].tableVersion > firstVersions[0])
+        #expect(perRow.rows[1].tableVersion > firstVersions[1])
+        print(
+            "qwen4 sparse rows bookkeeping: row 0 segments \(firstSegments[0]) -> "
+                + "\(perRow.rows[0].selectedGatherPlanForTesting.segmentIDs?.count ?? 0), "
+                + "row 1 \(firstSegments[1]) -> "
+                + "\(perRow.rows[1].selectedGatherPlanForTesting.segmentIDs?.count ?? 0)")
+    }
+}

@@ -45,7 +45,10 @@ struct ToolCallPolicyTests {
                 _ = processor.processChunk(
                     "<tool_call>{\"name\":\"read\",\"arguments\":\(json)}</tool_call>")
                 processor.processEOS()
-                #expect(processor.toolCalls.first?.function == call.function)
+                // The call as written; JSON calls may also keep their member
+                // order (`DARKBLOOM_TOOL_PARSER_FIXES`), which `==` tells apart.
+                #expect(processor.toolCalls.first?.function.name == call.function.name)
+                #expect(processor.toolCalls.first?.function.arguments == call.function.arguments)
                 #expect(processor.rejectedToolCalls.isEmpty)
             }
         }

@@ -96,7 +96,8 @@ enum Qwen4ExpParallelQSA {
         inputs: [MLXArray], queryTokens: Int, outputPartitions: Int,
         valuePartitions requestedPartitions: Int?,
         compactKV: Bool,
-        outputShape: [Int], dtype: DType, gqa: Int = 12
+        outputShape: [Int], dtype: DType, gqa: Int = 12,
+        pipelinedValues: Bool = false, pipelinedScores: Bool = false
     ) -> MLXArray {
         precondition(
             (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(queryTokens)
@@ -115,13 +116,36 @@ enum Qwen4ExpParallelQSA {
             ("T", dtype), ("BK", 64),
             ("COMPACT_KV", compactKV), ("STRIDED_KV", false),
         ]
-        let bank = scores(
-            inputs, template: common + [("DC", 64), ("OPARTS", 1)],
-            grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
-            threadGroup: (simdWidth, warps, 1),
-            outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
+        // `Qwen4ExpDecodePV.scoresSource`: the same scores, pipelined.
+        let bank =
+            pipelinedScores && compactKV
+            ? Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
+                [inputs[0], inputs[1], inputs[3], inputs[4]],
+                template: [("T", dtype), ("BK", 64), ("DC", 64)],
+                grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
+                threadGroup: (simdWidth, warps, 1),
+                outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
+            : scores(
+                inputs, template: common + [("DC", 64), ("OPARTS", 1)],
+                grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
+                threadGroup: (simdWidth, warps, 1),
+                outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
         // Each partition owns disjoint output columns. Key-tile traversal,
         // softmax and every column's MMA sequence remain unchanged.
+        if pipelinedValues,
+            Qwen4ExpDecodePV.covers(
+                valueTile: valueTile, partitions: partitions, compactKV: compactKV)
+        {
+            // `Qwen4ExpDecodePV`: the same values kernel, software-pipelined.
+            let output = Qwen4ExpDecodePV.valuesKernel(gqa: gqa)(
+                [inputs[0], inputs[2], inputs[3], inputs[4], bank],
+                template: [("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions)],
+                grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
+                threadGroup: (simdWidth, warps, 1),
+                outputShapes: [outputShape], outputDTypes: [dtype])[0]
+            Qwen4ExpParallelQSAInvocation.record(width: queryTokens, partitions: partitions)
+            return output
+        }
         let output = values(
             inputs + [bank], template: common + [("DC", valueTile), ("OPARTS", partitions)],
             grid: (queryTokens * simdWidth, kvHeads * warps, partitions),

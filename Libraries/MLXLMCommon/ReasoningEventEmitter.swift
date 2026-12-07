@@ -1,5 +1,7 @@
 // Copyright © 2025 Apple Inc.
 
+import Foundation
+
 /// Routes a model's decoded generation stream into reasoning (chain-of-thought)
 /// vs response segments by scanning for the model's reasoning delimiters and
 /// any protocol-declared implicit exits.
@@ -89,14 +91,17 @@ public struct ReasoningEventEmitter: Sendable {
         guard !config.startDelimiter.isEmpty else { return false }
         var trimmed = Substring(tail)
         while let last = trimmed.last, last.isWhitespace { trimmed = trimmed.dropLast() }
-        guard let lastStart = trimmed.range(of: config.startDelimiter, options: .backwards) else {
+        let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
+        guard
+            let lastStart = trimmed.range(of: config.startDelimiter, options: literal.union(.backwards))
+        else {
             return false
         }
         let afterStart = trimmed[lastStart.upperBound...]
         return ([config.endDelimiter] + config.implicitEndDelimiters)
             .filter { !$0.isEmpty }
             .allSatisfy {
-                afterStart.range(of: $0) == nil
+                afterStart.range(of: $0, options: literal) == nil
             }
     }
 
@@ -150,7 +155,10 @@ public struct ReasoningEventEmitter: Sendable {
                 // No full marker. Hold back any suffix that could begin one on
                 // the next chunk; emit the rest in the current mode.
                 let tail = heldBackTailLength(working, delimiters: delimiters)
-                let splitIndex = working.index(working.endIndex, offsetBy: -tail)
+                let splitIndex =
+                    ToolParserFixes.isEnabled
+                    ? working.unicodeScalars.index(working.endIndex, offsetBy: -tail)
+                    : working.index(working.endIndex, offsetBy: -tail)
                 appendSegment(
                     String(working[working.startIndex ..< splitIndex]),
                     trimmingTrailing: false, into: &output)
@@ -202,12 +210,19 @@ public struct ReasoningEventEmitter: Sendable {
         }
     }
 
+    /// With `ToolParserFixes` delimiters are found literally (by code unit) and
+    /// partial ones held by Unicode scalar: a `Character` joins a Prepend scalar
+    /// (U+0600…) with a delimiter's `<` and a combining mark, ZWJ or VS16 with
+    /// its `>`, which hid the delimiter and routed the answer as reasoning.
+    /// A match may then start or end inside a `Character`; the text is sliced
+    /// with its bounds.
     private func firstMatch(
         in text: Substring, delimiters: [String]
     ) -> (delimiter: String, range: Range<String.Index>)? {
         var first: (delimiter: String, range: Range<String.Index>)?
+        let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
         for delimiter in delimiters where !delimiter.isEmpty {
-            guard let range = text.range(of: delimiter) else { continue }
+            guard let range = text.range(of: delimiter, options: literal) else { continue }
             if let first, range.lowerBound >= first.range.lowerBound { continue }
             first = (delimiter, range)
         }
@@ -224,6 +239,23 @@ public struct ReasoningEventEmitter: Sendable {
 
     private func heldBackTailLength(_ text: Substring, delimiter: String) -> Int {
         guard !delimiter.isEmpty else { return 0 }
+        if ToolParserFixes.isEnabled {
+            let delimiterScalars = Array(delimiter.unicodeScalars)
+            let scalars = text.unicodeScalars
+            var tail: [Unicode.Scalar] = []
+            var index = scalars.endIndex
+            while tail.count < delimiterScalars.count - 1, index > scalars.startIndex {
+                index = scalars.index(before: index)
+                tail.append(scalars[index])
+            }
+            tail.reverse()
+            var k = tail.count
+            while k >= 1 {
+                if tail.suffix(k).elementsEqual(delimiterScalars.prefix(k)) { return k }
+                k -= 1
+            }
+            return 0
+        }
         let textChars = Array(text)
         let delimiterChars = Array(delimiter)
         var k = min(textChars.count, delimiterChars.count - 1)

@@ -446,14 +446,32 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// a round displaces chained steps, which pipeline graph construction.
     /// Default false.
     var pricesCohortPlainStepsAsChained: Bool { get }
-    /// Opt in, with `pricesCohortPlainStepsAsChained`, to hold a cohort bucket
-    /// at depth zero, exploration included, while its measured depth-one
-    /// round costs at least two chained plain steps
-    /// (`CBv2MTPRawCostEstimator.cohortDraftingCannotPay`), letting one plan
-    /// through every `CBv2MTPRoundDriver.cohortBreakEvenRecheckInterval` held
-    /// plans so the estimate can recover. Tokens are the target's at any
-    /// depth. Default false.
-    var holdsUnprofitableCohortsAtDepthZero: Bool { get }
+    /// A static cohort cap: a plan with at least this many decode rows runs
+    /// at depth zero (plain decode, exploration included), whatever the
+    /// controller offers. Policy only: tokens are the target's at any depth.
+    /// Nil (the default) never caps.
+    var cohortMaximumDraftRows: Int? { get }
+    /// A static depth cap by plan width: a plan of `decodeRows` decode rows
+    /// drafts at most this many tokens per row. The depth controller never
+    /// offers, explores or probes deeper for that width, a fixed depth is
+    /// held to it, and the scheduler's speculation ceiling takes it too
+    /// (`CBv2MTPRoundDriver.maximumDepthByDecodeRows`). Read once, when the
+    /// round driver is built. Policy only: tokens are the target's at any
+    /// depth. Nil (the default) never caps.
+    func cohortMaximumDraftDepth(decodeRows: Int) -> Int?
+    /// Opt in to draft a grammar-verified row (a token constraint outside an
+    /// opted-in free span, under `CBv2MTPConfig.constrainedSpeculation`) only
+    /// while it is the plan's one decode row: a plan of two or more decode
+    /// rows that holds one cannot speculate, as when constrained speculation
+    /// is off and that row is ineligible (the depth controller sees the same
+    /// ineligible plan). Policy only: tokens are the target's at any depth.
+    /// Default false.
+    var constrainedRowsDraftOnlyAlone: Bool { get }
+    /// With `constrainedRowsDraftOnlyAlone`: the most decode rows a plan may
+    /// hold and still let a grammar-verified row draft (1: alone only, 2:
+    /// beside one neighbour too); a larger plan holding one cannot
+    /// speculate. Policy only. Default 1.
+    var constrainedRowsMaximumDraftRows: Int { get }
     func makeRequestState() -> any CBv2MTPRequestState
     /// Bind the admitted request's complete logical bound before the state
     /// allocates request-owned storage. Stateful assistants whose allocator
@@ -540,16 +558,55 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
         committedTargetHidden: MLXArray)
     /// Reject/discard all assistant writes made by the current round.
     func discardRound(requestState: any CBv2MTPRequestState)
+    /// Opt-in, one-request rounds only: after the round's graph has been
+    /// submitted, fold the whole verify window's target rows into the head
+    /// (`targetHidden` `[1, W, H]` pre-mixer rows, `targetTokens` `[1, W]` the
+    /// target's token after each row, `draftTokens` `[1, W - 1]` the round's
+    /// proposals) and build the next round's first proposal at the accepted
+    /// row, selected on the device, so that work runs on the GPU while the
+    /// engine reads the acceptance back and finalizes. `finalizeRound` then
+    /// keeps only the confirmed rows. Returns the arrays to submit (the engine
+    /// submits them after the round's own evaluation, outside its readback),
+    /// or nil when this round is not folded ahead. Drafts only: committed
+    /// tokens stay the target's. Default nil.
+    func prefoldVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
+    /// Called after ordinary-decode history observed a row, when every array
+    /// the state holds comes from finished steps. A drafter may rewrite its
+    /// queued history here (the same rows in the same order) and returns the
+    /// new arrays, which the engine submits without waiting; nothing else
+    /// observes them before they are evaluated. Default: nothing.
+    func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray]
+    /// Whether the engine also calls `historyMaintenanceTargets` for the rows
+    /// an MTP step observed outside a round (seeds and non-drafting decode
+    /// neighbours, and prompt chunks), at that step's finalize: their queued
+    /// rows are views of the step's shared decode buffer, like ordinary-decode
+    /// history's. Default false.
+    var compactsStepObservedHistory: Bool { get }
+    /// Whether a decode row inside an MTP step feeds history only when its KV
+    /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
+    /// ordinary-decode history requires. Default false.
+    var stepHistoryRequiresSpeculativeStorage: Bool { get }
 }
 
 extension CBv2MTPRequestStatefulDrafter {
+    public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        []
+    }
+    public var compactsStepObservedHistory: Bool { false }
+    public var stepHistoryRequiresSpeculativeStorage: Bool { false }
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
     public var pricesCohortPlainStepsAsChained: Bool { false }
-    public var holdsUnprofitableCohortsAtDepthZero: Bool { false }
+    public var cohortMaximumDraftRows: Int? { nil }
+    public func cohortMaximumDraftDepth(decodeRows: Int) -> Int? { nil }
+    public var constrainedRowsDraftOnlyAlone: Bool { false }
+    public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
@@ -557,6 +614,10 @@ extension CBv2MTPRequestStatefulDrafter {
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
+    public func prefoldVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
@@ -1038,6 +1099,12 @@ public struct CBv2MTPMetrics: Sendable {
     /// Stable controller/fallback reasons (warmup, exploration, hysteresis,
     /// unprofitable depth zero, batch gate, token/KV headroom, and so on).
     public var controllerFallbacks: [String: Int] = [:]
+    /// Verify windows folded into the drafter's head behind their
+    /// verification (`CBv2MTPRequestStatefulDrafter.prefoldVerifyWindow`), so
+    /// the next round starts from a proposal already on the GPU: the fast
+    /// path, not a fallback (it counted as the controller reason `prefold`
+    /// before).
+    public var prefoldWindows: Int = 0
     /// Conditional acceptance rate at each draft position: P(position i is
     /// accepted | every earlier draft position was accepted).
     public var conditionalAcceptance: [Double] = []

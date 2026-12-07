@@ -209,6 +209,28 @@ enum Qwen4ExpDecodeProfile {
     static let prefillProfileEnabled =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_PROFILE"] == "1"
 
+    /// Any profile that evaluates inside the forward (synchronized decode,
+    /// prefill or draft stages) can be on in this process.
+    static let evaluatingHooksArmed: Bool =
+        fineEnabled() || prefillProfileEnabled
+        || Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE"] != nil
+
+    /// True while a compiled function's body is traced (`traced`): the
+    /// profile hooks then neither evaluate nor synchronize. MLX forbids eval
+    /// inside a compile transformation, and a traced body runs once, so its
+    /// time is no stage's.
+    @TaskLocal static var tracing = false
+
+    /// Calls a compiled function, marking its trace for the profile hooks
+    /// when they can evaluate; otherwise the plain call (no task-local cost).
+    /// The compiled call sites wrap their function in it only when
+    /// `evaluatingHooksArmed` (decided when the function is built), so
+    /// serving calls the compiled function exactly as before.
+    @inline(__always)
+    static func traced<R>(_ body: () -> R) -> R {
+        evaluatingHooksArmed ? $tracing.withValue(true, operation: body) : body()
+    }
+
     static func beginPrefill(inputs: MLXArray, contextTokens: Int) -> Sample? {
         guard prefillProfileEnabled, inputs.ndim == 2, inputs.dim(0) == 1 else { return nil }
         lock.lock()
@@ -258,7 +280,7 @@ enum Qwen4ExpDecodeProfile {
     /// Build-only mode records the body alone.
     @inline(__always)
     static func stage(_ name: String, _ body: () -> MLXArray) -> MLXArray {
-        guard let sample = current else { return body() }
+        guard let sample = current, !tracing else { return body() }
         let started = now()
         let startedCpu = cpuNow()
         let result = body()
@@ -279,7 +301,9 @@ enum Qwen4ExpDecodeProfile {
     static func substage<Result>(
         _ name: String, _ body: () -> Result, arrays: (Result) -> [MLXArray]
     ) -> Result {
-        guard prefillProfileEnabled, let sample = current, sample.mode == .synchronized else {
+        guard prefillProfileEnabled, !tracing, let sample = current,
+            sample.mode == .synchronized
+        else {
             return body()
         }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -312,7 +336,7 @@ enum Qwen4ExpDecodeProfile {
     static func stageKV(_ name: String, _ body: () -> [(keys: MLXArray, values: MLXArray)])
         -> [(keys: MLXArray, values: MLXArray)]
     {
-        guard let sample = current else { return body() }
+        guard let sample = current, !tracing else { return body() }
         let started = now()
         let startedCpu = cpuNow()
         let result = body()
@@ -329,7 +353,7 @@ enum Qwen4ExpDecodeProfile {
     static func stage3(_ name: String, _ body: () -> (MLXArray, MLXArray, MLXArray))
         -> (MLXArray, MLXArray, MLXArray)
     {
-        guard let sample = current else { return body() }
+        guard let sample = current, !tracing else { return body() }
         let started = now()
         let startedCpu = cpuNow()
         let result = body()

@@ -266,7 +266,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                     return chunk.isEmpty ? [] : [.text(chunk)]
                 }
 
-                let split = chunk.index(chunk.endIndex, offsetBy: -retained)
+                let split = suffixStart(of: chunk, length: retained)
                 buffer = String(chunk[split...])
                 let released = String(chunk[..<split])
                 if let last = released.last { previousSourceCharacter = last }
@@ -280,7 +280,7 @@ struct TextToolCallRecoveryScanner: Sendable {
         scanLoop: while !buffer.isEmpty {
             switch context {
             case .reasoning(let close):
-                if let range = buffer.range(of: close) {
+                if let range = buffer.range(of: close, options: Self.literal) {
                     appendProtectedText(String(buffer[..<range.upperBound]), to: &output)
                     buffer = String(buffer[range.upperBound...])
                     context = .response
@@ -366,7 +366,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                     ? nil
                     : endMarker == ToolCallFrameScanner.endTag
                         ? ToolCallFrameScanner.frameEnd(in: buffer)
-                        : buffer.range(of: endMarker).map(\.upperBound)
+                        : buffer.range(of: endMarker, options: Self.literal).map(\.upperBound)
                 if let frameEnd {
                     let raw = String(buffer[..<frameEnd])
                     buffer = String(buffer[frameEnd...])
@@ -413,7 +413,7 @@ struct TextToolCallRecoveryScanner: Sendable {
                 // into a longer protocol marker split across token chunks.
                 let retained = longestRetainedSuffix(in: buffer)
                 if retained > 0 {
-                    let retainedStart = buffer.index(buffer.endIndex, offsetBy: -retained)
+                    let retainedStart = suffixStart(of: buffer, length: retained)
                     if let match = earliestConstruct(in: buffer),
                         match.range.lowerBound >= retainedStart
                     {
@@ -439,7 +439,11 @@ struct TextToolCallRecoveryScanner: Sendable {
                 switch match.signal.kind {
                 case .reasoning(let close):
                     appendProtectedText(match.signal.text, to: &output)
-                    buffer.removeFirst(match.signal.text.count)
+                    if ToolParserFixes.isEnabled {
+                        buffer = String(buffer[match.range.upperBound...])
+                    } else {
+                        buffer.removeFirst(match.signal.text.count)
+                    }
                     context = .reasoning(close: close)
 
                 case .nativeFrame(let endMarker):
@@ -747,7 +751,7 @@ struct TextToolCallRecoveryScanner: Sendable {
     {
         var earliest: (signal: Signal, range: Range<String.Index>)?
         for signal in signals {
-            guard let range = text.range(of: signal.text) else { continue }
+            guard let range = text.range(of: signal.text, options: Self.literal) else { continue }
             if earliest == nil || range.lowerBound < earliest!.range.lowerBound {
                 earliest = (signal, range)
             }
@@ -808,6 +812,13 @@ struct TextToolCallRecoveryScanner: Sendable {
         return earliest
     }
 
+    /// Signals and closes are found literally (by code unit) with
+    /// `ToolParserFixes`: a `Character` joins a Prepend scalar (U+0600…) with a
+    /// marker's `<` and a combining mark, ZWJ or VS16 with its `>`, which hid a
+    /// frame (its wrapper reached the answer) or its close. Held-back partial
+    /// markers are measured by scalar too (`suffixStart(of:length:)`).
+    private static var literal: String.CompareOptions { ToolParserFixes.isEnabled ? .literal : [] }
+
     private func isToolNameContinuation(_ character: Character) -> Bool {
         character.isLetter || character.isNumber
             || character == "_" || character == "." || character == "-"
@@ -839,9 +850,8 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// Release everything except a suffix that may still complete a signal or
     /// context boundary when the next token arrives.
     private mutating func releaseAllButSuffix(_ retained: Int, _ output: inout [Output]) {
-        let releaseCount = buffer.count - retained
-        guard releaseCount > 0 else { return }
-        let split = buffer.index(buffer.startIndex, offsetBy: releaseCount)
+        let split = suffixStart(of: buffer, length: retained)
+        guard split > buffer.startIndex else { return }
         appendText(String(buffer[..<split]), to: &output)
         buffer = String(buffer[split...])
     }
@@ -849,11 +859,35 @@ struct TextToolCallRecoveryScanner: Sendable {
     private mutating func releaseProtectedAllButSuffix(
         _ retained: Int, _ output: inout [Output]
     ) {
-        let releaseCount = buffer.count - retained
-        guard releaseCount > 0 else { return }
-        let split = buffer.index(buffer.startIndex, offsetBy: releaseCount)
+        let split = suffixStart(of: buffer, length: retained)
+        guard split > buffer.startIndex else { return }
         appendProtectedText(String(buffer[..<split]), to: &output)
         buffer = String(buffer[split...])
+    }
+
+    /// Where a held suffix of `length` starts. With `ToolParserFixes` every
+    /// retention length is a count of Unicode scalars (a mark joined to a
+    /// marker's first scalar is released before it, and the marker's start is
+    /// held); otherwise of `Character`s.
+    private func suffixStart(of text: String, length: Int) -> String.Index {
+        if ToolParserFixes.isEnabled {
+            return text.unicodeScalars.index(
+                text.unicodeScalars.endIndex, offsetBy: -length, limitedBy: text.unicodeScalars.startIndex)
+                ?? text.startIndex
+        }
+        return text.index(text.endIndex, offsetBy: -length, limitedBy: text.startIndex) ?? text.startIndex
+    }
+
+    /// The last (up to) `limit` scalars of `text`, in order.
+    private func trailingScalars(of text: String, limit: Int) -> [Unicode.Scalar] {
+        var tail: [Unicode.Scalar] = []
+        let scalars = text.unicodeScalars
+        var index = scalars.endIndex
+        while tail.count < limit, index > scalars.startIndex {
+            index = scalars.index(before: index)
+            tail.append(scalars[index])
+        }
+        return tail.reversed()
     }
 
     private func longestRetainedSuffix(in text: String) -> Int {
@@ -876,7 +910,9 @@ struct TextToolCallRecoveryScanner: Sendable {
         var start = beginsLine(window, in: text) ? window : nextLineStart(after: window, in: text)
         while let lineStart = start {
             if case .prefix = namedJSONScanner.scan(text[lineStart...]) {
-                return text.distance(from: lineStart, to: text.endIndex)
+                return ToolParserFixes.isEnabled
+                    ? text.unicodeScalars.distance(from: lineStart, to: text.endIndex)
+                    : text.distance(from: lineStart, to: text.endIndex)
             }
             start = nextLineStart(after: lineStart, in: text)
         }
@@ -906,6 +942,15 @@ struct TextToolCallRecoveryScanner: Sendable {
 
     /// Keep only a suffix that might become a signal when the next token arrives.
     private func longestPotentialSignalSuffix(in text: String) -> Int {
+        if ToolParserFixes.isEnabled {
+            let tail = trailingScalars(of: text, limit: maximumPotentialSignalPrefixLength)
+            for length in stride(from: tail.count, through: 1, by: -1) {
+                var suffix = String.UnicodeScalarView()
+                suffix.append(contentsOf: tail.suffix(length))
+                if potentialSignalPrefixes.contains(String(suffix)) { return length }
+            }
+            return 0
+        }
         guard let last = text.last, potentialPrefixEndCharacters.contains(last) else { return 0 }
         let upperBound = min(text.count, maximumPotentialSignalPrefixLength)
         guard upperBound > 0 else { return 0 }
@@ -918,6 +963,15 @@ struct TextToolCallRecoveryScanner: Sendable {
     }
 
     private func longestSuffix(in text: String, matchingPrefixOf marker: String) -> Int {
+        if ToolParserFixes.isEnabled {
+            let markerScalars = Array(marker.unicodeScalars)
+            let tail = trailingScalars(of: text, limit: markerScalars.count - 1)
+            for length in stride(from: tail.count, through: 1, by: -1)
+            where tail.suffix(length).elementsEqual(markerScalars.prefix(length)) {
+                return length
+            }
+            return 0
+        }
         let upperBound = min(text.count, marker.count - 1)
         guard upperBound > 0 else { return 0 }
         for length in stride(from: upperBound, through: 1, by: -1) {
@@ -927,6 +981,14 @@ struct TextToolCallRecoveryScanner: Sendable {
     }
 
     private func trailingRunLength(in text: String, character: Character) -> Int {
+        if ToolParserFixes.isEnabled, let scalar = character.unicodeScalars.first {
+            var count = 0
+            for trailing in text.unicodeScalars.reversed() {
+                guard trailing == scalar else { break }
+                count += 1
+            }
+            return count
+        }
         var count = 0
         var index = text.endIndex
         while index > text.startIndex {
@@ -1020,7 +1082,7 @@ struct TextToolCallRecoveryScanner: Sendable {
     /// character at a line start.
     private func closingFenceRetention(in text: String, character: Character) -> Int {
         let lineStart: String.Index
-        if let newline = text.range(of: "\n", options: .backwards) {
+        if let newline = text.range(of: "\n", options: Self.literal.union(.backwards)) {
             lineStart = newline.upperBound
         } else {
             guard isLineStart(text.startIndex, in: text) else { return 0 }
@@ -1037,7 +1099,9 @@ struct TextToolCallRecoveryScanner: Sendable {
             index = text.index(after: index)
         }
         guard index == text.endIndex else { return 0 }
-        return text.distance(from: lineStart, to: text.endIndex)
+        return ToolParserFixes.isEnabled
+            ? text.unicodeScalars.distance(from: lineStart, to: text.endIndex)
+            : text.distance(from: lineStart, to: text.endIndex)
     }
 
     /// The end of the backtick run that closes an inline code span. CommonMark
@@ -1339,7 +1403,7 @@ struct TextToolCallRecoveryScanner: Sendable {
             let nameEnd = text[openEnd...].firstIndex(of: ">")
         else { return nil }
         let name = text[openEnd ..< nameEnd]
-        return name.isEmpty || name.contains(where: \.isWhitespace) ? nil : String(name)
+        return QwenXMLPayloadScanner.acceptsFunctionName(name) ? String(name) : nil
     }
 
     private func parseMistralStyle(_ raw: String, expectedName: String? = nil) -> ToolCall? {

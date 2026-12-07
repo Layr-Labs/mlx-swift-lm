@@ -43,6 +43,23 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     /// a request alone took), else the plain chunk, and disarms the solo
     /// stripe so a lone request is cut on the same grid. Default false.
     public var prefillPartitionIgnoresCompany = false
+    /// The sampler's argmaxes (sampled draws, greedy rows beside sampled ones,
+    /// MTP verify windows) and the decode step's non-finite flags run through
+    /// `CBv2ParallelArgMax` (MLX's `ArgMax` comparator and the same flag, on
+    /// many threadgroups a row) instead of MLX's one-threadgroup reductions.
+    /// The same tokens and flags. Default false: every model keeps MLX's ops
+    /// unless it opts in.
+    public var parallelArgMaxSampling = false
+    /// The vocabulary of a model whose sampled rows, when every sampled row of
+    /// a batch takes the top-k-first path (`DARKBLOOM_CBV2_TOPK_FIRST`), draw
+    /// from that path's candidates (`CBv2TopKFirstDraw`: the kept tokens with
+    /// their masked-row probabilities and uniforms in one launch a row, MLX's
+    /// own log1p / negative / maximum / divide on those few, MLX's argmax
+    /// comparator) instead of the token-order masked row, its softmax, the
+    /// full-vocabulary noise and the argmax; the step draw and MTP verification
+    /// together. The engine runs the draw's self-check at this vocabulary at
+    /// load. The same tokens. Default 0: off.
+    public var topKFirstDrawVocabulary = 0
     /// Causal media embeddings substituted at scalar positions are the only
     /// out-of-band input, so a media request bound to an identity of its
     /// evaluated embeddings and spans may capture and restore recurrent

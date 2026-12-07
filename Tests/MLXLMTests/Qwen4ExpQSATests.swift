@@ -213,12 +213,106 @@ final class Qwen4ExpQSATests: XCTestCase {
             Qwen4ExpInexactOptIn.honoredInThisBuild)
     }
 
+    /// The staged score kernel (the pooled-key tile once for the four heads,
+    /// query tiles 64 dimensions deep) writes the canonical kernel's bits:
+    /// whole and ragged query and block tiles, masked columns included.
+    func testStagedIndexerScoresKeepTheBits() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        XCTAssertTrue(Qwen4ExpNativeIndexer.stagedScoresEnabled(environment: [:]))
+        XCTAssertFalse(
+            Qwen4ExpNativeIndexer.stagedScoresEnabled(environment: [
+                Qwen4ExpNativeIndexer.stagedScoreEnvFlag: "0"
+            ]))
+        // Prompt tiles, then decode and verification widths (1 to 8 rows):
+        // every row sees all blocks, or the last ones are masked.
+        let cases = [
+            (2048, 1024, 2048), (100, 1003, 3900), (300, 8193, 30000),
+            (1, 1100, 4399), (2, 1101, 4402), (5, 1103, 4410), (8, 2050, 8195),
+        ]
+        for (rows, blocks, offset) in cases {
+            let queries =
+                (MLXRandom.normal(
+                    [1, rows, 4, 128], key: MLXRandom.key(UInt64(81 + rows))) * 0.3)
+                .asType(.bfloat16)
+            let pooled =
+                (MLXRandom.normal(
+                    [1, blocks, 128], key: MLXRandom.key(UInt64(82 + blocks))) * 0.3)
+                .asType(.bfloat16)
+            eval(queries, pooled)
+            let staged = try XCTUnwrap(
+                Qwen4ExpNativeIndexer.scores(
+                    queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            let canonical = try Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpNativeIndexer.stagedScoreEnvFlag: "0"
+            ]) {
+                try XCTUnwrap(
+                    Qwen4ExpNativeIndexer.scores(
+                        queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            }
+            eval(staged, canonical)
+            XCTAssertEqual(staged.shape, canonical.shape)
+            XCTAssertEqual(
+                Qwen4ExpKernelSupport.bitPatterns(staged),
+                Qwen4ExpKernelSupport.bitPatterns(canonical), "M=\(rows) N=\(blocks)")
+        }
+    }
+
+    /// The compact top-512 kernel (two 12-bit passes and one 8-bit pass,
+    /// the threshold bucket kept in threadgroup memory) writes the canonical
+    /// kernel's indices in the canonical order: random rows, rows with masked
+    /// columns, ties at the threshold, a whole row of one value (the bucket
+    /// overflows threadgroup memory) and rows just wider than 512.
+    func testCompactTopKKeepsTheIndices() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        XCTAssertTrue(Qwen4ExpNativeIndexer.compactTopKEnabled(environment: [:]))
+        let sentinel = -Float.greatestFiniteMagnitude
+        var cases: [(String, MLXArray)] = []
+        for columns in [513, 2048, 65537] {
+            cases.append(
+                (
+                    "random \(columns)",
+                    MLXRandom.normal([1, 24, columns], key: MLXRandom.key(UInt64(91 + columns)))
+                ))
+        }
+        let masked = MLXRandom.normal([1, 16, 4096], key: MLXRandom.key(93))
+        let visible = (Qwen4ExpGatheredQSA.int32Range(16) * 300 + 100).reshaped([1, 16, 1])
+        cases.append(
+            (
+                "masked",
+                MLX.where(
+                    Qwen4ExpGatheredQSA.int32Range(4096).reshaped([1, 1, 4096]) .>= visible,
+                    MLXArray(sentinel), masked)
+            ))
+        cases.append(
+            (
+                "ties",
+                floor(MLXRandom.normal([1, 16, 8192], key: MLXRandom.key(94)) * 4) / 4
+            ))
+        cases.append(("constant", MLXArray.ones([1, 4, 8192], dtype: .float32)))
+        for (label, scores) in cases {
+            let scores = scores.asType(.float32)
+            eval(scores)
+            let compact = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores))
+            let canonical = try Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
+            ]) { try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores)) }
+            eval(compact, canonical)
+            XCTAssertEqual(
+                compact.asArray(UInt32.self), canonical.asArray(UInt32.self), label)
+        }
+    }
+
     /// The opt-in tensor-unit indexer scores (prefill query tiles): off by
     /// default; within fp32 rounding of the JIT kernel, with the same masked
     /// blocks, and the same top-512 selection on a random problem.
     func testNaxIndexerScoresAreWithinRoundingOfTheJITKernel() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        try XCTSkipUnless(
+            Qwen4ExpHCPrefillNax.available && Qwen4ExpInexactOptIn.honoredInThisBuild,
+            "needs Neural Accelerators and a build that honours the inexact opt-ins")
         XCTAssertFalse(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
         let queries = (MLXRandom.normal([1, 100, 4, 128], key: MLXRandom.key(71)) * 0.3)
             .asType(.bfloat16)
@@ -743,6 +837,199 @@ final class Qwen4ExpQSATests: XCTestCase {
             Qwen4ExpPooledIndex.isEnabled(environment: [
                 Qwen4ExpPooledIndex.envFlag: "on"
             ]))
+    }
+
+    /// `qwen4_moe` decode and verification windows extend the pooled bank by
+    /// default; the other Qwen4 families keep the full path unless the opt-in
+    /// is on; `=0` turns it off for all.
+    func testPooledIndexDecodeDefaultIsQwen4MoE() {
+        let flag = Qwen4ExpPooledIndex.envFlag
+        for type in ["qwen4_moe", "qwen4_moe_text"] {
+            XCTAssertTrue(Qwen4ExpPooledIndex.decodeEnabled(modelType: type, environment: [:]))
+            XCTAssertFalse(
+                Qwen4ExpPooledIndex.decodeEnabled(modelType: type, environment: [flag: "0"]))
+            XCTAssertFalse(
+                Qwen4ExpPooledIndex.decodeEnabled(modelType: type, environment: [flag: "off"]))
+        }
+        for type in ["qwen4_exp", "qwen4_exp_text", nil] as [String?] {
+            XCTAssertFalse(Qwen4ExpPooledIndex.decodeEnabled(modelType: type, environment: [:]))
+            XCTAssertTrue(
+                Qwen4ExpPooledIndex.decodeEnabled(modelType: type, environment: [flag: "1"]))
+        }
+    }
+
+    /// The incremental bank through a decode lifecycle at the A3B indexer
+    /// width (128, bfloat16) with a layer norm and a position-dependent
+    /// rotation: a prompt chunk, decode steps that complete blocks one at a
+    /// time, a verification window whose rejected columns are rolled back and
+    /// replaced, a logical-frontier snapshot restored onto a cleared row, and
+    /// a clear that rebuilds from nothing. At every step the logical bank is
+    /// the bits of a full re-pool of the same raw keys.
+    func testPooledIndexDecodeLifecycleKeepsTheFullRepoolBits() throws {
+        let ratio = 4
+        let width = 128
+        let total = 96
+        let raw = (MLXRandom.normal([1, total, width], key: MLXRandom.key(8_801)) * 0.7)
+            .asType(.bfloat16)
+        let replacement = (MLXRandom.normal([1, 8, width], key: MLXRandom.key(8_802)) * 0.7)
+            .asType(.bfloat16)
+        let positions = MLXArray((0 ..< Int32(total)).map { $0 + 7 }).reshaped([1, total])
+        let weight = (MLXRandom.uniform(low: 0.5, high: 1.5, [width], key: MLXRandom.key(8_803)))
+            .asType(.bfloat16)
+        let bias = (MLXRandom.normal([width], key: MLXRandom.key(8_804)) * 0.1).asType(.bfloat16)
+        eval(raw, replacement, positions, weight, bias)
+        let norm: (MLXArray) -> MLXArray = {
+            MLXFast.layerNorm($0, weight: weight, bias: bias, eps: 1e-6)
+        }
+        let rope: (MLXArray, MLXArray) -> MLXArray = { states, pos in
+            let angle = pos.asType(.float32).reshaped([1, 1, -1, 1])
+                * MLXArray((0 ..< width).map { Float($0 + 1) * 1e-3 }).reshaped([1, 1, 1, width])
+            return (states.asType(.float32) * cos(angle)).asType(states.dtype)
+        }
+        let cache = CBv2LayerCache(
+            layerIndex: 0,
+            kind: CBv2LayerKind(attention: .full, headDim: width, kvHeads: 1, queryHeads: 1))
+        var keys = raw
+        func write(_ rows: MLXArray, at offset: Int) {
+            cache.qwen4IndexKeys = Qwen4ExpIndexCapacity.appendTokens(
+                buffer: cache.qwen4IndexKeys, offset: offset, rows: rows)
+            cache.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.appendPositions(
+                buffer: cache.qwen4IndexPositionIds, offset: offset,
+                rows: positions[0..., offset ..< offset + rows.dim(1)])
+            cache.qwen4IndexTokenCount = offset + rows.dim(1)
+        }
+        func step(_ tokens: Int, promptRows: Int = 0, _ label: String) {
+            let bank = Qwen4ExpPooledIndex.reuseOrCompute(
+                cache: cache, compressRatio: ratio, logicalTokens: tokens,
+                indexKeyNorm: norm, applyIndexRope: rope, promptRows: promptRows,
+                incrementalDecode: true)
+            let full = Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
+                indexKeys: keys[0..., 0 ..< tokens, 0...],
+                indexPositionIds: positions[0..., 0 ..< tokens],
+                compressRatio: ratio, indexKeyNorm: norm, applyIndexRope: rope)
+            eval(bank, full)
+            XCTAssertEqual(cache.qwen4PooledIndexBlocks, tokens / ratio, label)
+            XCTAssertEqual(
+                Qwen4ExpKernelSupport.bitPatterns(bank), Qwen4ExpKernelSupport.bitPatterns(full),
+                label)
+        }
+
+        // A prompt chunk ending mid-block, then decode steps (blocks complete
+        // at 44, 48 and 52).
+        write(raw[0..., 0 ..< 42, 0...], at: 0)
+        step(42, promptRows: 42, "prompt")
+        for t in 43 ... 53 {
+            write(raw[0..., t - 1 ..< t, 0...], at: t - 1)
+            step(t, "decode \(t)")
+        }
+        // A five-column verification window (completes block 13 and 14), of
+        // which two columns are accepted: roll back to 55 and write the
+        // replacement columns; the next window reaches 60.
+        write(raw[0..., 53 ..< 58, 0...], at: 53)
+        step(58, "verify window")
+        Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+            cache: cache, committedTokens: 55, compressRatio: ratio)
+        XCTAssertEqual(cache.qwen4PooledIndexBlocks, 13)
+        keys = concatenated(
+            [raw[0..., 0 ..< 55, 0...], replacement[0..., 0 ..< 5, 0...], raw[0..., 60...]],
+            axis: 1)
+        write(replacement[0..., 0 ..< 5, 0...], at: 55)
+        step(60, "after rollback")
+        // The prefix cache keeps the logical frontier (`snapshotQwen4Indexer`)
+        // and restores it onto a cleared row (`restoreQwen4Indexer`).
+        let snapshotKeys = Qwen4ExpIndexCapacity.logicalTokens(cache.qwen4IndexKeys, length: 60)!
+        let snapshotPositions = positions[0..., 0 ..< 60]
+        let snapshotBank = Qwen4ExpPooledIndex.logicalKeys(
+            cache.qwen4PooledIndexKeys, blocks: cache.qwen4PooledIndexBlocks)!
+        let snapshotBlocks = cache.qwen4PooledIndexBlocks
+        cache.clearQwen4IndexerState()
+        XCTAssertNil(cache.qwen4PooledIndexKeys)
+        cache.qwen4IndexKeys = snapshotKeys
+        cache.qwen4IndexPositionIds = snapshotPositions
+        cache.qwen4IndexTokenCount = 60
+        cache.qwen4PooledIndexKeys = snapshotBank
+        cache.qwen4PooledIndexBlocks = snapshotBlocks
+        for t in 61 ... 66 {
+            write(keys[0..., t - 1 ..< t, 0...], at: t - 1)
+            step(t, "restored decode \(t)")
+        }
+        // A cleared row (slot reuse) rebuilds from the raw keys alone.
+        let rawKeys = Qwen4ExpIndexCapacity.logicalTokens(cache.qwen4IndexKeys, length: 66)!
+        cache.clearQwen4IndexerState()
+        cache.qwen4IndexKeys = nil
+        write(rawKeys, at: 0)
+        step(66, "rebuilt")
+        write(keys[0..., 66 ..< 68, 0...], at: 66)
+        step(68, "rebuilt decode")
+    }
+
+    /// Block selections keep the caller's budget when it is not the native
+    /// top-k kernel's 512 blocks (a 16-token budget at ratio 4 is 4 blocks):
+    /// prompt tiles, decode steps and verification windows past the budget
+    /// take the generic top-k, with the budget's width and the bits of the
+    /// run with the native kernel off, instead of the kernel's 512 columns.
+    func testSelectionsKeepASmallBlockBudget() {
+        let (keyTokens, ratio, budget, width) = (2400, 4, 16, 128)
+        let blocks = keyTokens / ratio
+        let keys = MLXRandom.split(key: MLXRandom.key(7_301), into: 8)
+        let pooled = (MLXRandom.normal([1, blocks, width], key: keys[0]) * 0.3)
+            .asType(.bfloat16)
+        let decodeQueries = (MLXRandom.normal([1, 1, 4, width], key: keys[1]) * 0.3)
+            .asType(.bfloat16)
+        let verifyQueries = (MLXRandom.normal([1, 3, 4, width], key: keys[2]) * 0.3)
+            .asType(.bfloat16)
+        eval(pooled, decodeQueries, verifyQueries)
+        func select() -> (decode: MLXArray, verify: MLXArray) {
+            let decode = Qwen4ExpGatheredQSA.decodeSelectedBlocks(
+                indexQueries: decodeQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                indexerHeadDim: width, maxBlocks: blocks, blockBudget: budget / ratio)
+            let verify = Qwen4ExpGatheredQSA.verifySelectedBlocks(
+                indexQueries: verifyQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                indexerHeadDim: width, maxBlocks: blocks, blockBudget: budget / ratio,
+                ratio: ratio)
+            eval(decode, verify)
+            return (decode, verify)
+        }
+        let native = select()
+        let generic = Qwen4ExpKernelSupport.withEnvironment([
+            Qwen4ExpNativeIndexer.topKEnvFlag: "0"
+        ]) { select() }
+        XCTAssertEqual(native.decode.shape, [1, 1, budget / ratio])
+        XCTAssertEqual(native.verify.shape, [1, 3, budget / ratio])
+        XCTAssertEqual(
+            native.decode.asArray(Int32.self), generic.decode.asArray(Int32.self), "decode")
+        XCTAssertEqual(
+            native.verify.asArray(Int32.self), generic.verify.asArray(Int32.self), "verify")
+
+        // A prompt tile of 24 rows over 600 blocks (the prefill path).
+        let qL = 24
+        let queries = (MLXRandom.normal([1, 2, qL, 64], key: keys[3]) * 0.3).asType(.bfloat16)
+        let kv = (MLXRandom.normal([1, 1, keyTokens, 64], key: keys[4]) * 0.3).asType(.bfloat16)
+        let values = (MLXRandom.normal([1, 1, keyTokens, 64], key: keys[5]) * 0.3)
+            .asType(.bfloat16)
+        let indexQueries = (MLXRandom.normal([1, qL, 4, width], key: keys[6]) * 0.3)
+            .asType(.bfloat16)
+        let indexKeys = (MLXRandom.normal([1, keyTokens, width], key: keys[7]) * 0.3)
+            .asType(.bfloat16)
+        let positions = MLXArray((0 ..< Int32(keyTokens)).map { $0 }).reshaped([1, keyTokens])
+        eval(queries, kv, values, indexQueries, indexKeys, positions)
+        func prefill() -> MLXArray {
+            let output = Qwen4ExpGatheredQSA.attend(
+                queries: queries, keys: kv, values: values, indexQueries: indexQueries,
+                indexKeys: indexKeys, indexPositionIds: positions, queryHeads: 2, kvHeads: 1,
+                headDim: 64, indexerHeadDim: width, compressRatio: ratio, tokenBudget: budget,
+                indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
+                pooledIndexKeys: nil)
+            eval(output)
+            return output
+        }
+        let tile = prefill()
+        let genericTile = Qwen4ExpKernelSupport.withEnvironment([
+            Qwen4ExpNativeIndexer.topKEnvFlag: "0"
+        ]) { prefill() }
+        XCTAssertEqual(
+            Qwen4ExpKernelSupport.bitPatterns(tile), Qwen4ExpKernelSupport.bitPatterns(genericTile),
+            "prompt tile")
     }
 
     func testPooledIndexSuffixMatchesFullSlice() {

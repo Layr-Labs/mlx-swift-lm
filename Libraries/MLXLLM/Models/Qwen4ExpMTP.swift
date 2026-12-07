@@ -97,7 +97,8 @@ final class Qwen4ExpMTPModule: Module {
         self.hcCount = args.hcCount
         let hcHidden = args.hcCount * args.hiddenSize
         _preFcNormEmbedding.wrappedValue = Qwen4ExpRMSNorm(
-            dimensions: args.hiddenSize, eps: args.rmsNormEps)
+            dimensions: args.hiddenSize, eps: args.rmsNormEps,
+            simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _preFcNormHidden.wrappedValue = Qwen4ExpRMSNorm(
             dimensions: hcHidden, eps: args.rmsNormEps)
         _fcEmbedding.wrappedValue = Linear(args.hiddenSize, args.hiddenSize, bias: false)
@@ -171,6 +172,35 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
     private let draftHeadStorage = DraftHeadStorage()
     private let draftHeadLock = NSLock()
+    /// Tests: this assistant's prefold choice (nil: `resolvedPrefold`).
+    final class PrefoldStorage: @unchecked Sendable { var forTesting: Bool? }
+    let prefoldStorage = PrefoldStorage()
+    /// Tests: this assistant's step-history choices (nil: the resolved
+    /// switches, `resolvedStepCompact` / `resolvedStepHistoryStorage`).
+    final class StepHistoryStorage: @unchecked Sendable {
+        var compactForTesting: Bool?
+        var storageForTesting: Bool?
+    }
+    let stepHistoryStorage = StepHistoryStorage()
+    /// Witness only: this assistant's history-maintenance calls.
+    final class HistoryMaintenanceWitness: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private var compactions = 0
+        private var maxTrailingViews = 0
+        func record(trailingViews: Int, compacted: Bool) {
+            lock.withLock {
+                calls += 1
+                if compacted { compactions += 1 }
+                maxTrailingViews = max(maxTrailingViews, trailingViews)
+            }
+        }
+        /// Calls, compactions, and the most trailing views a call found.
+        var snapshot: (calls: Int, compactions: Int, maxTrailingViews: Int) {
+            lock.withLock { (calls, compactions, maxTrailingViews) }
+        }
+    }
+    let historyMaintenanceWitness = HistoryMaintenanceWitness()
     private let installedVerificationMode: CBv2MTPVerificationMode
     private let primeChunkTokens: Int
     /// Newest trusted pairs a cold head replays (0 = whole history).
@@ -252,7 +282,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 promptLength: 0,
                 maxLength: target.configuration.maxPositionEmbeddings,
                 kvHeads: target.configuration.kvHeads,
-                headDim: target.configuration.headDim)
+                headDim: target.configuration.headDim,
+                growthStep: compactsHistory ? Self.cacheAllocationStep : nil)
             return CBv2LayerCache(layerIndex: index, kind: kind, rows: [row])
         }
     }
@@ -679,6 +710,35 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 }
 
 extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
+    /// A verify window's target rows folded into the head behind the
+    /// verification (`prefoldVerifyWindow`).
+    final class Prefold {
+        /// Head rows before the fold: the round's valid history.
+        let baseOffset: Int
+        /// Window columns folded (the seed and every draft).
+        let width: Int
+        /// The next round's first proposal and head residual at the accepted
+        /// row, selected on the device.
+        let draft: MLXArray
+        let residual: MLXArray
+        /// Set by `finalizeRound`: rows kept (the committed drafts' and the
+        /// carry's), and the committed pairs the ordinary state would queue.
+        var keptRows: Int?
+        var committedTokens: MLXArray?
+        var committedHidden: MLXArray?
+
+        init(baseOffset: Int, width: Int, draft: MLXArray, residual: MLXArray) {
+            self.baseOffset = baseOffset
+            self.width = width
+            self.draft = draft
+            self.residual = residual
+        }
+
+        var arrays: [MLXArray] {
+            [draft, residual] + [committedTokens, committedHidden].compactMap { $0 }
+        }
+    }
+
     final class RequestState: CBv2MTPRequestState {
         let owner: ObjectIdentifier
         var caches: [any KVCache]
@@ -709,6 +769,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var roundCopy: [Int] = []
         /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
         var roundLogTokens: [MLXArray] = []
+        /// The verify window folded into the head behind its verification
+        /// (`prefoldVerifyWindow`), until the next round consumes it or any
+        /// other use of the state reverts it (`revertPrefold`).
+        var prefold: Prefold?
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -726,8 +790,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         var committedInputCount: Int {
+            // A finalized prefold also holds the next carry's row, which the
+            // ordinary state keeps out of the head until the next round.
+            let prefoldCarry = !roundInFlight && prefold?.keptRows != nil ? 1 : 0
             let committedCache =
-                roundInFlight ? roundValidHistoryOffset : cacheOffset
+                roundInFlight ? roundValidHistoryOffset : cacheOffset - prefoldCarry
             let inFlightColdBase = roundInFlight ? roundSkippedColdInputCount : 0
             let (base, baseOverflow) = logicalInputBase.addingReportingOverflow(
                 inFlightColdBase)
@@ -780,6 +847,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 + backlogHidden + backlogTokens
                 + [targetHiddenFrontier].compactMap { $0 }
                 + roundTrustedHidden + roundTrustedTokens + roundRoots
+                + (prefold?.arrays ?? [])
             return arrays.reduce(0) { total, array in
                 let (next, overflow) = total.addingReportingOverflow(array.nbytes)
                 return overflow ? Int.max : next
@@ -810,6 +878,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         func clearAll() {
+            prefold = nil
             caches.removeAll(keepingCapacity: false)
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
@@ -913,14 +982,98 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         supportsDepthZeroChaining && Self.chainedBaseline
     }
     static let chainedBaseline = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE")
-    /// A cohort bucket whose measured depth-one round costs at least two
-    /// chained plain steps stays at depth zero (no acceptance can pay for it),
-    /// rechecked periodically. `DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN=0` keeps
-    /// drafting and exploring there.
-    public var holdsUnprofitableCohortsAtDepthZero: Bool {
-        pricesCohortPlainStepsAsChained && Self.cohortBreakEven
+    /// Exact multirow cohorts of `cohortMaximumRows` or more decode rows run
+    /// plain (depth zero): measured on sd2, a cohort round at c5/c8 costs
+    /// about two plain steps, so drafting there runs slower than plain at any
+    /// acceptance. `qwen4_moe` caps at four rows: its c4 rounds lose to the
+    /// plain steps they displace at 69-77 % acceptance, while two and three
+    /// rows gain or break even. Policy only (tokens are the target's at any
+    /// depth). `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS=N` sets the cap for every
+    /// Qwen4 target (`5` restores the earlier A3B cap); `0` removes it
+    /// (cohorts draft at every size). Read once.
+    public var cohortMaximumDraftRows: Int? {
+        Self.cohortMaximumRows(
+            modelType: target.configuration.modelType,
+            environment: Self.cohortMaximumRowsEnvironment)
     }
-    static let cohortBreakEven = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN")
+    static let defaultCohortMaximumRows = 5
+    static let moeDefaultCohortMaximumRows = 4
+    static let cohortMaximumRowsKey = "DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS"
+    static let cohortMaximumRowsEnvironment: [String: String] =
+        ProcessInfo.processInfo.environment[cohortMaximumRowsKey].map { [cohortMaximumRowsKey: $0] }
+        ?? [:]
+    static func cohortMaximumRows(modelType: String = "", environment: [String: String]) -> Int? {
+        guard
+            let raw = environment[cohortMaximumRowsKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw)
+        else {
+            return isMoETarget(modelType: modelType)
+                ? moeDefaultCohortMaximumRows : defaultCohortMaximumRows
+        }
+        return value > 0 ? value : nil
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH=D` (off by default): exact
+    /// multirow plans of `cohortDepthMinimumRows` or more decode rows draft
+    /// at most D tokens per row, and the depth controller never offers,
+    /// explores or probes deeper for them. Measured on sd2 (A3B, every row
+    /// equal to plain): a c3/c4 depth-2 round or a c5+ depth-1 round runs
+    /// past the eight-row verify kernels and costs more than the plain steps
+    /// it displaces, while a c4 depth-1 round fits them. Policy only (tokens
+    /// are the target's at any depth). Unset, `0`, negative or not a number:
+    /// no cap. Applies to every Qwen4 target when set. Read once.
+    public func cohortMaximumDraftDepth(decodeRows: Int) -> Int? {
+        Self.cohortMaximumDepth(
+            decodeRows: decodeRows, environment: Self.cohortMaximumDepthEnvironment)
+    }
+    static let cohortDepthMinimumRows = 3
+    static let cohortMaximumDepthKey = "DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH"
+    static let cohortMaximumDepthEnvironment: [String: String] =
+        ProcessInfo.processInfo.environment[cohortMaximumDepthKey].map {
+            [cohortMaximumDepthKey: $0]
+        } ?? [:]
+    static func cohortMaximumDepth(decodeRows: Int, environment: [String: String]) -> Int? {
+        guard decodeRows >= cohortDepthMinimumRows,
+            let raw = environment[cohortMaximumDepthKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), value > 0
+        else { return nil }
+        return value
+    }
+
+    /// `qwen4_moe`: a grammar-verified row (held tool-call frame, constrained
+    /// answer) drafts only in a plan of at most `constrainedRowsMaximumDraftRows`
+    /// decode rows (alone, or beside one neighbour); a larger cohort holding
+    /// one runs plain, as with grammar-aware MTP off. Measured on sd2, a c3/c4
+    /// cohort drafting with such a row cost its neighbours 3-10 % of their
+    /// decode speed, while the row alone ran 22-24 % faster. Policy only
+    /// (tokens are the target's at any depth).
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE=0` lets such rows draft in cohorts
+    /// of any size; Flash-Next never takes the rule. Read once.
+    public var constrainedRowsDraftOnlyAlone: Bool {
+        Self.grammarAloneApplies(
+            modelType: target.configuration.modelType, enabled: Self.grammarAlone)
+    }
+    static let grammarAlone = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE")
+    static func grammarAloneApplies(modelType: String, enabled: Bool) -> Bool {
+        enabled && isMoETarget(modelType: modelType)
+    }
+
+    /// `qwen4_moe`, with the alone rule: a grammar-verified row also drafts
+    /// beside exactly one decoding neighbour; three or more rows still run
+    /// plain. Measured on sd2 (warm), drafting at c2 beside a forced
+    /// tool-call frame, a constrained JSON answer or an auto call left the
+    /// neighbour as fast or faster and the cohort 2-13 % faster.
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR=0` restores alone only. Read once.
+    public var constrainedRowsMaximumDraftRows: Int {
+        Self.grammarPairApplies(
+            modelType: target.configuration.modelType, enabled: Self.grammarPair) ? 2 : 1
+    }
+    static let grammarPair = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR")
+    static func grammarPairApplies(modelType: String, enabled: Bool) -> Bool {
+        enabled && isMoETarget(modelType: modelType)
+    }
 
     static func enabledUnlessOff(
         _ key: String,
@@ -956,17 +1109,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         Self.forceDoubleForward ? nil : Self.shortlistSize
     }
 
-    /// `DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS=1`: submit every chained draft
-    /// step's graph as soon as it is built (`submitsEveryDraftStepEarly`),
-    /// not only the first, so the GPU runs step k while the host builds step
-    /// k + 1 and the target window. The graphs are the same; outputs and
-    /// drafts are unchanged. Unset/`0`: only the first step (the old timing).
-    /// Read once.
-    static let earlyDrafts: Bool =
+    /// `DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS`: submit every chained draft step's
+    /// graph as soon as it is built (`submitsEveryDraftStepEarly`), not only
+    /// the first, so the GPU runs step k while the host builds step k + 1 and
+    /// the target window. The graphs are the same; outputs and drafts are
+    /// unchanged. With the prefold (`DARKBLOOM_QWEN4_MTP_PREFOLD`) a round's
+    /// first draft step is already on the GPU behind the previous
+    /// verification, so the chained step was the round's first new GPU work,
+    /// and it waited for the target window's first commit (~0.3 ms of host
+    /// build) while the GPU idled once the fold finished (~0.25 ms a round on
+    /// sd2). Unset: on for `qwen4_moe` targets, off for Flash-Next; `1` on,
+    /// `0` only the first step (the old timing), for any target. Read once.
+    static let earlyDraftsOverride: Bool? =
         parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS"])
-        ?? false
 
-    public var submitsEveryDraftStepEarly: Bool { Self.earlyDrafts }
+    static func resolvedEarlyDrafts(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public var submitsEveryDraftStepEarly: Bool {
+        Self.resolvedEarlyDrafts(
+            modelType: target.configuration.modelType, override: Self.earlyDraftsOverride)
+    }
 
     /// `DARKBLOOM_QWEN4_MTP_COST_REFRESH`: whether the depth policy keeps
     /// its measured round costs fresh (`refreshesColdCostEstimates`). Without
@@ -1024,11 +1188,489 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             modelType: target.configuration.modelType, thirdDraftBump: Self.thirdDraftBumpOverride)
     }
     public var requestStateBytesPerToken: Int {
-        Self.stateBytesPerToken(
+        if let specs = requestStateAllocationSpecs {
+            return Self.declaredBytesPerToken(specs)
+        }
+        return Self.stateBytesPerToken(
             configuration: target.configuration,
             layerCount: mtp.layers.count,
             cacheElementBytes: mtp.hyperConnectionMixer.hcNorm.weight.dtype.size,
             hiddenElementBytes: mtp.hyperConnectionMixer.hcNorm.weight.dtype.size)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_STATE_SPECS`: the request state declares its
+    /// buffer families (`requestStateAllocationSpecs`, built by
+    /// `stateAllocationSpecs`), so admission prices each at its own growth
+    /// and live copies. Undeclared, admission prices
+    /// `requestStateBytesPerToken` as that many one-byte allocations, each
+    /// at the allocator's worst ratio (×4 under 16 KiB pages). Unset: on for
+    /// `qwen4_moe` targets, off for Flash-Next; `0/off` or `1/on` sets it for
+    /// every Qwen4 target. Admission only: tokens and allocations are
+    /// unchanged. Read once.
+    static let stateSpecsOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_STATE_SPECS"])
+
+    static func resolvedStateSpecs(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    /// Declared only where `stateAllocationSpecs` bounds the state: the
+    /// chained drafter with a chunked cold-head replay (an unchunked replay
+    /// holds a whole-backlog head output until the round settles) and its
+    /// history compacted (`compactsHistory`; without it a queued decode row
+    /// keeps its whole batch's buffer alive after the batch's other requests
+    /// finish, which no per-request rate bounds). Element
+    /// bytes: the wider of the head's norm weights and the target's
+    /// activation dtype, four when `DARKBLOOM_QWEN4_BF16_HIDDEN=0` lets the
+    /// residual widen to float32.
+    public var requestStateAllocationSpecs: [CBv2AuxiliaryAllocationSpec]? {
+        guard
+            Self.resolvedStateSpecs(
+                modelType: target.configuration.modelType, override: Self.stateSpecsOverride),
+            !Self.forceDoubleForward, primeChunkTokens > 0, compactsHistory
+        else { return nil }
+        let elementBytes =
+            Qwen4ExpActivation.isEnabled()
+            ? max(
+                mtp.hyperConnectionMixer.hcNorm.weight.dtype.size,
+                Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens).size)
+            : max(4, mtp.hyperConnectionMixer.hcNorm.weight.dtype.size)
+        let index =
+            Self.resolvedDeclareNative(
+                modelType: target.configuration.modelType, override: Self.declareNativeOverride)
+            ? headIndexPricing(activationBytes: elementBytes) : .envelope
+        return Self.stateAllocationSpecs(
+            configuration: target.configuration, layerCount: mtp.layers.count,
+            elementBytes: elementBytes, contextCopy: usesContextCopy, index: index,
+            backlog: backlogPricing)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_BACKLOG_TIGHT`: the trusted hidden backlog is
+    /// declared at what its buffers can hold (`BacklogPricing.tight`) instead
+    /// of as a partitioned family at the allocator's worst ratio per row (2×
+    /// for a 16 KiB row). Only where that bound holds: history compacted
+    /// (`compactsHistory`, required by `requestStateAllocationSpecs`), every
+    /// prompt cut on the target's fixed chunk grid
+    /// (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`), and the decode
+    /// rows of MTP steps compacted as well (`compactsStepObservedHistory`,
+    /// which also requires `compactsHistory`). Unset: on
+    /// for `qwen4_moe` targets, off for Flash-Next; `0/off` or `1/on` sets it
+    /// for every Qwen4 target. Admission only: tokens and allocations are
+    /// unchanged. Read once.
+    static let backlogTightOverride: Bool? = parseSwitch(
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_BACKLOG_TIGHT"])
+
+    /// The allocator's bound on one buffer (`AllocationFootprintPolicy`):
+    /// what a buffer of n bytes can occupy, at most n + `maximumExtraBytes`.
+    struct BufferBound: Sendable {
+        let upperBound: @Sendable (Int) -> Int?
+        let maximumExtraBytes: Int
+
+        init(upperBound: @escaping @Sendable (Int) -> Int?, maximumExtraBytes: Int) {
+            self.upperBound = upperBound
+            self.maximumExtraBytes = maximumExtraBytes
+        }
+
+        init?(policy: AllocationFootprintPolicy?) {
+            guard let policy, let extra = policy.maximumExtraBytes, extra >= 0 else { return nil }
+            self.init(upperBound: { policy.upperBound(byteCount: $0) }, maximumExtraBytes: extra)
+        }
+    }
+
+    /// How `stateAllocationSpecs` declares the trusted hidden backlog.
+    enum BacklogPricing: Sendable {
+        /// A partitioned family: each row at the allocator's worst ratio for
+        /// one row's bytes, padded by the queued views' foreign rows.
+        case partitioned
+        /// One family at what the backlog's buffers can hold under `bound`
+        /// (`tightBacklogSpec`).
+        case tight(BufferBound)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_BACKLOG_MIRROR_COUPLED`: the tight backlog
+    /// (`DARKBLOOM_QWEN4_MTP_BACKLOG_TIGHT`) only while the target's prompt
+    /// mirror keeps its bytes inside admission
+    /// (`Qwen4ExpPrefillMirror.reservesItsBytes`: charged, or off). A3B's
+    /// tighter line leaves a mirrored prompt's 2,048 B a token per QSA layer
+    /// to the charged mirror's own reservation (PROVIDER, b1 + b3 build: held
+    /// memory 0.65 GiB above the line for one 128K prompt, 1.8 GiB at a 72 GiB
+    /// cap, 8.0 GiB at 1M, each covered by that reservation). The charge's
+    /// `off` rollback (`DARKBLOOM_QWEN4_PREFILL_MIRROR_CHARGED=0`, an uncharged
+    /// mirror of up to 1/8 of memory across the 10 QSA layers) then declares
+    /// the partitioned backlog again, the line before the tight backlog,
+    /// instead of leaving that margin to a runbook pairing. Unset or an `on`
+    /// word: wherever the tight backlog applies (it only ever narrows it);
+    /// `0/off`: the tight backlog regardless of the mirror. Admission only:
+    /// tokens and allocations are unchanged. Read once.
+    static let backlogMirrorCoupledOverride: Bool? = parseSwitch(
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_BACKLOG_MIRROR_COUPLED"])
+
+    /// `.tight` when the switch (`override`, else the target family), the
+    /// fixed prompt grid and both history compactions hold, the allocator's
+    /// bound is known and, coupled (`mirrorCoupled`), the target's prompt
+    /// mirror reserves its own bytes; otherwise `.partitioned`.
+    static func resolvedBacklogPricing(
+        modelType: String, override: Bool?, fixedPrefillGrid: Bool,
+        stepHistoryCompacts: Bool, bufferBound: BufferBound?,
+        mirrorCoupled: Bool = true, mirrorReservesItsBytes: Bool = true
+    ) -> BacklogPricing {
+        guard override ?? isMoETarget(modelType: modelType), fixedPrefillGrid,
+            stepHistoryCompacts, let bufferBound,
+            !mirrorCoupled || mirrorReservesItsBytes
+        else { return .partitioned }
+        return .tight(bufferBound)
+    }
+
+    var backlogPricing: BacklogPricing {
+        Self.resolvedBacklogPricing(
+            modelType: target.configuration.modelType, override: Self.backlogTightOverride,
+            fixedPrefillGrid: target.configuration.cbv2Capabilities.prefillPartitionIgnoresCompany,
+            stepHistoryCompacts: compactsStepObservedHistory,
+            bufferBound: BufferBound(policy: Memory.allocationFootprintPolicy()),
+            mirrorCoupled: Self.backlogMirrorCoupledOverride ?? true,
+            mirrorReservesItsBytes: Qwen4ExpPrefillMirror.reservesItsBytes(
+                modelType: target.configuration.modelType))
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_DECLARE_NATIVE`: the head's QSA index side-state
+    /// is declared at the dtypes it stores (`headIndexPricing`), as the
+    /// target's is (`Qwen4ExpQSAStateDeclaration`); off, at float32 keys and
+    /// three int64 position planes (`IndexPricing.envelope`). Unset: on for
+    /// `qwen4_moe` targets, off for Flash-Next; `0/off` or `1/on` sets it for
+    /// every Qwen4 target. Admission only: tokens and allocations are
+    /// unchanged. Read once.
+    static let declareNativeOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DECLARE_NATIVE"])
+
+    static func resolvedDeclareNative(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    /// Per-token bytes one head QSA layer's index side-state is priced at.
+    struct IndexPricing: Equatable, Sendable {
+        /// One raw index key value.
+        var rawElementBytes: Int
+        /// One pooled index value.
+        var pooledElementBytes: Int
+        /// A token's position ids.
+        var positionBytes: Int
+
+        /// Float32 keys and three int64 position planes, whatever the build
+        /// stores.
+        static let envelope = IndexPricing(
+            rawElementBytes: 4, pooledElementBytes: 4,
+            positionBytes: Qwen4ExpPrefillMemory.mropeCoordinateBytes)
+    }
+
+    /// The dtypes the head's QSA layers store (`Qwen4ExpQSAStateDeclaration`):
+    /// raw keys at the wider of the head's activations (`activationBytes`)
+    /// and each indexer projection's output dtype, the pooled bank also at
+    /// the k-LayerNorm weights' dtype (a quantized module counts its scales,
+    /// non-float scales count as float32), and positions at three int32
+    /// planes, whatever the request.
+    func headIndexPricing(activationBytes: Int) -> IndexPricing {
+        let floor = max(DType.bfloat16.size, activationBytes)
+        var raw = floor
+        var pooled = floor
+        for layer in mtp.layers {
+            guard let indexer = layer.selfAttn?.indexer else { continue }
+            let projection = Qwen4ExpQSAStateDeclaration.dtypeSources(indexer.indexQKProj)
+            let keys = max(floor, Qwen4ExpQSAStateDeclaration.elementBytes(projection))
+            raw = max(raw, keys)
+            pooled = max(
+                pooled, keys,
+                Qwen4ExpQSAStateDeclaration.elementBytes(projection + [indexer.kLayerNorm.weight]))
+        }
+        return IndexPricing(
+            rawElementBytes: raw, pooledElementBytes: pooled,
+            positionBytes: Qwen4ExpQSAStateDeclaration.positionBytesPerToken)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_HISTORY_COMPACT`: keep the request state within
+    /// its own rows. (1) Ordinary-decode history queues each row as a view of
+    /// its step's whole `[B, 1, W]` hidden, and a cohort round's committed
+    /// rows as a view of its whole verify output: while a row goes without a
+    /// round (a held grammar frame, depth zero, or any plan at the cohort cap)
+    /// those views keep every batch neighbour's rows alive, also after the
+    /// neighbours finish. Every `historyCompactViews` queued views are copied
+    /// into one buffer of their own (`historyMaintenanceTargets`; the same
+    /// rows in the same order, so drafts and tokens are unchanged). (2) The
+    /// head's K/V rows grow in `cacheAllocationStep` steps instead of
+    /// doubling. Unset: on for `qwen4_moe` targets, off for Flash-Next;
+    /// `0/off` or `1/on` sets it for every Qwen4 target. Read once.
+    static let historyCompactOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_HISTORY_COMPACT"])
+
+    static func resolvedHistoryCompact(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    var compactsHistory: Bool {
+        Self.resolvedHistoryCompact(
+            modelType: target.configuration.modelType, override: Self.historyCompactOverride)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_STEP_COMPACT`: the engine also compacts the queued
+    /// history of rows an MTP step observed outside a round
+    /// (`compactsStepObservedHistory`): seeds, non-drafting decode neighbours
+    /// and prompt chunks. A seed or neighbour's row is a one-row view of the
+    /// step's shared decode buffer, which it keeps alive; a row that seeds
+    /// step after step queued one such view a step until its next round,
+    /// beyond the declared backlog. With ordinary-decode history off
+    /// (`DARKBLOOM_TTFT_QWEN_MTP_CHAINED=0`, `DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY=0`)
+    /// every row of a cohort held at depth zero does (cohort cap, a protected
+    /// span with grammar-aware MTP off: a Qwen4 target decodes no ineligible
+    /// row beside speculation); with it on, decode rows of mixed prefill
+    /// steps held at depth zero, until the next ordinary step. With it, those
+    /// views are copied together every `historyCompactViews` as ordinary-decode
+    /// history's are. Same rows in the same order; drafts are unchanged.
+    /// Needs `compactsHistory`. Unset: on for `qwen4_moe` targets, off for
+    /// Flash-Next; `1/on` any Qwen4 target, `0/off` off. Read once.
+    static let stepCompactOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_STEP_COMPACT"])
+
+    static func resolvedStepCompact(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public var compactsStepObservedHistory: Bool {
+        compactsHistory
+            && (stepHistoryStorage.compactForTesting
+                ?? Self.resolvedStepCompact(
+                    modelType: target.configuration.modelType, override: Self.stepCompactOverride))
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_STEP_HISTORY_STORAGE`: a decode row inside an MTP
+    /// step feeds history only when its KV takes speculative writes
+    /// (`stepHistoryRequiresSpeculativeStorage`), as ordinary-decode history
+    /// requires: such a row never drafts, so its history would only queue.
+    /// Unset: on for `qwen4_moe` targets, off for Flash-Next; `1/on` any
+    /// Qwen4 target, `0/off` off. Read once.
+    static let stepHistoryStorageOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_STEP_HISTORY_STORAGE"])
+
+    static func resolvedStepHistoryStorage(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public var stepHistoryRequiresSpeculativeStorage: Bool {
+        stepHistoryStorage.storageForTesting
+            ?? Self.resolvedStepHistoryStorage(
+                modelType: target.configuration.modelType,
+                override: Self.stepHistoryStorageOverride)
+    }
+
+    /// Queued history fragments of at most this many rows are views a target
+    /// step handed over (one decode row, or a round's committed rows).
+    static let historyViewRows = maximumChainedDraftTokens + 1
+    /// Queued views copied together into one buffer (`historyMaintenanceTargets`).
+    static let historyCompactViews = 8
+    /// Rows of one target buffer a queued view can keep alive: a decode batch
+    /// (the provider qualifies at most 16 rows) or a cohort round's verify
+    /// output (at most 8 rows of 6 columns).
+    static let historySharedRowsBound = 48
+
+    public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        guard compactsHistory, let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight
+        else { return [] }
+        let views = Self.trailingHistoryViews(state.backlogTokens)
+        let compacts =
+            views >= Self.historyCompactViews
+            && state.backlogHidden.count == state.backlogTokens.count
+        historyMaintenanceWitness.record(trailingViews: views, compacted: compacts)
+        guard compacts else { return [] }
+        let start = state.backlogTokens.count - views
+        let hidden = concatenated(Array(state.backlogHidden[start...]), axis: 1)
+        let tokens = concatenated(Array(state.backlogTokens[start...]), axis: 1)
+        state.backlogHidden.replaceSubrange(start..., with: [hidden])
+        state.backlogTokens.replaceSubrange(start..., with: [tokens])
+        Qwen4ExpHistoryCompaction.record(views: views)
+        return [hidden, tokens]
+    }
+
+    /// Trailing queued fragments short enough to be a step's views.
+    static func trailingHistoryViews(_ tokens: [MLXArray]) -> Int {
+        var count = 0
+        for fragment in tokens.reversed() {
+            guard fragment.dim(1) <= historyViewRows else { break }
+            count += 1
+        }
+        return count
+    }
+
+    /// Host bytes a token can cost the context-copy index
+    /// (`Qwen4ExpMTPContextCopy`) at worst: its token (4) and one end position
+    /// (4), each in an array grown by doubling (16), and, when every 3-gram is
+    /// new, a dictionary slot (16 at a load under 0.75 in a power-of-two
+    /// table, 43), an array object (32 bytes of header, 48 allocated) and the
+    /// table's growth copy (43): 150, rounded up.
+    static let contextCopyBytesPerToken = 160
+
+    /// The request state's buffer families, per request, with its history
+    /// compacted (`compactsHistory`):
+    /// - K and V of each head layer (`CBv2FullSequenceKV`): one allocation
+    ///   each, grown in `cacheAllocationStep` steps, so it stays within the
+    ///   rows held rounded up to a step plus one step; a growth keeps the old
+    ///   and the new buffer live, and an append that cannot donate its buffer
+    ///   copies it. Two allocations of `kvHeads × headDim` elements a token
+    ///   in those steps, padded by a step and the in-flight drafts.
+    /// - The QSA index side-state of each head layer: raw keys and position
+    ///   ids grow in `Qwen4ExpPooledIndex.tokenStep` steps with at most one
+    ///   step of headroom (`Qwen4ExpIndexCapacity.growthCapacity`), and a
+    ///   rollback leaves a logical view whose next append rebuilds the bank:
+    ///   current, successor and a non-donated copy. Pooled keys double from
+    ///   one step of blocks: four. Priced at `index`: the dtypes the head
+    ///   stores (`headIndexPricing`), or float32 keys and three int64
+    ///   position planes (`IndexPricing.envelope`).
+    /// - The trusted hidden backlog: committed target residual rows
+    ///   (`hcCount × hiddenSize`) queued for the head as views of the
+    ///   target's prefill-chunk, decode and verify outputs. Each committed row
+    ///   is held at most once. `backlog`:
+    ///   - `.partitioned`: independent buffers of any size, each row at the
+    ///     allocator's worst ratio for its bytes. The padding covers the
+    ///     target buffers still behind views: up to `historyCompactViews`
+    ///     queued views, the frontier, the carry and a round's committed rows,
+    ///     each at most `historySharedRowsBound` rows.
+    ///   - `.tight(bound)` (`backlogPricing`): what the buffers hold. Prompt
+    ///     rows are views of their own `[1, c, W]` chunk residual, and on the
+    ///     fixed grid every chunk is whole (at least `historyCompactViews`
+    ///     rows) but the prompt's last and a restore's first. Decode rows of
+    ///     ordinary and MTP steps are copied into buffers of at least
+    ///     `historyCompactViews` rows once that many queue
+    ///     (`historyMaintenanceTargets`), and a restored prefix is one buffer.
+    ///     So a row costs at most what a row of a buffer of at least
+    ///     `historyCompactViews` rows can occupy (`tightBacklogSpec`). The
+    ///     padding covers the rest: `historyCompactViews + 3` buffers behind
+    ///     views (queued views, one being compacted, the frontier, the carry,
+    ///     a round's committed rows), each of at most `historySharedRowsBound`
+    ///     rows, and three short buffers' extra (the two partial chunks and a
+    ///     restored prefix). One allocation. An MTP step can queue two views
+    ///     for a row (a pending history carry, then the step's own row), so a
+    ///     maintenance call can find `historyCompactViews + 1`: the extra one
+    ///     is the carry moved into the backlog, which takes the carry's place
+    ///     among the three rather than adding a buffer. The bound needs every
+    ///     step that observes a row outside a round to compact it
+    ///     (`compactsStepObservedHistory`).
+    /// - Their token ids (int32), partitioned.
+    /// - With `contextCopy`, the host context-copy index
+    ///   (`contextCopyBytesPerToken`).
+    /// Excluded, as the round's activations: the round's head outputs (at
+    /// most one replay chunk of residual and mixed rows until the round
+    /// settles) and a cold replay's feed (one chunk of at most
+    /// `primeChunkTokens` rows joined at a time, freed before the next).
+    static func stateAllocationSpecs(
+        configuration c: Qwen4ExpTextConfiguration, layerCount: Int, elementBytes: Int,
+        contextCopy: Bool, index: IndexPricing = .envelope, backlog: BacklogPricing = .partitioned
+    ) -> [CBv2AuxiliaryAllocationSpec]? {
+        let drafts = maximumChainedDraftTokens
+        let step = Qwen4ExpPooledIndex.tokenStep
+        let (kvElements, kvOverflow) = c.kvHeads.multipliedReportingOverflow(by: c.headDim)
+        let (kvRow, kvRowOverflow) = kvElements.multipliedReportingOverflow(by: elementBytes)
+        let (indexElements, indexOverflow) = max(1, c.indexerKVHeads)
+            .multipliedReportingOverflow(by: c.indexerHeadDim)
+        let (indexRow, indexRowOverflow) = indexElements.multipliedReportingOverflow(
+            by: index.rawElementBytes)
+        let (pooledValues, pooledOverflow) = indexElements.multipliedReportingOverflow(
+            by: index.pooledElementBytes)
+        let ratio = max(1, c.indexerCompressRatio)
+        let (width, widthOverflow) = c.hcCount.multipliedReportingOverflow(by: c.hiddenSize)
+        let (hiddenRow, hiddenRowOverflow) = width.multipliedReportingOverflow(by: elementBytes)
+        guard layerCount > 0, elementBytes > 0, kvRow > 0, indexRow > 0, pooledValues > 0,
+            hiddenRow > 0, index.positionBytes > 0,
+            !kvOverflow, !kvRowOverflow, !indexOverflow, !indexRowOverflow, !pooledOverflow,
+            !widthOverflow, !hiddenRowOverflow
+        else { return nil }
+        let pooledRow = (pooledValues + ratio - 1) / ratio
+        let historyPadding = (historyCompactViews + 3) * historySharedRowsBound
+        var specs: [CBv2AuxiliaryAllocationSpec] = []
+        for _ in 0 ..< layerCount {
+            for _ in 0 ..< 2 {
+                specs.append(
+                    .init(
+                        bytesPerToken: kvRow, allocationCount: 2,
+                        tokenGranularity: cacheAllocationStep,
+                        tokenPadding: cacheAllocationStep + drafts))
+            }
+            specs.append(
+                .init(
+                    bytesPerToken: indexRow, allocationCount: 3, tokenGranularity: step,
+                    tokenPadding: step + drafts))
+            specs.append(
+                .init(
+                    bytesPerToken: index.positionBytes,
+                    allocationCount: 3, tokenGranularity: step, tokenPadding: step + drafts))
+            specs.append(
+                .init(
+                    bytesPerToken: pooledRow, allocationCount: 4, tokenGranularity: step,
+                    tokenPadding: step + drafts))
+        }
+        switch backlog {
+        case .partitioned:
+            specs.append(
+                .init(bytesPerToken: hiddenRow, tokenPadding: historyPadding, partitioned: true))
+        case .tight(let bound):
+            guard let backlog = tightBacklogSpec(hiddenRow: hiddenRow, bound: bound)
+            else { return nil }
+            specs.append(backlog)
+        }
+        specs.append(
+            .init(
+                bytesPerToken: MemoryLayout<Int32>.stride, tokenPadding: historyPadding,
+                partitioned: true))
+        if contextCopy {
+            specs.append(.init(bytesPerToken: contextCopyBytesPerToken))
+        }
+        return declaredBytesPerToken(specs) == Int.max ? nil : specs
+    }
+
+    /// The backlog family under `.tight` (see `stateAllocationSpecs`). Rate:
+    /// the most a row costs in a buffer of at least `historyCompactViews`
+    /// rows under `bound`, scanned until `B(n) <= n + extra` rules out any
+    /// larger buffer. Padding: `historyCompactViews + 3` buffers of
+    /// `historySharedRowsBound` rows plus three buffers' extra, in rows of the
+    /// rate. nil on overflow or an unknown bound.
+    static func tightBacklogSpec(hiddenRow: Int, bound: BufferBound) -> CBv2AuxiliaryAllocationSpec?
+    {
+        let extra = bound.maximumExtraBytes
+        guard hiddenRow > 0, extra >= 0 else { return nil }
+        func ceilDiv(_ a: Int, _ b: Int) -> Int { a / b + (a % b == 0 ? 0 : 1) }
+        var rate = hiddenRow
+        var rows = historyCompactViews
+        while true {
+            let (bytes, overflow) = rows.multipliedReportingOverflow(by: hiddenRow)
+            guard !overflow, let held = bound.upperBound(bytes) else { return nil }
+            rate = max(rate, ceilDiv(held, rows))
+            if hiddenRow + ceilDiv(extra, rows) <= rate { break }
+            if rows > extra {
+                // Every larger buffer costs at most one byte a row more.
+                rate = max(rate, hiddenRow + 1)
+                break
+            }
+            rows += 1
+        }
+        let (shared, sharedOverflow) = hiddenRow.multipliedReportingOverflow(
+            by: historySharedRowsBound)
+        guard !sharedOverflow, let buffer = bound.upperBound(shared) else { return nil }
+        let (views, viewsOverflow) = buffer.multipliedReportingOverflow(by: historyCompactViews + 3)
+        let (short, shortOverflow) = extra.multipliedReportingOverflow(by: 3)
+        let (fixed, fixedOverflow) = views.addingReportingOverflow(short)
+        guard !(viewsOverflow || shortOverflow || fixedOverflow) else { return nil }
+        return .init(bytesPerToken: rate, tokenPadding: ceilDiv(fixed, rate))
+    }
+
+    /// Σ bytesPerToken × allocationCount: the linear rate beside the
+    /// declared families. `Int.max` on overflow.
+    static func declaredBytesPerToken(_ specs: [CBv2AuxiliaryAllocationSpec]) -> Int {
+        var total = 0
+        for spec in specs {
+            let (bytes, overflow) = spec.bytesPerToken.multipliedReportingOverflow(
+                by: spec.allocationCount)
+            let (sum, sumOverflow) = total.addingReportingOverflow(bytes)
+            if overflow || sumOverflow { return Int.max }
+            total = sum
+        }
+        return total
     }
     public var requestStateTokenGranularity: Int { Self.cacheAllocationStep }
     public var requestStateTokenAllocationPadding: Int {
@@ -1097,6 +1739,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             throw Qwen4ExpMTPStateError.lifecycle(
                 "Qwen4 Lightning snapshot requires settled live state")
         }
+        revertPrefold(state)
         guard state.backlogHidden.count == state.backlogTokens.count else {
             throw Qwen4ExpMTPStateError.lifecycle(
                 "Qwen4 Lightning backlog arrays diverged")
@@ -1258,6 +1901,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         precondition(!state.isReleased, "Lightning MTP observed released request state")
         precondition(!state.roundInFlight, "Lightning MTP observed target during a round")
+        revertPrefold(state)
         precondition(
             observation.tokens.ndim == 2 && observation.hidden.ndim == 3
                 && observation.tokens.dim(0) == 1 && observation.hidden.dim(0) == 1
@@ -1375,6 +2019,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.roundDraftSteps += 1
             return (draft, hidden)
         }
+        if isFirstStep, state.prefold != nil {
+            if let consumed = consumePrefold(tokens: tokens, hidden: hidden, state: state) {
+                return consumed
+            }
+            revertPrefold(state)
+        }
         if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
         let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
         let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
@@ -1488,6 +2138,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var layers: [CBv2LayerCache] = []
         states.reserveCapacity(rows)
         layers.reserveCapacity(rows)
+        for case let state as RequestState in requestStates where !state.roundInFlight {
+            revertPrefold(state)
+        }
         for requestState in requestStates {
             guard let state = requestState as? RequestState, !state.isReleased,
                 state.roundInFlight,
@@ -1914,13 +2567,29 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let (logicalInputBase, overflow) = state.logicalInputBase
             .addingReportingOverflow(state.roundSkippedColdInputCount)
         precondition(!overflow, "Lightning MTP logical input frontier overflowed")
-        trim(state: state, to: state.roundValidHistoryOffset)
+        if let prefold = state.prefold, prefold.keptRows == nil,
+            committedDraftCount + 1 <= prefold.width,
+            state.cacheOffset == prefold.baseOffset + prefold.width
+        {
+            // The fold already holds the committed drafts' rows and the next
+            // carry's: keep exactly those.
+            let kept = committedDraftCount + 1
+            trim(state: state, to: prefold.baseOffset + kept)
+            prefold.keptRows = kept
+            if committedDraftCount > 0 {
+                prefold.committedTokens = committedDraftTokens
+                prefold.committedHidden = committedTargetHidden
+            }
+        } else {
+            state.prefold = nil
+            trim(state: state, to: state.roundValidHistoryOffset)
+            if committedDraftCount > 0 {
+                state.backlogTokens.append(committedDraftTokens)
+                state.backlogHidden.append(committedTargetHidden)
+            }
+        }
         if !state.roundCopy.isEmpty {
             state.contextCopy?.observe(accepted: committedDraftCount)
-        }
-        if committedDraftCount > 0 {
-            state.backlogTokens.append(committedDraftTokens)
-            state.backlogHidden.append(committedTargetHidden)
         }
         if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
@@ -1968,12 +2637,128 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         else { return }
         if Self.roundLog { logRound(state, kept: 0, outcome: "discard") }
 
+        state.prefold = nil
         trim(state: state, to: state.roundBaseOffset)
         state.backlogHidden =
             state.roundTrustedHidden + state.backlogHidden
         state.backlogTokens =
             state.roundTrustedTokens + state.backlogTokens
         state.clearRound()
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_PREFOLD`: fold each one-request verify window
+    /// into the head behind its verification (`prefoldVerifyWindow`), so the
+    /// next round's first proposal is on the GPU before the engine has read
+    /// the acceptance back; the next round starts drafting from it instead of
+    /// folding its committed rows then. Unset: on for `qwen4_moe` targets,
+    /// off for Flash-Next; `1` on, `0` the ordinary fold at the next round's
+    /// first draft step, for any target. Read once.
+    static let prefoldOverride: Bool? =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PREFOLD"])
+
+    static func resolvedPrefold(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public func prefoldVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]? {
+        guard
+            prefoldStorage.forTesting
+                ?? Self.resolvedPrefold(
+                    modelType: target.configuration.modelType, override: Self.prefoldOverride),
+            !Self.forceDoubleForward,
+            Self.shortlistSize == nil,
+            let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
+            state.prefold == nil, state.roundSkippedColdInputCount == 0,
+            targetHidden.ndim == 3, targetHidden.dim(0) == 1,
+            targetHidden.dim(-1) == target.configuration.hcCount * target.configuration.hiddenSize,
+            targetTokens.ndim == 2, targetTokens.dim(0) == 1,
+            targetTokens.dim(1) == targetHidden.dim(1),
+            draftTokens.ndim == 2, draftTokens.dim(0) == 1,
+            draftTokens.dim(1) == targetTokens.dim(1) - 1,
+            draftTokens.dim(1) == state.roundDraftSteps,
+            targetHidden.dim(1) <= Self.maximumChainedDraftTokens + 1,
+            state.cacheOffset >= state.roundValidHistoryOffset
+        else { return nil }
+        let width = targetHidden.dim(1)
+        let base = state.roundValidHistoryOffset
+        // This round's chained proposals' rows go; the window's target rows
+        // take their place (the verification read them already).
+        trim(state: state, to: base)
+        // An invalidated target column (non-finite logits) fails the step;
+        // keep its embedding lookup in range regardless.
+        let tokens = maximum(targetTokens.asType(.int32), MLXArray(Int32(0)))
+        let output = moduleForward(hidden: targetHidden, tokens: tokens, cache: state.caches)
+        let accepted: MLXArray
+        if width == 1 {
+            accepted = MLXArray([Int32(0)])
+        } else {
+            let matches = (draftTokens.asType(.int32) .== tokens[0..., 0 ..< (width - 1)])
+                .asType(.int32)
+            accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
+        }
+        let residual = take(output.residual, accepted, axis: 1)
+        let mixed = take(output.mixed, accepted, axis: 1)
+        let draft = draftToken(
+            hidden: mixed, shortlist: nil, chained: true,
+            maximumHostToken: state.maximumHostToken)
+        state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
+        return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
+    }
+
+    /// The first draft step of a round that follows a finalized prefold: the
+    /// committed rows and this carry's are in the head already, so the
+    /// round's state is set as `prepareRound` plus the fold would have left
+    /// it (a discard restores the same trusted pairs) and the folded
+    /// proposal is returned. nil when the state does not match (the caller
+    /// reverts the prefold and folds as usual).
+    private func consumePrefold(
+        tokens: MLXArray, hidden: MLXArray, state: RequestState
+    ) -> (tokens: MLXArray, hidden: MLXArray)? {
+        guard let prefold = state.prefold, let kept = prefold.keptRows,
+            !state.roundInFlight, state.backlogTokens.isEmpty, state.backlogHidden.isEmpty,
+            state.targetHiddenFrontier == nil,
+            state.cacheOffset == prefold.baseOffset + kept,
+            (prefold.committedTokens?.dim(1) ?? 0) == kept - 1
+        else { return nil }
+        state.prefold = nil
+        state.roundBaseOffset = prefold.baseOffset
+        state.roundValidHistoryOffset = state.cacheOffset
+        state.roundSkippedColdInputCount = 0
+        state.roundInFlight = true
+        state.roundTrustedHidden = [prefold.committedHidden].compactMap { $0 } + [hidden]
+        state.roundTrustedTokens = [prefold.committedTokens].compactMap { $0 } + [tokens]
+        state.targetHiddenFrontier = nil
+        let draft =
+            state.roundCopy.isEmpty ? prefold.draft : MLXArray([Int32(state.roundCopy[0])])
+        state.roundRoots.append(contentsOf: [prefold.residual, draft])
+        if Self.roundLog {
+            state.roundLogTokens.append(tokens.reshaped([-1]))
+            state.roundLogTokens.append(draft)
+        }
+        state.roundDraftSteps = 1
+        Qwen4ExpPrefoldInvocation.record(consumed: true)
+        return (draft, prefold.residual)
+    }
+
+    /// Undo a finalized prefold: the head drops the folded rows and the
+    /// committed pairs return to the backlog, exactly the state an ordinary
+    /// finalize leaves. A prefold still in its round is left to the round.
+    func revertPrefold(_ state: RequestState) {
+        guard let prefold = state.prefold, prefold.keptRows != nil, !state.roundInFlight else {
+            return
+        }
+        state.prefold = nil
+        trim(state: state, to: prefold.baseOffset)
+        if let tokens = prefold.committedTokens, let hidden = prefold.committedHidden {
+            state.backlogTokens.append(tokens)
+            state.backlogHidden.append(hidden)
+        }
+        state.roundBaseOffset = state.cacheOffset
+        state.roundValidHistoryOffset = state.cacheOffset
+        Qwen4ExpPrefoldInvocation.record(consumed: false)
     }
 
     private func trim(state: RequestState, to offset: Int) {
@@ -2007,6 +2792,22 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }
 }
 
+/// Queued history views compacted (`historyMaintenanceTargets`). Witness only.
+public enum Qwen4ExpHistoryCompaction {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var compactions = 0
+    nonisolated(unsafe) private static var viewCount = 0
+    static func record(views: Int) {
+        lock.withLock {
+            compactions += 1
+            viewCount += views
+        }
+    }
+    public static func snapshot() -> (compactions: Int, views: Int) {
+        lock.withLock { (compactions, viewCount) }
+    }
+}
+
 /// Cohort draft steps built as shared launches (`draftRowsStep`). Witness only.
 public enum Qwen4ExpMTPCohortDraftInvocation {
     private static let lock = NSLock()
@@ -2019,4 +2820,21 @@ public enum Qwen4ExpMTPCohortDraftInvocation {
         }
     }
     public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
+}
+
+/// Prefolded verify windows the next round consumed or reverted.
+public enum Qwen4ExpPrefoldInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var consumed = 0
+    nonisolated(unsafe) private static var reverted = 0
+
+    static func record(consumed wasConsumed: Bool) {
+        lock.withLock {
+            if wasConsumed { consumed += 1 } else { reverted += 1 }
+        }
+    }
+
+    public static func snapshot() -> (consumed: Int, reverted: Int) {
+        lock.withLock { (consumed, reverted) }
+    }
 }

@@ -140,6 +140,15 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
     /// (score tile ~1 GB × 12 QSA layers). Restore Fusion:
     /// `DARKBLOOM_QWEN4_QSA_QUERY_TILE=256`.
     public static let queryTileEnvFlag = "DARKBLOOM_QWEN4_QSA_QUERY_TILE"
+    /// GQA 8 prefill tiles stage K key-major (bit-identical). Kill:
+    /// DARKBLOOM_QWEN4_QSA_KEY_MAJOR=0.
+    public static let keyMajorEnvFlag = "DARKBLOOM_QWEN4_QSA_KEY_MAJOR"
+    static var keyMajorPrefillEnabled: Bool {
+        !["0", "false", "off", "no"].contains(
+            Qwen4ExpEnvironment.snapshot[keyMajorEnvFlag]?.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ).lowercased() ?? "")
+    }
     /// Query heads with native kernels over the two KV heads: A3B 16
     /// (GQA 8) and Flash-Next 24 (GQA 12), as oMLX #5921 instantiates.
     public static let queryHeadCounts = [16, 24]
@@ -248,7 +257,9 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         preserveKVStrides: Bool? = nil,
         parallelScores: Bool? = nil,
         parallelValuePartitions: Int? = nil,
-        parallelFullKV: Bool? = nil
+        parallelFullKV: Bool? = nil,
+        decodeCore: Bool = false,
+        decodeQK: Bool = false
     ) -> MLXArray? {
         let qL = queries.dim(2)
         let kL = compactLogicalKeyTokens ?? keys.dim(2)
@@ -275,7 +286,13 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         // cast so Steel/c8s see a packed [1,1,qL,512] selector, not a
         // strided sort output.
         let blocks: MLXArray
-        if selectedBlocks.ndim == 3, selectedBlocks.shape == [1, qL, blockBudget] {
+        if decodeCore, compactLogicalKeyTokens != nil, selectedBlocks.dtype == .int32,
+            selectedBlocks.ndim == 3, selectedBlocks.shape == [1, qL, blockBudget]
+        {
+            // `Qwen4ExpDecodePV`: the kernels read `uint(selected[...])`, so
+            // int32 ids (all non-negative) are the same values; no cast.
+            blocks = selectedBlocks.reshaped([1, 1, qL, blockBudget]).contiguous()
+        } else if selectedBlocks.ndim == 3, selectedBlocks.shape == [1, qL, blockBudget] {
             blocks = selectedBlocks.asType(.uint32).reshaped([1, 1, qL, blockBudget])
                 .contiguous()
         } else if selectedBlocks.ndim == 4,
@@ -325,15 +342,34 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
                 inputs: inputs, queryTokens: qL, outputPartitions: outputPartitions,
                 valuePartitions: parallelValuePartitions,
                 compactKV: compactLogicalKeyTokens != nil,
-                outputShape: outputShapes[0], dtype: queries.dtype, gqa: gqa)
+                outputShape: outputShapes[0], dtype: queries.dtype, gqa: gqa,
+                pipelinedValues: decodeCore && compactLogicalKeyTokens != nil,
+                pipelinedScores: decodeQK && compactLogicalKeyTokens != nil)
         } else if steelEnabled() {
-            let kernel = qwen4SparseGQASteel(gqa: gqa, preserveKVStrides: stridedKV)
-            output =
-                kernel(
-                    inputs, template: template,
-                    grid: (qL * steelSimdWidth, kvHeads * steelWarps, outputPartitions),
-                    threadGroup: (steelSimdWidth, steelWarps, 1),
-                    outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
+            // GQA 8 prefill tiles stage K key-major (the same bits).
+            let keyMajor =
+                gqa == 8 && qL > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
+                && outputPartitions == 1 && compactLogicalKeyTokens == nil
+                && Qwen4ExpNativeSparseGQA.keyMajorPrefillEnabled
+            // ... with both simdgroups on the real rows (the same bits).
+            if keyMajor,
+                let split = Qwen4ExpQSASparseSplit.attend(
+                    queries: kernelQueries, keys: keys, values: values, blocks: blocks,
+                    offset: offset)
+            {
+                output = split
+            } else {
+                let kernel =
+                    keyMajor
+                    ? qwen4SparseGQASteelKeyMajor(preserveKVStrides: stridedKV)
+                    : qwen4SparseGQASteel(gqa: gqa, preserveKVStrides: stridedKV)
+                output =
+                    kernel(
+                        inputs, template: template,
+                        grid: (qL * steelSimdWidth, kvHeads * steelWarps, outputPartitions),
+                        threadGroup: (steelSimdWidth, steelWarps, 1),
+                        outputShapes: outputShapes, outputDTypes: outputDTypes)[0]
+            }
         } else {
             output =
                 qwen4SparseGQAScalar(gqa: gqa)(

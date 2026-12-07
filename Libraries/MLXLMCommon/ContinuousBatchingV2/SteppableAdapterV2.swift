@@ -508,3 +508,21 @@ extension CBv2SteppableLanguageModelAdapter: CBv2HistoricalAttentionCheckpointPr
             .cbv2SupportsHistoricalAttentionCheckpoint == true
     }
 }
+
+extension CBv2SteppableLanguageModelAdapter: CBv2PromptLayerSubmissionModel {
+    public var cbv2SubmitsPromptLayersEarly: Bool {
+        (model as? any CBv2PromptLayerSubmissionModel)?.cbv2SubmitsPromptLayersEarly ?? false
+    }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool {
+        (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? false
+    }
+    public var cbv2IdleWakeLongBackoff: Bool {
+        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? false
+    }
+    public var cbv2IdleWakeCoalesce: Bool {
+        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false
+    }
+}

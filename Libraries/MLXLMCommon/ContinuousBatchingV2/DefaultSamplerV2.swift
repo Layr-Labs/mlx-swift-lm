@@ -75,12 +75,50 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     /// Test hooks for the constrained-chaining device-mask cache.
     var constraintMaskBuildCount: Int { constraintSampler.maskBuildCount }
     var constraintMaskCacheHitCount: Int { constraintSampler.maskCacheHitCount }
+    func constraintMaskBuilds(for id: CBv2RequestID) -> Int {
+        constraintSampler.maskBuildsByRow[id] ?? 0
+    }
+    func unmaskedFreeSpanDraws(for id: CBv2RequestID) -> Int {
+        constraintSampler.unmaskedFreeSpanDrawsByRow[id] ?? 0
+    }
 
     /// - Parameter fallbackSeed: engine-level seed for rows without a
     ///   per-request seed (fixed at init so nil-seed rows stay
     ///   batch-invariant within a process; random by default).
     public init(fallbackSeed: UInt64? = nil) {
         self.sampler = SamplerV2(fallbackSeed: fallbackSeed)
+    }
+
+    /// `CBv2ModelCapabilities.parallelArgMaxSampling`: the step draw's and
+    /// MTP verification's argmaxes through `CBv2ParallelArgMax` (the same
+    /// tokens), and the engine's decode non-finite flags with them.
+    public private(set) var parallelArgMax = false
+
+    /// Opts in to `parallelArgMax`. The engine calls it once, before the first
+    /// step, for a model that declares the capability.
+    public func enableParallelArgMax() {
+        precondition(configuredIDs.isEmpty, "parallel argmax must be chosen before sampling")
+        parallelArgMax = true
+        sampler.parallelArgMax = true
+    }
+
+    /// `CBv2ModelCapabilities.topKFirstDrawVocabulary`: the step draw and MTP
+    /// verification's draw over a batch whose every sampled row takes the
+    /// top-k-first path come from its candidates (`CBv2TopKFirstDraw`) instead
+    /// of the token-order masked row, its softmax, the full-vocabulary noise
+    /// and the argmax (the same tokens), at the vocabulary it was checked at.
+    public private(set) var topKFirstDraw = false
+    private var topKFirstDrawVocabulary = 0
+
+    /// Opts in to `topKFirstDraw` for logits `vocabulary` wide, once, before
+    /// the first step. Runs the draw's self-check (`CBv2TopKFirstDraw.verified`);
+    /// if it fails, the sampler keeps MLX's ops.
+    public func enableTopKFirstDraw(vocabulary: Int) {
+        precondition(configuredIDs.isEmpty, "the top-k-first draw must be chosen before sampling")
+        guard CBv2TopKFirstDraw.verified(vocab: vocabulary) else { return }
+        topKFirstDraw = true
+        topKFirstDrawVocabulary = vocabulary
+        pipeline?.topKFirstDraw = pipeline?.vocabSize == vocabulary
     }
 
     public func sample(
@@ -119,6 +157,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     ) -> LogitsPipelineV2 {
         if pipeline?.vocabSize != vocab {
             pipeline = LogitsPipelineV2(vocabSize: vocab)
+            pipeline?.topKFirstDraw = topKFirstDraw && vocab == topKFirstDrawVocabulary
             configuredIDs = []
         }
         let pipeline = self.pipeline!
@@ -215,6 +254,11 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                             transformed, requestIDs: requestIDs, speculative: speculative),
                         requestIDs: requestIDs)
                 } : nil)
+        if let candidates = output.topKFirst {
+            return committed(
+                sampler.sample(from: output.sampling, topKFirst: candidates), output: output,
+                params: params, requestIDs: requestIDs, pipeline: pipeline)
+        }
         let tokens = sampler.sample(from: output.sampling)
         pipeline.commit(sampledTokens: tokens)
         sampler.commit()
@@ -223,6 +267,28 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         // nodes only, no host sync; the loop materializes at finalization.
         // Rows with topLogprobs == 0 pay nothing beyond riding the batch's
         // shared capture (and the whole branch is skipped when NO row asks).
+        if let rawLogprobs = output.rawLogprobs {
+            let k = params.reduce(0) { max($0, $1.topLogprobs) }
+            pendingStepLogprobs = CBv2StepLogprobs(
+                rows: requestIDs,
+                topLogprobsPerRow: params.map(\.topLogprobs),
+                gathered: CBv2Logprobs.gather(
+                    rawLogprobs: rawLogprobs, sampledTokens: tokens, k: k))
+            logprobGatherCount += 1
+        } else {
+            pendingStepLogprobs = nil
+        }
+        return tokens
+    }
+
+    /// `draw`'s tail for `tokens` (the same statements): the state commits and
+    /// the lazy logprob gather. The top-k-first draw's tokens take it.
+    private func committed(
+        _ tokens: MLXArray, output: LogitsPipelineV2.Output, params: [CBv2SamplingParams],
+        requestIDs: [CBv2RequestID], pipeline: LogitsPipelineV2
+    ) -> MLXArray {
+        pipeline.commit(sampledTokens: tokens)
+        sampler.commit()
         if let rawLogprobs = output.rawLogprobs {
             let k = params.reduce(0) { max($0, $1.topLogprobs) }
             pendingStepLogprobs = CBv2StepLogprobs(
@@ -497,7 +563,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 penaltyRows: countRows, b: b, w: w, vocab: vocab)
         }
         let penaltyRows = params.map(CBv2MTPVerifyPenalties.appliesAny)
-        let greedyTokens = argMax(flat, axis: -1).asType(.int32)
+        let greedyTokens = SamplerV2.argMaxTokens(flat, parallel: parallelArgMax)
         let anyStochastic = params.contains {
             $0.temperature >= LogitsPipelineV2.greedyEpsilon
         }
@@ -556,6 +622,23 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         if anyTemperature {
             x = x / MLXArray(temps).reshaped([b * w, 1])
         }
+        // The step draw's top-k-first draw, in lockstep: the same candidates,
+        // the same draw, keyed by the same (seed, id, step), for the same
+        // batches (every sampled row on the top-k-first path). Greedy rows'
+        // launch tokens (their logits' argmax) give way to `greedyTokens`, as
+        // the masked row's merge below does. Typical acceptance reads the full
+        // probs, so it keeps the masked row.
+        if anyTopKPMinP, topKFirstDraw, vocab == topKFirstDrawVocabulary, typical == nil,
+            let drawn = topKFirstVerifyDraw(
+                x, topKs: topKs, topPs: topPs, minPs: minPs, greedyFlags: greedyFlags,
+                noiseRows: noiseRows)
+        {
+            let tokens =
+                parallelArgMax && !greedyFlags.contains(true)
+                ? drawn.reshaped([b, w])
+                : which(MLXArray(greedyFlags), greedyTokens, drawn).reshaped([b, w])
+            return (tokens, nil)
+        }
         if anyTopKPMinP {
             x = LogitsPipelineV2.applyTopKTopPMinP(
                 x,
@@ -567,9 +650,13 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         }
         let probs = softmax(x, axis: -1)
         let noise = sampler.verifyExponentialNoise(rows: noiseRows, vocab: vocab)
-        let sampledTokens = argMax(probs / noise, axis: -1).asType(.int32)
-        let greedyRows = MLXArray(greedyFlags)
-        let tokens = which(greedyRows, greedyTokens, sampledTokens).reshaped([b, w])
+        let sampledTokens = SamplerV2.argMaxTokens(probs / noise, parallel: parallelArgMax)
+        // `which(all false, greedy, sampled)` is `sampled`: the parallel path
+        // leaves the greedy argmax unevaluated when no row is greedy.
+        let tokens =
+            parallelArgMax && !greedyFlags.contains(true)
+            ? sampledTokens.reshaped([b, w])
+            : which(MLXArray(greedyFlags), greedyTokens, sampledTokens).reshaped([b, w])
         guard let typical else { return (tokens, nil) }
 
         // Typical floor per draft position, on the same filtered rows the
@@ -590,6 +677,30 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         }
         let exactPerPosition = MLXArray(exactRows).reshaped([b, w])[0..., ..<d]
         return (tokens, which(exactPerPosition, exact, typicalAccept))
+    }
+
+    /// `verifyWindow`'s top-k-first draw over its rows `x [rows, vocab]` (after
+    /// the temperature divide), or nil where the batch has a full-sort sampled
+    /// row or the draw does not cover it (`verifyWindow` then builds the masked
+    /// row as before).
+    private func topKFirstVerifyDraw(
+        _ x: MLXArray, topKs: [Int32], topPs: [Float], minPs: [Float], greedyFlags: [Bool],
+        noiseRows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]
+    ) -> MLXArray? {
+        let n = topKs.count
+        guard
+            let plan = LogitsPipelineV2.TopKFirstPlan(
+                topKs: topKs, sampled: greedyFlags.map { !$0 }, vocabSize: x.dim(-1),
+                enabled: LogitsPipelineV2.topKFirstActive),
+            !plan.needsFullSort
+        else { return nil }
+        let candidates = LogitsPipelineV2.topKFirstRows(
+            x, plan: plan, topK: MLXArray(topKs).reshaped([n, 1]),
+            topP: MLXArray(topPs).reshaped([n, 1]), minP: MLXArray(minPs).reshaped([n, 1]))
+        return CBv2TopKFirstDraw.draw(
+            x: x, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
+            greedy: greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil,
+            keys: sampler.verifyKeyWords(rows: noiseRows))
     }
 
     /// The repetition penalty per window position, as stage (2) of

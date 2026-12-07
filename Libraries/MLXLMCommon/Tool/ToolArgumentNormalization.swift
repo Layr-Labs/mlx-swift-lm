@@ -50,11 +50,29 @@ enum ToolArgumentNormalization {
     }
 
     static func normalize(_ call: ToolCall, tools: [[String: any Sendable]]?) -> ToolCall {
-        guard call.function.argumentPairs == nil, !call.function.arguments.isEmpty, let tools,
+        guard !call.function.arguments.isEmpty, let tools,
             let schema = ToolSchemaValidator.parametersSchema(
                 ofToolNamed: call.function.name, in: tools),
             let properties = schema["properties"] as? [String: any Sendable]
         else { return call }
+        if let pairs = call.function.argumentPairs {
+            // Ordered members (the Qwen XML dialect) read as the dictionary
+            // would, in place. Names the dictionary view folds together keep
+            // the call as parsed.
+            guard pairs.count == call.function.arguments.count else { return call }
+            var changed = false
+            let normalized = pairs.map { pair -> ToolCall.ArgumentPair in
+                let converted = normalize(
+                    pair.value, schema: properties[pair.name] as? [String: any Sendable])
+                if converted != pair.value { changed = true }
+                return .init(name: pair.name, value: converted)
+            }
+            guard changed,
+                let function = try? ToolCall.Function(
+                    name: call.function.name, argumentPairs: normalized)
+            else { return call }
+            return ToolCall(function: function, id: call.id)
+        }
         var arguments = call.function.arguments
         var changed = false
         for (key, value) in call.function.arguments {

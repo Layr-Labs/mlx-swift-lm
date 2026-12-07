@@ -8,6 +8,10 @@ public final class CBv2NativeBlockTextDecoder {
     private let tokenizer: any Tokenizer
     private let holdback: StopHoldback
     private let stopScalars: [[Unicode.Scalar]]
+    /// With a scope, the stop the holdback matched starts where the released
+    /// text ends; without one, at the earliest occurrence (today's search).
+    private let scoped: Bool
+    private var releasedScalars = 0
     private var tokens = [Int]()
     private var emitted = [UInt8]()
     public private(set) var matchedStopString = false
@@ -16,10 +20,14 @@ public final class CBv2NativeBlockTextDecoder {
     /// recovered by re-encoding the displayed prefix.
     public private(set) var stopTokenCount: Int?
 
-    public init(tokenizer: any Tokenizer, stopStrings: [String]) {
+    /// `stopScope` limits where stop strings apply (`CBv2StopStringScope`, as
+    /// `DetokenizerBridgeV2` takes it): for example not inside reasoning or a
+    /// tool-call frame. nil matches them over the whole output, as before.
+    public init(tokenizer: any Tokenizer, stopStrings: [String], stopScope: CBv2StopStringScope? = nil) {
         self.tokenizer = tokenizer
-        self.holdback = StopHoldback(stopStrings: stopStrings)
+        self.holdback = StopHoldback(stopStrings: stopStrings, scope: stopScope)
         self.stopScalars = stopStrings.filter { !$0.isEmpty }.map { Array($0.unicodeScalars) }
+        self.scoped = stopScope != nil
     }
 
     public func append(_ block: [Int], terminal: Bool = false) throws -> String {
@@ -42,17 +50,33 @@ public final class CBv2NativeBlockTextDecoder {
         emitted = bytes
         let scan = holdback.ingest(delta)
         matchedStopString = scan.stopped
-        if scan.stopped { stopTokenCount = try tokenBoundaryThroughStop(in: scalars) }
-        return scan.text + (terminal && !scan.stopped ? holdback.flush() : "")
+        if scan.stopped {
+            // The holdback releases everything before the match it stopped on,
+            // so with a scope that match starts where the released text ends (an
+            // earlier occurrence sits in a span the scope excludes).
+            let start = scoped ? releasedScalars + scan.text.unicodeScalars.count : nil
+            stopTokenCount = try tokenBoundaryThroughStop(in: scalars, matchStart: start)
+        }
+        let text = scan.text + (terminal && !scan.stopped ? holdback.flush() : "")
+        releasedScalars += text.unicodeScalars.count
+        return text
     }
 
-    private func tokenBoundaryThroughStop(in scalars: [Unicode.Scalar]) throws -> Int {
+    private func tokenBoundaryThroughStop(in scalars: [Unicode.Scalar], matchStart: Int?) throws -> Int {
         // Match the holdback's exact scalar semantics, not Foundation's
-        // canonically equivalent string search. Earliest start wins; for
-        // overlapping stops at that start, use the first completed delimiter.
+        // canonically equivalent string search. Earliest start wins (or, scoped,
+        // the start the holdback matched at); for overlapping stops at that
+        // start, use the first completed delimiter.
         var selected: (start: Int, end: Int)?
         for stop in stopScalars where stop.count <= scalars.count {
-            for start in 0...(scalars.count - stop.count) {
+            let starts: ClosedRange<Int>
+            if let matchStart {
+                guard matchStart + stop.count <= scalars.count else { continue }
+                starts = matchStart ... matchStart
+            } else {
+                starts = 0 ... (scalars.count - stop.count)
+            }
+            for start in starts {
                 guard scalars[start..<(start + stop.count)].elementsEqual(stop) else { continue }
                 let end = start + stop.count
                 if selected == nil || start < selected!.start

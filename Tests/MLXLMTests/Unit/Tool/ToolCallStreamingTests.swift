@@ -294,7 +294,11 @@ extension UnitTests {
                 let arguments = Self.decoded(run.calls.first?.arguments ?? "")
                 #expect(arguments?["mode"] == .int(420))
                 #expect(arguments?["append"] == .bool(true))
-                #expect(arguments?["path"] == .string("\r\nx\r\n"))
+                // One framing LF is trimmed by scalar, as the reference does: the
+                // value keeps its CR (`DARKBLOOM_TOOL_PARSER_FIXES`; off, CR LF stays whole).
+                #expect(
+                    arguments?["path"]
+                        == .string(ToolParserFixes.enabledInProcess ? "\r\nx\r" : "\r\nx\r\n"))
             }
         }
 
@@ -336,15 +340,23 @@ extension UnitTests {
             }
         }
 
+        /// Text after a `</parameter>` that is no tag makes that
+        /// `</parameter>` value text (`QwenXMLValueClose`); past it, the end
+        /// tag still ends the frame, so the call is malformed, as it was when
+        /// the value closed there (off).
         @Test func qwenTrailingTextAfterFunctionCloseIsMalformedOnceExposed() {
             let text =
                 "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n"
                 + "oops</function>\n</tool_call>"
-            for width in Self.widths {
-                let run = Self.run(.qwen35, text, width: width)
-                #expect(run.calls.first?.streamed == true)
-                #expect(run.failures == [.malformed])
-                #expect(run.parseFailures == 1)
+            for valueClose in [true, false] {
+                QwenXMLValueClose.$override.withValue(valueClose) {
+                    for width in Self.widths {
+                        let run = Self.run(.qwen35, text, width: width)
+                        #expect(run.calls.first?.streamed == true)
+                        #expect(run.failures == [.malformed], "\(valueClose)")
+                        #expect(run.parseFailures == 1)
+                    }
+                }
             }
         }
 

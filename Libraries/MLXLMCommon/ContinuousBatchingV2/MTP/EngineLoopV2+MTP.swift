@@ -9,6 +9,12 @@ import MLX
 
 extension EngineLoopV2 {
 
+    /// Whether a one-request round's window may be folded into the head
+    /// ahead of finalize: an unconstrained row, or a row inside a free span.
+    static func mtpPrefoldsRow(constrained: Bool, freeSpan: Bool) -> Bool {
+        !constrained || freeSpan
+    }
+
     /// Execute a plan containing MTP work. Graph construction includes seed
     /// decodes, frozen-KV drafting, target-authoritative verification, ordinary
     /// decode neighbors, and per-request prefill chunks.
@@ -152,6 +158,40 @@ extension EngineLoopV2 {
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)
             }
             step.nativeRootIDs = nativeShutdownState?.rootIDs(since: nativeMark) ?? []
+            // After the round's own submission and root set: the next round's
+            // head fold runs on the GPU behind this verification while the
+            // host reads the acceptance back. The head state owns its arrays.
+            // Only where the committed tokens are the window's target tokens
+            // (`verify.targetTokens`): not under typical acceptance (accepted
+            // drafts need not be the target's) nor for a grammar-verified row
+            // (its committed prefix is re-sampled under the grammar); a free
+            // span's targets are already masked.
+            if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
+                Self.mtpPrefoldsRow(
+                    constrained: scheduler.record(for: verify.rows[0].id)?.request
+                        .tokenConstraint != nil,
+                    freeSpan: verify.rows[0].freeSpan != nil),
+                let state = verify.rows[0].assistantState,
+                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+            {
+                let prefoldStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+                if let targets = stateful.prefoldVerifyWindow(
+                    targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                    draftTokens: verify.draftIDs, requestState: state)
+                {
+                    // The round is already submitted: never unwind it from
+                    // here. Unsubmitted, the fold runs with the next round.
+                    if (try? requireNativeWork()) != nil {
+                        asyncEval(targets)
+                        _ = try? nativeWorkSubmitted()
+                    }
+                    mtp.recordPrefoldWindow()
+                }
+                if CBv2StepProfiler.enabled {
+                    CBv2StepProfiler.record(
+                        "v2.mtp.prefold", seconds: CFAbsoluteTimeGetCurrent() - prefoldStart)
+                }
+            }
             shapes?.attach()
             return step
         } catch {

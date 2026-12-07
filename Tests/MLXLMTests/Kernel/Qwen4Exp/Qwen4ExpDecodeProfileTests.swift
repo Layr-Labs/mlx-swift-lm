@@ -180,6 +180,39 @@ extension KernelTests {
             }
         }
 
+        /// A compiled function whose body runs the profile hooks (as the
+        /// compiled MoE decode and GDN step bodies do) under a synchronized
+        /// sample, called through the trace marker: the hooks neither evaluate
+        /// nor record inside the trace (MLX forbids eval inside compile; it
+        /// trapped long-prompt prefill profiles), and the result is the body's.
+        @Test func hooksDoNotEvaluateInsideACompiledTrace() throws {
+            try Support.withEnvironment(
+                Self.flags([
+                    Self.fine: "1",
+                    "DARKBLOOM_QWEN4_DECODE_PROFILE_WARMUP": "0",
+                    "DARKBLOOM_QWEN4_DECODE_PROFILE_INTERVAL": "1",
+                ])
+            ) {
+                let started = Profile.now()
+                let sample = try #require(
+                    Profile.beginFine(inputs: Self.token, inputEmbeddings: nil, contextTokens: 3))
+                let compiled = compile { (args: [MLXArray]) -> [MLXArray] in
+                    [
+                        Profile.stage("traced") { args[0] * 2 },
+                        Profile.substage("traced.sub") { args[0] + 1 },
+                    ]
+                }
+                let x = MLXRandom.normal([4, 8], key: MLXRandom.key(8200))
+                let outputs = Profile.$tracing.withValue(true) { compiled([x]) }
+                #expect(Support.isEqual(outputs[0], x * 2))
+                #expect(Support.isEqual(outputs[1], x + 1))
+                #expect(sample.stageNs["traced"] == nil)
+                #expect(sample.stageNs["traced.sub"] == nil)
+                #expect(!Profile.tracing)
+                Profile.endFine(sample, logits: x, totalStart: started)
+            }
+        }
+
         /// `DARKBLOOM_QWEN4_DECODE_PROFILE=build` with a wider maximum width:
         /// the stages are timed without a forced evaluation.
         @Test func buildOnlySampleTimesConstruction() throws {

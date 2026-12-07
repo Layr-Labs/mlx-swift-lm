@@ -66,8 +66,9 @@ struct ResponsesStreamWriter {
     }
 
     mutating func finish() throws -> OpenAIResponse {
-        try closeItem()
         let incomplete = ["length", "content_filter"].contains(finishReason)
+        // The item open when the budget ran out was cut (`ResponsesIncompleteItem`).
+        try closeItem(status: incomplete && ResponsesIncompleteItem.isEnabled ? .incomplete : .completed)
         response.status = incomplete ? .incomplete : .completed
         if incomplete {
             response.incompleteDetails = .init(
@@ -89,9 +90,7 @@ struct ResponsesStreamWriter {
         }
         response.status = .failed
         response.error = .init(
-            code: error as? MLXOpenAIServiceError == .multipleToolCallsNotAllowed
-                ? "tool_noncompliance" : "server_error",
-            message: "Response generation failed")
+            code: StreamFailureClass.code(for: error), message: "Response generation failed")
         try emit("response.failed", ["response": encoded(response)])
         return response
     }
@@ -146,7 +145,7 @@ struct ResponsesStreamWriter {
             fields)
     }
 
-    private mutating func closeItem() throws {
+    private mutating func closeItem(status: OpenAIResponseStatus = .completed) throws {
         guard var item = openItem else { return }
         if item.type == "function_call" {
             try emit(
@@ -170,7 +169,7 @@ struct ResponsesStreamWriter {
             // Match the existing non-streaming reasoning representation.
             if reasoning { item.content = [.init(type: "reasoning_text", text: part.text)] }
         }
-        item.status = .completed
+        item.status = status
         try emit(
             "response.output_item.done",
             ["output_index": .int(response.output.count), "item": encoded(item)])

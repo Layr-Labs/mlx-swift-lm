@@ -84,12 +84,55 @@ public final class LogitsPipelineV2 {
     public struct Output {
         /// Fully transformed logits [B, vocab] (float32), ready for
         /// greedy argmax or Gumbel-max sampling. Masked tokens are -inf.
+        /// With `topKFirst`, the logits BEFORE stage (4): the sampler draws
+        /// from the top-k-first candidates instead (`CBv2TopKFirstDraw`).
         public let sampling: MLXArray
         /// log_softmax of the RAW logits [B, vocab], present only when at
         /// least one row requested logprobs. Consumers gather top-k lazily
         /// via `CBv2Logprobs`.
         public let rawLogprobs: MLXArray?
+        /// Stage (4)'s top-k-first candidates, when `topKFirstDraw` leaves
+        /// the scatter and the draw to `SamplerV2.sample(from:topKFirst:)`.
+        public let topKFirst: TopKFirstRows?
+
+        init(sampling: MLXArray, rawLogprobs: MLXArray?, topKFirst: TopKFirstRows? = nil) {
+            self.sampling = sampling
+            self.rawLogprobs = rawLogprobs
+            self.topKFirst = topKFirst
+        }
     }
+
+    /// `applyTopKFirst`'s tensors before its scatter, for a batch where every
+    /// sampled row takes the top-k-first path (`TopKFirstPlan.needsFullSort`
+    /// false): each row's `width` candidates best first (`sortedIndices`,
+    /// uint32), their logits, `filterSorted`'s kept mask, and the plan's greedy
+    /// rows (`topKFirstRows`).
+    public struct TopKFirstRows {
+        let sortedIndices: MLXArray
+        let sortedLogits: MLXArray
+        let keep: MLXArray
+        let greedyRows: MLXArray?
+
+        /// `applyTopKTopPMinP`'s result for these rows (`x` the logits the
+        /// candidates came from): the same ops, for a draw the kernel does not
+        /// cover.
+        func masked(_ x: MLXArray) -> MLXArray {
+            let candidates = putAlong(
+                LogitsPipelineV2.negativeInfinity(like: x), sortedIndices,
+                values: which(keep, sortedLogits, MLXArray(-Float.infinity)), axis: -1)
+            if let greedyRows {
+                return which(greedyRows, x, candidates)
+            }
+            return candidates
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_TOPK_FIRST_DRAW` via
+    /// `CBv2ModelCapabilities.topKFirstDrawVocabulary`: when every sampled row
+    /// takes the top-k-first path, stage (4) stops before its scatter and the
+    /// sampler draws from the candidates (`CBv2TopKFirstDraw`). Set once,
+    /// before `setRows`.
+    var topKFirstDraw = false
 
     public let vocabSize: Int
 
@@ -244,6 +287,13 @@ public final class LogitsPipelineV2 {
             ? TopKFirstPlan(
                 topKs: topKs, sampled: rows.map { $0.params.temperature >= Self.greedyEpsilon },
                 vocabSize: vocabSize) : nil
+        if let forced = Self.topKFirstForTesting {
+            topKFirst =
+                anyTopKPMinP
+                ? TopKFirstPlan(
+                    topKs: topKs, sampled: rows.map { $0.params.temperature >= Self.greedyEpsilon },
+                    vocabSize: vocabSize, enabled: forced) : nil
+        }
 
         biasMatrix = anyBias ? Self.buildBiasMatrix(rows: rows, vocabSize: vocabSize) : nil
 
@@ -381,6 +431,11 @@ public final class LogitsPipelineV2 {
 
         // (4) top-k / top-p / min-p via one descending sort + cumsum.
         if anyTopKPMinP, let topK, let topP, let minP {
+            if topKFirstDraw, let plan = topKFirst, !plan.needsFullSort {
+                return Output(
+                    sampling: x, rawLogprobs: rawLogprobs,
+                    topKFirst: Self.topKFirstRows(x, plan: plan, topK: topK, topP: topP, minP: minP))
+            }
             x = Self.applyTopKTopPMinP(x, topK: topK, topP: topP, minP: minP, topKFirst: topKFirst)
         }
 
@@ -457,6 +512,14 @@ public final class LogitsPipelineV2 {
     /// once per process.
     public static let topKFirstEnabled = topKFirstSwitch(
         environment: ProcessInfo.processInfo.environment)
+
+    /// Tests only: replaces `topKFirstEnabled` for plans `setRows` and MTP
+    /// verification's top-k-first draw build inside the task.
+    @TaskLocal static var topKFirstForTesting: Bool?
+
+    /// The switch as the top-k-first draw reads it: `topKFirstEnabled` unless a
+    /// test sets `topKFirstForTesting`.
+    static var topKFirstActive: Bool { topKFirstForTesting ?? topKFirstEnabled }
 
     static func topKFirstSwitch(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_TOPK_FIRST"] else { return false }
@@ -588,6 +651,40 @@ public final class LogitsPipelineV2 {
 
     private static func negativeInfinity(like logits: MLXArray) -> MLXArray {
         full(logits.shape, values: MLXArray(-Float.infinity), dtype: logits.dtype)
+    }
+
+    /// Stage (4)'s candidates for a batch `plan` sends wholly down the
+    /// top-k-first path (`plan.needsFullSort` false), for the top-k-first draw:
+    /// `applyTopKFirst`'s ops up to its kept mask, the same ops in the same
+    /// order on the same inputs (so the same values), without its scatter.
+    static func topKFirstRows(
+        _ logits: MLXArray, plan: TopKFirstPlan, topK: MLXArray, topP: MLXArray, minP: MLXArray
+    ) -> TopKFirstRows {
+        precondition(!plan.needsFullSort, "the top-k-first draw takes no full-sort row")
+        let width = plan.width
+        let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
+        let candidateLogits = takeAlong(logits, candidates, axis: -1)
+        let order = argSort(-candidateLogits, axis: -1)
+        let sortedIndices = takeAlong(candidates, order, axis: -1)
+        let sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        let probs = exp(sortedLogits - logSumExp(logits, axis: -1, keepDims: true))
+        let keep = topKFirstKept(
+            probs: probs, ranks: ranks(width), topK: topK, topP: topP, minP: minP)
+        return TopKFirstRows(
+            sortedIndices: sortedIndices, sortedLogits: sortedLogits, keep: keep,
+            greedyRows: plan.greedyRows)
+    }
+
+    /// `filterSorted`'s kept mask (its ops, in its order) for `topKFirstRows`.
+    private static func topKFirstKept(
+        probs: MLXArray, ranks: MLXArray, topK: MLXArray, topP: MLXArray, minP: MLXArray
+    ) -> MLXArray {
+        let cumulative = cumsum(probs, axis: -1)
+        var keep = ranks .< topK
+        keep = keep .&& ((cumulative - probs) .<= topP)
+        let maxProb = probs[0..., ..<1]
+        keep = keep .&& (probs .>= (minP * maxProb))
+        return keep
     }
 
     /// `[1, count]` int32 ranks `0 ..< count`, built once per count.

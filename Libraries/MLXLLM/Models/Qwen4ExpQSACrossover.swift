@@ -26,7 +26,8 @@ extension Qwen4ExpGatheredQSA {
         queryHeads: Int, kvHeads: Int, headDim: Int, indexerHeadDim: Int,
         compressRatio: Int, tokenBudget: Int, scale: Float,
         indexKeyNorm: (MLXArray) -> MLXArray,
-        applyIndexRope: (MLXArray, MLXArray) -> MLXArray
+        applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        incrementalDecode: Bool = false
     ) -> MLXArray {
         let length = queries.dim(2)
         precondition(cache.qwen4SerializesRectangularAttention)
@@ -49,7 +50,8 @@ extension Qwen4ExpGatheredQSA {
                 let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
                     cache: cache, compressRatio: compressRatio,
                     logicalTokens: views[0].keys.dim(2),
-                    indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope)
+                    indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+                    incrementalDecode: incrementalDecode)
                 outputs.append(attendDecode(
                     queries: q, keys: views[0].keys, values: views[0].values,
                     indexQueries: indexQueries[0..., range, 0..., 0...], pooledIndexKeys: pooled,

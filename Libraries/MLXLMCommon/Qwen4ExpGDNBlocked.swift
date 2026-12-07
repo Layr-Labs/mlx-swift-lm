@@ -13,6 +13,7 @@
 
 import Foundation
 import MLX
+import os
 
 package enum Qwen4ExpGDNBlockedSeq: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_BLOCKED"
@@ -390,6 +391,69 @@ package func gatedDeltaBlockedSeq(
 }
 
 // MARK: - Opt-in software-pipelined prefill (oMLX `gated_delta_pipelined`)
+
+/// Qwen4 prompt windows on `gated_delta_step_packed` (`GatedDeltaPrefill`):
+/// eight lanes own a value row, four rows per SIMD group. Each lane runs
+/// four of the stock kernel's 32 lanes (its four contiguous Dk values each,
+/// with the stock per-element Kahan source), then combines the four
+/// chains and the eight lanes in `simd_sum`'s ascending butterfly order:
+/// the chain pairs (xor 1, 2) inside the lane, then xor 4, 8 and 16 as
+/// xor 1, 2 and 4 shuffles within the row group. Where `simd_sum` lowers
+/// to that butterfly (Apple M5), each row's two dots, and so `y` and the
+/// state, are the stock `gated_delta_step`'s, which the blocked kernel
+/// also reproduces (32 lanes, four values each, Kahan dot, `simd_sum`).
+/// The first prompt window of each geometry runs `GatedDeltaPrefill`'s
+/// probe (a 32-position window against the stock kernel) as a guard and
+/// logs one line with the outcome and its cost; on a mismatch the blocked
+/// kernel runs. Kill: DARKBLOOM_QWEN4_GDN_PACKED=0.
+package enum Qwen4ExpGDNPacked: Sendable {
+    package static let envFlag = "DARKBLOOM_QWEN4_GDN_PACKED"
+
+    package static func isEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var decided: [GatedDeltaPrefill.Geometry: Bool] = [:]
+    private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4GDNPacked")
+
+    /// Whether `geometry` takes the packed kernel. The first call per
+    /// geometry runs the probe and logs the outcome and its duration.
+    static func selected(_ geometry: GatedDeltaPrefill.Geometry) -> Bool {
+        if let known = lock.withLock({ decided[geometry] }) { return known }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let packed =
+            GatedDeltaPrefill.kernel(
+                T: Qwen4ExpGDNBlockedSeq.minT, keyHeadDim: GatedDeltaPrefill.keyHeadDim,
+                hasMask: false, geometry: geometry) == .packed
+        let milliseconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        lock.withLock { decided[geometry] = packed }
+        logger.notice(
+            "qwen4_gdn_packed dtype=\(String(describing: geometry.dtype), privacy: .public) hk=\(geometry.keyHeads, privacy: .public) hv=\(geometry.valueHeads, privacy: .public) dv=\(geometry.valueHeadDim, privacy: .public) \(packed ? "packed" : "fallback: blocked kernel (probe mismatch or packed off)", privacy: .public) probe_ms=\(String(format: "%.1f", milliseconds), privacy: .public)"
+        )
+        return packed
+    }
+
+    /// The packed kernel's result for an unmasked Qwen4 prompt window, or
+    /// nil (kill switch, geometry, or the probe's mismatch on this GPU).
+    package static func update(
+        q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, state: MLXArray
+    ) -> (MLXArray, MLXArray)? {
+        guard isEnabled(), q.dim(3) == GatedDeltaPrefill.keyHeadDim,
+            GatedDeltaPrefill.matchesGeometry(
+                T: q.dim(1), keyHeadDim: q.dim(3), valueHeadDim: v.dim(3)),
+            selected(
+                .init(
+                    dtype: q.dtype, keyHeads: q.dim(2), valueHeads: v.dim(2),
+                    valueHeadDim: v.dim(3)))
+        else { return nil }
+        return gatedDeltaKernelPrefill(.packed, q: q, k: k, v: v, g: g, beta: beta, state: state)
+    }
+}
 
 /// oMLX's `gated_delta_pipelined` kernel (jundot/omlx v0.8.5, Apache-2.0),
 /// generated for 12-token blocks: 8 lanes own a value row (16 fp32 state

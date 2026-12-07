@@ -141,24 +141,45 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard text.hasPrefix("call:"), text.hasSuffix("}") else { return nil }
         } else {
-            for tag in wrapperTags { text = text.replacingOccurrences(of: tag, with: "") }
+            for tag in wrapperTags {
+                text =
+                    ToolParserFixes.isEnabled
+                    ? text.replacingOccurrences(of: tag, with: "", options: .literal)
+                    : text.replacingOccurrences(of: tag, with: "")
+            }
         }
+
+        // With `ToolParserFixes` the frame is read by Unicode scalar: a mark
+        // that joins a brace into one `Character` does not hide it.
+        let byScalar = ToolParserFixes.isEnabled
 
         // Pattern: call:(\w+)\{(.*?)\}
         // Find "call:" followed by function name and arguments in braces
-        guard let callRange = text.range(of: "call:") else { return nil }
+        guard
+            let callRange = byScalar
+                ? text.range(of: "call:", options: .literal) : text.range(of: "call:")
+        else { return nil }
 
         let remaining = String(text[callRange.upperBound...])
 
         // Extract function name (word characters until {)
-        guard let braceStart = remaining.firstIndex(of: "{") else { return nil }
+        guard
+            let braceStart = byScalar
+                ? remaining.unicodeScalars.firstIndex(of: "{") : remaining.firstIndex(of: "{")
+        else { return nil }
         let rawFuncName = String(remaining[..<braceStart])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let funcName = resolveFunctionName(rawFuncName, tools: tools) else { return nil }
 
         // Extract arguments string (everything between { and })
-        guard let braceEnd = remaining.lastIndex(of: "}") else { return nil }
-        let argsStr = String(remaining[remaining.index(after: braceStart) ..< braceEnd])
+        guard
+            let braceEnd = byScalar
+                ? remaining.unicodeScalars.lastIndex(of: "}") : remaining.lastIndex(of: "}")
+        else { return nil }
+        let argumentsStart =
+            byScalar ? remaining.unicodeScalars.index(after: braceStart) : remaining.index(after: braceStart)
+        guard argumentsStart <= braceEnd else { return nil }
+        let argsStr = String(remaining[argumentsStart ..< braceEnd])
         guard let arguments = parseArguments(argsStr, funcName: funcName, tools: tools)
         else { return nil }
 
@@ -173,7 +194,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             let close = scanner.endOfToolObject(in: frame, openedAt: open),
             let call = parse(content: String(frame[...close]), tools: tools)
         else { return nil }
-        frame = frame[frame.index(after: close)...].drop(while: \.isWhitespace)
+        frame = frame[scanner.index(after: close, in: frame)...].drop(while: \.isWhitespace)
         // The close is one special token on the catalog model. A text stream
         // may also stop partway through that tag after a whole argument body.
         if acceptedEndTags.contains(where: { $0.hasPrefix(frame) }) {
@@ -310,11 +331,38 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         return decodeJSONString(key) ?? key
     }
 
+    // The compatibility path (unconstrained output the strict parser refuses)
+    // also reads by Unicode scalar with `ToolParserFixes`: a `Character` joins
+    // a Prepend scalar (U+0600…) with a closing `<|"|>`'s `<` and a combining
+    // mark, ZWJ or VS16 with an opening one's `>`, which hid the marker.
+    private var compatByScalar: Bool { ToolParserFixes.isEnabled }
+
+    private func unit(_ text: String, at index: String.Index) -> Character {
+        compatByScalar ? Character(text.unicodeScalars[index]) : text[index]
+    }
+
+    private func step(_ text: String, from index: String.Index) -> String.Index {
+        compatByScalar ? text.unicodeScalars.index(after: index) : text.index(after: index)
+    }
+
     private func parseValue(_ rawValue: String) -> any Sendable {
-        for marker in quoteMarkers where rawValue.hasPrefix(marker) && rawValue.hasSuffix(marker) {
-            let start = rawValue.index(rawValue.startIndex, offsetBy: marker.count)
-            let end = rawValue.index(rawValue.endIndex, offsetBy: -marker.count)
-            return String(rawValue[start ..< end])
+        if compatByScalar {
+            let scalars = rawValue.unicodeScalars
+            for marker in quoteMarkers {
+                let markerScalars = marker.unicodeScalars
+                guard scalars.count >= 2 * markerScalars.count, scalars.starts(with: markerScalars),
+                    scalars.reversed().starts(with: markerScalars.reversed())
+                else { continue }
+                let start = scalars.index(scalars.startIndex, offsetBy: markerScalars.count)
+                let end = scalars.index(scalars.endIndex, offsetBy: -markerScalars.count)
+                return String(rawValue[start ..< end])
+            }
+        } else {
+            for marker in quoteMarkers where rawValue.hasPrefix(marker) && rawValue.hasSuffix(marker) {
+                let start = rawValue.index(rawValue.startIndex, offsetBy: marker.count)
+                let end = rawValue.index(rawValue.endIndex, offsetBy: -marker.count)
+                return String(rawValue[start ..< end])
+            }
         }
         if let string = decodeJSONString(rawValue) {
             return string
@@ -347,10 +395,19 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
 
         while index < text.endIndex {
             if !inJSONString,
-                let marker = quoteMarkers.first(where: { text[index...].hasPrefix($0) })
+                let marker = quoteMarkers.first(where: {
+                    compatByScalar
+                        ? text.unicodeScalars[index...].starts(with: $0.unicodeScalars)
+                        : text[index...].hasPrefix($0)
+                })
             {
-                let afterStart = text.index(index, offsetBy: marker.count)
-                if let end = text.range(of: marker, range: afterStart ..< text.endIndex) {
+                let afterStart =
+                    compatByScalar
+                    ? text.unicodeScalars.index(index, offsetBy: marker.unicodeScalars.count)
+                    : text.index(index, offsetBy: marker.count)
+                if let end = text.range(
+                    of: marker, options: compatByScalar ? .literal : [], range: afterStart ..< text.endIndex)
+                {
                     index = end.upperBound
                     continue
                 }
@@ -359,28 +416,28 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             if inJSONString {
                 if isEscaped {
                     isEscaped = false
-                } else if text[index] == "\\" {
+                } else if unit(text, at: index) == "\\" {
                     isEscaped = true
-                } else if text[index] == "\"" {
+                } else if unit(text, at: index) == "\"" {
                     inJSONString = false
                 }
-                index = text.index(after: index)
+                index = step(text, from: index)
                 continue
             }
 
-            if text[index] == "\"" {
+            if unit(text, at: index) == "\"" {
                 inJSONString = true
-                index = text.index(after: index)
+                index = step(text, from: index)
                 continue
             }
 
-            switch text[index] {
+            switch unit(text, at: index) {
             case "{", "[":
                 depth += 1
             case "}", "]":
                 depth = max(0, depth - 1)
             case separator where depth == 0:
-                let next = text.index(after: index)
+                let next = step(text, from: index)
                 if startsArgument(in: text, at: next) {
                     result.append(String(text[start ..< index]))
                     start = next
@@ -388,7 +445,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             default:
                 break
             }
-            index = text.index(after: index)
+            index = step(text, from: index)
         }
 
         result.append(String(text[start ..< text.endIndex]))
@@ -400,15 +457,15 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         at start: String.Index
     ) -> Bool {
         var keyStart = start
-        while keyStart < text.endIndex, text[keyStart].isWhitespace {
-            keyStart = text.index(after: keyStart)
+        while keyStart < text.endIndex, unit(text, at: keyStart).isWhitespace {
+            keyStart = step(text, from: keyStart)
         }
 
         var index = keyStart
         var inJSONString = false
         var isEscaped = false
         while index < text.endIndex {
-            let character = text[index]
+            let character = unit(text, at: index)
             if inJSONString {
                 if isEscaped {
                     isEscaped = false
@@ -425,7 +482,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             } else if character == "," || character == "{" || character == "}" {
                 return false
             }
-            index = text.index(after: index)
+            index = step(text, from: index)
         }
         return false
     }
@@ -437,18 +494,20 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
     ) -> ToolCall? {
         guard let startTag, let endTag else { return nil }
 
-        // Strip tags if present
+        // Strip tags if present (literally with `ToolParserFixes`: a mark
+        // that joins a tag's `<` or `>` into one `Character` does not hide it).
+        let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
         var text = content[...]
-        if let startRange = text.range(of: startTag) {
+        if let startRange = text.range(of: startTag, options: literal) {
             text = text[startRange.upperBound...]
         }
-        if let endRange = text.range(of: endTag) {
+        if let endRange = text.range(of: endTag, options: literal) {
             text = text[..<endRange.lowerBound]
         }
 
         // Pattern: call:(\w+)\{(.*)\}, where the closing brace is the one that
         // balances the opening brace rather than the first or last in the text.
-        guard let callRange = text.range(of: "call:") else { return nil }
+        guard let callRange = text.range(of: "call:", options: literal) else { return nil }
         let remaining = text[callRange.upperBound...]
 
         guard let braceStart = scanner.firstTopLevelIndex(of: "{", in: remaining),
@@ -458,7 +517,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         let funcName = String(remaining[..<braceStart])
         guard !funcName.isEmpty else { return nil }
 
-        let body = remaining[remaining.index(after: braceStart) ..< braceEnd]
+        let body = remaining[scanner.index(after: braceStart, in: remaining) ..< braceEnd]
         var arguments: [String: any Sendable] = [:]
 
         // Each field is `key:value`. Splitting at top level keeps a comma that
@@ -469,7 +528,7 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             let key = Self.unmarked(field[..<colon].trimmingWhitespace(), marker: marker)
             guard !key.isEmpty else { continue }
 
-            let rawValue = field[field.index(after: colon)...].trimmingWhitespace()
+            let rawValue = field[scanner.index(after: colon, in: field)...].trimmingWhitespace()
             arguments[key] = value(
                 of: rawValue, key: key, funcName: funcName, marker: marker, tools: tools)
         }
@@ -493,10 +552,14 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         marker: String,
         tools: [[String: any Sendable]]?
     ) -> any Sendable {
-        if rawValue.hasPrefix(marker) {
-            let contentStart = rawValue.index(rawValue.startIndex, offsetBy: marker.count)
+        let byScalar = ToolParserFixes.isEnabled
+        if byScalar ? rawValue.unicodeScalars.starts(with: marker.unicodeScalars) : rawValue.hasPrefix(marker) {
+            let contentStart =
+                byScalar
+                ? rawValue.unicodeScalars.index(rawValue.startIndex, offsetBy: marker.unicodeScalars.count)
+                : rawValue.index(rawValue.startIndex, offsetBy: marker.count)
             let unescaped =
-                rawValue[contentStart...].range(of: marker)
+                rawValue[contentStart...].range(of: marker, options: byScalar ? .literal : [])
                 .map { String(rawValue[contentStart ..< $0.lowerBound]) }
                 ?? String(rawValue[contentStart...])
             return convertParameterValue(
@@ -647,11 +710,18 @@ struct GemmaArgumentValueParser {
     private let text: String
     private let rejectDuplicates: Bool
     private var index: String.Index
+    /// `ToolParserFixes`: the text is read by Unicode scalar. A `Character`
+    /// joins a Prepend scalar (U+0600…) with the `<` of a closing `<|"|>`,
+    /// and a combining mark, ZWJ or VS16 with the `>` of an opening one, so
+    /// reading by `Character` missed the marker: a value swallowed the next
+    /// argument, or kept its markers.
+    private let byScalar: Bool
 
     init(_ text: String, rejectDuplicates: Bool = false) {
         self.text = text
         self.rejectDuplicates = rejectDuplicates
         self.index = text.startIndex
+        self.byScalar = ToolParserFixes.isEnabled
     }
 
     /// One complete value with nothing but whitespace around it, or nil.
@@ -688,9 +758,9 @@ struct GemmaArgumentValueParser {
 
     private mutating func parseValue(schema: [String: any Sendable]? = nil) -> Literal? {
         skipWhitespace()
-        for marker in ["<|\"|>", "<escape>"] where text[index...].hasPrefix(marker) {
-            advance(marker.count)
-            guard let range = text.range(of: marker, range: index ..< text.endIndex) else {
+        for marker in ["<|\"|>", "<escape>"] where startsHere(marker) {
+            advance(over: marker)
+            guard let range = nextMarker(marker, from: index) else {
                 return nil
             }
             let value = String(text[index ..< range.lowerBound])
@@ -728,7 +798,7 @@ struct GemmaArgumentValueParser {
         if consume("true") { return .bare("true", .bool(true)) }
         if consume("false") { return .bare("false", .bool(false)) }
         if consume("null") { return .bare("null", .null) }
-        if text[index...].hasPrefix("\""), let string = parseJSONString() {
+        if startsHere("\""), let string = parseJSONString() {
             return .string(string)
         }
         return parseNumber()
@@ -775,11 +845,11 @@ struct GemmaArgumentValueParser {
 
     private mutating func parseKey(schema: [String: any Sendable]?) -> String? {
         skipWhitespace()
-        if text[index...].hasPrefix("\"") { return parseJSONString() }
+        if startsHere("\"") { return parseJSONString() }
         let start = index
         var containsComma = false
         while index < text.endIndex {
-            let character = text[index]
+            let character = unit(at: index)
             if character == ":" { break }
             if character == "," { containsComma = true }
             if character == "{" || character == "}" || character == "["
@@ -787,7 +857,7 @@ struct GemmaArgumentValueParser {
             {
                 return nil
             }
-            index = text.index(after: index)
+            index = step(from: index)
         }
         let key = text[start ..< index].trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !containsComma || Self.declares(key, in: schema) else { return nil }
@@ -799,8 +869,8 @@ struct GemmaArgumentValueParser {
         guard consume("\"") else { return nil }
         var escaped = false
         while index < text.endIndex {
-            let character = text[index]
-            index = text.index(after: index)
+            let character = unit(at: index)
+            index = step(from: index)
             if escaped {
                 escaped = false
             } else if character == "\\" {
@@ -816,12 +886,12 @@ struct GemmaArgumentValueParser {
     private mutating func parseNumber() -> Literal? {
         let start = index
         while index < text.endIndex {
-            let character = text[index]
+            let character = unit(at: index)
             guard
                 character.isNumber || character == "-" || character == "+"
                     || character == "." || character == "e" || character == "E"
             else { break }
-            index = text.index(after: index)
+            index = step(from: index)
         }
         guard start != index else { return nil }
         let raw = String(text[start ..< index])
@@ -832,18 +902,42 @@ struct GemmaArgumentValueParser {
 
     private mutating func consume(_ literal: String) -> Bool {
         skipWhitespace()
-        guard text[index...].hasPrefix(literal) else { return false }
-        advance(literal.count)
+        guard startsHere(literal) else { return false }
+        advance(over: literal)
         return true
     }
 
     private mutating func skipWhitespace() {
-        while index < text.endIndex, text[index].isWhitespace {
-            index = text.index(after: index)
+        while index < text.endIndex, unit(at: index).isWhitespace {
+            index = step(from: index)
         }
     }
 
-    private mutating func advance(_ count: Int) {
-        index = text.index(index, offsetBy: count)
+    /// Whether `literal` starts at `index`.
+    private func startsHere(_ literal: String) -> Bool {
+        guard byScalar else { return text[index...].hasPrefix(literal) }
+        return text.unicodeScalars[index...].starts(with: literal.unicodeScalars)
+    }
+
+    private mutating func advance(over literal: String) {
+        index =
+            byScalar
+            ? text.unicodeScalars.index(index, offsetBy: literal.unicodeScalars.count)
+            : text.index(index, offsetBy: literal.count)
+    }
+
+    /// The next `marker` at or after `start`.
+    private func nextMarker(_ marker: String, from start: String.Index) -> Range<String.Index>? {
+        guard byScalar else { return text.range(of: marker, range: start ..< text.endIndex) }
+        return text.range(of: marker, options: .literal, range: start ..< text.endIndex)
+    }
+
+    /// The unit at `position`: its `Character`, or (`byScalar`) its scalar.
+    private func unit(at position: String.Index) -> Character {
+        byScalar ? Character(text.unicodeScalars[position]) : text[position]
+    }
+
+    private func step(from position: String.Index) -> String.Index {
+        byScalar ? text.unicodeScalars.index(after: position) : text.index(after: position)
     }
 }

@@ -136,6 +136,8 @@ final class CBv2MTPRoundInFlight {
         /// Lazy [B, 1+k, H] pre-norm hidden — the next carry is gathered
         /// from it at the finalize sync (index = accepted position).
         let lastHidden: MLXArray
+        /// `[B, 1 + k]` int32: the target's token after each verify column.
+        var targetTokens: MLXArray
         /// Raw target window retained only when a row has a grammar. Its
         /// committed prefix is sampled with the ordinary sampler at finalize.
         var constraintLogits: MLXArray? = nil
@@ -328,6 +330,49 @@ final class CBv2MTPRoundDriver {
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
 
+    /// `DARKBLOOM_CBV2_MTP_COLD_REFRESH=0/false/no/off` turns the cold-outlier
+    /// refresh off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); on for
+    /// every drafter otherwise. On a cold Metal pipeline cache a window
+    /// width's first rounds compile kernels (Qwen 3.6 35B on an M5 Ultra:
+    /// depth-1 rounds at 35-90 ms against a warm 11.6 ms), the policy parked
+    /// at depth zero, and its chained plain steps never measured a round
+    /// again (7 drafts in 512 tokens). Read once; tokens are unaffected.
+    static let envColdRefresh: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_COLD_REFRESH"]
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw.lowercased())
+    }()
+    /// Tests may set it before the driver measures its first step.
+    var coldRefreshEnabled = CBv2MTPRoundDriver.envColdRefresh
+
+    /// `DARKBLOOM_CBV2_MTP_COST_TRACE=1/true/yes/on` writes one stderr line per
+    /// isolated raw cost sample (diagnostics). Read once.
+    static let envCostTrace: Bool = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_COST_TRACE"]
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw.lowercased())
+    }()
+
+    private static func traceCost(
+        bucket: Int, depth: Int, reason: String, sampleNanos: Double, steady: Bool,
+        outlier: Bool, before: Double?, after: Double?
+    ) {
+        func ms(_ nanos: Double?) -> String {
+            guard let nanos else { return "-" }
+            return String(format: "%.2f", nanos / 1e6)
+        }
+        var line = "CBV2_MTP_COST bucket=\(bucket) depth=\(depth) reason=\(reason)"
+        line += " sample_ms=\(ms(sampleNanos)) steady=\(steady) outlier=\(outlier)"
+        line += " estimate_ms=\(ms(before))->\(ms(after))\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
+    private func newRawCostEstimator() -> CBv2MTPRawCostEstimator {
+        CBv2MTPRawCostEstimator(
+            refreshesColdEstimates: drafter.refreshesColdCostEstimates,
+            refreshesColdOutliers: coldRefreshEnabled)
+    }
+
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
     private(set) var roundMarks: [CBv2RequestID: Int] = [:]
     /// Plan-scoped: eligible rows without a valid carry — their decode step
@@ -379,6 +424,15 @@ final class CBv2MTPRoundDriver {
     /// chained and general paths), applied after every other clamp. Nil in
     /// production.
     var planDepthLimitForTesting: ((_ committedTokens: [Int]) -> Int?)?
+    /// Test-only replacement for the drafter's cohort cap
+    /// (`.some(nil)`: no cap). Nil in production.
+    var cohortMaximumDraftRowsForTesting: Int??
+    /// Test-only replacement for the drafter's
+    /// `constrainedRowsDraftOnlyAlone`. Nil in production.
+    var constrainedRowsDraftOnlyAloneForTesting: Bool?
+    /// Test-only replacement for the drafter's
+    /// `constrainedRowsMaximumDraftRows`. Nil in production.
+    var constrainedRowsMaximumDraftRowsForTesting: Int?
 
     private init(
         config: CBv2MTPConfig, drafter: any CBv2MTPDrafter,
@@ -446,6 +500,8 @@ final class CBv2MTPRoundDriver {
         self.depthController = CBv2MTPDepthController(
             maxDepth: self.config.maxDraftTokens, fixedDepth: self.config.fixedDraftTokens,
             fixedDepthByDecodeRows: self.config.fixedDraftTokensByDecodeRows,
+            maxDepthByDecodeRows: Self.maximumDepthByDecodeRows(
+                drafter: drafter, rows: self.config.maxSpeculativeBatch),
             useCommittedDecodeBaseline: supportsOrdinaryDecodeChaining
                 && drafter.supportsTargetPrefixAcceptance
                 && !(drafter is any CBv2MTPRequestStatefulDrafter))
@@ -639,8 +695,33 @@ final class CBv2MTPRoundDriver {
     /// zero beyond the batch gate, otherwise the automatic envelope. Deadline
     /// projection mirrors it without touching controller state.
     func speculationDepthCeiling(decodeRows: Int) -> Int {
-        decodeRows > config.maxSpeculativeBatch
-            ? 0 : maximumAutomaticDepth(plannedDecodeRows: decodeRows)
+        guard decodeRows <= config.maxSpeculativeBatch else { return 0 }
+        let automatic = maximumAutomaticDepth(plannedDecodeRows: decodeRows)
+        guard let cap = depthController.depthCap(plannedDecodeRows: decodeRows) else {
+            return automatic
+        }
+        return min(automatic, cap)
+    }
+
+    /// The drafter's width caps for plans of 1 ... `rows` decode rows
+    /// (`CBv2MTPRequestStatefulDrafter.cohortMaximumDraftDepth(decodeRows:)`;
+    /// an uncapped width takes the tested maximum); nil when no width is
+    /// capped, as for every drafter that keeps the default.
+    static func maximumDepthByDecodeRows(drafter: any CBv2MTPDrafter, rows: Int) -> [Int]? {
+        guard let stateful = drafter as? any CBv2MTPRequestStatefulDrafter, rows > 0 else {
+            return nil
+        }
+        let caps = (1 ... rows).map { stateful.cohortMaximumDraftDepth(decodeRows: $0) }
+        guard caps.contains(where: { $0 != nil }) else { return nil }
+        return caps.map { $0 ?? CBv2MTPConfig.testedMaxDraftTokens }
+    }
+
+    /// Test-only replacement for the drafter's width caps (see
+    /// `maximumDepthByDecodeRows`; nil: no cap). Production reads the
+    /// drafter once, when the driver is built.
+    var maximumDepthByDecodeRowsForTesting: [Int]? {
+        get { depthController.maxDepthByDecodeRows }
+        set { depthController.setMaxDepthByDecodeRows(newValue) }
     }
 
     private func verificationLimitedDecision(
@@ -943,7 +1024,7 @@ final class CBv2MTPRoundDriver {
         let acceptance = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
         let cost =
             rawCostEstimators[decodeRowBucket]
-            ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
+            ?? newRawCostEstimator()
         let cappedOffer = min(
             offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
         if let copied = copiedDraftDepth(
@@ -1000,15 +1081,19 @@ final class CBv2MTPRoundDriver {
     }
 
     /// A refreshing estimator's due re-measurement
-    /// (`CBv2MTPRawCostEstimator.staleProbeDepth`) when it is deeper than the
-    /// policy's choice; otherwise the choice. Tokens are unaffected.
+    /// (`CBv2MTPRawCostEstimator.staleProbeDepth`, else `coldProbeDepth`)
+    /// when it is deeper than the policy's choice; otherwise the choice.
+    /// Tokens are unaffected.
     static func refreshingStaleCost(
         _ selected: Int, cost: CBv2MTPRawCostEstimator, cap: Int
     ) -> Int {
-        guard let probe = cost.staleProbeDepth(upTo: cap), probe > selected else {
-            return selected
+        if let probe = cost.staleProbeDepth(upTo: cap), probe > selected {
+            return probe
         }
-        return probe
+        if let probe = cost.coldProbeDepth(upTo: cap), probe > selected {
+            return probe
+        }
+        return selected
     }
 
     /// `DARKBLOOM_CBV2_MTP_BATCH_DEPTH=0/false/no/off` keeps the minimum of
@@ -1055,7 +1140,7 @@ final class CBv2MTPRoundDriver {
         }
         let cost =
             rawCostEstimators[decodeRowBucket]
-            ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
+            ?? newRawCostEstimator()
         if chainedProbe(decodeRowBucket: decodeRowBucket, cost: cost, advances: advancesProbe) {
             return 0
         }
@@ -1292,6 +1377,13 @@ final class CBv2MTPRoundDriver {
         metricsLock.unlock()
     }
 
+    /// One verify window folded ahead (`CBv2MTPMetrics.prefoldWindows`).
+    func recordPrefoldWindow() {
+        metricsLock.lock()
+        metrics.prefoldWindows += 1
+        metricsLock.unlock()
+    }
+
     func recordSeedSteps(_ count: Int) {
         guard count > 0 else { return }
         metricsLock.lock()
@@ -1401,6 +1493,31 @@ final class CBv2MTPRoundDriver {
             decodeRowBucket: measurement.decision.decodeRowBucket, wallTimeNanos: elapsed)
     }
 
+    /// Plans with at least this many decode rows run at depth zero
+    /// (`CBv2MTPRequestStatefulDrafter.cohortMaximumDraftRows`); nil: no cap.
+    var cohortMaximumDraftRows: Int? {
+        cohortMaximumDraftRowsForTesting
+            ?? (drafter as? any CBv2MTPRequestStatefulDrafter)?.cohortMaximumDraftRows
+    }
+
+    /// A grammar-verified row drafts only as the plan's one decode row
+    /// (`CBv2MTPRequestStatefulDrafter.constrainedRowsDraftOnlyAlone`).
+    var constrainedRowsDraftOnlyAlone: Bool {
+        constrainedRowsDraftOnlyAloneForTesting
+            ?? (drafter as? any CBv2MTPRequestStatefulDrafter)?.constrainedRowsDraftOnlyAlone
+            ?? false
+    }
+
+    /// The most decode rows a plan may hold and still let a grammar-verified
+    /// row draft (`CBv2MTPRequestStatefulDrafter.constrainedRowsMaximumDraftRows`).
+    var constrainedRowsMaximumDraftRows: Int {
+        max(
+            1,
+            constrainedRowsMaximumDraftRowsForTesting
+                ?? (drafter as? any CBv2MTPRequestStatefulDrafter)?.constrainedRowsMaximumDraftRows
+                ?? 1)
+    }
+
     /// The marginal policy prices a cohort's plain step at its chained
     /// commit cadence (`CBv2MTPRequestStatefulDrafter.pricesCohortPlainStepsAsChained`):
     /// only for a drafter whose depth-zero plans chain, and only for two or
@@ -1435,7 +1552,7 @@ final class CBv2MTPRoundDriver {
         let bucket = measurement.decision.decodeRowBucket
         var estimator =
             rawCostEstimators[bucket]
-            ?? CBv2MTPRawCostEstimator(refreshesColdEstimates: drafter.refreshesColdCostEstimates)
+            ?? newRawCostEstimator()
         estimator.observeChainedBaseline(nanos: Double(elapsed))
         rawCostEstimators[bucket] = estimator
         plansSinceChainedSample[bucket] = 0
@@ -1491,48 +1608,6 @@ final class CBv2MTPRoundDriver {
     /// Cohort chained-plain probes started (tests and diagnostics).
     private(set) var chainedProbes = 0
 
-    /// The rows' mean first-draft acceptance plus a margin
-    /// (`cohortBreakEvenMargin`), the tokens a depth-one round can expect to
-    /// add per row; 1 (the full-acceptance bound) without rows or estimates.
-    func cohortFirstDraftGain(_ rows: [CBv2RequestID]) -> Double {
-        let firsts = rows.compactMap { requestAcceptance[$0]?.probabilities.first }
-        guard !firsts.isEmpty, firsts.count == rows.count else { return 1 }
-        let mean = firsts.reduce(0, +) / Double(firsts.count)
-        return min(1, mean + Self.cohortBreakEvenMargin)
-    }
-    /// Headroom over the measured acceptance before a bucket is held.
-    static let cohortBreakEvenMargin = 0.1
-
-    /// Held plans after which a held cohort bucket lets one plan through.
-    static let cohortBreakEvenRecheckInterval = 256
-    private var cohortBreakEvenHeld: [Int: Int] = [:]
-    /// Cohort plans held at depth zero by the break-even rule (diagnostics).
-    private(set) var cohortBreakEvenHolds = 0
-
-    /// Whether this cohort plan stays at depth zero because no depth-one
-    /// round can pay for its bucket (`holdsUnprofitableCohortsAtDepthZero`).
-    /// `advances` is false for a preview of the same plan.
-    func holdsCohortAtDepthZero(
-        decodeRowBucket bucket: Int, rows: [CBv2RequestID] = [], advances: Bool
-    ) -> Bool {
-        guard bucket > 1, pricesCohortPlainStepsAsChained,
-            (drafter as? any CBv2MTPRequestStatefulDrafter)?.holdsUnprofitableCohortsAtDepthZero
-                == true,
-            let cost = rawCostEstimators[bucket],
-            cost.cohortDraftingCannotPay(gain: cohortFirstDraftGain(rows))
-        else { return false }
-        let held = (cohortBreakEvenHeld[bucket] ?? 0) + 1
-        if held >= Self.cohortBreakEvenRecheckInterval {
-            if advances { cohortBreakEvenHeld[bucket] = 0 }
-            return false
-        }
-        if advances {
-            cohortBreakEvenHeld[bucket] = held
-            cohortBreakEvenHolds &+= 1
-        }
-        return true
-    }
-
     func chainedBaselineSamplesForTesting(decodeRowBucket: Int) -> Int {
         rawCostEstimators[decodeRowBucket]?.chainedBaselineSamples ?? 0
     }
@@ -1550,6 +1625,11 @@ final class CBv2MTPRoundDriver {
     ) {
         guard wallTimeNanos > 0 else { return }
         let decision = measurement.decision
+        if usesMarginalPolicy, coldRefreshEnabled, decision.decodeRowBucket > 0 {
+            var estimator = rawCostEstimators[decision.decodeRowBucket] ?? newRawCostEstimator()
+            estimator.notePlan()
+            rawCostEstimators[decision.decodeRowBucket] = estimator
+        }
         if depthController.usesCommittedDecodeBaseline {
             guard acceptsWorkloadMeasurement(measurement) else {
                 // Finishing may precede this step's measurement callback.
@@ -1609,13 +1689,24 @@ final class CBv2MTPRoundDriver {
         if rawCostEligible {
             var estimator =
                 rawCostEstimators[decision.decodeRowBucket]
-                ?? CBv2MTPRawCostEstimator(
-                    refreshesColdEstimates: drafter.refreshesColdCostEstimates)
+                ?? newRawCostEstimator()
+            let outlier =
+                estimator.refreshesColdOutliers
+                && estimator.isColdOutlier(depth: measurement.actualDepth)
+            let before = estimator.estimateNanos(depth: measurement.actualDepth)
             steadyRawCostRecorded = estimator.observe(
                 depth: measurement.actualDepth,
                 rawWallTimeNanos: Double(wallTimeNanos),
                 chained: false)
             rawCostEstimators[decision.decodeRowBucket] = estimator
+            if outlier, steadyRawCostRecorded { recordControllerFallback("cold_refresh") }
+            if Self.envCostTrace {
+                Self.traceCost(
+                    bucket: decision.decodeRowBucket, depth: measurement.actualDepth,
+                    reason: decision.reason, sampleNanos: Double(wallTimeNanos),
+                    steady: steadyRawCostRecorded, outlier: outlier, before: before,
+                    after: estimator.estimateNanos(depth: measurement.actualDepth))
+            }
         }
         if rawCostEligible, measurement.actualDepth > 0 || drafter.refreshesColdCostEstimates,
             !steadyRawCostRecorded

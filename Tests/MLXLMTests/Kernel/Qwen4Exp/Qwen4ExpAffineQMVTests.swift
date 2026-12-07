@@ -197,6 +197,54 @@ extension KernelTests {
             }
         }
 
+        /// A window of a long-row shape (the decode token takes the K-split
+        /// kernel) runs the K-split kernel per row: every row of a 2...16-row
+        /// window equals that token alone (the decode bits) and the
+        /// token-grouped window, and the switch keeps the grouped kernel.
+        @Test(arguments: [4, 8])
+        func splitWindowRowsKeepTheirDecodeBits(_ bits: Int) throws {
+            let shapes: [(inputs: Int, outputs: Int, groupSize: Int)] = [
+                (4096, 2048, 64), (8192, 1024, 64), (4096, 264, 64),
+            ]
+            for (index, shape) in shapes.enumerated() {
+                let packed = Support.packed(
+                    [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
+                    seed: UInt64(4700 + 10 * bits + index))
+                let x = Support.input(
+                    [1, 16, shape.inputs], seed: UInt64(4800 + 10 * bits + index))
+                let splits = Qwen4ExpAffineQMV.splitsRows(
+                    inputDim: shape.inputs, outputDim: shape.outputs, bits: bits)
+                func run(_ input: MLXArray, split: Bool) throws -> MLXArray {
+                    try #require(
+                        Qwen4ExpAffineQMV.tryMatmul(
+                            x: input, weight: packed.weight, scales: packed.scales,
+                            biases: packed.biases, bits: bits, groupSize: shape.groupSize,
+                            environment: [:], tokenGrouped: true, splitWindow: split))
+                }
+                let rows = try (0 ..< 16).map { try run(x[0..., $0 ..< $0 + 1], split: true) }
+                for tokens in [2, 3, 4, 5, 8, 16] {
+                    let window = x[0..., 0 ..< tokens]
+                    let split = try run(window, split: true)
+                    eval(split)
+                    #expect(split.shape == [1, tokens, shape.outputs])
+                    for row in 0 ..< tokens {
+                        #expect(
+                            arrayEqual(split[0..., row ..< row + 1], rows[row]).item(Bool.self),
+                            "bits=\(bits) \(shape) splits=\(splits) T=\(tokens) row \(row)")
+                    }
+                    if tokens <= Qwen4ExpAffineQMV.maxGroupedTokens {
+                        let grouped = try run(window, split: false)
+                        #expect(
+                            arrayEqual(split, grouped).item(Bool.self),
+                            "bits=\(bits) \(shape) T=\(tokens): split window differs from grouped")
+                    }
+                }
+            }
+            // K = 4096 at 8 bits is a K-split shape (o_proj); 2048 is not.
+            #expect(Qwen4ExpAffineQMV.splitsRows(inputDim: 4096, outputDim: 2048, bits: 8))
+            #expect(!Qwen4ExpAffineQMV.splitsRows(inputDim: 2048, outputDim: 4096, bits: 8))
+        }
+
         /// The multi-token kernel (each weight pack converted once, reused by
         /// every token) gives every row of a 2...8-token window the bits of
         /// that token alone through the decode kernel, over several seeds and
@@ -246,6 +294,163 @@ extension KernelTests {
                 }
             }
             #expect(mismatches == 0, "\(mismatches) of \(compared) rows differ")
+        }
+
+        /// Exact multirow rows (`[B, 1, K]`, several requests) on the
+        /// multi-token kernel: every row has the bits of that row alone
+        /// through the one-token kernel, 2...8 rows, at the A3B projection
+        /// shapes; the token-grouped multirow kernel agrees.
+        @Test(arguments: [4, 6, 8])
+        func multirowRowsOnTheMultiTokenKernelKeepTheirOneRowBits(_ bits: Int) throws {
+            let shapes: [(inputs: Int, outputs: Int, groupSize: Int)] = [
+                (2048, 12_352, 64), (4096, 2048, 64), (2048, 8192, 64), (2048, 1_036, 64),
+                (512, 2048, 128),
+            ]
+            for (index, shape) in shapes.enumerated() {
+                let seed = UInt64(5_100 + 10 * bits + index)
+                let packed = Support.packed(
+                    [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
+                    seed: seed)
+                let x = Support.input([8, 1, shape.inputs], seed: seed + 50)
+                func run(_ input: MLXArray, multi: Bool) throws -> MLXArray {
+                    try #require(
+                        Qwen4ExpAffineQMV.tryMatmul(
+                            x: input, weight: packed.weight, scales: packed.scales,
+                            biases: packed.biases, bits: bits, groupSize: shape.groupSize,
+                            environment: [:], multirowMultiToken: multi))
+                }
+                let ones = try (0 ..< 8).map { try run(x[$0 ..< $0 + 1], multi: false) }
+                for rows in 2 ... 8 {
+                    let multi = try run(x[0 ..< rows], multi: true)
+                    let grouped = try run(x[0 ..< rows], multi: false)
+                    eval(multi, grouped)
+                    #expect(multi.shape == [rows, 1, shape.outputs])
+                    #expect(arrayEqual(multi, grouped).item(Bool.self), "\(shape) rows=\(rows)")
+                    for row in 0 ..< rows {
+                        #expect(
+                            arrayEqual(multi[row ..< row + 1], ones[row]).item(Bool.self),
+                            "bits=\(bits) \(shape) rows=\(rows) row \(row)")
+                    }
+                }
+                Memory.clearCache()
+            }
+        }
+
+        /// The routing order of the split window (one request's K-split
+        /// windows) and the multirow multi-token kernel: a one-request K-split
+        /// window takes the split window; a multirow call of a non-K-split
+        /// shape takes the multi-token kernel; a multirow K-split call takes
+        /// the split window with `multirowSplitWindow` and keeps the later
+        /// layouts (grouped / rows-adjacent) without it, as does a one-request
+        /// window of a non-K-split shape without `multiToken`.
+        @Test func splitWindowAndMultirowMultiTokenPrecedence() {
+            // 8-bit: K = 4096 splits (16 blocks of 256), K = 2048 does not.
+            #expect(Qwen4ExpAffineQMV.splitsRows(inputDim: 4096, outputDim: 2048, bits: 8))
+            #expect(!Qwen4ExpAffineQMV.splitsRows(inputDim: 2048, outputDim: 12_352, bits: 8))
+            func route(_ rows: Int, multirow: Bool, k: Int, n: Int, multiToken: Bool = false)
+                -> Qwen4ExpAffineQMV.WindowRoute
+            {
+                Qwen4ExpAffineQMV.windowRoute(
+                    rows: rows, multirow: multirow, inputDim: k, outputDim: n, bits: 8,
+                    splitWindow: true, multiToken: multiToken, multirowMultiToken: true)
+            }
+            #expect(route(3, multirow: false, k: 4096, n: 2048) == .splitWindow)
+            #expect(route(16, multirow: false, k: 4096, n: 2048) == .splitWindow)
+            #expect(route(3, multirow: false, k: 4096, n: 2048, multiToken: true) == .splitWindow)
+            #expect(route(5, multirow: true, k: 2048, n: 12_352) == .multiToken)
+            #expect(route(8, multirow: true, k: 2048, n: 12_352) == .multiToken)
+            #expect(route(12, multirow: true, k: 2048, n: 12_352) == .other)
+            #expect(route(5, multirow: true, k: 4096, n: 2048) == .other)
+            #expect(route(3, multirow: false, k: 2048, n: 12_352) == .other)
+            #expect(route(3, multirow: false, k: 2048, n: 12_352, multiToken: true) == .multiToken)
+            #expect(route(1, multirow: false, k: 4096, n: 2048) == .other)
+            #expect(
+                Qwen4ExpAffineQMV.windowRoute(
+                    rows: 3, multirow: false, inputDim: 4096, outputDim: 2048, bits: 8,
+                    splitWindow: false, multiToken: false, multirowMultiToken: true) == .other)
+            #expect(
+                Qwen4ExpAffineQMV.windowRoute(
+                    rows: 5, multirow: true, inputDim: 2048, outputDim: 12_352, bits: 8,
+                    splitWindow: true, multiToken: false, multirowMultiToken: false) == .other)
+            // `multirowSplitWindow`: multirow K-split calls of 2 ... 6 rows take
+            // the split window; other shapes and widths keep their routes.
+            func multirowRoute(_ rows: Int, k: Int, n: Int, on: Bool = true)
+                -> Qwen4ExpAffineQMV.WindowRoute
+            {
+                Qwen4ExpAffineQMV.windowRoute(
+                    rows: rows, multirow: true, inputDim: k, outputDim: n, bits: 8,
+                    splitWindow: true, multiToken: false, multirowMultiToken: true,
+                    multirowSplitWindow: on)
+            }
+            #expect(Qwen4ExpAffineQMV.multirowSplitWindowMaxRows == 6)
+            #expect(multirowRoute(2, k: 4096, n: 2048) == .splitWindow)
+            #expect(multirowRoute(5, k: 4096, n: 2048) == .splitWindow)
+            #expect(multirowRoute(6, k: 4096, n: 2048) == .splitWindow)
+            #expect(multirowRoute(7, k: 4096, n: 2048) == .other)
+            #expect(multirowRoute(8, k: 4096, n: 2048) == .other)
+            #expect(multirowRoute(16, k: 4096, n: 2048) == .other)
+            // One-request windows keep the split window to `maxTokens`.
+            #expect(route(16, multirow: false, k: 4096, n: 2048) == .splitWindow)
+            #expect(multirowRoute(5, k: 4096, n: 2048, on: false) == .other)
+            #expect(multirowRoute(5, k: 2048, n: 12_352) == .multiToken)
+        }
+
+        /// Exact multirow rows (`[B, 1, K]` and `[B, T, K]`) of K-split shapes
+        /// on the split window (`multirowSplitWindow`): every row has the bits
+        /// of that row alone through the decode kernel (the K-split kernel),
+        /// at every width (the split window to 6 rows, the token-grouped kernel
+        /// to 8, rows-interleaved above), and the split window equals the route
+        /// it replaces. Shapes that do not split keep their route (same bits).
+        @Test(arguments: [4, 8])
+        func multirowSplitWindowRowsKeepTheirOneRowBits(_ bits: Int) throws {
+            let shapes: [(inputs: Int, outputs: Int, groupSize: Int)] = [
+                (4096, 2048, 64), (8192, 1024, 64), (4096, 264, 64), (2048, 4096, 64),
+            ]
+            for (index, shape) in shapes.enumerated() {
+                let seed = UInt64(5_300 + 10 * bits + index)
+                let packed = Support.packed(
+                    [shape.outputs, shape.inputs], bits: bits, groupSize: shape.groupSize,
+                    seed: seed)
+                let x = Support.input([16, 1, shape.inputs], seed: seed + 50)
+                let splits = Qwen4ExpAffineQMV.splitsRows(
+                    inputDim: shape.inputs, outputDim: shape.outputs, bits: bits)
+                func run(_ input: MLXArray, split: Bool) throws -> MLXArray {
+                    try #require(
+                        Qwen4ExpAffineQMV.tryMatmul(
+                            x: input, weight: packed.weight, scales: packed.scales,
+                            biases: packed.biases, bits: bits, groupSize: shape.groupSize,
+                            environment: [:], multirowSplitWindow: split))
+                }
+                let ones = try (0 ..< 16).map { try run(x[$0 ..< $0 + 1], split: true) }
+                for rows in [2, 3, 4, 5, 6, 7, 8, 12, 16] {
+                    let split = try run(x[0 ..< rows], split: true)
+                    let grouped = try run(x[0 ..< rows], split: false)
+                    eval(split, grouped)
+                    #expect(split.shape == [rows, 1, shape.outputs])
+                    #expect(
+                        arrayEqual(split, grouped).item(Bool.self),
+                        "bits=\(bits) \(shape) rows=\(rows): differs from the old route")
+                    for row in 0 ..< rows {
+                        #expect(
+                            arrayEqual(split[row ..< row + 1], ones[row]).item(Bool.self),
+                            "bits=\(bits) \(shape) splits=\(splits) rows=\(rows) row \(row)")
+                    }
+                }
+                // Two requests' two-token windows (`[B, T, K]`, 4 flat rows).
+                let cohort = x[0 ..< 4].reshaped(2, 2, shape.inputs)
+                let windows = try run(cohort, split: true)
+                eval(windows)
+                #expect(windows.shape == [2, 2, shape.outputs])
+                for row in 0 ..< 4 {
+                    let window = windows[row / 2, row % 2].reshaped(1, 1, shape.outputs)
+                    #expect(
+                        arrayEqual(window, ones[row]).item(Bool.self),
+                        "bits=\(bits) \(shape) cohort row \(row)")
+                }
+                Memory.clearCache()
+            }
+            #expect(Qwen4ExpAffineQMV.splitsRows(inputDim: 8192, outputDim: 1024, bits: 4))
+            #expect(!Qwen4ExpAffineQMV.splitsRows(inputDim: 4096, outputDim: 2048, bits: 4))
         }
 
         /// A 3-D input keeps its leading axes. K=128 is shorter than one

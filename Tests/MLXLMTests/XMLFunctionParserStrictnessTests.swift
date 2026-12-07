@@ -68,11 +68,18 @@ struct XMLFunctionParserStrictnessTests {
 
     @Test("Malformed function and parameter names never become a call")
     func malformedNamesAreRejected() {
-        let payloads = [
+        // A name is everything up to its `>` (vLLM's `qwen3_coder`), so
+        // `get weather` reads (`DARKBLOOM_TOOL_PARSER_FIXES`); an empty name or
+        // one broken by a line break never does.
+        var payloads = [
             "<function=><parameter=city>Paris</parameter></function>",
-            "<function=get weather><parameter=city>Paris</parameter></function>",
+            "<function=get\nweather><parameter=city>Paris</parameter></function>",
             "<function=weather><parameter=>Paris</parameter></function>",
+            "<function=weather><parameter=ci\nty>Paris</parameter></function>",
         ]
+        if !ToolParserFixes.enabledInProcess {
+            payloads.append("<function=get weather><parameter=city>Paris</parameter></function>")
+        }
 
         for payload in payloads {
             #expect(

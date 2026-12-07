@@ -29,7 +29,13 @@ final class GLM5ToolStream {
         buffer += chunk
         if collecting { return nil }
 
-        if let start = buffer.range(of: Self.opening) {
+        // With `ToolParserFixes` the opening is found literally and a partial
+        // one is held by Unicode scalar: a Prepend scalar (U+0600…) joins its
+        // `<` into one `Character`, which hid the frame and leaked its markup.
+        let byScalar = ToolParserFixes.isEnabled
+        if let start = byScalar
+            ? buffer.range(of: Self.opening, options: .literal) : buffer.range(of: Self.opening)
+        {
             let visible = String(buffer[..<start.lowerBound])
             buffer = String(buffer[start.lowerBound...])
             collecting = true
@@ -41,6 +47,23 @@ final class GLM5ToolStream {
 
         // Only an unfinished opening marker needs buffering before a call.
         // Use character boundaries; generated String chunks cannot split UTF-8.
+        if byScalar {
+            let opening = Array(Self.opening.unicodeScalars)
+            let scalars = buffer.unicodeScalars
+            var tail: [Unicode.Scalar] = []
+            var index = scalars.endIndex
+            while tail.count < opening.count - 1, index > scalars.startIndex {
+                index = scalars.index(before: index)
+                tail.insert(scalars[index], at: 0)
+            }
+            let keep = (1 ..< opening.count).reversed().first { length in
+                length <= tail.count && opening.starts(with: tail.suffix(length))
+            } ?? 0
+            let split = scalars.index(scalars.endIndex, offsetBy: -keep)
+            let visible = String(buffer[..<split])
+            buffer = String(buffer[split...])
+            return visible.isEmpty ? nil : visible
+        }
         let keep =
             (1 ..< Self.opening.count).reversed().first {
                 buffer.hasSuffix(String(Self.opening.prefix($0)))

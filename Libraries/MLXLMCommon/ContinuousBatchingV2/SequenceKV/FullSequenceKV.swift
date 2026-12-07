@@ -92,6 +92,10 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     let kvHeads: Int
     let headDim: Int
     let valueHeadDim: Int
+    /// Nil: capacity doubles. Set: capacity grows to `needed` rounded up to
+    /// this many rows plus at most one more step (doubling capped there), so
+    /// it stays within that bound of the rows held.
+    let growthStep: Int?
 
     private var keys: MLXArray?
     private var values: MLXArray?
@@ -116,8 +120,11 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     ///   - headDim: the key head dimension, validated against `update` arrays.
     ///   - valueHeadDim: the value head dimension, validated against `update`
     ///     arrays. Nil uses `headDim`.
+    ///   - growthStep: nil (default) grows by doubling; a positive step bounds
+    ///     growth to the next multiple of the step plus one step.
     public init(
-        promptLength: Int, maxLength: Int, kvHeads: Int, headDim: Int, valueHeadDim: Int? = nil
+        promptLength: Int, maxLength: Int, kvHeads: Int, headDim: Int, valueHeadDim: Int? = nil,
+        growthStep: Int? = nil
     ) {
         precondition(maxLength > 0, "CBv2FullSequenceKV: maxLength must be > 0")
         precondition(
@@ -127,6 +134,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         self.kvHeads = kvHeads
         self.headDim = headDim
         self.valueHeadDim = valueHeadDim ?? headDim
+        self.growthStep = growthStep.flatMap { $0 > 0 ? $0 : nil }
         self.capacity = min(maxLength, max(1, promptLength + Self.initialSlack))
     }
 
@@ -154,6 +162,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         self.kvHeads = kvHeads
         self.headDim = headDim
         self.valueHeadDim = valueWidth
+        self.growthStep = nil
         self.capacity = maxLength
         self.absoluteOffset = offset
         self.keys = restoredKeys
@@ -246,6 +255,14 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         [keys, values].compactMap { $0 }
     }
 
+    /// Doubling (`step` nil), or with a step: `needed` rounded up to the step,
+    /// plus at most one more step of the doubled capacity.
+    static func grownCapacity(current: Int, needed: Int, step: Int?) -> Int {
+        guard let step else { return max(current * 2, needed) }
+        let stepped = (needed + step - 1) / step * step
+        return max(stepped, min(current * 2, stepped + step))
+    }
+
     // MARK: - Private
 
     private func ensureCapacity(_ needed: Int, keyTemplate: MLXArray, valueTemplate: MLXArray) {
@@ -261,7 +278,8 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
         // Grow by doubling, capped at maxLength. The concat copies the old
         // buffer once per doubling — amortized O(1) per appended token.
-        let newCapacity = min(maxLength, max(capacity * 2, needed))
+        let newCapacity = min(maxLength, Self.grownCapacity(
+            current: capacity, needed: needed, step: growthStep))
         let growth = newCapacity - capacity
         keys = concatenated(
             [keys!, MLXArray.zeros([1, kvHeads, growth, keys!.dim(3)], dtype: keys!.dtype)],

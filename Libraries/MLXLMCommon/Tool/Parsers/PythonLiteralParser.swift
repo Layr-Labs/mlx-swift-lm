@@ -12,10 +12,15 @@ struct PythonLiteralParser {
     private let source: Substring
     private var index: String.Index
     private var depth = 0
+    /// `ToolParserFixes`: read by Unicode scalar, so a quote joined to a mark
+    /// in one `Character` (a prepend mark before a closing quote, a combining
+    /// mark after an opening one) is still a quote.
+    private let byScalar: Bool
 
     private init(_ source: Substring) {
         self.source = source
         self.index = source.startIndex
+        self.byScalar = ToolParserFixes.isEnabled
     }
 
     static func parse(_ source: Substring) -> (any Sendable)? {
@@ -37,7 +42,8 @@ struct PythonLiteralParser {
     }
 
     private var current: Character? {
-        index < source.endIndex ? source[index] : nil
+        guard index < source.endIndex else { return nil }
+        return byScalar ? Character(source.unicodeScalars[index]) : source[index]
     }
 
     private mutating func parseValue() -> (any Sendable)? {
@@ -198,7 +204,7 @@ struct PythonLiteralParser {
     }
 
     private mutating func advance() {
-        index = source.index(after: index)
+        index = byScalar ? source.unicodeScalars.index(after: index) : source.index(after: index)
     }
 }
 

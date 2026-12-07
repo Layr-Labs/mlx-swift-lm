@@ -21,18 +21,36 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
         // Strip wrapper tags only at the boundaries so literal tag strings in
         // JSON arguments remain unchanged.
+        // With `ToolParserFixes` tags are matched literally and trimmed by
+        // Unicode scalar: a `Character` joins a Prepend scalar (U+0600…) with a
+        // tag's `<` and a combining mark, ZWJ or VS16 with its `>`, which hid
+        // `</arg_value>` after a value's last mark (the next argument was
+        // swallowed) and `<arg_value>` before its first one.
+        let byScalar = ToolParserFixes.isEnabled
+        let literal: String.CompareOptions = byScalar ? .literal : []
         var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let start = startTag, text.hasPrefix(start) {
-            text = String(text.dropFirst(start.count))
+        if let start = startTag,
+            byScalar ? text.unicodeScalars.starts(with: start.unicodeScalars) : text.hasPrefix(start)
+        {
+            text =
+                (byScalar
+                ? String(text[text.unicodeScalars.index(text.startIndex, offsetBy: start.unicodeScalars.count)...])
+                : String(text.dropFirst(start.count)))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let end = endTag, text.hasSuffix(end) {
-            text = String(text.dropLast(end.count))
+        if let end = endTag,
+            byScalar
+                ? text.unicodeScalars.reversed().starts(with: end.unicodeScalars.reversed()) : text.hasSuffix(end)
+        {
+            text =
+                (byScalar
+                ? String(text[..<text.unicodeScalars.index(text.endIndex, offsetBy: -end.unicodeScalars.count)])
+                : String(text.dropLast(end.count)))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // Extract function name (everything before first <arg_key>)
-        guard let argKeyStart = text.range(of: "<arg_key>") else {
+        guard let argKeyStart = text.range(of: "<arg_key>", options: literal) else {
             return parseNamedJSON(text, tools: tools)
         }
         let funcName = String(text[..<argKeyStart.lowerBound]).trimmingCharacters(
@@ -44,11 +62,11 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
 
         // Find all arg_key/arg_value pairs
         var searchRange = text.startIndex ..< text.endIndex
-        while let keyStart = text.range(of: "<arg_key>", range: searchRange) {
+        while let keyStart = text.range(of: "<arg_key>", options: literal, range: searchRange) {
             // Find </arg_key>
             guard
                 let keyEnd = text.range(
-                    of: "</arg_key>", range: keyStart.upperBound ..< text.endIndex)
+                    of: "</arg_key>", options: literal, range: keyStart.upperBound ..< text.endIndex)
             else { break }
 
             let key = String(text[keyStart.upperBound ..< keyEnd.lowerBound])
@@ -57,13 +75,13 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
             // Find <arg_value> after </arg_key>
             guard
                 let valueStart = text.range(
-                    of: "<arg_value>", range: keyEnd.upperBound ..< text.endIndex)
+                    of: "<arg_value>", options: literal, range: keyEnd.upperBound ..< text.endIndex)
             else { break }
 
             // Find </arg_value>
             guard
                 let valueEnd = text.range(
-                    of: "</arg_value>", range: valueStart.upperBound ..< text.endIndex)
+                    of: "</arg_value>", options: literal, range: valueStart.upperBound ..< text.endIndex)
             else { break }
 
             let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])

@@ -1110,6 +1110,11 @@ public struct CBv2RequestTiming: Sendable, Equatable {
     public var prefixLookupNanos: UInt64 = 0
     /// `applyAdoption` duration on the engine thread.
     public var prefixAdoptionNanos: UInt64 = 0
+    /// The engine queue's backlog at enqueue: from the `enqueue` call to the
+    /// scheduler taking the request (a duration; the offsets above start at the
+    /// latter instant). Work queued ahead of the request on the engine queue
+    /// shows here and nowhere else.
+    public var enqueueBacklogNanos: UInt64 = 0
     public init() {}
 }
 

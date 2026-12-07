@@ -348,6 +348,16 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         let modelCapabilities =
             (model as? any CBv2ModelCapabilityProviding)?.cbv2Capabilities ?? .attentionOnly
         self.modelCapabilities = modelCapabilities
+        if modelCapabilities.parallelArgMaxSampling, let sampler = sampler as? CBv2DefaultSampler {
+            sampler.enableParallelArgMax()
+        }
+        // The top-k-first draw only serves the top-k-first path; its
+        // self-check runs here, at load.
+        if modelCapabilities.topKFirstDrawVocabulary > 0, LogitsPipelineV2.topKFirstEnabled,
+            let sampler = sampler as? CBv2DefaultSampler
+        {
+            sampler.enableTopKFirstDraw(vocabulary: modelCapabilities.topKFirstDrawVocabulary)
+        }
         if let violation = Self.backendCapabilityViolation(
             capabilities: modelCapabilities, backend: backend)
         {
@@ -2055,6 +2065,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         completeCheckpointCapture?.close()
         completePrefixCache?.close()
         await loop.drain()
+        if CBv2Qwen4IndexerRelease.hasPending { await CBv2Qwen4IndexerRelease.drained() }
         hybridPrefixCache?.close()
         admission.closeProcessMemoryOwner()
     }
@@ -2376,5 +2387,20 @@ extension EngineV2 {
         case .complex64: return "complex64"
         case .float64: return "float64"
         }
+    }
+}
+
+// MARK: - Idle residency heartbeat
+
+extension EngineV2 {
+    /// Keeps the engine's GPU queue active while it idles: one tiny command
+    /// buffer per `interval` of continuous idle (any step restarts the clock;
+    /// nothing while draining or stopped). nil or zero turns it off; otherwise
+    /// the interval is at least 100 ms. Off unless set. The provider's Qwen4
+    /// wired residency sets it while its ticket is held, so the driver keeps the
+    /// residency sets (it drops them after ~1.8-2.5 s of queue idle). Scheduling
+    /// only: every step computes what it computed.
+    public func setIdleResidencyHeartbeat(interval: Duration?) {
+        loop.setIdleResidencyHeartbeat(interval: interval)
     }
 }

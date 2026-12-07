@@ -585,11 +585,15 @@ extension KernelTests {
                 eval(y, state)
                 return (y, state)
             }
-            let reference = run()
+            // The blocked kernel itself (the packed prompt kernel off).
+            let reference = Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpGDNPacked.envFlag: "0"
+            ]) { run() }
             for (block, deferY) in [("8", "0"), ("16", "0"), ("32", "1"), ("8", "1")] {
                 let variant = Qwen4ExpKernelSupport.withEnvironment([
                     Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block,
                     Qwen4ExpGDNBlockedSeq.deferYEnvFlag: deferY,
+                    Qwen4ExpGDNPacked.envFlag: "0",
                 ]) {
                     #expect(
                         Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64)
@@ -608,6 +612,109 @@ extension KernelTests {
             }
             #expect(
                 Qwen4ExpGDNBlockedSeq.resolvedValueBlock(valueHeadDim: 64, environment: [:]) == 32)
+        }
+
+        struct PackedCase: CustomStringConvertible, Sendable {
+            let dtype: DType
+            let batch: Int
+            let steps: Int
+            let keyHeads: Int
+            let valueHeads: Int
+            let valueDim: Int
+
+            var description: String {
+                "\(dtype) B=\(batch) T=\(steps) Hk=\(keyHeads) Hv=\(valueHeads) Dv=\(valueDim)"
+            }
+        }
+
+        /// The A3B head layout (16 key heads, 32 value heads of 128) at
+        /// widths with and without a ragged last token block (the blocked
+        /// kernel stages 32 BF16 / 16 FP32 positions), a full 2048-token
+        /// prompt chunk, and other head counts, value widths, batches and
+        /// dtypes.
+        static let packedCases: [PackedCase] = [
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 64, keyHeads: 16, valueHeads: 32, valueDim: 128),
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 77, keyHeads: 16, valueHeads: 32, valueDim: 128),
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 300, keyHeads: 16, valueHeads: 32, valueDim: 128),
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 2048, keyHeads: 16, valueHeads: 32, valueDim: 128
+            ),
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 129, keyHeads: 4, valueHeads: 16, valueDim: 128),
+            PackedCase(
+                dtype: .bfloat16, batch: 1, steps: 100, keyHeads: 1, valueHeads: 2, valueDim: 32),
+            PackedCase(
+                dtype: .float16, batch: 2, steps: 96, keyHeads: 2, valueHeads: 4, valueDim: 64),
+            PackedCase(
+                dtype: .float32, batch: 1, steps: 70, keyHeads: 2, valueHeads: 4, valueDim: 64),
+        ]
+
+        /// Qwen4 prompt windows on the packed prompt kernel: its `y` and
+        /// state equal the blocked kernel's and `gated_delta_step`'s bit for
+        /// bit (`Qwen4ExpGDNPacked`).
+        @Test(arguments: packedCases)
+        func packedPrefillKeepsTheBlockedKernelsBits(_ c: PackedCase) throws {
+            func values(_ shape: [Int], _ seed: UInt64) -> MLXArray {
+                MLXRandom.normal(shape, key: MLXRandom.key(seed))
+            }
+            let seed = UInt64(7200 + c.steps)
+            let q = (values([c.batch, c.steps, c.keyHeads, 128], seed) * Float(0.08)).asType(
+                c.dtype)
+            let k = (values([c.batch, c.steps, c.keyHeads, 128], seed + 1) * Float(0.08))
+                .asType(c.dtype)
+            let v = values([c.batch, c.steps, c.valueHeads, c.valueDim], seed + 2).asType(c.dtype)
+            let g = exp(-abs(values([c.batch, c.steps, c.valueHeads], seed + 3)))
+            let beta = sigmoid(values([c.batch, c.steps, c.valueHeads], seed + 4))
+            let state = values([c.batch, c.valueHeads, c.valueDim, 128], seed + 5) * Float(0.03125)
+            eval(q, k, v, g, beta, state)
+            let packed = try #require(
+                gatedDeltaKernelPrefill(.packed, q: q, k: k, v: v, g: g, beta: beta, state: state))
+            let blocked = gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            let stock = gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            eval(packed.0, packed.1, blocked.0, blocked.1, stock.0, stock.1)
+            let bits = Qwen4ExpKernelSupport.bitPatterns
+            #expect(bits(packed.0) == bits(blocked.0), "y \(c)")
+            #expect(bits(packed.1) == bits(blocked.1), "state \(c)")
+            #expect(bits(blocked.0) == bits(stock.0), "blocked vs stock y \(c)")
+            #expect(bits(blocked.1) == bits(stock.1), "blocked vs stock state \(c)")
+        }
+
+        /// The dispatch: on by default, off with the kill switch; on this GPU
+        /// the probe selects the packed kernel for the A3B layout and
+        /// `gatedDeltaUpdate` returns its bits. Prints the probe's cost.
+        @Test func packedPrefillDispatch() throws {
+            #expect(Qwen4ExpGDNPacked.isEnabled(environment: [:]))
+            #expect(!Qwen4ExpGDNPacked.isEnabled(environment: [Qwen4ExpGDNPacked.envFlag: "0"]))
+            let geometry = GatedDeltaPrefill.Geometry(
+                dtype: .bfloat16, keyHeads: 16, valueHeads: 32, valueHeadDim: 128)
+            let start = DispatchTime.now().uptimeNanoseconds
+            let probed = GatedDeltaPrefill.probe(geometry)
+            let milliseconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            print("[qwen4-gdn-packed] probe \(probed?.rawValue ?? "none") \(milliseconds) ms")
+            #expect(probed == .packed)
+            #expect(Qwen4ExpGDNPacked.selected(geometry))
+            let problem = GDNKernelProblem(
+                batch: 1, steps: 96, keyHeads: 16, valueHeads: 32, keyDim: 128, valueDim: 128,
+                seed: 21)
+            func run() -> (MLXArray, MLXArray) {
+                let (y, state) = gatedDeltaUpdate(
+                    q: problem.qArray.asType(.bfloat16), k: problem.kArray.asType(.bfloat16),
+                    v: problem.vArray.asType(.bfloat16), a: problem.aArray.asType(.bfloat16),
+                    b: problem.bArray.asType(.bfloat16), aLog: problem.aLogArray,
+                    dtBias: problem.dtBiasArray, state: problem.stateArray, useBlockedSeq: true)
+                eval(y, state)
+                return (y, state)
+            }
+            let viaPacked = run()
+            let viaBlocked = Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpGDNPacked.envFlag: "0"
+            ]) { run() }
+            let bits = Qwen4ExpKernelSupport.bitPatterns
+            #expect(bits(viaPacked.0) == bits(viaBlocked.0))
+            #expect(bits(viaPacked.1) == bits(viaBlocked.1))
         }
 
         /// The opt-in software-pipelined prefill kernel (rounding change): off

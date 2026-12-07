@@ -273,10 +273,130 @@ extension KernelTests {
             }
         }
 
+        /// GQA 8 prefill tiles stage K key-major with the dimension-major
+        /// kernel's bits, contiguous and on a capacity view; decode-width
+        /// windows keep the canonical kernel.
+        @Test func keyMajorGQA8PrefillKeepsTheBits() throws {
+            #expect(Qwen4ExpNativeSparseGQA.keyMajorPrefillEnabled)
+            #expect(qwen4SparseGQASteelKeyMajorSource(gqa: 8) != qwen4SparseGQASteelSource(gqa: 8))
+            for (width, keyTokens) in [(64, 2101), (300, 4103)] {
+                let w = Self.window(
+                    width: width, keyTokens: keyTokens, dtype: .bfloat16,
+                    seed: UInt64(9380 + width))
+                let spareKeys = concatenated(
+                    [w.keys, MLXArray.zeros([1, 2, 8, 256], dtype: .bfloat16)], axis: 2)
+                let spareValues = concatenated(
+                    [w.values, MLXArray.zeros([1, 2, 8, 256], dtype: .bfloat16)], axis: 2)
+                eval(spareKeys, spareValues)
+                let viewKeys = spareKeys[0..., 0..., 0 ..< keyTokens, 0...]
+                let viewValues = spareValues[0..., 0..., 0 ..< keyTokens, 0...]
+                for strided in [false, true] {
+                    let keys = strided ? viewKeys : w.keys
+                    let values = strided ? viewValues : w.values
+                    let keyMajor = try Self.attend(
+                        w.queries16, w, keys: keys, values: values, preserveKVStrides: strided)
+                    let canonical = try Support.withEnvironment([
+                        Qwen4ExpNativeSparseGQA.keyMajorEnvFlag: "0"
+                    ]) {
+                        #expect(!Qwen4ExpNativeSparseGQA.keyMajorPrefillEnabled)
+                        return try Self.attend(
+                            w.queries16, w, keys: keys, values: values,
+                            preserveKVStrides: strided)
+                    }
+                    #expect(
+                        Support.bitPatterns(keyMajor) == Support.bitPatterns(canonical),
+                        "S=\(width) strided=\(strided)")
+                }
+            }
+        }
+
+        /// GQA 8 prefill tiles with both simdgroups on the real rows
+        /// (`Qwen4ExpQSASparseSplit`) keep the key-major Steel kernel's bits:
+        /// K staged (the default) and read straight, contiguous and on a
+        /// capacity view, bfloat16 and float16, a history shorter than the
+        /// 512-block budget, ragged tails, random (unevenly spaced) selections
+        /// and a longer key range.
+        @Test func splitGQA8PrefillKeepsTheBits() throws {
+            #expect(Qwen4ExpQSASparseSplit.isEnabled)
+            #expect(Qwen4ExpQSASparseSplit.keyMode == 0)
+            let cases: [(Int, Int, DType, Bool)] = [
+                (64, 2101, .bfloat16, false), (300, 4103, .bfloat16, true),
+                (40, 1200, .bfloat16, false), (64, 2101, .float16, true),
+                (96, 17000, .bfloat16, true),
+            ]
+            for (width, keyTokens, dtype, randomSelection) in cases {
+                var w = Self.window(
+                    width: width, keyTokens: keyTokens, dtype: dtype,
+                    seed: UInt64(9480 + width + keyTokens))
+                if randomSelection {
+                    // 512 distinct blocks drawn from each query's complete
+                    // blocks, ascending.
+                    var rng = UInt64(0x51_9A_7E + keyTokens)
+                    let selected = (0 ..< width).flatMap { column -> [Int32] in
+                        let complete = (w.offset + column + 1) / 4
+                        var picked = Set<Int32>()
+                        while picked.count < Swift.min(512, complete) {
+                            rng = rng &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                            picked.insert(Int32((rng >> 33) % UInt64(complete)))
+                        }
+                        let sorted = picked.sorted()
+                        return sorted
+                            + [Int32](repeating: sorted.last ?? 0, count: 512 - sorted.count)
+                    }
+                    let blocks = MLXArray(selected, [1, width, 512])
+                    eval(blocks)
+                    w = Window(
+                        queries16: w.queries16, queries24: w.queries24, keys: w.keys,
+                        values: w.values, blocks: blocks, offset: w.offset)
+                }
+                let spareKeys = concatenated(
+                    [w.keys, MLXArray.zeros([1, 2, 24, 256], dtype: dtype)], axis: 2)
+                let spareValues = concatenated(
+                    [w.values, MLXArray.zeros([1, 2, 24, 256], dtype: dtype)], axis: 2)
+                eval(spareKeys, spareValues)
+                let viewKeys = spareKeys[0..., 0..., 0 ..< keyTokens, 0...]
+                let viewValues = spareValues[0..., 0..., 0 ..< keyTokens, 0...]
+                for strided in [false, true] {
+                    let label = "S=\(width) keys=\(keyTokens) \(dtype) strided=\(strided)"
+                    let keys = strided ? viewKeys : w.keys
+                    let values = strided ? viewValues : w.values
+                    let steel = try Support.withEnvironment([
+                        Qwen4ExpQSASparseSplit.envFlag: "0"
+                    ]) {
+                        #expect(!Qwen4ExpQSASparseSplit.isEnabled)
+                        return try Self.attend(
+                            w.queries16, w, keys: keys, values: values, preserveKVStrides: strided)
+                    }
+                    for mode in ["direct", nil] as [String?] {
+                        let before = Qwen4ExpQSASparseSplitInvocation.snapshot()
+                        let environment: [String: String?] =
+                            mode.map { [Qwen4ExpQSASparseSplit.keyModeEnvFlag: .some($0)] } ?? [:]
+                        let split = try Support.withEnvironment(environment) {
+                            try Self.attend(
+                                w.queries16, w, keys: keys, values: values,
+                                preserveKVStrides: strided)
+                        }
+                        let after = Qwen4ExpQSASparseSplitInvocation.snapshot()
+                        let direct = mode == "direct"
+                        let tag = "\(label) \(mode ?? "default")"
+                        #expect(after.direct - before.direct == (direct ? 1 : 0), "\(tag)")
+                        #expect(after.staged - before.staged == (direct ? 0 : 1), "\(tag)")
+                        #expect(Support.bitPatterns(split) == Support.bitPatterns(steel), "\(tag)")
+                    }
+                }
+            }
+        }
+
         /// The opt-in tensor-unit kernel (GPUs with Neural Accelerators):
         /// within bfloat16 rounding of the Steel kernel and of the float32
         /// reference, on a capacity view, at GQA 8 and 12. Off by default.
-        @Test func naxPrefillKernelIsWithinRoundingOfSteel() throws {
+        /// Skipped where the kernel cannot run: no Neural Accelerators, or a
+        /// build that refuses the inexact opt-ins (`Qwen4ExpInexactOptIn`).
+        @Test(
+            .enabled(
+                if: Qwen4ExpQSANax.available && Qwen4ExpInexactOptIn.honoredInThisBuild,
+                "needs Neural Accelerators and a build that honours the inexact opt-ins"))
+        func naxPrefillKernelIsWithinRoundingOfSteel() throws {
             #expect(!Qwen4ExpQSANax.isEnabled(environment: [:]))
             try Support.withEnvironment([Qwen4ExpQSANax.envFlag: "1"]) {
                 guard Qwen4ExpQSANax.available else { return }

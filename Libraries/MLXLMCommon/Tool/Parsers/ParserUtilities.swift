@@ -26,8 +26,43 @@ func asSendable(_ value: Any) -> any Sendable {
 
 /// Deserialize JSON data, returning a Sendable value.
 func deserializeJSON(_ data: Data) -> (any Sendable)? {
+    if let value = byteOrderMarkPreservingJSON(data) { return value.sendableValue }
     guard let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
     return asSendable(object)
+}
+
+/// `JSONSerialization` drops a U+FEFF at the start of every string it reads
+/// (keys too), written or escaped; `JSONDecoder` keeps it. JSON text that
+/// holds one is read with `JSONDecoder` (`ToolParserFixes`); nil for any
+/// other, so it keeps the `JSONSerialization` reading.
+func byteOrderMarkPreservingJSON(_ data: Data) -> JSONValue? {
+    guard ToolParserFixes.isEnabled, containsByteOrderMark(data),
+        let value = try? JSONDecoder().decode(JSONValue.self, from: data)
+    else { return nil }
+    switch value {
+    case .array, .object: return value
+    default: return nil
+    }
+}
+
+/// U+FEFF in UTF-8 (`EF BB BF`) or as a `\uFEFF` escape, in any case.
+private func containsByteOrderMark(_ data: Data) -> Bool {
+    let bytes = [UInt8](data)
+    guard bytes.count >= 3 else { return false }
+    for index in bytes.indices {
+        if bytes[index] == 0xEF, index + 2 < bytes.count, bytes[index + 1] == 0xBB,
+            bytes[index + 2] == 0xBF
+        {
+            return true
+        }
+        if bytes[index] == UInt8(ascii: "\\"), index + 5 < bytes.count,
+            bytes[index + 1] == UInt8(ascii: "u"),
+            String(decoding: bytes[index + 2 ... index + 5], as: UTF8.self).lowercased() == "feff"
+        {
+            return true
+        }
+    }
+    return false
 }
 
 /// Normalize an OpenAI tool-call `arguments` payload for chat-template rendering.
