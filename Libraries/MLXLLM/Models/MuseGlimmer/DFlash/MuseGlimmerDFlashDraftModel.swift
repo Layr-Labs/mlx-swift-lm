@@ -2,6 +2,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// `encoder`: the tapped target layers, concatenated, projected to the
@@ -106,6 +107,12 @@ public final class MuseGlimmerDFlashDraftModel: Module {
         _norm.wrappedValue = RMSNorm(
             dimensions: configuration.hiddenSize, eps: configuration.rmsNormEps)
         super.init()
+    }
+
+    deinit {
+        let key = ObjectIdentifier(self)
+        CBv2ParameterResidency.release(key: key)
+        MuseGlimmerDFlashDrafter.releaseRequantizedTracking(for: key)
     }
 
     /// A dense projection whose weight is lazy zeros of the final shape.

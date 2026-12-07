@@ -13,6 +13,7 @@
 // a lock so the provider can poll them from any thread
 // (`EngineV2.mtpMetricsSnapshot()`).
 
+import Cmlx
 import Foundation
 import MLX
 
@@ -160,6 +161,13 @@ final class CBv2MTPRoundInFlight {
         /// major (`EngineLoopV2.mtpWindowLogprobs`); nil when no verify row
         /// requested logprobs. Finalize slices each row's committed prefix.
         var logprobs: CBv2Logprobs.Gathered? = nil
+        /// Active static verify tree for this round (nil for linear or dynamic).
+        var verifyTree: CBv2VerifyTree? = nil
+        /// True when the round used a GPU-dynamic tree whose packed parent word
+        /// rides as the final Int32 of `acceptancePacket`.
+        var hasDynamicTree = false
+        /// GPU `[18]` int32 tree descriptor for post-verify outcome speculation.
+        var dynTreeMeta: MLXArray? = nil
 
     }
 
@@ -307,6 +315,10 @@ final class CBv2MTPRoundDriver {
     /// committed-observation fence, and the target exposes the recurrent
     /// hidden-returning decode seam. Fixed at build.
     private let supportsOrdinaryDecodeHistory: Bool
+    /// The final prompt row may seed the first carry: either ordinary-decode
+    /// history above, or a stateful drafter on a target with no recurrent
+    /// state that opted in (`seedsFirstRoundFromPrefill`). Fixed at build.
+    private let supportsPrefillCarry: Bool
     private let depthController: CBv2MTPDepthController
     private var committedDecodeClock = CBv2MTPCommittedDecodeClock()
     private var committedGoodputClock = CBv2MTPCommittedGoodputClock()
@@ -326,6 +338,17 @@ final class CBv2MTPRoundDriver {
     /// Qwen acceptance is request-owned; raw nonchained wall cost is shared
     /// only within a compatible decode-row bucket.
     private var requestAcceptance: [CBv2RequestID: CBv2MTPRequestAcceptanceState] = [:]
+    /// Optional per-request tree cooldown set when `CBV2_TREE_COOLDOWN=1`.
+    private var treeCooldownRequests: Set<CBv2RequestID> = []
+    /// Plan-scoped: the confirmed post-verify speculation's lazy draft
+    /// confidence for each row whose window this plan offered it to, kept
+    /// until that round's finalize calibrates with it. Cleared every plan.
+    private var planDraftConfidence: [CBv2RequestID: MLXArray] = [:]
+    /// Windows sized by an already-available draft confidence, and windows
+    /// that fell back to the acceptance history because it was still in
+    /// flight. Diagnostics only.
+    private(set) var draftConfidenceWindowHits = 0
+    private(set) var draftConfidenceWindowMisses = 0
     private var rawCostEstimators: [Int: CBv2MTPRawCostEstimator] = [:]
 
     /// Plan-scoped: rows the planner offered a 1+k round this plan.
@@ -429,9 +452,18 @@ final class CBv2MTPRoundDriver {
         // Ordinary steps have no committed-observation fence (only MTP steps
         // run `finishStatefulMTPEvaluation`); drafters needing one keep MTP steps.
         let stateful = drafter as? any CBv2MTPRequestStatefulDrafter
-        self.supportsOrdinaryDecodeHistory =
+        let supportsOrdinaryDecodeHistory =
             requestStatefulRecurrent && stateful?.supportsOrdinaryDecodeHistory == true
             && stateful?.requiresCommittedObservationFence == false
+        self.supportsOrdinaryDecodeHistory = supportsOrdinaryDecodeHistory
+        // A target with no recurrent state observes its prompt rows in the
+        // MTP step's own prefill branch, fenced with that step; the last
+        // row's hidden produced the first token, so it is the seed's carry.
+        let recurrentTarget =
+            (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil
+        self.supportsPrefillCarry =
+            supportsOrdinaryDecodeHistory
+            || (!recurrentTarget && stateful?.seedsFirstRoundFromPrefill == true)
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
         self.config = config
@@ -696,6 +728,38 @@ final class CBv2MTPRoundDriver {
         seedMarks.insert(id)
     }
     func roundMark(for id: CBv2RequestID) -> Int? { roundMarks[id] }
+
+    /// Whether the fixed-depth window currently treats `id` as a
+    /// low-acceptance request.
+    func inLowAcceptanceRegime(_ id: CBv2RequestID) -> Bool {
+        usesFixedDepthAcceptanceWindow
+            && (requestAcceptance[id] ?? initialRequestAcceptance).inLowAcceptanceRegime
+    }
+
+    /// Stricter low-acceptance check (`observedRegimeRounds >= 3 && fraction < 0.55`
+    /// or sustained low committed average) so approximate Stage-1 draft-head screening
+    /// never fires on high-acceptance requests after a single early low round.
+    func inDeepLowAcceptanceRegime(_ id: CBv2RequestID) -> Bool {
+        let acc = requestAcceptance[id] ?? initialRequestAcceptance
+        return usesFixedDepthAcceptanceWindow && acc.isDeepLowAcceptanceRegime
+    }
+
+    func shouldUseVerifyTree(for id: CBv2RequestID) -> Bool {
+        inLowAcceptanceRegime(id)
+            && (!CBv2DraftRegime.treeCooldownEnabled || !treeCooldownRequests.contains(id))
+    }
+
+    func updateTreeCooldown(
+        for id: CBv2RequestID, wasTree: Bool, chainDepth: Int, k: Int, accepted: Int,
+        branchHit: Bool
+    ) {
+        guard CBv2DraftRegime.treeCooldownEnabled else { return }
+        if wasTree && !branchHit && chainDepth < k && accepted >= chainDepth {
+            treeCooldownRequests.insert(id)
+        } else if !wasTree && accepted < 4 {
+            treeCooldownRequests.remove(id)
+        }
+    }
     func isSeedMarked(_ id: CBv2RequestID) -> Bool { seedMarks.contains(id) }
 
     func forceSynchronizedSeed() {
@@ -810,7 +874,7 @@ final class CBv2MTPRoundDriver {
 
     /// The final prompt row seeds the first carry (no seed step).
     var seedsCarryFromPrefill: Bool {
-        config.prefillCarry && tracksPersistentHistory && supportsOrdinaryDecodeHistory
+        config.prefillCarry && tracksPersistentHistory && supportsPrefillCarry
     }
 
     /// Whether the current plan's decode rows passed the batch and
@@ -1120,21 +1184,140 @@ final class CBv2MTPRoundDriver {
         configured && environment != "0"
     }
 
+    /// A fixed positive depth with a request-stateful drafter under exact
+    /// acceptance: the declared depth is the ceiling and each plan's verify
+    /// window is clamped by the request's own acceptance history
+    /// (`CBv2MTPMarginalDepthPolicy.fixedWindowDepth`). Exact acceptance
+    /// keeps every emitted token the target's own, so the window changes how
+    /// many rows are verified, never which tokens are committed. Scoped to
+    /// advisory-history drafters (`historyIsAdvisory`, which implies exact
+    /// acceptance): their request state reaches neither output nor prefix
+    /// checkpoints, so other fixed-depth drafters keep their exact shapes.
+    var usesFixedDepthAcceptanceWindow: Bool {
+        guard let fixed = config.fixedDraftTokens else { return false }
+        return fixed > 0 && config.maxDraftTokens > 0
+            && usesRequestStatefulDrafter && historyIsAdvisory
+    }
+
+    private var initialRequestAcceptance: CBv2MTPRequestAcceptanceState {
+        usesFixedDepthAcceptanceWindow
+            ? CBv2MTPRequestAcceptanceState(
+                flatPrior: CBv2MTPMarginalDepthPolicy.fixedWindowFlatPrior)
+            : CBv2MTPRequestAcceptanceState()
+    }
+
+    /// The acceptance window's probability that a round of `depth` drafts
+    /// accepts every one: the product of the request's per-position
+    /// acceptance estimates. Nil when the window does not apply. Host
+    /// arithmetic over history already read back; no device work.
+    func predictedFullAcceptance(for id: CBv2RequestID, depth: Int) -> Double? {
+        guard usesFixedDepthAcceptanceWindow, depth > 0 else { return nil }
+        let probabilities = (requestAcceptance[id] ?? initialRequestAcceptance).probabilities
+        guard depth <= probabilities.count else { return nil }
+        return probabilities.prefix(depth).reduce(1, *)
+    }
+
+    /// The verify window for one row under a fixed declared depth; at most
+    /// `offeredDepth` and at least one draft while `offeredDepth > 0`.
+    func fixedDepthAcceptanceWindow(
+        for id: CBv2RequestID,
+        offeredDepth: Int,
+        remainingTokens: Int,
+        verificationLimit: Int
+    ) -> Int {
+        let ceiling = min(max(offeredDepth, 0), config.maxDraftTokens)
+        guard usesFixedDepthAcceptanceWindow, ceiling > 0 else { return ceiling }
+        let acceptance = requestAcceptance[id] ?? initialRequestAcceptance
+        // Read the round's draft confidence in either regime so its
+        // calibration keeps learning while the declared depth runs.
+        _ = availableDraftConfidence(for: id)
+        // High-acceptance regime: always the declared depth.
+        guard acceptance.inLowAcceptanceRegime else { return ceiling }
+        var depth = CBv2MTPMarginalDepthPolicy.fixedWindowDepth(
+            offeredDepth: ceiling,
+            remainingTokens: remainingTokens,
+            verificationLimit: verificationLimit,
+            acceptanceProbabilities: acceptance.probabilities)
+        if CBv2DraftRegime.treeAdditiveSlot,
+            PagedAttentionKernel.partitionTargetThreadgroups == 0,
+            CBv2DraftRegime.verifyTreeMode != 0, CBv2DraftRegime.dynamicTreeEnabled,
+            shouldUseVerifyTree(for: id)
+        {
+            let leaves = max(1, CBv2DraftRegime.dynamicTreeMaxLeaves)
+            let target =
+                (CBv2DraftRegime.treeFullCeilingDeepLow && acceptance.isDeepLowAcceptanceRegime)
+                ? ceiling
+                : max(CBv2DraftRegime.dynamicTreeMinWidth, depth + leaves)
+            depth = min(ceiling, min(remainingTokens - 1, min(verificationLimit, target)))
+        }
+        return max(1, depth)
+    }
+
+    /// Start of a plan: forget the previous plan's draft confidences.
+    func beginDraftConfidencePlan() {
+        if !planDraftConfidence.isEmpty { planDraftConfidence.removeAll(keepingCapacity: true) }
+    }
+
+    /// The next block's per-position draft confidence, when the drafter
+    /// built that block behind the previous verify (a confirmed post-verify
+    /// speculation) AND the device has already finished it. Never waits and
+    /// never schedules: an unfinished speculation leaves the history window
+    /// in charge, so the window adds no host-device sync to the round.
+    private func availableDraftConfidence(for id: CBv2RequestID) -> [Double]? {
+        guard let speculator = drafter as? any CBv2MTPPostVerifySpeculating,
+            let state = assistantStates[id],
+            let array = speculator.speculatedDraftConfidence(requestState: state)
+        else { return nil }
+        planDraftConfidence[id] = array
+        guard let values = Self.hostValuesIfAvailable(array) else {
+            draftConfidenceWindowMisses &+= 1
+            return nil
+        }
+        draftConfidenceWindowHits &+= 1
+        return values
+    }
+
+    /// Host copy of `array` only when its evaluation has already completed
+    /// (`_mlx_array_is_available` checks the completion event without
+    /// waiting); nil while it is unscheduled or in flight.
+    private static func hostValuesIfAvailable(_ array: MLXArray) -> [Double]? {
+        var available = false
+        guard _mlx_array_is_available(&available, array.ctx) == 0, available,
+            array.ndim == 1, array.dtype == .float32
+        else { return nil }
+        return array.asArray(Float.self).map(Double.init)
+    }
+
     func observeRequestAcceptance(
         id: CBv2RequestID,
         draftedDepth: Int,
         acceptedDepth: Int,
+        committedTokens: Int = 0,
         rejectionObserved: Bool,
         endedByTruncation: Bool
     ) {
-        guard usesRequestStatefulDrafter, config.fixedDraftTokens == nil else { return }
-        var state = requestAcceptance[id] ?? CBv2MTPRequestAcceptanceState()
+        guard usesRequestStatefulDrafter,
+            config.fixedDraftTokens == nil || usesFixedDepthAcceptanceWindow
+        else { return }
+        var state = requestAcceptance[id] ?? initialRequestAcceptance
+        state.observeCommitted(draftedDepth: draftedDepth, committedTokens: committedTokens)
         state.observe(
             draftedDepth: draftedDepth,
             acceptedDepth: acceptedDepth,
             rejectionObserved: rejectionObserved,
             endedByTruncation: endedByTruncation,
             optimismLimit: drafter.fullAcceptanceOptimismLimit)
+        // The round's block confidence finished before its verify did, so it
+        // is available here without waiting.
+        if let array = planDraftConfidence.removeValue(forKey: id),
+            let confidence = Self.hostValuesIfAvailable(array)
+        {
+            state.observeConfidence(
+                confidence,
+                draftedDepth: draftedDepth,
+                acceptedDepth: acceptedDepth,
+                rejectionObserved: rejectionObserved)
+        }
         requestAcceptance[id] = state
     }
 
@@ -1212,6 +1395,8 @@ final class CBv2MTPRoundDriver {
         releaseAssistantState(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        planDraftConfidence.removeValue(forKey: id)
+        treeCooldownRequests.remove(id)
     }
 
     /// The request left the engine for good — ids are legally reusable, so
@@ -1225,6 +1410,8 @@ final class CBv2MTPRoundDriver {
         seedMarks.remove(id)
         pendingSeedCosts.invalidate(id)
         requestAcceptance.removeValue(forKey: id)
+        planDraftConfidence.removeValue(forKey: id)
+        treeCooldownRequests.remove(id)
     }
 
     /// Invalidate only adaptive stateless learning. Other live rows retain
@@ -1270,6 +1457,8 @@ final class CBv2MTPRoundDriver {
         seedMarks.removeAll(keepingCapacity: false)
         pendingSeedCosts.removeAll()
         requestAcceptance.removeAll(keepingCapacity: false)
+        planDraftConfidence.removeAll(keepingCapacity: false)
+        treeCooldownRequests.removeAll(keepingCapacity: false)
     }
 
     var requestStateCountForTesting: Int {
@@ -1316,6 +1505,15 @@ final class CBv2MTPRoundDriver {
     func recordEarlyDraftSubmission() {
         metricsLock.lock()
         metrics.earlyDraftSubmissions += 1
+        metricsLock.unlock()
+    }
+
+    func recordDynamicTreeRound(branchHit: Bool) {
+        metricsLock.lock()
+        metrics.dynamicTreeVerificationRounds += 1
+        if branchHit {
+            metrics.dynamicTreeBranchHits += 1
+        }
         metricsLock.unlock()
     }
 
@@ -1685,4 +1883,267 @@ enum CBv2MTPHiddenIndex {
         precondition(targetOutputIndex >= 0 && targetOutputIndex <= draftDepth)
         return targetOutputIndex
     }
+}
+
+/// Multi-leaf verification tree strictly within `M <= 8` (`k <= 7` drafted
+/// tokens) for low-acceptance verify rounds. Every leaf's ancestor prefix lies
+/// on contiguous slots `0 ..< depth`, and every tree node's attention maps
+/// logical ancestor positions onto physical KV slots in exact serial order
+/// (0-ULP bit-identical to serial greedy).
+public struct CBv2VerifyTree: Sendable {
+    public let k: Int
+    public let chainDepth: Int
+    public let posDeltas: [Int]
+    public let parent: [Int]
+    public let children: [[Int]]
+    public let ancPacked: [UInt32]
+    public let packedPosDeltas: UInt32
+    public let sourcePositions: [Int]
+    public let sourceRanks: [Int]
+
+    public var totalSlots: Int { 1 + k }
+
+    public static func make(mode: Int, k: Int) -> CBv2VerifyTree? {
+        guard mode > 0, (3 ... 7).contains(k) else { return nil }
+        let chainDepth: Int
+        let parents: [Int]
+        let srcPos: [Int]
+        let srcRank: [Int]
+        switch (mode, k) {
+        case (1, 7):
+            chainDepth = 4
+            parents = [-1, 0, 1, 2, 3, 0, 0, 1]
+            srcPos = [0, 1, 2, 3, 0, 0, 1]
+            srcRank = [0, 0, 0, 0, 1, 2, 1]
+        case (2, 7):
+            chainDepth = 3
+            parents = [-1, 0, 1, 2, 0, 0, 1, 2]
+            srcPos = [0, 1, 2, 0, 0, 1, 2]
+            srcRank = [0, 0, 0, 1, 2, 1, 1]
+        case (3, 7):
+            chainDepth = 5
+            parents = [-1, 0, 1, 2, 3, 4, 0, 1]
+            srcPos = [0, 1, 2, 3, 4, 0, 1]
+            srcRank = [0, 0, 0, 0, 0, 1, 1]
+        case (_, 6):
+            chainDepth = 5
+            parents = [-1, 0, 1, 2, 3, 4, 0]
+            srcPos = [0, 1, 2, 3, 4, 0]
+            srcRank = [0, 0, 0, 0, 0, 1]
+        case (_, 5):
+            chainDepth = 4
+            parents = [-1, 0, 1, 2, 3, 0]
+            srcPos = [0, 1, 2, 3, 0]
+            srcRank = [0, 0, 0, 0, 1]
+        case (_, 4):
+            chainDepth = 3
+            parents = [-1, 0, 1, 2, 0]
+            srcPos = [0, 1, 2, 0]
+            srcRank = [0, 0, 0, 1]
+        case (_, 3):
+            chainDepth = 2
+            parents = [-1, 0, 1, 0]
+            srcPos = [0, 1, 0]
+            srcRank = [0, 0, 1]
+        default:
+            return nil
+        }
+        let n = 1 + k
+        var posDeltas = [Int](repeating: 0, count: n)
+        var children = [[Int]](repeating: [], count: n)
+        var ancPacked = [UInt32](repeating: 0, count: n)
+        for s in 1 ..< n {
+            let p = parents[s]
+            posDeltas[s] = posDeltas[p] + 1
+            children[p].append(s)
+        }
+        var packedPos: UInt32 = 0
+        for s in 0 ..< n {
+            packedPos |= UInt32(posDeltas[s] & 0xF) << (4 * s)
+            var chain: [Int] = []
+            var cur = s
+            while cur >= 0 {
+                chain.append(cur)
+                cur = parents[cur]
+            }
+            chain.reverse()
+            var packed: UInt32 = 0
+            for (d, slot) in chain.enumerated() {
+                packed |= UInt32(slot & 0xF) << (4 * d)
+            }
+            ancPacked[s] = packed
+        }
+        return CBv2VerifyTree(
+            k: k, chainDepth: chainDepth, posDeltas: posDeltas, parent: parents,
+            children: children, ancPacked: ancPacked, packedPosDeltas: packedPos,
+            sourcePositions: srcPos, sourceRanks: srcRank)
+    }
+
+    /// Reconstructs a verify tree from the GPU-packed parent word written into
+    /// `treeMeta[17]`: bits `0..27` hold 4-bit parents for slots `1...k`, and
+    /// bits `28..31` hold `chainDepth`.
+    public static func fromPackedParents(_ packed: UInt32, k: Int) -> CBv2VerifyTree {
+        let n = 1 + k
+        var parents = [Int](repeating: 0, count: n)
+        parents[0] = -1
+        for s in 1 ..< n {
+            let p = Int((packed >> (4 * (s - 1))) & 0xF)
+            parents[s] = min(p, s - 1)
+        }
+        let rawChain = Int((packed >> 28) & 0xF)
+        let chainDepth = max(1, min(k, rawChain == 0 ? k : rawChain))
+        var posDeltas = [Int](repeating: 0, count: n)
+        var children = [[Int]](repeating: [], count: n)
+        var ancPacked = [UInt32](repeating: 0, count: n)
+        for s in 1 ..< n {
+            let p = parents[s]
+            posDeltas[s] = posDeltas[p] + 1
+            children[p].append(s)
+        }
+        var packedPos: UInt32 = 0
+        for s in 0 ..< n {
+            packedPos |= UInt32(posDeltas[s] & 0xF) << (4 * s)
+            var chain: [Int] = []
+            var cur = s
+            while cur >= 0 {
+                chain.append(cur)
+                cur = parents[cur]
+            }
+            chain.reverse()
+            var anc: UInt32 = 0
+            for (d, slot) in chain.enumerated() {
+                anc |= UInt32(slot & 0xF) << (4 * d)
+            }
+            ancPacked[s] = anc
+        }
+        return CBv2VerifyTree(
+            k: k, chainDepth: chainDepth, posDeltas: posDeltas, parent: parents,
+            children: children, ancPacked: ancPacked, packedPosDeltas: packedPos,
+            sourcePositions: [], sourceRanks: [])
+    }
+}
+
+/// Per-round verify/draft regime context scoped to the active engine thread
+/// via `withRoundContext(_:_:)` so concurrent `EngineV2` instances and
+/// parallel test suites never share or race on mutable round state.
+public enum CBv2DraftRegime {
+    /// Mutable per-round state owned by a single engine step / warmup scope on
+    /// the current thread.
+    public final class RoundContext {
+        public var lowAcceptance: Bool
+        /// Stricter deep-low-acceptance flag for approximate Stage-1 draft-head screening.
+        public var xnorDraftHeadEligible: Bool
+        /// Active GPU-dynamic tree draft count (`2...7`), or `0` when inactive.
+        public var activeDynamicTreeK: Int
+        /// GPU `[18]` int32 tree descriptor emitted by the drafter for the active round:
+        /// `[0] = packedPosDeltas`, `[1...8] = ancPacked[0...7]`, `[9...16] = depth[0...7]`,
+        /// `[17] = packedParents`.
+        public var activeDynamicTreeMeta: MLXArray?
+
+        public init(
+            lowAcceptance: Bool = false,
+            xnorDraftHeadEligible: Bool = false,
+            activeDynamicTreeK: Int = 0,
+            activeDynamicTreeMeta: MLXArray? = nil
+        ) {
+            self.lowAcceptance = lowAcceptance
+            self.xnorDraftHeadEligible = xnorDraftHeadEligible
+            self.activeDynamicTreeK = activeDynamicTreeK
+            self.activeDynamicTreeMeta = activeDynamicTreeMeta
+        }
+    }
+
+    private static let threadContextKey = "cbv2.draftRegime.roundContext"
+
+    /// The active per-round context on the current thread, or `nil` outside an
+    /// active `withRoundContext` scope.
+    public static var current: RoundContext? {
+        Thread.current.threadDictionary[threadContextKey] as? RoundContext
+    }
+
+    /// Executes `body` with `context` installed as the thread-local round
+    /// context, restoring any enclosing context on exit.
+    public static func withRoundContext<T>(
+        _ context: RoundContext, _ body: () throws -> T
+    ) rethrows -> T {
+        let dict = Thread.current.threadDictionary
+        let previous = dict[threadContextKey]
+        dict[threadContextKey] = context
+        defer {
+            if let previous {
+                dict[threadContextKey] = previous
+            } else {
+                dict.removeObject(forKey: threadContextKey)
+            }
+        }
+        return try body()
+    }
+
+    public static var lowAcceptance: Bool {
+        get { current?.lowAcceptance ?? false }
+        set { current?.lowAcceptance = newValue }
+    }
+
+    public static var xnorDraftHeadEligible: Bool {
+        get { current?.xnorDraftHeadEligible ?? false }
+        set { current?.xnorDraftHeadEligible = newValue }
+    }
+
+    public static var activeDynamicTreeK: Int {
+        get { current?.activeDynamicTreeK ?? 0 }
+        set { current?.activeDynamicTreeK = newValue }
+    }
+
+    public static var activeDynamicTreeMeta: MLXArray? {
+        get { current?.activeDynamicTreeMeta }
+        set { current?.activeDynamicTreeMeta = newValue }
+    }
+    private static let treeOverrideLock = NSLock()
+    nonisolated(unsafe) private static var _verifyTreeModeOverrideForTesting: Int? = nil
+    nonisolated(unsafe) private static var _dynamicTreeEnabledOverrideForTesting: Bool? = nil
+
+    internal static var verifyTreeModeOverrideForTesting: Int? {
+        get { treeOverrideLock.withLock { _verifyTreeModeOverrideForTesting } }
+        set { treeOverrideLock.withLock { _verifyTreeModeOverrideForTesting = newValue } }
+    }
+
+    internal static var dynamicTreeEnabledOverrideForTesting: Bool? {
+        get { treeOverrideLock.withLock { _dynamicTreeEnabledOverrideForTesting } }
+        set { treeOverrideLock.withLock { _dynamicTreeEnabledOverrideForTesting = newValue } }
+    }
+
+    /// Kill switch: `CBV2_TREE_LOW=0` disables tree verification on low-acceptance rounds.
+    private static let verifyTreeModeEnv: Int = {
+        ProcessInfo.processInfo.environment["CBV2_TREE_LOW"].flatMap(Int.init) ?? 1
+    }()
+    public static var verifyTreeMode: Int {
+        verifyTreeModeOverrideForTesting ?? verifyTreeModeEnv
+    }
+    /// Kill switch: `CBV2_DYN_TREE=0` disables GPU-dynamic tree selection.
+    private static let dynamicTreeEnabledEnv: Bool =
+        ProcessInfo.processInfo.environment["CBV2_DYN_TREE"] != "0"
+    public static var dynamicTreeEnabled: Bool {
+        dynamicTreeEnabledOverrideForTesting ?? dynamicTreeEnabledEnv
+    }
+    public static let treeOldAcceptancePolicy = false
+    public static let dynamicTreeMinWidth = 4
+    public static let dynamicTreeMaxWidth = 7
+    public static let dynamicTreeMaxLeaves = 5
+    public static let dynamicTreeMaxLeavesAt5 = 5
+    public static let dynamicTreeMaxLeavesAt6 = 5
+    public static let dynamicTreeMaxBranchLen = 2
+    public static let dynamicTreeContDecay: Float = 0.70
+    public static let dynamicTreeMaxLeafDepth = 5
+    public static let dynamicTreeTemp: Float = 0.15
+    public static let dynamicTreeChainBonus: Float = 1.0
+    public static let dynamicTreePurityMode = 0
+    public static let dynamicTreeDecay: Float = 1.0
+    public static let dynamicTreeDPMode = 1
+    public static let dynamicTreeTopK = 5
+    public static let dynamicTreeTempSlope: Float = 0.0
+    public static let dynamicTreeLeafDecay: Float = 1.0
+    public static let dynamicTreePurityExp: Float = 0.5
+    public static let treeCooldownEnabled = false
+    public static let treeAdditiveSlot = true
+    public static let treeFullCeilingDeepLow = true
 }

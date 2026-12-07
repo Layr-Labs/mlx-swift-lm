@@ -434,6 +434,13 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// prompt row may seed the first carry. Default false; ignored when
     /// `requiresCommittedObservationFence` is true.
     var supportsOrdinaryDecodeHistory: Bool { get }
+    /// Opt in when the final prompt row's observation already leaves the
+    /// state exactly where a seed step's would (context through the position
+    /// before the first token, no carry row awaited), so the first round may
+    /// follow the prompt with no seed step. Honored on targets with no
+    /// recurrent state, whose prompt rows are observed inside the MTP step
+    /// (and its committed-observation fence). Default false.
+    var seedsFirstRoundFromPrefill: Bool { get }
     /// Opt in, with `supportsOrdinaryDecodeHistory`, to run a plan whose final
     /// depth is zero as ordinary chained decode instead of a seed step
     /// (`CBv2MTPRoundDriver.depthZeroChaining`). Opt in only after measuring
@@ -499,6 +506,12 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// Device arrays that make assistant-cache mutation part of the round's
     /// evaluation fence.
     func evaluationTargets(for requestState: any CBv2MTPRequestState) -> [MLXArray]
+    /// Whether each `draftStep` result's hidden row needs to be an explicit
+    /// evaluation root. Most stateful drafters chain it into the following
+    /// proposal and keep the conservative default. A block drafter whose
+    /// later indices only hand out already-computed memo rows can opt out:
+    /// its token root already retains every value that affects verification.
+    var requiresDraftHiddenEvaluation: Bool { get }
     /// Opt in to submit every draft step's graph as soon as it is built,
     /// not only the first, so the GPU drafts while the engine still builds
     /// the target verification graph. Each step's graph is the same either
@@ -547,10 +560,12 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
 extension CBv2MTPRequestStatefulDrafter {
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
+    public var seedsFirstRoundFromPrefill: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
     public var pricesCohortPlainStepsAsChained: Bool { false }
     public var holdsUnprofitableCohortsAtDepthZero: Bool { false }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public var requiresDraftHiddenEvaluation: Bool { true }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
@@ -1005,6 +1020,10 @@ public struct CBv2MTPMetrics: Sendable {
     /// both across batch/depth regimes.
     public var rectangularVerificationRounds: Int = 0
     public var serialVerificationRounds: Int = 0
+    /// Dynamic-tree verification rounds executed and rounds where a non-chain
+    /// tree branch was accepted (`branchHit == true`).
+    public var dynamicTreeVerificationRounds: Int = 0
+    public var dynamicTreeBranchHits: Int = 0
     /// Most recently selected step-global depth (zero means target-only).
     public var selectedDepth: Int = 0
     /// Planned decode-row bucket used for the most recent selection.

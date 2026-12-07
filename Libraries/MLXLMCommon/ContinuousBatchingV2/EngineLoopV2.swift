@@ -1044,7 +1044,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     let gauges: CBv2EngineGauges
 
     private let engineQueue = DispatchQueue(
-        label: "com.eigen.cbv2.engine", qos: .userInitiated)
+        label: "com.eigen.cbv2.engine",
+        qos: CBv2EngineWorkInterval.enabled ? .userInteractive : .userInitiated)
+    /// Opt-in (`CBV2_ENGINE_WORK_INTERVAL=1`) work interval keeping each round's
+    /// host work on a performance core. Engine-queue only.
+    let engineWorkInterval = CBv2EngineWorkInterval()
     private let nativePrefixQueueKey = DispatchSpecificKey<UInt8>()
     private let watchdogQueue = DispatchQueue(
         label: "com.eigen.cbv2.watchdog", qos: .utility)
@@ -3119,6 +3123,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
+        let joinedWorkInterval = engineWorkInterval.stepBegan()
+        defer { if joinedWorkInterval { engineWorkInterval.stepEnded() } }
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
@@ -3379,6 +3385,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeNextIdleReleaseNanos = 0
 
         let planStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+        // A step with no readback starts its host work here; after a
+        // readback this is a no-op (finalize already started the interval).
+        if joinedWorkInterval { engineWorkInterval.hostWorkBegan() }
         CBv2StepProfiler.time("v2.plan.mtp") { beginMTPPlan() }
         // Snapshot the waiting set BEFORE plan() so re-admissions (rows this
         // plan moves waiting→running) are distinguishable from continuing
@@ -5364,9 +5373,11 @@ public final class EngineLoopV2: @unchecked Sendable {
                 (host, nonFiniteIndices) = CBv2NonFiniteLogits.split(
                     readback.asArray(Int32.self), rows: step.sampledRows.count)
                 CBv2CoreInstrumentation.recordHostSync()
+                engineWorkInterval.hostWorkBegan()
             } else if !step.evalTargets.isEmpty {
                 eval(step.evalTargets)
                 CBv2CoreInstrumentation.recordHostSync()
+                engineWorkInterval.hostWorkBegan()
             }
         }
         var pagedAttentionFailure: Error?

@@ -69,7 +69,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     package func advanceGLM5NextOffsets(by count: Int) {
         precondition(glm5NextModelBinding != nil)
-        cachedPositionOffsets = cachedPositionOffsets + Int32(count)
+        // Device-only advance: the host mirror deliberately stays put, so the
+        // device array is no longer derivable from it until the next rebuild.
+        devicePositionOffsets = cachedPositionOffsets + Int32(count)
+        deviceOffsetsDivergeFromHost = true
     }
     /// Optional attention-logit soft cap. Not part of the contract's
     /// `updateAndAttend` signature, so it is layer-cache configuration
@@ -90,14 +93,37 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // step, and never syncs — the model reads this each step and feeds it
     // into the forward graph, which the step's `asyncEval` collapses so the
     // lazy `+ L` chain cannot grow O(steps).
-    private var cachedPositionOffsets: MLXArray = MLXArray([] as [Int32])
+    //
+    // The device array is materialized LAZILY from `hostPositionOffsets`,
+    // which advances in lockstep and holds exactly the values the `+ L`
+    // chain would evaluate to. A model reads `positionOffsets` once per step
+    // (Muse Glimmer: the first rotary layer; the rest share that snapshot),
+    // so every other layer's per-step `+ L` add dispatch, and its graph node
+    // in the step's eval set, is skipped. The upload is a host buffer copy,
+    // never a device sync, and the int32 values the RoPE kernels read are
+    // identical.
+    private var devicePositionOffsets: MLXArray?
+    /// True only after a device-only advance (`advanceGLM5NextOffsets`) left
+    /// the device array ahead of the host mirror; later advances then keep
+    /// the original on-device `+ L` chain until the next host rebuild.
+    private var deviceOffsetsDivergeFromHost = false
+    private var cachedPositionOffsets: MLXArray {
+        if let devicePositionOffsets { return devicePositionOffsets }
+        let made = MLXArray(hostPositionOffsets)
+        devicePositionOffsets = made
+        return made
+    }
     /// Item 25: the host values `cachedPositionOffsets` holds once evaluated,
     /// advanced in lockstep with every device advance. A per-step frontier
     /// check reads these instead of syncing the device array per layer.
     public private(set) var hostPositionOffsets: [Int32] = []
 
     private func advancePositionOffsets(by length: Int) {
-        cachedPositionOffsets = cachedPositionOffsets + Int32(length)
+        if deviceOffsetsDivergeFromHost {
+            devicePositionOffsets = cachedPositionOffsets + Int32(length)
+        } else {
+            devicePositionOffsets = nil
+        }
         hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
@@ -157,6 +183,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     package var mtpBatchesRectangularColumnsAsRows = false
     /// Rounds attended as decode rows (test hook).
     public private(set) var mtpColumnsAsRowsCalls = 0
+    /// Dynamic-tree verify attention calls executed on this layer cache (test hook).
+    internal private(set) var mtpDynamicTreeAttentionCallsForTesting = 0
     /// Diagnosis (`DARKBLOOM_PAGED_ENGINE_TRACE=1`): segment dispatch plan
     /// hits/rebuilds and host nanoseconds, nil when tracing is off.
     public static let engineTrace =
@@ -387,7 +415,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         positionOffsetsHostRebuilds += 1
         CBv2CoreInstrumentation.recordPositionOffsetsHostRebuild()
         hostPositionOffsets = pagedRows.map { Int32($0.absoluteOffset) }
-        cachedPositionOffsets = MLXArray(hostPositionOffsets)
+        devicePositionOffsets = nil
+        deviceOffsetsDivergeFromHost = false
     }
 
     // MARK: - Attention
@@ -465,7 +494,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }
 
     private func finishAttentionCall(_ output: MLXArray) -> MLXArray {
-        pool.activeAttentionWork?.retainRoots([output, cachedPositionOffsets])
+        pool.activeAttentionWork?.retainRoots([output] + (devicePositionOffsets.map { [$0] } ?? []))
         return output
     }
 
@@ -1432,6 +1461,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     dispatchCache: segmentDispatchCache)
             }
         }
+        precondition(
+            CBv2DraftRegime.activeDynamicTreeMeta == nil,
+            "Dynamic tree verification cannot fall back to linear column decode attention")
         outputs.reserveCapacity(l)
         for t in 0 ..< l {
             let column = queries[0..., 0..., t ..< (t + 1), 0...]
@@ -1453,6 +1485,132 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+
+    /// Prepares single-row, single-segment paged KV write metadata so `VerifyFusedQK.applyAndWrite`
+    /// can write normalized/RoPE keys and values straight into the segment without intermediate
+    /// transpose/copy/write dispatches. Returns `nil` (leaving state untouched) on fallback cases
+    /// including `B > 1` batched steps.
+    public func prepareSingleRowDirectVerifyWrite(count l: Int, dtype: DType)
+        -> CBv2DirectVerifyKVTarget?
+    {
+        guard mtpSerializesRectangularAttention, mtpBatchesRectangularColumnsAsRows,
+            kind.sharesKVWithLayer == nil, kind.headDim == kind.valueHeadDim,
+            pagedRows.count == 1, (2 ... CBv2PagedSpeculation.maxSpeculativeSpan).contains(l),
+            !usesGatheredNativeDecode, !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted,
+            PagedAttentionKernel.partitionTargetThreadgroups == 0,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil
+        else { return nil }
+        let row = pagedRows[0]
+        let group = pool.group(row.groupKey)
+        guard group.dtype == dtype,
+            let prep = row.prepareSingleSegmentDirectWrite(count: l)
+        else { return nil }
+        return CBv2DirectVerifyKVTarget(
+            group: prep.group, segment: prep.segment, triples: prep.triples,
+            pageSize: pool.config.pageSize, kvHeads: group.key.kvHeads, headDim: group.key.headDim)
+    }
+
+    /// Attends `[1, L, QH, D]` verify queries whose K/V columns were already written into the
+    /// paged KV segment by `VerifyFusedQK.applyAndWrite`, returning `[1, L, QH, D]` directly.
+    public func attendColumnsPreWritten(
+        queriesBLHD: MLXArray, scale: Float, sinks: MLXArray?
+    ) -> MLXArray {
+        attendColumnsPreWrittenWithGate(
+            queriesBLHD: queriesBLHD, scale: scale, sinks: sinks, outputGate: nil
+        ).out
+    }
+
+    /// Variant of `attendColumnsPreWritten` that fuses `output * sigmoid(gate)` (and optional
+    /// ModelOpt FP8 activation cast) inside BF16 one-pass paged attention.
+    public func attendColumnsPreWrittenWithGate(
+        queriesBLHD: MLXArray, scale: Float, sinks: MLXArray?, outputGate: MLXArray?,
+        fp8Cast: (multipliers: MLXArray, overflowBound: MLXArray)? = nil
+    ) -> (out: MLXArray, gateApplied: Bool) {
+        let (b, l, qh, d) = (
+            queriesBLHD.dim(0), queriesBLHD.dim(1), queriesBLHD.dim(2), queriesBLHD.dim(3)
+        )
+        retainedPrefillKV = []
+        dropPrefillMirrors()
+        let effectiveSinks = kind.hasSinks ? sinks : nil
+        let group = pool.group(pagedRows[0].groupKey)
+        let (descriptors, dynTreeMeta) = buildColumnsAsRowsDescriptors(rows: pagedRows, b: b, l: l)
+        let res = PagedSegmentAttention.decodeWithOutputGate(
+            queries: queriesBLHD.reshaped(b * l, qh, d),
+            newKeys: nil, newValues: nil, group: group, rows: descriptors,
+            sinks: preparedSinks(effectiveSinks), params: params(scale: scale),
+            softcap: attentionSoftcap != nil, source: pool.kernelSource,
+            dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
+            zeroFilledScratch: true,
+            seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo,
+            treeMeta: dynTreeMeta,
+            outputGate: outputGate, fp8Cast: fp8Cast,
+            allowOnePass: kind.sharesKVWithLayer == nil)
+        mtpColumnsAsRowsCalls += 1
+        advancePositionOffsets(by: l)
+        let output = res.out.reshaped(b, l, qh, d)
+        let finished = finishAttentionCall(
+            output.dtype == queriesBLHD.dtype ? output : output.asType(queriesBLHD.dtype))
+        return (finished, res.gateApplied)
+    }
+
+    /// True when `buildColumnsAsRowsDescriptors` may take the GPU-dynamic tree
+    /// branch for this call shape. Strictly `b == 1` and only when the active
+    /// thread-local round context emitted dynamic tree metadata.
+    private func columnsAsRowsUseTree(b: Int, l: Int) -> Bool {
+        guard b == 1 else { return false }
+        if CBv2DraftRegime.activeDynamicTreeK > 0,
+            CBv2DraftRegime.activeDynamicTreeMeta != nil,
+            l == CBv2DraftRegime.activeDynamicTreeK + 1
+        {
+            return true
+        }
+        return false
+    }
+
+    private func buildColumnsAsRowsDescriptors(rows: [PagedSequenceKV], b: Int, l: Int)
+        -> (descriptors: [PagedSegmentDispatchPlan.Row], dynTreeMeta: MLXArray?)
+    {
+        var descriptors: [PagedSegmentDispatchPlan.Row] = []
+        descriptors.reserveCapacity(b * l)
+        let dynTreeMeta: MLXArray? =
+            (b == 1 && CBv2DraftRegime.activeDynamicTreeK > 0
+                && l == CBv2DraftRegime.activeDynamicTreeK + 1)
+            ? CBv2DraftRegime.activeDynamicTreeMeta : nil
+        if dynTreeMeta != nil {
+            mtpDynamicTreeAttentionCallsForTesting += 1
+            let row = rows[0]
+            let treeBase = row.absoluteOffset - l
+            let win = row.windowSize ?? 0
+            let planStart =
+                row.windowSize.map { max(row.baseOffset, treeBase - $0 + 1) } ?? row.baseOffset
+            for t in 0 ..< l {
+                let planLen = (treeBase + t) - planStart + 1
+                descriptors.append(
+                    PagedSegmentDispatchPlan.Row(
+                        pages: row.table,
+                        info: row.seqInfoRow(
+                            attending: (planStart, planLen),
+                            treeBase: Int32(treeBase),
+                            treeAncPacked: UInt32(win),
+                            treeDepth: t,
+                            isDynamicTree: true),
+                        identity: .init(serial: row.serial, tableVersion: row.tableVersion)))
+            }
+        } else {
+            for row in rows {
+                for t in 0 ..< l {
+                    descriptors.append(
+                        PagedSegmentDispatchPlan.Row(
+                            pages: row.table,
+                            info: row.seqInfoRow(
+                                attending: attendRange(row: row, qPosFromEnd: l - 1 - t)),
+                            identity: .init(serial: row.serial, tableVersion: row.tableVersion)))
+                }
+            }
+        }
+        return (descriptors, dynTreeMeta)
     }
 
     /// `mtpBatchesRectangularColumnsAsRows`: `[B, QH, L, D]` as `B * L`
@@ -1486,20 +1644,40 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                         || (l <= pool.config.maxPrefillChunk && row.speculativeHeadroom >= l))
             })
         else { return nil }
-        for (index, row) in rows.enumerated() {
-            row.write(keys: keys[index], values: values[index])
+        // Fused append (one-pass kernel writes the columns): single-row LINEAR
+        // rounds only; batched (`b > 1`) and tree rounds keep the separate write.
+        let canAppend: Bool
+        if b == 1, sinks == nil, !segmentDecodeReference, PagedOnePassAttention.enabled,
+            !PagedOnePassAttention.threadgroupProbeFailed,
+            !columnsAsRowsUseTree(b: b, l: l)
+        {
+            let row = rows[0]
+            let length = row.absoluteOffset + l - row.baseOffset
+            let partition = PagedSegmentDispatchPlan.boundedPartitionTokens(
+                PagedAttentionKernel.partitionTokens, pageSize: group.pageSize)
+            canAppend =
+                min(length, row.windowSize ?? length)
+                <= PagedOnePassAttention.maxPartitions * partition
+                && PagedOnePassAttention.appendWarmed
+        } else {
+            canAppend = false
+        }
+        if canAppend {
+            guard rows[0].prepareDecodeAppend(count: l) else { return faultOutput(queries) }
+        } else {
+            for (index, row) in rows.enumerated() {
+                row.write(keys: keys[index], values: values[index])
+            }
         }
         guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
-        var descriptors: [PagedSegmentDispatchPlan.Row] = []
-        descriptors.reserveCapacity(b * l)
-        for row in rows {
-            for t in 0 ..< l {
-                descriptors.append(
-                    PagedSegmentDispatchPlan.Row(
-                        pages: row.table,
-                        info: row.seqInfoRow(
-                            attending: attendRange(row: row, qPosFromEnd: l - 1 - t)),
-                        identity: .init(serial: row.serial, tableVersion: row.tableVersion)))
+        let (descriptors, dynTreeMeta) = buildColumnsAsRowsDescriptors(rows: rows, b: b, l: l)
+        if canAppend {
+            let start = rows[0].absoluteOffset - l
+            for (t, row) in descriptors.enumerated() {
+                precondition(
+                    dynTreeMeta == nil && !row.info.isDynamicTree && row.info.treeAncPacked == 0
+                        && row.info.attendStart + row.info.attendLength - 1 == start + t,
+                    "fused append on a non-linear verify row")
             }
         }
         let result = PagedSegmentAttention.decode(
@@ -1509,7 +1687,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             softcap: attentionSoftcap != nil, source: pool.kernelSource,
             dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
             zeroFilledScratch: true,
-            seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo)
+            seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo,
+            treeMeta: dynTreeMeta,
+            pending: canAppend ? (keys.squeezed(axis: 0), values.squeezed(axis: 0)) : nil,
+            allowOnePass: kind.sharesKVWithLayer == nil)
         mtpColumnsAsRowsCalls += 1
         let output = result.reshaped(b, l, qh, d).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
@@ -2172,12 +2353,13 @@ extension PagedLayerCache: KVCache {
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
+        // A lazily uploaded offset array has no chain to collapse; only a
+        // materialized (possibly lazy `+ L`) one rides the eval set.
+        let offsets = devicePositionOffsets.map { [$0] } ?? []
         guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
-            return [cachedPositionOffsets]
+            return offsets
         }
-        var arrays = [
-            cachedPositionOffsets, pool.group(pool.groupKey(forLayer: layerIndex)).writeFence,
-        ]
+        var arrays = offsets + [pool.group(pool.groupKey(forLayer: layerIndex)).writeFence]
         // The mirror's in-place writes ride the step evaluation, as a
         // contiguous row's buffer does, so the next chunk's update can donate.
         for mirror in prefillMirrors.values {
@@ -2264,7 +2446,8 @@ extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
             view.setRetainsChunkForBorrowers(retainsChunkForBorrowers)
             view.mtpSerializesRectangularAttention = mtpSerializesRectangularAttention
             view.pagedRows = [row]
-            view.cachedPositionOffsets = cachedPositionOffsets[index ..< index + 1]
+            view.devicePositionOffsets = cachedPositionOffsets[index ..< index + 1]
+            view.deviceOffsetsDivergeFromHost = deviceOffsetsDivergeFromHost
             view.hostPositionOffsets = [hostPositionOffsets[index]]
             _ = CBv2Qwen4IndexerBind.restore(view, from: row)
             return view
