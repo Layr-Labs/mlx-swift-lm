@@ -40,8 +40,12 @@ enum Qwen4ExpPrefillMirror {
     /// still armed from the last prompt chunk could reuse it or, after a
     /// rollback, rebuild it with a whole-history gather.
     /// `qwen4_moe` (A3B) releases by default (`releaseApplies`); the other
-    /// Qwen4 families (Flash-Next) keep the mirror for the row's life unless
-    /// the switch is on. Kill: DARKBLOOM_QWEN4_PREFILL_MIRROR_RELEASE=0.
+    /// Qwen4 families (Flash-Next) skip it unless the switch is on. Since
+    /// main's prompt-mirror fix (5c306030) the paged cache itself drops a
+    /// row's mirror at its first one-token or compact selected-KV write and
+    /// keeps it from every serialized MTP verification window, so without the
+    /// release a mirror outlives the prompt only through a window of 2 to 16
+    /// rows that is neither. Kill: DARKBLOOM_QWEN4_PREFILL_MIRROR_RELEASE=0.
     static let releaseEnvFlag = "DARKBLOOM_QWEN4_PREFILL_MIRROR_RELEASE"
 
     /// Whether a model's attention calls `release`: an off word never, an on

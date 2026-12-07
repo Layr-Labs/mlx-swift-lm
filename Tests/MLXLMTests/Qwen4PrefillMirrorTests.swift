@@ -500,9 +500,10 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
 
     /// Three mirrored prompt chunks, then decode steps: the first decode
     /// step drops the row's mirror in both QSA layers and disarms the
-    /// caches. Every hidden state has the bits of the run that keeps the
-    /// mirror through decode (`releaseEnvFlag` = 0) and of the run with no
-    /// mirror at all.
+    /// caches. Without the release (`releaseEnvFlag` = 0) the caches stay
+    /// armed, and since main's prompt-mirror fix (5c306030) the paged cache
+    /// drops the mirror at that first one-token write itself. Every hidden
+    /// state has the bits of that run and of the run with no mirror at all.
     func testMirrorIsReleasedAtTheRowsFirstDecodeStep() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
@@ -568,7 +569,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         XCTAssertGreaterThan(released.bytes[2], 0, "the prompt is mirrored")
         XCTAssertEqual(Array(released.bytes[3...]), [0, 0, 0], "released at the first decode step")
         XCTAssertFalse(released.armed)
-        XCTAssertEqual(kept.bytes[5], kept.bytes[2], "without the release it stays")
+        XCTAssertEqual(
+            Array(kept.bytes[3...]), [0, 0, 0], "without the release the one-token write drops it")
         XCTAssertTrue(kept.armed, "and the caches stay armed")
         XCTAssertEqual(unmirrored.bytes, Array(repeating: 0, count: 6))
         for (index, ((a, b), c)) in zip(zip(released.outputs, kept.outputs), unmirrored.outputs)
@@ -583,11 +585,12 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         }
     }
 
-    /// Flash-Next (`qwen4_exp`) keeps today's mirror lifetime unless the
-    /// switch is on: after three mirrored chunks and three decode steps its
-    /// caches still hold the prompt's mirror; with the switch on they release
-    /// it at the first decode step, with the same hidden-state bits.
-    func testFlashNextKeepsItsMirrorUnlessTheReleaseIsOn() throws {
+    /// Flash-Next (`qwen4_exp`) skips the release unless its switch is on;
+    /// since main's prompt-mirror fix (5c306030) the paged cache drops a
+    /// row's mirror at its first one-token write itself. After three mirrored
+    /// chunks the first decode step frees the prompt's mirror either way,
+    /// with the same hidden-state bits.
+    func testFlashNextDropsItsMirrorAtTheFirstDecodeStepEitherWay() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         func run(_ environment: [String: String]) throws -> (outputs: [MLXArray], bytes: [Int]) {
@@ -626,7 +629,7 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         let kept = try run([:])
         let released = try run([Qwen4ExpPrefillMirror.releaseEnvFlag: "1"])
         XCTAssertGreaterThan(kept.bytes[2], 0, "the prompt is mirrored")
-        XCTAssertEqual(kept.bytes[5], kept.bytes[2], "Flash-Next keeps it through decode")
+        XCTAssertEqual(Array(kept.bytes[3...]), [0, 0, 0], "dropped at the first decode write")
         XCTAssertEqual(Array(released.bytes[3...]), [0, 0, 0], "released when the switch is on")
         for (index, (a, b)) in zip(kept.outputs, released.outputs).enumerated() {
             XCTAssertEqual(
@@ -736,7 +739,10 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
     /// in one window. A decode window releases only its own rows' mirrors:
     /// the release adds no gather and changes no bit, every prompt chunk
     /// still writes through a mirror, and the prefilled row's mirror ends at
-    /// its own first decode step (kept to the end without the release).
+    /// its own first decode step. Since main's prompt-mirror fix (5c306030)
+    /// the paged cache's own one-token write also drops these uncharged
+    /// mirrors (every uncharged one, the bound rows' charged ones), with or
+    /// without the release, so both runs reseed alike and end without one.
     /// (Rebinding the bank to the decoding row alone drops the prefilling
     /// row's mirror on its own, before and after this change: `setRows`
     /// keeps only bound rows' mirrors, so the next chunk seeds it again.)
@@ -796,7 +802,7 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         XCTAssertEqual(released.chunks, 1 + 3, "every prompt chunk writes through a mirror")
         XCTAssertTrue(released.bytesAfterChunk.allSatisfy { $0 > 0 })
         XCTAssertEqual(released.bytesAtEnd, 0, "released at the row's own first decode step")
-        XCTAssertGreaterThan(kept.bytesAtEnd, 0)
+        XCTAssertEqual(kept.bytesAtEnd, 0, "the one-token write drops it without the release too")
         for index in 0 ..< 3 {
             let keys = concatenated(chunks[0 ... index].map(\.0), axis: 2)
             let values = concatenated(chunks[0 ... index].map(\.1), axis: 2)
