@@ -65,16 +65,23 @@ public struct Qwen35ToolFrameScanner: Sendable {
             }
             marker.unicodeScalars.append(scalar)
             if "<function=".hasPrefix(marker) {
-                if marker == "<function=" { state = .xmlOpening; marker = "" }
+                if marker == "<function=" {
+                    state = .xmlOpening
+                    marker = ""
+                }
                 return false
             }
             state = .malformed
             return marker.hasSuffix(endTag)
         case .json:
             if inString {
-                if escaped { escaped = false }
-                else if scalar.value == 92 { escaped = true }
-                else if scalar.value == 34 { inString = false }
+                if escaped {
+                    escaped = false
+                } else if scalar.value == 92 {
+                    escaped = true
+                } else if scalar.value == 34 {
+                    inString = false
+                }
                 return false
             }
             if scalar.value == 34 {
@@ -176,7 +183,7 @@ public struct Qwen35ToolFrameScanner: Sendable {
                     let start = scalars.index(next, offsetBy: -startTag.unicodeScalars.count)
                     return start ..< start
                 }
-                return scalars.index(next, offsetBy: -endTag.unicodeScalars.count)..<next
+                return scalars.index(next, offsetBy: -endTag.unicodeScalars.count) ..< next
             }
             index = next
         }

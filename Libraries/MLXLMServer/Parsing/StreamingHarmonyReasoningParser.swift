@@ -59,7 +59,7 @@ struct StreamingHarmonyReasoningParser: Sendable {
         if let marker = firstRange(
             ofAny: outsideControlMarkers,
             in: buffer,
-            range: buffer.startIndex..<buffer.endIndex
+            range: buffer.startIndex ..< buffer.endIndex
         ) {
             appendContent(String(buffer[..<marker.lowerBound]), to: &output)
             let matchedMarker = String(buffer[marker])
@@ -108,7 +108,7 @@ struct StreamingHarmonyReasoningParser: Sendable {
         if let marker = firstRange(
             ofAny: messageControlMarkers,
             in: buffer,
-            range: buffer.startIndex..<buffer.endIndex
+            range: buffer.startIndex ..< buffer.endIndex
         ) {
             appendMessage(String(buffer[..<marker.lowerBound]), to: &output)
             let matchedMarker = String(buffer[marker])

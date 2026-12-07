@@ -56,9 +56,10 @@ final class GLM5ToolStream {
                 index = scalars.index(before: index)
                 tail.insert(scalars[index], at: 0)
             }
-            let keep = (1 ..< opening.count).reversed().first { length in
-                length <= tail.count && opening.starts(with: tail.suffix(length))
-            } ?? 0
+            let keep =
+                (1 ..< opening.count).reversed().first { length in
+                    length <= tail.count && opening.starts(with: tail.suffix(length))
+                } ?? 0
             let split = scalars.index(scalars.endIndex, offsetBy: -keep)
             let visible = String(buffer[..<split])
             buffer = String(buffer[split...])

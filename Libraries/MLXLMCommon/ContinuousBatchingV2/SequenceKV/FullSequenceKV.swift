@@ -278,8 +278,10 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
         // Grow by doubling, capped at maxLength. The concat copies the old
         // buffer once per doubling — amortized O(1) per appended token.
-        let newCapacity = min(maxLength, Self.grownCapacity(
-            current: capacity, needed: needed, step: growthStep))
+        let newCapacity = min(
+            maxLength,
+            Self.grownCapacity(
+                current: capacity, needed: needed, step: growthStep))
         let growth = newCapacity - capacity
         keys = concatenated(
             [keys!, MLXArray.zeros([1, kvHeads, growth, keys!.dim(3)], dtype: keys!.dtype)],

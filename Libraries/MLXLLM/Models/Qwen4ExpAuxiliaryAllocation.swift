@@ -87,7 +87,9 @@ enum Qwen4ExpQSAStateDeclaration {
     static func dtypeSources(_ module: Module) -> [MLXArray] {
         if let quantized = module as? QuantizedLinear { return [quantized.scales] }
         if let quantized = module as? QuantizedEmbedding { return [quantized.scales] }
-        if let linear = module as? Linear { return [linear.weight] + (linear.bias.map { [$0] } ?? []) }
+        if let linear = module as? Linear {
+            return [linear.weight] + (linear.bias.map { [$0] } ?? [])
+        }
         if let embedding = module as? Embedding { return [embedding.weight] }
         return []
     }
@@ -166,7 +168,9 @@ extension Qwen4ExpTextModel {
 extension Qwen4ExpTextModel: CBv2TargetAuxiliaryAllocationProviding {
     public var cbv2TargetAuxiliaryAllocationSpecs: [CBv2AuxiliaryAllocationSpec]? {
         let c = configuration
-        guard c.indexerHeadDim > 0, c.indexerCompressRatio > 0, c.qsaLayerCount > 0 else { return nil }
+        guard c.indexerHeadDim > 0, c.indexerCompressRatio > 0, c.qsaLayerCount > 0 else {
+            return nil
+        }
         let perToken: [Int]?
         if Qwen4ExpQSAStateDeclaration.enabled(modelType: c.modelType) {
             let element = qsaIndexElementBytes
@@ -183,7 +187,7 @@ extension Qwen4ExpTextModel: CBv2TargetAuxiliaryAllocationProviding {
         }
         guard let perToken else { return nil }
         let tight = Qwen4ExpQSAStateDeclaration.tightApplies(modelType: c.modelType)
-        let indexState = (0..<c.qsaLayerCount).flatMap { _ in
+        let indexState = (0 ..< c.qsaLayerCount).flatMap { _ in
             perToken.map {
                 CBv2AuxiliaryAllocationSpec(
                     bytesPerToken: $0,

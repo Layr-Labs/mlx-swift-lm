@@ -30,21 +30,29 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         let literal: String.CompareOptions = byScalar ? .literal : []
         var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
         if let start = startTag,
-            byScalar ? text.unicodeScalars.starts(with: start.unicodeScalars) : text.hasPrefix(start)
+            byScalar
+                ? text.unicodeScalars.starts(with: start.unicodeScalars) : text.hasPrefix(start)
         {
             text =
                 (byScalar
-                ? String(text[text.unicodeScalars.index(text.startIndex, offsetBy: start.unicodeScalars.count)...])
+                ? String(
+                    text[
+                        text.unicodeScalars.index(
+                            text.startIndex, offsetBy: start.unicodeScalars.count)...])
                 : String(text.dropFirst(start.count)))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let end = endTag,
             byScalar
-                ? text.unicodeScalars.reversed().starts(with: end.unicodeScalars.reversed()) : text.hasSuffix(end)
+                ? text.unicodeScalars.reversed().starts(with: end.unicodeScalars.reversed())
+                : text.hasSuffix(end)
         {
             text =
                 (byScalar
-                ? String(text[..<text.unicodeScalars.index(text.endIndex, offsetBy: -end.unicodeScalars.count)])
+                ? String(
+                    text[
+                        ..<text.unicodeScalars.index(
+                            text.endIndex, offsetBy: -end.unicodeScalars.count)])
                 : String(text.dropLast(end.count)))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -66,7 +74,8 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
             // Find </arg_key>
             guard
                 let keyEnd = text.range(
-                    of: "</arg_key>", options: literal, range: keyStart.upperBound ..< text.endIndex)
+                    of: "</arg_key>", options: literal, range: keyStart.upperBound ..< text.endIndex
+                )
             else { break }
 
             let key = String(text[keyStart.upperBound ..< keyEnd.lowerBound])
@@ -81,7 +90,8 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
             // Find </arg_value>
             guard
                 let valueEnd = text.range(
-                    of: "</arg_value>", options: literal, range: valueStart.upperBound ..< text.endIndex)
+                    of: "</arg_value>", options: literal,
+                    range: valueStart.upperBound ..< text.endIndex)
             else { break }
 
             let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])

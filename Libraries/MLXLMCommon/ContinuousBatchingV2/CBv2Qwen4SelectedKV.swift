@@ -27,7 +27,8 @@ extension CBv2Qwen4SelectedKVCache {
     public func qwen4UpdateAndGatherSelectedBlocks(
         keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int
     ) -> (keys: MLXArray, values: MLXArray) {
-        preconditionFailure("qwen4UpdateAndGatherSelectedBlocks without qwen4CanGatherSelectedBlocks")
+        preconditionFailure(
+            "qwen4UpdateAndGatherSelectedBlocks without qwen4CanGatherSelectedBlocks")
     }
 }
 

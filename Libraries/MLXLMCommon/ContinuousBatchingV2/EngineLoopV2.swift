@@ -2438,7 +2438,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             do {
                 let record = try scheduler.enqueue(request)
                 record.timing.prefixLookupNanos = prefixLookup.lookupNanos
-                record.timing.enqueueBacklogNanos = record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
+                record.timing.enqueueBacklogNanos =
+                    record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
                 armLease(for: request)
                 if idleWake { kickIdleEngineIfPending() }
                 detokenizers[request.id] =
@@ -2654,7 +2655,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                     do {
                         let record = try scheduler.enqueue(request)
                         record.timing.prefixLookupNanos = prefixLookup.lookupNanos
-                        record.timing.enqueueBacklogNanos = record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
+                        record.timing.enqueueBacklogNanos =
+                            record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
                         if idleWake { kickIdleEngineIfPending() }
                         let residentMatch = residentPrefixProbe.flatMap {
                             residentPrefixBackend?.longestResidentPrefix(for: $0)
@@ -7392,7 +7394,8 @@ extension EngineLoopV2 {
             let components = interval.components
             let whole = UInt64(clamping: components.seconds).multipliedReportingOverflow(
                 by: 1_000_000_000)
-            let total = whole.overflow
+            let total =
+                whole.overflow
                 ? UInt64.max : whole.partialValue &+ UInt64(components.attoseconds / 1_000_000_000)
             nanos = max(total, 100_000_000)
         } else {
@@ -7465,7 +7468,9 @@ extension EngineLoopV2 {
             let due = idleHeartbeatLastNanos &+ idleHeartbeatNanos
             if due > now { stage = min(stage, TimeInterval(due - now) / 1e9) }
         }
-        let delay = backOff ? max(config.idleRecheckInterval, stage)
+        let delay =
+            backOff
+            ? max(config.idleRecheckInterval, stage)
             : config.idleRecheckInterval
         idleRecheckGeneration &+= 1
         let generation = idleRecheckGeneration

@@ -490,7 +490,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
     ) {
         eval(views[0].keys, views[0].values, keys, values)
         XCTAssertEqual(
-            Qwen4ExpKernelSupport.bitPatterns(views[0].keys), Qwen4ExpKernelSupport.bitPatterns(keys),
+            Qwen4ExpKernelSupport.bitPatterns(views[0].keys),
+            Qwen4ExpKernelSupport.bitPatterns(keys),
             message, file: file, line: line)
         XCTAssertEqual(
             Qwen4ExpKernelSupport.bitPatterns(views[0].values),
@@ -511,7 +512,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
                 Qwen4ExpPrefillMirror.releaseEnvFlag: "0"
             ]))
         let flag = Qwen4ExpPrefillMirror.releaseEnvFlag
-        XCTAssertTrue(Qwen4ExpPrefillMirror.releaseApplies(modelType: "qwen4_moe", environment: [:]))
+        XCTAssertTrue(
+            Qwen4ExpPrefillMirror.releaseApplies(modelType: "qwen4_moe", environment: [:]))
         XCTAssertTrue(
             Qwen4ExpPrefillMirror.releaseApplies(modelType: "qwen4_moe_text", environment: [:]))
         XCTAssertFalse(
@@ -667,9 +669,13 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             row.rollback(2)
             Qwen4ExpPrefillMirror.release(cache, rows: 4, environment: environment)
             let views = cache.updateKVAndAdvanceOffsets(keys: second.0, values: second.1)
-            return (cache.prefillMirrorChunks, cache.prefillHistoryGathers, cache.prefillMirrorBytes, views)
+            return (
+                cache.prefillMirrorChunks, cache.prefillHistoryGathers, cache.prefillMirrorBytes,
+                views
+            )
         }
-        let expectedKeys = concatenated([prompt.0, first.0[0..., 0..., 0 ..< 2], second.0], axis: 2)
+        let expectedKeys = concatenated(
+            [prompt.0, first.0[0..., 0..., 0 ..< 2], second.0], axis: 2)
         let expectedValues = concatenated(
             [prompt.1, first.1[0..., 0..., 0 ..< 2], second.1], axis: 2)
         let released = try run([:])
@@ -706,7 +712,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         for t in 0 ..< 12 {
             Qwen4ExpPrefillMirror.release(cache, rows: 1, environment: [:])
             _ = cache.updateKVAndAdvanceOffsets(
-                keys: history.0[0..., 0..., t ..< t + 1], values: history.1[0..., 0..., t ..< t + 1])
+                keys: history.0[0..., 0..., t ..< t + 1], values: history.1[0..., 0..., t ..< t + 1]
+            )
         }
         XCTAssertEqual(cache.prefillMirrorBytes, 0)
         Qwen4ExpPrefillMirror.release(cache, rows: 20, environment: [:])
@@ -809,7 +816,9 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         let model = model()
         let first = randomKV(20, 91)
         let second = randomKV(20, 93)
-        func run(bounded: Bool) throws -> (views: [(keys: MLXArray, values: MLXArray)], gathers: Int) {
+        func run(bounded: Bool) throws -> (
+            views: [(keys: MLXArray, values: MLXArray)], gathers: Int
+        ) {
             let (backend, rows, caches) = try pagedCaches(model)
             try bind(caches, rows[0])
             defer {
@@ -819,9 +828,11 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             }
             let cache = caches[0]
             let off = [Qwen4ExpPrefillMirror.envFlag: "0"]
-            Qwen4ExpPrefillMirror.arm(cache, keys: first.0, boundedGather: bounded, environment: off)
+            Qwen4ExpPrefillMirror.arm(
+                cache, keys: first.0, boundedGather: bounded, environment: off)
             _ = cache.updateKVAndAdvanceOffsets(keys: first.0, values: first.1)
-            Qwen4ExpPrefillMirror.arm(cache, keys: second.0, boundedGather: bounded, environment: off)
+            Qwen4ExpPrefillMirror.arm(
+                cache, keys: second.0, boundedGather: bounded, environment: off)
             XCTAssertEqual(cache.qwen4BoundedPrefillGather, bounded)
             XCTAssertFalse(cache.prefillMirrorAllowed)
             let views = cache.updateKVAndAdvanceOffsets(keys: second.0, values: second.1)
@@ -1008,7 +1019,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         let flag = Qwen4ExpPrefillMirror.chargedEnvFlag
-        XCTAssertTrue(Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_moe", environment: [:]))
+        XCTAssertTrue(
+            Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_moe", environment: [:]))
         XCTAssertFalse(
             Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_exp_text", environment: [:]))
         XCTAssertTrue(
@@ -1040,7 +1052,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             XCTAssertEqual(cache.prefillMirrorChunks, 3)
             XCTAssertEqual(cache.prefillHistoryGathers, 0)
             assertBits(
-                views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
+                views, concatenated(chunks.map(\.0), axis: 2),
+                concatenated(chunks.map(\.1), axis: 2),
                 "charged")
             Qwen4ExpPrefillMirror.release(cache, rows: 1, environment: [:])
             XCTAssertEqual(ledger.outstanding, 0, "the first decode window returns it")
@@ -1055,7 +1068,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
                 for cache in caches { cache.setRows([]) }
                 backend.release(rows[0])
             }
-            Qwen4ExpPrefillMirror.arm(caches[0], keys: chunks[0].0, charged: false, environment: [:])
+            Qwen4ExpPrefillMirror.arm(
+                caches[0], keys: chunks[0].0, charged: false, environment: [:])
             _ = caches[0].updateKVAndAdvanceOffsets(keys: chunks[0].0, values: chunks[0].1)
             XCTAssertEqual(off.taken, 0, "uncharged: no reservation")
             XCTAssertGreaterThan(caches[0].prefillMirrorBytes, 0)
@@ -1090,7 +1104,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             XCTAssertEqual(cache.prefillMirrorBytes, 0)
             XCTAssertEqual(cache.prefillHistoryGathers, 1, "the second chunk gathers")
             assertBits(
-                views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
+                views, concatenated(chunks.map(\.0), axis: 2),
+                concatenated(chunks.map(\.1), axis: 2),
                 "refused")
         }
     }
@@ -1160,7 +1175,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
                 PagedLayerCache.qwen4MirrorBytes(heads: 1, tokens: 60, dim: 64, dtype: .bfloat16),
                 "the decoding row's mirror went at its first decode step")
             assertBits(
-                views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
+                views, concatenated(chunks.map(\.0), axis: 2),
+                concatenated(chunks.map(\.1), axis: 2),
                 "interleaved")
             for (cache, (p, d)) in zip(caches, zip(rows[0], rows[1])) {
                 cache.setRows([try XCTUnwrap(p), try XCTUnwrap(d)])
@@ -1211,7 +1227,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
                     let cache = caches[0]
                     // The decoding row's own prompt (a charged mirror of its own).
                     try bind(caches, rows[1])
-                    Qwen4ExpPrefillMirror.arm(cache, keys: decoded.0, charged: true, environment: [:])
+                    Qwen4ExpPrefillMirror.arm(
+                        cache, keys: decoded.0, charged: true, environment: [:])
                     _ = cache.updateKVAndAdvanceOffsets(keys: decoded.0, values: decoded.1)
                     var views: [(keys: MLXArray, values: MLXArray)] = []
                     var mirrorBytesAfterSteps: [Int] = []
@@ -1269,7 +1286,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         let query = MLXRandom.normal([1, 2, 1, 64], key: MLXRandom.key(277)).asType(.bfloat16)
         let ledger = ReservationLedger()
         try PagedLayerCache.$qwen4MirrorKeepOverride.withValue(true) {
-            try PagedLayerCache.$qwen4MirrorReservationOverride.withValue({ try ledger.reserve($0) }) {
+            try PagedLayerCache.$qwen4MirrorReservationOverride.withValue({ try ledger.reserve($0) }
+            ) {
                 let (backend, rows, caches) = try chargedCaches(model, prompts: [60, 20])
                 defer {
                     Stream.gpu.synchronize()
@@ -1289,7 +1307,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
                         queries: query, keys: step.0, values: step.1, scale: 0.125, sinks: nil))
                 XCTAssertEqual(
                     ledger.outstanding,
-                    PagedLayerCache.qwen4MirrorBytes(heads: 1, tokens: 60, dim: 64, dtype: .bfloat16),
+                    PagedLayerCache.qwen4MirrorBytes(
+                        heads: 1, tokens: 60, dim: 64, dtype: .bfloat16),
                     "the prefilling row's mirror is kept across the decode step")
                 Stream.gpu.synchronize()
                 backend.release(rows[0])
@@ -1309,22 +1328,30 @@ extension Qwen4PrefillMirrorTests {
     /// is made with no reservation (uncharged, and past the arming rule).
     func testAChargedMirrorWithoutAnAdmissionTakesTheBoundedGather() throws {
         let flag = Qwen4ExpPrefillMirror.requiresAdmissionEnvFlag
-        XCTAssertTrue(Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_moe", environment: [:]))
         XCTAssertTrue(
-            Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_moe_text", environment: [:]))
-        XCTAssertFalse(
-            Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_exp_text", environment: [:]))
+            Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_moe", environment: [:])
+        )
         XCTAssertTrue(
-            Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_exp", environment: [flag: "1"]))
+            Qwen4ExpPrefillMirror.requiresAdmissionApplies(
+                modelType: "qwen4_moe_text", environment: [:]))
         XCTAssertFalse(
-            Qwen4ExpPrefillMirror.requiresAdmissionApplies(modelType: "qwen4_moe", environment: [flag: "0"]))
+            Qwen4ExpPrefillMirror.requiresAdmissionApplies(
+                modelType: "qwen4_exp_text", environment: [:]))
+        XCTAssertTrue(
+            Qwen4ExpPrefillMirror.requiresAdmissionApplies(
+                modelType: "qwen4_exp", environment: [flag: "1"]))
+        XCTAssertFalse(
+            Qwen4ExpPrefillMirror.requiresAdmissionApplies(
+                modelType: "qwen4_moe", environment: [flag: "0"]))
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         XCTAssertNil(PagedLayerCache.qwen4MirrorReservationOverride, "the pool's own path")
         let attentions = { (model: Qwen4ExpTextModel) in
             model.modules().compactMap { $0 as? Qwen4ExpAttention }
         }
-        XCTAssertTrue(attentions(model(modelType: "qwen4_moe_text")).allSatisfy(\.prefillMirrorRequiresAdmission))
+        XCTAssertTrue(
+            attentions(model(modelType: "qwen4_moe_text")).allSatisfy(
+                \.prefillMirrorRequiresAdmission))
         XCTAssertTrue(attentions(model()).allSatisfy { !$0.prefillMirrorRequiresAdmission })
         let flashNext = model()
         let chunks = (0 ..< 2).map { randomKV(20, 191 + 2 * UInt64($0)) }
@@ -1341,7 +1368,8 @@ extension Qwen4PrefillMirrorTests {
             var views: [(keys: MLXArray, values: MLXArray)] = []
             for chunk in chunks {
                 Qwen4ExpPrefillMirror.arm(
-                    cache, keys: chunk.0, boundedGather: true, charged: true, requiresAdmission: requires,
+                    cache, keys: chunk.0, boundedGather: true, charged: true,
+                    requiresAdmission: requires,
                     environment: [:])
                 views = cache.updateKVAndAdvanceOffsets(keys: chunk.0, values: chunk.1)
             }
@@ -1356,7 +1384,8 @@ extension Qwen4PrefillMirrorTests {
                 XCTAssertGreaterThan(cache.prefillMirrorBytes, 0, "made with no reservation")
             }
             assertBits(
-                views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
+                views, concatenated(chunks.map(\.0), axis: 2),
+                concatenated(chunks.map(\.1), axis: 2),
                 "no admission, requires \(requires)")
         }
     }
@@ -1376,7 +1405,8 @@ extension Qwen4PrefillMirrorTests {
 extension Qwen4PrefillMirrorTests {
     /// A3B charges its mirror by default; Flash-Next does not unless switched on.
     func testA3BChargesItsMirrorByDefault() throws {
-        XCTAssertTrue(Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_moe", environment: [:]))
+        XCTAssertTrue(
+            Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_moe", environment: [:]))
         XCTAssertTrue(
             Qwen4ExpPrefillMirror.chargedApplies(modelType: "qwen4_moe_text", environment: [:]))
         XCTAssertFalse(
@@ -1388,8 +1418,10 @@ extension Qwen4PrefillMirrorTests {
         }
         let a3b = attentions(model(modelType: "qwen4_moe_text"))
         XCTAssertFalse(a3b.isEmpty)
-        XCTAssertTrue(a3b.allSatisfy(\.chargedPrefillMirror), "every A3B QSA layer charges its mirror")
-        XCTAssertTrue(attentions(model(modelType: "qwen4_exp_text")).allSatisfy { !$0.chargedPrefillMirror })
+        XCTAssertTrue(
+            a3b.allSatisfy(\.chargedPrefillMirror), "every A3B QSA layer charges its mirror")
+        XCTAssertTrue(
+            attentions(model(modelType: "qwen4_exp_text")).allSatisfy { !$0.chargedPrefillMirror })
     }
 
     /// With the pool's own `AdmissionV2` and no override, a charged mirror
@@ -1433,7 +1465,8 @@ extension Qwen4PrefillMirrorTests {
             views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
             "charged through admission")
         Qwen4ExpPrefillMirror.release(cache, rows: 1, environment: [:])
-        XCTAssertEqual(admission.transientBytesReserved, before, "the first decode window returns it")
+        XCTAssertEqual(
+            admission.transientBytesReserved, before, "the first decode window returns it")
         XCTAssertEqual(cache.prefillMirrorBytes, 0)
     }
 
@@ -1459,7 +1492,8 @@ extension Qwen4PrefillMirrorTests {
         }
         let cache = caches[0]
         XCTAssertLessThan(
-            1024, try XCTUnwrap(
+            1024,
+            try XCTUnwrap(
                 PagedLayerCache.qwen4MirrorBytes(heads: 1, tokens: 60, dim: 64, dtype: .bfloat16)))
         var views: [(keys: MLXArray, values: MLXArray)] = []
         for chunk in chunks {

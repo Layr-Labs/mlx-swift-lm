@@ -87,7 +87,8 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
 
         let funcName = String(name)
         let arguments = parseArguments(
-            String(body[Self.scanner.index(after: open, in: body) ..< close]), funcName: funcName, tools: tools)
+            String(body[Self.scanner.index(after: open, in: body) ..< close]), funcName: funcName,
+            tools: tools)
         return ToolCall(function: .init(name: funcName, arguments: arguments))
     }
 

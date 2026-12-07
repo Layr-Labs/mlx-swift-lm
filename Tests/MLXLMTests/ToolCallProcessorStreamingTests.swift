@@ -9,13 +9,15 @@ struct ToolCallProcessorStreamingTests {
     /// The XML dialect keeps its parameters in the order written (`ToolArgumentOrder`).
     private static let function =
         ToolArgumentOrder.enabledInProcess
-        ? try! ToolCall.Function(name: "weather", argumentPairs: [.init(name: "city", value: .string("Paris"))])
+        ? try! ToolCall.Function(
+            name: "weather", argumentPairs: [.init(name: "city", value: .string("Paris"))])
         : ToolCall.Function(name: "weather", arguments: ["city": JSONValue.string("Paris")])
     /// So does the JSON dialect (`DARKBLOOM_TOOL_PARSER_FIXES`); off, its
     /// arguments are a dictionary.
     private static let jsonFunction =
         ToolParserFixes.enabledInProcess && ToolArgumentOrder.enabledInProcess
-        ? function : ToolCall.Function(name: "weather", arguments: ["city": JSONValue.string("Paris")])
+        ? function
+        : ToolCall.Function(name: "weather", arguments: ["city": JSONValue.string("Paris")])
     private static let xml =
         "<tool_call><function=weather><parameter=city>Paris</parameter></function></tool_call>"
     private static let json =

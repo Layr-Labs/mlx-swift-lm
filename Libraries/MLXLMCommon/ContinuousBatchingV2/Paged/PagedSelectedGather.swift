@@ -405,7 +405,9 @@ enum PagedSelectedBlockGather {
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var segmentedKernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    private static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false) -> String {
+    private static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false)
+        -> String
+    {
         let copies = (0 ..< bindings).map { index in
             let branch = index == 0 ? "if" : "else if"
             return """
@@ -456,7 +458,9 @@ enum PagedSelectedBlockGather {
                     ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name: "cbv2_segment_selected_block_gather_rest\(bindings)",
-                    inputNames: segments + rows + ["output", "previous", "bounds", "value_offsets"],
+                    inputNames: segments + rows + [
+                        "output", "previous", "bounds", "value_offsets",
+                    ],
                     outputNames: ["fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: false),
                     ensureRowContiguous: true, mutableInputs: ["output"])
@@ -483,10 +487,13 @@ enum PagedSelectedBlockGather {
                 fresh
                 ? MLXFast.metalKernel(
                     name: "cbv2_segment_selected_block_gather_batch_first\(bindings)",
-                    inputNames: segments + rows + ["previous", "bounds", "value_offsets", "row_base"],
+                    inputNames: segments + rows + [
+                        "previous", "bounds", "value_offsets", "row_base",
+                    ],
                     outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_batch_\(zeroElse ? "into" : "rest")\(bindings)",
+                    name:
+                        "cbv2_segment_selected_block_gather_batch_\(zeroElse ? "into" : "rest")\(bindings)",
                     inputNames: segments + rows
                         + ["output", "previous", "bounds", "value_offsets", "row_base"],
                     outputNames: ["fence"], source: source, ensureRowContiguous: true,

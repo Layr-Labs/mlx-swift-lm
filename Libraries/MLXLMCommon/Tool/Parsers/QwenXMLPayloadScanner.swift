@@ -434,7 +434,9 @@ enum ToolCallFrameScanner {
         // or `>` in one `Character` does not hide it.
         let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
         let window = appendedByteCount + marker.utf8.count - 1
-        guard window < text.utf8.count else { return text.range(of: marker, options: literal) != nil }
+        guard window < text.utf8.count else {
+            return text.range(of: marker, options: literal) != nil
+        }
         return Substring(text.utf8.suffix(window)).range(of: marker, options: literal) != nil
     }
 
@@ -495,7 +497,8 @@ enum ToolCallFrameScanner {
     private static func scalarFrameEnd(in text: String) -> String.Index? {
         let scalars = text.unicodeScalars
         guard scalars.starts(with: startTag.unicodeScalars) else { return nil }
-        var payloadStart = scalars.index(scalars.startIndex, offsetBy: startTag.unicodeScalars.count)
+        var payloadStart = scalars.index(
+            scalars.startIndex, offsetBy: startTag.unicodeScalars.count)
         while payloadStart < scalars.endIndex, scalars[payloadStart].properties.isWhitespace {
             payloadStart = scalars.index(after: payloadStart)
         }
@@ -507,7 +510,8 @@ enum ToolCallFrameScanner {
             while after < scalars.endIndex, scalars[after].properties.isWhitespace {
                 after = scalars.index(after: after)
             }
-            guard after < scalars.endIndex, scalars[after...].starts(with: endTag.unicodeScalars) else {
+            guard after < scalars.endIndex, scalars[after...].starts(with: endTag.unicodeScalars)
+            else {
                 return nil
             }
             return scalars.index(after, offsetBy: endTag.unicodeScalars.count)
@@ -519,10 +523,12 @@ enum ToolCallFrameScanner {
             guard let split = jsonScanner.splitLeadingObject(from: payloadAndSuffix) else {
                 return nil
             }
-            return close(after: scalars.index(payloadStart, offsetBy: split.object.unicodeScalars.count))
+            return close(
+                after: scalars.index(payloadStart, offsetBy: split.object.unicodeScalars.count))
         }
 
-        if scalars[payloadStart...].starts(with: QwenXMLPayloadScanner.functionOpen.unicodeScalars) {
+        if scalars[payloadStart...].starts(with: QwenXMLPayloadScanner.functionOpen.unicodeScalars)
+        {
             guard
                 case .complete(let payload) = QwenXMLPayloadScanner.scan(text[payloadStart...])
             else { return nil }
@@ -531,7 +537,8 @@ enum ToolCallFrameScanner {
 
         // A split `<function=` prefix may still complete; anything else uses
         // the first textual close.
-        if QwenXMLPayloadScanner.functionOpen.unicodeScalars.starts(with: scalars[payloadStart...]) {
+        if QwenXMLPayloadScanner.functionOpen.unicodeScalars.starts(with: scalars[payloadStart...])
+        {
             return nil
         }
         return text.range(of: endTag, options: .literal).map(\.upperBound)

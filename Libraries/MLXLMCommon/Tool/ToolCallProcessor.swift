@@ -2024,7 +2024,9 @@ public class ToolCallProcessor {
             for count in (1 ... maximum).reversed() {
                 let split = scalars.index(scalars.endIndex, offsetBy: -count)
                 let suffix = scalars[split...]
-                guard tags.contains(where: { $0.unicodeScalars.starts(with: suffix) }) else { continue }
+                guard tags.contains(where: { $0.unicodeScalars.starts(with: suffix) }) else {
+                    continue
+                }
                 let leading = String(toolCallBuffer[..<split])
                 toolCallBuffer = String(toolCallBuffer[split...])
                 return leading.isEmpty ? nil : leading
@@ -2147,7 +2149,8 @@ public class ToolCallProcessor {
     /// dropped). The Qwen and Flint frames and every streamed format always
     /// keep it.
     private static let keepsTextBeforeAnOpenFrame: Set<ToolCallFormat> = [
-        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .glm4, .minimaxM2, .atem, .gptOSS, .kimiK2,
+        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .glm4, .minimaxM2, .atem, .gptOSS,
+        .kimiK2,
     ]
 
     /// The frame engine finds its tags by Unicode scalar (`ToolParserFixes`).
@@ -2162,7 +2165,9 @@ public class ToolCallProcessor {
 
     /// Whether `text` holds the first character of an accepted start tag.
     private func mayHoldStartTag(_ text: String) -> Bool {
-        guard findsTagsByScalar else { return startTagFirstChars.contains(where: { text.contains($0) }) }
+        guard findsTagsByScalar else {
+            return startTagFirstChars.contains(where: { text.contains($0) })
+        }
         let firsts = Set(parser.acceptedStartTags.compactMap(\.unicodeScalars.first))
         return text.unicodeScalars.contains { firsts.contains($0) }
     }
@@ -2201,7 +2206,9 @@ public class ToolCallProcessor {
     /// The first tag `buffer` agrees with as far as both go.
     private func framePartialMatch(buffer: String, tags: [String]) -> String? {
         guard findsTagsByScalar else { return partialMatch(buffer: buffer, tags: tags) }
-        return tags.first { tag in zip(tag.unicodeScalars, buffer.unicodeScalars).allSatisfy { $0 == $1 } }
+        return tags.first { tag in
+            zip(tag.unicodeScalars, buffer.unicodeScalars).allSatisfy { $0 == $1 }
+        }
     }
 
     private func bufferStarts(with tag: String) -> Bool {
@@ -2214,7 +2221,9 @@ public class ToolCallProcessor {
         guard findsTagsByScalar else { return toolCallBuffer.dropFirst(start.count) }
         let scalars = toolCallBuffer.unicodeScalars
         let end =
-            scalars.index(scalars.startIndex, offsetBy: start.unicodeScalars.count, limitedBy: scalars.endIndex)
+            scalars.index(
+                scalars.startIndex, offsetBy: start.unicodeScalars.count,
+                limitedBy: scalars.endIndex)
             ?? scalars.endIndex
         return toolCallBuffer[end...]
     }
@@ -2226,9 +2235,12 @@ public class ToolCallProcessor {
     /// still needs the payload's own close (`</function>`, the JSON call
     /// object), so dropping it never completes a call cut in its arguments.
     private func payloadEndAtEOS() -> String.Index {
-        guard ToolParserFixes.isEnabled, state == .collectingToolCall else { return toolCallBuffer.endIndex }
+        guard ToolParserFixes.isEnabled, state == .collectingToolCall else {
+            return toolCallBuffer.endIndex
+        }
         let scalars = toolCallBuffer.unicodeScalars
-        let held = Self.endTagPrefixLength(of: scalars, endTags: activeEndTags ?? parser.acceptedEndTags)
+        let held = Self.endTagPrefixLength(
+            of: scalars, endTags: activeEndTags ?? parser.acceptedEndTags)
         return scalars.index(scalars.endIndex, offsetBy: -held)
     }
 
@@ -2366,7 +2378,9 @@ struct JSONLeadingObjectScanner {
     /// `Character` joins a quote with a combining mark, ZWJ or VS16 after it
     /// (a string value starting with one) and a Prepend scalar with a quote or
     /// brace after it, which hid the string's or object's bounds.
-    private func scalarSplitLeadingObject(from buffer: String) -> (object: String, trailing: String)? {
+    private func scalarSplitLeadingObject(from buffer: String) -> (
+        object: String, trailing: String
+    )? {
         let scalars = buffer.unicodeScalars
         guard let opening = startCharacter.unicodeScalars.first,
             let start = scalars.firstIndex(where: { !$0.properties.isWhitespace }),

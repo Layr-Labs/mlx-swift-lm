@@ -93,7 +93,8 @@ public struct ReasoningEventEmitter: Sendable {
         while let last = trimmed.last, last.isWhitespace { trimmed = trimmed.dropLast() }
         let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
         guard
-            let lastStart = trimmed.range(of: config.startDelimiter, options: literal.union(.backwards))
+            let lastStart = trimmed.range(
+                of: config.startDelimiter, options: literal.union(.backwards))
         else {
             return false
         }

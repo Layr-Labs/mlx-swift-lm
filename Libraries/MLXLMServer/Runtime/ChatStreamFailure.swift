@@ -17,15 +17,20 @@ enum ChatStreamFailure {
         _ error: any Error, id: String, model: String, created: Int, usage: OpenAIUsage?
     ) throws -> String {
         // The class the collected response reports for the same error (`StreamFailureClass`).
-        return try ServerSentEventEncoder.encode(Frame(
-            id: id, created: created, model: model,
-            choices: [.init(index: 0,
-                delta: .init(role: nil, content: "", reasoningContent: nil, toolCalls: nil),
-                finishReason: "error")],
-            usage: usage,
-            error: OpenAIErrorResponse(
-                message: "Response generation failed", type: StreamFailureClass.type(for: error),
-                code: StreamFailureClass.code(for: error)
-            ).error))
+        return try ServerSentEventEncoder.encode(
+            Frame(
+                id: id, created: created, model: model,
+                choices: [
+                    .init(
+                        index: 0,
+                        delta: .init(role: nil, content: "", reasoningContent: nil, toolCalls: nil),
+                        finishReason: "error")
+                ],
+                usage: usage,
+                error: OpenAIErrorResponse(
+                    message: "Response generation failed",
+                    type: StreamFailureClass.type(for: error),
+                    code: StreamFailureClass.code(for: error)
+                ).error))
     }
 }

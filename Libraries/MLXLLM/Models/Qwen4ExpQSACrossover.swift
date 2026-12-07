@@ -13,7 +13,8 @@ extension Qwen4ExpGatheredQSA {
             tokenBudget % compressRatio == 0, offset <= Int.max - length
         else { return false }
         return offset + length > tokenBudget
-            && !decodeCrossesBudget(offset: offset, compressRatio: compressRatio, tokenBudget: tokenBudget)
+            && !decodeCrossesBudget(
+                offset: offset, compressRatio: compressRatio, tokenBudget: tokenBudget)
     }
 
     /// Q/K/V projections and indexer state were already built for the window.
@@ -34,17 +35,20 @@ extension Qwen4ExpGatheredQSA {
         precondition(queries.shape == [1, queryHeads, length, headDim])
         precondition(keys.shape == [1, kvHeads, length, headDim] && values.shape == keys.shape)
         precondition(indexQueries.dim(0) == 1 && indexQueries.dim(1) == length)
-        precondition(serialCrossoverEligible(
-            offset: offset, length: length, compressRatio: compressRatio, tokenBudget: tokenBudget))
+        precondition(
+            serialCrossoverEligible(
+                offset: offset, length: length, compressRatio: compressRatio,
+                tokenBudget: tokenBudget))
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(length)
-        for column in 0..<length {
-            let range = column..<(column + 1)
+        for column in 0 ..< length {
+            let range = column ..< (column + 1)
             let q = queries[0..., 0..., range, 0...]
             let k = keys[0..., 0..., range, 0...]
             let v = values[0..., 0..., range, 0...]
             if decodeCrossesBudget(
-                offset: offset + column, compressRatio: compressRatio, tokenBudget: tokenBudget) {
+                offset: offset + column, compressRatio: compressRatio, tokenBudget: tokenBudget)
+            {
                 let views = cache.updateKVAndAdvanceOffsets(keys: k, values: v)
                 precondition(views.count == 1)
                 let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
@@ -52,14 +56,19 @@ extension Qwen4ExpGatheredQSA {
                     logicalTokens: views[0].keys.dim(2),
                     indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
                     incrementalDecode: incrementalDecode)
-                outputs.append(attendDecode(
-                    queries: q, keys: views[0].keys, values: views[0].values,
-                    indexQueries: indexQueries[0..., range, 0..., 0...], pooledIndexKeys: pooled,
-                    queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
-                    indexerHeadDim: indexerHeadDim, compressRatio: compressRatio, tokenBudget: tokenBudget))
+                outputs.append(
+                    attendDecode(
+                        queries: q, keys: views[0].keys, values: views[0].values,
+                        indexQueries: indexQueries[0..., range, 0..., 0...],
+                        pooledIndexKeys: pooled,
+                        queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
+                        indexerHeadDim: indexerHeadDim, compressRatio: compressRatio,
+                        tokenBudget: tokenBudget))
             } else {
-                outputs.append(cache.updateAndAttend(
-                    queries: q, keys: k, values: v, scale: scale, sinks: nil).transposed(0, 2, 1, 3))
+                outputs.append(
+                    cache.updateAndAttend(
+                        queries: q, keys: k, values: v, scale: scale, sinks: nil
+                    ).transposed(0, 2, 1, 3))
             }
         }
         return concatenated(outputs, axis: 1)

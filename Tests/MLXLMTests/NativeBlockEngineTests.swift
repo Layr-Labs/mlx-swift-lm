@@ -327,7 +327,9 @@ struct NativeBlockEngineTests {
     /// spanning the frame's close never matches. Without a scope the first
     /// occurrence ends the output, as before.
     @Test func scopedStopsSkipExcludedFramesAndReportTheMatchedBoundary() throws {
-        let scope = CBv2StopStringScope(excluding: [.init(opener: "<tool_call>", closers: ["</tool_call>"])])
+        let scope = CBv2StopStringScope(excluding: [
+            .init(opener: "<tool_call>", closers: ["</tool_call>"])
+        ])
         let text = #"a<tool_call>{"k":"X"}</tool_call>bXc"#
         let ids = Array(text.utf8).map(Int.init)
         let stops = ids.indices.filter { ids[$0] == 88 }
@@ -351,7 +353,9 @@ struct NativeBlockEngineTests {
     /// the frame survives and the tokens run through the later stop; unscoped
     /// (today's requests), the stop inside the frame ends the output.
     @Test func theEngineHonorsTheRequestsStopScope() async throws {
-        let scope = CBv2StopStringScope(excluding: [.init(opener: "<tool_call>", closers: ["</tool_call>"])])
+        let scope = CBv2StopStringScope(excluding: [
+            .init(opener: "<tool_call>", closers: ["</tool_call>"])
+        ])
         let text = #"a<tool_call>{"k":"X"}</tool_call>bXc"#
         let ids = Array(text.utf8).map(Int.init)
         let stops = ids.indices.filter { ids[$0] == 88 }
@@ -362,7 +366,8 @@ struct NativeBlockEngineTests {
                 makeSession: { request, cancellation in
                     Scripted(request, cancellation, blocks: [Array(ids[..<15]), Array(ids[15...])])
                 })
-            var request = CBv2Request(id: .init(1), promptTokens: [1], maxTokens: 64, stopStrings: ["X"])
+            var request = CBv2Request(
+                id: .init(1), promptTokens: [1], maxTokens: 64, stopStrings: ["X"])
             if scoped { request.stopStringScope = scope }
             let result = await collect(try engine.submit(request))
             let through = scoped ? stops[1] : stops[0]

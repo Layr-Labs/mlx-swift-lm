@@ -434,7 +434,8 @@ public final class LogitsPipelineV2 {
             if topKFirstDraw, let plan = topKFirst, !plan.needsFullSort {
                 return Output(
                     sampling: x, rawLogprobs: rawLogprobs,
-                    topKFirst: Self.topKFirstRows(x, plan: plan, topK: topK, topP: topP, minP: minP))
+                    topKFirst: Self.topKFirstRows(x, plan: plan, topK: topK, topP: topP, minP: minP)
+                )
             }
             x = Self.applyTopKTopPMinP(x, topK: topK, topP: topP, minP: minP, topKFirst: topKFirst)
         }

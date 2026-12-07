@@ -116,7 +116,8 @@ public struct ReasoningParser: Sendable {
                 break
             }
             reasoning.append(String(remaining[start.upperBound ..< end.lowerBound]))
-            remaining = String(remaining[..<start.lowerBound]) + String(remaining[end.upperBound...])
+            remaining =
+                String(remaining[..<start.lowerBound]) + String(remaining[end.upperBound...])
         }
 
         if reasoning.isEmpty, let end = markerRange(of: "</think>", in: remaining) {
@@ -192,7 +193,9 @@ public struct ReasoningParser: Sendable {
         var analysis: [String] = []
         var cursor = text.startIndex
 
-        while let channelStart = markerRange(of: channelMarker, in: text, range: cursor ..< text.endIndex) {
+        while let channelStart = markerRange(
+            of: channelMarker, in: text, range: cursor ..< text.endIndex)
+        {
             let channelNameStart = channelStart.upperBound
             guard
                 let messageStart = markerRange(

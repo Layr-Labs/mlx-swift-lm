@@ -53,7 +53,9 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
             // A value holding the start tag split one frame into pieces that
             // do not parse. With `ToolParserFixes` the buffer is read as the
             // one frame it is, as at its close; it still needs `</function>`.
-            if calls.isEmpty, ToolParserFixes.isEnabled, let call = parse(content: buffer, tools: tools) {
+            if calls.isEmpty, ToolParserFixes.isEnabled,
+                let call = parse(content: buffer, tools: tools)
+            {
                 return [call]
             }
             return calls

@@ -882,7 +882,8 @@ final class Qwen4ExpQSATests: XCTestCase {
             MLXFast.layerNorm($0, weight: weight, bias: bias, eps: 1e-6)
         }
         let rope: (MLXArray, MLXArray) -> MLXArray = { states, pos in
-            let angle = pos.asType(.float32).reshaped([1, 1, -1, 1])
+            let angle =
+                pos.asType(.float32).reshaped([1, 1, -1, 1])
                 * MLXArray((0 ..< width).map { Float($0 + 1) * 1e-3 }).reshaped([1, 1, 1, width])
             return (states.asType(.float32) * cos(angle)).asType(states.dtype)
         }

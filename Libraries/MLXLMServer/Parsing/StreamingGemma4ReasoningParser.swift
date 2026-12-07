@@ -111,7 +111,9 @@ struct StreamingGemma4ReasoningParser: Sendable {
             if Self.reopenedThoughtsEnabled && startsWithMarker(buffer, emptyThought) {
                 buffer = droppingMarker("thought", from: buffer)
                 strippedThoughtPrefix = true
-            } else if Self.reopenedThoughtsEnabled && !final && isPrefix(buffer, ofMarker: emptyThought) {
+            } else if Self.reopenedThoughtsEnabled && !final
+                && isPrefix(buffer, ofMarker: emptyThought)
+            {
                 shouldContinue = false
                 return
             } else if startsWithMarker(buffer, thoughtPrefix) {

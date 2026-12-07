@@ -29,7 +29,9 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Find <invoke name=...>...</invoke>
-        guard let invokeStart = text.range(of: "<invoke name=", options: literal) else { return nil }
+        guard let invokeStart = text.range(of: "<invoke name=", options: literal) else {
+            return nil
+        }
         guard let invokeEnd = text.range(of: "</invoke>", options: literal) else { return nil }
         guard invokeStart.upperBound <= invokeEnd.lowerBound else { return nil }
 
@@ -38,7 +40,8 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
         // Extract function name (between name= and first >)
         guard
             let nameEnd = byScalar
-                ? invokeContent.unicodeScalars.firstIndex(of: ">") : invokeContent.firstIndex(of: ">")
+                ? invokeContent.unicodeScalars.firstIndex(of: ">")
+                : invokeContent.firstIndex(of: ">")
         else { return nil }
         let funcName = extractName(String(invokeContent[..<nameEnd]))
 
@@ -51,15 +54,19 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
         let paramSection = String(
             invokeContent[
                 (byScalar
-                    ? invokeContent.unicodeScalars.index(after: nameEnd) : invokeContent.index(after: nameEnd))...])
+                    ? invokeContent.unicodeScalars.index(after: nameEnd)
+                    : invokeContent.index(after: nameEnd))...])
 
         // Find all <parameter name=...>...</parameter> tags
         var searchRange = paramSection.startIndex ..< paramSection.endIndex
-        while let paramStart = paramSection.range(of: "<parameter name=", options: literal, range: searchRange) {
+        while let paramStart = paramSection.range(
+            of: "<parameter name=", options: literal, range: searchRange)
+        {
             // Find the parameter name
             guard
                 let nameEnd = paramSection.range(
-                    of: ">", options: literal, range: paramStart.upperBound ..< paramSection.endIndex)
+                    of: ">", options: literal,
+                    range: paramStart.upperBound ..< paramSection.endIndex)
             else { break }
 
             let paramName = extractName(
@@ -68,7 +75,8 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
             // Find </parameter>
             guard
                 let paramEnd = paramSection.range(
-                    of: "</parameter>", options: literal, range: nameEnd.upperBound ..< paramSection.endIndex)
+                    of: "</parameter>", options: literal,
+                    range: nameEnd.upperBound ..< paramSection.endIndex)
             else { break }
 
             var paramValue = String(paramSection[nameEnd.upperBound ..< paramEnd.lowerBound])
@@ -78,7 +86,9 @@ public struct MiniMaxM2ToolCallParser: ToolCallParser, Sendable {
             if byScalar {
                 // One framing LF each side, by scalar (a CR before it stays).
                 if paramValue.unicodeScalars.first == "\n" {
-                    paramValue = String(paramValue[paramValue.unicodeScalars.index(after: paramValue.startIndex)...])
+                    paramValue = String(
+                        paramValue[paramValue.unicodeScalars.index(after: paramValue.startIndex)...]
+                    )
                 }
                 if paramValue.unicodeScalars.last == "\n" {
                     paramValue = String(

@@ -872,10 +872,12 @@ struct TextToolCallRecoveryScanner: Sendable {
     private func suffixStart(of text: String, length: Int) -> String.Index {
         if ToolParserFixes.isEnabled {
             return text.unicodeScalars.index(
-                text.unicodeScalars.endIndex, offsetBy: -length, limitedBy: text.unicodeScalars.startIndex)
+                text.unicodeScalars.endIndex, offsetBy: -length,
+                limitedBy: text.unicodeScalars.startIndex)
                 ?? text.startIndex
         }
-        return text.index(text.endIndex, offsetBy: -length, limitedBy: text.startIndex) ?? text.startIndex
+        return text.index(text.endIndex, offsetBy: -length, limitedBy: text.startIndex)
+            ?? text.startIndex
     }
 
     /// The last (up to) `limit` scalars of `text`, in order.

@@ -616,7 +616,8 @@ public struct MLXOpenAIService: Sendable {
                     outputItems.append(.message(id: idProvider("msg"), text: text))
                     outputText += text
                 case .call(let index):
-                    outputItems.append(.functionCall(id: idProvider("fc"), toolCall: output.toolCalls[index]))
+                    outputItems.append(
+                        .functionCall(id: idProvider("fc"), toolCall: output.toolCalls[index]))
                 }
             }
         } else {

@@ -41,7 +41,8 @@ func droppingMarker(_ marker: String, from text: String) -> String {
     guard ToolParserFixes.isEnabled else { return String(text.dropFirst(marker.count)) }
     let scalars = text.unicodeScalars
     let end =
-        scalars.index(scalars.startIndex, offsetBy: marker.unicodeScalars.count, limitedBy: scalars.endIndex)
+        scalars.index(
+            scalars.startIndex, offsetBy: marker.unicodeScalars.count, limitedBy: scalars.endIndex)
         ?? scalars.endIndex
     return String(text[end...])
 }
@@ -102,7 +103,8 @@ func consumeSafePrefix(
         return output
     }
 
-    let suffixLength = markers
+    let suffixLength =
+        markers
         .map { potentialMarkerPrefixSuffixLength(in: buffer, marker: $0) }
         .max() ?? 0
     guard suffixLength > 0 else {

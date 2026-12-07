@@ -14,31 +14,40 @@ public struct FlintToolCallParser: ToolCallParser, Sendable {
         // marker and lost the call.
         let byScalar = ToolParserFixes.isEnabled
         func starts(_ text: Substring, with marker: String) -> Bool {
-            byScalar ? text.unicodeScalars.starts(with: marker.unicodeScalars) : text.hasPrefix(marker)
+            byScalar
+                ? text.unicodeScalars.starts(with: marker.unicodeScalars) : text.hasPrefix(marker)
         }
         func dropping(_ marker: String, from text: Substring) -> Substring {
             guard byScalar else { return text.dropFirst(marker.count) }
-            return text[text.unicodeScalars.index(text.startIndex, offsetBy: marker.unicodeScalars.count)...]
+            return text[
+                text.unicodeScalars.index(text.startIndex, offsetBy: marker.unicodeScalars.count)...
+            ]
         }
         let frame = content.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: String
         if byScalar {
             let scalars = frame.unicodeScalars
-            let start = FlintToolMarkers.start.unicodeScalars, end = FlintToolMarkers.end.unicodeScalars
+            let start = FlintToolMarkers.start.unicodeScalars
+            let end = FlintToolMarkers.end.unicodeScalars
             guard scalars.count >= start.count + end.count, scalars.starts(with: start),
                 scalars.reversed().starts(with: end.reversed())
             else { return nil }
             body = String(
-                frame[scalars.index(scalars.startIndex, offsetBy: start.count) ..< scalars.index(
-                    scalars.endIndex, offsetBy: -end.count)])
+                frame[
+                    scalars.index(scalars.startIndex, offsetBy: start.count)
+                        ..< scalars.index(
+                            scalars.endIndex, offsetBy: -end.count)])
         } else {
-            guard frame.hasPrefix(FlintToolMarkers.start), frame.hasSuffix(FlintToolMarkers.end) else {
+            guard frame.hasPrefix(FlintToolMarkers.start), frame.hasSuffix(FlintToolMarkers.end)
+            else {
                 return nil
             }
             body = String(
                 frame.dropFirst(FlintToolMarkers.start.count).dropLast(FlintToolMarkers.end.count))
         }
-        let nameEnd = (byScalar ? body.unicodeScalars.firstIndex(of: "<") : body.firstIndex(of: "<")) ?? body.endIndex
+        let nameEnd =
+            (byScalar ? body.unicodeScalars.firstIndex(of: "<") : body.firstIndex(of: "<"))
+            ?? body.endIndex
         let name = String(body[..<nameEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty,
             name.range(of: "^[A-Za-z_][A-Za-z0-9_.-]*$", options: .regularExpression) != nil
@@ -58,12 +67,14 @@ public struct FlintToolCallParser: ToolCallParser, Sendable {
                 })
             }
             guard starts(remaining, with: FlintToolMarkers.keyStart),
-                let keyEnd = remaining.range(of: FlintToolMarkers.keyEnd, options: byScalar ? .literal : [])
+                let keyEnd = remaining.range(
+                    of: FlintToolMarkers.keyEnd, options: byScalar ? .literal : [])
             else { return nil }
             let keyStart = dropping(FlintToolMarkers.keyStart, from: remaining).startIndex
             guard keyStart <= keyEnd.lowerBound else { return nil }
             let key = String(remaining[keyStart ..< keyEnd.lowerBound])
-            guard !key.isEmpty, !(byScalar ? key.unicodeScalars.contains("<") : key.contains("<")), arguments[key] == nil
+            guard !key.isEmpty, !(byScalar ? key.unicodeScalars.contains("<") : key.contains("<")),
+                arguments[key] == nil
             else { return nil }
             remaining = remaining[keyEnd.upperBound...]
             guard starts(remaining, with: FlintToolMarkers.valueStart) else { return nil }

@@ -148,7 +148,9 @@ extension EngineLoopV2 {
     ) rethrows -> R {
         if submitsPromptLayersEarly, config.layerSubmissionStride == nil,
             CBv2LayerSubmission.configuredStride == 0
-        { return try withPromptLayerSubmission(promptWork: promptWork(), body) }
+        {
+            return try withPromptLayerSubmission(promptWork: promptWork(), body)
+        }
         let stride = config.layerSubmissionStride ?? CBv2LayerSubmission.configuredStride
         guard stride > 0 else { return try body() }
         let pool = (backend as? PagedKVBackend)?.pool

@@ -43,7 +43,9 @@ struct JSONFrameArgumentStreamer: ToolCallArgumentStreamer {
     /// written text; a call exposed only once complete leaves as the parse
     /// encodes it (in generation order when the parse kept it).
     func remainder(completing function: ToolCall.Function) -> String? {
-        if !argumentsComplete, exposedCount == 0, let exact = function.exactArgumentsJSON { return exact }
+        if !argumentsComplete, exposedCount == 0, let exact = function.exactArgumentsJSON {
+            return exact
+        }
         return remainder(completing: function.arguments)
     }
 

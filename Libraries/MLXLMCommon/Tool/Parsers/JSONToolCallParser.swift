@@ -95,14 +95,17 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
             let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: argumentsData)
         else { return nil }
 
-        return ToolCall(function: Self.function(name: name, arguments: arguments, call: data), id: id)
+        return ToolCall(
+            function: Self.function(name: name, arguments: arguments, call: data), id: id)
     }
 
     /// The call's function, its arguments in the order the model wrote them
     /// when `ToolArgumentOrder` and `ToolParserFixes` are on (F7 for JSON:
     /// `JSONMemberOrder`); otherwise, or when the written members cannot be
     /// read back to exactly these arguments, the dictionary (key-sorted).
-    static func function(name: String, arguments: [String: JSONValue], call: Data) -> ToolCall.Function {
+    static func function(name: String, arguments: [String: JSONValue], call: Data)
+        -> ToolCall.Function
+    {
         if ToolArgumentOrder.isEnabled, ToolParserFixes.isEnabled,
             let names = JSONMemberOrder.argumentNames(inCall: call),
             let pairs = JSONMemberOrder.pairs(arguments, in: names),
@@ -140,6 +143,7 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
             return nil
         }
         guard case .string(let name)? = object["name"] else { return nil }
-        return ToolCall(function: Self.function(name: name, arguments: arguments, call: data), id: id)
+        return ToolCall(
+            function: Self.function(name: name, arguments: arguments, call: data), id: id)
     }
 }

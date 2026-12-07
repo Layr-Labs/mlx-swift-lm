@@ -146,7 +146,8 @@ public final class SamplerV2 {
 
     /// `keyWords` for MTP verify rows, keyed as `verifyExponentialNoise` keys
     /// them.
-    func verifyKeyWords(rows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]) -> MLXArray {
+    func verifyKeyWords(rows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]) -> MLXArray
+    {
         var words: [UInt32] = []
         words.reserveCapacity(2 * rows.count)
         for row in rows {

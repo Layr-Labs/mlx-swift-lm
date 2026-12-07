@@ -68,7 +68,8 @@ struct ResponsesStreamWriter {
     mutating func finish() throws -> OpenAIResponse {
         let incomplete = ["length", "content_filter"].contains(finishReason)
         // The item open when the budget ran out was cut (`ResponsesIncompleteItem`).
-        try closeItem(status: incomplete && ResponsesIncompleteItem.isEnabled ? .incomplete : .completed)
+        try closeItem(
+            status: incomplete && ResponsesIncompleteItem.isEnabled ? .incomplete : .completed)
         response.status = incomplete ? .incomplete : .completed
         if incomplete {
             response.incompleteDetails = .init(

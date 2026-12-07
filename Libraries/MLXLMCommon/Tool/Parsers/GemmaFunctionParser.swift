@@ -177,7 +177,8 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
                 ? remaining.unicodeScalars.lastIndex(of: "}") : remaining.lastIndex(of: "}")
         else { return nil }
         let argumentsStart =
-            byScalar ? remaining.unicodeScalars.index(after: braceStart) : remaining.index(after: braceStart)
+            byScalar
+            ? remaining.unicodeScalars.index(after: braceStart) : remaining.index(after: braceStart)
         guard argumentsStart <= braceEnd else { return nil }
         let argsStr = String(remaining[argumentsStart ..< braceEnd])
         guard let arguments = parseArguments(argsStr, funcName: funcName, tools: tools)
@@ -358,7 +359,8 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
                 return String(rawValue[start ..< end])
             }
         } else {
-            for marker in quoteMarkers where rawValue.hasPrefix(marker) && rawValue.hasSuffix(marker) {
+            for marker in quoteMarkers
+            where rawValue.hasPrefix(marker) && rawValue.hasSuffix(marker) {
                 let start = rawValue.index(rawValue.startIndex, offsetBy: marker.count)
                 let end = rawValue.index(rawValue.endIndex, offsetBy: -marker.count)
                 return String(rawValue[start ..< end])
@@ -406,7 +408,8 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
                     ? text.unicodeScalars.index(index, offsetBy: marker.unicodeScalars.count)
                     : text.index(index, offsetBy: marker.count)
                 if let end = text.range(
-                    of: marker, options: compatByScalar ? .literal : [], range: afterStart ..< text.endIndex)
+                    of: marker, options: compatByScalar ? .literal : [],
+                    range: afterStart ..< text.endIndex)
                 {
                     index = end.upperBound
                     continue
@@ -553,10 +556,14 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
         tools: [[String: any Sendable]]?
     ) -> any Sendable {
         let byScalar = ToolParserFixes.isEnabled
-        if byScalar ? rawValue.unicodeScalars.starts(with: marker.unicodeScalars) : rawValue.hasPrefix(marker) {
+        if byScalar
+            ? rawValue.unicodeScalars.starts(with: marker.unicodeScalars)
+            : rawValue.hasPrefix(marker)
+        {
             let contentStart =
                 byScalar
-                ? rawValue.unicodeScalars.index(rawValue.startIndex, offsetBy: marker.unicodeScalars.count)
+                ? rawValue.unicodeScalars.index(
+                    rawValue.startIndex, offsetBy: marker.unicodeScalars.count)
                 : rawValue.index(rawValue.startIndex, offsetBy: marker.count)
             let unescaped =
                 rawValue[contentStart...].range(of: marker, options: byScalar ? .literal : [])

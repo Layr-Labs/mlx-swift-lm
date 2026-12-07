@@ -23,7 +23,9 @@ public final class CBv2NativeBlockTextDecoder {
     /// `stopScope` limits where stop strings apply (`CBv2StopStringScope`, as
     /// `DetokenizerBridgeV2` takes it): for example not inside reasoning or a
     /// tool-call frame. nil matches them over the whole output, as before.
-    public init(tokenizer: any Tokenizer, stopStrings: [String], stopScope: CBv2StopStringScope? = nil) {
+    public init(
+        tokenizer: any Tokenizer, stopStrings: [String], stopScope: CBv2StopStringScope? = nil
+    ) {
         self.tokenizer = tokenizer
         self.holdback = StopHoldback(stopStrings: stopStrings, scope: stopScope)
         self.stopScalars = stopStrings.filter { !$0.isEmpty }.map { Array($0.unicodeScalars) }
@@ -62,7 +64,9 @@ public final class CBv2NativeBlockTextDecoder {
         return text
     }
 
-    private func tokenBoundaryThroughStop(in scalars: [Unicode.Scalar], matchStart: Int?) throws -> Int {
+    private func tokenBoundaryThroughStop(in scalars: [Unicode.Scalar], matchStart: Int?) throws
+        -> Int
+    {
         // Match the holdback's exact scalar semantics, not Foundation's
         // canonically equivalent string search. Earliest start wins (or, scoped,
         // the start the holdback matched at); for overlapping stops at that
@@ -77,10 +81,11 @@ public final class CBv2NativeBlockTextDecoder {
                 starts = 0 ... (scalars.count - stop.count)
             }
             for start in starts {
-                guard scalars[start..<(start + stop.count)].elementsEqual(stop) else { continue }
+                guard scalars[start ..< (start + stop.count)].elementsEqual(stop) else { continue }
                 let end = start + stop.count
                 if selected == nil || start < selected!.start
-                    || (start == selected!.start && end < selected!.end) {
+                    || (start == selected!.start && end < selected!.end)
+                {
                     selected = (start, end)
                 }
                 break
@@ -93,8 +98,9 @@ public final class CBv2NativeBlockTextDecoder {
         // Stop-only slow path. Prefix decoding respects cleanup, multi-byte
         // tokens and delimiters inside one token. Do not binary-search a
         // tokenizer whose cleanup is not necessarily monotonic.
-        for count in 1...tokens.count {
-            let decoded = tokenizer.decode(tokenIds: Array(tokens.prefix(count)), skipSpecialTokens: false)
+        for count in 1 ... tokens.count {
+            let decoded = tokenizer.decode(
+                tokenIds: Array(tokens.prefix(count)), skipSpecialTokens: false)
             if decoded.utf8.starts(with: prefix) { return count }
         }
         throw CBv2NativeBlockError.unsupportedRequest("stop token boundary")

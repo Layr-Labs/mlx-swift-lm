@@ -132,7 +132,8 @@ struct Qwen35ArgumentStreamer: ToolCallArgumentStreamer {
                 return ""
             }
             let function = scalarString(token.dropFirst(Self.functionOpen.count).dropLast())
-            guard QwenXMLPayloadScanner.acceptsFunctionName(function), isDeclaredTool(function, tools: tools)
+            guard QwenXMLPayloadScanner.acceptsFunctionName(function),
+                isDeclaredTool(function, tools: tools)
             else {
                 abandon()
                 return ""
