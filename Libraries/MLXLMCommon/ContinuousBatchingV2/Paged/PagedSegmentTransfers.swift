@@ -460,6 +460,26 @@ enum PagedSegmentTransfers {
             return pages[offset / group.pageSize] * Int32(group.pageSize)
                 + Int32(offset % group.pageSize)
         }
+        return gatherCombined(
+            group: group, slots: slots, publishReadFence: publishReadFence, stream: stream)
+    }
+
+    /// `gatherCombined` of arbitrary physical slots `[2, 1, H, slots, D]` in
+    /// slot order: several rows' ranges concatenated read in one pass per
+    /// segment (Qwen4 exact multirow attention); a row's columns hold the
+    /// same values its own gather returns.
+    static func gatherCombined(
+        group: PagedKVGroup, slots: [Int32],
+        publishReadFence: Bool = true, stream: StreamOrDevice = .default
+    ) -> MLXArray {
+        precondition(
+            !group.key.isAsymmetric, "legacy combined gather cannot represent asymmetric roles")
+        let h = group.key.kvHeads
+        let d = group.key.headDim
+        let count = slots.count
+        guard count > 0 else {
+            return MLXArray.zeros([2, 1, h, 0, d], dtype: group.dtype, stream: stream)
+        }
         let output = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype, stream: stream)
         var fence = group.writeFence
         for (segment, triples) in buckets(group: group, slots: slots) {

@@ -69,6 +69,77 @@ public struct OpenAIResponseReasoningOptions: Codable, Sendable, Equatable {
     }
 }
 
+/// The Responses API's structured-output request, `text.format`: the same
+/// three kinds Chat spells `response_format`, with the JSON schema's members
+/// flattened into the format (`{"type": "json_schema", "name", "schema",
+/// "strict", "description"}`).
+public struct OpenAIResponseTextFormat: Codable, Sendable, Equatable {
+    public var type: OpenAIResponseFormatType
+    public var name: String?
+    public var description: String?
+    public var strict: Bool?
+    public var schema: JSONValue?
+
+    public init(
+        type: OpenAIResponseFormatType, name: String? = nil, description: String? = nil,
+        strict: Bool? = nil, schema: JSONValue? = nil
+    ) {
+        self.type = type
+        self.name = name
+        self.description = description
+        self.strict = strict
+        self.schema = schema
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(OpenAIResponseFormatType.self, forKey: .type)
+        name = try container.decodeIfPresent(String.self, forKey: .name)
+        description = try container.decodeIfPresent(String.self, forKey: .description)
+        strict = try container.decodeIfPresent(Bool.self, forKey: .strict)
+        schema = try container.decodeIfPresent(JSONValue.self, forKey: .schema)
+        if type == .jsonSchema, schema == nil {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schema, in: container,
+                debugDescription: "text.format json_schema requires a schema")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, name, description, strict, schema
+    }
+
+    /// The Chat `response_format` this format asks for.
+    public var responseFormat: OpenAIResponseFormat {
+        switch type {
+        case .text: .text()
+        case .jsonObject: .jsonObject()
+        case .jsonSchema:
+            .jsonSchema(
+                .init(
+                    name: name, description: description, strict: strict,
+                    schema: schema ?? .object([:])))
+        }
+    }
+}
+
+/// The Responses API's `text` options.
+public struct OpenAIResponseTextOptions: Codable, Sendable, Equatable {
+    public var format: OpenAIResponseTextFormat?
+
+    public init(format: OpenAIResponseTextFormat? = nil) {
+        self.format = format
+    }
+
+    /// `DARKBLOOM_RESPONSES_TEXT_FORMAT=0` (read once per process) ignores
+    /// `text.format`, as before it was read.
+    public static let honoredInProcess: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_RESPONSES_TEXT_FORMAT"]?
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+}
+
 public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var model: String
     public var input: OpenAIResponseInput
@@ -83,10 +154,14 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
     public var topP: Float?
     public var maxOutputTokens: Int?
     public var metadata: [String: JSONValue]?
+    /// `text.format`: the structured output the response must take, mapped to
+    /// Chat's `response_format` (`chatCompletionRequest`).
+    public var text: OpenAIResponseTextOptions?
 
     private enum CodingKeys: String, CodingKey {
         case model
         case input
+        case text
         case instructions
         case tools
         case toolChoice = "tool_choice"
@@ -113,7 +188,8 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         temperature: Float? = nil,
         topP: Float? = nil,
         maxOutputTokens: Int? = nil,
-        metadata: [String: JSONValue]? = nil
+        metadata: [String: JSONValue]? = nil,
+        text: OpenAIResponseTextOptions? = nil
     ) {
         self.model = model
         self.input = input
@@ -128,9 +204,14 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
         self.topP = topP
         self.maxOutputTokens = maxOutputTokens
         self.metadata = metadata
+        self.text = text
     }
 
     public var chatCompletionRequest: OpenAIChatCompletionRequest {
+        chatCompletionRequest(honoringTextFormat: OpenAIResponseTextOptions.honoredInProcess)
+    }
+
+    func chatCompletionRequest(honoringTextFormat: Bool) -> OpenAIChatCompletionRequest {
         .init(
             model: model,
             messages: input.messages(instructions: instructions),
@@ -139,6 +220,7 @@ public struct OpenAIResponseRequest: Codable, Sendable, Equatable {
             parallelToolCalls: parallelToolCalls,
             reasoningParser: reasoning?.parser,
             reasoning: reasoning.flatMap(\.effort).map { .init(effort: $0) },
+            responseFormat: honoringTextFormat ? text?.format?.responseFormat : nil,
             stream: stream,
             temperature: temperature,
             topP: topP,

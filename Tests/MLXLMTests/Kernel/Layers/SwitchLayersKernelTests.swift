@@ -481,8 +481,9 @@ extension KernelTests {
 
         @Test func quantizedSwitchGLUMatchesDequantizedLoopForBothOwners() throws {
             // Four experts: the Qwen4 owner takes its own projection call,
-            // but its native kernel needs 512 experts, so the stock gather
-            // runs and the output stays float32.
+            // but its native kernels need bfloat16 scales, so the stock
+            // gather runs. Four experts is no qualified Qwen4 bank, so the
+            // output stays float32.
             let owners = Self.quantizedOwners(
                 inputDims: 64, hiddenDims: 32, numExperts: 4, groupSize: 32, mode: .affine)
             let experts = try Self.dequantizedExperts(owners.generic)

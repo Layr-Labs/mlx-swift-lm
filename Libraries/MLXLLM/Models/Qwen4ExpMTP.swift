@@ -39,7 +39,8 @@ public enum Qwen4ExpInlineMTPError: Error, LocalizedError, Sendable, Equatable {
         case .invalidConfiguration(let detail):
             return "Invalid inline Qwen4 Lightning MTP configuration: \(detail)."
         case .incompatibleTarget(let field, let artifact, let target):
-            return "Inline Qwen4 Lightning MTP target mismatch at \(field): artifact=\(artifact), target=\(target)."
+            return
+                "Inline Qwen4 Lightning MTP target mismatch at \(field): artifact=\(artifact), target=\(target)."
         case .invalidWeightIndex(let detail):
             return "Invalid inline Qwen4 Lightning MTP weight index: \(detail)."
         case .missingWeights:
@@ -136,8 +137,10 @@ final class Qwen4ExpMTPModule: Module {
         embedTokens: Embedding,
         cache: [any CBv2AttendingLayerCache]
     ) -> (mixed: MLXArray, residual: MLXArray) {
-        var residual = fuseInputs(
-            tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        // Stage hooks are no-ops unless a draft-step profile sample is active.
+        var residual = Qwen4ExpDecodeProfile.stage("embed+mask") {
+            fuseInputs(tokenEmbeddings: embedTokens(nextTokenIds), hiddenStates: hidden)
+        }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
         for (layer, layerCache) in zip(layers, cache) {
             residual = layer.cbv2Forward(
@@ -148,7 +151,8 @@ final class Qwen4ExpMTPModule: Module {
                 recurrentState: [],
                 positionIds: nil)
         }
-        return (hyperConnectionMixer.mix(residual), residual)
+        let mixed = Qwen4ExpDecodeProfile.stage("final_hc") { hyperConnectionMixer.mix(residual) }
+        return (mixed, residual)
     }
 }
 
@@ -159,19 +163,33 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
     private let mtp: Qwen4ExpMTPModule
     private let target: Qwen4ExpTextModel
+    /// The draft-only low-bit head rows (`draftHeadBits`) and whether making
+    /// them was refused; guarded by `draftHeadLock`.
+    private final class DraftHeadStorage: @unchecked Sendable {
+        var rows: DraftHeadRows?
+        var refused = false
+    }
+    private let draftHeadStorage = DraftHeadStorage()
+    private let draftHeadLock = NSLock()
     private let installedVerificationMode: CBv2MTPVerificationMode
     private let primeChunkTokens: Int
+    /// Newest trusted pairs a cold head replays (0 = whole history).
+    let primeTokenLimit: Int
     private let skipColdPromptReplay: Bool
     let skipUnprimedRestoredReplay: Bool
 
     public let blockSize: Int
     public var targetIdentity: ObjectIdentifier { ObjectIdentifier(target) }
 
-    var prefixCheckpointGeometry: (width: Int, dtype: DType, vocabulary: Int, maximumLength: Int, verification: String) {
-        (target.configuration.hcCount * target.configuration.hiddenSize,
-         Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens),
-         target.vocabularySize, target.configuration.maxPositionEmbeddings,
-         installedVerificationMode.rawValue)
+    var prefixCheckpointGeometry:
+        (width: Int, dtype: DType, vocabulary: Int, maximumLength: Int, verification: String)
+    {
+        (
+            target.configuration.hcCount * target.configuration.hiddenSize,
+            Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens),
+            target.vocabularySize, target.configuration.maxPositionEmbeddings,
+            installedVerificationMode.rawValue
+        )
     }
 
     init(
@@ -180,7 +198,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         target: Qwen4ExpTextModel,
         verificationMode: CBv2MTPVerificationMode?,
         primeChunkTokens: Int? = nil,
-        skipColdPromptReplay: Bool? = nil
+        skipColdPromptReplay: Bool? = nil,
+        primeTokenLimit: Int? = nil
     ) throws {
         precondition(
             Self.maximumChainedDraftTokens <= CBv2MTPConfig.testedMaxDraftTokens,
@@ -188,11 +207,21 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         self.mtp = try Qwen4ExpMTPModule(configuration)
         self.blockSize = blockSize
         self.target = target
+        self.primeTokenLimit = max(
+            0,
+            primeTokenLimit
+                ?? Self.resolvedPrimeTokens(
+                    modelType: target.configuration.modelType,
+                    override: Self.primeTokensOverride))
         self.primeChunkTokens = Qwen4ExpMTPPriming.validatedChunkTokens(
             primeChunkTokens ?? Qwen4ExpMTPPriming.environmentChunkTokens())
-        let replayPolicy = skipColdPromptReplay.map {
-            $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
-        } ?? Qwen4ExpMTPPriming.replayPolicy()
+        let replayPolicy =
+            skipColdPromptReplay.map {
+                $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
+            }
+            ?? Qwen4ExpMTPPriming.replayPolicy(
+                defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(
+                    modelType: target.configuration.modelType))
         self.skipColdPromptReplay = replayPolicy != .full
         self.skipUnprimedRestoredReplay = replayPolicy == .unprimed
         self.installedVerificationMode = Self.resolvedVerificationMode(
@@ -238,10 +267,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     func headLogits(_ mixed: MLXArray) -> MLXArray {
+        // Draft rows see the target's reserved-token mask, so a draft never
+        // proposes a token the verifier can't sample.
         if target.configuration.tieWordEmbeddings {
-            return target.model.embedTokens.asLinear(mixed)
+            return target.maskReserved(target.model.embedTokens.asLinear(mixed))
         }
-        return target.lmHead!(mixed)
+        return target.maskReserved(target.lmHead!(mixed))
     }
 
     func moduleForward(
@@ -319,10 +350,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 setFused: { qwen35SetSwitchGLUGateUpFused($1, at: $0, in: assistant.mtp) })
         }
 
-        let scaledPaths = Set(indexed.keys.compactMap { key -> String? in
-            guard key.hasSuffix(".scales") else { return nil }
-            return String(key.dropLast(".scales".count))
-        })
+        let scaledPaths = Set(
+            indexed.keys.compactMap { key -> String? in
+                guard key.hasSuffix(".scales") else { return nil }
+                return String(key.dropLast(".scales".count))
+            })
         for path in scaledPaths
         where metadata.resolvedQuantization(for: path) == nil {
             throw Qwen4ExpInlineMTPError.missingQuantization(path)
@@ -351,12 +383,12 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     private static let globalQuantizationKeys: Set<String> = [
-        "group_size", "bits", "mode"
+        "group_size", "bits", "mode",
     ]
 
     private static let quantizationMetadataKeys =
         globalQuantizationKeys.union([
-            "quant_method", "linear_class", "quantization_mode"
+            "quant_method", "linear_class", "quantization_mode",
         ])
 
     private static func selectedJSONObject(
@@ -442,8 +474,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                     "mtplx_mtp_quantization is required")
             }
             rawQuantization = quantization
-        } else if let inTree = try huggingFaceInTreeMTP(root: root, directory: directory)
-        {
+        } else if let inTree = try huggingFaceInTreeMTP(root: root, directory: directory) {
             prefix = inTree.prefix
             blockSize = inTree.blockSize
             rawQuantization = inTree.quantization
@@ -451,7 +482,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             throw Qwen4ExpInlineMTPError.invalidConfiguration(
                 "Fusion in-tree mtp.* tensors or mtplx_mtp.included=true is required")
         }
-        guard (2...8).contains(blockSize) else {
+        guard (2 ... 8).contains(blockSize) else {
             throw Qwen4ExpInlineMTPError.invalidConfiguration(
                 "block_size \(blockSize) is outside 2...8")
         }
@@ -482,10 +513,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         root: [String: Any], directory: URL
     ) throws -> (prefix: String, blockSize: Int, quantization: [String: Any]?)? {
         let text = root["text_config"] as? [String: Any]
-        let layers = (text?["mtp_num_hidden_layers"] as? NSNumber)?.intValue
+        let layers =
+            (text?["mtp_num_hidden_layers"] as? NSNumber)?.intValue
             ?? (root["mtp_num_hidden_layers"] as? NSNumber)?.intValue
             ?? 0
-        guard (1...4).contains(layers) else { return nil }
+        guard (1 ... 4).contains(layers) else { return nil }
 
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         guard FileManager.default.fileExists(atPath: indexURL.path),
@@ -502,7 +534,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             return nil
         }
 
-        let blockSize = (root["block_size"] as? NSNumber)?.intValue
+        let blockSize =
+            (root["block_size"] as? NSNumber)?.intValue
             ?? (text?["block_size"] as? NSNumber)?.intValue
             ?? 3
         var quantization = try selectedJSONObject(
@@ -518,7 +551,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             }
             for (key, value) in raw
             where key.hasPrefix("language_model.mtp.") || key.hasPrefix("mtp.") {
-                let stripped = key.hasPrefix("language_model.mtp.")
+                let stripped =
+                    key.hasPrefix("language_model.mtp.")
                     ? String(key.dropFirst("language_model.mtp.".count))
                     : String(key.dropFirst("mtp.".count))
                 global[stripped] = value
@@ -585,9 +619,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         do {
             urls = try FileManager.default.contentsOfDirectory(
                 at: directory, includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles])
-                .filter { $0.pathExtension == "safetensors" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                options: [.skipsHiddenFiles]
+            )
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         } catch {
             throw Qwen4ExpInlineMTPError.invalidWeightIndex(String(describing: error))
         }
@@ -665,6 +700,15 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var roundTrustedHidden: [MLXArray] = []
         var roundTrustedTokens: [MLXArray] = []
         var roundRoots: [MLXArray] = []
+        /// Largest committed target token id seen on the host
+        /// (`observeCommittedHostTokens`); -1 before any.
+        var maximumHostToken = -1
+        /// Committed host tokens for context-copy drafts; nil when disabled.
+        let contextCopy: Qwen4ExpMTPContextCopy?
+        /// This round's copied drafts (empty: the head drafts).
+        var roundCopy: [Int] = []
+        /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG`: this round's carry and drafts.
+        var roundLogTokens: [MLXArray] = []
 
         var cacheOffset: Int {
             guard let first = caches.first else { return 0 }
@@ -694,9 +738,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return baseOverflow || cacheOverflow || backlogOverflow ? Int.max : total
         }
 
+        /// Also true before a round whose drafts will be copied from the
+        /// context: that round runs no head chain, so its wall time is not a
+        /// sample of an ordinary round at its depth
+        /// (`DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES=1` counts them again).
         var hasPendingPrefillForCostAccounting: Bool {
             Qwen4ExpMTPPriming.isPrefillCost(
                 cacheTokens: cacheOffset, backlogTokens: backlogInputCount)
+                || (!Qwen4ExpInlineMTPAssistant.copyRoundsAsSamples && !roundInFlight
+                    && contextCopy.map {
+                        !$0.isPaused
+                            && !$0.propose(
+                                limit: Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens
+                            )
+                            .isEmpty
+                    } == true)
         }
 
         var stagedInputCount: Int {
@@ -710,8 +766,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         /// explicitly before a round can finalize or roll back.
         var qwen4Sidecars: [MLXArray] {
             caches.compactMap { $0 as? CBv2LayerCache }.flatMap { layer in
-                [layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
-                 layer.qwen4PooledIndexKeys].compactMap { $0 }
+                [
+                    layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
+                    layer.qwen4PooledIndexKeys,
+                ].compactMap { $0 }
             }
         }
 
@@ -728,8 +786,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             }
         }
 
-        init(owner: ObjectIdentifier, caches: [any KVCache],
-             coldPromptReplayEligible: Bool) {
+        init(
+            owner: ObjectIdentifier, caches: [any KVCache],
+            coldPromptReplayEligible: Bool, contextCopy: Bool = false
+        ) {
+            self.contextCopy = contextCopy ? Qwen4ExpMTPContextCopy() : nil
             self.owner = owner
             self.caches = caches
             self.coldPromptReplayEligible = coldPromptReplayEligible
@@ -744,6 +805,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundTrustedHidden.removeAll(keepingCapacity: true)
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
+            roundCopy.removeAll(keepingCapacity: true)
+            roundLogTokens.removeAll(keepingCapacity: true)
         }
 
         func clearAll() {
@@ -754,6 +817,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundTrustedHidden.removeAll(keepingCapacity: false)
             roundTrustedTokens.removeAll(keepingCapacity: false)
             roundRoots.removeAll(keepingCapacity: false)
+            roundCopy.removeAll(keepingCapacity: false)
+            roundLogTokens.removeAll(keepingCapacity: false)
             roundBaseOffset = 0
             roundValidHistoryOffset = 0
             roundDraftSteps = 0
@@ -772,11 +837,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         installedVerificationMode
     }
     /// Five-step-capable Lightning chain. Production stays at the measured
-    /// four-draft ceiling; `DARKBLOOM_QWEN_MTP_MAX_DRAFT=1...5` is the
-    /// explicit qualification/rollback control. Verify columns past the
-    /// accepted prefix are pure GPU cost on low-acceptance prose.
+    /// four-draft ceiling, three for `qwen4_moe` targets (the reference
+    /// runtime's Lightning MTP default depth for Qwen4);
+    /// `DARKBLOOM_QWEN_MTP_MAX_DRAFT=1...5` is the explicit
+    /// qualification/rollback control. Verify columns past the accepted
+    /// prefix are pure GPU cost on low-acceptance prose.
     static let maximumChainedDraftTokens = 5
     static let defaultMaximumDraftTokens = 4
+    static let qwen4MoEMaximumDraftTokens = 3
 
     static func validatedMaxDraftOverride(
         environment: [String: String]
@@ -793,17 +861,75 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     }()
 
     static func resolvedMaximumDraftTokens(
-        forceDoubleForward: Bool, maxDraftOverride: Int?
+        forceDoubleForward: Bool, maxDraftOverride: Int?, modelType: String = ""
     ) -> Int {
-        forceDoubleForward ? 1 : (maxDraftOverride ?? defaultMaximumDraftTokens)
+        if forceDoubleForward { return 1 }
+        if let maxDraftOverride { return maxDraftOverride }
+        return isMoETarget(modelType: modelType)
+            ? qwen4MoEMaximumDraftTokens : defaultMaximumDraftTokens
     }
 
     public var maximumDraftTokens: Int? {
         Self.resolvedMaximumDraftTokens(
             forceDoubleForward: Self.forceDoubleForward,
-            maxDraftOverride: Self.maxDraftOverride)
+            maxDraftOverride: Self.maxDraftOverride,
+            modelType: target.configuration.modelType)
     }
-    public var maximumSpeculativeBatch: Int? { 1 }
+    /// Cohorts: on an exact multirow target (`Qwen4ExpMultirow`) up to eight
+    /// decode rows speculate together. Each row drafts on its own history
+    /// and one captured `[B, 1 + k]` verification scores every row's window
+    /// with the bits of that row's own window, so each row commits its own
+    /// accepted prefix. `DARKBLOOM_QWEN4_MTP_COHORTS=0` keeps one speculating
+    /// row (any multirow plan then decodes target-only, as before);
+    /// `DARKBLOOM_QWEN4_MTP_ROW_WIDTHS=0` keeps one common committed width.
+    /// Flash-Next keeps one row.
+    public var maximumSpeculativeBatch: Int? {
+        target.model.exactMultirow && Self.cohorts ? Qwen4ExpMultirow.maximumRows : 1
+    }
+    public var commitsAcceptedPrefixPerRow: Bool {
+        Self.rowWidths && (maximumSpeculativeBatch ?? 1) > 1
+    }
+    static let cohorts = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORTS")
+    static let rowWidths = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ROW_WIDTHS")
+    /// Observation only queues lazy views of target rows (`backlogHidden`),
+    /// and every committed position, prompt row, seed step or ordinary
+    /// decode, hands over the same pre-mixer residual from the same target
+    /// forward. So on an exact multirow target a plan the controller holds at
+    /// depth zero runs as ordinary chained decode that feeds this history
+    /// (instead of a synchronous seed step), and the final prompt row seeds
+    /// the first carry. Committed tokens are the target's either way.
+    /// `DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY=0` keeps seed steps; Flash-Next
+    /// keeps them too.
+    public var supportsOrdinaryDecodeHistory: Bool {
+        target.model.exactMultirow && Self.ordinaryHistory
+    }
+    public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
+    static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
+    /// A cohort's plain step is priced at its chained commit cadence for the
+    /// marginal depth policy, so a cohort drafts only when a round beats the
+    /// chained target-only steps it displaces.
+    /// `DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE=0` keeps the isolated probe.
+    public var pricesCohortPlainStepsAsChained: Bool {
+        supportsDepthZeroChaining && Self.chainedBaseline
+    }
+    static let chainedBaseline = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE")
+    /// A cohort bucket whose measured depth-one round costs at least two
+    /// chained plain steps stays at depth zero (no acceptance can pay for it),
+    /// rechecked periodically. `DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN=0` keeps
+    /// drafting and exploring there.
+    public var holdsUnprofitableCohortsAtDepthZero: Bool {
+        pricesCohortPlainStepsAsChained && Self.cohortBreakEven
+    }
+    static let cohortBreakEven = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORT_BREAKEVEN")
+
+    static func enabledUnlessOff(
+        _ key: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw.lowercased())
+    }
     public var supportsTargetPrefixAcceptance: Bool { true }
 
     static let forceSerialVerification: Bool = {
@@ -828,6 +954,74 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
     public var draftShortlistSize: Int? {
         Self.forceDoubleForward ? nil : Self.shortlistSize
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS=1`: submit every chained draft
+    /// step's graph as soon as it is built (`submitsEveryDraftStepEarly`),
+    /// not only the first, so the GPU runs step k while the host builds step
+    /// k + 1 and the target window. The graphs are the same; outputs and
+    /// drafts are unchanged. Unset/`0`: only the first step (the old timing).
+    /// Read once.
+    static let earlyDrafts: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS"])
+        ?? false
+
+    public var submitsEveryDraftStepEarly: Bool { Self.earlyDrafts }
+
+    /// `DARKBLOOM_QWEN4_MTP_COST_REFRESH`: whether the depth policy keeps
+    /// its measured round costs fresh (`refreshesColdCostEstimates`). Without
+    /// it one cold sample decides the depth for the engine's life: the first
+    /// isolated plain step is the engine's first decode (92-120 ms against a
+    /// warm 12 ms for Qwen4-35B-A3B on an M5 Ultra), so every round looked
+    /// cheap and the policy drafted at the maximum depth; and a window
+    /// width's first kernel compiles (56 ms against a warm 18 ms) can leave
+    /// it never drafting. Unset: on for `qwen4_moe` targets, off (the previous
+    /// behavior) for `qwen4_exp`; `1/true/yes/on` or `0/false/no/off` sets it
+    /// for every Qwen4 target. Read once per process; tokens are unaffected.
+    static let costRefreshOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COST_REFRESH"])
+
+    static func parseSwitch(_ raw: String?) -> Bool? {
+        guard let raw else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["1", "true", "yes", "on"].contains(value) { return true }
+        if ["0", "false", "no", "off"].contains(value) { return false }
+        return nil
+    }
+
+    /// The Qwen4 MoE family (`qwen4_moe`, `qwen4_moe_text`) whose serving
+    /// defaults this assistant may differ in from Flash-Next (`qwen4_exp`).
+    static func isMoETarget(modelType: String) -> Bool {
+        modelType.hasPrefix("qwen4_moe")
+    }
+
+    static func resolvedCostRefresh(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    public var refreshesColdCostEstimates: Bool {
+        Self.resolvedCostRefresh(
+            modelType: target.configuration.modelType, override: Self.costRefreshOverride)
+    }
+
+    /// `qwen4_moe`: a fully accepted two-draft round does not raise the third
+    /// draft's acceptance estimate (`fullAcceptanceOptimismLimit` 2). On the
+    /// bench text the third draft is accepted 24-44 % of the times it is
+    /// reached against 57-80 % for the first two, and the optimism kept its
+    /// estimate high enough to draft three in about half the rounds.
+    /// `DARKBLOOM_QWEN4_MTP_D3_BUMP=1` restores the bump; Flash-Next keeps it.
+    /// Read once.
+    static let thirdDraftBumpOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_D3_BUMP"])
+
+    static func resolvedOptimismLimit(modelType: String, thirdDraftBump: Bool?) -> Int? {
+        if thirdDraftBump ?? !isMoETarget(modelType: modelType) { return nil }
+        return 2
+    }
+
+    public var fullAcceptanceOptimismLimit: Int? {
+        Self.resolvedOptimismLimit(
+            modelType: target.configuration.modelType, thirdDraftBump: Self.thirdDraftBumpOverride)
     }
     public var requestStateBytesPerToken: Int {
         Self.stateBytesPerToken(
@@ -874,7 +1068,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             configuration: configuration, layerCount: layerCount,
             elementBytes: cacheElementBytes)
         let residualWidth = configuration.hcCount * configuration.hiddenSize
-        let (hiddenBytes, hiddenOverflow) = residualWidth
+        let (hiddenBytes, hiddenOverflow) =
+            residualWidth
             .multipliedReportingOverflow(by: hiddenElementBytes)
         guard cacheBytes != Int.max, !hiddenOverflow else { return Int.max }
         let (withHidden, hiddenAdditionOverflow) = cacheBytes.addingReportingOverflow(
@@ -887,7 +1082,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     public func makeRequestState() -> any CBv2MTPRequestState {
         RequestState(
             owner: ObjectIdentifier(self), caches: makeCache(),
-            coldPromptReplayEligible: skipColdPromptReplay)
+            coldPromptReplayEligible: skipColdPromptReplay,
+            contextCopy: usesContextCopy)
     }
 
     public func snapshotRequestState(
@@ -1004,7 +1200,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         let state = RequestState(
             owner: ObjectIdentifier(self), caches: caches,
             coldPromptReplayEligible: skipUnprimedRestoredReplay
-                && snapshot.logicalInputBase == 0 && commonOffset == 0)
+                && snapshot.logicalInputBase == 0 && commonOffset == 0,
+            contextCopy: usesContextCopy)
         state.backlogHidden = snapshot.backlogHidden
         state.backlogTokens = snapshot.backlogTokens
         state.targetHiddenFrontier = snapshot.targetHiddenFrontier
@@ -1086,6 +1283,49 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             observation.hidden[0..., (count - 1) ..< count, 0...]
     }
 
+    public func observeCommittedHostTokens(
+        _ tokens: ArraySlice<Int>, startingAt start: Int,
+        requestState: any CBv2MTPRequestState
+    ) {
+        guard let state = requestState as? RequestState, !state.isReleased else { return }
+        if let maximum = tokens.lazy.filter({ $0 < Self.qwen4ControlTokenStart }).max() {
+            state.maximumHostToken = max(state.maximumHostToken, maximum)
+        }
+        state.contextCopy?.record(tokens, startingAt: start)
+    }
+
+    public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
+        guard let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight, let copy = state.contextCopy, !copy.isPaused
+        else { return 0 }
+        return copy.propose(limit: min(limit, maximumDraftTokens ?? limit)).count
+    }
+
+    public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool {
+        guard let state = requestState as? RequestState else { return false }
+        return state.roundInFlight && !state.roundCopy.isEmpty
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY`: propose a round's drafts by
+    /// copying from the request's own committed tokens when its newest tokens
+    /// repeat an earlier stretch (`Qwen4ExpMTPContextCopy`). Unset: on for
+    /// `qwen4_moe` targets, off for Flash-Next; `1/true/yes/on` or
+    /// `0/false/no/off` sets it for every Qwen4 target. Read once.
+    /// `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES=1`: rounds whose drafts
+    /// are copied from the context count as depth cost samples again (the
+    /// behaviour before they were excluded). Read once.
+    static let copyRoundsAsSamples: Bool =
+        parseSwitch(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES"])
+        ?? false
+
+    static let contextCopyOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_CONTEXT_COPY"])
+
+    var usesContextCopy: Bool {
+        Self.contextCopyOverride ?? Self.isMoETarget(modelType: target.configuration.modelType)
+    }
+
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         UnusedPreparedCapture()
     }
@@ -1115,54 +1355,202 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
 
         let isFirstStep = !state.roundInFlight
-        let output: (mixed: MLXArray, residual: MLXArray)
-        if isFirstStep {
-            let skipsColdHistory = shouldSkipColdPromptReplay(state)
-            if !skipsColdHistory && Qwen4ExpMTPPriming.needsChunking(
-                backlog: state.backlogTokens, chunkTokens: primeChunkTokens)
-            {
-                prepareRound(
-                    tokens: tokens, hidden: hidden, state: state,
-                    skippedColdInputCount: 0)
-                output = Qwen4ExpMTPPriming.forward(
-                    hidden: state.roundTrustedHidden, tokens: state.roundTrustedTokens,
-                    chunkTokens: primeChunkTokens,
-                    forward: { hidden, tokens in
-                        self.moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
-                    },
-                    materialize: { output in
-                        // A chunk boundary must drain the graph, including the
-                        // sidecars omitted by CBv2LayerCache.innerState(). Original
-                        // trusted observations stay owned until round settlement.
-                        CBv2DeferredHostFill.resolveBeforeEvaluation()
-                        eval([output.mixed, output.residual]
-                            + state.caches.flatMap { $0.innerState() }
-                            + state.qwen4Sidecars)
-                    })
+        if isFirstStep, let copy = state.contextCopy {
+            // The same proposal the depth policy saw (`copiedDraftCount`).
+            if copy.isPaused {
+                copy.notePausedProposal()
+                state.roundCopy = []
             } else {
-                let feed = beginRound(
-                    tokens: tokens, hidden: hidden, state: state,
-                    skipColdPromptReplay: skipsColdHistory)
-                output = moduleForward(
-                    hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                state.roundCopy = copy.propose(
+                    limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens)
             }
-        } else {
+        } else if !isFirstStep, state.roundDraftSteps < state.roundCopy.count {
+            // A copied draft: the head's chain is not needed this round.
             precondition(
                 state.roundDraftSteps < Self.maximumChainedDraftTokens,
                 "Lightning MTP exceeded its five-step draft chain")
-            output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+            let draft = MLXArray([Int32(state.roundCopy[state.roundDraftSteps])])
+            state.roundRoots.append(draft)
+            if Self.roundLog { state.roundLogTokens.append(draft) }
+            state.roundDraftSteps += 1
+            return (draft, hidden)
         }
-        let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
-        let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
-        let draft = draftToken(hidden: lastMixed, shortlist: shortlist)
-        state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
-        state.roundDraftSteps += 1
+        if isFirstStep { Qwen4ExpMTPDraftProfile.beginRound() }
+        let profiledStep = isFirstStep ? 0 : state.roundDraftSteps
+        let profiledFeed = isFirstStep ? state.backlogInputCount + 1 : 1
+        let (draft, lastResidual) = Qwen4ExpMTPDraftProfile.time(
+            step: profiledStep, feedTokens: profiledFeed,
+            {
+                let output: (mixed: MLXArray, residual: MLXArray)
+                if isFirstStep {
+                    let skipsColdHistory = shouldSkipColdPromptReplay(state)
+                    let dropped = skipsColdHistory ? 0 : boundedPrimingDrop(state)
+                    if !skipsColdHistory
+                        && (dropped > 0
+                            || Qwen4ExpMTPPriming.needsChunking(
+                                backlog: state.backlogTokens, chunkTokens: primeChunkTokens))
+                    {
+                        prepareRound(
+                            tokens: tokens, hidden: hidden, state: state,
+                            skippedColdInputCount: dropped)
+                        let feed = Self.trustedSuffix(
+                            hidden: state.roundTrustedHidden, tokens: state.roundTrustedTokens,
+                            dropping: dropped)
+                        let feedCount = feed.tokens.reduce(0) { $0 + $1.dim(1) }
+                        if Qwen4ExpMTPPriming.validatedChunkTokens(primeChunkTokens) > 0,
+                            feedCount > primeChunkTokens
+                        {
+                            output = Qwen4ExpMTPPriming.forward(
+                                hidden: feed.hidden, tokens: feed.tokens,
+                                chunkTokens: primeChunkTokens,
+                                forward: { hidden, tokens in
+                                    self.moduleForward(
+                                        hidden: hidden, tokens: tokens, cache: state.caches)
+                                },
+                                materialize: { output in
+                                    // A chunk boundary must drain the graph, including the
+                                    // sidecars omitted by CBv2LayerCache.innerState(). Original
+                                    // trusted observations stay owned until round settlement.
+                                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                                    eval(
+                                        [output.mixed, output.residual]
+                                            + state.caches.flatMap { $0.innerState() }
+                                            + state.qwen4Sidecars)
+                                })
+                        } else {
+                            output = moduleForward(
+                                hidden: feed.hidden.count == 1
+                                    ? feed.hidden[0] : concatenated(feed.hidden, axis: 1),
+                                tokens: feed.tokens.count == 1
+                                    ? feed.tokens[0] : concatenated(feed.tokens, axis: 1),
+                                cache: state.caches)
+                        }
+                    } else {
+                        let feed = beginRound(
+                            tokens: tokens, hidden: hidden, state: state,
+                            skipColdPromptReplay: skipsColdHistory)
+                        output = moduleForward(
+                            hidden: feed.hidden, tokens: feed.tokens, cache: state.caches)
+                    }
+                } else {
+                    precondition(
+                        state.roundDraftSteps < Self.maximumChainedDraftTokens,
+                        "Lightning MTP exceeded its five-step draft chain")
+                    output = moduleForward(hidden: hidden, tokens: tokens, cache: state.caches)
+                }
+                let lastResidual = output.residual[0..., (output.residual.dim(1) - 1)..., 0...]
+                let lastMixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+                let draft =
+                    isFirstStep && !state.roundCopy.isEmpty
+                    ? MLXArray([Int32(state.roundCopy[0])])
+                    : draftToken(
+                        hidden: lastMixed, shortlist: shortlist, chained: !isFirstStep,
+                        maximumHostToken: state.maximumHostToken)
+                state.roundRoots.append(contentsOf: [lastResidual, lastMixed, draft])
+                if Self.roundLog {
+                    if isFirstStep { state.roundLogTokens.append(tokens.reshaped([-1])) }
+                    state.roundLogTokens.append(draft)
+                }
+                state.roundDraftSteps += 1
+                return (draft, lastResidual)
+            },
+            targets: { result in
+                [result.0, result.1] + state.caches.flatMap { $0.innerState() }
+                    + state.qwen4Sidecars
+            })
 
         if isFirstStep {
             state.roundValidHistoryOffset = state.cacheOffset
         }
         return (draft, lastResidual)
     }
+
+    /// A cohort draft step (`maximumSpeculativeBatch` > 1): a round's first
+    /// step stays per row (each row replays its own trusted backlog, so the
+    /// engine calls `draftStep`); later steps run the head's decoder layer
+    /// once for every row over a transient bank of the rows' own caches, and
+    /// rows without a shortlist take their proposals from one shared head
+    /// product. Each row's history (cache rows, index side-state, round
+    /// roots) advances as its own `draftStep` would advance it; a proposal may
+    /// differ in bits (shared products), which changes only acceptance.
+    /// `DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS=0` drafts row by row.
+    public func draftRowsStep(
+        tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
+        requestStates: [any CBv2MTPRequestState]
+    ) -> (tokens: [MLXArray], hiddens: [MLXArray])? {
+        let rows = tokens.count
+        guard Self.cohortDrafts, !Self.forceDoubleForward, rows > 1,
+            rows <= Qwen4ExpMultirow.maximumRows, target.model.exactMultirow,
+            mtp.layers.count == 1, hiddens.count == rows, shortlists.count == rows,
+            requestStates.count == rows
+        else { return nil }
+        var states: [RequestState] = []
+        var layers: [CBv2LayerCache] = []
+        states.reserveCapacity(rows)
+        layers.reserveCapacity(rows)
+        for requestState in requestStates {
+            guard let state = requestState as? RequestState, !state.isReleased,
+                state.roundInFlight,
+                state.roundDraftSteps < Self.maximumChainedDraftTokens,
+                state.caches.count == 1,
+                let layer = state.caches[0] as? CBv2LayerCache, layer.rows.count == 1
+            else { return nil }
+            states.append(state)
+            layers.append(layer)
+        }
+        guard Set(states.map { ObjectIdentifier($0) }).count == rows else { return nil }
+        for (token, hidden) in zip(tokens, hiddens) {
+            guard token.shape == [1, 1], hidden.ndim == 3, hidden.dim(0) == 1, hidden.dim(1) == 1
+            else { return nil }
+        }
+        // Each request cache's index side-state lives on its row between calls.
+        for layer in layers { CBv2Qwen4IndexerBind.harvest(layer, into: layer.rows[0]) }
+        let bank = CBv2LayerCache(
+            layerIndex: layers[0].layerIndex, kind: layers[0].kind,
+            rows: layers.map { $0.rows[0] })
+        let output = mtp(
+            hidden: concatenated(hiddens, axis: 0),
+            nextTokenIds: concatenated(tokens, axis: 0),
+            embedTokens: target.model.embedTokens,
+            cache: [bank])
+        bank.setRows([])
+        // The rows advanced through the transient bank: rebuild each request
+        // cache's offsets and index side-state from its own row.
+        for layer in layers {
+            _ = CBv2Qwen4IndexerBind.restore(layer, from: layer.rows[0])
+            layer.setRows(layer.rows)
+        }
+        var drafts = [MLXArray?](repeating: nil, count: rows)
+        var headRows: [Int] = []
+        for row in 0 ..< rows {
+            if let shortlist = shortlists[row] {
+                drafts[row] = draftToken(
+                    hidden: output.mixed[row ..< row + 1], shortlist: shortlist)
+            } else {
+                headRows.append(row)
+            }
+        }
+        if !headRows.isEmpty {
+            let mixed =
+                headRows.count == rows
+                ? output.mixed : concatenated(headRows.map { output.mixed[$0 ..< $0 + 1] }, axis: 0)
+            let ids = argMax(headLogits(mixed)[0..., -1, 0...], axis: -1).asType(.int32)
+            for (index, row) in headRows.enumerated() { drafts[row] = ids[index ..< index + 1] }
+        }
+        var residuals: [MLXArray] = []
+        residuals.reserveCapacity(rows)
+        for (row, state) in states.enumerated() {
+            let residual = output.residual[row ..< row + 1]
+            let mixed = output.mixed[row ..< row + 1]
+            state.roundRoots.append(contentsOf: [residual, mixed, drafts[row]!])
+            state.roundDraftSteps += 1
+            residuals.append(residual)
+        }
+        Qwen4ExpMTPCohortDraftInvocation.record(rows: rows)
+        return (drafts.map { $0! }, residuals)
+    }
+
+    static let cohortDrafts = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS")
 
     private func beginRound(
         tokens: MLXArray, hidden: MLXArray, state: RequestState,
@@ -1208,6 +1596,59 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.targetHiddenFrontier = nil
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS=<n>`: an empty (cold) assistant head
+    /// replays at most the newest `n` trusted pairs; older ones count as
+    /// skipped cold inputs exactly like the carry-only policy's. Bounds the
+    /// head's one-time catch-up after a long prompt or a restored prefix (one
+    /// head layer over the history, in `primeChunkTokens` chunks, delays the
+    /// first round). `0` replays the whole history. Unset: 4,096 for
+    /// `qwen4_moe` targets, whole history for Flash-Next. Read once.
+    static let primeTokensOverride: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PRIME_TOKENS"],
+            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), value >= 0
+        else { return nil }
+        return value
+    }()
+    static let qwen4MoEPrimeTokens = 4096
+
+    static func resolvedPrimeTokens(modelType: String, override: Int?) -> Int {
+        override ?? (isMoETarget(modelType: modelType) ? qwen4MoEPrimeTokens : 0)
+    }
+
+    /// Oldest trusted pairs a cold head skips under the priming bound.
+    private func boundedPrimingDrop(_ state: RequestState) -> Int {
+        let limit = primeTokenLimit
+        guard limit > 0, state.cacheOffset == 0 else { return 0 }
+        let (total, overflow) = state.backlogInputCount.addingReportingOverflow(1)
+        guard !overflow, total > limit else { return 0 }
+        return total - limit
+    }
+
+    /// The trusted fragments without their first `dropping` pairs.
+    static func trustedSuffix(
+        hidden: [MLXArray], tokens: [MLXArray], dropping: Int
+    ) -> (hidden: [MLXArray], tokens: [MLXArray]) {
+        var remaining = max(0, dropping)
+        var hiddenParts: [MLXArray] = []
+        var tokenParts: [MLXArray] = []
+        for (hiddenRows, tokenRows) in zip(hidden, tokens) {
+            let count = tokenRows.dim(1)
+            if remaining >= count {
+                remaining -= count
+                continue
+            }
+            if remaining > 0 {
+                hiddenParts.append(hiddenRows[0..., remaining..., 0...])
+                tokenParts.append(tokenRows[0..., remaining...])
+                remaining = 0
+            } else {
+                hiddenParts.append(hiddenRows)
+                tokenParts.append(tokenRows)
+            }
+        }
+        return (hiddenParts, tokenParts)
+    }
+
     private func shouldSkipColdPromptReplay(_ state: RequestState) -> Bool {
         skipColdPromptReplay
             && state.coldPromptReplayEligible
@@ -1215,14 +1656,197 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             && state.backlogInputCount > 0
     }
 
-    private func draftToken(hidden: MLXArray, shortlist: MLXArray?) -> MLXArray {
+    private func draftToken(
+        hidden: MLXArray, shortlist: MLXArray?, chained: Bool = false,
+        maximumHostToken: Int = -1
+    ) -> MLXArray {
         if let shortlist {
             let logits = shortlistLogits(hidden: hidden, ids: shortlist)
             return shortlist[argMax(logits[0..., -1, 0...], axis: -1)]
                 .asType(.int32)
         }
+        if let rows = draftVocabularyRows(maximumHostToken: maximumHostToken),
+            chained || draftsEveryStepFromPrefix,
+            let logits = leadingRowLogits(hidden: hidden, rows: rows)
+        {
+            return argMax(logits[0..., -1, 0...], axis: -1).asType(.int32)
+        }
         return argMax(headLogits(hidden)[0..., -1, 0...], axis: -1)
             .asType(.int32)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB`: a round's chained draft steps
+    /// score only the first rows of the quantized head (a contiguous view:
+    /// that share of the bytes a full-head draft reads) while every committed
+    /// target token of the request so far is below that row count. A request
+    /// that commits a later id moves to a larger prefix, then the whole head
+    /// (control tokens, `qwen4ControlTokenStart...`, do not count).
+    /// Committed tokens remain target tokens; only which drafts are proposed
+    /// can change. Unset: the smallest of `qwen4MoEDraftVocabularyTiers`
+    /// above every committed token, for `qwen4_moe` targets (token ids follow
+    /// BPE merge order: the 151,643-id Qwen2-era vocabulary carries English,
+    /// code and CJK, later ids other scripts); off for Flash-Next. `<n>`
+    /// (>= 1024) sets one prefix; `0/off` disables it.
+    /// The first draft step of a round scores the same prefix for `qwen4_moe`
+    /// targets (`DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL=0` keeps the whole head
+    /// for it; `=1` applies the prefix to the first step of any target).
+    /// Read once.
+    static let draftVocabularyOverride: Int?? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB"]
+        else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["0", "off", "false", "no"].contains(value) { return .some(nil) }
+        guard let rows = Int(value), rows >= 1024 else { return nil }
+        return .some(rows)
+    }()
+    static let draftVocabularyEveryStepOverride: Bool? = parseSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL"])
+
+    static func resolvedDraftVocabularyEveryStep(modelType: String, override: Bool?) -> Bool {
+        override ?? isMoETarget(modelType: modelType)
+    }
+
+    var draftsEveryStepFromPrefix: Bool {
+        Self.resolvedDraftVocabularyEveryStep(
+            modelType: target.configuration.modelType,
+            override: Self.draftVocabularyEveryStepOverride)
+    }
+    /// Head-row prefixes (64-row multiples) a `qwen4_moe` draft may score.
+    static let qwen4MoEDraftVocabularyTiers = [65_536, 131_072, 151_680]
+    /// First control-token id of the Qwen3.5/Qwen4 tokenizer (248,044
+    /// `<|endoftext|>` ... 248,076; ordinary BPE ids end at 248,043). Chat
+    /// templates put `<|im_start|>` and friends in every prompt, so control
+    /// tokens never select a head-row prefix (a draft scored on a prefix then
+    /// cannot propose one; the target still commits it).
+    static let qwen4ControlTokenStart = 248_044
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP`: once a `qwen4_moe` request
+    /// commits an id past the last tier (151,680: the Qwen2-era vocabulary),
+    /// its drafts keep scoring that tier instead of all 248,320 head rows, so
+    /// one rare token does not raise every later draft step's head read from
+    /// 310 MB to 508 MB for the rest of the request. Drafts cannot propose
+    /// those later ids; the target still commits them. On unless
+    /// `0/false/no/off` (the whole head, the old rule). Read once.
+    static let draftVocabularyCap: Bool =
+        parseSwitch(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_CAP"])
+        ?? true
+
+    static func resolvedDraftVocabularyRows(
+        modelType: String, override: Int??, maximumHostToken: Int, capped: Bool = false
+    ) -> Int? {
+        if let override {
+            guard let rows = override, maximumHostToken < rows else { return nil }
+            return rows
+        }
+        guard isMoETarget(modelType: modelType) else { return nil }
+        return qwen4MoEDraftVocabularyTiers.first { maximumHostToken < $0 }
+            ?? (capped ? qwen4MoEDraftVocabularyTiers.last : nil)
+    }
+
+    private func draftVocabularyRows(maximumHostToken: Int) -> Int? {
+        Self.resolvedDraftVocabularyRows(
+            modelType: target.configuration.modelType, override: Self.draftVocabularyOverride,
+            maximumHostToken: maximumHostToken, capped: Self.draftVocabularyCap)
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS=4`: draft steps that score a
+    /// head-row prefix read a 4-bit (affine, group 64) copy of the head's
+    /// first `qwen4MoEDraftVocabularyTiers.last` rows, made once from the
+    /// quantized head (dequantize, requantize), instead of the head's own
+    /// (8-bit) rows: half the bytes per draft step. Only drafts read it; the
+    /// target verifies with its own head, so outputs are unchanged and only
+    /// which drafts are proposed can change. Unset/other: the head's rows.
+    /// Read once.
+    static let draftHeadBits: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS"],
+            let bits = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), bits == 4
+        else { return nil }
+        return bits
+    }()
+    static let draftHeadGroupSize = 64
+
+    /// The draft-only low-bit head rows (`draftHeadBits`), made on first use.
+    final class DraftHeadRows: @unchecked Sendable {
+        let rows: Int
+        let weight: MLXArray
+        let scales: MLXArray
+        let biases: MLXArray?
+        init(rows: Int, weight: MLXArray, scales: MLXArray, biases: MLXArray?) {
+            self.rows = rows
+            self.weight = weight
+            self.scales = scales
+            self.biases = biases
+        }
+    }
+
+    /// Requantizes the head's first rows to `bits` once (chunked, evaluated
+    /// before returning); nil when the head cannot be requantized (it is not
+    /// affine-quantized, its width is not a multiple of the group).
+    static func makeDraftHeadRows(_ head: QuantizedLinear, rows requested: Int, bits: Int)
+        -> DraftHeadRows?
+    {
+        let rows = min(requested, head.weight.dim(0))
+        let width = head.weight.dim(1) * 32 / head.bits
+        guard rows > 0, head.mode == .affine, head.bias == nil, bits < head.bits,
+            width % draftHeadGroupSize == 0
+        else { return nil }
+        var weights: [MLXArray] = []
+        var scales: [MLXArray] = []
+        var biases: [MLXArray] = []
+        let chunk = 16_384
+        var start = 0
+        while start < rows {
+            let end = min(start + chunk, rows)
+            let dense = dequantized(
+                head.weight[start ..< end], scales: head.scales[start ..< end],
+                biases: head.biases.map { $0[start ..< end] },
+                groupSize: head.groupSize, bits: head.bits, mode: head.mode)
+            let q = quantized(dense, groupSize: draftHeadGroupSize, bits: bits, mode: .affine)
+            guard let b = q.biases else { return nil }
+            eval(q.wq, q.scales, b)
+            weights.append(q.wq)
+            scales.append(q.scales)
+            biases.append(b)
+            start = end
+        }
+        let w = concatenated(weights, axis: 0)
+        let sc = concatenated(scales, axis: 0)
+        let bi = concatenated(biases, axis: 0)
+        eval(w, sc, bi)
+        return DraftHeadRows(rows: rows, weight: w, scales: sc, biases: bi)
+    }
+
+    private func draftHeadRows(_ head: QuantizedLinear) -> DraftHeadRows? {
+        guard let bits = Self.draftHeadBits else { return nil }
+        draftHeadLock.lock()
+        defer { draftHeadLock.unlock() }
+        if let made = draftHeadStorage.rows { return made }
+        if draftHeadStorage.refused { return nil }
+        let made = Self.makeDraftHeadRows(
+            head, rows: Self.qwen4MoEDraftVocabularyTiers.last!, bits: bits)
+        draftHeadStorage.rows = made
+        draftHeadStorage.refused = made == nil
+        return made
+    }
+
+    private func leadingRowLogits(hidden: MLXArray, rows: Int) -> MLXArray? {
+        guard !target.configuration.tieWordEmbeddings,
+            let head = target.lmHead as? QuantizedLinear,
+            head.bias == nil, rows < head.weight.dim(0)
+        else { return nil }
+        if let low = draftHeadRows(head), rows <= low.rows {
+            return quantizedMM(
+                hidden, low.weight[0 ..< rows],
+                scales: low.scales[0 ..< rows],
+                biases: low.biases.map { $0[0 ..< rows] },
+                transpose: true, groupSize: Self.draftHeadGroupSize, bits: Self.draftHeadBits!,
+                mode: .affine)
+        }
+        return quantizedMM(
+            hidden, head.weight[0 ..< rows],
+            scales: head.scales[0 ..< rows],
+            biases: head.biases.map { $0[0 ..< rows] },
+            transpose: true, groupSize: head.groupSize, bits: head.bits, mode: head.mode)
     }
 
     private func legacyDoubleForwardDraftStep(
@@ -1241,8 +1865,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundDraftSteps = 1
         state.roundValidHistoryOffset = state.cacheOffset
 
-        eval([draft, lastResidual] + state.caches.flatMap { $0.innerState() }
-            + state.qwen4Sidecars)
+        eval(
+            [draft, lastResidual] + state.caches.flatMap { $0.innerState() }
+                + state.qwen4Sidecars)
         _ = forward(
             hidden: lastResidual, tokens: draft.reshaped([1, 1]), cache: state.caches)
         return (draft, lastResidual)
@@ -1290,19 +1915,58 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             .addingReportingOverflow(state.roundSkippedColdInputCount)
         precondition(!overflow, "Lightning MTP logical input frontier overflowed")
         trim(state: state, to: state.roundValidHistoryOffset)
+        if !state.roundCopy.isEmpty {
+            state.contextCopy?.observe(accepted: committedDraftCount)
+        }
         if committedDraftCount > 0 {
             state.backlogTokens.append(committedDraftTokens)
             state.backlogHidden.append(committedTargetHidden)
         }
+        if Self.roundLog { logRound(state, kept: committedDraftCount, outcome: "final") }
         state.coldPromptReplayEligible = false
         state.clearRound()
         state.logicalInputBase = logicalInputBase
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` (diagnostic, DEBUG builds only): one
+    /// stderr line per finalized or discarded round with its carry token, its
+    /// drafts and how many drafts it kept, so drafting can be compared token by
+    /// token with another runtime on the same text. Reads only arrays the
+    /// round already evaluated. The lines carry generated token ids, so a
+    /// release build refuses the variable (one stderr line) and never logs.
+    /// Read once.
+    static let roundLog: Bool = {
+        let requested =
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_ROUND_LOG"] == "1"
+        #if DEBUG
+        return requested
+        #else
+        if requested {
+            FileHandle.standardError.write(
+                Data(
+                    ("[qwen4-mtp-round] DARKBLOOM_QWEN4_MTP_ROUND_LOG refused: "
+                        + "DEBUG-only diagnostic (it logs generated token ids)\n").utf8))
+        }
+        return false
+        #endif
+    }()
+
+    private func logRound(_ state: RequestState, kept: Int, outcome: String) {
+        let ids = state.roundLogTokens.map {
+            $0.asArray(Int32.self).map(String.init).joined(separator: ",")
+        }
+        guard let carry = ids.first else { return }
+        let line =
+            "[qwen4-mtp-round] \(outcome) carry=\(carry) drafts=[\(ids.dropFirst().joined(separator: ","))]"
+            + " kept=\(kept) copied=\(!state.roundCopy.isEmpty)\n"
+        FileHandle.standardError.write(line.data(using: .utf8)!)
     }
 
     public func discardRound(requestState: any CBv2MTPRequestState) {
         guard let state = requestState as? RequestState,
             !state.isReleased, state.roundInFlight
         else { return }
+        if Self.roundLog { logRound(state, kept: 0, outcome: "discard") }
 
         trim(state: state, to: state.roundBaseOffset)
         state.backlogHidden =
@@ -1341,4 +2005,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         state.clearAll()
     }
+}
+
+/// Cohort draft steps built as shared launches (`draftRowsStep`). Witness only.
+public enum Qwen4ExpMTPCohortDraftInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var calls = 0
+    nonisolated(unsafe) private static var rowCount = 0
+    static func record(rows: Int) {
+        lock.withLock {
+            calls += 1
+            rowCount += rows
+        }
+    }
+    public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
 }

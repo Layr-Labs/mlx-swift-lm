@@ -153,7 +153,7 @@ struct Qwen4ExpLightningMTPTests {
                 == .automatic)
     }
 
-    @Test("Qwen4 chain supports five but production defaults to four")
+    @Test("Qwen4 chain supports five; production defaults to four, three for qwen4_moe")
     func fiveDraftChainPolicy() throws {
         let key = "DARKBLOOM_QWEN_MTP_MAX_DRAFT"
         #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 5)
@@ -173,6 +173,32 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
                 forceDoubleForward: true, maxDraftOverride: 5) == 1)
+        // qwen4_moe stops the full-acceptance optimism below the third draft;
+        // DARKBLOOM_QWEN4_MTP_D3_BUMP=1 restores it; Flash-Next keeps it.
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_moe_text", thirdDraftBump: nil) == 2)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_moe_text", thirdDraftBump: true) == nil)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedOptimismLimit(
+                modelType: "qwen4_exp_text", thirdDraftBump: nil) == nil)
+        // qwen4_moe targets default to the reference runtime's depth 3; the
+        // override still wins, Flash-Next keeps four.
+        #expect(Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens == 3)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: nil, modelType: "qwen4_moe_text")
+                == 3)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: 4, modelType: "qwen4_moe_text")
+                == 4)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedMaximumDraftTokens(
+                forceDoubleForward: false, maxDraftOverride: nil, modelType: "qwen4_exp_text")
+                == 4)
         #expect(
             Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
                 environment: [key: " 5 "]) == 5)
@@ -211,7 +237,7 @@ struct Qwen4ExpLightningMTPTests {
         defer { assistant.releaseRequestState(state) }
         var token = MLXArray([Int32(7)]).reshaped([1, 1])
         var hidden = MLXArray.ones([1, 1, args.hcCount * args.hiddenSize])
-        for _ in 0..<5 {
+        for _ in 0 ..< 5 {
             let output = assistant.draftStep(
                 tokens: token, hidden: hidden, shortlist: nil,
                 requestState: state)
@@ -224,7 +250,7 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             assistant.evaluationTargets(for: state).count
                 >= qwenState.caches.flatMap { $0.innerState() }.count
-                    + qwenState.qwen4Sidecars.count)
+                + qwenState.qwen4Sidecars.count)
         #expect(
             state.materializedBytes
                 >= qwenState.qwen4Sidecars.reduce(0) { $0 + $1.nbytes })
@@ -402,7 +428,8 @@ struct Qwen4ExpLightningMTPTests {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         // Custom encode(to:) omits mtp_num_hidden_layers and indexer fields.
-        var text = try JSONSerialization.jsonObject(with: JSONEncoder().encode(args)) as! [String: Any]
+        var text =
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(args)) as! [String: Any]
         text["mtp_num_hidden_layers"] = args.mtpNumHiddenLayers
         text["indexer_n_heads"] = args.indexerNHeads
         text["indexer_kv_heads"] = args.indexerKVHeads

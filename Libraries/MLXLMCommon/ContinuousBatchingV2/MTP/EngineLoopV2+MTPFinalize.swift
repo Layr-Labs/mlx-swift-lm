@@ -656,9 +656,13 @@ extension EngineLoopV2 {
             }
             for sequence in metadata.storageRows { sequence.commitSpeculativeWrite() }
             let committedDraftCount = min(accepted, max(0, confirmed - 1))
+            // A round whose drafts were copied from the context does not train
+            // the depth policy's acceptance estimates.
+            var copiedRound = false
             if confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
             {
+                copiedRound = stateful.roundUsesCopiedDrafts(state)
                 // Target KV/recurrent truth is committed first. The assistant
                 // receives only accepted draft inputs and their trusted target
                 // hidden rows; every speculative head suffix is discarded.
@@ -691,6 +695,9 @@ extension EngineLoopV2 {
                     confirmedInputTokens: 1 + committedDraftCount,
                     committedDraftTokens: committedDraftsArray,
                     committedTargetHidden: committedHidden)
+                stateful.observeCommittedHostTokens(
+                    rec.tokens.suffix(kept.count), startingAt: rec.tokens.count - kept.count,
+                    requestState: state)
             }
             if rejected > 0 {
                 scheduler.discardPendingSamples(id: id, count: rejected)
@@ -803,13 +810,15 @@ extension EngineLoopV2 {
                 acceptanceTruncated =
                     !rejectionObserved && confirmed <= accepted && confirmed < effectiveDraftedDepth
             }
-            mtp.observeRequestAcceptance(
-                id: id,
-                draftedDepth: effectiveDraftedDepth,
-                acceptedDepth: observedAccepted,
-                committedTokens: confirmed,
-                rejectionObserved: rejectionObserved,
-                endedByTruncation: acceptanceTruncated)
+            if !copiedRound {
+                mtp.observeRequestAcceptance(
+                    id: id,
+                    draftedDepth: effectiveDraftedDepth,
+                    acceptedDepth: observedAccepted,
+                    committedTokens: confirmed,
+                    rejectionObserved: rejectionObserved,
+                    endedByTruncation: acceptanceTruncated)
+            }
             mtp.updateTreeCooldown(
                 for: id, wasTree: verifyTree != nil,
                 chainDepth: verifyTree?.chainDepth ?? k,

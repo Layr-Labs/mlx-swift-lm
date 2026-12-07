@@ -358,6 +358,13 @@ extension EngineLoopV2 {
             isExploration = false
             clamp?(newDepth, reason)
         }
+        if depth > 0, rows.count > 1,
+            mtp.holdsCohortAtDepthZero(
+                decodeRowBucket: decision.decodeRowBucket, rows: eligibleRows.map(\.id),
+                advances: clamp != nil)
+        {
+            lower(to: 0, reason: "cohort_breakeven")
+        }
         if depth > 0, mtpPromptLimitHoldsPlan(eligibleRows, driver: mtp) {
             lower(to: 0, reason: "prompt_limit")
         }
@@ -373,7 +380,8 @@ extension EngineLoopV2 {
                     fixedTokenRows: rows.count - eligibleRows.count,
                     offeredDepth: offered,
                     verificationLimit: verificationLimit,
-                    decodeRowBucket: decision.decodeRowBucket)
+                    decodeRowBucket: decision.decodeRowBucket,
+                    advancesProbe: clamp != nil)
             } else {
                 marginalDepth =
                     eligibleRows.map { rec in

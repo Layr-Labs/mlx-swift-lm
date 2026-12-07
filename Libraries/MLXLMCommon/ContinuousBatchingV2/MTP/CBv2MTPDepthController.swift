@@ -690,7 +690,8 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
         draftedDepth: Int,
         acceptedDepth: Int,
         rejectionObserved: Bool,
-        endedByTruncation: Bool = false
+        endedByTruncation: Bool = false,
+        optimismLimit: Int? = nil
     ) {
         let drafted = min(max(draftedDepth, 0), Self.maximumDepth)
         let accepted = min(max(acceptedDepth, 0), drafted)
@@ -725,6 +726,7 @@ struct CBv2MTPRequestAcceptanceState: Equatable {
             probabilities[accepted] += Self.alpha * (0.0 - probabilities[accepted])
         } else if !rejectionObserved, !endedByTruncation,
             drafted > 0, accepted == drafted, drafted < Self.maximumDepth,
+            drafted < (optimismLimit ?? Self.maximumDepth),
             probabilities[drafted] < 0.95
         {
             // A fully accepted round is bounded evidence that the hot chain
@@ -795,8 +797,12 @@ struct CBv2MTPRawCostEstimator {
         var samples = 0
         var ewmaNanos = 0.0
 
-        mutating func observe(_ sample: Double) {
+        mutating func observe(_ sample: Double, snapsDown: Bool = false) {
             if samples == 0 {
+                ewmaNanos = sample
+            } else if snapsDown, sample < CBv2MTPRawCostEstimator.snapDownFraction * ewmaNanos {
+                // Wall time only inflates (cold kernels, stalls); a sample
+                // under half the estimate means the estimate itself is stale.
                 ewmaNanos = sample
             } else {
                 let limit = CBv2MTPRawCostEstimator.clampFraction * ewmaNanos
@@ -807,14 +813,77 @@ struct CBv2MTPRawCostEstimator {
         }
     }
 
+    /// Below this fraction of a refreshing estimate a sample replaces it.
+    static let snapDownFraction = 0.5
+    /// Isolated samples after which a refreshing estimator asks the policy to
+    /// re-measure the measured positive depth it has gone longest without.
+    static let staleProbeInterval = 64
+
     private var costs: [Int: Cost] = [:]
-    private var positiveDepthWarmups: Set<Int> = []
+    private var warmedDepths: Set<Int> = []
+    /// Isolated samples observed since each depth's own last sample.
+    private var ages: [Int: Int] = [:]
+    /// `CBv2MTPDrafter.refreshesColdCostEstimates`: the first isolated
+    /// depth-zero sample is a warm-up too, a sample under half an estimate
+    /// replaces it, and `staleProbeDepth` names depths due for re-measurement.
+    let refreshesColdEstimates: Bool
+
+    init(refreshesColdEstimates: Bool = false) {
+        self.refreshesColdEstimates = refreshesColdEstimates
+    }
+
+    /// Commit-to-commit interval of chained target-only decode for this
+    /// bucket's cohort (`observeChainedBaseline`), the plain step a round
+    /// actually displaces when depth-zero plans chain.
+    private var chainedBaseline = Cost()
+    static let chainedBaselineMinimumSamples = 3
+
+    /// Record one steady chained depth-zero commit interval. Once it has
+    /// `chainedBaselineMinimumSamples` samples it replaces the isolated
+    /// depth-zero probe as the plain-step cost of `headStepCostRatio` and
+    /// `costRatios` (round costs stay isolated round intervals).
+    mutating func observeChainedBaseline(nanos: Double) {
+        guard nanos.isFinite, nanos > 0 else { return }
+        chainedBaseline.observe(nanos)
+    }
+
+    var chainedBaselineSamples: Int { chainedBaseline.samples }
+
+    /// A cohort round at depth one commits `1 + gain` tokens per row on
+    /// average where `gain` is the rows' first-draft acceptance (at most 1).
+    /// Once a measured depth-one round costs at least `1 + gain` established
+    /// chained plain steps, drafting at depth one does not pay for this
+    /// bucket. `gain` 1 is the full-acceptance bound. False until both
+    /// estimates exist.
+    func cohortDraftingCannotPay(gain: Double = 1) -> Bool {
+        guard chainedBaseline.samples >= Self.chainedBaselineMinimumSamples,
+            chainedBaseline.ewmaNanos.isFinite, chainedBaseline.ewmaNanos > 0,
+            let round = costs[1], round.samples >= 1, round.ewmaNanos.isFinite,
+            gain.isFinite
+        else { return false }
+        return round.ewmaNanos >= (1 + min(max(gain, 0), 1)) * chainedBaseline.ewmaNanos
+    }
+
+    var cohortDraftingCannotPay: Bool { cohortDraftingCannotPay(gain: 1) }
+
+    /// The plain step's cost: the chained interval once it is established,
+    /// else the isolated depth-zero probe.
+    private var baseline: Cost? {
+        chainedBaseline.samples >= Self.chainedBaselineMinimumSamples
+            ? chainedBaseline : costs[0]
+    }
 
     /// Returns whether the raw sample entered the steady-state estimate.
     /// The first isolated sample at each positive depth is a compile/JIT
     /// warm-up: remember that it occurred, but never anchor the clamped EWMA
     /// to it. Depth zero uses its first sample because the target is already
-    /// compiled before the nonchained baseline probe.
+    /// compiled before the nonchained baseline probe — unless
+    /// `refreshesColdEstimates`: then the first depth-zero sample is a warm-up
+    /// as well. On a fresh engine the first isolated plain step is the
+    /// engine's first decode (first kernel use); clamped innovations then keep
+    /// that cold plain-step cost for the engine's life and every round looks
+    /// cheap. A later cold sample at a positive depth (a window width's first
+    /// kernel compiles) is likewise only corrected by re-measuring it.
     @discardableResult
     mutating func observe(
         depth: Int,
@@ -825,19 +894,39 @@ struct CBv2MTPRawCostEstimator {
             !chained, rawWallTimeNanos.isFinite, rawWallTimeNanos > 0
         else { return false }
 
-        if depth > 0, positiveDepthWarmups.insert(depth).inserted {
+        if refreshesColdEstimates {
+            for key in ages.keys { ages[key, default: 0] += 1 }
+            ages[depth] = 0
+        }
+        if depth > 0 || refreshesColdEstimates, warmedDepths.insert(depth).inserted {
             return false
         }
         var cost = costs[depth] ?? Cost()
-        cost.observe(rawWallTimeNanos)
+        cost.observe(rawWallTimeNanos, snapsDown: refreshesColdEstimates)
         costs[depth] = cost
         return true
+    }
+
+    /// For a refreshing estimator: the measured depth in 1...cap that has gone
+    /// longest without a sample, once that is at least `interval` isolated
+    /// samples; nil otherwise. A policy parked below that depth probes it once,
+    /// so a cold or outdated estimate cannot hold the depth choice forever.
+    func staleProbeDepth(upTo cap: Int, interval: Int = staleProbeInterval) -> Int? {
+        guard refreshesColdEstimates, cap > 0 else { return nil }
+        var stalest: (depth: Int, age: Int)?
+        for depth in 1 ... min(cap, Self.maximumDepth) where costs[depth] != nil {
+            let age = ages[depth] ?? 0
+            if age >= interval, age > (stalest?.age ?? -1) {
+                stalest = (depth, age)
+            }
+        }
+        return stalest?.depth
     }
 
     /// Sample-count-weighted h_k = max(0, (Ck/C0 - 1)/k). Until both C0 and
     /// at least one positive-depth Ck exist, use the measured bootstrap.
     var headStepCostRatio: Double {
-        guard let baseline = costs[0], baseline.ewmaNanos.isFinite,
+        guard let baseline, baseline.ewmaNanos.isFinite,
             baseline.ewmaNanos > 0
         else { return Self.bootstrapHeadStepCostRatio }
 
@@ -891,7 +980,7 @@ struct CBv2MTPRawCostEstimator {
     func costRatios(upTo cap: Int) -> [Double] {
         let cap = max(0, min(cap, Self.maximumDepth))
         let linear = { (h: Double) in (0 ... cap).map { 1.0 + Double($0) * h } }
-        guard let baseline = costs[0], baseline.ewmaNanos.isFinite, baseline.ewmaNanos > 0
+        guard let baseline, baseline.ewmaNanos.isFinite, baseline.ewmaNanos > 0
         else { return linear(Self.bootstrapHeadStepCostRatio) }
         var measured: [(depth: Int, nanos: Double)] = []
         var plain = baseline.ewmaNanos

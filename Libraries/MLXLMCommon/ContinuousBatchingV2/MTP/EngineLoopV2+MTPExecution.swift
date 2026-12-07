@@ -214,6 +214,9 @@ extension EngineLoopV2 {
                     tokens: tokens, hidden: hidden),
                 startingAt: row.start,
                 detachedState: state)
+            observationDrafter?.observeCommittedHostTokens(
+                row.rec.tokens[row.start ..< row.start + row.count], startingAt: row.start,
+                requestState: state)
             retainObservationFence()
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))
@@ -797,13 +800,15 @@ extension EngineLoopV2 {
                         ? mtp.takeAssistantState(for: row.rec.id) : nil,
                     freeSpan: mtpFreeSpan(row.rec)))
             if let assistantState = rowMetadata.last?.assistantState,
-                mtp.drafter is any CBv2MTPRequestStatefulDrafter
+                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
             {
                 retainNativeWork([], owners: [assistantState])
                 try mtp.configureAssistantState(
                     assistantState, id: row.rec.id,
                     maximumSequenceLength: row.rec.request.promptTokens.count
                         + max(row.rec.request.maxTokens, 1))
+                stateful.observeCommittedHostTokens(
+                    [carry.token][...], startingAt: carry.kvOffset, requestState: assistantState)
             }
             seedTokens.append(Int32(carry.token))
             carryHiddens.append(carry.hidden)
