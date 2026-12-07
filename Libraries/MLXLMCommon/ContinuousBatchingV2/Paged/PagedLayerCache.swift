@@ -882,9 +882,12 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         views.reserveCapacity(pagedRows.count)
         let length = keys.dim(2)
         if length == 1 {
-            // A decode write bypasses the prompt mirror: the row has left its
-            // prompt, so the mirror goes (it would miss this row).
-            dropPrefillMirrors()
+            // A decode write bypasses the prompt mirror: its rows have left
+            // their prompts, so their mirrors go (they would miss these rows).
+            // Another row's charged mirror kept across decode calls stays
+            // (`dropPrefillMirrorsForDecodeCall`): this call writes none of
+            // that row's pages.
+            dropPrefillMirrorsForDecodeCall()
             for (rowIndex, row) in pagedRows.enumerated() {
                 row.write(
                     keys: keys[rowIndex ..< rowIndex + 1].squeezed(axis: 0),
@@ -922,8 +925,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         keys: MLXArray, values: MLXArray, tokenIndices: MLXArray
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(qwen4CanGatherSelectedKV(keys: keys, values: values))
-        // Decode or a verify window, written past the prompt mirror: drop it.
-        dropPrefillMirrors()
+        // Decode or a verify window, written past the prompt mirror: drop its
+        // row's mirror. Another row's charged mirror kept across decode calls
+        // stays (`dropPrefillMirrorsForDecodeCall`).
+        dropPrefillMirrorsForDecodeCall()
         let row = pagedRows[0]
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: keys.dim(2))

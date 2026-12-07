@@ -1273,6 +1273,86 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         assertBits(dropped.views, keys, values, "dropped")
     }
 
+    /// A one-token write (`updateKVAndAdvanceOffsets`, the path the compact
+    /// selected-KV write shares) drops its own rows' mirrors only: main's
+    /// prompt-mirror fix (5c306030) next to the per-row keep. The prefilling
+    /// row's charged mirror stays across the other row's one-token writes (one
+    /// reservation, no reseeding gather); with the keep off
+    /// (`DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP=0`) every such write drops it, as
+    /// 5c306030's drop of every mirror did, and each later chunk reseeds. The
+    /// chunks read their bits either way.
+    func testAOneTokenWriteKeepsAnotherRowsChargedMirror() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let model = model()
+        let chunks = (0 ..< 3).map { randomKV(20, 311 + 2 * UInt64($0)) }
+        let decoded = randomKV(20, 331)
+        let steps = (0 ..< 2).map { randomKV(1, 341 + 2 * UInt64($0)) }
+        func run(keep: Bool) throws -> (
+            views: [(keys: MLXArray, values: MLXArray)], gathers: Int, taken: Int, outstanding: Int,
+            mirrorBytesAfterSteps: [Int]
+        ) {
+            let ledger = ReservationLedger()
+            return try PagedLayerCache.$qwen4MirrorKeepOverride.withValue(keep) {
+                try PagedLayerCache.$qwen4MirrorReservationOverride.withValue({
+                    try ledger.reserve($0)
+                }) {
+                    let (backend, rows, caches) = try chargedCaches(model, prompts: [60, 20])
+                    defer {
+                        Stream.gpu.synchronize()
+                        for cache in caches { cache.setRows([]) }
+                        backend.release(rows[0])
+                        backend.release(rows[1])
+                    }
+                    let cache = caches[0]
+                    // The decoding row's own prompt (a charged mirror of its own).
+                    try bind(caches, rows[1])
+                    Qwen4ExpPrefillMirror.arm(
+                        cache, keys: decoded.0, charged: true, environment: [:])
+                    _ = cache.updateKVAndAdvanceOffsets(keys: decoded.0, values: decoded.1)
+                    var views: [(keys: MLXArray, values: MLXArray)] = []
+                    var mirrorBytesAfterSteps: [Int] = []
+                    for (index, chunk) in chunks.enumerated() {
+                        try bind(caches, rows[0])
+                        Qwen4ExpPrefillMirror.arm(
+                            cache, keys: chunk.0, charged: true, environment: [:])
+                        views = cache.updateKVAndAdvanceOffsets(keys: chunk.0, values: chunk.1)
+                        eval(views[0].keys, views[0].values)
+                        guard index < steps.count else { continue }
+                        // The other row's one-token write.
+                        try bind(caches, rows[1])
+                        let written = cache.updateKVAndAdvanceOffsets(
+                            keys: steps[index].0, values: steps[index].1)
+                        eval(written[0].keys, written[0].values)
+                        mirrorBytesAfterSteps.append(cache.prefillMirrorBytes)
+                    }
+                    return (
+                        views, cache.prefillHistoryGathers, ledger.taken, ledger.outstanding,
+                        mirrorBytesAfterSteps
+                    )
+                }
+            }
+        }
+        let kept = try run(keep: true)
+        let dropped = try run(keep: false)
+        let promptBytes = PagedLayerCache.qwen4MirrorBytes(
+            heads: 1, tokens: 60, dim: 64, dtype: .bfloat16)
+        XCTAssertEqual(kept.gathers, 0, "kept: no reseeding gather")
+        XCTAssertEqual(kept.taken, 2, "one reservation a row")
+        XCTAssertEqual(kept.outstanding, promptBytes, "only the prefilling row's mirror remains")
+        // After each one-token write: only the prefilling row's 60-token
+        // mirror (kept), or nothing (dropped); the writing row's went at its
+        // first write.
+        XCTAssertEqual(kept.mirrorBytesAfterSteps, [2 * 60 * 64 * 2, 2 * 60 * 64 * 2])
+        XCTAssertEqual(dropped.mirrorBytesAfterSteps, [0, 0])
+        XCTAssertEqual(dropped.gathers, 2, "dropped: chunks 2 and 3 reseed")
+        XCTAssertEqual(dropped.taken, 1 + 3, "dropped: a new mirror for every chunk")
+        let keys = concatenated(chunks.map(\.0), axis: 2)
+        let values = concatenated(chunks.map(\.1), axis: 2)
+        assertBits(kept.views, keys, values, "kept")
+        assertBits(dropped.views, keys, values, "dropped")
+    }
+
     /// A prompt aborted mid-prefill while another row decodes densely: its
     /// mirror, kept across that row's decode step, returns its reservation
     /// when the row is released, with the decoding row still bound.

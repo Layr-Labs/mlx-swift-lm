@@ -1309,6 +1309,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// with their own states (the `_rows` kernel). Then a chained recurrent
     /// call with the scope on equals it with the scope off.
     func testQwen4GDNVecStateKeepsTheWindowStepBits() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
         let gdn = try qwen4A3BHeadGDN(seed: 113)
         XCTAssertEqual(Qwen4ExpGDNVecState.environmentKey, "DARKBLOOM_QWEN4_GDN_VEC_STATE")
         XCTAssertTrue(Qwen4ExpGDNVecState.applies(modelType: "qwen4_moe", environment: [:]))
