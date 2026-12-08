@@ -32,7 +32,7 @@ public struct MiMoV2ToolCallParser: ToolCallParser, Sendable {
         let frame = Self.trimFramingWhitespace(content)
         guard let startTag, let endTag, frame.unicodeScalars.starts(with: startTag.unicodeScalars),
             let end = Qwen35ToolFrameScanner.endRange(
-                in: frame, startTag: startTag, endTag: endTag),
+                in: frame, startTag: startTag, endTag: endTag, valueClose: false),
             end.upperBound == frame.endIndex
         else { return nil }
         var body = frame[
@@ -82,7 +82,7 @@ public struct MiMoV2ToolCallParser: ToolCallParser, Sendable {
         while !remaining.isEmpty {
             guard remaining.unicodeScalars.starts(with: startTag.unicodeScalars),
                 let end = Qwen35ToolFrameScanner.endRange(
-                    in: remaining, startTag: startTag, endTag: endTag),
+                    in: remaining, startTag: startTag, endTag: endTag, valueClose: false),
                 let call = parse(content: String(remaining[..<end.upperBound]), tools: tools)
             else { return [] }
             result.append(call)

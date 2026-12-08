@@ -410,8 +410,14 @@ def:
         `VideoReaderRetry.nextSample`'s test hook; `AudioReaderRetryTests` and the MiMo audio tests end
         audio readers the same way (`ReaderPassFaults.swift`). `CorruptClipDecoderCodesTests` decodes
         H.264 and HEVC clips with corrupt NAL units and checks that none gives a transient code.
+        `ReasoningEventEmitter` and `StopStringFilter` find their delimiters and stop strings literally
+        and hold partial ones by Unicode scalar, so a prepend or combining mark next to one no longer
+        hides it (`DARKBLOOM_TOOL_PARSER_FIXES`; `ReasoningEventEmitterUnicodeEdgeTests`,
+        `StopStringFilterUnicodeEdgeTests`).
       globs:
         - "Libraries/MLXLMCommon/*.swift"
+        - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
+        - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
         - "Tests/MLXLMTests/CorruptClipDecoderCodesTests.swift"
         - "Tests/MLXLMTests/AudioReaderRetryTests.swift"
@@ -496,8 +502,19 @@ def:
         `DARKBLOOM_GEMMA_SCHEMA_COERCION=1` additionally types quoted numeric arguments at frame close;
         the Gemma streamer withholds those values until the complete parse. Default-off keeps existing
         string exposure. `GemmaQuotedNumberConformanceTests` runs with the flag off and on.
+        Qwen XML and JSON calls keep their top-level arguments in the order the model wrote them
+        (`ToolCall.Function(name:argumentPairs:)`; `DARKBLOOM_TOOL_ARGUMENT_ORDER=0` restores key-sorted
+        dictionaries). `DARKBLOOM_TOOL_PARSER_FIXES` gates the parser fixes (a repeated parameter keeps
+        its first value, text before a frame left open is kept, markers and stop strings are found by
+        Unicode scalar, a call whose end tag the token limit cut is returned) and the rescan after a held
+        start-tag prefix turns out to be text. `TokenLoopHandlerTests` compares a JSON call's name and
+        arguments.
       globs:
         - "changelog.d/glm5-tool-grammar-only.md"
+        - "changelog.d/held-start-tag-rescan.md"
+        - "changelog.d/tool-argument-order.md"
+        - "changelog.d/tool-parser-fixes.md"
+        - "Tests/MLXLMTests/TokenLoopHandlerTests.swift"
         - "changelog.d/qwen35-stream-schema-reading.md"
         - "changelog.d/scalar-exact-tool-arguments.md"
         - "Libraries/MLXFoundationModels/MLXLanguageModel.swift"
@@ -514,6 +531,7 @@ def:
         - "Tests/MLXLMTests/TextToolCallRecovery*.swift"
         - "Tests/MLXLMTests/ToolArgumentNormalizationTests.swift"
         - "Tests/MLXLMTests/ToolCall*.swift"
+        - "Tests/MLXLMTests/UnicodeEdgeFuzz.swift"
         - "Tests/MLXLMTests/ToolSchemaValidatorTests.swift"
         - "Tests/MLXLMTests/ToolNullableSchemaTests.swift"
         - "Tests/MLXLMTests/XMLFunctionParserStrictnessTests.swift"
@@ -891,6 +909,7 @@ def:
             - "changelog.d/qwen4-video-caps.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
+            - "Tests/MLXLMTests/KernelKeyScan.swift"
             - "Tests/MLXLMTests/HybridMedia*.swift"
             - "docs/qwen4/**"
             - "docs/qwen4-kill-switches.md"

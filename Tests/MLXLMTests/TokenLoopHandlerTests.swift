@@ -171,7 +171,10 @@ final class TokenLoopHandlerTests: XCTestCase {
         await task.value
 
         XCTAssertEqual(response, "startend")
-        XCTAssertEqual(calls, [.init(name: "weather", arguments: ["city": .string("Paris")])])
+        // Name and arguments: JSON calls may also keep their member order
+        // (`DARKBLOOM_TOOL_PARSER_FIXES`), which `==` on `Function` tells apart.
+        XCTAssertEqual(calls.map(\.name), ["weather"])
+        XCTAssertEqual(calls.map(\.arguments), [["city": .string("Paris")]])
         XCTAssertEqual(observedTokens, tokens)
         XCTAssertEqual(completion?.generationTokenCount, tokens.count)
         XCTAssertEqual(completion?.rejectedToolCallCount, 0)

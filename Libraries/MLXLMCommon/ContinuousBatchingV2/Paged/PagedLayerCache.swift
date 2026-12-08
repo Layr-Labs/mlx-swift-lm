@@ -206,6 +206,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     private(set) var batchedQueryBlockCallsForTesting = 0
     /// Selection evidence for tests: `writePromptKVWithoutAttention` calls.
     private(set) var kvOnlyPromptWritesForTesting = 0
+    /// Shared multirow gathers this layer took at a stepped capacity
+    /// (`PagedGatherCapacity`).
+    private(set) var sharedGatherCapacityForTesting = 0
 
     /// Item 23 (paged prefill reads its history once). A prompt chunk used to
     /// gather the row's WHOLE history out of the pages per attention layer
@@ -231,6 +234,37 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// so only an owner that budgets for it turns it on. The cluster's
     /// one-request stage host does; the single-Mac engine does not.
     public var prefillMirrorAllowed = false
+    /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): a prompt chunk the mirror does not
+    /// serve writes its rows first and gathers the row's whole range once,
+    /// instead of gathering the history and concatenating the chunk (two
+    /// arrays of the range). The pages hold the chunk at the pool dtype, which
+    /// is the chunk's own dtype here, so the rows attended are the same.
+    public var qwen4BoundedPrefillGather = false
+    /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): that one gathered range's K and V
+    /// are views of the combined gather (`PagedSequenceKV.gatherRange(views:)`)
+    /// instead of two copies taken while the combined destination is live,
+    /// which held two ranges' bytes during the layer. Same values.
+    public var qwen4PrefillGatherViews = false
+    /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): the mirror is allocated once for
+    /// the row's prompt (`PagedSequenceKV.admittedPromptLength`) and its bytes
+    /// reserved through admission (`AdmissionV2.reserveTransient`); a refused
+    /// reservation serves the chunk without a mirror. The mirror stays while
+    /// its row lives, bound or not (a decode step of another row rebinding the
+    /// bank no longer drops it), until the row's first decode or verification
+    /// window releases it, the row is released, or the cache goes.
+    public var qwen4ChargedMirror = false
+    /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): a charged mirror needs the pool's
+    /// admission (`PagedKVPool.memoryAdmission`). On a pool with none bound the
+    /// reservation is refused, so the chunk takes the bounded gather (the same
+    /// rows), where before it made the mirror with no reservation and, charged,
+    /// past the arming rule. Default false: the mirror as before.
+    public var qwen4MirrorRequiresAdmission = false
+    /// Tests only: the reservation in place of the pool's admission.
+    @TaskLocal static var qwen4MirrorReservationOverride:
+        (@Sendable (Int) throws -> CBv2CheckpointReservation?)?
+    /// Test/telemetry hooks: charged mirrors made and reservations refused.
+    public private(set) var prefillMirrorReservations = 0
+    public private(set) var prefillMirrorRefusals = 0
     package static let prefillMirrorEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_PAGED_PREFILL_MIRROR"] != "0"
     package final class PrefillMirror {
@@ -238,12 +272,21 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         let start: Int
         var keys: MLXArray
         var values: MLXArray
+        /// Qwen4's charged mirror: the admission reservation of its bytes,
+        /// released when this mirror goes (`CBv2CheckpointReservation`
+        /// releases on deinit), and its row while that row lives.
+        var reservation: CBv2CheckpointReservation?
+        var charged = false
+        weak var row: PagedSequenceKV?
         /// Tokens held, starting at absolute position `start`.
         var count: Int
         /// The row's `mutationGeneration` after the mirror's last write. Any
         /// other write or rollback of the row since then advances the row's
         /// generation, and the mirror is rebuilt rather than reused.
         var generation: UInt64 = 0
+        /// A charged mirror another row's decode or verification call keeps
+        /// (`dropPrefillMirrorsForDecodeCall`, `qwen4MirrorKeepEnabled`).
+        var keptAcrossOtherDecodes = false
         init(serial: UInt64, start: Int, keys: MLXArray, values: MLXArray, count: Int) {
             self.serial = serial
             self.start = start
@@ -253,6 +296,33 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         }
     }
     private var prefillMirrors: [UInt64: PrefillMirror] = [:]
+    /// Mirror capacity grows with the prompt (twice the rows held, at least
+    /// `mirrorMinimumTokens`, in steps of `mirrorGranuleTokens`, at most the
+    /// row's maximum length) instead of starting at the row's maximum length:
+    /// a request's `max_tokens` would otherwise zero-fill (and fault in) K/V
+    /// for its whole output before its prompt's second chunk, in every
+    /// mirrored layer. A grown mirror copies the rows it holds.
+    /// Kill (the row's maximum length at once):
+    /// DARKBLOOM_QWEN4_PREFILL_MIRROR_GROW=0.
+    package static let mirrorGrowthEnabled: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_PREFILL_MIRROR_GROW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    package static let mirrorMinimumTokens = 16384
+    package static let mirrorGranuleTokens = 4096
+    /// Tests only: (minimum, granule) in place of the two constants.
+    @TaskLocal package static var mirrorGrowthOverride: (Int, Int)?
+
+    static func mirrorCapacity(
+        needed: Int, maximum: Int, growth: Bool = PagedLayerCache.mirrorGrowthEnabled
+    ) -> Int {
+        guard growth else { return maximum }
+        let (minimum, granule) = mirrorGrowthOverride ?? (mirrorMinimumTokens, mirrorGranuleTokens)
+        let wanted = max(2 * needed, minimum)
+        let rounded = (wanted + granule - 1) / granule * granule
+        return min(maximum, max(needed, rounded))
+    }
     /// Test/telemetry hooks: history gathers issued by prompt chunks, and
     /// chunks served from a mirror.
     public private(set) var prefillHistoryGathers = 0
@@ -263,6 +333,76 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         prefillMirrors.values.reduce(0) { $0 + $1.keys.nbytes + $1.values.nbytes }
     }
     package func dropPrefillMirrors() { if !prefillMirrors.isEmpty { prefillMirrors = [:] } }
+    /// `PagedKVBackend.release`: a released row's charged mirror.
+    package func dropPrefillMirror(serial: UInt64) { prefillMirrors[serial] = nil }
+
+    /// The bytes a charged mirror reserves: K and V for `tokens` rows, each
+    /// at the allocator's upper bound. nil on overflow.
+    static func qwen4MirrorBytes(heads: Int, tokens: Int, dim: Int, dtype: DType) -> Int? {
+        let (a, o1) = heads.multipliedReportingOverflow(by: tokens)
+        let (b, o2) = a.multipliedReportingOverflow(by: dim)
+        let (logical, o3) = b.multipliedReportingOverflow(by: dtype.size)
+        guard !o1, !o2, !o3 else { return nil }
+        let physical =
+            Memory.allocationFootprintPolicy()?.upperBound(byteCount: logical) ?? logical
+        let (total, o4) = physical.multipliedReportingOverflow(by: 2)
+        return o4 ? nil : total
+    }
+
+    /// Where a charged mirror's prompt ends: the row's admitted prompt; its
+    /// maximum length where that is unknown (nil, or 0 for a row admitted
+    /// before its prompt was known).
+    static func qwen4MirrorPromptEnd(_ row: PagedSequenceKV) -> Int {
+        guard let prompt = row.admittedPromptLength, prompt > 0 else { return row.maxLength }
+        return prompt
+    }
+
+    private func reserveQwen4Mirror(bytes: Int) throws -> CBv2CheckpointReservation? {
+        if let override = Self.qwen4MirrorReservationOverride { return try override(bytes) }
+        guard let admission = pool.memoryAdmission else {
+            if qwen4MirrorRequiresAdmission {
+                throw CBv2KVError.capacityExhausted(needed: bytes, available: 0)
+            }
+            return nil
+        }
+        return try admission.reserveTransient(bytes: bytes)
+    }
+    /// Qwen4 (`Qwen4ExpPrefillMirror.release`): drop only the mirrors of the
+    /// rows bound to this call, a decode or verification window whose rows
+    /// have left their prompts. A row still prefilling keeps its mirror.
+    package func dropPrefillMirrorsOfBoundRows() {
+        guard !prefillMirrors.isEmpty else { return }
+        for row in pagedRows { prefillMirrors[row.serial] = nil }
+    }
+
+    /// A decode or verification call through `updateAndAttend` ends its bound
+    /// rows' prompts and drops every mirror, as before, except a Qwen4 charged
+    /// mirror of a row that is not bound and not released: a row still
+    /// prefilling between another row's decode steps. Dropping it made that
+    /// row's next chunk rebuild the mirror (zero-filled at the prompt's size)
+    /// and seed it with one whole-history gather per QSA layer: in a mixed
+    /// step (a row decoding densely beside a long prompt) every chunk paid a
+    /// cost that grows with the prompt's context. Kept, the chunk finds it
+    /// current (its row's generation is unchanged: another row's call writes
+    /// none of its rows), so the same rows are attended. Only charged mirrors
+    /// (Qwen4 `qwen4_moe` by default) are kept; every other mirror drops as
+    /// before. Kill: DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP=0 (read once).
+    package static let qwen4MirrorKeepEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var qwen4MirrorKeepOverride: Bool?
+
+    private func dropPrefillMirrorsForDecodeCall() {
+        guard !prefillMirrors.isEmpty else { return }
+        let bound = Set(pagedRows.map(\.serial))
+        prefillMirrors = prefillMirrors.filter { serial, mirror in
+            !bound.contains(serial) && mirror.charged && mirror.keptAcrossOtherDecodes
+                && (mirror.row.map { !$0.isReleased } ?? false)
+        }
+    }
 
     /// Engine-queue-only observation of the ACTUAL retained source state.
     /// Scalars only: no array/view, evaluation, loan close or accounting change.
@@ -289,6 +429,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     public var qwen4IndexPositionIds: MLXArray?
     public var qwen4PooledIndexKeys: MLXArray?
     public var qwen4PooledIndexBlocks: Int = 0
+    /// Set only by Qwen4 call sites (`DARKBLOOM_QWEN4_ASYNC_INDEXER_RELEASE`):
+    /// `clearQwen4IndexerState` drops the released arrays on
+    /// `CBv2Qwen4IndexerRelease`'s queue. False: the protocol default's behaviour.
+    public var qwen4AsyncIndexerRelease = false
 
     public init(
         layerIndex: Int, kind: CBv2LayerKind, pool: PagedKVPool,
@@ -366,7 +510,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         pagedRows = nextRows
         if !prefillMirrors.isEmpty {
             let bound = Set(nextRows.map(\.serial))
-            prefillMirrors = prefillMirrors.filter { bound.contains($0.key) }
+            prefillMirrors = prefillMirrors.filter { serial, mirror in
+                bound.contains(serial)
+                    || (mirror.charged && mirror.row.map { !$0.isReleased } ?? false)
+            }
         }
         rebuildPositionOffsets()
         retainedPrefillKV = []
@@ -574,7 +721,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             output = result.output
         } else if l == 1 {
             retainedPrefillKV = []
-            dropPrefillMirrors()
+            dropPrefillMirrorsForDecodeCall()
             if usesGatheredNativeDecode {
                 output = decodeExactSDPA(
                     queries: queries, keys: keys, values: values,
@@ -601,7 +748,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             // the prompt-chunk branch: an MTP round's `[B, 1 + k]` call is
             // rectangular VERIFICATION, never a packed prompt chunk.
             retainedPrefillKV = []
-            dropPrefillMirrors()
+            dropPrefillMirrorsForDecodeCall()
             output = attendRectangularColumns(
                 queries: queries, keys: keys, values: values,
                 rows: pagedRows, scale: scale, sinks: effectiveSinks)
@@ -735,9 +882,12 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         views.reserveCapacity(pagedRows.count)
         let length = keys.dim(2)
         if length == 1 {
-            // A decode write bypasses the prompt mirror: the row has left its
-            // prompt, so the mirror goes (it would miss this row).
-            dropPrefillMirrors()
+            // A decode write bypasses the prompt mirror: its rows have left
+            // their prompts, so their mirrors go (they would miss these rows).
+            // Another row's charged mirror kept across decode calls stays
+            // (`dropPrefillMirrorsForDecodeCall`): this call writes none of
+            // that row's pages.
+            dropPrefillMirrorsForDecodeCall()
             for (rowIndex, row) in pagedRows.enumerated() {
                 row.write(
                     keys: keys[rowIndex ..< rowIndex + 1].squeezed(axis: 0),
@@ -775,12 +925,56 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         keys: MLXArray, values: MLXArray, tokenIndices: MLXArray
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(qwen4CanGatherSelectedKV(keys: keys, values: values))
-        // Decode or a verify window, written past the prompt mirror: drop it.
-        dropPrefillMirrors()
+        // Decode or a verify window, written past the prompt mirror: drop its
+        // row's mirror. Another row's charged mirror kept across decode calls
+        // stays (`dropPrefillMirrorsForDecodeCall`).
+        dropPrefillMirrorsForDecodeCall()
         let row = pagedRows[0]
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: keys.dim(2))
         return row.gatherSelected(tokenIndices)
+    }
+
+    public func qwen4CanGatherSelectedBlocks(keys: MLXArray, values: MLXArray) -> Bool {
+        qwen4CanGatherSelectedKV(keys: keys, values: values)
+            && pagedRows[0].supportsQwen4SelectedBlockGather
+    }
+
+    public func qwen4UpdateAndGatherSelectedBlocks(
+        keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int
+    ) -> (keys: MLXArray, values: MLXArray) {
+        precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values))
+        let row = pagedRows[0]
+        row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        advancePositionOffsets(by: keys.dim(2))
+        return row.gatherSelectedBlocks(
+            selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2))
+    }
+
+    /// `qwen4CanGatherSelectedBlocks` for one decode token whose gather goes
+    /// into `batch` (`PagedSelectedBlockBatch`). Checked before any write.
+    public func qwen4CanGatherSelectedBlocks(
+        keys: MLXArray, values: MLXArray, into batch: PagedSelectedBlockBatch
+    ) -> Bool {
+        qwen4CanGatherSelectedBlocks(keys: keys, values: values) && keys.dim(2) == 1
+            && pagedRows[0].canGatherSelectedBlocks(into: batch)
+    }
+
+    /// `qwen4UpdateAndGatherSelectedBlocks` of one decode token (Qwen4 A3B
+    /// batched sparse rows): the same write and advance, then the same rows
+    /// gathered into the next slot of `batch` instead of arrays of its own.
+    /// Returns the slot.
+    public func qwen4UpdateAndGatherSelectedBlocks(
+        keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int,
+        into batch: PagedSelectedBlockBatch
+    ) -> Int {
+        precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values, into: batch))
+        let row = pagedRows[0]
+        row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        advancePositionOffsets(by: keys.dim(2))
+        return row.gatherSelectedBlocks(
+            selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2),
+            into: batch)
     }
 
     public func attendBorrowing(
@@ -1079,8 +1273,16 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             ranges.append((readSlots.count, range.length))
             readSlots.append(contentsOf: slots)
         }
-        let combined = PagedSegmentTransfers.gatherCombined(group: group, slots: readSlots)
+        // Qwen4 A3B multirow rows (`PagedGatherCapacity`): the gather at a
+        // capacity rounded up to a token step, so its allocation's size holds
+        // across steps; every caller reads only `ranges` (the first
+        // `readSlots.count` columns). nil elsewhere: today's exact size.
+        let capacity = PagedGatherCapacity.capacity(forTotal: readSlots.count)
+        if capacity != nil { sharedGatherCapacityForTesting += 1 }
+        let combined = PagedSegmentTransfers.gatherCombined(
+            group: group, slots: readSlots, capacity: capacity)
         // Views of the one gather (an integer subscript would copy it).
+        // `[1, kvHeads, columns, D]`, columns >= every range's end.
         let allKeys = combined[0 ..< 1].squeezed(axis: 0)
         let allValues = combined[1 ..< 2].squeezed(axis: 0)
         lastSharedGather = (allKeys, allValues, ranges)
@@ -1747,6 +1949,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 start: queryStart, queryStart: queryStart)
         }
         prefillHistoryGathers += 1
+        if qwen4BoundedPrefillGather, chunkK.dtype == row.groupKey.dtype,
+            chunkV.dtype == row.groupKey.dtype
+        {
+            row.write(keys: rowKeys, values: rowValues)
+            let (rangeKeys, rangeValues) = row.gatherRange(
+                start: start, count: queryStart + chunkLength - start,
+                views: qwen4PrefillGatherViews)
+            return PrefillKV(
+                keys: cast(rangeKeys, to: dtype), values: cast(rangeValues, to: dtype),
+                start: start, queryStart: queryStart)
+        }
         let (historyKeys, historyValues) = row.gatherRange(
             start: start, count: queryStart - start)
         row.write(keys: rowKeys, values: rowValues)
@@ -1786,8 +1999,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         }
         let n = chunkKeys.dim(2)
         let end = queryStart + n
-        let capacity = row.maxLength - start
-        guard end - start <= capacity else {
+        let maximum = row.maxLength - start
+        guard end - start <= maximum else {
             prefillMirrors[row.serial] = nil
             return nil
         }
@@ -1800,15 +2013,67 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             existing.start != start || existing.count != queryStart - start
                 || existing.generation != row.mutationGeneration
         {
+            // A charged mirror's reservation goes before a new one is taken.
+            if existing.charged { prefillMirrors[row.serial] = nil }
             mirror = nil
         }
+        if let existing = mirror, existing.charged, existing.keys.dim(2) < end - start {
+            // A charged mirror holds the admitted prompt; a row past it is
+            // served without one.
+            prefillMirrors[row.serial] = nil
+            return nil
+        }
+        if let existing = mirror, existing.keys.dim(2) < end - start {
+            let grown = Self.mirrorCapacity(needed: end - start, maximum: maximum)
+            let held = existing.count
+            let keys = MLXArray.zeros(
+                [1, chunkKeys.dim(1), grown, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
+            let values = MLXArray.zeros(
+                [1, chunkValues.dim(1), grown, chunkValues.dim(3)], dtype: chunkValues.dtype)
+            if held > 0 {
+                keys[0..., 0..., 0 ..< held, 0...] = existing.keys[0..., 0..., 0 ..< held, 0...]
+                values[0..., 0..., 0 ..< held, 0...] = existing.values[0..., 0..., 0 ..< held, 0...]
+            }
+            existing.keys = keys
+            existing.values = values
+        }
+        var reservation: CBv2CheckpointReservation?
+        if mirror == nil, qwen4ChargedMirror {
+            let prompt = Self.qwen4MirrorPromptEnd(row) - start
+            let capacity = min(maximum, max(end - start, prompt))
+            guard
+                let bytes = Self.qwen4MirrorBytes(
+                    heads: chunkKeys.dim(1), tokens: capacity, dim: chunkKeys.dim(3),
+                    dtype: chunkKeys.dtype)
+            else { return nil }
+            do {
+                reservation = try reserveQwen4Mirror(bytes: bytes)
+            } catch {
+                prefillMirrorRefusals += 1
+                return nil
+            }
+            prefillMirrorReservations += 1
+        }
         if mirror == nil {
+            let capacity =
+                qwen4ChargedMirror
+                ? min(maximum, max(end - start, Self.qwen4MirrorPromptEnd(row) - start))
+                : Self.mirrorCapacity(needed: end - start, maximum: maximum)
             let keys = MLXArray.zeros(
                 [1, chunkKeys.dim(1), capacity, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
             let values = MLXArray.zeros(
                 [1, chunkValues.dim(1), capacity, chunkValues.dim(3)], dtype: chunkValues.dtype)
             let made = PrefillMirror(
                 serial: row.serial, start: start, keys: keys, values: values, count: 0)
+            if qwen4ChargedMirror {
+                made.reservation = reservation
+                made.charged = true
+                made.row = row
+                made.keptAcrossOtherDecodes =
+                    Self.qwen4MirrorKeepOverride ?? Self.qwen4MirrorKeepEnabled
+                pool.qwen4ChargedMirrorCaches[row.serial, default: []].append(
+                    PagedLayerCacheWeakBox(cache: self))
+            }
             if queryStart > start {
                 // One gather seeds the history this row already holds.
                 prefillHistoryGathers += 1
@@ -2281,6 +2546,37 @@ extension PagedLayerCache: CBv2Qwen4BatchScopeProviding {
                 clearQwen4IndexerState()
             },
             release: { [self] in clearQwen4IndexerState() })
+    }
+}
+
+extension PagedLayerCache {
+    /// Qwen4 mixed multirow batches (`Qwen4ExpAttention.attendRowsSplit`): a
+    /// bank over `indices` of this bank's rows (the same sequence owners and
+    /// their position offsets) for one dense attention call over just those
+    /// rows. Like `qwen4BeginBatchScope`'s views it borrows the owners and
+    /// holds no KV of its own; this bank's offsets still advance once, through
+    /// the batch scope's `finish`. Nil where this bank retains or shares KV,
+    /// binds a span, quantizes KV or owns step tickets (a second cache of
+    /// the layer would take over the pool's per-layer registration), or
+    /// `indices` are not two or more distinct rows.
+    public func qwen4SubsetBank(_ indices: [Int]) -> PagedLayerCache? {
+        guard indices.count >= 2, Set(indices).count == indices.count,
+            indices.allSatisfy({ pagedRows.indices.contains($0) }),
+            kind.sharesKVWithLayer == nil, kind.attention == .full,
+            boundSpanContext == nil, !retainsChunkForBorrowers,
+            pool.groupKey(forLayer: layerIndex).quantization == nil,
+            !pool.usesStepOwnedAttention
+        else { return nil }
+        let view = PagedLayerCache(
+            layerIndex: layerIndex, kind: kind, pool: pool, attentionSoftcap: attentionSoftcap)
+        view.setRetainsChunkForBorrowers(false)
+        view.mtpSerializesRectangularAttention = mtpSerializesRectangularAttention
+        view.mtpBatchesRectangularAttention = mtpBatchesRectangularAttention
+        view.pagedRows = indices.map { pagedRows[$0] }
+        view.cachedPositionOffsets = concatenated(
+            indices.map { cachedPositionOffsets[$0 ..< $0 + 1] }, axis: 0)
+        view.hostPositionOffsets = indices.map { hostPositionOffsets[$0] }
+        return view
     }
 }
 
@@ -2986,4 +3282,359 @@ public enum PagedSharedRowTransfersInvocation {
         }
     }
     public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { (calls, rowCount) } }
+}
+
+extension PagedLayerCache {
+    /// Qwen4 A3B dense decode reads (`DARKBLOOM_QWEN4_DENSE_DECODE_READ`; the
+    /// Qwen4 attention calls this with its flag on, in place of
+    /// `updateAndAttend`). For one row of a segmented native pool on a Qwen4
+    /// QSA layer kind, it runs exactly `updateAndAttend`'s sequence for that
+    /// case: a one-token window through `decodeExactSDPA`, or an MTP verify
+    /// window (2 ... 8 tokens) through `attendRectangularColumns` /
+    /// `decodeExactRectangularSDPA`'s one-row causal vector call. It uses the
+    /// same validations, write, offsets, mirror drop, retained roots and SDPA.
+    /// The single difference is the read: `PagedSequenceKV.gatherRangeCovering`,
+    /// i.e. the same rows, completion witness and fence publication with no
+    /// zero-filled destination, and K and V as views instead of two copies.
+    /// Nil, before ANY state change, outside that case (the caller then calls
+    /// `updateAndAttend`).
+    public func qwen4AttendDense(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+    ) -> MLXArray? {
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard pagedRows.count == 1, queries.ndim == 4, queries.dim(0) == 1, keys.ndim == 4,
+            values.shape == keys.shape, keys.dim(0) == 1, keys.dim(2) == queries.dim(2),
+            kind.qwen4IndexerCompressRatio != nil, attentionSoftcap == nil,
+            !kind.isBidirectional, kind.headDim == kind.valueHeadDim,
+            kind.sharesKVWithLayer == nil, boundSpanContext == nil,
+            attentionMetadata == nil, attentionPacket == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            groupKey.quantization == nil, usesGatheredNativeDecode
+        else { return nil }
+        let row = pagedRows[0]
+        let l = queries.dim(2)
+        guard row.supportsRangeCovering, row.groupKey == groupKey, row.pool === pool,
+            row.absoluteOffset >= row.frozenHighWater
+        else { return nil }
+        if l > 1 {
+            // `decodeExactRectangularSDPA`'s one-row causal vector call, with
+            // the ranges it will compute after the write (windowless row).
+            let keysAfter = row.absoluteOffset + l - row.baseOffset
+            guard mtpSerializesRectangularAttention,
+                PagedCausalVectorVerify.applies(
+                    enabled: true, width: l, queryHeads: queries.dim(1),
+                    kvHeads: keys.dim(1), keysStart: row.baseOffset, keys: keysAfter,
+                    columnLengths: (0 ..< l).map {
+                        (start: row.baseOffset, length: keysAfter - (l - 1 - $0))
+                    })
+            else { return nil }
+        }
+        // `updateAndAttend`, in order.
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values, group: groupKey, rank: 4, batch: 1,
+                tokens: l, layerIndex: layerIndex),
+            validateGatheredCall(queries: queries, rows: pagedRows, writing: true, sinks: nil)
+        else {
+            return faultOutput(queries)
+        }
+        guard beginAttentionWork(queries: queries, rows: pagedRows) else {
+            return faultOutput(queries)
+        }
+        defer { if pool.usesStepOwnedAttention { pool.activeAttentionLayer = nil } }
+        retainedPrefillKV = []
+        dropPrefillMirrorsForDecodeCall()
+        let frontier = row.absoluteOffset
+        row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        let output: MLXArray
+        if pool.writeValidation.isFaulted || row.absoluteOffset != frontier + l {
+            // A refused write recorded its fault; the engine rejects this
+            // graph. Shape-only output, offsets advanced as `updateAndAttend`
+            // advances them.
+            output = faultOutput(queries)
+        } else if l == 1 {
+            // `decodeExactSDPA` (one owning row).
+            let range = attendRange(row: row, qPosFromEnd: 0)
+            guard let gathered = row.gatherRangeCovering(start: range.start, count: range.length)
+            else { preconditionFailure("Qwen4 dense read: the prevalidated row refused its range") }
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries,
+                keys: cast(gathered.keys, to: queries.dtype),
+                values: cast(gathered.values, to: queries.dtype),
+                scale: scale, mask: .none,
+                sinks: prefillSinks(nil, queryDType: queries.dtype))
+        } else {
+            // `decodeExactRectangularSDPA` (one owning row, causal vector).
+            let finalRange = row.decodeAttendRange
+            precondition(
+                PagedCausalVectorVerify.applies(
+                    enabled: kind.qwen4IndexerCompressRatio != nil, width: l,
+                    queryHeads: queries.dim(1), kvHeads: keys.dim(1),
+                    keysStart: finalRange.start, keys: finalRange.length,
+                    columnLengths: (0 ..< l).map {
+                        attendRange(row: row, qPosFromEnd: l - 1 - $0)
+                    }),
+                "Qwen4 dense read: the prevalidated verify window left the causal vector call")
+            guard
+                let gathered = row.gatherRangeCovering(
+                    start: finalRange.start, count: finalRange.length)
+            else { preconditionFailure("Qwen4 dense read: the prevalidated row refused its range") }
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries,
+                keys: cast(gathered.keys, to: queries.dtype),
+                values: cast(gathered.values, to: queries.dtype),
+                scale: scale, mask: .causal,
+                sinks: CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype))
+            PagedCausalVectorVerify.record()
+        }
+        advancePositionOffsets(by: l)
+        Qwen4DenseDecodeReadInvocation.record(width: l)
+        return finishAttentionCall(output)
+    }
+}
+
+/// `PagedLayerCache.qwen4AttendDense` calls that took the covering read (tests).
+public enum Qwen4DenseDecodeReadInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var counts = (decode: 0, verify: 0)
+    static func record(width: Int) {
+        lock.withLock { if width == 1 { counts.decode += 1 } else { counts.verify += 1 } }
+    }
+    public static func snapshot() -> (decode: Int, verify: Int) { lock.withLock { counts } }
+}
+
+/// A weak reference to a layer cache (`PagedKVPool.qwen4ChargedMirrorCaches`).
+package struct PagedLayerCacheWeakBox {
+    weak var cache: PagedLayerCache?
+}
+
+extension PagedLayerCache {
+    /// Qwen4 A3B dense multirow decode (`DARKBLOOM_QWEN4_DENSE_ROWS_READ`; the
+    /// Qwen4 attention calls this with its flag on, in place of the bank's
+    /// `updateAndAttend`). For two or more owning rows of a segmented native
+    /// pool on a Qwen4 QSA layer kind, each with one decode token, it runs
+    /// exactly `updateAndAttend`'s sequence for that case (`decodeExactSDPA` →
+    /// `decodeExactSharedTransfers` → `sharedRowWriteAndGather`): the same
+    /// validations, layer boundary, mirror drop, per-row slot reservations,
+    /// read ranges, gather capacity, rows SDPA (or the per-row fallback),
+    /// offset advance and retained roots. The single difference is the
+    /// transfers: `PagedBoundRowsTransfer` writes every row's column and reads
+    /// every row's range in one launch per segment binding batch, where
+    /// `PagedSegmentTransfers` launches once per segment (and copies the
+    /// transposed K/V for each write launch). Same slots, bytes, zero tail,
+    /// completion witness and fence publication. Nil, before ANY state change,
+    /// outside that case (the caller then calls `updateAndAttend`).
+    public func qwen4AttendRowsDense(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+    ) -> MLXArray? {
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        let rows = pagedRows
+        let b = rows.count
+        guard b >= 2, Self.sharedRowTransfers, queries.ndim == 4, queries.dim(0) == b,
+            queries.dim(2) == 1, keys.ndim == 4, values.shape == keys.shape, keys.dim(0) == b,
+            keys.dim(2) == 1, kind.qwen4IndexerCompressRatio != nil, attentionSoftcap == nil,
+            !kind.isBidirectional, kind.headDim == kind.valueHeadDim,
+            kind.sharesKVWithLayer == nil, boundSpanContext == nil,
+            attentionMetadata == nil, attentionPacket == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            groupKey.quantization == nil, !groupKey.isAsymmetric, usesGatheredNativeDecode
+        else { return nil }
+        let group = pool.group(groupKey)
+        // `sharedRowWriteAndGather`'s eligibility (its dtype check passes once
+        // `updateAndAttend`'s has: the two expected dtypes are equal).
+        guard PagedBoundRowsTransfer.accepts(group: group),
+            group.dtype == pool.layerDTypes[layerIndex],
+            rows.allSatisfy({
+                $0.pool === pool && !$0.isReleased && $0.windowSize == nil
+                    && $0.ringPages == nil && $0.groupKey == group.key
+                    && $0.absoluteOffset >= $0.frozenHighWater
+                    && $0.absoluteOffset + 1 <= $0.maxLength
+            })
+        else { return nil }
+        // `updateAndAttend`, in order.
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
+                layerIndex: layerIndex)
+        else { return faultOutput(queries) }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
+        guard
+            pool.writeValidation.validateShape(
+                keys: keys, values: values, group: groupKey, rank: 4, batch: b, tokens: 1,
+                layerIndex: layerIndex),
+            validateGatheredCall(queries: queries, rows: rows, writing: true, sinks: nil)
+        else {
+            return faultOutput(queries)
+        }
+        guard beginAttentionWork(queries: queries, rows: rows) else {
+            return faultOutput(queries)
+        }
+        defer { if pool.usesStepOwnedAttention { pool.activeAttentionLayer = nil } }
+        retainedPrefillKV = []
+        dropPrefillMirrorsForDecodeCall()
+        // `decodeExactSDPA` → `decodeExactSharedTransfers`.
+        let querySinks = prefillSinks(nil, queryDType: queries.dtype)
+        let output: MLXArray
+        switch qwen4BoundRowsWriteAndGather(keys: keys, values: values, rows: rows, group: group) {
+        case .fault:
+            output = faultOutput(queries)
+        case .rows(let allKeys, let allValues, let ranges):
+            if querySinks == nil,
+                let attended = PagedRowsVectorSDPA.attend(
+                    queries: queries, keys: allKeys, values: allValues, rows: ranges, scale: scale)
+            {
+                output = attended
+            } else {
+                var outputs: [MLXArray] = []
+                outputs.reserveCapacity(b)
+                for (index, range) in ranges.enumerated() {
+                    let columns = range.start ..< range.start + range.count
+                    outputs.append(
+                        MLXFast.scaledDotProductAttention(
+                            queries: queries[index ..< index + 1],
+                            keys: cast(allKeys[0..., 0..., columns, 0...], to: queries.dtype),
+                            values: cast(allValues[0..., 0..., columns, 0...], to: queries.dtype),
+                            scale: scale, mask: .none, sinks: querySinks))
+                }
+                output = concatenated(outputs, axis: 0)
+            }
+            PagedSharedRowTransfersInvocation.record(rows: b)
+            Qwen4DenseRowsReadInvocation.record(rows: b)
+        }
+        advancePositionOffsets(by: 1)
+        return finishAttentionCall(output)
+    }
+
+    enum Qwen4BoundRowsTransfer {
+        case fault
+        /// The one gather's K and V views `[1, kvHeads, columns, D]` and each
+        /// row's range in them.
+        case rows(MLXArray, MLXArray, [(start: Int, count: Int)])
+    }
+
+    /// `sharedRowWriteAndGather` after its eligibility checks, with the bound
+    /// transfers: every row's slot reserved exactly as there (row by row; a
+    /// refusal leaves the earlier rows advanced, as there), one write of every
+    /// row's column, then every row's visible range read in the same order at
+    /// the same capacity.
+    private func qwen4BoundRowsWriteAndGather(
+        keys: MLXArray, values: MLXArray, rows: [PagedSequenceKV], group: PagedKVGroup
+    ) -> Qwen4BoundRowsTransfer {
+        guard
+            pool.writeValidation.validate(
+                keys: keys, values: values, expected: group.dtype, layerIndex: layerIndex)
+        else { return .fault }
+        var writeSlots: [Int32] = []
+        writeSlots.reserveCapacity(rows.count)
+        for row in rows {
+            // A refused reservation records its own fault; the engine
+            // rejects this graph and retires the cohort.
+            guard let slots = row.reserveNativeWriteSlots(count: 1) else { return .fault }
+            writeSlots.append(contentsOf: slots)
+        }
+        PagedBoundRowsTransfer.write(group: group, slots: writeSlots, keys: keys, values: values)
+        guard !pool.writeValidation.isFaulted else { return .fault }
+        var readSlots: [Int32] = []
+        var ranges: [(start: Int, count: Int)] = []
+        ranges.reserveCapacity(rows.count)
+        for row in rows {
+            let range = row.decodeAttendRange
+            guard let slots = row.nativeGatherSlots(start: range.start, count: range.length)
+            else { return .fault }
+            ranges.append((readSlots.count, range.length))
+            readSlots.append(contentsOf: slots)
+        }
+        let capacity = PagedGatherCapacity.capacity(forTotal: readSlots.count)
+        if capacity != nil { sharedGatherCapacityForTesting += 1 }
+        let combined = PagedBoundRowsTransfer.gather(
+            group: group, slots: readSlots, capacity: capacity)
+        // Views of the one gather (an integer subscript would copy it).
+        return .rows(
+            combined[0 ..< 1].squeezed(axis: 0), combined[1 ..< 2].squeezed(axis: 0), ranges)
+    }
+}
+
+/// `PagedLayerCache.qwen4AttendRowsDense` calls that took the bound transfers
+/// (tests).
+public enum Qwen4DenseRowsReadInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var counts = (calls: 0, rows: 0)
+    static func record(rows: Int) {
+        lock.withLock {
+            counts.calls += 1
+            counts.rows += rows
+        }
+    }
+    public static func snapshot() -> (calls: Int, rows: Int) { lock.withLock { counts } }
+}
+
+/// Where `PagedLayerCache.clearQwen4IndexerState` drops a released Qwen4
+/// indexer side-state when its cache's `qwen4AsyncIndexerRelease` is set
+/// (`DARKBLOOM_QWEN4_ASYNC_INDEXER_RELEASE`): a serial utility queue. A long
+/// row's side-state can hold a long chain of graph nodes and completion events;
+/// freeing it on the engine queue held the next request's enqueue for ~13 ms.
+/// Only where the frees run changes: the arrays are already unreachable from the
+/// cache, and MLX arrays, buffers and Metal events are released thread-safely.
+public enum CBv2Qwen4IndexerRelease {
+    static let queue = DispatchQueue(label: "com.eigen.cbv2.qwen4-indexer-release", qos: .utility)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var counts = (handed: 0, released: 0)
+
+    private final class Held: @unchecked Sendable {
+        var arrays: [MLXArray]
+        init(_ arrays: [MLXArray]) { self.arrays = arrays }
+    }
+
+    static func hand(_ arrays: [MLXArray]) {
+        let held = Held(arrays)
+        lock.withLock { counts.handed += 1 }
+        queue.async {
+            held.arrays.removeAll()
+            lock.withLock { counts.released += 1 }
+        }
+    }
+
+    /// Side-states handed to the queue and not yet released.
+    public static var hasPending: Bool { lock.withLock { counts.handed != counts.released } }
+    /// Returns once every side-state handed so far is released (engine shutdown
+    /// awaits it before the process memory owner closes, so freed-later arrays
+    /// are gone before the model's memory counts as released).
+    public static func drained() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { continuation.resume() }
+        }
+    }
+    /// Tests: side-states handed to the queue, and those already released.
+    public static func snapshot() -> (handed: Int, released: Int) { lock.withLock { counts } }
+}
+
+extension PagedLayerCache {
+    /// `CBv2Qwen4GatheredCache.clearQwen4IndexerState`, the same final state.
+    /// With `qwen4AsyncIndexerRelease` (set only by Qwen4 call sites) the
+    /// released arrays' last references drop on `CBv2Qwen4IndexerRelease`'s
+    /// queue instead of the caller's (the engine queue at idle). Unset: exactly
+    /// the protocol default's assignments.
+    public func clearQwen4IndexerState() {
+        guard qwen4AsyncIndexerRelease else {
+            qwen4IndexKeys = nil
+            qwen4IndexTokenCount = nil
+            qwen4IndexPositionIds = nil
+            qwen4PooledIndexKeys = nil
+            qwen4PooledIndexBlocks = 0
+            return
+        }
+        let held = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap { $0 }
+        qwen4IndexKeys = nil
+        qwen4IndexTokenCount = nil
+        qwen4IndexPositionIds = nil
+        qwen4PooledIndexKeys = nil
+        qwen4PooledIndexBlocks = 0
+        if !held.isEmpty { CBv2Qwen4IndexerRelease.hand(held) }
+    }
 }

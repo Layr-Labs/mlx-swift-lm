@@ -6,6 +6,17 @@ import Testing
 
 @Suite("CBv2MTPDepthController")
 struct CBv2MTPDepthControllerTests {
+    /// The static cohort cap: a plan of at least `maximumRows` decode rows
+    /// runs at depth zero; nil or a non-positive cap never holds.
+    @Test func cohortCapHoldsPlansOfAtLeastItsRows() {
+        #expect(!EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 4, maximumRows: 5))
+        #expect(EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 5, maximumRows: 5))
+        #expect(EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 8, maximumRows: 5))
+        #expect(EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 2, maximumRows: 2))
+        #expect(!EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 8, maximumRows: nil))
+        #expect(!EngineLoopV2.mtpCohortHoldsDepthZero(plannedDecodeRows: 8, maximumRows: 0))
+    }
+
     @Test func unchainedTargetPrefixDriverUsesActualIsolatedBaseline() throws {
         let model = MTPControllerTestModel()
         let driver = try #require(
@@ -241,6 +252,93 @@ struct CBv2MTPDepthControllerTests {
             fixedDraftTokensByDecodeRows: [9, -1, 2])
         #expect(config.fixedDraftTokensByDecodeRows == [3, 0, 2])
         #expect(CBv2MTPConfig(fixedDraftTokensByDecodeRows: []).fixedDraftTokensByDecodeRows == nil)
+    }
+
+    /// The drafter's width caps (`cohortMaximumDraftDepth(decodeRows:)`): a
+    /// capped width never explores, probes or selects past its cap, however
+    /// cheap deeper rounds look; narrower widths keep the controller's own
+    /// limit.
+    @Test func widthCapsBoundEveryAdaptiveDecisionForTheirWidth() {
+        let controller = CBv2MTPDepthController(
+            maxDepth: 3, fixedDepth: nil, maxDepthByDecodeRows: [3, 3, 1])
+        #expect(controller.depthCap(plannedDecodeRows: 1) == 3)
+        #expect(controller.depthCap(plannedDecodeRows: 3) == 1)
+        #expect(controller.depthCap(plannedDecodeRows: 8) == 1)
+        #expect(
+            controller.select(plannedDecodeRows: 4, canSpeculate: true).reason
+                == "warmup_baseline")
+        controller.observeCost(decodeRowBucket: 4, depth: 0, wallTimeNanos: 10_000_000)
+        let explore = controller.select(plannedDecodeRows: 4, canSpeculate: true)
+        #expect(explore.depth == 1 && explore.reason == "explore_cost")
+        controller.observeCost(decodeRowBucket: 4, depth: 1, wallTimeNanos: 10_100_000)
+        for _ in 0 ..< 20 {
+            controller.observeAcceptance(decodeRowBucket: 4, drafted: 3, accepted: 3)
+        }
+        var depths = Set<Int>()
+        for _ in 0 ..< 200 {
+            let decision = controller.select(plannedDecodeRows: 4, canSpeculate: true)
+            #expect(decision.depth <= 1, "\(decision.reason)")
+            depths.insert(decision.depth)
+        }
+        #expect(depths.contains(1))
+        for depth in 0 ... 3 {
+            controller.observeCost(
+                decodeRowBucket: 2, depth: depth,
+                wallTimeNanos: UInt64(10_000_000 + depth * 100_000))
+        }
+        for _ in 0 ..< 20 {
+            controller.observeAcceptance(decodeRowBucket: 2, drafted: 3, accepted: 3)
+        }
+        #expect(controller.select(plannedDecodeRows: 2, canSpeculate: true).depth == 3)
+    }
+
+    /// A fixed depth is held to the width cap (reason `cohort_depth_cap`);
+    /// entries clamp to the maximum, an empty table is none, and without a
+    /// table nothing changes.
+    @Test func widthCapsHoldAFixedDepthAndClampTheirEntries() {
+        let fixed = CBv2MTPDepthController(
+            maxDepth: 3, fixedDepth: 2, maxDepthByDecodeRows: [3, 3, 1])
+        let narrow = fixed.select(plannedDecodeRows: 2, canSpeculate: true)
+        #expect(narrow.depth == 2 && narrow.reason == "fixed")
+        let wide = fixed.select(plannedDecodeRows: 5, canSpeculate: true)
+        #expect(wide.depth == 1 && wide.reason == "cohort_depth_cap" && !wide.isExploration)
+        #expect(fixed.select(plannedDecodeRows: 5, canSpeculate: false).depth == 0)
+        let clamped = CBv2MTPDepthController(
+            maxDepth: 2, fixedDepth: nil, maxDepthByDecodeRows: [9, -1])
+        #expect(clamped.maxDepthByDecodeRows == [2, 0])
+        let empty = CBv2MTPDepthController(maxDepth: 3, fixedDepth: nil, maxDepthByDecodeRows: [])
+        #expect(empty.maxDepthByDecodeRows == nil)
+        let none = CBv2MTPDepthController(maxDepth: 3, fixedDepth: 3)
+        #expect(none.depthCap(plannedDecodeRows: 8) == nil)
+        #expect(none.select(plannedDecodeRows: 8, canSpeculate: true).depth == 3)
+    }
+
+    /// The round driver reads the caps from a stateful drafter only (a
+    /// stateless drafter has none) and applies them to the scheduler's
+    /// speculation ceiling and to every plan decision.
+    @Test func driverWidthCapsBoundTheCeilingAndThePlan() throws {
+        let model = MTPControllerTestModel()
+        let drafter = MTPControllerTestDrafter(target: model)
+        #expect(CBv2MTPRoundDriver.maximumDepthByDecodeRows(drafter: drafter, rows: 8) == nil)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model, drafter: drafter,
+                config: CBv2MTPConfig(
+                    enabled: true, maxDraftTokens: 3, maxSpeculativeBatch: 8,
+                    fixedDraftTokens: 3, verificationMode: .automatic,
+                    maxAutomaticRectangularTokens: 8)))
+        #expect(driver.maximumDepthByDecodeRowsForTesting == nil)
+        #expect(driver.speculationDepthCeiling(decodeRows: 2) == 3)
+        #expect(driver.previewDecision(plannedDecodeRows: 2, canSpeculate: true).depth == 3)
+        driver.maximumDepthByDecodeRowsForTesting = [3, 1]
+        #expect(driver.speculationDepthCeiling(decodeRows: 1) == 3)
+        #expect(driver.speculationDepthCeiling(decodeRows: 2) == 1)
+        #expect(driver.speculationDepthCeiling(decodeRows: 4) == 1)
+        #expect(driver.speculationDepthCeiling(decodeRows: 9) == 0)
+        let held = driver.previewDecision(plannedDecodeRows: 2, canSpeculate: true)
+        #expect(held.depth == 1 && held.reason == "cohort_depth_cap")
+        driver.maximumDepthByDecodeRowsForTesting = nil
+        #expect(driver.speculationDepthCeiling(decodeRows: 2) == 3)
     }
 
     @Test func decodeRowsUsePowerOfTwoBuckets() {
@@ -776,46 +874,77 @@ struct CBv2MTPDepthControllerTests {
         #expect(estimator.staleProbeDepth(upTo: 1, interval: 2) == nil)
     }
 
-    /// Cohort break-even: once the chained plain step is established, a
-    /// measured depth-one round of at least two chained steps means drafting
-    /// cannot pay at any acceptance; below that, or without either estimate,
-    /// drafting stays possible.
-    @Test func cohortDraftingCannotPayOnceARoundCostsTwoChainedSteps() {
-        var estimator = CBv2MTPRawCostEstimator()
-        #expect(!estimator.cohortDraftingCannotPay)
-        estimator.observe(depth: 0, rawWallTimeNanos: 140)
-        estimator.observe(depth: 1, rawWallTimeNanos: 999)  // warm-up, not a sample
-        estimator.observe(depth: 1, rawWallTimeNanos: 260)
-        // Isolated probe only (no chained cadence yet): undecided.
-        #expect(!estimator.cohortDraftingCannotPay)
-        for _ in 0 ..< 3 { estimator.observeChainedBaseline(nanos: 130) }
-        // 260 >= 2 x 130: a round can never pay.
-        #expect(estimator.cohortDraftingCannotPay)
+    /// Warm round costs (Qwen 3.6 35B on an M5 Ultra, ms) are never cold
+    /// outliers; a cold depth breaks one of the three warm relations.
+    @Test func coldOutliersBreakTheWarmCostRelations() {
+        func estimator(_ costs: [(Int, Double)]) -> CBv2MTPRawCostEstimator {
+            var estimator = CBv2MTPRawCostEstimator(refreshesColdOutliers: true)
+            for (depth, ms) in costs {
+                // Each positive depth's first sample is its warm-up.
+                if depth > 0 { estimator.observe(depth: depth, rawWallTimeNanos: 999e6) }
+                estimator.observe(depth: depth, rawWallTimeNanos: ms * 1e6)
+            }
+            return estimator
+        }
+        let warm = estimator([(0, 9.1), (1, 11.7), (2, 13.4), (3, 15.5), (4, 17.5)])
+        #expect((1 ... 4).allSatisfy { !warm.isColdOutlier(depth: $0) })
+        #expect(!warm.isColdOutlier(depth: 0) && !warm.isColdOutlier(depth: 5))
+        // A cohort round at two plain steps is expensive, not an outlier.
+        #expect(!estimator([(0, 10), (1, 20)]).isColdOutlier(depth: 1))
+        // At least 1.5 times its depth + 1 plain steps.
+        let parked = estimator([(0, 9.26), (1, 57.3)])
+        #expect(parked.isColdOutlier(depth: 1))
+        // At least 1.5 times a shallower round's cost per verified position.
+        let deep = estimator([(0, 10.14), (1, 13.69), (3, 58.1)])
+        #expect(deep.isColdOutlier(depth: 3) && !deep.isColdOutlier(depth: 1))
+        // At least 1.5 times a deeper round's cost.
+        let shallow = estimator([(0, 9.1), (1, 21), (2, 13.4)])
+        #expect(shallow.isColdOutlier(depth: 1) && !shallow.isColdOutlier(depth: 2))
+    }
 
-        var cheaper = CBv2MTPRawCostEstimator()
-        cheaper.observe(depth: 0, rawWallTimeNanos: 140)
-        cheaper.observe(depth: 1, rawWallTimeNanos: 999)
-        cheaper.observe(depth: 1, rawWallTimeNanos: 250)
-        for _ in 0 ..< 3 { cheaper.observeChainedBaseline(nanos: 130) }
-        // 250 < 260: full acceptance would still pay.
-        #expect(!cheaper.cohortDraftingCannotPay)
+    @Test func coldOutlierRefreshProbesOnAPlanClockAndBacksOff() {
+        var estimator = CBv2MTPRawCostEstimator(refreshesColdOutliers: true)
+        estimator.observe(depth: 0, rawWallTimeNanos: 9e6)
+        estimator.observe(depth: 1, rawWallTimeNanos: 150e6)
+        estimator.observe(depth: 1, rawWallTimeNanos: 90e6)
+        #expect(estimator.isColdOutlier(depth: 1))
+        // Plans advance the clock without samples (chained plain steps).
+        let base = CBv2MTPRawCostEstimator.coldProbeBaseInterval
+        for _ in 0 ..< base - 1 { estimator.notePlan() }
+        #expect(estimator.coldProbeDepth(upTo: 4) == nil)
+        estimator.notePlan()
+        #expect(estimator.coldProbeDepth(upTo: 4) == 1)
+        #expect(estimator.coldProbeDepth(upTo: 0) == nil)
+        // A lower sample replaces an outlier outright; still an outlier, the
+        // next re-measurement waits twice as long.
+        estimator.notePlan()
+        estimator.observe(depth: 1, rawWallTimeNanos: 35e6)
+        #expect(estimator.estimateNanos(depth: 1) == 35e6)
+        #expect(estimator.isColdOutlier(depth: 1))
+        for _ in 0 ..< 2 * base - 1 { estimator.notePlan() }
+        #expect(estimator.coldProbeDepth(upTo: 4) == nil)
+        estimator.notePlan()
+        #expect(estimator.coldProbeDepth(upTo: 4) == 1)
+        // The warm sample ends it.
+        estimator.notePlan()
+        estimator.observe(depth: 1, rawWallTimeNanos: 11.6e6)
+        #expect(estimator.estimateNanos(depth: 1) == 11.6e6)
+        #expect(!estimator.isColdOutlier(depth: 1))
+        for _ in 0 ..< 1000 { estimator.notePlan() }
+        #expect(estimator.coldProbeDepth(upTo: 4) == nil)
+        // A sample above a warm estimate stays clamped.
+        estimator.observe(depth: 1, rawWallTimeNanos: 50e6)
+        #expect(abs(estimator.estimateNanos(depth: 1)! - 11.6e6 * 1.075) < 1)
 
-        // Acceptance-based bar: a 1.8x round pays only above 80% first-draft
-        // acceptance.
-        var measured = CBv2MTPRawCostEstimator()
-        measured.observe(depth: 0, rawWallTimeNanos: 140)
-        measured.observe(depth: 1, rawWallTimeNanos: 999)
-        measured.observe(depth: 1, rawWallTimeNanos: 234)
-        for _ in 0 ..< 3 { measured.observeChainedBaseline(nanos: 130) }
-        #expect(!measured.cohortDraftingCannotPay)
-        #expect(measured.cohortDraftingCannotPay(gain: 0.75))
-        #expect(!measured.cohortDraftingCannotPay(gain: 0.85))
-        #expect(!measured.cohortDraftingCannotPay(gain: .nan))
-
-        var unmeasured = CBv2MTPRawCostEstimator()
-        unmeasured.observe(depth: 0, rawWallTimeNanos: 140)
-        for _ in 0 ..< 3 { unmeasured.observeChainedBaseline(nanos: 130) }
-        #expect(!unmeasured.cohortDraftingCannotPay)
+        // Without the refresh: no clock, no probe, a clamped EWMA.
+        var plain = CBv2MTPRawCostEstimator()
+        plain.observe(depth: 0, rawWallTimeNanos: 9e6)
+        plain.observe(depth: 1, rawWallTimeNanos: 150e6)
+        plain.observe(depth: 1, rawWallTimeNanos: 90e6)
+        for _ in 0 ..< 1000 { plain.notePlan() }
+        #expect(plain.coldProbeDepth(upTo: 4) == nil)
+        plain.observe(depth: 1, rawWallTimeNanos: 50e6)
+        #expect(abs(plain.estimateNanos(depth: 1)! - 90e6 * 0.925) < 1)
     }
 
     @Test func steadyStateProbeStillRejectsGenuinelyExpensiveHeads() {

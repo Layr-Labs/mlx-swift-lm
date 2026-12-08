@@ -171,6 +171,12 @@ final class CBv2MTPDepthController {
     let fixedDepth: Int?
     /// Fixed depth by planned decode rows (`CBv2MTPConfig.fixedDraftTokensByDecodeRows`).
     let fixedDepthByDecodeRows: [Int]?
+    /// Most depth by planned decode rows (entry `rows - 1`; wider plans take
+    /// the last entry), from the drafter's
+    /// `CBv2MTPRequestStatefulDrafter.cohortMaximumDraftDepth(decodeRows:)`.
+    /// Every decision for that width, fixed, offered, explored or probed,
+    /// stays at or below it. Nil: no cap.
+    private(set) var maxDepthByDecodeRows: [Int]?
     let usesCommittedDecodeBaseline: Bool
     private var buckets: [Int: BucketState] = [:]
     private struct VerificationShape: Hashable {
@@ -185,7 +191,7 @@ final class CBv2MTPDepthController {
 
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
-        useCommittedDecodeBaseline: Bool = false
+        maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -195,7 +201,26 @@ final class CBv2MTPDepthController {
             fixedDepth == nil || fixedDepthByDecodeRows?.isEmpty != false
             ? nil : fixedDepthByDecodeRows
         self.fixedDepthByDecodeRows = table.map { $0.map { min(max($0, 0), resolvedMax) } }
+        self.maxDepthByDecodeRows = Self.resolvedCaps(maxDepthByDecodeRows, maximum: resolvedMax)
         self.usesCommittedDecodeBaseline = useCommittedDecodeBaseline && fixedDepth == nil
+    }
+
+    /// Entries clamped to `0 ... maximum`; an empty table is none.
+    private static func resolvedCaps(_ caps: [Int]?, maximum: Int) -> [Int]? {
+        guard let caps, !caps.isEmpty else { return nil }
+        return caps.map { min(max($0, 0), maximum) }
+    }
+
+    /// Replaces the width caps (`CBv2MTPRoundDriver`'s test hook).
+    func setMaxDepthByDecodeRows(_ caps: [Int]?) {
+        maxDepthByDecodeRows = Self.resolvedCaps(caps, maximum: maxDepth)
+    }
+
+    /// The width cap for a plan of `plannedDecodeRows` decode rows; nil when
+    /// there is no table.
+    func depthCap(plannedDecodeRows: Int) -> Int? {
+        guard let caps = maxDepthByDecodeRows, plannedDecodeRows > 0 else { return nil }
+        return caps[min(plannedDecodeRows, caps.count) - 1]
     }
 
     static func decodeRowBucket(_ rows: Int) -> Int {
@@ -447,19 +472,24 @@ final class CBv2MTPDepthController {
                     isExploration: false),
                 mutate: mutate)
         }
+        let widthCap = depthCap(plannedDecodeRows: plannedDecodeRows)
         if let fixedDepth {
             let depth = fixedDepthByDecodeRows.map { table in
                 min(fixedDepth, table[min(plannedDecodeRows, table.count) - 1])
             }
+            let wanted = depth ?? fixedDepth
+            let held = widthCap.map { min(wanted, $0) } ?? wanted
             return finish(
                 CBv2MTPDepthDecision(
-                    depth: depth ?? fixedDepth, decodeRowBucket: bucket,
-                    reason: depth == nil ? "fixed" : "fixed_by_rows", isExploration: false),
+                    depth: held, decodeRowBucket: bucket,
+                    reason: held < wanted
+                        ? "cohort_depth_cap" : depth == nil ? "fixed" : "fixed_by_rows",
+                    isExploration: false),
                 mutate: mutate)
         }
 
         let state = buckets[bucket] ?? BucketState()
-        let limit = min(maxDepth, state.acceptance.frontier + 1)
+        let limit = min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
         let decision: CBv2MTPDepthDecision
 
         if state.costs[0] == nil {
@@ -650,12 +680,17 @@ struct CBv2MTPRawCostEstimator {
         var samples = 0
         var ewmaNanos = 0.0
 
-        mutating func observe(_ sample: Double, snapsDown: Bool = false) {
+        mutating func observe(
+            _ sample: Double, snapsDown: Bool = false, replacesIfLower: Bool = false
+        ) {
             if samples == 0 {
                 ewmaNanos = sample
             } else if snapsDown, sample < CBv2MTPRawCostEstimator.snapDownFraction * ewmaNanos {
                 // Wall time only inflates (cold kernels, stalls); a sample
                 // under half the estimate means the estimate itself is stale.
+                ewmaNanos = sample
+            } else if replacesIfLower, sample < ewmaNanos {
+                // A cold outlier's re-measurement (`isColdOutlier`).
                 ewmaNanos = sample
             } else {
                 let limit = CBv2MTPRawCostEstimator.clampFraction * ewmaNanos
@@ -680,9 +715,96 @@ struct CBv2MTPRawCostEstimator {
     /// depth-zero sample is a warm-up too, a sample under half an estimate
     /// replaces it, and `staleProbeDepth` names depths due for re-measurement.
     let refreshesColdEstimates: Bool
+    /// `CBv2MTPRoundDriver.coldRefreshEnabled` (every drafter): only a cold
+    /// or outlying estimate changes (`isColdOutlier`). A sample under half an
+    /// estimate replaces it, a sample under an outlier's estimate replaces
+    /// it, and `coldProbeDepth` names an outlier depth due for
+    /// re-measurement on a clock of plans (`notePlan`), which chained
+    /// depth-zero plans advance too. Warm costs never form an outlier, so
+    /// warm depth decisions are the same as without it.
+    let refreshesColdOutliers: Bool
 
-    init(refreshesColdEstimates: Bool = false) {
+    init(refreshesColdEstimates: Bool = false, refreshesColdOutliers: Bool = false) {
         self.refreshesColdEstimates = refreshesColdEstimates
+        self.refreshesColdOutliers = refreshesColdOutliers
+    }
+
+    /// An outlier is at least this factor off the warm cost relations.
+    static let coldOutlierFactor = 1.5
+    /// Plans an outlier depth waits for its first re-measurement; each one
+    /// that leaves it an outlier doubles the wait up to the maximum.
+    static let coldProbeBaseInterval = 8
+    static let coldProbeMaximumInterval = 256
+
+    /// Plans of this bucket, chained or not (`notePlan`).
+    private var plans = 0
+    private var lastSampledPlan: [Int: Int] = [:]
+    private var coldProbeIntervals: [Int: Int] = [:]
+
+    /// Advance the plan clock of `coldProbeDepth`: once per finalized step
+    /// of the bucket, before that step's own sample.
+    mutating func notePlan() {
+        guard refreshesColdOutliers else { return }
+        plans &+= 1
+    }
+
+    /// Whether the estimate at positive `depth` breaks a relation every warm
+    /// round cost keeps, by `coldOutlierFactor`:
+    /// - a round costs less than its depth + 1 plain steps (otherwise it
+    ///   cannot pay at any acceptance);
+    /// - a deeper round costs less per verified position than a shallower
+    ///   one (the plain step's cost is shared by more positions);
+    /// - a shallower round costs less than a deeper one.
+    /// Measured warm rounds keep these with a wide margin (Qwen 3.6 35B on an
+    /// M5 Ultra: depth 1 at 0.64 of two plain steps, depth 4 at 0.6 of depth
+    /// 1's per-position cost); a window width's first kernel compiles (four
+    /// to six times a warm round) break them.
+    func isColdOutlier(depth: Int) -> Bool {
+        guard depth > 0, depth <= Self.maximumDepth, let cost = costs[depth],
+            cost.ewmaNanos.isFinite, cost.ewmaNanos > 0
+        else { return false }
+        let nanos = cost.ewmaNanos
+        let factor = Self.coldOutlierFactor
+        if let baseline, baseline.ewmaNanos.isFinite, baseline.ewmaNanos > 0,
+            nanos >= factor * Double(depth + 1) * baseline.ewmaNanos
+        {
+            return true
+        }
+        for other in 1 ... Self.maximumDepth where other != depth {
+            guard let peer = costs[other], peer.ewmaNanos.isFinite, peer.ewmaNanos > 0 else {
+                continue
+            }
+            if other < depth,
+                nanos * Double(other + 1) >= factor * Double(depth + 1) * peer.ewmaNanos
+            {
+                return true
+            }
+            if other > depth, nanos >= factor * peer.ewmaNanos { return true }
+        }
+        return false
+    }
+
+    /// For a cold-refreshing estimator: the outlier depth in 1...cap
+    /// (`isColdOutlier`) that has gone longest without a sample, once that is
+    /// at least its interval in plans; nil otherwise. A policy parked below
+    /// that depth runs it once, so a cold estimate cannot hold the depth
+    /// choice for the rest of the engine's life.
+    func coldProbeDepth(upTo cap: Int) -> Int? {
+        guard refreshesColdOutliers, cap > 0 else { return nil }
+        var stalest: (depth: Int, age: Int)?
+        for depth in 1 ... min(cap, Self.maximumDepth) where isColdOutlier(depth: depth) {
+            let age = plans &- (lastSampledPlan[depth] ?? 0)
+            let interval = coldProbeIntervals[depth] ?? Self.coldProbeBaseInterval
+            if age >= interval, age > (stalest?.age ?? -1) {
+                stalest = (depth, age)
+            }
+        }
+        return stalest?.depth
+    }
+
+    /// The steady estimate at `depth` (diagnostics and tests).
+    func estimateNanos(depth: Int) -> Double? {
+        costs[depth]?.ewmaNanos
     }
 
     /// Commit-to-commit interval of chained target-only decode for this
@@ -701,23 +823,6 @@ struct CBv2MTPRawCostEstimator {
     }
 
     var chainedBaselineSamples: Int { chainedBaseline.samples }
-
-    /// A cohort round at depth one commits `1 + gain` tokens per row on
-    /// average where `gain` is the rows' first-draft acceptance (at most 1).
-    /// Once a measured depth-one round costs at least `1 + gain` established
-    /// chained plain steps, drafting at depth one does not pay for this
-    /// bucket. `gain` 1 is the full-acceptance bound. False until both
-    /// estimates exist.
-    func cohortDraftingCannotPay(gain: Double = 1) -> Bool {
-        guard chainedBaseline.samples >= Self.chainedBaselineMinimumSamples,
-            chainedBaseline.ewmaNanos.isFinite, chainedBaseline.ewmaNanos > 0,
-            let round = costs[1], round.samples >= 1, round.ewmaNanos.isFinite,
-            gain.isFinite
-        else { return false }
-        return round.ewmaNanos >= (1 + min(max(gain, 0), 1)) * chainedBaseline.ewmaNanos
-    }
-
-    var cohortDraftingCannotPay: Bool { cohortDraftingCannotPay(gain: 1) }
 
     /// The plain step's cost: the chained interval once it is established,
     /// else the isolated depth-zero probe.
@@ -751,12 +856,24 @@ struct CBv2MTPRawCostEstimator {
             for key in ages.keys { ages[key, default: 0] += 1 }
             ages[depth] = 0
         }
+        if refreshesColdOutliers { lastSampledPlan[depth] = plans }
         if depth > 0 || refreshesColdEstimates, warmedDepths.insert(depth).inserted {
             return false
         }
+        let outlier = refreshesColdOutliers && isColdOutlier(depth: depth)
         var cost = costs[depth] ?? Cost()
-        cost.observe(rawWallTimeNanos, snapsDown: refreshesColdEstimates)
+        cost.observe(
+            rawWallTimeNanos, snapsDown: refreshesColdEstimates || refreshesColdOutliers,
+            replacesIfLower: outlier)
         costs[depth] = cost
+        if outlier {
+            coldProbeIntervals[depth] =
+                isColdOutlier(depth: depth)
+                ? min(
+                    2 * (coldProbeIntervals[depth] ?? Self.coldProbeBaseInterval),
+                    Self.coldProbeMaximumInterval)
+                : nil
+        }
         return true
     }
 

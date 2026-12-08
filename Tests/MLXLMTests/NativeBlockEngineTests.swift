@@ -321,6 +321,66 @@ struct NativeBlockEngineTests {
         #expect(!exact.matchedStopString && exact.stopTokenCount == nil)
     }
 
+    /// A scoped decoder (the scope the provider gives Gemma's tool frames):
+    /// a stop inside an excluded frame does not apply, the stop after the frame
+    /// does, and the reported token boundary is that later stop's. A stop
+    /// spanning the frame's close never matches. Without a scope the first
+    /// occurrence ends the output, as before.
+    @Test func scopedStopsSkipExcludedFramesAndReportTheMatchedBoundary() throws {
+        let scope = CBv2StopStringScope(excluding: [
+            .init(opener: "<tool_call>", closers: ["</tool_call>"])
+        ])
+        let text = #"a<tool_call>{"k":"X"}</tool_call>bXc"#
+        let ids = Array(text.utf8).map(Int.init)
+        let stops = ids.indices.filter { ids[$0] == 88 }
+        #expect(stops.count == 2)
+        let scoped = CBv2NativeBlockTextDecoder(
+            tokenizer: BytesTokenizer(), stopStrings: ["X"], stopScope: scope)
+        let head = try scoped.append(Array(ids[..<15]))
+        let tail = try scoped.append(Array(ids[15...]), terminal: true)
+        #expect(head + tail == #"a<tool_call>{"k":"X"}</tool_call>b"#)
+        #expect(scoped.matchedStopString && scoped.stopTokenCount == stops[1] + 1)
+        let plain = CBv2NativeBlockTextDecoder(tokenizer: BytesTokenizer(), stopStrings: ["X"])
+        #expect(try plain.append(ids, terminal: true) == #"a<tool_call>{"k":""#)
+        #expect(plain.matchedStopString && plain.stopTokenCount == stops[0] + 1)
+        let spanning = CBv2NativeBlockTextDecoder(
+            tokenizer: BytesTokenizer(), stopStrings: ["l>b"], stopScope: scope)
+        #expect(try spanning.append(ids, terminal: true) == text)
+        #expect(!spanning.matchedStopString && spanning.stopTokenCount == nil)
+    }
+
+    /// The engine gives each row's decoder its request's stop scope: scoped,
+    /// the frame survives and the tokens run through the later stop; unscoped
+    /// (today's requests), the stop inside the frame ends the output.
+    @Test func theEngineHonorsTheRequestsStopScope() async throws {
+        let scope = CBv2StopStringScope(excluding: [
+            .init(opener: "<tool_call>", closers: ["</tool_call>"])
+        ])
+        let text = #"a<tool_call>{"k":"X"}</tool_call>bXc"#
+        let ids = Array(text.utf8).map(Int.init)
+        let stops = ids.indices.filter { ids[$0] == 88 }
+        for scoped in [false, true] {
+            let engine = try CBv2NativeBlockEngine(
+                tokenizer: BytesTokenizer(), kvBytesCapacity: 200,
+                reservationForRequest: { _ in 100 },
+                makeSession: { request, cancellation in
+                    Scripted(request, cancellation, blocks: [Array(ids[..<15]), Array(ids[15...])])
+                })
+            var request = CBv2Request(
+                id: .init(1), promptTokens: [1], maxTokens: 64, stopStrings: ["X"])
+            if scoped { request.stopStringScope = scope }
+            let result = await collect(try engine.submit(request))
+            let through = scoped ? stops[1] : stops[0]
+            #expect(
+                result.text
+                    == (scoped ? #"a<tool_call>{"k":"X"}</tool_call>b"# : #"a<tool_call>{"k":""#),
+                "scoped=\(scoped)")
+            #expect(result.tokens == Array(ids[...through]), "scoped=\(scoped)")
+            #expect(result.reason == .stop && result.usage?.completionTokens == through + 1)
+            await engine.shutdown()
+        }
+    }
+
     @Test func unmatchedStopFlushesOriginalIDsAtEOSAndCancellation() async throws {
         let eosEngine = try CBv2NativeBlockEngine(
             tokenizer: BytesTokenizer(), kvBytesCapacity: 200,

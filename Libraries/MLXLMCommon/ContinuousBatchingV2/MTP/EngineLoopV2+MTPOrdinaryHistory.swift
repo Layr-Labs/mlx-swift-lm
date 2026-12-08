@@ -74,6 +74,8 @@ extension EngineLoopV2 {
         // History keeps views of these two arrays for many steps; the step
         // has finished, so they need not keep its Metal event.
         releaseMTPHistoryEvents([history.tokens, history.hidden])
+        let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+        var maintenance: [MLXArray] = []
         for (id, index, preemptions) in history.rows {
             // A chained plan may preempt a row of this in-flight step; its
             // history was released and restarts with the recompute.
@@ -96,6 +98,10 @@ extension EngineLoopV2 {
                     observation: CBv2MTPCommittedTargetObservation(
                         tokens: history.tokens[index ..< index + 1, 0...], hidden: hidden),
                     detachedState: state)
+                if let stateful {
+                    maintenance.append(
+                        contentsOf: stateful.historyMaintenanceTargets(requestState: state))
+                }
                 mtp.restoreAssistantState(state, for: id)
             } catch {
                 finishRequest(id, reason: .error("assistant history: \(error)"))
@@ -108,6 +114,17 @@ extension EngineLoopV2 {
                     tokensCount: rec.tokens.count, kvOffset: rec.numComputedTokens)
             } else {
                 mtp.dropCarry(id)
+            }
+        }
+        // Rewritten history (`historyMaintenanceTargets`): its inputs are this
+        // and earlier finished steps' arrays, so this submits a copy without
+        // waiting and without splitting any step's graph.
+        if !maintenance.isEmpty {
+            let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+            asyncEval(maintenance)
+            if CBv2StepProfiler.enabled {
+                CBv2StepProfiler.record(
+                    "v2.mtp.history.maintenance", seconds: CFAbsoluteTimeGetCurrent() - start)
             }
         }
     }

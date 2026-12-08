@@ -260,7 +260,7 @@ extension EngineLoopV2 {
             batchRows.count + (ids.count - rows.count) <= mtp.config.maxSpeculativeBatch
         let canSpeculate =
             withinBatchGate && rows.count == ids.count
-            && mtpRowsCanSpeculate(batchRows)
+            && !mtpGrammarCohortHoldsPlain(rows) && mtpRowsCanSpeculate(batchRows)
         let decision = mtp.previewDecision(
             plannedDecodeRows: ids.count, canSpeculate: canSpeculate)
         let eligible = rows.filter { rec in
@@ -315,6 +315,34 @@ extension EngineLoopV2 {
         }
     }
 
+    /// The static cohort cap (`CBv2MTPRequestStatefulDrafter.cohortMaximumDraftRows`):
+    /// a plan of at least `maximumRows` decode rows runs at depth zero. Nil
+    /// or a non-positive cap never holds.
+    static func mtpCohortHoldsDepthZero(plannedDecodeRows: Int, maximumRows: Int?) -> Bool {
+        guard let maximumRows, maximumRows > 0 else { return false }
+        return plannedDecodeRows >= maximumRows
+    }
+
+    /// A row whose committed tokens grammar verification samples: a token
+    /// constraint outside an opted-in free span.
+    private func mtpGrammarVerifiedRow(_ rec: CBv2ScheduledRequest) -> Bool {
+        rec.request.tokenConstraint != nil && mtpFreeSpan(rec) == nil
+    }
+
+    /// `constrainedRowsDraftOnlyAlone`: a plan of more decode rows than
+    /// `constrainedRowsMaximumDraftRows` (one, or two with a neighbour
+    /// allowed) that holds a grammar-verified row cannot speculate, as when
+    /// grammar-aware MTP is off and that row is ineligible. The depth controller then sees
+    /// the same ineligible plan (no offered or exploration depth, no cost or
+    /// cadence sample, its window cancelled), so the cohort's rows find the
+    /// controller as a target-only cohort would have left it.
+    private func mtpGrammarCohortHoldsPlain(_ rows: [CBv2ScheduledRequest]) -> Bool {
+        guard let mtp, mtp.constrainedRowsDraftOnlyAlone, grammarMTPEnabled,
+            rows.count > mtp.constrainedRowsMaximumDraftRows
+        else { return false }
+        return rows.contains(where: mtpGrammarVerifiedRow)
+    }
+
     /// Decode rows of the next scheduler plan, as `beginMTPPlan` counts them.
     private func mtpPlanDecodeRows() -> [CBv2ScheduledRequest] {
         scheduler.running.filter { !$0.isPaused && !$0.cancelRequested && $0.isDecodeReady }
@@ -358,12 +386,11 @@ extension EngineLoopV2 {
             isExploration = false
             clamp?(newDepth, reason)
         }
-        if depth > 0, rows.count > 1,
-            mtp.holdsCohortAtDepthZero(
-                decodeRowBucket: decision.decodeRowBucket, rows: eligibleRows.map(\.id),
-                advances: clamp != nil)
+        if depth > 0,
+            Self.mtpCohortHoldsDepthZero(
+                plannedDecodeRows: rows.count, maximumRows: mtp.cohortMaximumDraftRows)
         {
-            lower(to: 0, reason: "cohort_breakeven")
+            lower(to: 0, reason: "cohort_rows")
         }
         if depth > 0, mtpPromptLimitHoldsPlan(eligibleRows, driver: mtp) {
             lower(to: 0, reason: "prompt_limit")
@@ -435,7 +462,8 @@ extension EngineLoopV2 {
         let rows = mtpPlanDecodeRows()
         let batchRows = mtpDraftBatchRows(rows)
         let canSpeculate =
-            batchRows.count <= mtp.config.maxSpeculativeBatch && mtpRowsCanSpeculate(batchRows)
+            batchRows.count <= mtp.config.maxSpeculativeBatch
+            && !mtpGrammarCohortHoldsPlain(rows) && mtpRowsCanSpeculate(batchRows)
         guard canSpeculate else { return true }
         let decision = mtp.previewPlanDecision(
             plannedDecodeRows: rows.count, canSpeculate: canSpeculate)
@@ -452,8 +480,10 @@ extension EngineLoopV2 {
         let rows = mtpPlanDecodeRows()
         let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
         let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
+        let grammarHoldsPlain = mtpGrammarCohortHoldsPlain(rows)
+        if grammarHoldsPlain { mtp.recordControllerFallback("grammar_cohort") }
         let canSpeculate = CBv2StepProfiler.time("v2.plan.mtp.canSpeculate") {
-            withinBatchGate && mtpRowsCanSpeculate(batchRows)
+            withinBatchGate && !grammarHoldsPlain && mtpRowsCanSpeculate(batchRows)
         }
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(

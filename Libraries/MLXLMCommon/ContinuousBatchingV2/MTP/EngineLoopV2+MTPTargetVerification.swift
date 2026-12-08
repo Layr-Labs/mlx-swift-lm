@@ -317,7 +317,7 @@ extension EngineLoopV2 {
                 captureDiagnostics(
                     output.logits, columnOffset: columnIndex, phase: "serial_verify")
                 // Flag the model's logits before a host sampler sees them.
-                let columnNonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
+                let columnNonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
                 // Column c scores the draft at column c + 1; the bonus column
                 // has no draft to decide.
                 let columnDrafts: MLXArray? =
@@ -442,7 +442,7 @@ extension EngineLoopV2 {
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
             // Flag the model's logits before a host sampler sees them.
-            nonFinite = CBv2NonFiniteLogits.flags(output.logits, keptAxes: 2)
+            nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
             if mtp.usesRequestStatefulDrafter {
                 guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
                     preconditionFailure(

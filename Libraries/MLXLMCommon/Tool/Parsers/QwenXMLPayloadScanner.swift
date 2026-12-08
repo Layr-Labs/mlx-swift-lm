@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import os
 
 /// Shared structural scanner for the Qwen XML function dialect:
 /// `<function=name><parameter=key>value</parameter>...</function>`.
@@ -13,7 +14,9 @@ import Foundation
 ///
 /// - the function close is the structural close, not the first textual
 ///   `</function>` (a parameter value may contain that literal),
-/// - every opened `<parameter=` must close with `</parameter>`,
+/// - every opened `<parameter=` must close with `</parameter>`; a value may
+///   hold that literal itself, and only a `</parameter>` followed by optional
+///   whitespace and the next tag closes it (`QwenXMLValueClose`),
 /// - the payload must be consumed in full, apart from whitespace.
 enum QwenXMLPayloadScanner {
 
@@ -38,6 +41,8 @@ enum QwenXMLPayloadScanner {
         /// was examined, suitable for a bounded rejection diagnostic.
         case malformed(consumed: String.Index)
     }
+
+    static let log = Logger(subsystem: "darkbloom", category: "ToolCallParser")
 
     static let functionOpen = "<function="
     static let functionClose = "</function>"
@@ -64,16 +69,37 @@ enum QwenXMLPayloadScanner {
         // Function name: everything up to `>`; non-empty, no whitespace.
         guard let nameEnd = closingAngle(in: text, from: index) else { return .needMore }
         let name = text[index ..< nameEnd]
-        guard !name.isEmpty, !name.contains(where: \.isWhitespace) else {
+        guard Self.acceptsFunctionName(name) else {
             return .malformed(consumed: text.unicodeScalars.index(after: nameEnd))
         }
         index = text.unicodeScalars.index(after: nameEnd)
 
         var parameters: [(name: String, value: Substring)] = []
+        // By Unicode scalar (`ToolParserFixes`): a prepend or combining mark
+        // next to a tag forms one `Character` with its `<` or `>`, which a
+        // `Character` match misses (C3, C4).
+        let byScalar = ToolParserFixes.isEnabled
 
         while true {
-            while index < text.endIndex, text[index].isWhitespace {
-                index = text.index(after: index)
+            if byScalar {
+                // Whitespace, with any marks extending it: a mark on a space
+                // between parameters was skipped with it as one `Character`
+                // before, and the reference ignores text there.
+                let scalars = text.unicodeScalars
+                var afterWhitespace = false
+                while index < text.endIndex {
+                    let properties = scalars[index].properties
+                    if properties.isWhitespace {
+                        afterWhitespace = true
+                    } else if !(afterWhitespace && properties.isGraphemeExtend) {
+                        break
+                    }
+                    index = scalars.index(after: index)
+                }
+            } else {
+                while index < text.endIndex, text[index].isWhitespace {
+                    index = text.index(after: index)
+                }
             }
             guard index < text.endIndex else {
                 if allowMissingFunctionClose {
@@ -106,22 +132,104 @@ enum QwenXMLPayloadScanner {
                 return .needMore
             }
             let parameterName = text[index ..< parameterNameEnd]
-            guard !parameterName.isEmpty, !parameterName.contains(where: \.isWhitespace) else {
+            guard Self.acceptsParameterName(parameterName) else {
                 return .malformed(consumed: text.unicodeScalars.index(after: parameterNameEnd))
             }
             let valueStart = text.unicodeScalars.index(after: parameterNameEnd)
 
-            // The parameter value is opaque text up to the first
-            // `</parameter>`. An unterminated value may simply need more input;
-            // the bounded buffer upstream decides when to give up.
+            // The parameter value is opaque text up to its closing
+            // `</parameter>` (`QwenXMLValueClose`). An unterminated value may
+            // simply need more input; the bounded buffer upstream decides when
+            // to give up.
             guard
-                let valueEnd = text.range(
-                    of: parameterClose, range: valueStart ..< text.endIndex)
+                let valueEnd = valueClose(
+                    in: text, from: valueStart, byScalar: byScalar,
+                    final: allowMissingFunctionClose)
             else { return .needMore }
             parameters.append(
                 (name: String(parameterName), value: text[valueStart ..< valueEnd.lowerBound]))
             index = valueEnd.upperBound
         }
+    }
+
+    /// A parameter name: everything up to its `>` but a line break, as vLLM's
+    /// `qwen3_coder` reads `<parameter=(.*?)>`, so a declared property named
+    /// `first name`, `geo.lat` or `δ_value` reads (`ToolParserFixes`). Off, a
+    /// name holds no whitespace.
+    static func acceptsParameterName(_ name: some StringProtocol) -> Bool {
+        guard !name.isEmpty else { return false }
+        guard ToolParserFixes.isEnabled else { return !name.contains(where: \.isWhitespace) }
+        return !name.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
+    }
+
+    /// A function name: read like a parameter name (`acceptsParameterName`),
+    /// everything up to its `>` but a line break, as vLLM's `qwen3_coder`
+    /// reads `<function=(.*?)>`. Whether the name is declared is the
+    /// format's own check. Off (`ToolParserFixes`), it holds no whitespace.
+    static func acceptsFunctionName(_ name: some StringProtocol) -> Bool {
+        acceptsParameterName(name)
+    }
+
+    /// The `</parameter>` that closes the value starting at `start`, or `nil`
+    /// when the text ends before one is decided: the first one followed by
+    /// optional ASCII whitespace and `<parameter=` or `</function>`
+    /// (`QwenXMLValueClose`), or, off, the first one.
+    ///
+    /// - Parameter final: the text is complete (end-of-stream repair), so a
+    ///   `</parameter>` followed by nothing but that whitespace closes the
+    ///   last parameter of a call missing its `</function>`, as before.
+    static func valueClose(
+        in text: Substring, from start: String.Index, byScalar: Bool, final: Bool
+    ) -> Range<String.Index>? {
+        let byRule = QwenXMLValueClose.isEnabled
+        let scalars = text.unicodeScalars
+        var from = start
+        while let candidate =
+            byScalar
+            ? scalarRange(of: parameterClose, in: text, from: from)
+            : text.range(of: parameterClose, range: from ..< text.endIndex)
+        {
+            guard byRule else { return candidate }
+            var lookahead = QwenXMLValueClose.Lookahead()
+            var index = candidate.upperBound
+            decide: while true {
+                guard index < scalars.endIndex else {
+                    return final && lookahead.hasReadOnlySeparators ? candidate : nil
+                }
+                switch lookahead.consume(scalars[index]) {
+                case .undecided: index = scalars.index(after: index)
+                case .close: return candidate
+                case .valueText: break decide
+                }
+            }
+            // Value text: a later `</parameter>` cannot start inside this one.
+            from = candidate.upperBound
+        }
+        return nil
+    }
+
+    /// The first occurrence of `literal` in `text` at or after `start`, by
+    /// Unicode scalar: a mark next to its `<` or `>` does not hide it.
+    static func scalarRange(
+        of literal: String, in text: Substring, from start: String.Index
+    ) -> Range<String.Index>? {
+        let needle = Array(literal.utf8)
+        let utf8 = text.utf8
+        guard let first = needle.first else { return nil }
+        var index = start
+        while index < utf8.endIndex {
+            guard let candidate = utf8[index...].firstIndex(of: first) else { return nil }
+            var end = candidate
+            var matched = 0
+            while matched < needle.count, end < utf8.endIndex, utf8[end] == needle[matched] {
+                matched += 1
+                end = utf8.index(after: end)
+            }
+            if matched == needle.count { return candidate ..< end }
+            guard end < utf8.endIndex else { return nil }
+            index = utf8.index(after: candidate)
+        }
+        return nil
     }
 
     /// The first `>` at or after `index`, found by Unicode scalar.
@@ -162,6 +270,23 @@ enum QwenXMLPayloadScanner {
             payload[parsed.end...].allSatisfy(\.isWhitespace)
         else { return nil }
         return parsed.toolCall(tools: tools)
+    }
+
+    /// Trims a single leading and trailing line feed, as the Qwen3 Coder
+    /// reference implementation does (it formats values on their own line).
+    /// By Unicode scalar: a value ending in a carriage return keeps it. With
+    /// `ToolParserFixes` off, by `Character`, so a trailing CR LF stays whole.
+    static func trimmingFramingNewlines(_ value: String) -> String {
+        guard ToolParserFixes.isEnabled else {
+            var value = value
+            if value.hasPrefix("\n") { value = String(value.dropFirst()) }
+            if value.hasSuffix("\n") { value = String(value.dropLast()) }
+            return value
+        }
+        var scalars = value.unicodeScalars[...]
+        if scalars.first == "\n" { scalars = scalars.dropFirst() }
+        if scalars.last == "\n" { scalars = scalars.dropLast() }
+        return String(String.UnicodeScalarView(scalars))
     }
 
     /// Strip the optional framing tags from `content`, returning the payload a
@@ -208,6 +333,16 @@ enum QwenXMLPayloadScanner {
         in text: Substring,
         at index: String.Index
     ) -> LiteralMatch {
+        if ToolParserFixes.isEnabled {
+            let scalars = text.unicodeScalars
+            var textIndex = index
+            for scalar in literal.unicodeScalars {
+                guard textIndex < scalars.endIndex else { return .needMore }
+                guard scalars[textIndex] == scalar else { return .noMatch }
+                textIndex = scalars.index(after: textIndex)
+            }
+            return .matched(after: textIndex)
+        }
         var literalIndex = literal.startIndex
         var textIndex = index
         while literalIndex < literal.endIndex {
@@ -227,17 +362,38 @@ extension QwenXMLPayloadScanner.Payload {
     /// Every caller — the native ``XMLFunctionParser`` and ``Qwen35ToolCallParser``
     /// paths as well as cross-dialect recovery — funnels through this method, so
     /// argument extraction cannot drift between them.
+    ///
+    /// The arguments keep the order the parameters were written in
+    /// (`ToolArgumentOrder`). A repeated parameter keeps its first value and
+    /// the repeat is dropped (`ToolParserFixes`), so every JSON reader of the
+    /// arguments agrees; this deviates on purpose from the reference parser,
+    /// which keeps the last. With `ToolParserFixes` off the last value wins,
+    /// in the dictionary. A value JSON cannot carry also keeps the dictionary.
     func toolCall(tools: [[String: any Sendable]]?) -> ToolCall {
         var arguments: [String: any Sendable] = [:]
+        var pairs: [ToolCall.ArgumentPair] = []
+        let ordered = ToolArgumentOrder.isEnabled
+        let firstWins = ToolParserFixes.isEnabled
         for parameter in parameters {
-            var value = String(parameter.value)
-            // Trim a single leading/trailing newline (matching the Qwen3 Coder
-            // reference implementation, which formats values on their own line).
-            if value.hasPrefix("\n") { value = String(value.dropFirst()) }
-            if value.hasSuffix("\n") { value = String(value.dropLast()) }
-            arguments[parameter.name] = convertParameterValue(
+            if firstWins, arguments[parameter.name] != nil {
+                QwenXMLPayloadScanner.log.debug(
+                    "Dropped a repeat of parameter \(parameter.name) in a call to \(name); its first value is kept"
+                )
+                continue
+            }
+            let value = QwenXMLPayloadScanner.trimmingFramingNewlines(String(parameter.value))
+            let converted = convertParameterValue(
                 value, paramName: parameter.name, funcName: name, tools: tools,
                 resolvingReferences: true)
+            arguments[parameter.name] = converted
+            if ordered {
+                pairs.append(.init(name: parameter.name, value: JSONValue.from(converted)))
+            }
+        }
+        if ordered, arguments.count == pairs.count,
+            let function = try? ToolCall.Function(name: name, argumentPairs: pairs)
+        {
+            return ToolCall(function: function)
         }
         return ToolCall(function: .init(name: name, arguments: arguments))
     }
@@ -274,15 +430,21 @@ enum ToolCallFrameScanner {
     static func marker(_ marker: String, mayHaveArrivedIn text: String, appendedByteCount: Int)
         -> Bool
     {
+        // Literally with `ToolParserFixes`: a mark joined to the marker's `<`
+        // or `>` in one `Character` does not hide it.
+        let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
         let window = appendedByteCount + marker.utf8.count - 1
-        guard window < text.utf8.count else { return text.contains(marker) }
-        return Substring(text.utf8.suffix(window)).contains(marker)
+        guard window < text.utf8.count else {
+            return text.range(of: marker, options: literal) != nil
+        }
+        return Substring(text.utf8.suffix(window)).range(of: marker, options: literal) != nil
     }
 
     /// The index just past the frame's structural close, or `nil` when the
     /// buffer does not yet contain a complete frame. `text` must begin with
     /// `<tool_call>`.
     static func frameEnd(in text: String) -> String.Index? {
+        if ToolParserFixes.isEnabled { return scalarFrameEnd(in: text) }
         guard text.hasPrefix(startTag) else { return nil }
         var payloadStart = text.index(text.startIndex, offsetBy: startTag.count)
         while payloadStart < text.endIndex, text[payloadStart].isWhitespace {
@@ -326,5 +488,59 @@ enum ToolCallFrameScanner {
             return nil
         }
         return text.range(of: endTag).map(\.upperBound)
+    }
+
+    /// `frameEnd` by Unicode scalar (`ToolParserFixes`). A `Character` joins a
+    /// combining mark, ZWJ or VS16 after `</tool_call>` with its `>`, so a
+    /// `Character` prefix check missed the close: the call and the text after
+    /// it were lost.
+    private static func scalarFrameEnd(in text: String) -> String.Index? {
+        let scalars = text.unicodeScalars
+        guard scalars.starts(with: startTag.unicodeScalars) else { return nil }
+        var payloadStart = scalars.index(
+            scalars.startIndex, offsetBy: startTag.unicodeScalars.count)
+        while payloadStart < scalars.endIndex, scalars[payloadStart].properties.isWhitespace {
+            payloadStart = scalars.index(after: payloadStart)
+        }
+        guard payloadStart < scalars.endIndex else { return nil }
+
+        // The end tag after the payload's own close (and any whitespace).
+        func close(after end: String.Index) -> String.Index? {
+            var after = end
+            while after < scalars.endIndex, scalars[after].properties.isWhitespace {
+                after = scalars.index(after: after)
+            }
+            guard after < scalars.endIndex, scalars[after...].starts(with: endTag.unicodeScalars)
+            else {
+                return nil
+            }
+            return scalars.index(after, offsetBy: endTag.unicodeScalars.count)
+        }
+
+        if scalars[payloadStart] == "{" {
+            let jsonScanner = JSONLeadingObjectScanner(startCharacter: "{")
+            let payloadAndSuffix = String(text[payloadStart...])
+            guard let split = jsonScanner.splitLeadingObject(from: payloadAndSuffix) else {
+                return nil
+            }
+            return close(
+                after: scalars.index(payloadStart, offsetBy: split.object.unicodeScalars.count))
+        }
+
+        if scalars[payloadStart...].starts(with: QwenXMLPayloadScanner.functionOpen.unicodeScalars)
+        {
+            guard
+                case .complete(let payload) = QwenXMLPayloadScanner.scan(text[payloadStart...])
+            else { return nil }
+            return close(after: payload.end)
+        }
+
+        // A split `<function=` prefix may still complete; anything else uses
+        // the first textual close.
+        if QwenXMLPayloadScanner.functionOpen.unicodeScalars.starts(with: scalars[payloadStart...])
+        {
+            return nil
+        }
+        return text.range(of: endTag, options: .literal).map(\.upperBound)
     }
 }

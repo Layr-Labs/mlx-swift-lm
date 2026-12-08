@@ -26,12 +26,42 @@ import MLXLMCommon
 /// streams) take one row per group with that group's weight slice.
 /// x is read through its strides (a split or sliced view is not copied).
 /// Diagnostic only: `DARKBLOOM_QWEN4_RMSNORM_KERNEL=0`.
+///
+/// `simdGroups` (`qwen4_moe` rows of 1,024 values or more): the same values
+/// on a threadgroup of MLX's real SIMD groups (`simdGroupsKernel`). SIMD
+/// group v computes virtual SIMD group v's totals and `simd_sum`, and lane l
+/// of the second `simd_sum` reads group l's partial, so every `simd_sum` sees
+/// the same values in the same lanes and every output keeps its bits. One
+/// SIMD group playing sixteen in turn is a serial chain on the step's
+/// critical path (23-33 us per 4 x 2,048 call on sd2).
 enum Qwen4ExpRMSNormKernel {
     static let enabledByEnvironment =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RMSNORM_KERNEL"] != "0"
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    static let simdGroupsEnvironmentKey = "DARKBLOOM_QWEN4_RMSNORM_SG"
+
+    /// `simdGroupsEnvironmentKey` as this process started with it. On unless
+    /// `0/false/no/off`.
+    static let simdGroupsEnabledInProcess = simdGroupsEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+
+    static func simdGroupsEnabled(environment: [String: String]) -> Bool {
+        let raw = environment[simdGroupsEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    /// Whether a model of `modelType` puts its wide norms on the real SIMD
+    /// groups (`qwen4_moe`, the switch on).
+    static func simdGroupsApplies(
+        modelType: String?, enabled: Bool = simdGroupsEnabledInProcess
+    ) -> Bool {
+        guard enabled, let modelType else { return false }
+        return modelType.hasPrefix("qwen4_moe")
+    }
 
     /// Rows of one call the launch serves: decode, verify windows and
     /// multirow decode (prompt chunks keep the expression).
@@ -55,9 +85,12 @@ enum Qwen4ExpRMSNormKernel {
     /// `Qwen4ExpRMSNorm(x)` for `weight [D]` (no groups) or `weight [G·D]`
     /// with `groupSize` D (each D-wide group of the last axis normalized with
     /// its own weight slice, as the module's reshape does), or nil where not
-    /// covered.
+    /// covered. `simdGroups`: rows of 1,024 values or more on the real SIMD
+    /// groups (`simdGroupsKernel`, the same bits); the caller passes
+    /// `simdGroupsApplies(modelType:)`.
     static func apply(
-        _ x: MLXArray, weight: MLXArray, eps: Float, groupSize: Int? = nil
+        _ x: MLXArray, weight: MLXArray, eps: Float, groupSize: Int? = nil,
+        simdGroups: Bool = false
     ) -> MLXArray? {
         guard isEnabled, Device.defaultDevice().deviceType == .gpu, x.ndim >= 1 else {
             return nil
@@ -71,13 +104,16 @@ enum Qwen4ExpRMSNormKernel {
         else { return nil }
         let rows = x.size / dimensions
         guard rows >= 1, rows <= maxRows else { return nil }
-        let outputs = kernel(
+        let threads = reduceThreads(rowSize: dimensions)
+        // One SIMD group per row where MLX's reduction has one anyway.
+        let wide = simdGroups && threads > 32
+        let outputs = (wide ? simdGroupsKernel : kernel)(
             [x, weight, MLXArray([eps])],
             template: [
                 ("T", x.dtype), ("D", dimensions),
-                ("TG", reduceThreads(rowSize: dimensions)), ("G", width / dimensions),
+                ("TG", threads), ("G", width / dimensions),
             ],
-            grid: (32, 1, rows), threadGroup: (32, 1, 1),
+            grid: (wide ? threads : 32, 1, rows), threadGroup: (wide ? threads : 32, 1, 1),
             outputShapes: [x.shape], outputDTypes: [x.dtype])
         return outputs[0]
     }
@@ -152,6 +188,75 @@ enum Qwen4ExpRMSNormKernel {
             }
             """,
         ensureRowContiguous: false)
+
+    /// `kernel` on TG threads per row (NS = TG / 32 real SIMD groups): thread
+    /// t = 32 v + lane computes `kernel`'s virtual thread t, and the second
+    /// `simd_sum` reads SIMD group l's partial in lane l, as `kernel`'s lane l
+    /// holds virtual group l's. The same values in every `simd_sum` and the
+    /// same per-value arithmetic.
+    private static let simdGroupsKernel = MLXFast.metalKernel(
+        name: "qwen4_exp_rms_norm_rows_sg",
+        inputNames: ["x", "w", "eps"],
+        outputNames: ["y"],
+        source: """
+            constexpr int N_READS = 4;
+            constexpr int NS = TG / 32;
+            constexpr int BLOCKS = D / (TG * N_READS);
+            constexpr int PER_THREAD = BLOCKS * N_READS;
+            threadgroup float partials[NS];
+            const uint lane = thread_index_in_simdgroup;
+            const uint v = simdgroup_index_in_threadgroup;
+            const uint row = threadgroup_position_in_grid.z;
+            const int64_t base = elem_to_loc(int64_t(row) * D, x_shape, x_strides, x_ndim);
+            const int64_t step = x_strides[x_ndim - 1];
+            const int t = int(v) * 32 + int(lane);
+            float values[PER_THREAD];
+            float total = 0.0f;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float xv = static_cast<float>(x[base + idx * step]);
+                  values[blk * N_READS + i] = xv;
+                  const float squared = xv * xv;
+                  total = squared + total;
+                }
+              }
+              // `row_reduce_looped`'s aggregation over its one row.
+              total = 0.0f + total;
+            }
+            const float partial = simd_sum(total);
+            if (lane == 0) {
+              partials[v] = partial;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Every SIMD group sums the same NS partials in the same lanes.
+            const float sum = simd_sum(int(lane) < NS ? partials[lane] : 0.0f);
+            float inv;
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              const float mean = sum * (1.0f / float(D));
+              const float shifted = mean + eps[0];
+              inv = metal::precise::rsqrt(shifted);
+            }
+            {
+              #pragma clang fp reassociate(off)
+              #pragma clang fp contract(off)
+              for (int blk = 0; blk < BLOCKS; ++blk) {
+                for (int i = 0; i < N_READS; ++i) {
+                  const int idx = blk * TG * N_READS + t * N_READS + i;
+                  const float normed = values[blk * N_READS + i] * inv;
+                  const float scale = 1.0f
+                      + static_cast<float>(w[((row % uint(G)) * D + idx) * w_strides[0]]);
+                  y[size_t(row) * D + idx] = static_cast<T>(normed * scale);
+                }
+              }
+            }
+            """,
+        ensureRowContiguous: false)
 }
 
 /// The QSA indexer's query prework in ONE launch: `q_layernorm`
@@ -197,7 +302,7 @@ enum Qwen4ExpIndexQueryKernel {
             [projected, weight, MLXArray([eps]), positions, invFreq],
             template: [
                 ("T", projected.dtype), ("D", dimensions), ("H", heads),
-                ("L", length), ("ROT", rotaryDim),
+                ("ROT", rotaryDim),
             ],
             grid: (32, 1, batch * length * heads), threadGroup: (32, 1, 1),
             outputShapes: [[batch, length, heads, dimensions]], outputDTypes: [projected.dtype])
@@ -213,6 +318,9 @@ enum Qwen4ExpIndexQueryKernel {
             constexpr int BLOCKS = D / (32 * N_READS);
             constexpr int HALF = ROT / 2;
             const uint lane = thread_index_in_simdgroup;
+            // The window length at run time (a template would compile a
+            // kernel per distinct length).
+            const uint L = uint(x_shape[1]);
             const uint row = threadgroup_position_in_grid.z;
             const uint h = row % uint(H);
             const uint bl = row / uint(H);
@@ -336,7 +444,7 @@ enum Qwen4ExpQSAQKKernel {
             [q, k, qWeight, kWeight, MLXArray([eps]), offsets, MLXArray([log2(base)])],
             template: [
                 ("T", q.dtype), ("D", dimensions), ("HQ", queryHeads), ("HK", keyHeads),
-                ("L", length), ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2),
+                ("ROT", rotaryDim), ("CONTRACT", contractOverride ?? 2),
             ],
             grid: (32, 1, batch * length * (queryHeads + keyHeads)), threadGroup: (32, 1, 1),
             outputShapes: [
@@ -355,6 +463,9 @@ enum Qwen4ExpQSAQKKernel {
             constexpr int BLOCKS = D / (32 * N_READS);
             constexpr int HALF = ROT / 2;
             const uint lane = thread_index_in_simdgroup;
+            // The window length at run time (a template would compile a
+            // kernel per distinct length).
+            const uint L = uint(xq_shape[1]);
             uint row = threadgroup_position_in_grid.z;
             const uint total_q = uint(xq_shape[0]) * uint(HQ) * uint(L);
             const bool is_q = row < total_q;

@@ -184,7 +184,13 @@ enum PagedSegmentTransfers {
         }
     }
 
-    static func gather(group: PagedKVGroup, pages: [Int32], firstSlot: Int, count: Int)
+    /// `views` (Qwen4's prompt-chunk gather, `PagedLayerCache.qwen4PrefillGatherViews`):
+    /// K and V are views of the one combined gather. The integer subscripts
+    /// are `take`s that copy each half while the combined destination is still
+    /// live, two ranges' bytes at once. Same values.
+    static func gather(
+        group: PagedKVGroup, pages: [Int32], firstSlot: Int, count: Int, views: Bool = false
+    )
         -> (keys: MLXArray, values: MLXArray)
     {
         if group.key.isAsymmetric {
@@ -192,6 +198,9 @@ enum PagedSegmentTransfers {
                 group: group, pages: pages, firstSlot: firstSlot, count: count)
         }
         let ordered = gatherCombined(group: group, pages: pages, firstSlot: firstSlot, count: count)
+        if views {
+            return (ordered[0 ..< 1].squeezed(axis: 0), ordered[1 ..< 2].squeezed(axis: 0))
+        }
         return (ordered[0], ordered[1])
     }
 
@@ -226,8 +235,15 @@ enum PagedSegmentTransfers {
     /// slot order: several rows' ranges concatenated read in one pass per
     /// segment (Qwen4 exact multirow attention); a row's columns hold the
     /// same values its own gather returns.
+    ///
+    /// `capacity` (unquantized groups only; `PagedGatherCapacity`): the
+    /// output is `[2, 1, H, max(slots, capacity), D]`, the gathered slots in
+    /// its first `slots.count` columns (the kernel indexes by the output's
+    /// own column count) and zeros after them, which no caller reads. A
+    /// stable capacity keeps the allocation's size across decode steps whose
+    /// key counts grow, so it is reused from MLX's buffer cache.
     static func gatherCombined(
-        group: PagedKVGroup, slots: [Int32],
+        group: PagedKVGroup, slots: [Int32], capacity: Int? = nil,
         publishReadFence: Bool = true, stream: StreamOrDevice = .default
     ) -> MLXArray {
         precondition(
@@ -238,7 +254,9 @@ enum PagedSegmentTransfers {
         guard count > 0 else {
             return MLXArray.zeros([2, 1, h, 0, d], dtype: group.dtype, stream: stream)
         }
-        let output = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype, stream: stream)
+        let columns =
+            group.key.quantization == nil ? max(count, capacity ?? count) : count
+        let output = MLXArray.zeros([2, 1, h, columns, d], dtype: group.dtype, stream: stream)
         var fence = group.writeFence
         for (segment, triples) in buckets(group: group, slots: slots) {
             let offset = group.key.quantization == nil ? [] : [quantizedValueBase(segment)]

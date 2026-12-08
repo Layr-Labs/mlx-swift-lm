@@ -1028,6 +1028,48 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
     let cacheProvider: CBv2LayerCacheProvider
     let model: CBv2SteppableModel
+    /// `CBv2IdleWakeModel` (Qwen4, `DARKBLOOM_QWEN4_IDLE_WAKE`): enqueue kicks an
+    /// idle loop and the idle recheck backs off. False for every model that does
+    /// not opt in, which then runs today's statements.
+    lazy var idleWake: Bool = (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? false
+    /// `CBv2IdleWakeModel.cbv2IdleWakeLongBackoff` (Qwen4,
+    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`), under the idle wake only.
+    lazy var idleWakeLongBackoff: Bool =
+        idleWake && ((model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? false)
+    /// `CBv2IdleWakeModel.cbv2IdleWakeCoalesce` (Qwen4,
+    /// `DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE`), under the idle wake only; the open
+    /// window after a kick woke the idle engine (its start, the step count it
+    /// was opened at, its generation), and the enqueues that joined windows.
+    lazy var idleWakeCoalesce: Bool =
+        idleWake && ((model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false)
+    var idleKickWindowOpen = false
+    var idleKickWindowStartNanos: UInt64 = 0
+    var idleKickWindowStepMark = -1
+    var idleKickWindowGeneration: UInt64 = 0
+    var idleKickJoinCount = 0
+    /// The window's strict timer on the engine queue (made on first use).
+    var idleKickWindowTimer: DispatchSourceTimer?
+    /// For deterministic tests only: this loop's coalescing window (quiet gap,
+    /// cap) in place of the defaults. Internal (`@testable import`), never env.
+    var idleKickWindowForTesting: (quietNanos: UInt64, capNanos: UInt64)?
+    var idleRecheckGeneration: UInt64 = 0
+    var idleRecheckPending = false
+    var idleWakeStepMark = -1
+    var idleWakeSinceNanos: UInt64 = 0
+    var enqueueKickCount = 0
+    var idleRecheckFireCount = 0
+    /// Idle residency heartbeat (`setIdleResidencyHeartbeat`): 0 is off.
+    var idleHeartbeatNanos: UInt64 = 0
+    var idleHeartbeatLastNanos: UInt64 = 0
+    var idleHeartbeatStepMark = -1
+    var idleHeartbeatCount = 0
+    var idleHeartbeatScratch: MLXArray?
+    /// `CBv2PromptLayerSubmissionModel` (Qwen4 A3B,
+    /// `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT`): steps carrying prompt work submit
+    /// their layers early when neither the config nor the shared environment set
+    /// a stride. False for every model that does not opt in.
+    lazy var submitsPromptLayersEarly: Bool =
+        (model as? any CBv2PromptLayerSubmissionModel)?.cbv2SubmitsPromptLayersEarly ?? false
     let sampler: CBv2StepSampler
     let detokenizerFactory: CBv2DetokenizerFactory
     let layerKinds: [CBv2LayerKind]
@@ -2344,6 +2386,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         residentPrefixProbe: CBv2PagedPrefixProbe? = nil,
         multimodal: CBv2ResolvedMultimodal? = nil
     ) {
+        let enqueueCalledNanos = DispatchTime.now().uptimeNanoseconds
         engineQueue.async { [self] in
             defer {
                 gauges.endSubmit()
@@ -2395,7 +2438,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             do {
                 let record = try scheduler.enqueue(request)
                 record.timing.prefixLookupNanos = prefixLookup.lookupNanos
+                record.timing.enqueueBacklogNanos =
+                    record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
                 armLease(for: request)
+                if idleWake { kickIdleEngineIfPending() }
                 detokenizers[request.id] =
                     detokenizerFactory.makeDetokenizer(
                         stopStrings: request.stopStrings, scope: request.stopStringScope)
@@ -2471,6 +2517,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         residentPrefixProbe: CBv2PagedPrefixProbe? = nil,
         admission: CBv2FirstTokenDeadlineAdmission
     ) async -> CBv2FirstTokenDeadlineEnqueueOutcome {
+        let enqueueCalledNanos = DispatchTime.now().uptimeNanoseconds
         guard let submissionGeneration = registeredStreamGeneration(for: request.id) else {
             releaseAbandonedAdoption(prefixLookup.adoption)
             gauges.endSubmit()
@@ -2608,6 +2655,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                     do {
                         let record = try scheduler.enqueue(request)
                         record.timing.prefixLookupNanos = prefixLookup.lookupNanos
+                        record.timing.enqueueBacklogNanos =
+                            record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
+                        if idleWake { kickIdleEngineIfPending() }
                         let residentMatch = residentPrefixProbe.flatMap {
                             residentPrefixBackend?.longestResidentPrefix(for: $0)
                         }
@@ -3358,6 +3408,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             (cacheProvider as? CBv2CompositionInvalidating)?.releaseBoundRows()
             // Retained free KV segments return to the allocator once idle.
             (backend as? PagedKVBackend)?.pool.releaseRetainedSegmentsIfIdle()
+            if idleHeartbeatNanos > 0 { idleResidencyHeartbeatIfDue() }
             // An issued GLM pool keeps every segment it ever committed; return
             // the free ones once the engine has idled `nativeSegmentReleaseIdleNanos`.
             if !draining, nativeIdleSegmentReleaseDue() {
@@ -3456,6 +3507,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     private func scheduleIdleRecheck() {
+        if idleWake { return scheduleWakeableIdleRecheck() }
         engineQueue.asyncAfter(deadline: .now() + config.idleRecheckInterval) { [weak self] in
             self?.engineStep()
         }
@@ -4532,7 +4584,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 certified, tokens: tokens, requestIDs: ids, stepIndex: stepCount)
             noteCertifiedStep(certified)
         } else {
-            nonFinite = CBv2NonFiniteLogits.flags(last)
+            nonFinite = stepNonFiniteFlags(last)
             sampled = sampler.sample(
                 logits: last, params: params, requestIDs: ids, stepIndex: stepCount,
                 pendingSampledTokens: lazyTokens,
@@ -4796,7 +4848,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                     stepIndex: stepCount)
                 noteCertifiedStep(certified)
             } else {
-                decodeNonFinite = CBv2NonFiniteLogits.flags(last)
+                decodeNonFinite = stepNonFiniteFlags(last)
                 decodeSampled = sampler.sample(
                     logits: last,
                     params: decodeRows.map(\.rec.request.sampling),
@@ -7324,4 +7376,192 @@ public final class EngineLoopV2: @unchecked Sendable {
             operation.waiter.resume(returning: .capacityRejected)
         }
     }
+}
+
+// MARK: - Idle residency heartbeat (`EngineV2.setIdleResidencyHeartbeat`)
+
+extension EngineLoopV2 {
+    /// Sets the idle residency heartbeat (nil or zero: off; otherwise at least
+    /// 100 ms). Off unless a caller sets it: today only the provider's Qwen4
+    /// wired residency, while its ticket is held. The driver drops a process's
+    /// Metal residency sets once its GPU queue has idled ~1.8-2.5 s (BATCH mi3);
+    /// one tiny command buffer per interval of continuous idle keeps them
+    /// resident, so the first request after a long idle does not re-wire the
+    /// model. Keep the interval well under 1.8 s.
+    func setIdleResidencyHeartbeat(interval: Duration?) {
+        let nanos: UInt64
+        if let interval, interval > .zero {
+            let components = interval.components
+            let whole = UInt64(clamping: components.seconds).multipliedReportingOverflow(
+                by: 1_000_000_000)
+            let total =
+                whole.overflow
+                ? UInt64.max : whole.partialValue &+ UInt64(components.attoseconds / 1_000_000_000)
+            nanos = max(total, 100_000_000)
+        } else {
+            nanos = 0
+        }
+        engineQueue.async { [weak self] in
+            guard let self else { return }
+            self.idleHeartbeatNanos = nanos
+            self.idleHeartbeatStepMark = -1
+        }
+    }
+
+    /// The idle branch's check (engine queue). A step since the last check
+    /// restarts the clock; after `idleHeartbeatNanos` of continuous idle, one tiny
+    /// evaluation on the engine's stream, then the clock restarts. Never while
+    /// draining, stopped, or on a natively tracked engine.
+    func idleResidencyHeartbeatIfDue() {
+        guard running, !draining, nativeShutdownState == nil else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if stepCount != idleHeartbeatStepMark {
+            idleHeartbeatStepMark = stepCount
+            idleHeartbeatLastNanos = now
+            return
+        }
+        guard now &- idleHeartbeatLastNanos >= idleHeartbeatNanos else { return }
+        let scratch = idleHeartbeatScratch ?? MLXArray.zeros([16], dtype: .float32)
+        idleHeartbeatScratch = scratch
+        eval(scratch + 1)
+        idleHeartbeatCount += 1
+        idleHeartbeatLastNanos = DispatchTime.now().uptimeNanoseconds
+    }
+
+    /// Tests: heartbeats sent so far. Read on the engine queue.
+    var idleHeartbeatCountForTesting: Int { onEngineQueueSync { idleHeartbeatCount } }
+}
+
+// MARK: - Idle wake (`CBv2IdleWakeModel`): enqueue kick + idle recheck backoff
+
+extension EngineLoopV2 {
+    /// Continuous true idle (no work, not draining) after which the recheck
+    /// backs off, and the backed-off period: 25 ms from 100 ms of idle, 200 ms
+    /// from 1 s (`idleWakeLongBackoff`). A backed-off recheck never sleeps past the residency
+    /// heartbeat's due time, so the heartbeat (<= 1.2 s) stays on time; retained
+    /// segments release after 30 s.
+    static let idleWakeBackoffAfterNanos: UInt64 = 100_000_000
+    static let idleWakeBackoffSeconds: TimeInterval = 0.025
+    static let idleWakeLongBackoffAfterNanos: UInt64 = 1_000_000_000
+    static let idleWakeLongBackoffSeconds: TimeInterval = 0.2
+
+    /// `scheduleIdleRecheck` under `idleWake`: the same recheck, marked live by a
+    /// generation so an enqueue kick can supersede it, and backed off while the
+    /// loop has been truly idle for 100 ms. With work waiting (nothing fits) or
+    /// while draining it keeps `config.idleRecheckInterval`.
+    func scheduleWakeableIdleRecheck() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if stepCount != idleWakeStepMark {
+            idleWakeStepMark = stepCount
+            idleWakeSinceNanos = now
+        }
+        let idleFor = now &- idleWakeSinceNanos
+        let backOff =
+            !draining && !scheduler.hasWork
+            && idleFor >= Self.idleWakeBackoffAfterNanos
+        var stage =
+            idleWakeLongBackoff && idleFor >= Self.idleWakeLongBackoffAfterNanos
+            ? Self.idleWakeLongBackoffSeconds : Self.idleWakeBackoffSeconds
+        // Wake for the residency heartbeat when it is due (it fires from the
+        // idle branch); a due time already past (it cannot fire) bounds nothing.
+        if backOff, idleHeartbeatNanos > 0 {
+            let due = idleHeartbeatLastNanos &+ idleHeartbeatNanos
+            if due > now { stage = min(stage, TimeInterval(due - now) / 1e9) }
+        }
+        let delay =
+            backOff
+            ? max(config.idleRecheckInterval, stage)
+            : config.idleRecheckInterval
+        idleRecheckGeneration &+= 1
+        let generation = idleRecheckGeneration
+        idleRecheckPending = true
+        engineQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, generation == self.idleRecheckGeneration else { return }
+            self.idleRecheckPending = false
+            self.idleRecheckFireCount += 1
+            self.engineStep()
+        }
+    }
+
+    /// Runs inside an enqueue's engine-queue frame. With an idle recheck pending
+    /// (the loop is idle), supersede it and step right after this frame. With
+    /// none pending, a step chain is in flight and picks the request up. Either
+    /// way exactly one chain continues.
+    func kickIdleEngineIfPending() {
+        // `idleWakeCoalesce`: an enqueue while the window a kick opened is still
+        // open (no step has run since) joins it and pushes its step out.
+        if idleKickWindowOpen {
+            if stepCount == idleKickWindowStepMark {
+                idleKickJoinCount += 1
+                scheduleIdleKickWindowStep()
+                return
+            }
+            idleKickWindowOpen = false
+        }
+        guard idleRecheckPending else { return }
+        idleRecheckGeneration &+= 1
+        idleRecheckPending = false
+        enqueueKickCount += 1
+        if idleWakeCoalesce {
+            idleKickWindowOpen = true
+            idleKickWindowStartNanos = DispatchTime.now().uptimeNanoseconds
+            idleKickWindowStepMark = stepCount
+            scheduleIdleKickWindowStep()
+            return
+        }
+        engineQueue.async { [weak self] in self?.engineStep() }
+    }
+
+    /// The quiet gap after the latest enqueue and the cap after the kick.
+    static let idleKickQuietNanos: UInt64 = 400_000
+    static let idleKickCapNanos: UInt64 = 1_500_000
+
+    /// (Re)arms the window's step: `idleKickQuietNanos` after now, never past
+    /// the cap, on a strict timer with no leeway (`asyncAfter`'s GCD leeway,
+    /// max(10 % of the delay, 1 ms), would hold a lone request ~1 ms longer).
+    /// Re-arming moves the one timer's deadline. The step runs only while the
+    /// window is open and no step ran since it opened (another chain then
+    /// serves the queued requests): exactly one chain continues.
+    func scheduleIdleKickWindowStep() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let window = idleKickWindowForTesting
+        let cap = idleKickWindowStartNanos &+ (window?.capNanos ?? Self.idleKickCapNanos)
+        let due = min(now &+ (window?.quietNanos ?? Self.idleKickQuietNanos), cap)
+        idleKickWindowGeneration &+= 1
+        let timer: DispatchSourceTimer
+        if let existing = idleKickWindowTimer {
+            timer = existing
+        } else {
+            timer = DispatchSource.makeTimerSource(flags: .strict, queue: engineQueue)
+            timer.setEventHandler { [weak self] in self?.idleKickWindowFired() }
+            timer.schedule(deadline: .distantFuture, repeating: .never, leeway: .nanoseconds(0))
+            timer.resume()
+            idleKickWindowTimer = timer
+        }
+        timer.schedule(
+            deadline: DispatchTime(uptimeNanoseconds: max(due, now)), repeating: .never,
+            leeway: .nanoseconds(0))
+    }
+
+    /// The window's timer fired (engine queue).
+    func idleKickWindowFired() {
+        guard idleKickWindowOpen else { return }
+        idleKickWindowOpen = false
+        guard stepCount == idleKickWindowStepMark else { return }
+        engineStep()
+    }
+
+    /// Tests: enqueue kicks fired, live idle rechecks fired, whether the loop
+    /// opted in. Read on the engine queue.
+    var enqueueKickCountForTesting: Int { onEngineQueueSync { enqueueKickCount } }
+    var idleKickJoinCountForTesting: Int { onEngineQueueSync { idleKickJoinCount } }
+    /// For deterministic tests only (internal, never env): sets this loop's
+    /// coalescing window, on the engine queue.
+    func setIdleKickWindowForTesting(quietNanos: UInt64, capNanos: UInt64) {
+        onEngineQueueSync {
+            idleKickWindowForTesting = (quietNanos: quietNanos, capNanos: capNanos)
+        }
+    }
+    var idleRecheckFireCountForTesting: Int { onEngineQueueSync { idleRecheckFireCount } }
+    var idleWakeForTesting: Bool { onEngineQueueSync { idleWake } }
 }

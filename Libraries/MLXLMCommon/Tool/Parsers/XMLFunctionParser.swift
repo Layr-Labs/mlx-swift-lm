@@ -11,8 +11,18 @@ import Foundation
 ///
 /// - the function close is the *structural* close rather than the first textual
 ///   `</function>`, so a parameter value may contain that literal verbatim;
-/// - every `<parameter=` must close with `</parameter>`;
+/// - every `<parameter=` must close with `</parameter>`: the first one
+///   followed by optional whitespace and the next tag (`QwenXMLValueClose`),
+///   so a value may hold that literal;
 /// - nothing but whitespace may follow the payload inside its frame.
+///
+/// The outer frame is another matter. `.xmlFunction` and `.nemotron` end a
+/// `<tool_call>` frame at the first textual `</tool_call>` (a bare Nemotron
+/// frame at the first `</function>`), as vLLM's non-greedy `qwen3_coder`
+/// does, so a value that holds that literal breaks the call: its frame ends
+/// early and its markup reaches the answer. Only `.qwen35`'s frame scanner
+/// (`Qwen35ToolFrameScanner`) closes a frame structurally. A model that
+/// writes such values should be served with `.qwen35`.
 ///
 /// A malformed payload yields `nil` instead of a partially populated call. This
 /// matters most at end of stream, where a truncated frame must be rejected
@@ -38,8 +48,17 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
 
     public func parseEOS(_ buffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         if !acceptBareFunction {
-            return buffer.components(separatedBy: startTag ?? "<tool_call>")
+            let calls = buffer.components(separatedBy: startTag ?? "<tool_call>")
                 .filter { !$0.isEmpty }.compactMap { parse(content: $0, tools: tools) }
+            // A value holding the start tag split one frame into pieces that
+            // do not parse. With `ToolParserFixes` the buffer is read as the
+            // one frame it is, as at its close; it still needs `</function>`.
+            if calls.isEmpty, ToolParserFixes.isEnabled,
+                let call = parse(content: buffer, tools: tools)
+            {
+                return [call]
+            }
+            return calls
         }
         guard let regex = try? NSRegularExpression(pattern: #"<function=[\s\S]*?</function>"#)
         else { return [] }
@@ -58,8 +77,9 @@ public struct XMLFunctionParser: ToolCallParser, Sendable {
         else { return nil }
 
         // Nemotron's bare `<function=...>` frame has no outer wrapper to bound
-        // it, so a repeated parameter name is ambiguous and refused.
-        if acceptBareFunction,
+        // it, so a repeated parameter name was refused. With `ToolParserFixes`
+        // its first value is kept, as on every Qwen XML format.
+        if acceptBareFunction, !ToolParserFixes.isEnabled,
             case .complete(let parsed) = QwenXMLPayloadScanner.scan(payload[...]),
             Set(parsed.parameters.map(\.name)).count != parsed.parameters.count
         {

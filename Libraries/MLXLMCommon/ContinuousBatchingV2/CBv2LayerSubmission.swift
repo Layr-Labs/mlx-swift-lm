@@ -146,6 +146,11 @@ extension EngineLoopV2 {
     func withLayerSubmission<R>(
         promptWork: @autoclosure () -> Bool = false, _ body: () throws -> R
     ) rethrows -> R {
+        if submitsPromptLayersEarly, config.layerSubmissionStride == nil,
+            CBv2LayerSubmission.configuredStride == 0
+        {
+            return try withPromptLayerSubmission(promptWork: promptWork(), body)
+        }
         let stride = config.layerSubmissionStride ?? CBv2LayerSubmission.configuredStride
         guard stride > 0 else { return try body() }
         let pool = (backend as? PagedKVBackend)?.pool
@@ -178,5 +183,29 @@ extension EngineLoopV2 {
             let start = rec.numComputedTokens - assignment.numTokens
             return rec.effectiveTokenCount - start > 1
         }
+    }
+}
+
+// MARK: - Prompt-step layer submission (`CBv2PromptLayerSubmissionModel`)
+
+extension EngineLoopV2 {
+    /// `withLayerSubmission` for a model that submits its prompt steps early: the
+    /// same exclusions (native tracking, metadata / packet observers, step-owned
+    /// attention, native bindings), stride 1, prompt steps only. Decode-only
+    /// steps run their body as today (the model's own scheduling).
+    fileprivate func withPromptLayerSubmission<R>(
+        promptWork: Bool, _ body: () throws -> R
+    ) rethrows -> R {
+        let pool = (backend as? PagedKVBackend)?.pool
+        guard promptWork, nativeShutdownState == nil, attentionMetadata == nil,
+            attentionPacket == nil, pool?.usesStepOwnedAttention != true,
+            pool?.nativeModelBinding == nil
+        else { return try body() }
+        layerSubmissionScopeSteps += 1
+        return try CBv2LayerSubmission.withScope(
+            stride: 1,
+            mayEvaluate: { !(pool?.writeValidation.isFaulted ?? false) },
+            afterFailedSubmission: { Stream.gpu.synchronize() },
+            body)
     }
 }

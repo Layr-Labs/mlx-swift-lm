@@ -325,7 +325,7 @@ extension EngineLoopV2 {
             }
             let lastLogits = logits[0..., -1, 0...]
             // Flag the model's logits before a host sampler can mask them in place.
-            decodeNonFinite = CBv2NonFiniteLogits.flags(lastLogits)
+            decodeNonFinite = stepNonFiniteFlags(lastLogits)
             decodeSampled = sampler.sample(
                 logits: lastLogits,
                 params: decodeRows.map(\.rec.request.sampling),
@@ -387,8 +387,20 @@ extension EngineLoopV2 {
                     }
                 }
             }
+            // A drafter that opts in (`stepHistoryRequiresSpeculativeStorage`)
+            // takes decode rows' history only where it would take it from
+            // ordinary decode (`mtpOrdinaryHistoryRows`): KV that takes
+            // speculative writes, so a row that can never draft queues none.
+            let storageGated =
+                (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?
+                .stepHistoryRequiresSpeculativeStorage == true
             for (index, row) in decodeRows.enumerated() {
                 guard let hidden, let source = hiddenIndex[index] else { continue }
+                if storageGated, let state = kvStates[row.rec.id],
+                    !Self.mtpStorageEligible(state)
+                {
+                    continue
+                }
                 try observeCommittedTarget(
                     row: row,
                     tokens: inputs[index ..< index + 1, 0...],
@@ -991,6 +1003,7 @@ extension EngineLoopV2 {
             acceptancePacket: acceptancePacket,
             draftIDs: draftIDs,
             lastHidden: target.hidden,
+            targetTokens: target.scores,
             shortlistIDs: target.shortlist?.ids,
             recurrentEvaluations: target.recurrent,
             policyTopTwoValues: target.policyTopTwo?.values,

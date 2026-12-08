@@ -285,11 +285,24 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     @ModuleInfo(key: "norm") var norm: Qwen3NextRMSNormGated
     @ModuleInfo(key: "out_proj") var outProj: Linear
 
+    /// Qwen4 (`qwen4_moe`) only: multi-row projection calls opt into the
+    /// exact tile QMV (`Qwen4ExpTileQMV`). False for every other model.
+    let qwen4Tile: Bool
+
+    /// Qwen4 (`qwen4_moe`) only: one-row calls of the fused in-projection and
+    /// `out_proj` take the narrow-tile QMV (`Qwen4ExpNarrowQMV`). False for
+    /// every other model.
+    let qwen4NarrowTile: Bool
+
     init(
         _ args: Qwen35TextConfiguration,
         qkNormalization: QwenGDNQKNormalization = .qwen35RMSScaled,
-        outputGate: QwenGatedNormActivation = .silu
+        outputGate: QwenGatedNormActivation = .silu,
+        qwen4Tile: Bool = false,
+        qwen4NarrowTile: Bool = false
     ) {
+        self.qwen4Tile = qkNormalization == .qwen4L2 && qwen4Tile
+        self.qwen4NarrowTile = qkNormalization == .qwen4L2 && qwen4NarrowTile
         self.hiddenSize = args.hiddenSize
         self.numVHeads = args.linearNumValueHeads
         self.numKHeads = args.linearNumKeyHeads
@@ -597,12 +610,60 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         )
     }
 
+    /// `qwen4Tile` only: the load-time self-check of the fused in-projection's
+    /// and out-projection's tile kinds (`Qwen4ExpTileQMV.preCheck`), so no
+    /// serving call checks on first use. Returns (kinds checked, failed).
+    func qwen4PreCheckTiles() -> (checked: Int, failed: Int) {
+        guard qwen4Tile else { return (0, 0) }
+        var banks: [Linear] = [outProj]
+        if prepareFusedInputProjection(), let fusedInProj { banks.insert(fusedInProj, at: 0) }
+        return banks.reduce((0, 0)) { total, bank in
+            let result = Qwen4ExpAffineQMM.preCheckTiles(bank)
+            return (total.0 + result.checked, total.1 + result.failed)
+        }
+    }
+
+    /// `qwen4NarrowTile` only: the load-time self-check of the narrow tile's
+    /// kinds for the fused in-projection and `out_proj`
+    /// (`Qwen4ExpNarrowQMV.preCheck`). Returns (kinds checked, failed).
+    func qwen4PreCheckNarrowTile() -> (checked: Int, failed: Int) {
+        guard qwen4NarrowTile else { return (0, 0) }
+        var banks: [(Linear, Qwen4ExpNarrowQMV.Role)] = [(outProj, .outProjection)]
+        if prepareFusedInputProjection(), let fusedInProj {
+            banks.insert((fusedInProj, .inProjection), at: 0)
+        }
+        return banks.reduce((0, 0)) { total, bank in
+            let result = Qwen4ExpNarrowProjection.preCheck(bank.0, role: bank.1)
+            return (total.0 + result.checked, total.1 + result.failed)
+        }
+    }
+
+    /// The narrow tile's role for `linear` (the fused in-projection or
+    /// `out_proj`); nil for every other bank.
+    private func qwen4NarrowRole(_ linear: Linear) -> Qwen4ExpNarrowQMV.Role? {
+        if linear === outProj { return .outProjection }
+        if let fusedInProj, linear === fusedInProj { return .inProjection }
+        return nil
+    }
+
     /// Qwen4 keeps its affine fusion. Ordinary Qwen 3.5 forwards keep the
     /// original linear; explicitly scoped batch decode preserves M1 per row.
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         qkNormalization == .qwen4L2
-            ? Qwen4ExpAffineQMM.apply(linear, x)
+            ? qwen4AffineLinear(linear, x)
             : Qwen35BatchDecodeProjection.linear(linear, x)
+    }
+
+    /// Qwen4's projections: the narrow tile (`qwen4NarrowTile`) for one-row
+    /// calls of the fused in-projection and `out_proj`, else its affine
+    /// fusion. Qwen 3.5/3.6 never reach it.
+    private func qwen4AffineLinear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
+        if qwen4NarrowTile, let role = qwen4NarrowRole(linear),
+            let narrow = Qwen4ExpNarrowProjection.apply(linear, x, role: role)
+        {
+            return narrow
+        }
+        return Qwen4ExpAffineQMM.apply(linear, x, tile: qwen4Tile ? true : nil)
     }
 
     private func normalizedQK(q: MLXArray, k: MLXArray) -> (MLXArray, MLXArray) {
@@ -1144,6 +1205,13 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private let compiledQwen4StepLock = NSLock()
     private var compiledQwen4Step: (@Sendable ([MLXArray]) -> [MLXArray])?
 
+    /// Qwen4's prompt-window chain (`Qwen4ExpGDNPrefill`) drops the multirow
+    /// batched states at the point the prompt path below does.
+    func qwen4ClearRowBatch() { qwen4RowBatch.clear() }
+
+    /// Tests: whether multirow batched states are held.
+    var qwen4HoldsRowBatch: Bool { qwen4RowBatch.holdsBatch }
+
     /// Tests: whether a compiled Qwen4 decode step was built.
     var hasCompiledQwen4DecodeStep: Bool {
         compiledQwen4StepLock.withLock { compiledQwen4Step != nil }
@@ -1185,7 +1253,13 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     args[0], states: [CBv2RecurrentLayerState(conv: args[1], ssm: args[2])])
                 return [output, rows[0].conv!, rows[0].ssm!]
             }
-            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            // Serving (no evaluating profile armed): the plain call, as before.
+            let fn: @Sendable ([MLXArray]) -> [MLXArray]
+            if Qwen4ExpDecodeProfile.evaluatingHooksArmed {
+                fn = { args in Qwen4ExpDecodeProfile.traced { compiled(args) } }
+            } else {
+                fn = { compiled($0) }
+            }
             compiledQwen4Step = fn
             return fn
         }
@@ -2083,7 +2157,13 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                 [unowned self] (args: [MLXArray]) -> [MLXArray] in
                 [self.forwardBody(args[0], exactTargetVerify: false)]
             }
-            let fn: @Sendable ([MLXArray]) -> [MLXArray] = { compiled($0) }
+            // Serving (no evaluating profile armed): the plain call, as before.
+            let fn: @Sendable ([MLXArray]) -> [MLXArray]
+            if Qwen4ExpDecodeProfile.evaluatingHooksArmed {
+                fn = { args in Qwen4ExpDecodeProfile.traced { compiled(args) } }
+            } else {
+                fn = { compiled($0) }
+            }
             compiledQwen4Decode = fn
             return fn
         }
@@ -3877,6 +3957,9 @@ final class Qwen4GDNRowBatch {
         convRows = []
         ssmRows = []
     }
+
+    /// Whether a batched state is held (tests).
+    var holdsBatch: Bool { conv != nil || ssm != nil }
 }
 
 /// The Gated DeltaNet fused input projection's frozen-state check. Qwen 3.5

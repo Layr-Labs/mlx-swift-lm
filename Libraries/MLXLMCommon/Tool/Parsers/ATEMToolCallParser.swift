@@ -19,11 +19,28 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
 
     public init() {}
 
+    /// With `ToolParserFixes` tags are matched literally and stepped over by
+    /// Unicode scalar: a `Character` joins a Prepend scalar (U+0600…) with a
+    /// tag's `<` and a combining mark, ZWJ or VS16 with its `>`, which hid
+    /// `</atem:parameter>` after a value's last mark (the next parameter was
+    /// swallowed) and the `>` before its first one.
+    private var byScalar: Bool { ToolParserFixes.isEnabled }
+    private var literal: String.CompareOptions { byScalar ? .literal : [] }
+
+    /// The first `>` in `text`.
+    private func tagEnd(in text: Substring) -> String.Index? {
+        byScalar ? text.unicodeScalars.firstIndex(of: ">") : text.firstIndex(of: ">")
+    }
+
+    private func index<S: StringProtocol>(after index: String.Index, in text: S) -> String.Index {
+        byScalar ? text.unicodeScalars.index(after: index) : text.index(after: index)
+    }
+
     public func parse(content: String, tools: [[String: any Sendable]]?) -> ToolCall? {
         guard let startTag, let endTag,
-            let outerStart = content.range(of: startTag),
+            let outerStart = content.range(of: startTag, options: literal),
             let outerEnd = content.range(
-                of: endTag, range: outerStart.upperBound ..< content.endIndex),
+                of: endTag, options: literal, range: outerStart.upperBound ..< content.endIndex),
             content[..<outerStart.lowerBound].allSatisfy(\.isWhitespace),
             content[outerEnd.upperBound...].allSatisfy(\.isWhitespace)
         else { return nil }
@@ -43,19 +60,21 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
         while let start = structuralTag(Self.parameterPrefix, in: remaining) {
             // Non-whitespace outside parameter elements is malformed protocol.
             guard remaining[..<start.lowerBound].allSatisfy(\.isWhitespace),
-                let tagEnd = remaining[start.lowerBound...].firstIndex(of: ">"),
+                let tagEnd = tagEnd(in: remaining[start.lowerBound...]),
                 let close = remaining.range(
-                    of: Self.parameterEnd,
-                    range: remaining.index(after: tagEnd) ..< remaining.endIndex)
+                    of: Self.parameterEnd, options: literal,
+                    range: index(after: tagEnd, in: remaining) ..< remaining.endIndex)
             else { return nil }
 
-            let openTag = String(remaining[start.lowerBound ... tagEnd])
+            let openTag = String(
+                remaining[start.lowerBound ..< index(after: tagEnd, in: remaining)])
             guard let name = quotedAttribute("name", in: openTag),
                 !name.isEmpty,
                 arguments[name] == nil
             else { return nil }
 
-            let rawValue = String(remaining[remaining.index(after: tagEnd) ..< close.lowerBound])
+            let rawValue = String(
+                remaining[index(after: tagEnd, in: remaining) ..< close.lowerBound])
             let parameterSchema = schema.properties[name]
             if schema.rejectsUnknownParameters, parameterSchema == nil { return nil }
             guard let value = parsedValue(rawValue, schema: parameterSchema) else { return nil }
@@ -77,9 +96,9 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
         var calls: [ToolCall] = []
         var searchStart = toolCallBuffer.startIndex
         while let start = toolCallBuffer.range(
-            of: startTag, range: searchStart ..< toolCallBuffer.endIndex),
+            of: startTag, options: literal, range: searchStart ..< toolCallBuffer.endIndex),
             let end = toolCallBuffer.range(
-                of: endTag, range: start.upperBound ..< toolCallBuffer.endIndex)
+                of: endTag, options: literal, range: start.upperBound ..< toolCallBuffer.endIndex)
         {
             let framed = String(toolCallBuffer[start.lowerBound ..< end.upperBound])
             if let call = parse(content: framed, tools: tools) {
@@ -96,13 +115,14 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
         in text: String, prefix: String, close: String
     ) -> (openTag: String, body: String, leading: Substring, trailing: Substring)? {
         guard let start = structuralTag(prefix, in: text[...]),
-            let tagEnd = text[start.lowerBound...].firstIndex(of: ">"),
+            let tagEnd = tagEnd(in: text[start.lowerBound...]),
             let end = text.range(
-                of: close, range: text.index(after: tagEnd) ..< text.endIndex)
+                of: close, options: literal, range: index(after: tagEnd, in: text) ..< text.endIndex
+            )
         else { return nil }
         return (
-            String(text[start.lowerBound ... tagEnd]),
-            String(text[text.index(after: tagEnd) ..< end.lowerBound]),
+            String(text[start.lowerBound ..< index(after: tagEnd, in: text)]),
+            String(text[index(after: tagEnd, in: text) ..< end.lowerBound]),
             text[..<start.lowerBound],
             text[end.upperBound...]
         )
@@ -110,9 +130,15 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
 
     private func structuralTag(_ prefix: String, in text: Substring) -> Range<String.Index>? {
         var searchStart = text.startIndex
-        while let candidate = text.range(of: prefix, range: searchStart ..< text.endIndex) {
+        while let candidate = text.range(
+            of: prefix, options: literal, range: searchStart ..< text.endIndex)
+        {
             let boundary = candidate.upperBound
-            if boundary == text.endIndex || text[boundary].isWhitespace || text[boundary] == ">" {
+            if boundary == text.endIndex {
+                return candidate
+            }
+            let next = byScalar ? Character(text.unicodeScalars[boundary]) : text[boundary]
+            if next.isWhitespace || next == ">" {
                 return candidate
             }
             searchStart = candidate.upperBound
@@ -124,17 +150,28 @@ public struct ATEMToolCallParser: ToolCallParser, Sendable {
         let needle = name + "="
         var searchStart = tag.startIndex
         while let attribute = tag.range(
-            of: needle, range: searchStart ..< tag.endIndex)
+            of: needle, options: literal, range: searchStart ..< tag.endIndex)
         {
             let hasBoundary =
                 attribute.lowerBound == tag.startIndex
-                || tag[tag.index(before: attribute.lowerBound)].isWhitespace
+                || (byScalar
+                    ? tag.unicodeScalars[tag.unicodeScalars.index(before: attribute.lowerBound)]
+                        .properties.isWhitespace
+                    : tag[tag.index(before: attribute.lowerBound)].isWhitespace)
             guard hasBoundary else {
                 searchStart = attribute.upperBound
                 continue
             }
             let valueStart = attribute.upperBound
             guard valueStart < tag.endIndex else { return nil }
+            if byScalar {
+                let quote = tag.unicodeScalars[valueStart]
+                guard quote == "\"" || quote == "'" else { return nil }
+                let contentStart = tag.unicodeScalars.index(after: valueStart)
+                guard let contentEnd = tag.unicodeScalars[contentStart...].firstIndex(of: quote)
+                else { return nil }
+                return String(tag[contentStart ..< contentEnd])
+            }
             let quote = tag[valueStart]
             guard quote == "\"" || quote == "'" else { return nil }
             let contentStart = tag.index(after: valueStart)

@@ -248,12 +248,20 @@ enum Qwen4ExpAffineQMM: Sendable {
     }
 
     /// Qwen4-only 2D affine qmm. Ineligible shapes and the kill switch fall
-    /// through to stock `QuantizedLinear` / `Linear`.
+    /// through to stock `QuantizedLinear` / `Linear`. `multiToken` is the
+    /// one-request window choice of `Qwen4ExpAffineQMV.tryMatmul` and
+    /// `multiTokenRows` its output rows per simdgroup (nil: the defaults);
+    /// the target head sets them (`Qwen4ExpMultirowHead`). `tile` opts the
+    /// call into `Qwen4ExpTileQMV` (the `qwen4_moe` GDN and QSA projections).
     static func apply(
         _ linear: Linear, _ x: MLXArray,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
     ) -> MLXArray {
-        if let y = tryMatmul(x, linear, environment: environment) {
+        if let y = tryMatmul(
+            x, linear, environment: environment, multiToken: multiToken,
+            multiTokenRows: multiTokenRows, tile: tile)
+        {
             Qwen4ExpAffineQMMInvocation.recordNative()
             return y
         }
@@ -261,6 +269,19 @@ enum Qwen4ExpAffineQMM: Sendable {
             Qwen4ExpAffineQMMInvocation.recordFallback()
         }
         return Qwen4ExpActivation.keep(linear(x))
+    }
+
+    /// Load-time self-check of `linear`'s exact tile kinds
+    /// (`Qwen4ExpTileQMV.preCheck`); (0, 0) for a layer the tile cannot take.
+    static func preCheckTiles(_ linear: Linear) -> (checked: Int, failed: Int) {
+        guard let quantized = linear as? QuantizedLinear,
+            ObjectIdentifier(type(of: quantized)) == ObjectIdentifier(QuantizedLinear.self),
+            quantized.bias == nil, quantized.mode == .affine,
+            let affineBiases = quantized.biases
+        else { return (0, 0) }
+        return Qwen4ExpAffineQMV.preCheckTiles(
+            weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
+            bits: quantized.bits, groupSize: quantized.groupSize)
     }
 
     static func applyMLP(gate: Linear, up: Linear, down: Linear, x: MLXArray) -> MLXArray {
@@ -276,7 +297,8 @@ enum Qwen4ExpAffineQMM: Sendable {
 
     static func tryMatmul(
         _ x: MLXArray, _ linear: Linear,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -316,7 +338,10 @@ enum Qwen4ExpAffineQMM: Sendable {
                 biases: affineBiases,
                 bits: quantized.bits,
                 groupSize: quantized.groupSize,
-                environment: environment)
+                environment: environment,
+                multiToken: multiToken,
+                multiTokenRows: multiTokenRows,
+                tile: tile)
         {
             return y
         }
