@@ -136,6 +136,8 @@ extension KernelTests {
         func nTailsKeepTheirOneRowBits(_ bits: Int) throws {
             let geometries: [(Int, Int)] = [(1, 1), (1, 4), (2, 2), (2, 3), (2, 7), (4, 2), (4, 4)]
             var mismatches = 0
+            var compared = 0
+            var declined: [String: Int] = [:]
             for outputs in [1_032, 1_040, 1_048, 1_056, 1_064, 1_080] {
                 let seed = UInt64(49_000 + 10 * bits + outputs % 97)
                 let packed = Support.packed([outputs, 2048], bits: bits, groupSize: 64, seed: seed)
@@ -164,10 +166,31 @@ extension KernelTests {
                             continue
                         }
                         eval(y)
+                        compared += rows
                         for row in 0 ..< rows
                         where !Support.isEqual(
                             y[0..., row ..< row + 1].reshaped(1, 1, outputs), ones[row])
                         {
+                            // The runtime-declines gate (`Qwen4ExpKernelSupport`): a row
+                            // may differ only at bits `Qwen4ExpTileQMV.geometry` never
+                            // selects, and only when the runtime's own self-check
+                            // (`checkedApply`) declines the kind on this GPU, which is
+                            // asserted here.
+                            if Support.tileNeverSelects(
+                                bits: bits, inputDim: 2048, outputDim: outputs)
+                            {
+                                let check = Support.tileSelfCheck(
+                                    packed: packed, bits: bits, groupSize: 64, inputDim: 2048,
+                                    outputDim: outputs, rows: rows, geometry: (r, tc))
+                                #expect(
+                                    check.declined,
+                                    "\(check.kind) differs; its self-check accepts it"
+                                )
+                                if check.declined {
+                                    declined[check.kind, default: 0] += 1
+                                    continue
+                                }
+                            }
                             mismatches += 1
                             Issue.record(
                                 "bits=\(bits) N=\(outputs) R=\(r) TC=\(tc) rows=\(rows) row \(row)")
@@ -176,7 +199,14 @@ extension KernelTests {
                 }
                 Memory.clearCache()
             }
+            // The served route at the bits the runtime serves stays exact on this GPU.
+            let servedBits = Support.servedBitsToCheck(bits, served: Support.servedTileBits)
+            let served = try Support.servedTileRoute(bitsList: servedBits)
+            Support.reportNotApplicable(
+                declined, compared: compared, served: (served.compared, servedBits),
+                "nTailsKeepTheirOneRowBits(\(bits))")
             #expect(mismatches == 0)
+            #expect(served.compared > 0 && served.mismatches == 0)
         }
     }
 }

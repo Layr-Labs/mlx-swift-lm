@@ -33,6 +33,7 @@ extension KernelTests {
             ]
             var mismatches = 0
             var compared = 0
+            var declined: [String: Int] = [:]
             for (index, shape) in shapes.enumerated() {
                 let seed = UInt64(6_100 + 10 * bits + index)
                 let packed = Support.packed(
@@ -76,6 +77,27 @@ extension KernelTests {
                             compared += 1
                             let got = y[0..., row ..< row + 1].reshaped(1, 1, shape.outputs)
                             if !Support.isEqual(got, ones[row]) {
+                                // The runtime-declines gate (see `Qwen4ExpKernelSupport`, "The
+                                // tile's runtime gate"): a row may differ only at bits
+                                // `Qwen4ExpTileQMV.geometry` never selects, and only when the
+                                // runtime's own self-check (`checkedApply`) declines the kind on
+                                // this GPU, which is asserted here.
+                                if Support.tileNeverSelects(
+                                    bits: bits, inputDim: shape.inputs, outputDim: shape.outputs)
+                                {
+                                    let check = Support.tileSelfCheck(
+                                        packed: packed, bits: bits, groupSize: shape.groupSize,
+                                        inputDim: shape.inputs, outputDim: shape.outputs,
+                                        rows: rows, geometry: (r, tc))
+                                    #expect(
+                                        check.declined,
+                                        "\(check.kind) differs; its self-check accepts it"
+                                    )
+                                    if check.declined {
+                                        declined[check.kind, default: 0] += 1
+                                        continue
+                                    }
+                                }
                                 mismatches += 1
                                 Issue.record(
                                     "bits=\(bits) \(shape) R=\(r) TC=\(tc) rows=\(rows) row \(row): max diff \(Support.maxAbsDifference(got, ones[row]))"
@@ -86,7 +108,14 @@ extension KernelTests {
                 }
                 Memory.clearCache()
             }
+            // The served route at the bits the runtime serves stays exact on this GPU.
+            let servedBits = Support.servedBitsToCheck(bits, served: Support.servedTileBits)
+            let served = try Support.servedTileRoute(bitsList: servedBits)
+            Support.reportNotApplicable(
+                declined, compared: compared, served: (served.compared, servedBits),
+                "tileRowsKeepTheirOneRowBits(\(bits))")
             #expect(mismatches == 0, "\(mismatches) of \(compared) rows differ")
+            #expect(served.compared > 0 && served.mismatches == 0)
         }
 
         /// The routing: `tile: true` takes the tile for the table's shapes
@@ -285,6 +314,8 @@ extension KernelTests {
                 (1024, [264, 512, 128, 640]), (1024, [1036, 132, 260, 68]),
             ]
             var mismatches = 0
+            var compared = 0
+            var declined: [String: Int] = [:]
             for (index, set) in sets.enumerated() {
                 let banks = set.outputs.enumerated().map { (p, n) in
                     Support.packed(
@@ -332,7 +363,28 @@ extension KernelTests {
                             for row in 0 ..< rows {
                                 let got = ys[p][0..., row ..< row + 1].reshaped(
                                     folds[row][p].shape)
+                                compared += 1
                                 if !Support.isEqual(got, folds[row][p]) {
+                                    // The runtime-declines gate (`Qwen4ExpKernelSupport`): a
+                                    // row may differ only at bits `foldGeometry` never
+                                    // selects, and only when the runtime's own fold
+                                    // self-check (`checkedApplyFold`) declines the kind on
+                                    // this GPU, which is asserted here.
+                                    if Support.foldNeverSelects(
+                                        bits: bits, inputDim: set.inputs, outputDims: set.outputs)
+                                    {
+                                        let check = Support.foldSelfCheck(
+                                            projections: projections, inputDim: set.inputs,
+                                            rows: rows, geometry: (r, tc))
+                                        #expect(
+                                            check.declined,
+                                            "\(check.kind) differs; its self-check accepts it"
+                                        )
+                                        if check.declined {
+                                            declined[check.kind, default: 0] += 1
+                                            continue
+                                        }
+                                    }
                                     mismatches += 1
                                     Issue.record(
                                         "bits=\(bits) set=\(index) R=\(r) TC=\(tc) rows=\(rows) p\(p) row \(row)"
@@ -344,7 +396,14 @@ extension KernelTests {
                 }
                 Memory.clearCache()
             }
+            // The served fold route at the bits the runtime serves stays exact here.
+            let servedBits = Support.servedBitsToCheck(bits, served: Support.servedFoldBits)
+            let served = try Support.servedFoldRoute(bitsList: servedBits)
+            Support.reportNotApplicable(
+                declined, compared: compared, served: (served.compared, servedBits),
+                "foldTileRowsKeepTheirOneRowFoldBits(\(bits))")
             #expect(mismatches == 0)
+            #expect(served.compared > 0 && served.mismatches == 0)
         }
 
         /// The fold's route: `tile: true` takes the tile for the A3B QSA banks
