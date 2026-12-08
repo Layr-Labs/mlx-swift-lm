@@ -26,8 +26,10 @@ public enum CollectedLogprobs {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 
-    /// Tests only (nil: the process's setting).
-    @TaskLocal package static var override: Bool?
+    /// The current task's setting (nil: the process's). A server that serves
+    /// several models sets `false` for a model whose collected responses keep
+    /// every captured entry; tests set either.
+    @TaskLocal public static var override: Bool?
 
     package static var isEnabled: Bool { override ?? enabledInProcess }
 }
