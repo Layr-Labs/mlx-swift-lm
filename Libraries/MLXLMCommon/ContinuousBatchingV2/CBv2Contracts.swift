@@ -945,6 +945,27 @@ public struct CBv2SchedulerConfig: Sendable {
     /// set it here.
     public var finishingPromptsPassPartialCap: Bool =
         CBv2SchedulerConfig.envFinishingPromptsPassPartialCap
+    /// The finishing lane's counterpart under a COMPANY-INVARIANT fixed prefill
+    /// chunk grid (`SchedulerV2.fixedPrefillChunkGrid` with `disarmsSoloStripe`,
+    /// e.g. Qwen4-35B-A3B's), where a cell runs whole or waits and the lone
+    /// cell of a step is the mid-prefill row's, so a short prompt would wait
+    /// for the long prompt's whole remainder. A waiting text prompt (no media,
+    /// no prefix reuse) whose WHOLE remainder lies in one grid cell, behind a
+    /// full complement of partial prefills, claims the next step's cell: it is
+    /// admitted first, beside one token for every live decode row (else the
+    /// claim is dropped and it waits as before), and finishes its prompt in
+    /// that step; the mid-prefill row's next cell waits one step. Every prompt keeps the cuts it has
+    /// without the claim (its own grid cells), which under a company-invariant
+    /// grid is designed to leave tokens unchanged
+    /// (`CBv2FixedGridFinishingClaimTests`). One claim at a time, a claim step arms none,
+    /// and each mid-prefill row is passed by at most
+    /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` claims, which bounds its
+    /// extra wait. The first-token projection does not model the fixed grid, so
+    /// it neither counts the claim nor the delay it adds. Off unless
+    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID` is on; a host may also set
+    /// it here.
+    public var finishingPromptsClaimUnderFixedGrid: Bool =
+        CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -979,6 +1000,20 @@ public struct CBv2SchedulerConfig: Sendable {
 
     static func finishingPromptLane(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID`: `1`, `true`, `yes` or
+    /// `on` (trimmed, any case) turns `finishingPromptsClaimUnderFixedGrid` on;
+    /// unset or any other value leaves it off. Read once per process.
+    public static let envFinishingPromptsClaimUnderFixedGrid = finishingPromptLaneOnGrid(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func finishingPromptLaneOnGrid(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID"] else {
+            return false
+        }
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
