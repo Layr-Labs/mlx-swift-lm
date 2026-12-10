@@ -1,0 +1,302 @@
+// Copyright © 2026 Eigen Labs.
+//
+// The finishing lane's counterpart under a fixed prefill chunk grid
+// (`CBv2SchedulerConfig.finishingPromptsClaimUnderFixedGrid`, Qwen4-35B-A3B's
+// company-invariant grid): a waiting one-cell text prompt behind a full
+// complement of partial prefills claims the next step's cell, finishes its
+// prompt there, and the mid-prefill row's next cell waits one step. Off by
+// default. Pure scheduler bookkeeping: no MLX arrays and no engine thread.
+
+import Foundation
+import XCTest
+
+@testable import MLXLMCommon
+
+final class CBv2FixedGridFinishingClaimTests: XCTestCase {
+
+    private static let grid = 256
+
+    /// Qwen4-35B-A3B's production shape by default: the step budget equals the
+    /// grid (2,048 / 2,048 there; 256 / 256 here), and the company-invariant
+    /// grid disarms the solo stripe (EngineV2).
+    private func scheduler(
+        claim: Bool, partialPrefills: Int? = 1, chunk: Int = grid, budget: Int = grid,
+        companyInvariant: Bool = true
+    ) -> SchedulerV2 {
+        var config = CBv2SchedulerConfig(
+            maxConcurrentRequests: 6, maxBatchedTokensPerStep: budget,
+            prefillChunkSize: chunk, maxConcurrentPartialPrefills: partialPrefills, maxWaiting: 16)
+        config.finishingPromptsPassPartialCap = true
+        config.finishingPromptsClaimUnderFixedGrid = claim
+        let scheduler = SchedulerV2(config: config)
+        // As the engine installs it for a company-invariant model (EngineV2).
+        scheduler.fixedPrefillChunkGrid = Self.grid
+        scheduler.disarmsSoloStripe = companyInvariant
+        return scheduler
+    }
+
+    /// A short prompt driven to decode-ready.
+    private func decodingRow(_ scheduler: SchedulerV2, token: Int) throws -> CBv2Request {
+        let request = CBv2SchedFixtures.request(
+            prompt: Array(repeating: token, count: 10), maxTokens: 200)
+        try scheduler.enqueue(request)
+        CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+        XCTAssertEqual(scheduler.record(for: request.id)?.isDecodeReady, true)
+        return request
+    }
+
+    @discardableResult
+    private func enqueue(_ scheduler: SchedulerV2, length: Int, token: Int = 7) throws
+        -> CBv2Request
+    {
+        let request = CBv2SchedFixtures.request(
+            prompt: Array(repeating: token, count: length), maxTokens: 8)
+        try scheduler.enqueue(request)
+        return request
+    }
+
+    private func tokens(_ plan: CBv2StepPlan, _ id: CBv2RequestID) -> Int {
+        plan.assignments.first { $0.id == id }?.numTokens ?? 0
+    }
+
+    private func promptDone(_ scheduler: SchedulerV2, _ id: CBv2RequestID) -> Bool {
+        guard let rec = scheduler.record(for: id) else { return true }
+        return rec.numComputedTokens >= rec.request.promptTokens.count
+    }
+
+    /// Steps until both prompts are computed: each step's tokens for `long` and
+    /// `short`, and the step's total.
+    private func run(
+        _ scheduler: SchedulerV2, long: CBv2RequestID, short: CBv2RequestID, limit: Int = 20
+    ) -> [(long: Int, short: Int, total: Int)] {
+        var steps = [(long: Int, short: Int, total: Int)]()
+        for _ in 0 ..< limit where !(promptDone(scheduler, long) && promptDone(scheduler, short)) {
+            let plan = scheduler.plan()
+            steps.append(
+                (
+                    tokens(plan, long), tokens(plan, short),
+                    plan.assignments.reduce(0) { $0 + $1.numTokens }
+                ))
+            CBv2SchedSim.confirm(scheduler, plan: plan)
+        }
+        return steps
+    }
+
+    /// A long prompt mid-prefill, then a short one arrives.
+    private func longThenShort(
+        _ scheduler: SchedulerV2, longLength: Int = 1_000, shortLength: Int = 100
+    ) throws -> (long: CBv2Request, short: CBv2Request) {
+        let long = try enqueue(scheduler, length: longLength, token: 5)
+        let first = scheduler.plan()
+        XCTAssertEqual(tokens(first, long.id), Self.grid, "the long prompt's first cell")
+        CBv2SchedSim.confirm(scheduler, plan: first)
+        let short = try enqueue(scheduler, length: shortLength, token: 9)
+        return (long, short)
+    }
+
+    func testOffByDefaultAndTheGridContractIsUnchanged() {
+        XCTAssertFalse(CBv2SchedulerConfig().finishingPromptsClaimUnderFixedGrid)
+        XCTAssertFalse(CBv2SchedulerConfig.finishingPromptLaneOnGrid(environment: [:]))
+        for on in ["1", " TRUE ", "yes", "on"] {
+            XCTAssertTrue(
+                CBv2SchedulerConfig.finishingPromptLaneOnGrid(
+                    environment: ["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID": on]), on)
+        }
+        for off in ["", "0", "off", "false", "2"] {
+            XCTAssertFalse(
+                CBv2SchedulerConfig.finishingPromptLaneOnGrid(
+                    environment: ["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID": off]), off)
+        }
+        // The non-grid finishing lane stays off under the fixed grid either way.
+        XCTAssertFalse(scheduler(claim: true).finishingPromptsMayPassPartialCap)
+        XCTAssertFalse(scheduler(claim: false).finishingPromptsMayPassPartialCap)
+    }
+
+    /// Off: the short prompt waits for the long prompt's whole remainder.
+    /// RED for the claim: with it on, the short prompt still waited.
+    func testOffTheShortPromptWaitsForTheWholeLongPrefill() throws {
+        let s = scheduler(claim: false)
+        let (long, short) = try longThenShort(s)
+        let steps = run(s, long: long.id, short: short.id)
+        XCTAssertEqual(
+            steps.map(\.long).filter { $0 > 1 }, [256, 256, 232], "the long prompt's cells")
+        let lastLongCell = try XCTUnwrap(steps.lastIndex { $0.long > 1 })
+        let firstShort = try XCTUnwrap(steps.firstIndex { $0.short > 0 })
+        XCTAssertGreaterThan(firstShort, lastLongCell, "\(steps)")
+        XCTAssertEqual(steps[firstShort].short, 100)
+        XCTAssertNil(s.fixedGridFinishingClaimID)
+    }
+
+    func testOnTheShortPromptClaimsTheNextCellAndFinishes() throws {
+        let s = scheduler(claim: true)
+        let (long, short) = try longThenShort(s)
+        let steps = run(s, long: long.id, short: short.id)
+        // Step 0 arms the claim (the long prompt holds the cell); step 1 runs
+        // the short prompt whole; the long prompt resumes on its grid.
+        XCTAssertGreaterThanOrEqual(steps.count, 2, "\(steps)")
+        XCTAssertEqual(steps[0].long, Self.grid)
+        XCTAssertEqual(steps[0].short, 0)
+        XCTAssertEqual(steps[1].short, 100, "the whole short prompt in the claim step")
+        XCTAssertEqual(steps[1].long, 0, "the long prompt's next cell waits one step")
+        XCTAssertEqual(
+            steps.map(\.long).filter { $0 > 1 }, [256, 256, 232], "cuts stay on the grid")
+        XCTAssertTrue(
+            steps.allSatisfy { $0.total <= Self.grid }, "never past the step budget: \(steps)")
+        XCTAssertNil(s.fixedGridFinishingClaimID)
+    }
+
+    /// Tokens: with the claim on, every prompt keeps exactly the cuts it has
+    /// with the claim off (the short prompt one whole cell, the long prompt
+    /// its grid cells), so under the company-invariant grid each cell's
+    /// arithmetic, and so each prompt's tokens, is designed to be unchanged.
+    func testTheClaimLeavesEveryPromptsCutsAsWithoutIt() throws {
+        func cuts(claim: Bool) throws -> (long: [Int], short: [Int]) {
+            let s = scheduler(claim: claim)
+            let (long, short) = try longThenShort(s)
+            let steps = run(s, long: long.id, short: short.id)
+            return (
+                [Self.grid] + steps.map(\.long).filter { $0 > 1 },
+                steps.map(\.short).filter { $0 > 1 }
+            )
+        }
+        let off = try cuts(claim: false)
+        let on = try cuts(claim: true)
+        XCTAssertEqual(off.long, [256, 256, 256, 232])
+        XCTAssertEqual(off.short, [100])
+        XCTAssertEqual(on.long, off.long, "the long prompt's cells")
+        XCTAssertEqual(on.short, off.short, "the short prompt's one cell")
+        // And the short prompt's cut is the one it has alone.
+        let alone = scheduler(claim: true)
+        let solo = try enqueue(alone, length: 100, token: 9)
+        XCTAssertEqual(tokens(alone.plan(), solo.id), 100)
+    }
+
+    /// Off the company-invariant grid (a partition-dependent model's fixed
+    /// grid, `disarmsSoloStripe` false) no claim is ever armed.
+    func testTheClaimNeedsTheCompanyInvariantGrid() throws {
+        let s = scheduler(claim: true, companyInvariant: false)
+        let (long, short) = try longThenShort(s)
+        let steps = run(s, long: long.id, short: short.id)
+        let lastLongCell = try XCTUnwrap(steps.lastIndex { $0.long > 1 })
+        let firstShort = try XCTUnwrap(steps.firstIndex { $0.short > 0 })
+        XCTAssertGreaterThan(firstShort, lastLongCell, "\(steps)")
+        XCTAssertNil(s.fixedGridFinishingClaimID)
+    }
+
+    /// The claimed row records the chunk size it records alone
+    /// (`plannedPrefillChunkSize` feeds its recurrent checkpoint metadata),
+    /// also when the plain chunk is above the grid.
+    func testTheClaimedRowRecordsItsAloneChunkSize() throws {
+        let alone = scheduler(claim: true, chunk: 2 * Self.grid)
+        let solo = try enqueue(alone, length: 100, token: 9)
+        CBv2SchedSim.confirm(alone, plan: alone.plan())
+        let aloneSize = try XCTUnwrap(alone.record(for: solo.id)?.plannedPrefillChunkSize)
+        XCTAssertEqual(aloneSize, 2 * Self.grid)
+
+        let s = scheduler(claim: true, chunk: 2 * Self.grid)
+        let (long, short) = try longThenShort(s)
+        var claimed: Int?
+        for _ in 0 ..< 6 where claimed == nil {
+            let plan = s.plan()
+            if tokens(plan, short.id) == 100 {
+                claimed = s.record(for: short.id)?.plannedPrefillChunkSize
+            }
+            CBv2SchedSim.confirm(s, plan: plan)
+        }
+        XCTAssertEqual(try XCTUnwrap(claimed, "the short prompt never claimed"), aloneSize)
+        _ = long
+    }
+
+    /// Decode rows keep their tokens in a claim step: the claim is admitted
+    /// only beside one token per live decode row. Here the step budget holds
+    /// a cell beside three decode rows (grid + 3), so the long prompt's cell
+    /// fills the partial cap every prompt step and the short prompt can only
+    /// get in by the claim. (At Qwen4's production shape, budget = grid, a
+    /// long cell behind decode rows does not fit and its deferred steps admit
+    /// the short prompt the ordinary way.)
+    func testDecodeRowsKeepTheirTokensInAClaimStep() throws {
+        let s = scheduler(claim: true, budget: Self.grid + 3)
+        let decoders = try (0 ..< 3).map { try decodingRow(s, token: 20 + $0) }
+        let long = try enqueue(s, length: 1_000, token: 5)
+        let first = s.plan()
+        XCTAssertEqual(
+            tokens(first, long.id), Self.grid, "the long prompt's first cell beside the decode rows"
+        )
+        XCTAssertTrue(decoders.allSatisfy { tokens(first, $0.id) == 1 })
+        CBv2SchedSim.confirm(s, plan: first)
+        let short = try enqueue(s, length: 100, token: 9)
+        var armed = false
+        var claimStep: (decodes: [Int], long: Int)?
+        for _ in 0 ..< 10 where claimStep == nil {
+            let plan = s.plan()
+            if s.fixedGridFinishingClaimID == short.id { armed = true }
+            if tokens(plan, short.id) == 100 {
+                claimStep = (decoders.map { tokens(plan, $0.id) }, tokens(plan, long.id))
+            }
+            CBv2SchedSim.confirm(s, plan: plan)
+        }
+        let step = try XCTUnwrap(claimStep, "the short prompt never ran")
+        XCTAssertTrue(armed, "it ran by the claim")
+        XCTAssertEqual(step.long, 0, "the long prompt's cell waits one step")
+        XCTAssertFalse(promptDone(s, long.id), "before the long prompt finished")
+        XCTAssertEqual(step.decodes, [1, 1, 1], "every decode row keeps its token")
+    }
+
+    func testAPromptSpanningTwoCellsNeverClaims() throws {
+        let s = scheduler(claim: true)
+        let (long, short) = try longThenShort(s, shortLength: Self.grid + 1)
+        let steps = run(s, long: long.id, short: short.id)
+        XCTAssertEqual(
+            steps.prefix(3).map(\.short), [0, 0, 0],
+            "waits for the long prompt, as with the claim off")
+        XCTAssertEqual(steps.prefix(3).map(\.long), [256, 256, 232])
+    }
+
+    func testAYoungerShortPromptDoesNotJumpALongHeadWaiter() throws {
+        let s = scheduler(claim: true)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        let second = try enqueue(s, length: 600, token: 6)
+        let short = try enqueue(s, length: 100, token: 9)
+        let plan = s.plan()
+        XCTAssertEqual(tokens(plan, long.id), Self.grid)
+        XCTAssertNil(s.fixedGridFinishingClaimID, "FCFS: only the head waiter may claim")
+        CBv2SchedSim.confirm(s, plan: plan)
+        XCTAssertEqual(tokens(s.plan(), short.id), 0)
+        _ = second
+    }
+
+    /// Each mid-prefill row is passed by at most two claims, so its extra wait
+    /// is bounded; claim steps never follow each other.
+    func testAMidPrefillRowIsPassedByAtMostTwoClaims() throws {
+        let s = scheduler(claim: true)
+        let long = try enqueue(s, length: 2_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        var shorts = [CBv2Request]()
+        var longCuts = [Int]()
+        var shortStarts = [Int]()
+        for step in 0 ..< 14 where !promptDone(s, long.id) {
+            if step < 4 { shorts.append(try enqueue(s, length: 50, token: 10 + step)) }
+            let plan = s.plan()
+            longCuts.append(tokens(plan, long.id))
+            for short in shorts where tokens(plan, short.id) == 50 { shortStarts.append(step) }
+            CBv2SchedSim.confirm(s, plan: plan)
+        }
+        XCTAssertEqual(shortStarts.count >= 2, true, "\(shortStarts)")
+        XCTAssertEqual(longCuts.filter { $0 == 0 }.count, 2, "two claims passed it: \(longCuts)")
+        XCTAssertFalse(
+            zip(longCuts, longCuts.dropFirst()).contains { $0 == 0 && $1 == 0 },
+            "no two claim steps in a row")
+    }
+
+    func testOnlyAWholeRemainderInOneCellClaims() throws {
+        let s = scheduler(claim: true)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        let short = try enqueue(s, length: 100, token: 9)
+        let rec = try XCTUnwrap(s.record(for: short.id))
+        XCTAssertTrue(SchedulerV2.claimsWholeCell(rec, grid: Self.grid))
+        XCTAssertFalse(SchedulerV2.claimsWholeCell(rec, grid: 64), "two cells of 64")
+        _ = long
+    }
+}
