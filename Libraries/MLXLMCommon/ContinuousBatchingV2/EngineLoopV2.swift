@@ -1386,6 +1386,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// before enqueue ran) so the regression is deterministic. Zero in
     /// production. Set before submitting.
     var enqueueStartDelayForTesting: TimeInterval = 0
+    /// Whether this engine's Qwen4 decode steps take the canonical text
+    /// positions (`decodeStepPositionIds`): the process switch
+    /// `DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` (`qwen4DecodeTextPositions`).
+    /// Tests set it before the first submission.
+    var qwen4DecodeTextPositionsActive = EngineLoopV2.qwen4DecodeTextPositions
     /// Engine-queue-only, OUTSIDE native commit. Observe the actual completed
     /// page preparation or inject refusal/cancellation; never supply a receipt.
     var nativePagedPrefixPreparedForTesting:
@@ -4164,9 +4169,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             finishAttentionMetadata(metadata, caches: caches, succeeded: forwardSucceeded)
             finishAttentionPacket(packet, caches: caches, succeeded: forwardSucceeded)
         }
-        let positionIds = CBv2PositionState.decodePositionIds(
-            states: ids.map { scheduler.record(for: $0)?.request.positionState },
-            cacheOffsets: rowStates.map(Self.positionOffset))
+        // `[axes, B, 1]`, or `[B, 1]` on a Qwen4 target with
+        // `DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` on: the same values.
+        let positionIds = decodeStepPositionIds(
+            ids: ids, cacheOffsets: rowStates.map(Self.positionOffset))
         let forward:
             (
                 logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
