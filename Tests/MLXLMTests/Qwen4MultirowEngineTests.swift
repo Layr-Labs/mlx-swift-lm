@@ -1491,4 +1491,138 @@ struct Qwen4MultirowEngineTests {
         #expect(samples >= CBv2MTPRawCostEstimator.chainedBaselineMinimumSamples)
         await engine.shutdown()
     }
+
+    // MARK: - Positioned dense rows (`DARKBLOOM_QWEN4_POSITIONED_DENSE_ROWS`)
+    // DEBUG only: these runs install the test-only negative controls.
+    #if DEBUG
+
+    /// A row whose request carries positions (media in its prompt), as the
+    /// decode text positions suite builds one: an image span with a negative
+    /// delta, or a text-ramp span with a positive one.
+    private func positionedRequest(
+        id: UInt64, target: Qwen4ExpTextModel, positive: Bool = false
+    ) -> CBv2Request {
+        let tokens = positive ? [5, 7, 11, 13, 17, 19, 23] : [1, 3, 6, 10, 15, 21, 28, 36, 45, 55]
+        let span = positive ? 1 ..< 3 : 2 ..< 8
+        let state =
+            positive
+            ? Qwen4DecodeTextPositionsTests.state(prompt: tokens.count, delta: 7)
+            : Qwen4DecodeTextPositionsTests.state(prompt: tokens.count, delta: -5, image: 2 ..< 8)
+        return CBv2Request(
+            id: .init(id), promptTokens: tokens, sampling: .init(temperature: 0), maxTokens: 14,
+            prefixCacheEnabled: false,
+            multimodal: Qwen4DecodeTextPositionsTests.media(
+                tokens, span: span, positions: state, target: target),
+            positionState: state)
+    }
+
+    /// Decodes `batch` together (submitted in one engine-queue turn) with
+    /// decode text positions on and the switch as given.
+    private func positionedRun(
+        _ target: Qwen4ExpTextModel, rows: Int, _ batch: [CBv2Request], on: Bool
+    ) async throws -> [CBv2RequestID: [Int]] {
+        Qwen4ExpMultirow.positionedDenseRowsForTesting = on
+        Qwen4PositionedDenseRowsControl.install()
+        defer { Qwen4PositionedDenseRowsControl.uninstall() }
+        let engine = try engine(target: target, rows: rows, mtp: false)
+        engine.loopForTesting.qwen4DecodeTextPositionsActive = true
+        let streams = try engine.loopForTesting.onEngineQueueSync {
+            try batch.map { (id: $0.id, stream: try engine.submit($0)) }
+        }
+        var outputs: [CBv2RequestID: [Int]] = [:]
+        for item in streams {
+            let out = await cbv2SchedCollect(item.stream, timeoutSeconds: 120)
+            #expect(out.finishReason == .length, "\(item.id)")
+            outputs[item.id] = out.tokens
+        }
+        await engine.shutdown()
+        return outputs
+    }
+
+    /// The dense rows' contract (`testConcurrentDensePlainRowsMatchRowsAlone`)
+    /// with a positioned row at each batch position and every row below the
+    /// budget: with the switch on, the positioned row attends with the dense
+    /// rows (the step profiler counts `dense.positioned`); on and off, every
+    /// row emits exactly its tokens alone.
+    @Test(arguments: [0, 1, 2, 3])
+    func testPositionedRowAtEachPositionMatchesRowsAlone(position: Int) async throws {
+        defer { Qwen4ExpMultirow.positionedDenseRowsForTesting = nil }
+        let target = model(budget: 256)
+        var batch = Array(requests().prefix(3))
+        batch.insert(positionedRequest(id: 1_101, target: target), at: position)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in batch {
+            expected.merge(try await positionedRun(target, rows: 1, [request], on: false)) { $1 }
+        }
+        let wasEnabled = CBv2StepProfiler.enabled
+        defer { CBv2StepProfiler.enabled = wasEnabled }
+        CBv2StepProfiler.reset()
+        CBv2StepProfiler.enabled = true
+        let on = try await positionedRun(target, rows: 4, batch, on: true)
+        let onCounts = CBv2StepProfiler.snapshot().mapValues(\.count)
+        CBv2StepProfiler.reset()
+        let off = try await positionedRun(target, rows: 4, batch, on: false)
+        let offCounts = CBv2StepProfiler.snapshot().mapValues(\.count)
+        CBv2StepProfiler.reset()
+        for request in batch {
+            #expect(on[request.id] == expected[request.id], "on at \(position) \(request.id)")
+            #expect(off[request.id] == expected[request.id], "off at \(position) \(request.id)")
+        }
+        #expect((onCounts["v2.qwen4.qsa.dense.positioned"] ?? 0) > 0, "\(onCounts)")
+        #expect((offCounts["v2.qwen4.qsa.dense.positioned"] ?? 0) == 0, "\(offCounts)")
+        #expect((offCounts["v2.qwen4.qsa.declined.positioned"] ?? 0) > 0, "\(offCounts)")
+    }
+
+    /// Two positioned rows (both signs of delta) beside two text rows: with
+    /// the switch on every row attends with the dense rows, and every row
+    /// emits its tokens alone.
+    @Test func testTwoPositionedRowsBesideTextRowsMatchRowsAlone() async throws {
+        defer { Qwen4ExpMultirow.positionedDenseRowsForTesting = nil }
+        let target = model(budget: 256)
+        let batch = [
+            positionedRequest(id: 1_111, target: target),
+            requests()[0],
+            positionedRequest(id: 1_112, target: target, positive: true),
+            requests()[1],
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in batch {
+            expected.merge(try await positionedRun(target, rows: 1, [request], on: false)) { $1 }
+        }
+        let on = try await positionedRun(target, rows: 4, batch, on: true)
+        for request in batch {
+            #expect(on[request.id] == expected[request.id], "\(request.id)")
+        }
+    }
+
+    /// The control for text rows whose dense call grows: the same text rows
+    /// in a dense call of three and of four rows emit the same tokens.
+    @Test func testTextRowsInDenseCallsOfThreeAndFourMatch() async throws {
+        defer { Qwen4ExpMultirow.positionedDenseRowsForTesting = nil }
+        let target = model(budget: 256)
+        let three = Array(requests().prefix(3))
+        let small = try await positionedRun(target, rows: 3, three, on: false)
+        let large = try await positionedRun(target, rows: 4, requests(), on: false)
+        for request in three {
+            #expect(small[request.id] == large[request.id], "\(request.id)")
+        }
+    }
+
+    /// A positioned row beside a row past the budget: the dense rows decline
+    /// (over the budget) whatever the switch, and every row emits its tokens
+    /// alone.
+    @Test func testPositionedRowBesideARowPastTheBudgetMatchesRowsAlone() async throws {
+        defer { Qwen4ExpMultirow.positionedDenseRowsForTesting = nil }
+        let target = model(budget: 16)
+        let batch = [positionedRequest(id: 1_121, target: target), requests()[3]]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in batch {
+            expected.merge(try await positionedRun(target, rows: 1, [request], on: false)) { $1 }
+        }
+        let on = try await positionedRun(target, rows: 2, batch, on: true)
+        for request in batch {
+            #expect(on[request.id] == expected[request.id], "\(request.id)")
+        }
+    }
+    #endif
 }
