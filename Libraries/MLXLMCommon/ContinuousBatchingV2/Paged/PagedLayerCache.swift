@@ -1266,6 +1266,28 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         var readSlots: [Int32] = []
         var ranges: [(start: Int, count: Int)] = []
         ranges.reserveCapacity(rows.count)
+        #if DEBUG
+        var observed: [[Int32]]? = Self.sharedRowsReadObserverForTesting == nil ? nil : []
+        var firstRowSlots: [Int32] = []
+        for (index, row) in rows.enumerated() {
+            let range = row.decodeAttendRange
+            guard var slots = row.nativeGatherSlots(start: range.start, count: range.length)
+            else { return .fault }
+            if Self.addressControlForTesting {
+                // Tests only (a negative control): row 1 reads row 0's slots.
+                if index == 0 { firstRowSlots = slots }
+                if index == 1, let last = firstRowSlots.last {
+                    slots = (0 ..< range.length).map {
+                        $0 < firstRowSlots.count ? firstRowSlots[$0] : last
+                    }
+                }
+            }
+            ranges.append((readSlots.count, range.length))
+            readSlots.append(contentsOf: slots)
+            observed?.append(slots)
+        }
+        if let observed { Self.sharedRowsReadObserverForTesting?(writeSlots, observed) }
+        #else
         for row in rows {
             let range = row.decodeAttendRange
             guard let slots = row.nativeGatherSlots(start: range.start, count: range.length)
@@ -1273,6 +1295,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             ranges.append((readSlots.count, range.length))
             readSlots.append(contentsOf: slots)
         }
+        #endif
         // Qwen4 A3B multirow rows (`PagedGatherCapacity`): the gather at a
         // capacity rounded up to a token step, so its allocation's size holds
         // across steps; every caller reads only `ranges` (the first
@@ -1303,6 +1326,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+
+    #if DEBUG
+    /// Tests only: every shared-row call's write slots and each row's read
+    /// slots, in row order (`sharedRowWriteAndGather`,
+    /// `qwen4BoundRowsWriteAndGather`).
+    nonisolated(unsafe) static var sharedRowsReadObserverForTesting:
+        ((_ writeSlots: [Int32], _ readSlotsByRow: [[Int32]]) -> Void)?
+    /// Tests only, a negative control: in a shared-row call, row 1 reads
+    /// row 0's slots instead of its own (a cross-row read the gates must catch).
+    nonisolated(unsafe) static var addressControlForTesting = false
+    #endif
 
     /// Write every owning column, gather the final visible range once, then
     /// mask-free SDPA each query against the prefix it already used. Sliding
@@ -3543,6 +3577,28 @@ extension PagedLayerCache {
         var readSlots: [Int32] = []
         var ranges: [(start: Int, count: Int)] = []
         ranges.reserveCapacity(rows.count)
+        #if DEBUG
+        var observed: [[Int32]]? = Self.sharedRowsReadObserverForTesting == nil ? nil : []
+        var firstRowSlots: [Int32] = []
+        for (index, row) in rows.enumerated() {
+            let range = row.decodeAttendRange
+            guard var slots = row.nativeGatherSlots(start: range.start, count: range.length)
+            else { return .fault }
+            if Self.addressControlForTesting {
+                // Tests only (a negative control): row 1 reads row 0's slots.
+                if index == 0 { firstRowSlots = slots }
+                if index == 1, let last = firstRowSlots.last {
+                    slots = (0 ..< range.length).map {
+                        $0 < firstRowSlots.count ? firstRowSlots[$0] : last
+                    }
+                }
+            }
+            ranges.append((readSlots.count, range.length))
+            readSlots.append(contentsOf: slots)
+            observed?.append(slots)
+        }
+        if let observed { Self.sharedRowsReadObserverForTesting?(writeSlots, observed) }
+        #else
         for row in rows {
             let range = row.decodeAttendRange
             guard let slots = row.nativeGatherSlots(start: range.start, count: range.length)
@@ -3550,6 +3606,7 @@ extension PagedLayerCache {
             ranges.append((readSlots.count, range.length))
             readSlots.append(contentsOf: slots)
         }
+        #endif
         let capacity = PagedGatherCapacity.capacity(forTotal: readSlots.count)
         if capacity != nil { sharedGatherCapacityForTesting += 1 }
         let combined = PagedBoundRowsTransfer.gather(

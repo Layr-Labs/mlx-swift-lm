@@ -525,6 +525,13 @@ enum Qwen4ExpGatheredQSA {
         return (offset + 1) / compressRatio > tokenBudget / compressRatio
     }
 
+    #if DEBUG
+    /// Tests only: each decode selection's blocks with the row's completed
+    /// block count (`maxBlocks`); every selected block lies below it.
+    nonisolated(unsafe) static var selectedBlocksObserverForTesting:
+        ((_ selected: MLXArray, _ maxBlocks: Int) -> Void)?
+    #endif
+
     /// Canonical singleton selector shared by full and compact KV readers.
     /// `decodeSelector` (`Qwen4ExpDecodeSelector`, `qwen4_moe`): the same
     /// scores and ascending blocks in two launches instead of four.
@@ -554,6 +561,9 @@ enum Qwen4ExpGatheredQSA {
         if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
             let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
         {
+            #if DEBUG
+            selectedBlocksObserverForTesting?(ascending, maxBlocks)
+            #endif
             return ascending
         }
 
@@ -567,6 +577,9 @@ enum Qwen4ExpGatheredQSA {
         // Top-k order is not chronological. Sort before the gather so SDPA
         // sees the official key order, then cast for signed index math.
         selectedBlocks = sorted(selectedBlocks, axis: -1).asType(.int32)
+        #if DEBUG
+        selectedBlocksObserverForTesting?(selectedBlocks, maxBlocks)
+        #endif
         return selectedBlocks
     }
 
