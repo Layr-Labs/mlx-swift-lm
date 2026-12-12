@@ -45,8 +45,11 @@ extension UnitTests {
             "<|tool_call>call:record{city:Paris,version:1.10,phone:5551234,zip:02134,count:5.0,"
             + "ratio:0.50,flag:true,label:true,optional:null}<tool_call|>"
 
-        static func arguments(_ content: String, tools: [[String: any Sendable]]) throws -> [String: JSONValue] {
-            try #require(GemmaFunctionParser().parse(content: content, tools: tools)).function.arguments
+        static func arguments(_ content: String, tools: [[String: any Sendable]]) throws -> [String:
+            JSONValue]
+        {
+            try #require(GemmaFunctionParser().parse(content: content, tools: tools)).function
+                .arguments
         }
 
         @Test func theSwitchesAreOffUnlessSetToOne() {
@@ -84,9 +87,11 @@ extension UnitTests {
             #expect(arguments["version"] == .string("1.10"), "versions keep their trailing zero")
             #expect(arguments["phone"] == .string("5551234"))
             #expect(arguments["zip"] == .string("02134"), "a leading zero is kept")
-            #expect(arguments["label"] == .string("true"), "a string field keeps the text it was given")
-            #expect(arguments["count"] == .double(5.0) || arguments["count"] == .int(5),
-                    "an integer field keeps its JSON reading")
+            #expect(
+                arguments["label"] == .string("true"), "a string field keeps the text it was given")
+            #expect(
+                arguments["count"] == .double(5.0) || arguments["count"] == .int(5),
+                "an integer field keeps its JSON reading")
             #expect(arguments["ratio"] == .double(0.5))
             #expect(arguments["flag"] == .bool(true))
             #expect(arguments["optional"] == .null, "a schema that takes null keeps the literal")
@@ -98,7 +103,8 @@ extension UnitTests {
             "nothing": ["type": "null"] as [String: any Sendable],
             "note": ["type": "string"] as [String: any Sendable],
             "maybe": ["type": ["string", "null"]] as [String: any Sendable],
-            "either": ["anyOf": [["type": "boolean"], ["type": "integer"]]] as [String: any Sendable],
+            "either": ["anyOf": [["type": "boolean"], ["type": "integer"]]]
+                as [String: any Sendable],
             "opts": [
                 "type": "object",
                 "properties": ["verbose": ["type": "boolean"] as [String: any Sendable]],
@@ -113,7 +119,8 @@ extension UnitTests {
         /// Free text with quotes, braces, an accent and two WRITTEN escapes: in
         /// this raw string `\n` and `\u00e9` are a backslash and their letters,
         /// not a line break and not an accent.
-        static let textCall = #"<|tool_call>call:record{text:<|"|>line one\nsaid "hi" {x} é \u00e9<|"|>}<tool_call|>"#
+        static let textCall =
+            #"<|tool_call>call:record{text:<|"|>line one\nsaid "hi" {x} é \u00e9<|"|>}<tool_call|>"#
 
         /// Free text keeps its exact spelling with both switches on or off.
         @Test func freeTextKeepsItsSpelling() throws {
@@ -123,7 +130,8 @@ extension UnitTests {
                         try Self.arguments(Self.textCall, tools: Self.textTools)
                     }
                 }
-                #expect(arguments == ["text": .string(#"line one\nsaid "hi" {x} é \u00e9"#)], "\(on)")
+                #expect(
+                    arguments == ["text": .string(#"line one\nsaid "hi" {x} é \u00e9"#)], "\(on)")
             }
         }
 
@@ -144,16 +152,22 @@ extension UnitTests {
         /// A real line break is kept, in both paths, with both switches on or off.
         @Test func aRealLineBreakIsKeptInBothPaths() throws {
             #expect(Self.lineBreakText.contains("\n") && !Self.lineBreakText.contains("\\"))
-            #expect(Self.strictLineBreakCall.contains("\n") && Self.compatLineBreakCall.contains("\n"))
+            #expect(
+                Self.strictLineBreakCall.contains("\n") && Self.compatLineBreakCall.contains("\n"))
             for on in [false, true] {
-                let (strict, compat) = try GemmaFunctionParser.$quotedLiteralsOverride.withValue(on) {
+                let (strict, compat) = try GemmaFunctionParser.$quotedLiteralsOverride.withValue(on)
+                {
                     try GemmaFunctionParser.$compatSchemaReadingOverride.withValue(on) {
-                        try (Self.arguments(Self.strictLineBreakCall, tools: Self.lineBreakTools),
-                             Self.arguments(Self.compatLineBreakCall, tools: Self.lineBreakTools))
+                        try (
+                            Self.arguments(Self.strictLineBreakCall, tools: Self.lineBreakTools),
+                            Self.arguments(Self.compatLineBreakCall, tools: Self.lineBreakTools)
+                        )
                     }
                 }
                 #expect(strict == ["text": .string(Self.lineBreakText)], "strict, \(on)")
-                #expect(compat == ["city": .string("Paris"), "text": .string(Self.lineBreakText)], "compatibility, \(on)")
+                #expect(
+                    compat == ["city": .string("Paris"), "text": .string(Self.lineBreakText)],
+                    "compatibility, \(on)")
             }
         }
 
@@ -169,7 +183,8 @@ extension UnitTests {
                 ] as [String: any Sendable],
             ] as [String: any Sendable],
         ])
-        static let compatNestedCall = #"<|tool_call>call:record{city:Paris,opts:{"verbose":true,"name":"x"}}<tool_call|>"#
+        static let compatNestedCall =
+            #"<|tool_call>call:record{city:Paris,opts:{"verbose":true,"name":"x"}}<tool_call|>"#
 
         @Test func theCompatibilityReaderLeavesANestedValueUnchanged() throws {
             let off = try GemmaFunctionParser.$quotedLiteralsOverride.withValue(false) {
@@ -202,14 +217,18 @@ extension UnitTests {
             "count": ["type": "integer"] as [String: any Sendable],
         ])
         static let strictEmptyCall = #"<|tool_call>call:record{note:<|"|><|"|>}<tool_call|>"#
-        static let compatEmptyCall = #"<|tool_call>call:record{city:Paris,note:<|"|><|"|>,label:,count:1}<tool_call|>"#
+        static let compatEmptyCall =
+            #"<|tool_call>call:record{city:Paris,note:<|"|><|"|>,label:,count:1}<tool_call|>"#
 
         @Test func anEmptyStringStaysEmpty() throws {
             for on in [false, true] {
-                let (strict, compat) = try GemmaFunctionParser.$quotedLiteralsOverride.withValue(on) {
+                let (strict, compat) = try GemmaFunctionParser.$quotedLiteralsOverride.withValue(on)
+                {
                     try GemmaFunctionParser.$compatSchemaReadingOverride.withValue(on) {
-                        try (Self.arguments(Self.strictEmptyCall, tools: Self.emptyTools),
-                             Self.arguments(Self.compatEmptyCall, tools: Self.emptyTools))
+                        try (
+                            Self.arguments(Self.strictEmptyCall, tools: Self.emptyTools),
+                            Self.arguments(Self.compatEmptyCall, tools: Self.emptyTools)
+                        )
                     }
                 }
                 #expect(strict == ["note": .string("")], "strict, \(on)")
@@ -235,9 +254,12 @@ extension UnitTests {
         ])
 
         @Test func aStringOrNumberFieldKeepsTheJSONReading() throws {
-            let strict = try Self.arguments("<|tool_call>call:record{v:1.10}<tool_call|>", tools: Self.unionTools)
+            let strict = try Self.arguments(
+                "<|tool_call>call:record{v:1.10}<tool_call|>", tools: Self.unionTools)
             let compat = try GemmaFunctionParser.$compatSchemaReadingOverride.withValue(true) {
-                try Self.arguments("<|tool_call>call:record{city:Paris,v:1.10}<tool_call|>", tools: Self.unionTools)
+                try Self.arguments(
+                    "<|tool_call>call:record{city:Paris,v:1.10}<tool_call|>", tools: Self.unionTools
+                )
             }
             #expect(strict["v"] == .double(1.1))
             #expect(compat["v"] == .double(1.1))
@@ -252,9 +274,11 @@ extension UnitTests {
             #expect(arguments["flag"] == .bool(true))
             #expect(arguments["nothing"] == .null)
             #expect(arguments["note"] == .string("true"), "a string field never changes")
-            #expect(arguments["maybe"] == .string("null"), "a type that takes a string keeps the text")
+            #expect(
+                arguments["maybe"] == .string("null"), "a type that takes a string keeps the text")
             #expect(arguments["either"] == .string("false"), "no guess inside anyOf")
-            #expect(arguments["opts"] == .object(["verbose": .bool(false)]), "nested properties too")
+            #expect(
+                arguments["opts"] == .object(["verbose": .bool(false)]), "nested properties too")
             #expect(arguments.count == 6, "nothing is added or dropped")
         }
 
@@ -273,15 +297,24 @@ extension UnitTests {
         @Test func aTypeListWithoutStringIsUnambiguous() {
             GemmaFunctionParser.$quotedLiteralsOverride.withValue(true) {
                 let booleanOrNull: [String: any Sendable] = ["type": ["boolean", "null"]]
-                #expect(GemmaFunctionParser.quotedLiteralReading("true", schema: booleanOrNull) == .bool(true))
-                #expect(GemmaFunctionParser.quotedLiteralReading("null", schema: booleanOrNull) == .null)
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("true", schema: booleanOrNull)
+                        == .bool(true))
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("null", schema: booleanOrNull) == .null
+                )
                 let booleanOrInteger: [String: any Sendable] = ["type": ["boolean", "integer"]]
-                #expect(GemmaFunctionParser.quotedLiteralReading("false", schema: booleanOrInteger) == .bool(false))
-                #expect(GemmaFunctionParser.quotedLiteralReading("null", schema: booleanOrInteger) == nil,
-                        "null is not among its types")
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("false", schema: booleanOrInteger)
+                        == .bool(false))
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("null", schema: booleanOrInteger)
+                        == nil,
+                    "null is not among its types")
                 let integerOrNull: [String: any Sendable] = ["type": ["integer", "null"]]
-                #expect(GemmaFunctionParser.quotedLiteralReading("true", schema: integerOrNull) == nil,
-                        "boolean is not among its types")
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("true", schema: integerOrNull) == nil,
+                    "boolean is not among its types")
             }
         }
 
@@ -289,13 +322,16 @@ extension UnitTests {
         @Test func onlyTheExactSpellingConverts() {
             GemmaFunctionParser.$quotedLiteralsOverride.withValue(true) {
                 let boolean: [String: any Sendable] = ["type": "boolean"]
-                #expect(GemmaFunctionParser.quotedLiteralReading("true", schema: boolean) == .bool(true))
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading("true", schema: boolean) == .bool(true)
+                )
                 #expect(GemmaFunctionParser.quotedLiteralReading("True", schema: boolean) == nil)
                 #expect(GemmaFunctionParser.quotedLiteralReading(" true", schema: boolean) == nil)
                 #expect(GemmaFunctionParser.quotedLiteralReading("yes", schema: boolean) == nil)
                 #expect(GemmaFunctionParser.quotedLiteralReading("true", schema: nil) == nil)
-                #expect(GemmaFunctionParser.quotedLiteralReading(
-                    "true", schema: ["type": ["boolean", "string"]]) == nil)
+                #expect(
+                    GemmaFunctionParser.quotedLiteralReading(
+                        "true", schema: ["type": ["boolean", "string"]]) == nil)
             }
         }
     }
