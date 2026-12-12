@@ -960,8 +960,8 @@ public struct CBv2SchedulerConfig: Sendable {
     /// (`CBv2FixedGridFinishingClaimTests`). One claim at a time, a claim step arms none,
     /// and each mid-prefill row is passed by at most
     /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` claims, which bounds its
-    /// extra wait. The first-token projection does not model the fixed grid, so
-    /// it neither counts the claim nor the delay it adds. Off unless
+    /// extra wait. The first-token projection charges supported fixed-grid
+    /// claims and declines ambiguous claim forecasts. Off unless
     /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID` is on; a host may also set
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
