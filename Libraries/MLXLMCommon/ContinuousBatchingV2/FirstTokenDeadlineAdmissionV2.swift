@@ -545,8 +545,10 @@ extension SchedulerV2 {
 
         var runningIDs = running.map(\.id)
         var waitingIDs = waiting.map(\.id)
-        let claimGrid = config.finishingPromptsClaimUnderFixedGrid && disarmsSoloStripe
-            && prefillChunkAlignment == nil ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
+        let claimGrid =
+            config.finishingPromptsClaimUnderFixedGrid && disarmsSoloStripe
+                && prefillChunkAlignment == nil
+            ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
         var claim = claimGrid == nil ? nil : fixedGridFinishingClaimID
         var passes: [CBv2RequestID: Int] = claimGrid == nil ? [:] : finishingClaimsPassed
         if claimGrid != nil {
@@ -719,9 +721,10 @@ extension SchedulerV2 {
                     return row.isPaused
                         || (!row.cancelRequested && row.remainingKnownTokens == 1)
                 }),
-                (claimGrid == nil ? activeDecodeIDs == sampledIDs
+                claimGrid == nil
+                    ? activeDecodeIDs == sampledIDs
                     : activeDecodeIDs.count == sampledIDs.count
-                        && Set(activeDecodeIDs) == Set(sampledIDs)),
+                        && Set(activeDecodeIDs) == Set(sampledIDs),
                 activeDecodeIDs.contains(where: { runningID in
                     guard let row = rows[runningID] else { return false }
                     return row.generatedTokens >= row.maxTokens
@@ -1079,14 +1082,18 @@ extension SchedulerV2 {
                 if let key = claim, !promptWorkHeld {
                     claim = nil
                     if let index = waitingIDs.firstIndex(of: key), var row = rows[key],
-                        !row.isPaused, !row.cancelRequested, runningIDs.count < config.maxConcurrentRequests,
-                        wholeCell(row, grid: grid), row.remainingKnownTokens <= budget - decodeReadyRows
+                        !row.isPaused, !row.cancelRequested,
+                        runningIDs.count < config.maxConcurrentRequests,
+                        wholeCell(row, grid: grid),
+                        row.remainingKnownTokens <= budget - decodeReadyRows
                     {
                         let passed = runningIDs.filter(midPrompt)
                         let count = row.remainingKnownTokens
-                        guard passed.allSatisfy({
-                            passes[$0, default: 0] < Self.maxFinishingClaimsPerPartialPrefill
-                        }), let assignment = projectionAssignment(id: key, count: count, row: row)
+                        guard
+                            passed.allSatisfy({
+                                passes[$0, default: 0] < Self.maxFinishingClaimsPerPartialPrefill
+                            }),
+                            let assignment = projectionAssignment(id: key, count: count, row: row)
                         else { return .unbounded(reason: .invalidProjectionTransition) }
                         // First mandatory reservation in the common capacity
                         // trace; a refusal invalidates this whole forecast.
@@ -1143,7 +1150,8 @@ extension SchedulerV2 {
                     guard row.knownTokens == row.promptTokens else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
-                    let proposed = min(remaining, chunkCap(for: runningID), budget, prefillHeadroom())
+                    let proposed = min(
+                        remaining, chunkCap(for: runningID), budget, prefillHeadroom())
                     count = gridCount(row, proposed: proposed, grid: grid)
                 } else if isPrefill {
                     count = min(remaining, chunkCap(for: runningID), budget)
@@ -1266,7 +1274,8 @@ extension SchedulerV2 {
                     guard count >= cell else { return .unbounded(reason: .prefixGeometryBlocked) }
                     count = cell
                 } else if let grid = claimGrid {
-                    guard row.computedTokens < row.promptTokens, row.knownTokens == row.promptTokens else {
+                    guard row.computedTokens < row.promptTokens, row.knownTokens == row.promptTokens
+                    else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
                     count = gridCount(row, proposed: count, grid: grid)
@@ -1315,9 +1324,10 @@ extension SchedulerV2 {
             }
             if claimedID != nil {
                 // A preceding prompt tail can spend the apparent reserve.
-                let decoded = Set(assignments.compactMap { assignment in
-                    assignment.decodeCount > 0 ? assignment.id : nil
-                })
+                let decoded = Set(
+                    assignments.compactMap { assignment in
+                        assignment.decodeCount > 0 ? assignment.id : nil
+                    })
                 guard decodeReadyIDs.allSatisfy({ decoded.contains($0) }) else {
                     return .unbounded(reason: .invalidProjectionAssignment)
                 }
