@@ -21,13 +21,14 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
     /// grid disarms the solo stripe (EngineV2).
     private func scheduler(
         claim: Bool, partialPrefills: Int? = 1, chunk: Int = grid, budget: Int = grid,
-        companyInvariant: Bool = true
+        companyInvariant: Bool = true, slots: Int = 6, spacing: Int = 0
     ) -> SchedulerV2 {
         var config = CBv2SchedulerConfig(
-            maxConcurrentRequests: 6, maxBatchedTokensPerStep: budget,
+            maxConcurrentRequests: slots, maxBatchedTokensPerStep: budget,
             prefillChunkSize: chunk, maxConcurrentPartialPrefills: partialPrefills, maxWaiting: 16)
         config.finishingPromptsPassPartialCap = true
         config.finishingPromptsClaimUnderFixedGrid = claim
+        config.decodeStepsBetweenPrefillChunks = spacing
         let scheduler = SchedulerV2(config: config)
         // As the engine installs it for a company-invariant model (EngineV2).
         scheduler.fixedPrefillChunkGrid = Self.grid
@@ -92,6 +93,93 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         CBv2SchedSim.confirm(scheduler, plan: first)
         let short = try enqueue(scheduler, length: shortLength, token: 9)
         return (long, short)
+    }
+
+    func testForecastChargesTheHeadAndDisplacedPromptWithoutSpendingTheClaim() throws {
+        let s = scheduler(claim: true)
+        let (long, short) = try longThenShort(s)
+        guard case .bounded(let head, _) = s.firstTokenWorkProjection(for: short.id),
+            case .bounded(let displaced, _) = s.firstTokenWorkProjection(for: long.id)
+        else { return XCTFail("Expected finite fixed-grid projections") }
+        XCTAssertEqual(head.scheduledSteps, 2)
+        XCTAssertEqual(head.prefillTokens, 256 + 100)
+        XCTAssertEqual(displaced.scheduledSteps, 4)
+        XCTAssertEqual(displaced.prefillTokens, 1_000 - 256 + 100)
+        XCTAssertNil(s.fixedGridFinishingClaimID)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        XCTAssertEqual(s.fixedGridFinishingClaimID, short.id)
+        guard case .bounded(let armed, _) = s.firstTokenWorkProjection(for: short.id) else {
+            return XCTFail("Expected the armed claim to fit")
+        }
+        XCTAssertEqual(armed.scheduledSteps, 1)
+        XCTAssertEqual(armed.prefillTokens, 100)
+        XCTAssertEqual(s.fixedGridFinishingClaimID, short.id)
+        XCTAssertTrue(s.finishingClaimsPassed.isEmpty)
+        let steps = run(s, long: long.id, short: short.id)
+        XCTAssertEqual(steps.first?.short, 100)
+        XCTAssertEqual(steps.count + 1, displaced.scheduledSteps)
+    }
+
+    func testForecastHonorsBothSpentPasses() throws {
+        let s = scheduler(claim: true)
+        let (long, _) = try longThenShort(s, longLength: 6 * Self.grid, shortLength: 200)
+        try enqueue(s, length: 200)
+        let third = try enqueue(s, length: 200)
+        guard case .bounded(let initial, _) = s.firstTokenWorkProjection(for: third.id) else {
+            return XCTFail("Expected a finite projection through both claims")
+        }
+        for _ in 0 ..< 4 { CBv2SchedSim.confirm(s, plan: s.plan()) }
+        XCTAssertEqual(s.finishingClaimsPassed[long.id], 2)
+        guard case .bounded(let remaining, _) = s.firstTokenWorkProjection(for: third.id) else {
+            return XCTFail("Expected the third waiter to stay behind the long prompt")
+        }
+        let steps = run(s, long: long.id, short: third.id)
+        XCTAssertEqual(steps.map(\.short), [0, 0, 0, 200])
+        XCTAssertEqual(remaining.scheduledSteps, steps.count)
+        XCTAssertEqual(initial.scheduledSteps, steps.count + 4)
+    }
+
+    func testForecastRefusesWhenThePromptTailSpendsTheDecoderReserve() throws {
+        let s = scheduler(claim: true)
+        let (long, decoder) = try longThenShort(s, longLength: 770)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        XCTAssertEqual(s.record(for: decoder.id)?.isDecodeReady, true)
+        let head = try enqueue(s, length: 254)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        XCTAssertEqual(s.fixedGridFinishingClaimID, head.id)
+        XCTAssertEqual(s.record(for: long.id)?.numComputedTokens, 768)
+        XCTAssertEqual(
+            s.firstTokenWorkProjection(for: head.id),
+            .unbounded(reason: .invalidProjectionAssignment))
+        let plan = s.plan()
+        XCTAssertEqual(tokens(plan, head.id), 254)
+        XCTAssertEqual(tokens(plan, long.id), 2)
+        XCTAssertEqual(tokens(plan, decoder.id), 0)
+    }
+
+    func testOptionalSuccessorCannotPayMandatorySpacing() throws {
+        let s = scheduler(claim: true, slots: 2, spacing: 2)
+        let decoder = try decodingRow(s, token: 3)
+        let terminal = CBv2SchedFixtures.request(prompt: [4, 5], maxTokens: 1)
+        try s.enqueue(terminal)
+        let head = try enqueue(s, length: 12)
+        let launched = s.plan()
+        XCTAssertEqual(tokens(launched, decoder.id), 1)
+        XCTAssertEqual(tokens(launched, terminal.id), 2)
+        XCTAssertEqual(s.decodeOnlyStepsOwed, 2)
+        XCTAssertEqual(
+            s.firstTokenWorkProjection(for: head.id, inFlightAssignments: launched.assignments),
+            .unbounded(reason: .chainedStepUnprojectable))
+        guard
+            case .bounded(let work, _) = s.firstTokenWorkProjection(
+                for: head.id, inFlightAssignments: launched.assignments,
+                inFlightAllowsChainedSuccessor: false)
+        else { return XCTFail("A known skipped successor leaves both holds to charge") }
+        XCTAssertEqual(work.scheduledSteps, 4)
+        XCTAssertEqual(work.decodeTokens, 4)
+        XCTAssertEqual(work.prefillTokens, 14)
+        XCTAssertEqual(s.decodeOnlyStepsOwed, 2)
     }
 
     func testOffByDefaultAndTheGridContractIsUnchanged() {
