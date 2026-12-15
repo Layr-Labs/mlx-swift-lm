@@ -468,6 +468,7 @@ enum Qwen4ExpHCPrefillNax {
                         inj[(size_t)row * 4 + r] = T(2.0f) * gate;
                     }
                 }
-                threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, Ws, half01);
+                threadgroup_clear(
+                    thread_index_in_threadgroup, threads_per_threadgroup.x, Ws, half01);
         """#
 }

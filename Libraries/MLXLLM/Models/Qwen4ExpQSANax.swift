@@ -89,16 +89,15 @@ enum Qwen4ExpQSANax {
         source: source,
         // MLX appends the kernel's template line right after the header,
         // which ends in a #define: keep its trailing newline.
-        header: header,
+        header: ThreadgroupScratch.metalSource + header,
         ensureRowContiguous: false)
 
-    private static let header =
-        ThreadgroupScratch.metalSource + #"""
-            #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-            using namespace metal;
-            #define UNROLL _Pragma("clang loop unroll(full)")
+    private static let header = #"""
+        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+        using namespace metal;
+        #define UNROLL _Pragma("clang loop unroll(full)")
 
-            """#
+        """#
 
     static let source = #"""
             // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.

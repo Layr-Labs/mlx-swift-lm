@@ -1159,7 +1159,8 @@ enum GLM5NextKDAPrefillKernel {
                     }
                 }
                 threadgroup_clear(
-                    thread_index_in_threadgroup, threads_per_threadgroup.x, q_s, k_s, g_s, v_s, b_s);
+                    thread_index_in_threadgroup, threads_per_threadgroup.x,
+                    q_s, k_s, g_s, v_s, b_s);
                 """
         }
 
