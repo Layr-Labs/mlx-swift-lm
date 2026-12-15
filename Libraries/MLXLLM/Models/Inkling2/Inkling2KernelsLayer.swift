@@ -744,7 +744,7 @@ extension Inkling2Kernels {
         float st[S][EPT];
         """
 
-    /// The end of every kernel built on `mixPartial`.
+    /// The end of a kernel built on `mixPartial` with no other threadgroup array.
     private static let mixPartialClear = """
 
         threadgroup_clear(uint(tid), uint(NT), red);

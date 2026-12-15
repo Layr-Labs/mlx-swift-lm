@@ -163,8 +163,8 @@ extension Inkling2Kernels {
     private static let plannedPreamble = """
         const int item = int(threadgroup_position_in_grid.y);
         const int expert = items[item * 3];
-        // The whole threadgroup returns here, before it uses threadgroup memory.
         if (expert < 0) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             return;
         }
         const device int* ink2_list = order + items[item * 3 + 1];
@@ -180,8 +180,8 @@ extension Inkling2Kernels {
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
         const int expert = items[int(threadgroup_position_in_grid.y) * 3];
-        // The whole threadgroup returns here, before it uses threadgroup memory.
         if (expert < 0) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             return;
         }
         const auto ink2_list = order + items[int(threadgroup_position_in_grid.y) * 3 + 1];
