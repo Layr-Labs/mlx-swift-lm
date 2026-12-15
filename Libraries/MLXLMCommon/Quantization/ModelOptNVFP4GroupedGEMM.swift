@@ -27,15 +27,11 @@ enum ModelOptNVFP4GroupedGEMM {
     /// each expert's tiles. Unused tail entries get a zero row count. Sorted
     /// IDs need at most `tile_capacity` tiles; unsorted ones could claim more,
     /// and those tiles are dropped rather than written past the table.
-    private static let tileKernel = MLXFast.metalKernel(
-        name: "modelopt_nvfp4_expert_tiles",
-        inputNames: ["ids", "row_count", "tile_capacity"],
-        outputNames: ["tiles"],
-        source: """
+    static let tileSource = """
             const uint e = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
             const uint group = simdgroup_index_in_threadgroup;
-            threadgroup uint group_sums[32];
+            alignas(16) threadgroup uint group_sums[32];
             const uint rows = static_cast<uint>(row_count);
             uint lo = 0;
             uint hi = 0;
@@ -81,14 +77,17 @@ enum ModelOptNVFP4GroupedGEMM {
                 tiles[index * 3 + 1] = 0;
                 tiles[index * 3 + 2] = 0;
             }
-            """,
-        header: ModelOptActivationKernels.header)
+            threadgroup_clear(e, TPG, group_sums);
+        """
 
-    private static let gemmKernel = MLXFast.metalKernel(
-        name: "modelopt_nvfp4_grouped_gemm",
-        inputNames: ["x", "w", "scales", "tiles", "expert_scale"],
-        outputNames: ["y"],
-        source: """
+    private static let tileKernel = MLXFast.metalKernel(
+        name: "modelopt_nvfp4_expert_tiles",
+        inputNames: ["ids", "row_count", "tile_capacity"],
+        outputNames: ["tiles"],
+        source: tileSource,
+        header: ThreadgroupScratch.metalSource + ModelOptActivationKernels.header)
+
+    static let gemmSource = """
             constexpr int XS = BK + 8;
             constexpr int WM = 2;
             constexpr int WN = 2;
@@ -96,15 +95,16 @@ enum ModelOptNVFP4GroupedGEMM {
             constexpr int TN = BN / (8 * WN);
             constexpr int THREADS = 32 * WM * WN;
             constexpr int PACKS = BK / 8;
-            threadgroup T Xs[BM * XS];
-            threadgroup T Ws[BN * XS];
             const uint tile = threadgroup_position_in_grid.y;
             const uint expert = tiles[tile * 3];
             const int start = int(tiles[tile * 3 + 1]);
             const int count = int(tiles[tile * 3 + 2]);
             if (count == 0) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 return;
             }
+            alignas(16) threadgroup T Xs[BM * XS];
+            alignas(16) threadgroup T Ws[BN * XS];
             const int n0 = int(threadgroup_position_in_grid.x) * BN;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint lane = thread_index_in_simdgroup;
@@ -234,14 +234,23 @@ enum ModelOptNVFP4GroupedGEMM {
                     }
                 }
             }
-            """,
-        header: ModelOptActivationKernels.header + """
+            threadgroup_clear(lid, THREADS, Xs, Ws);
+        """
+
+    private static let gemmKernel = MLXFast.metalKernel(
+        name: "modelopt_nvfp4_grouped_gemm",
+        inputNames: ["x", "w", "scales", "tiles", "expert_scale"],
+        outputNames: ["y"],
+        source: gemmSource,
+        header: ThreadgroupScratch.metalSource + ModelOptActivationKernels.header + lutHeader)
+
+    static let lutHeader = """
 
             // E2M1 code -> value, equal to modelopt_e2m1_value for every code.
             constant float modelopt_e2m1_lut[16] = {
                 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-            """)
+        """
 
     /// The tile scheduler is one threadgroup with a thread per expert.
     static let maximumExperts = 1024

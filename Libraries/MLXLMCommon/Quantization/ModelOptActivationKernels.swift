@@ -82,7 +82,7 @@ enum ModelOptActivationKernels {
     /// (``ModelOptActivationOverflow/saturating``), and the encoders saturate.
     /// `selection` declares the row's `source_row`, its `expert` (uint) and
     /// `expert_valid`.
-    private static func nvfp4Body(selection: String) -> String {
+    static func nvfp4Body(selection: String) -> String {
         """
         const uint row = threadgroup_position_in_grid.y;
         \(selection)
@@ -90,8 +90,8 @@ enum ModelOptActivationKernels {
         const uint local = thread_position_in_threadgroup.x;
         const uint group = simdgroup_index_in_threadgroup;
         constexpr uint groups = TG / 32;
-        threadgroup float group_max[groups];
-        threadgroup bool group_nan[groups];
+        alignas(16) threadgroup float group_max[groups];
+        alignas(16) threadgroup bool group_nan[groups];
         const device T* xr = x + static_cast<size_t>(source_row) * K;
         device O* yr = out + static_cast<size_t>(row) * K;
         float row_max = 0.0f;
@@ -138,6 +138,7 @@ enum ModelOptActivationKernels {
                 yr[c] = static_cast<O>(invalid ? nan_value : value);
             }
         }
+        threadgroup_clear(local, TG, group_max, group_nan);
         """
     }
 
@@ -176,7 +177,7 @@ enum ModelOptActivationKernels {
                     row_scale[row] = inverse_weight_scale[expert];
                 }
                 """),
-        header: header + "\n" + expertHeader)
+        header: ThreadgroupScratch.metalSource + header + "\n" + expertHeader)
 
     /// ``nvfp4Routed``'s arithmetic for expert-sorted rows given by a sort
     /// order: sorted row p is assignment `order[p]` (`token·TOPK + slot`) of
@@ -193,7 +194,7 @@ enum ModelOptActivationKernels {
                 const uint expert = modelopt_safe_expert(ids[assignment], E);
                 const uint source_row = GATHER ? assignment / TOPK : row;
                 """),
-        header: header + "\n" + expertHeader)
+        header: ThreadgroupScratch.metalSource + header + "\n" + expertHeader)
 
     private static let denseNVFP4 = MLXFast.metalKernel(
         name: "modelopt_nvfp4_dense_activation",
@@ -205,7 +206,7 @@ enum ModelOptActivationKernels {
                 const uint expert = 0;
                 const uint source_row = row;
                 """),
-        header: header)
+        header: ThreadgroupScratch.metalSource + header)
 
     /// ModelOpt `_fp8_eager` activation cast with a per-tensor static scale:
     /// E4M3FN NaN codes and |x*m| > `overflow_bound` (464, or +infinity to

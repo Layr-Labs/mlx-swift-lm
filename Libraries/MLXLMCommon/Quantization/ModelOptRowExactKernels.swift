@@ -68,7 +68,10 @@ public enum ModelOptRowExact {
         name: "modelopt_row_exact_gemv",
         inputNames: ["mat", "scale", "in_vec", "act_multipliers", "act_bound"],
         outputNames: ["out_vec"],
-        source: """
+        source: source,
+        header: ThreadgroupScratch.metalSource + ModelOptActivationKernels.header + vectorHeader)
+
+    static let source = """
             constexpr int SM = 1;
             constexpr int SN = 32;
             constexpr int TN = 4;
@@ -77,7 +80,6 @@ public enum ModelOptRowExact {
             constexpr int blockM = threadsM * TM;
             constexpr int blockN = threadsN * TN;
             constexpr int tgp_size = BN > 1 ? BN * (blockM + TM) : 1;
-            threadgroup float tgp_memory[V * tgp_size];
             const uint simd_gid = simdgroup_index_in_threadgroup;
             const uint simd_lid = thread_index_in_simdgroup;
             const float weight_scale = scale[0];
@@ -101,6 +103,8 @@ public enum ModelOptRowExact {
             if (out_row >= N) {
                 return;
             }
+            // Only BN > 1 uses it, and then BM is 1: the whole threadgroup takes the return above.
+            alignas(16) threadgroup float tgp_memory[V * tgp_size];
             out_row = out_row + TM <= N ? out_row : N - TM;
             const device auto* rows = mat + size_t(out_row) * K;
             constexpr int n_iter = K / blockN;
@@ -202,8 +206,12 @@ public enum ModelOptRowExact {
                     }
                 }
             }
-            """,
-        header: ModelOptActivationKernels.header + """
+            if (BN > 1) {
+                threadgroup_clear(simd_gid * 32 + simd_lid, 32 * BN * BM, tgp_memory);
+            }
+        """
+
+    static let vectorHeader = """
 
             // A vector element as the product reads it: as is, or (ACT) first
             // through the exact FP8 activation cast of
@@ -222,7 +230,7 @@ public enum ModelOptRowExact {
                 return static_cast<float>(
                     static_cast<T>(invalid ? nan_value : decoded * multipliers[1]));
             }
-            """)
+        """
 
     /// `[V, N]` products of `vectors` (`[V, K]`, dtype T, 1 <= V <= 16, K > 64)
     /// with rows `mat` (`[N, K]`): dtype T, or uint8 E4M3FN with `scale` (`[1]`
