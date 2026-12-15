@@ -287,6 +287,7 @@ value does.
 |---|---|---|---|---|
 | `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK` | off | `on`: the fused GDN input projection's frozen check walks the layer's trainable parameters again, instead of reading each projection's `noGrad` set | `on` | **every Qwen 3.5/3.6 and Qwen4 GDN layer** |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT`, `_SERIAL`, `_DOUBLE_FORWARD`, `_SHORTLIST` | per family | read by both the Qwen 3.5/3.6 and the Qwen4 MTP assistants | integer / `on` | both families |
+| `DARKBLOOM_QWEN35_A3B_ROW_OWNED_ROUTER` | on (qwen3_5_moe E256/K8 normalized BF16 rows 1...16) | `off`: the stock top-k router finalizer for every row | `off` | qwen3_5_moe production construction |
 
 ## Changes without a switch
 

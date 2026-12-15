@@ -157,6 +157,35 @@ extension KernelTests {
                 "no normalization")
         }
 
+        /// Default (stock) construction selects the guarded row-owned route
+        /// when the switch is on, matches the row-owned kernel and the stock
+        /// route bitwise, and rolls back to the stock route when the switch is
+        /// off.
+        @Test func defaultContextRouterFinalizerRollsBackToStock() throws {
+            #expect(Qwen35A3BConstructionContext.profile == .stock)
+            #expect(Qwen35A3BRowOwnedRouter.enabled(environment: [:]))
+            for off in ["0", "false", "no", "off", " OFF "] {
+                #expect(
+                    !Qwen35A3BRowOwnedRouter.enabled(
+                        environment: [Qwen35A3BRowOwnedRouter.flag: off]))
+            }
+            let probabilities = Self.probabilities(rows: 2)
+            let enabled = qwen35A3BRouterFinalizer(
+                hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: true)
+            let rolledBack = qwen35A3BRouterFinalizer(
+                hidden: 2_048, experts: 256, topK: 8, normalize: true, rowOwned: false)
+            let (ids, scores) = enabled(probabilities)
+            let (kernelIDs, kernelScores) = qwen35A3BRowOwnedRoute(probabilities, rows: 2)
+            let stock = qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
+            #expect(Support.isEqual(ids, kernelIDs))
+            #expect(Support.isEqual(scores, kernelScores))
+            #expect(Support.isEqual(ids, stock.expertIDs))
+            #expect(Support.isEqual(scores, stock.routeScores))
+            let (stockIDs, stockScores) = rolledBack(probabilities)
+            #expect(Support.isEqual(stockIDs, stock.expertIDs))
+            #expect(Support.isEqual(stockScores, stock.routeScores))
+        }
+
         /// Under a decode installation the combine closure uses the kernel
         /// for 1 or 2 rows only. Three rows use the stock weighted sum.
         ///
