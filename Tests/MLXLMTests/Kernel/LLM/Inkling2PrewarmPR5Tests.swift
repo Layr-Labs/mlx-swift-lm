@@ -6,13 +6,16 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-/// GPU validation for Inkling 2 PR 5 (`CBv2PrewarmAll` parameterized prewarm
-/// hooks for `featuresOneCopy`, DSpark shortlist SLC-touch, sibling/earlyContext
-/// `fusedSpecPreambleAndContextKV`, and `cbv2MTPJoinSeedDraftKernel`).
+/// GPU validation for all 5 Inkling 2 PR 5 compile-only prewarm hooks:
+/// 1. `CBv2PrewarmAll.prewarmMTPSeedDraftJoin(widths:)`
+/// 2. `Inkling2Model.prewarmFeaturesOneCopy(rows:width:)`
+/// 3. `Inkling2DSparkModel.prewarmShortlistTouch()` (Q3/VQ shortlist SLC-touch)
+/// 4. `Inkling2DSparkDrafter.prewarmExtendedContextKV(model:)` (`m in [8, 32]`)
+/// 5. `Inkling2DSparkDrafter.prewarmExtendedFusedSpec3(...)` (sibling + `earlyContext` at `k in [2, 3]`)
 @Suite(.serialized, .tags(.kernel))
 struct Inkling2PrewarmPR5Tests {
-    private static func makeTinyTargetAndDrafter(seed: UInt64 = 91) throws -> (
-        Inkling2Model, Inkling2DSparkDrafter
+    private static func makeTinyTargetAndDSparkModel(seed: UInt64 = 91) throws -> (
+        Inkling2Model, Inkling2DSparkModel
     ) {
         let visits = [5, 23, 41, 48]
         let localLayers = [
@@ -101,14 +104,42 @@ struct Inkling2PrewarmPR5Tests {
                 dsparkModel.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
         eval(dsparkModel)
         dsparkModel.prepareDerivedWeights()
+        return (target, dsparkModel)
+    }
 
-        let drafter = Inkling2DSparkDrafter(
-            model: dsparkModel,
-            target: target,
-            requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
-            commitsAcceptedPrefixPerRow: true)
-        dsparkModel.prepareShortlistTouch(head: drafter.head)
-        return (target, drafter)
+    private static func makeProductionAttentionDSparkModel(
+        hiddenSize: Int,
+        numAttentionHeads: Int,
+        numKeyValueHeads: Int,
+        headDim: Int,
+        intermediateSize: Int,
+        seed: UInt64
+    ) throws -> Inkling2DSparkModel {
+        let config = Inkling2DSparkConfiguration(
+            hiddenSize: hiddenSize,
+            numHiddenLayers: 3,
+            numAttentionHeads: numAttentionHeads,
+            numKeyValueHeads: numKeyValueHeads,
+            headDim: headDim,
+            intermediateSize: intermediateSize,
+            localLayerIds: [0, 2],
+            slidingWindowSize: 64,
+            blockSize: 8,
+            markovRank: 32,
+            targetLayerIds: [5, 23, 41, 48],
+            vocabularySize: 512,
+            paddedVocabularySize: 512,
+            finalLogitSoftcapping: 30,
+            targetLayerVisits: 48)
+        try config.validate()
+        let model = Inkling2DSparkModel(config)
+        SyntheticModel.randomize(model, seed: seed)
+        _ = model.update(
+            parameters: ModuleParameters.unflattened(
+                model.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+        eval(model)
+        model.prepareDerivedWeights()
+        return model
     }
 
     private static func runSpeculativeDecode(
@@ -172,6 +203,22 @@ struct Inkling2PrewarmPR5Tests {
                 rows: CBv2PrewarmAll.maxPromptRowsBucket + 1, width: 128)
         }
 
+        // Verify cbv2MTPJoinSeedDraftKernel matches concatenated([seed, draft], axis: 1) bit-for-bit.
+        for width in [3, 4, 8] {
+            let depth = width - 1
+            let seed = MLXArray([Int32(42)], [1, 1])
+            let draft = MLXArray((0 ..< depth).map { Int32(100 + $0) }, [1, depth])
+            let joined = cbv2MTPJoinSeedDraftKernel(
+                [seed, draft],
+                grid: (width, 1, 1),
+                threadGroup: (min(width, 32), 1, 1),
+                outputShapes: [[1, width]],
+                outputDTypes: [.int32])[0]
+            let ref = concatenated([seed, draft], axis: 1)
+            eval(joined, ref)
+            #expect(joined.asArray(Int32.self) == ref.asArray(Int32.self))
+        }
+
         // Verify featuresOneCopy matches concatenated(rows, axis: -1) bit-for-bit after prewarm.
         MLXRandom.seed(123)
         let rows = (0 ..< 4).map { _ in
@@ -192,33 +239,160 @@ struct Inkling2PrewarmPR5Tests {
         }
     }
 
+    @Test("prewarmShortlistTouch executes Q3 shortlist SLC-touch kernel and honors kill switches")
+    func prewarmShortlistTouchExecutesAndHonorsSwitches() async throws {
+        let dsparkModel = try Self.makeProductionAttentionDSparkModel(
+            hiddenSize: 512,
+            numAttentionHeads: 4,
+            numKeyValueHeads: 2,
+            headDim: 128,
+            intermediateSize: 512,
+            seed: 201)
+        let weight = (MLXRandom.normal([512, 512], key: MLXRandom.key(202)) * 0.08)
+            .asType(.bfloat16)
+        eval(weight)
+        let approxHead = try Inkling2CertifiedHead(weight: weight) { $0 }
+        let shortlist = MLXArray((0 ..< 258).map(UInt32.init))
+        eval(shortlist)
+
+        // When DSpark VQ is OFF, prepareShortlistTouch and prewarmShortlistTouch must no-op.
+        try await Inkling2CertifiedHead.withDsparkVQOverrideForTesting(false) {
+            dsparkModel.prepareShortlistTouch(approx: approxHead, list: shortlist)
+            #expect(!dsparkModel.hasShortlistTouchWeights)
+            CBv2PrewarmAll.$enabledOverride.withValue(true) {
+                #expect(!dsparkModel.prewarmShortlistTouch())
+            }
+        }
+
+        // When DSpark VQ is ON, prepareShortlistTouch populates Q3 shortlist weights and
+        // prewarmShortlistTouch actually launches `shortlistTouchKernel` with zero persistent residency.
+        try await Inkling2CertifiedHead.withDsparkVQOverrideForTesting(true) {
+            dsparkModel.prepareShortlistTouch(approx: approxHead, list: shortlist)
+            #expect(dsparkModel.hasShortlistTouchWeights)
+
+            CBv2PrewarmAll.$enabledOverride.withValue(false) {
+                #expect(!dsparkModel.prewarmShortlistTouch())
+            }
+
+            Memory.clearCache()
+            let beforeActive = Memory.activeMemory
+            CBv2PrewarmAll.$enabledOverride.withValue(true) {
+                #expect(dsparkModel.prewarmShortlistTouch())
+            }
+            Memory.clearCache()
+            let afterActive = Memory.activeMemory
+            #expect(
+                afterActive <= beforeActive + (4 << 20),
+                "prewarmShortlistTouch must remain compile-only (before=\(beforeActive), after=\(afterActive))"
+            )
+            dsparkModel.clearShortlistTouch()
+            approxHead.invalidateShortlistCaches()
+        }
+    }
+
+    @Test("Extended contextKV [8, 32] and fusedSpec3 sibling/earlyContext prewarm execute on GPU")
+    func extendedContextKVAndFusedSpec3PrewarmExecute() throws {
+        // Production DSpark attention geometry (hidden=2304, headDim=128, kvHeads=8)
+        // satisfies canUseFusedContiguousSDPA, canUseFusedSpec3, AND earlyContextProjection.
+        let model = try Self.makeProductionAttentionDSparkModel(
+            hiddenSize: 2304,
+            numAttentionHeads: 16,
+            numKeyValueHeads: 8,
+            headDim: 128,
+            intermediateSize: 512,
+            seed: 303)
+        #expect(model.canUseFusedContiguousSDPA)
+        #expect(model.canUseFusedSpec3)
+
+        let wk = (0 ..< 3).map { _ in MLXArray.zeros([1, 8, 16, 128], dtype: .bfloat16) }
+        let wv = (0 ..< 3).map { _ in MLXArray.zeros([1, 8, 16, 128], dtype: .bfloat16) }
+        let embedWeight = (MLXRandom.normal([64, 2304], key: MLXRandom.key(304)) * 0.05)
+            .asType(.bfloat16)
+        let embedNorm = MLXArray.ones([2304], dtype: .bfloat16)
+        eval(wk + wv + [embedWeight, embedNorm])
+        let embedParams: (weight: MLXArray, normWeight: MLXArray, eps: Float) = (
+            embedWeight, embedNorm, 1e-6
+        )
+
+        // Disabled override must skip both extended warmups cleanly.
+        CBv2PrewarmAll.$enabledOverride.withValue(false) {
+            #expect(Inkling2DSparkDrafter.prewarmExtendedContextKV(model: model) == 0)
+            for kWarm in [2, 3] {
+                let res = Inkling2DSparkDrafter.prewarmExtendedFusedSpec3(
+                    model: model, kWarm: kWarm, embedParams: embedParams,
+                    kBufs: wk, vBufs: wv, earlyContextEnabled: true)
+                #expect(!res.siblingWarmed)
+                #expect(res.earlyContextWarmed == 0)
+            }
+        }
+
+        // Enabled override must execute contextKV at m in [8, 32] (6 layer projections)
+        // and fusedSpecPreambleAndContextKV for sibling + earlyContext (nil & sibZero) at k=2,3.
+        Memory.clearCache()
+        let beforeActive = Memory.activeMemory
+        CBv2PrewarmAll.$enabledOverride.withValue(true) {
+            let ctxCount = Inkling2DSparkDrafter.prewarmExtendedContextKV(model: model)
+            #expect(ctxCount == 2 * model.configuration.numHiddenLayers)
+
+            for kWarm in [2, 3] {
+                let res = Inkling2DSparkDrafter.prewarmExtendedFusedSpec3(
+                    model: model, kWarm: kWarm, embedParams: embedParams,
+                    kBufs: wk, vBufs: wv, earlyContextEnabled: true)
+                #expect(res.siblingWarmed)
+                #expect(res.earlyContextWarmed == 2)
+            }
+        }
+        Memory.clearCache()
+        let afterActive = Memory.activeMemory
+        #expect(
+            afterActive <= beforeActive + (4 << 20),
+            "extended DSpark prewarm must remain compile-only (before=\(beforeActive), after=\(afterActive))"
+        )
+    }
+
     @Test("Parameterized drafter.prewarm(promptRows:) is compile-only and preserves exact decode")
     func drafterPrewarmIsCompileOnlyAndBitExact() async throws {
         let prompt = SyntheticModel.tokens(count: 21, vocabularySize: 200, seed: 55)
 
-        let baselineTokens: [Int] = try await CBv2PrewarmAll.$enabledOverride.withValue(false) {
-            let (target, drafter) = try Self.makeTinyTargetAndDrafter(seed: 91)
-            drafter.prewarm(promptRows: [16, 64])
-            return try await Self.runSpeculativeDecode(
-                target: target, drafter: drafter, prompt: prompt, maxTokens: 20)
-        }
+        let baseline: (tokens: [Int], activeAfter: Int) =
+            try await CBv2PrewarmAll.$enabledOverride.withValue(false) {
+                let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(seed: 91)
+                let drafter = Inkling2DSparkDrafter(
+                    model: dsparkModel,
+                    target: target,
+                    requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
+                    commitsAcceptedPrefixPerRow: true)
+                drafter.prewarm(promptRows: [16, 64])
+                Memory.clearCache()
+                let active = Memory.activeMemory
+                let tokens = try await Self.runSpeculativeDecode(
+                    target: target, drafter: drafter, prompt: prompt, maxTokens: 20)
+                return (tokens, active)
+            }
 
         let prewarmedTokens: [Int] = try await CBv2PrewarmAll.$enabledOverride.withValue(true) {
-            let (target, drafter) = try Self.makeTinyTargetAndDrafter(seed: 91)
+            let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(seed: 91)
+            // Capture baseline BEFORE Inkling2DSparkDrafter.init and drafter.prewarm(promptRows:).
             Memory.clearCache()
-            let beforeActive = Memory.activeMemory
+            let beforeInitActive = Memory.activeMemory
+            let drafter = Inkling2DSparkDrafter(
+                model: dsparkModel,
+                target: target,
+                requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
+                commitsAcceptedPrefixPerRow: true)
             drafter.prewarm(promptRows: [16, 64, 16, -4, 99_999])
             Memory.clearCache()
-            let afterActive = Memory.activeMemory
-            // Compile-only prewarm must not retain persistent MLX arrays across clearCache().
+            let afterPrewarmActive = Memory.activeMemory
+            // Prewarm must not retain persistent buffers beyond the un-prewarmed drafter footprint.
             #expect(
-                afterActive <= beforeActive + (4 << 20),
-                "prewarm must remain compile-only (before=\(beforeActive), after=\(afterActive))")
+                afterPrewarmActive <= max(beforeInitActive, baseline.activeAfter) + (4 << 20),
+                "prewarm must remain compile-only (beforeInit=\(beforeInitActive), baseline=\(baseline.activeAfter), after=\(afterPrewarmActive))"
+            )
             return try await Self.runSpeculativeDecode(
                 target: target, drafter: drafter, prompt: prompt, maxTokens: 20)
         }
 
-        #expect(baselineTokens.count == 20)
-        #expect(prewarmedTokens == baselineTokens)
+        #expect(baseline.tokens.count == 20)
+        #expect(prewarmedTokens == baseline.tokens)
     }
 }

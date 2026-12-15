@@ -86,6 +86,13 @@ extension Inkling2Model {
 
     /// Compile-only prewarm of the one-copy feature-pack Metal pipeline for a
     /// serving prompt-row bucket and per-visit hidden width.
+    ///
+    /// Note: `featuresOneCopyKernel` templates on `(T, H, VEC)` rather than
+    /// `rows`, so any positive `rows` warms the same Metal PSO while larger
+    /// buckets additionally exercise runtime buffer sizing. Callers passing
+    /// large buckets should clear MLX's buffer cache if they do not want the
+    /// transient `[rows, 4 * width]` buffer retained in cache (handled
+    /// automatically by `Inkling2DSparkDrafter.prewarm(promptRows:)`).
     static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
         guard CBv2PrewarmAll.enabled, featuresOneCopyEnabled,
             rows > 0, rows <= CBv2PrewarmAll.maxPromptRowsBucket, width > 0

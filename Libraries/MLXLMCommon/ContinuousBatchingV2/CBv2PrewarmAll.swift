@@ -11,9 +11,14 @@ import MLX
 /// `DARKBLOOM_PREWARM_PROMPT_ROWS`.
 ///
 /// Rollback switches (both default ON; disable with `0`, `false`, `off`, or `no`):
-/// - `DARKBLOOM_PREWARM_ALL=0`: disables all `CBv2PrewarmAll` compile-only hooks.
+/// - `DARKBLOOM_PREWARM_ALL=0`: disables all `CBv2PrewarmAll`-gated compile-only
+///   prewarm hooks (`contextKV` `[8, 32]`, `fusedSpecPreambleAndContextKV`
+///   sibling/`earlyContext` at `k = 2, 3`, `prewarmShortlistTouch`,
+///   `prewarmFeaturesOneCopy`, and `prewarmMTPSeedDraftJoin`). Base PR 4
+///   `Inkling2DSparkDrafter.init` warmups remain governed by their own switches
+///   (e.g., `DARKBLOOM_INKLING2_WARM_CTXKV=0`).
 /// - `DARKBLOOM_TTFT_SHAPE_WARMUP=0`: provider shape-warmup kill switch; also
-///   disables `CBv2PrewarmAll` so one switch turns off all startup prewarming.
+///   disables all `CBv2PrewarmAll`-gated hooks above.
 public enum CBv2PrewarmAll {
     public static let enabledKey = "DARKBLOOM_PREWARM_ALL"
     public static let shapeWarmupKey = "DARKBLOOM_TTFT_SHAPE_WARMUP"

@@ -381,22 +381,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                             ctxWarm.append(contentsOf: [kv.keys, kv.values])
                         }
                         eval(ctxWarm)
-                        if CBv2PrewarmAll.enabled {
-                            // >= 32 queued context rows take the NSG 8 / SK 1 projection;
-                            // 8 rows warm the mid GEMM shape. Outputs are discarded.
-                            for m in [8, 32] {
-                                var extraWarm: [MLXArray] = []
-                                for li in 0 ..< c.numHiddenLayers {
-                                    let kv = model.contextKV(
-                                        layer: li,
-                                        features: MLXArray.zeros(
-                                            [m, c.featureWidth], dtype: .bfloat16),
-                                        start: 0)
-                                    extraWarm.append(contentsOf: [kv.keys, kv.values])
-                                }
-                                eval(extraWarm)
-                            }
-                        }
+                        _ = Self.prewarmExtendedContextKV(model: model)
                     }
                     if model.canUseFusedContiguousSDPA {
                         let kDummy = MLXArray.zeros(
@@ -436,45 +421,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                                     toEval.append(contentsOf: [bi.h, bi.residual])
                                 }
                                 eval(toEval)
-                                if CBv2PrewarmAll.enabled, kWarm == 2 || kWarm == 3 {
-                                    let sibZero = MLXArray([Int32(0)])
-                                    let fsSibling = model.fusedSpecPreambleAndContextKV(
-                                        targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
-                                        drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
-                                        features: MLXArray.zeros(
-                                            [kWarm + 1, c.featureWidth], dtype: .bfloat16),
-                                        start: 0, slots: (0, 0, 0), kBufs: wk, vBufs: wv,
-                                        depth: kWarm, embedParams: ep, siblingFlag: sibZero)
-                                    var sibEval =
-                                        [
-                                            fsSibling.seedToken, fsSibling.position,
-                                            fsSibling.markovFeat,
-                                        ] + fsSibling.metas
-                                    if let bi = fsSibling.blockInit {
-                                        sibEval.append(contentsOf: [bi.h, bi.residual])
-                                    }
-                                    eval(sibEval)
-                                    if Self.earlyContextEnabled {
-                                        let x = MLXArray.zeros(
-                                            [kWarm + 1, c.featureWidth], dtype: .bfloat16)
-                                        if let kv = model.earlyContextProjection(x, k: kWarm) {
-                                            for sibling in [nil, sibZero] {
-                                                let early = model.fusedSpecPreambleAndContextKV(
-                                                    targets: MLXArray.zeros(
-                                                        [1, kWarm + 1], dtype: .int32),
-                                                    drafts: MLXArray.zeros(
-                                                        [1, kWarm], dtype: .int32),
-                                                    features: x, start: 0, slots: (0, 0, 0),
-                                                    kBufs: wk, vBufs: wv, depth: kWarm,
-                                                    embedParams: ep, siblingFlag: sibling,
-                                                    earlyContext: kv)
-                                                eval(
-                                                    [early.seedToken, early.markovFeat]
-                                                        + early.metas)
-                                            }
-                                        }
-                                    }
-                                }
+                                _ = Self.prewarmExtendedFusedSpec3(
+                                    model: model, kWarm: kWarm, embedParams: ep,
+                                    kBufs: wk, vBufs: wv,
+                                    earlyContextEnabled: Self.earlyContextEnabled)
                             }
                         }
                     }
@@ -525,6 +475,78 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.speculativeBatch = maximumSpeculativeBatch
     }
 
+    /// Compile-only prewarm of extended `contextKV` row counts (`m in [8, 32]`).
+    /// `>= 32` queued context rows take the NSG 8 / SK 1 projection; `8` rows
+    /// warm the mid GEMM shape. Returns the number of `(m, layer)` projections warmed.
+    @discardableResult
+    static func prewarmExtendedContextKV(model: Inkling2DSparkModel) -> Int {
+        guard CBv2PrewarmAll.enabled else { return 0 }
+        let c = model.configuration
+        var warmed = 0
+        for m in [8, 32] {
+            var extraWarm: [MLXArray] = []
+            for li in 0 ..< c.numHiddenLayers {
+                let kv = model.contextKV(
+                    layer: li,
+                    features: MLXArray.zeros([m, c.featureWidth], dtype: .bfloat16),
+                    start: 0)
+                extraWarm.append(contentsOf: [kv.keys, kv.values])
+                warmed += 1
+            }
+            eval(extraWarm)
+        }
+        return warmed
+    }
+
+    /// Compile-only prewarm of `fusedSpecPreambleAndContextKV` sibling (`HAS_SIB`)
+    /// and `earlyContext` variants at `k in [2, 3]`.
+    @discardableResult
+    static func prewarmExtendedFusedSpec3(
+        model: Inkling2DSparkModel,
+        kWarm: Int,
+        embedParams: (weight: MLXArray, normWeight: MLXArray, eps: Float)?,
+        kBufs: [MLXArray],
+        vBufs: [MLXArray],
+        earlyContextEnabled: Bool
+    ) -> (siblingWarmed: Bool, earlyContextWarmed: Int) {
+        guard CBv2PrewarmAll.enabled, kWarm == 2 || kWarm == 3, model.canUseFusedSpec3 else {
+            return (false, 0)
+        }
+        let c = model.configuration
+        let sibZero = MLXArray([Int32(0)])
+        let fsSibling = model.fusedSpecPreambleAndContextKV(
+            targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
+            drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
+            features: MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16),
+            start: 0, slots: (0, 0, 0), kBufs: kBufs, vBufs: vBufs,
+            depth: kWarm, embedParams: embedParams, siblingFlag: sibZero)
+        var sibEval =
+            [fsSibling.seedToken, fsSibling.position, fsSibling.markovFeat] + fsSibling.metas
+        if let bi = fsSibling.blockInit {
+            sibEval.append(contentsOf: [bi.h, bi.residual])
+        }
+        eval(sibEval)
+
+        var earlyWarmed = 0
+        if earlyContextEnabled {
+            let x = MLXArray.zeros([kWarm + 1, c.featureWidth], dtype: .bfloat16)
+            if let kv = model.earlyContextProjection(x, k: kWarm) {
+                for sibling in [nil, sibZero] {
+                    let early = model.fusedSpecPreambleAndContextKV(
+                        targets: MLXArray.zeros([1, kWarm + 1], dtype: .int32),
+                        drafts: MLXArray.zeros([1, kWarm], dtype: .int32),
+                        features: x, start: 0, slots: (0, 0, 0),
+                        kBufs: kBufs, vBufs: vBufs, depth: kWarm,
+                        embedParams: embedParams, siblingFlag: sibling,
+                        earlyContext: kv)
+                    eval([early.seedToken, early.markovFeat] + early.metas)
+                    earlyWarmed += 1
+                }
+            }
+        }
+        return (true, earlyWarmed)
+    }
+
     /// Compile-only prewarm of DSpark feature-pack, shortlist SLC-touch, and
     /// MTP seed/draft join Metal pipelines for explicit serving prompt-row
     /// buckets (no hardcoded `[512]` default). Produces no persistent state.
@@ -532,13 +554,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         guard CBv2PrewarmAll.enabled else { return }
         let c = model.configuration
         let perVisitWidth = c.featureWidth / 4
-        for rows in CBv2PrewarmAll.sanitizePromptRows(promptRows) {
+        let sanitizedRows = CBv2PrewarmAll.sanitizePromptRows(promptRows)
+        for rows in sanitizedRows {
             Inkling2Model.prewarmFeaturesOneCopy(rows: rows, width: perVisitWidth)
         }
         model.prewarmShortlistTouch()
         let widths = [3, 4, 8].filter { $0 <= c.draftTokens + 1 }
         if !widths.isEmpty {
             CBv2PrewarmAll.prewarmMTPSeedDraftJoin(widths: widths)
+        }
+        if !sanitizedRows.isEmpty {
+            Memory.clearCache()
         }
     }
 

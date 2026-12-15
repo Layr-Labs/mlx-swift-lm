@@ -109,6 +109,8 @@ func activeInklingEnvSnapshot(_ env: [String: String]) -> [String: String] {
     for (k, v) in env
     where k.hasPrefix("DARKBLOOM_INKLING2_")
         || k.hasPrefix("DARKBLOOM_PREWARM_")
+        || k.hasPrefix("INKLING2_")
+        || k.hasPrefix("INK2_")
         || k == "DARKBLOOM_TTFT_SHAPE_WARMUP"
         || k == "DARKBLOOM_CBV2_PAGED_PTOK_TARGET"
         || k == "DARKBLOOM_CERTIFIED_TOKENS"
@@ -116,6 +118,13 @@ func activeInklingEnvSnapshot(_ env: [String: String]) -> [String: String] {
         out[k] = v
     }
     return out
+}
+
+func computeDecodeTokS(stamps: [Double], warmSkipLimit: Int = 32) -> Double {
+    guard stamps.count >= 2 else { return 0.0 }
+    let warmSkip = min(warmSkipLimit, max(0, stamps.count - 2))
+    let measuredToks = max(1, stamps.count - 1 - warmSkip)
+    return Double(measuredToks) / max(stamps[stamps.count - 1] - stamps[warmSkip], 1e-6)
 }
 
 // MARK: - Synthetic Proof Images (Vision-Mixed Parity)
@@ -647,20 +656,242 @@ struct Inkling2ParityBench {
         "Implement Dijkstra shortest path algorithm in Rust with a binary heap and explain its time complexity.",
     ]
 
-    static func parseModelDirectory(args: [String], env: [String: String]) -> String? {
-        if let idx = args.firstIndex(of: "--model"), idx + 1 < args.count {
-            return args[idx + 1]
+    struct CLIOptions: Equatable {
+        let mode: String
+        let modelDir: String?
+        let noDrafter: Bool
+        let helpRequested: Bool
+        let selfTestRequested: Bool
+    }
+
+    enum CLIParseError: Error, Equatable, CustomStringConvertible {
+        case missingFlagValue(String)
+        case unknownFlag(String)
+        case unexpectedPositional(String)
+
+        var description: String {
+            switch self {
+            case .missingFlagValue(let flag):
+                return "Error: \(flag) requires a value."
+            case .unknownFlag(let flag):
+                return "Error: unknown flag '\(flag)'."
+            case .unexpectedPositional(let arg):
+                return "Error: unexpected positional argument '\(arg)'."
+            }
         }
-        return env["INKLING2_MODEL_DIR"]
+    }
+
+    struct ParityFailureTracker: Equatable {
+        private(set) var failures: [String] = []
+
+        var passed: Bool { failures.isEmpty }
+
+        mutating func record(_ name: String, passed ok: Bool) {
+            if !ok {
+                failures.append(name)
+            }
+        }
+
+        mutating func recordExactParity(caseName: String, exactParity: Bool) {
+            record("\(caseName):exact_parity=false", passed: exactParity)
+        }
+
+        mutating func recordLogprobsParity(
+            caseName: String, exactTokens: Bool, exactLogprobsBits: Bool
+        ) {
+            record("\(caseName):exact_tokens=false", passed: exactTokens)
+            record("\(caseName):exact_logprobs_bits=false", passed: exactLogprobsBits)
+        }
+
+        mutating func recordPrefixCacheParity(
+            targetSaved: Int,
+            dsparkSaved: Int,
+            targetWarmAStaged: Bool,
+            targetWarmBStaged: Bool,
+            dsparkWarmAStaged: Bool,
+            dsparkWarmBStaged: Bool,
+            targetWarmEqCold: Bool,
+            dsparkColdEqTarget: Bool,
+            dsparkWarmEqTarget: Bool,
+            dsparkBranchEqTarget: Bool
+        ) {
+            record("prefix_cache:target_saved_checkpoints==0", passed: targetSaved > 0)
+            record("prefix_cache:dspark_saved_checkpoints==0", passed: dsparkSaved > 0)
+            record("prefix_cache:target_warm_a_staged=false", passed: targetWarmAStaged)
+            record("prefix_cache:target_warm_b_staged=false", passed: targetWarmBStaged)
+            record("prefix_cache:dspark_warm_a_staged=false", passed: dsparkWarmAStaged)
+            record("prefix_cache:dspark_warm_b_staged=false", passed: dsparkWarmBStaged)
+            record("prefix_cache:target_warm_eq_cold=false", passed: targetWarmEqCold)
+            record("prefix_cache:dspark_cold_eq_target=false", passed: dsparkColdEqTarget)
+            record("prefix_cache:dspark_warm_eq_target=false", passed: dsparkWarmEqTarget)
+            record("prefix_cache:dspark_branch_eq_target=false", passed: dsparkBranchEqTarget)
+        }
+
+        mutating func recordVisionMixedParity(
+            textExact: Bool, receiptExact: Bool, swatchExact: Bool
+        ) {
+            record("vision_mixed:text_exact_parity=false", passed: textExact)
+            record("vision_mixed:receipt_image_exact_parity=false", passed: receiptExact)
+            record("vision_mixed:swatch_image_exact_parity=false", passed: swatchExact)
+        }
+    }
+
+    static func parseCLI(args: [String], env: [String: String]) throws -> CLIOptions {
+        var explicitModelDir: String?
+        var explicitNoDrafter = false
+        var helpRequested = false
+        var selfTestRequested = false
+        var positionalMode: String?
+
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            switch arg {
+            case "--help", "-h":
+                helpRequested = true
+                i += 1
+            case "--no-drafter":
+                explicitNoDrafter = true
+                i += 1
+            case "--self-test":
+                selfTestRequested = true
+                i += 1
+            case "--model":
+                guard i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("--") else {
+                    throw CLIParseError.missingFlagValue("--model")
+                }
+                explicitModelDir = args[i + 1]
+                i += 2
+            default:
+                if arg.hasPrefix("--model=") {
+                    let value = String(arg.dropFirst("--model=".count))
+                    guard !value.isEmpty else {
+                        throw CLIParseError.missingFlagValue("--model")
+                    }
+                    explicitModelDir = value
+                    i += 1
+                } else if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownFlag(arg)
+                } else if positionalMode == nil {
+                    positionalMode = arg
+                    i += 1
+                } else {
+                    throw CLIParseError.unexpectedPositional(arg)
+                }
+            }
+        }
+
+        let mode = helpRequested ? "describe" : (positionalMode ?? "describe")
+        return CLIOptions(
+            mode: mode,
+            modelDir: explicitModelDir ?? env["INKLING2_MODEL_DIR"],
+            noDrafter: explicitNoDrafter || env["INKLING2_NO_DRAFTER"] == "1",
+            helpRequested: helpRequested,
+            selfTestRequested: selfTestRequested)
+    }
+
+    static func runSelfTest() -> Bool {
+        var failures: [String] = []
+        func check(_ cond: Bool, _ msg: String) {
+            if !cond { failures.append(msg) }
+        }
+
+        // 1. CLI parsing: flag before mode, mode before flag, --model=, missing value, unknown flag.
+        do {
+            let before = try parseCLI(
+                args: ["--model", "/tmp/ckpt", "parity-suite"], env: [:])
+            check(before.mode == "parity-suite", "flag-before-mode: expected parity-suite")
+            check(before.modelDir == "/tmp/ckpt", "flag-before-mode: expected /tmp/ckpt")
+
+            let after = try parseCLI(
+                args: ["diag-parity", "--model", "/tmp/ckpt2", "--no-drafter"], env: [:])
+            check(after.mode == "diag-parity", "mode-before-flag: expected diag-parity")
+            check(after.modelDir == "/tmp/ckpt2", "mode-before-flag: expected /tmp/ckpt2")
+            check(after.noDrafter, "mode-before-flag: expected noDrafter=true")
+
+            let equals = try parseCLI(args: ["--model=/tmp/eq", "describe"], env: [:])
+            check(equals.mode == "describe" && equals.modelDir == "/tmp/eq", "--model= failed")
+        } catch {
+            failures.append("valid CLI parse threw: \(error)")
+        }
+
+        do {
+            _ = try parseCLI(args: ["--model"], env: ["INKLING2_MODEL_DIR": "/env/fallback"])
+            failures.append("missing --model value should throw instead of falling back to env")
+        } catch let err as CLIParseError {
+            check(err == .missingFlagValue("--model"), "unexpected error for missing --model")
+        } catch {
+            failures.append("wrong error type for missing --model: \(error)")
+        }
+
+        do {
+            _ = try parseCLI(args: ["--bogus"], env: [:])
+            failures.append("unknown flag should throw")
+        } catch let err as CLIParseError {
+            check(err == .unknownFlag("--bogus"), "unexpected error for unknown flag")
+        } catch {
+            failures.append("wrong error type for unknown flag: \(error)")
+        }
+
+        // 2. Parity failure tracker detects exact_parity=false, exact_logprobs_bits=false, and unstaged prefix cache.
+        var tracker = ParityFailureTracker()
+        tracker.recordExactParity(caseName: "greedy/code/adaptive", exactParity: true)
+        check(tracker.passed, "passing case should keep tracker passed")
+        tracker.recordExactParity(caseName: "greedy/math/fixed7", exactParity: false)
+        tracker.recordLogprobsParity(
+            caseName: "logprobs/t=0.6", exactTokens: true, exactLogprobsBits: false)
+        tracker.recordPrefixCacheParity(
+            targetSaved: 1, dsparkSaved: 1,
+            targetWarmAStaged: true, targetWarmBStaged: false,
+            dsparkWarmAStaged: true, dsparkWarmBStaged: true,
+            targetWarmEqCold: true, dsparkColdEqTarget: true,
+            dsparkWarmEqTarget: true, dsparkBranchEqTarget: true)
+        check(!tracker.passed, "failing cases must mark tracker failed")
+        check(tracker.failures.count == 3, "expected 3 tracked failures, got \(tracker.failures)")
+
+        // 3. Empty/1-element stamps never trap; env snapshot captures INKLING2_* and INK2_*.
+        check(computeDecodeTokS(stamps: []) == 0.0, "empty stamps must return 0.0")
+        check(computeDecodeTokS(stamps: [1.0]) == 0.0, "single stamp must return 0.0")
+        check(computeDecodeTokS(stamps: [1.0, 2.0]) > 0.9, "2 stamps must compute positive tok/s")
+        let snap = activeInklingEnvSnapshot([
+            "INKLING2_DSPARK_BITS": "4",
+            "INK2_PREFILL_TUNE_GRID": "1",
+            "DARKBLOOM_PREWARM_ALL": "0",
+            "UNRELATED_KEY": "ignored",
+        ])
+        check(snap["INKLING2_DSPARK_BITS"] == "4", "snapshot missing INKLING2_*")
+        check(snap["INK2_PREFILL_TUNE_GRID"] == "1", "snapshot missing INK2_*")
+        check(snap["DARKBLOOM_PREWARM_ALL"] == "0", "snapshot missing DARKBLOOM_PREWARM_*")
+        check(snap["UNRELATED_KEY"] == nil, "snapshot included unrelated key")
+
+        emitJSON([
+            "kind": "self_test",
+            "passed": failures.isEmpty,
+            "failed_count": failures.count,
+            "failures": failures,
+        ])
+        return failures.isEmpty
     }
 
     static func main() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
         let env = ProcessInfo.processInfo.environment
-        let mode = args.first(where: { !$0.hasPrefix("--") }) ?? "describe"
+        let cli: CLIOptions
+        do {
+            cli = try parseCLI(args: args, env: env)
+        } catch {
+            fputs("\(error)\n", stderr)
+            Foundation.exit(2)
+        }
+
+        if cli.selfTestRequested {
+            Foundation.exit(runSelfTest() ? 0 : 1)
+        }
+
+        let mode = cli.mode
         let label = env["BENCH_LABEL"] ?? "inkling2-pr5"
 
-        if mode == "describe" || args.contains("--help") || args.contains("-h") {
+        if mode == "describe" || cli.helpRequested {
             emitJSON([
                 "kind": "describe",
                 "label": label,
@@ -681,7 +912,7 @@ struct Inkling2ParityBench {
             return
         }
 
-        guard let modelDirPath = parseModelDirectory(args: args, env: env) else {
+        guard let modelDirPath = cli.modelDir else {
             fputs(
                 "Error: set INKLING2_MODEL_DIR or pass --model <path-to-inkling2-mini-checkpoint>.\n",
                 stderr)
@@ -710,14 +941,14 @@ struct Inkling2ParityBench {
             return Inkling2Processor(procConfig, tokenizer: tokenizer)
         }()
 
-        let noDrafter = args.contains("--no-drafter") || env["INKLING2_NO_DRAFTER"] == "1"
         let drafter: Inkling2DSparkDrafter? =
-            noDrafter
+            cli.noDrafter
             ? nil
             : try Inkling2DSparkDrafter.load(directory: modelURL, target: model.languageModel)
-        if let drafter, CBv2PrewarmAll.enabled {
-            let rows = CBv2PrewarmAll.promptRows.isEmpty ? [chunk] : CBv2PrewarmAll.promptRows
-            drafter.prewarm(promptRows: rows)
+        // `Inkling2DSparkDrafter.load` already invokes `drafter.prewarm(promptRows: CBv2PrewarmAll.promptRows)`;
+        // only warm the active chunk bucket when `DARKBLOOM_PREWARM_PROMPT_ROWS` is unset.
+        if let drafter, CBv2PrewarmAll.enabled, CBv2PrewarmAll.promptRows.isEmpty {
+            drafter.prewarm(promptRows: [chunk])
         }
 
         switch mode {
@@ -764,6 +995,7 @@ struct Inkling2ParityBench {
         let prompts: [(String, [Int])] = try standardPrompts.map {
             ($0.name, try renderTextPrompt($0.text, tokenizer: tokenizer))
         }
+        var tracker = ParityFailureTracker()
 
         // 1. Greedy parity (adaptive + fixed7)
         for (name, pTokens) in prompts {
@@ -779,13 +1011,16 @@ struct Inkling2ParityBench {
                 let m = spec.mtpMetrics!
                 let acc =
                     m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+                let exactParity = spec.tokens == targetRef.tokens
+                tracker.recordExactParity(
+                    caseName: "greedy/\(name)/\(draftMode)", exactParity: exactParity)
                 emitJSON([
                     "kind": "parity_greedy",
                     "label": label,
                     "prompt_name": name,
                     "draft_mode": draftMode,
                     "thermal": thermalLabel(),
-                    "exact_parity": spec.tokens == targetRef.tokens,
+                    "exact_parity": exactParity,
                     "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
                     "target_sha256": tokenSHA256(targetRef.tokens),
                     "dspark_sha256": tokenSHA256(spec.tokens),
@@ -815,13 +1050,16 @@ struct Inkling2ParityBench {
                 model: model, drafter: drafter, promptTokens: pTokens, maxTokens: maxTok,
                 sampling: sampling, chunk: chunk)
             let m = spec.mtpMetrics!
+            let exactParity = spec.tokens == targetRef.tokens
+            tracker.recordExactParity(
+                caseName: "sampled/t=\(temp)/seed=\(seed)", exactParity: exactParity)
             emitJSON([
                 "kind": "parity_sampled",
                 "label": label,
                 "temperature": temp,
                 "seed": seed,
                 "thermal": thermalLabel(),
-                "exact_parity": spec.tokens == targetRef.tokens,
+                "exact_parity": exactParity,
                 "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
                 "target_sha256": tokenSHA256(targetRef.tokens),
                 "dspark_sha256": tokenSHA256(spec.tokens),
@@ -844,6 +1082,10 @@ struct Inkling2ParityBench {
             let m = spec.mtpMetrics!
             let exactTokens = spec.tokens == targetRef.tokens
             let exactLogprobBits = spec.logprobs == targetRef.logprobs
+            tracker.recordLogprobsParity(
+                caseName: "logprobs/t=\(temp)/seed=\(seed)",
+                exactTokens: exactTokens,
+                exactLogprobsBits: exactLogprobBits)
             emitJSON([
                 "kind": "parity_logprobs",
                 "label": label,
@@ -863,7 +1105,7 @@ struct Inkling2ParityBench {
         // 4. Prefix cache parity (cold / warm-same / warm-branch)
         try await runPrefixCacheParity(
             model: model, drafter: drafter, tokenizer: tokenizer, label: label, chunk: chunk,
-            maxTok: min(maxTok, 96))
+            maxTok: min(maxTok, 96), tracker: &tracker)
 
         // 5. Long-context parity (> 1024, > 2048, > 4096) exercising w21RingBias fallback & 2048 grid
         let filler = tokenizer.encode(
@@ -880,13 +1122,16 @@ struct Inkling2ParityBench {
                 model: model, drafter: drafter, promptTokens: longPrompt, maxTokens: 48,
                 sampling: .init(temperature: 0, seed: 0), chunk: chunk, maxSequence: 8192)
             let m = spec.mtpMetrics!
+            let exactParity = spec.tokens == targetRef.tokens
+            tracker.recordExactParity(
+                caseName: "long_context/\(longPrompt.count)", exactParity: exactParity)
             emitJSON([
                 "kind": "parity_long_context",
                 "label": label,
                 "prompt_tokens": longPrompt.count,
                 "chunk_size": chunk,
                 "thermal": thermalLabel(),
-                "exact_parity": spec.tokens == targetRef.tokens,
+                "exact_parity": exactParity,
                 "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
                 "target_sha256": tokenSHA256(targetRef.tokens),
                 "dspark_sha256": tokenSHA256(spec.tokens),
@@ -899,7 +1144,7 @@ struct Inkling2ParityBench {
         if model.servesVision, let processor {
             try await runVisionMixedParity(
                 model: model, drafter: drafter, processor: processor, textPrompt: prompts[0].1,
-                label: label, chunk: chunk, maxTok: min(maxTok, 64))
+                label: label, chunk: chunk, maxTok: min(maxTok, 64), tracker: &tracker)
         } else {
             emitJSON([
                 "kind": "parity_vision_mixed",
@@ -909,6 +1154,21 @@ struct Inkling2ParityBench {
                     ? "preprocessor_config.json absent" : "checkpoint has no vision_config",
             ])
         }
+
+        emitJSON([
+            "kind": "parity_summary",
+            "label": label,
+            "suite": "parity-suite",
+            "passed": tracker.passed,
+            "failed_count": tracker.failures.count,
+            "failed_cases": tracker.failures,
+        ])
+        if !tracker.passed {
+            fputs(
+                "Parity suite failed (\(tracker.failures.count) case(s)): \(tracker.failures.joined(separator: ", "))\n",
+                stderr)
+            Foundation.exit(1)
+        }
     }
 
     static func runPrefixCacheParity(
@@ -917,7 +1177,8 @@ struct Inkling2ParityBench {
         tokenizer: any MLXLMCommon.Tokenizer,
         label: String,
         chunk: Int,
-        maxTok: Int
+        maxTok: Int,
+        tracker: inout ParityFailureTracker
     ) async throws {
         let filler = tokenizer.encode(
             text:
@@ -937,14 +1198,17 @@ struct Inkling2ParityBench {
         let promptA = basePrefix + suffixA
         let promptB = basePrefix + suffixB
 
-        func execSequence(useDrafter: Bool) async throws -> ([Int], [Int], [Int], Int) {
+        func execSequence(useDrafter: Bool) async throws -> (
+            coldA: [Int], warmA: [Int], warmAStaged: Bool, warmB: [Int], warmBStaged: Bool,
+            saved: Int
+        ) {
             let store = BenchCompleteCheckpointStore(segmentBytes: 1 << 20)
             defer { store.close() }
             let salt = "inkling2-bench-prefix"
 
             func submitAndCollect(
                 id: UInt64, prompt: [Int], stageFromStore: Bool
-            ) async throws -> [Int] {
+            ) async throws -> (tokens: [Int], staged: Bool) {
                 let engine = try makeInklingEngine(
                     model: model,
                     drafter: useDrafter ? drafter : nil,
@@ -961,8 +1225,11 @@ struct Inkling2ParityBench {
                     cacheSalt: salt,
                     prefixCacheReceiptID: .init(id + 1000),
                     prefixCheckpointTargetTokens: chunk)
+                let staged: Bool
                 if stageFromStore {
-                    _ = try store.stage(engine: engine, request: req)
+                    staged = try store.stage(engine: engine, request: req)
+                } else {
+                    staged = false
                 }
                 var out: [Int] = []
                 for await ev in try engine.submit(req) {
@@ -970,17 +1237,35 @@ struct Inkling2ParityBench {
                 }
                 await engine.shutdown()
                 store.drainDonations()
-                return out
+                return (out, staged)
             }
 
             let coldA = try await submitAndCollect(id: 1, prompt: promptA, stageFromStore: false)
             let warmA = try await submitAndCollect(id: 2, prompt: promptA, stageFromStore: true)
             let warmB = try await submitAndCollect(id: 3, prompt: promptB, stageFromStore: true)
-            return (coldA, warmA, warmB, store.savedCount)
+            return (
+                coldA.tokens, warmA.tokens, warmA.staged, warmB.tokens, warmB.staged,
+                store.savedCount
+            )
         }
 
-        let (tColdA, tWarmA, tWarmB, tSaved) = try await execSequence(useDrafter: false)
-        let (dColdA, dWarmA, dWarmB, dSaved) = try await execSequence(useDrafter: true)
+        let tSeq = try await execSequence(useDrafter: false)
+        let dSeq = try await execSequence(useDrafter: true)
+        let targetWarmEqCold = tSeq.warmA == tSeq.coldA
+        let dsparkColdEqTarget = dSeq.coldA == tSeq.coldA
+        let dsparkWarmEqTarget = dSeq.warmA == tSeq.coldA
+        let dsparkBranchEqTarget = dSeq.warmB == tSeq.warmB
+        tracker.recordPrefixCacheParity(
+            targetSaved: tSeq.saved,
+            dsparkSaved: dSeq.saved,
+            targetWarmAStaged: tSeq.warmAStaged,
+            targetWarmBStaged: tSeq.warmBStaged,
+            dsparkWarmAStaged: dSeq.warmAStaged,
+            dsparkWarmBStaged: dSeq.warmBStaged,
+            targetWarmEqCold: targetWarmEqCold,
+            dsparkColdEqTarget: dsparkColdEqTarget,
+            dsparkWarmEqTarget: dsparkWarmEqTarget,
+            dsparkBranchEqTarget: dsparkBranchEqTarget)
         emitJSON([
             "kind": "parity_prefix_cache",
             "label": label,
@@ -988,18 +1273,22 @@ struct Inkling2ParityBench {
             "checkpoint_target_tokens": chunk,
             "prefix_a_tokens": promptA.count,
             "prefix_b_tokens": promptB.count,
-            "target_saved_checkpoints": tSaved,
-            "dspark_saved_checkpoints": dSaved,
-            "target_warm_eq_cold": tWarmA == tColdA,
-            "dspark_cold_eq_target": dColdA == tColdA,
-            "dspark_warm_eq_target": dWarmA == tColdA,
-            "dspark_branch_eq_target": dWarmB == tWarmB,
-            "target_cold_a_sha256": tokenSHA256(tColdA),
-            "target_warm_a_sha256": tokenSHA256(tWarmA),
-            "dspark_cold_a_sha256": tokenSHA256(dColdA),
-            "dspark_warm_a_sha256": tokenSHA256(dWarmA),
-            "target_warm_b_sha256": tokenSHA256(tWarmB),
-            "dspark_warm_b_sha256": tokenSHA256(dWarmB),
+            "target_saved_checkpoints": tSeq.saved,
+            "dspark_saved_checkpoints": dSeq.saved,
+            "target_warm_a_staged": tSeq.warmAStaged,
+            "target_warm_b_staged": tSeq.warmBStaged,
+            "dspark_warm_a_staged": dSeq.warmAStaged,
+            "dspark_warm_b_staged": dSeq.warmBStaged,
+            "target_warm_eq_cold": targetWarmEqCold,
+            "dspark_cold_eq_target": dsparkColdEqTarget,
+            "dspark_warm_eq_target": dsparkWarmEqTarget,
+            "dspark_branch_eq_target": dsparkBranchEqTarget,
+            "target_cold_a_sha256": tokenSHA256(tSeq.coldA),
+            "target_warm_a_sha256": tokenSHA256(tSeq.warmA),
+            "dspark_cold_a_sha256": tokenSHA256(dSeq.coldA),
+            "dspark_warm_a_sha256": tokenSHA256(dSeq.warmA),
+            "target_warm_b_sha256": tokenSHA256(tSeq.warmB),
+            "dspark_warm_b_sha256": tokenSHA256(dSeq.warmB),
         ])
     }
 
@@ -1010,7 +1299,8 @@ struct Inkling2ParityBench {
         textPrompt: [Int],
         label: String,
         chunk: Int,
-        maxTok: Int
+        maxTok: Int,
+        tracker: inout ParityFailureTracker
     ) async throws {
         let receipt = try await prepareVisionPrompt(
             model: model, processor: processor, image: ProofImages.receipt(),
@@ -1042,13 +1332,20 @@ struct Inkling2ParityBench {
                     prefixCacheEnabled: false, multimodal: swatch.multimodal),
             ]
             let streams = try requests.map { try engine.submit($0) }
-            var outputs: [[Int]] = []
-            for stream in streams {
-                var toks: [Int] = []
-                for await ev in stream {
-                    if case .delta(_, let ts, _) = ev { toks.append(contentsOf: ts) }
+            var outputs = Array(repeating: [Int](), count: streams.count)
+            await withTaskGroup(of: (Int, [Int]).self) { group in
+                for (index, stream) in streams.enumerated() {
+                    group.addTask {
+                        var toks: [Int] = []
+                        for await ev in stream {
+                            if case .delta(_, let ts, _) = ev { toks.append(contentsOf: ts) }
+                        }
+                        return (index, toks)
+                    }
                 }
-                outputs.append(toks)
+                for await (index, toks) in group {
+                    outputs[index] = toks
+                }
             }
             let metrics = engine.mtpMetricsSnapshot()
             await engine.shutdown()
@@ -1057,13 +1354,18 @@ struct Inkling2ParityBench {
 
         let (off, _) = try await runMixed(useDrafter: false)
         let (on, metrics) = try await runMixed(useDrafter: true)
+        let textExact = on[0] == off[0]
+        let receiptExact = on[1] == off[1]
+        let swatchExact = on[2] == off[2]
+        tracker.recordVisionMixedParity(
+            textExact: textExact, receiptExact: receiptExact, swatchExact: swatchExact)
         emitJSON([
             "kind": "parity_vision_mixed",
             "label": label,
             "thermal": thermalLabel(),
-            "text_exact_parity": on[0] == off[0],
-            "receipt_image_exact_parity": on[1] == off[1],
-            "swatch_image_exact_parity": on[2] == off[2],
+            "text_exact_parity": textExact,
+            "receipt_image_exact_parity": receiptExact,
+            "swatch_image_exact_parity": swatchExact,
             "text_sha256": tokenSHA256(on[0]),
             "receipt_sha256": tokenSHA256(on[1]),
             "swatch_sha256": tokenSHA256(on[2]),
@@ -1094,6 +1396,7 @@ struct Inkling2ParityBench {
             : standardPrompts.filter { $0.name == which }
         let cases = selected.isEmpty ? [standardPrompts[0]] : selected
         let overrides = activeInklingEnvSnapshot(env)
+        var tracker = ParityFailureTracker()
 
         for item in cases {
             let pTokens = try renderTextPrompt(item.text, tokenizer: tokenizer)
@@ -1105,12 +1408,14 @@ struct Inkling2ParityBench {
                 sampling: .init(temperature: 0, seed: 0), chunk: chunk)
             let m = spec.mtpMetrics!
             let acc = m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+            let exactParity = spec.tokens == targetRef.tokens
+            tracker.recordExactParity(caseName: "diag/\(item.name)", exactParity: exactParity)
             emitJSON([
                 "kind": "diag_parity",
                 "label": label,
                 "prompt_name": item.name,
                 "thermal": thermalLabel(),
-                "exact_parity": spec.tokens == targetRef.tokens,
+                "exact_parity": exactParity,
                 "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
                 "target_sha256": tokenSHA256(targetRef.tokens),
                 "dspark_sha256": tokenSHA256(spec.tokens),
@@ -1127,6 +1432,21 @@ struct Inkling2ParityBench {
                 "dspark_footprint_gib": gib(spec.footprintBytes),
                 "env_overrides": overrides,
             ])
+        }
+
+        emitJSON([
+            "kind": "parity_summary",
+            "label": label,
+            "suite": "diag-parity",
+            "passed": tracker.passed,
+            "failed_count": tracker.failures.count,
+            "failed_cases": tracker.failures,
+        ])
+        if !tracker.passed {
+            fputs(
+                "diag-parity failed (\(tracker.failures.count) case(s)): \(tracker.failures.joined(separator: ", "))\n",
+                stderr)
+            Foundation.exit(1)
         }
     }
 
@@ -1158,11 +1478,7 @@ struct Inkling2ParityBench {
         await waitForNominalThermalIfRequested(env: env)
         let dec = try await runSingleRequest(
             model: model, drafter: nil, promptTokens: short256, maxTokens: 264, chunk: chunk)
-        let warmSkip = min(32, max(0, dec.stamps.count - 2))
-        let measuredToks = max(1, dec.stamps.count - 1 - warmSkip)
-        let decTps =
-            Double(measuredToks)
-            / max(dec.stamps[dec.stamps.count - 1] - dec.stamps[warmSkip], 1e-6)
+        let decTps = computeDecodeTokS(stamps: dec.stamps)
         emitJSON([
             "kind": "single_target_decode",
             "label": label,
