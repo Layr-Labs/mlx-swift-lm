@@ -211,14 +211,14 @@ struct Qwen4SelectedBlockGatherTests {
         }
     }
 
-    /// Incremental O(1) segment ref-counts and cached page-table prefix stay
+    /// Incremental segment ref-counts and cached page-table prefix stay
     /// exact across multi-segment appends, rollbacks dropping segments, and
     /// subsequent re-appends.
     @Test
     func segmentRefCountTrackingMatchesFullScanAcrossAppendRollbackAndReappend() throws {
         let headDim = 64
         let kvHeads = 1
-        let maxLength = 2_400
+        let maxLength = 2_176
         let kind = CBv2LayerKind(
             attention: .full, headDim: headDim, kvHeads: kvHeads, queryHeads: 4)
         let backend = try PagedKVBackend(
@@ -234,14 +234,15 @@ struct Qwen4SelectedBlockGatherTests {
 
         func verify(seed: UInt64, label: String) {
             let length = row.absoluteOffset
-            let width = 3
+            let width = length == 2_048 ? 1 : 3
             let offset = length - width
             let selected = Self.selectedBlocks(offset: offset, width: width, seed: seed)
             let indices = Qwen4ExpCompactQSA.tokenIndices(
                 selected: selected, offset: offset, keyTokens: length)
-            let reference = row.gatherSelected(indices)
-            let fused = row.gatherSelectedBlocks(selected, queryOffset: offset, keyTokens: length)
             let fullScan = PagedSelectedGather.prepare(group: group, pages: row.table)
+            let reference = PagedSelectedGather.gather(
+                group: group, plan: fullScan, indices: indices, length: length)
+            let fused = row.gatherSelectedBlocks(selected, queryOffset: offset, keyTokens: length)
             #expect(
                 row.selectedGatherPlanForTesting.segmentIDs == fullScan.segmentIDs,
                 "\(label) segmentIDs")
@@ -249,7 +250,7 @@ struct Qwen4SelectedBlockGatherTests {
             #expect(Self.bytes(fused.values) == Self.bytes(reference.values), "\(label) values")
         }
 
-        let initial = 2_120
+        let initial = maxLength
         let k1 = MLXRandom.normal([kvHeads, initial, headDim], key: MLXRandom.key(9800))
             .asType(.bfloat16)
         let v1 = MLXRandom.normal([kvHeads, initial, headDim], key: MLXRandom.key(9801))
@@ -260,18 +261,33 @@ struct Qwen4SelectedBlockGatherTests {
         let segmentsBeforeRollback = try #require(row.selectedGatherPlanForTesting.segmentIDs)
         #expect(segmentsBeforeRollback.count > 1)
 
-        // Roll back across multiple pages and segment boundaries.
-        row.rollback(64)
+        let original = row.table
+        let append = 128
+        row.rollback(append)
         verify(seed: 9820, label: "after rollback")
+        let remaining = try #require(row.selectedGatherPlanForTesting.segmentIDs)
+        #expect(Set(remaining).isStrictSubset(of: Set(segmentsBeforeRollback)))
+
+        // A second row takes the freed full segment before the first row regrows.
+        let otherStates = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 0, maxLength: append)
+        defer { backend.release(otherStates) }
+        let other = try #require(otherStates[0] as? PagedSequenceKV)
+        let poison = MLXArray.full([kvHeads, append, headDim], values: MLXArray(42))
+            .asType(.bfloat16)
+        other.write(keys: poison, values: poison)
+        #expect(!Set(original.suffix(8)).isDisjoint(with: other.table))
 
         // Re-append fresh tokens spanning new pages and segments.
-        let append = 128
         let k2 = MLXRandom.normal([kvHeads, append, headDim], key: MLXRandom.key(9830))
             .asType(.bfloat16)
         let v2 = MLXRandom.normal([kvHeads, append, headDim], key: MLXRandom.key(9831))
             .asType(.bfloat16)
         eval(k2, v2)
         row.write(keys: k2, values: v2)
+        #expect(row.table.count == original.count)
+        #expect(row.table != original)
+        #expect(Set(row.table).isDisjoint(with: other.table))
         verify(seed: 9840, label: "after reappend")
     }
 
