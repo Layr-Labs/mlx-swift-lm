@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import Testing
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
@@ -581,7 +582,7 @@ extension KernelTests {
                     q: problem.qArray, k: problem.kArray, v: problem.vArray,
                     a: problem.aArray, b: problem.bArray,
                     aLog: problem.aLogArray, dtBias: problem.dtBiasArray,
-                    state: problem.stateArray, useBlockedSeq: true)
+                    state: problem.stateArray, useBlockedSeq: true, inexactPrefill: true)
                 eval(y, state)
                 return (y, state)
             }
@@ -706,7 +707,8 @@ extension KernelTests {
                     q: problem.qArray.asType(.bfloat16), k: problem.kArray.asType(.bfloat16),
                     v: problem.vArray.asType(.bfloat16), a: problem.aArray.asType(.bfloat16),
                     b: problem.bArray.asType(.bfloat16), aLog: problem.aLogArray,
-                    dtBias: problem.dtBiasArray, state: problem.stateArray, useBlockedSeq: true)
+                    dtBias: problem.dtBiasArray, state: problem.stateArray, useBlockedSeq: true,
+                    inexactPrefill: true)
                 eval(y, state)
                 return (y, state)
             }
@@ -742,8 +744,23 @@ extension KernelTests {
                 a: problem.aArray.asType(.bfloat16), b: problem.bArray.asType(.bfloat16),
                 aLog: problem.aLogArray, dtBias: problem.dtBiasArray)
             let state = problem.stateArray
-            let blocked = gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
-            let pipelined = gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            let count = OSAllocatedUnfairLock(initialState: 0)
+            func run(_ flag: String) -> (MLXArray, MLXArray) {
+                Qwen4ExpGDNPipelined.$invocationCount.withValue(count) {
+                    Qwen4ExpKernelSupport.withEnvironment([
+                        Qwen4ExpGDNPipelined.envFlag: flag, Qwen4ExpGDNPacked.envFlag: "0",
+                    ]) {
+                        gatedDeltaUpdate(
+                            q: q, k: k, v: v, a: problem.aArray, b: problem.bArray,
+                            aLog: problem.aLogArray, dtBias: problem.dtBiasArray, state: state,
+                            useBlockedSeq: true, inexactPrefill: true, precomputedGates: (g, beta))
+                    }
+                }
+            }
+            let pipelined = run("1")
+            #expect(count.withLock { $0 } == 1)
+            let blocked = run("0")
+            #expect(count.withLock { $0 } == 1)
             eval(blocked.0, blocked.1, pipelined.0, pipelined.1)
             #expect(pipelined.0.shape == blocked.0.shape)
             let dy = abs(pipelined.0.asType(.float32) - blocked.0.asType(.float32)).max()

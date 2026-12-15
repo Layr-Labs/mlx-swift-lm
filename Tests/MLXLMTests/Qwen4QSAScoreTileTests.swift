@@ -124,7 +124,7 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
                 indexKeys: indexKeys, indexPositionIds: positions, queryHeads: 16, kvHeads: 2,
                 headDim: 256, indexerHeadDim: 128, compressRatio: 4, tokenBudget: 2048,
                 indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
-                pooledIndexKeys: nil, scoreTile: true)
+                pooledIndexKeys: nil, scoreTile: true, inexactPrefill: true)
             eval(output)
             return output
         }
@@ -143,6 +143,9 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
         let fourTiles = Qwen4ExpQSAInvocation.snapshot().native
         let fourScores = Qwen4ExpIndexerScoreInvocation.snapshot()
         let fourNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot() - beforeFourNax
+        let usesNax = Qwen4ExpHCPrefillNax.available && Qwen4ExpQSAIndexerNax.isEnabled()
+        XCTAssertEqual(oneNax, usesNax ? 1 : 0)
+        XCTAssertEqual(fourNax, usesNax ? 4 : 0)
         XCTAssertEqual(oneTile, 1, "one native sparse tile")
         XCTAssertEqual(fourTiles, 4, "four native sparse tiles")
         XCTAssertEqual(oneScores.jit + oneScores.steel + oneNax, 1)

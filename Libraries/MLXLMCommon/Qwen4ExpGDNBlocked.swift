@@ -466,6 +466,7 @@ package enum Qwen4ExpGDNPacked: Sendable {
 /// prefill (T >= 64); decode and MTP verification keep the bit-exact kernels.
 /// Kill with DARKBLOOM_QWEN4_GDN_PIPELINED=0.
 package enum Qwen4ExpGDNPipelined: Sendable {
+    @TaskLocal package static var invocationCount: OSAllocatedUnfairLock<Int>?
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_PIPELINED"
     package static let valueBlock = 16
     package static let threads = 128
@@ -502,6 +503,7 @@ package func gatedDeltaPipelined(
     let Dk = q.dim(3)
     let Hv = v.dim(2)
     let Dv = v.dim(3)
+    Qwen4ExpGDNPipelined.invocationCount?.withLock { $0 += 1 }
     let outputs = gdnPipelinedKernel(
         [q, k, v, g.asType(.float32), beta.asType(.float32), state, MLXArray(T)],
         template: [

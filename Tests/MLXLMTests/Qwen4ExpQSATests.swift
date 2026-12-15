@@ -326,19 +326,18 @@ final class Qwen4ExpQSATests: XCTestCase {
             .asType(.bfloat16)
         eval(queries, pooled)
         let offset = 3900
-        let jit = try Qwen4ExpKernelSupport.withEnvironment([
-            Qwen4ExpQSAIndexerNax.envFlag: "0"
-        ]) {
+        func run(_ flag: String) throws -> MLXArray {
             try XCTUnwrap(
                 Qwen4ExpNativeIndexer.scores(
-                    queries: queries, pooledKeys: pooled, maskQOffset: offset))
+                    queries: queries, pooledKeys: pooled, maskQOffset: offset, inexactPrefill: true,
+                    environment: [Qwen4ExpQSAIndexerNax.envFlag: flag]))
         }
-        eval(jit)
         let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
-        let nax = try XCTUnwrap(
-            Qwen4ExpNativeIndexer.scores(
-                queries: queries, pooledKeys: pooled, maskQOffset: offset, inexactPrefill: true))
+        let nax = try run("1")
         eval(nax)
+        XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
+        let jit = try run("0")
+        eval(jit)
         XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
         XCTAssertEqual(nax.shape, jit.shape)
         let sentinel = -Float.greatestFiniteMagnitude
