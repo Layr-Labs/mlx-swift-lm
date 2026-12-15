@@ -601,6 +601,20 @@ public final class CBv2RecurrentRequestState {
 /// then calls `evaluate()` before submitting the arrays to MLX and later
 /// chooses exactly one of `commit()` or `rollback()` at finalization.
 public final class CBv2RecurrentStateEvaluation {
+    package var layerSlice: CBv2PrefillLayerSlice?
+
+    func resume(_ slice: CBv2PrefillLayerSlice) {
+        layerSlice = slice
+        staged = slice.states
+    }
+
+    func suspend(_ slice: CBv2PrefillLayerSlice) -> [MLXArray] {
+        precondition(!evaluated && !isCaptured)
+        slice.states = staged
+        owner.abandonBinding()
+        evaluated = true
+        return staged.values.flatMap { [$0.conv, $0.ssm].compactMap { $0 } }
+    }
     private unowned let owner: CBv2RecurrentRequestState
     private let generation: UInt64
     private let input: [Int: CBv2RecurrentLayerState]

@@ -5,6 +5,22 @@
 import Foundation
 import MLX
 
+/// One reserved cell. Only the final slice advances the prompt frontier.
+package final class CBv2PrefillLayerSlice {
+    static let stride =
+        Int(
+            ProcessInfo.processInfo.environment[
+                "DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"] ?? "") ?? 0
+    let width: Int
+    var states: [Int: CBv2RecurrentLayerState] = [:]
+    package var limit = 0
+    package var next = 0
+    package var attention = 0
+    package var pending: (MLXArray, MLXArray, MLXArray)?
+
+    init(width: Int) { self.width = width }
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -438,10 +454,12 @@ extension EngineLoopV2 {
             // rides the same binding (mirrors `executeMixed`).
             let multimodal = multimodalByID[rec.id]
             let visionChunk = multimodal?.hasSpans(start: row.start, count: row.count) ?? false
-            rec.stampPrefillChunkLaunch(
-                tokens: row.count, packed: false, vision: visionChunk,
-                stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
-                launchNanos: launchNanos)
+            if rec.prefillSlice == nil {
+                rec.stampPrefillChunkLaunch(
+                    tokens: row.count, packed: false, vision: visionChunk,
+                    stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
+                    launchNanos: launchNanos)
+            }
             if visionChunk, let multimodal {
                 let forward = try multimodalChunkForward(
                     tokens: inputs, start: row.start, count: row.count,
@@ -485,6 +503,17 @@ extension EngineLoopV2 {
                 }
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
+                let stride = CBv2PrefillLayerSlice.stride
+                let sharing = stride > 0 && work.contains { $0.isDecode || $0.carry != nil }
+                if rec.prefillSlice != nil
+                    || (sharing && row.count >= 128 && positions == nil
+                        && multimodal == nil && scheduler.fixedPrefillChunkGrid == 2048
+                        && CBv2NativePagedMTPWork.current == nil)
+                {
+                    let slice = rec.prefillSlice ?? CBv2PrefillLayerSlice(width: row.count)
+                    slice.limit = sharing ? min(128, stride) : Int.max
+                    evaluation.resume(slice)
+                }
                 let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
                     try checkedModelForward(phase: .prefill) {
                         recurrentModel.forwardWithHiddenForPrefill(
@@ -492,6 +521,14 @@ extension EngineLoopV2 {
                             positionIds: positions, requirement: requirement)
                     }
                 }
+                if let slice = evaluation.layerSlice, let pending = slice.pending {
+                    rec.prefillSlice = slice
+                    rec.numComputedTokens = row.start
+                    prefillEvalTargets += [pending.0, pending.1, pending.2]
+                    prefillEvalTargets += evaluation.suspend(slice)
+                    continue
+                }
+                rec.prefillSlice = nil
                 output = narrowPrefillOutput(forward.logits, requirement: requirement)
                 observedHidden = forward.lastHidden
                 do {

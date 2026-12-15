@@ -2520,9 +2520,12 @@ final class Qwen4ExpTextModelInner: Module {
         precondition(
             caches.count == layers.filter({ !$0.isLinear }).count,
             "Qwen4 CBv2 requires only QSA caches")
-        var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
-        }
+        let slice = recurrentState.first?.layerSlice
+        var hiddenStates =
+            slice?.pending?.0
+            ?? Qwen4ExpDecodeProfile.stage("embed+mask") {
+                embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            }
         let layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
@@ -2536,7 +2539,22 @@ final class Qwen4ExpTextModelInner: Module {
             Qwen4ExpDecodeProfile.dumpDirectory == nil
             || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
-        for (modelLayerIndex, layer) in layers.enumerated() {
+        if let slice, let pending = slice.pending {
+            residual = .pending(branch: pending.0, hyper: pending.1, injection: pending.2)
+            attentionIndex = slice.attention
+            slice.pending = nil
+        }
+        let first = slice?.next ?? 0
+        for modelLayerIndex in first ..< layers.count {
+            if let slice, modelLayerIndex - first >= slice.limit,
+                case .pending(let branch, let hyper, let injection) = residual
+            {
+                slice.pending = (branch, hyper, injection)
+                slice.next = modelLayerIndex
+                slice.attention = attentionIndex
+                return branch
+            }
+            let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
                 attentionCache = nil
@@ -3625,6 +3643,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
+        if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             model.hyperConnectionMixer.mix(residual)
         }

@@ -90,6 +90,29 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
 
     // MARK: Cuts
 
+    func testSuspendedCellKeepsOneReservationAcrossRetries() throws {
+        let capacity = CBv2SchedMockCapacity(tokenLimit: 4096)
+        let scheduler = SchedulerV2(
+            config: .init(maxBatchedTokensPerStep: 2048, prefillChunkSize: 2048),
+            capacity: capacity)
+        scheduler.fixedPrefillChunkGrid = 2048
+        let prompt = try enqueue(scheduler, length: 4096)
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        let row = try XCTUnwrap(scheduler.record(for: prompt.id))
+        row.prefillSlice = CBv2PrefillLayerSlice(width: 2048)
+        row.numComputedTokens = 0
+        let retry = scheduler.plan()
+        XCTAssertEqual(tokens(retry, prompt.id), 2048)
+        XCTAssertEqual(capacity.totalReserved, 2048)
+        scheduler.rollback(retry)
+        XCTAssertEqual(row.numComputedTokens, 0)
+        XCTAssertEqual(capacity.totalReserved, 2048)
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        row.prefillSlice = nil
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        XCTAssertEqual(capacity.totalReserved, 4096)
+    }
+
     func testCellEndsAtTheGridThePromptEndOrTheRowEnd() {
         func cell(_ start: Int, prompt: Int = 600, end: Int = 600) -> Int? {
             SchedulerV2.prefillGridCell(
