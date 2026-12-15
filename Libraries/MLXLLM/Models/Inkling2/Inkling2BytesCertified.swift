@@ -3112,7 +3112,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """, header: naxH256Header, mutableInputs: ["meta"])
 
     /// Fast Stage 2.5/3 for `H256 + 4D-SignSym`: active-TG early return (zero idle-TG atomic barrier),
-    /// direct `codes4 -> BF16` (`SK=4`, 1-pass tile, `UNR=4`, NO `codes8` cold DRAM pass!).
+    /// direct `codes4 -> BF16` (`SK = Inkling2Kernels.splitK(K)`, 1-pass tile, `UNR = (SK <= 2 ? 6 : 4)`,
+    /// matching `Inkling2Kernels.rowProduct`'s reduction order `0-ULP`, NO `codes8` cold DRAM pass!).
     private static let adaptiveFastSelectNaxKernel = MLXFast.metalKernel(
         name: "inkling2_certified_adaptive_fast_nax",
         inputNames: [
@@ -3459,6 +3460,47 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     /// M5 NAX `H256 + 4D-SignSym K=256` Exact LM Head (`R <= 8`, `3.00 bpw`).
+    /// Split-K factor for `adaptiveFastSelectNaxKernel` (Stage 3 exact evaluation on M5 NAX).
+    /// Must equal `Inkling2Kernels.splitK(columns)` so `ink2_nax_eval8` and union-list exact
+    /// evaluation match `Inkling2Kernels.rowProduct`, `prepH256SeedNaxKernel`, and
+    /// `fusedExactTauCompactNaxKernel` bit-for-bit (`0-ULP`).
+    static func naxExactStageSplitK(_ columns: Int) -> Int {
+        Inkling2Kernels.splitK(columns)
+    }
+
+    /// Runs `adaptiveFastSelectNaxKernel` directly with caller-supplied candidate lists so tests
+    /// can verify both `ink2_nax_eval8` (per-row `rowCand1` fast path) and union-list `flushExact`
+    /// parity against `Inkling2Kernels.rowProduct` without requiring M5 NAX Stage 1 hardware.
+    func runNaxExactStageForTesting(
+        _ hidden: MLXArray,
+        rowCand1: MLXArray,
+        unionList: MLXArray,
+        meta: MLXArray
+    ) -> Selection {
+        let r = hidden.dim(0)
+        let s3TGs = 256
+        let s3SK = Self.naxExactStageSplitK(columns)
+        let rcS2 = r <= 4 ? r : 8
+        let tauDep = MLXArray([UInt32(0)])
+        let xMeta = MLXArray.zeros([8, 8], dtype: .float32)
+        let picked = Self.launchCache.launch(
+            LaunchKey(
+                kind: 26, a: r, b: columns, c: rows, d: (s3TGs << 8) | (rcS2 << 4) | (s3SK << 1))
+        ) {
+            Self.adaptiveFastSelectNaxKernel.prepare(
+                template: [
+                    ("K", columns), ("SK", s3SK), ("RC", rcS2), ("TILEGROUPS", s3TGs),
+                    ("HAS_LIVE_ROWS", false),
+                ],
+                grid: (s3TGs * 32 * s3SK, 1, 1), threadGroup: (32 * s3SK, 1, 1),
+                outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
+        }([
+            hidden, weight, softcapTable, rowCand1, unionList, tauDep, meta,
+            codes4, scales4, rowMeta4, xMeta, upperEnvelope, Self.emptyI32,
+        ])
+        return Selection(tokens: picked[0], nonFinite: picked[1], candidateCounts: picked[2])
+    }
+
     private func greedyNax(_ hidden: MLXArray) -> Selection {
         guard let pack4d = nax4dPack, let rowSc = naxRowScale, let rn4 = naxRnorm4,
             let wBar = naxWBar
@@ -3528,7 +3570,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let unionList = ftc[0]
         let tauDep = ftc[1]
         let s3TGs = 256
-        let s3SK = 4
+        let s3SK = Self.naxExactStageSplitK(columns)
         let rcS2 = r <= 4 ? r : 8
         let picked = Self.launchCache.launch(
             LaunchKey(

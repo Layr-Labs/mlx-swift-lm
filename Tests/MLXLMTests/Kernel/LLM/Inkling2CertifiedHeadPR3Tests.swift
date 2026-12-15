@@ -643,5 +643,116 @@ extension KernelTests {
             #expect(weakModel == nil, "Inkling2Model must deallocate cleanly")
             #expect(weakDSpark == nil, "Inkling2DSparkModel must deallocate cleanly")
         }
+
+        /// Proves `adaptiveFastSelectNaxKernel` (both `ink2_nax_eval8` per-row fast path and
+        /// union-list `flushExact` path) matches `Inkling2Kernels.rowProduct`'s `splitK(K) == 2`
+        /// reduction order at `K = 2304`, including a cancellation discriminator where a 4-way
+        /// split would flip the winning token, plus exact ties and 1-ULP near-ties at `B = 2`.
+        @Test func naxExactStageMatchesRowProductSplitKAndNearTies() throws {
+            let n = 64
+            let k = 2304
+            let cap: Float = 30
+
+            #expect(Inkling2CertifiedHead.naxExactStageSplitK(k) == Inkling2Kernels.splitK(k))
+            #expect(Inkling2CertifiedHead.naxExactStageSplitK(k) == 2)
+
+            // Row 0: s=0 (+2^24) + s=1 (-2^24) + s=2 (+1.0).
+            // Under SK=2 (rowProduct): ks=0 gets 2^24 + 1.0 == 2^24 (absorbed), ks=1 gets -2^24 -> sum 0.0.
+            // Under SK=4 (buggy):      ks=0 gets 2^24, ks=1 gets -2^24, ks=2 gets +1.0 -> sum +1.0!
+            // Row 1: exact +0.5 under all splits -> MUST beat row 0 iff SK == 2.
+            // Rows 2 == 5: exact tie (+0.75) -> lowest index (2) must win on row 1 of batch.
+            // Row 6: +0.75 + 1 BF16 ULP -> beats row 2 on near-tie check.
+            var w = [Float](repeating: 0, count: n * k)
+            w[0 * k + 0] = 4096.0
+            w[0 * k + 32] = -4096.0
+            w[0 * k + 64] = 1.0
+            w[1 * k + 96] = 0.5
+            w[2 * k + 96] = 0.75
+            w[5 * k + 96] = 0.75
+            let nearBits = UInt16((Float(0.75).bitPattern >> 16) + 1)
+            w[6 * k + 96] = Float(bitPattern: UInt32(nearBits) << 16)
+            let weight = MLXArray(w, [n, k]).asType(.bfloat16)
+
+            var x = [Float](repeating: 0, count: 2 * k)
+            // Batch row 0: triggers SK=2 vs SK=4 cancellation discriminator across {0, 1}.
+            x[0 * k + 0] = 4096.0
+            x[0 * k + 32] = 4096.0
+            x[0 * k + 64] = 1.0
+            x[0 * k + 96] = 1.0
+            // Batch row 1: tests exact-tie lowest-index (rows 2 == 5) and 1-ULP near-tie (row 6).
+            x[1 * k + 96] = 1.0
+            let hidden = MLXArray(x, [2, k]).asType(.bfloat16)
+            eval(weight, hidden)
+
+            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+            let refExact = try #require(
+                Inkling2Kernels.rowProduct(hidden, transposedWeight: weight))
+            let refLogits = Inkling2Math.softcap(refExact.asType(.float32), cap)
+            eval(refLogits)
+            let refRow0 = refLogits[0].asArray(Float.self)
+            #expect(refRow0[0] == 0.0, "SK=2 rowProduct must absorb +1.0 into 2^24")
+            #expect(refRow0[1] > refRow0[0], "row 1 (+0.5) must strictly beat row 0 (0.0)")
+
+            // 1. Test `ink2_nax_eval8` per-row fast path (`meta[40 + r] == 0`, `meta[32 + r] > 0`).
+            // Row 0 candidates: [0, 1] -> must pick 1 (proves SK == 2, not SK == 4).
+            // Row 1 candidates: [5, 2] -> exact tie, must pick lowest index 2.
+            var rc1 = [UInt32](repeating: 0, count: 8 * 512)
+            rc1[0 * 512 + 0] = 0
+            rc1[0 * 512 + 1] = 1
+            rc1[1 * 512 + 0] = 5
+            rc1[1 * 512 + 1] = 2
+            var metaFast = [UInt32](repeating: 0, count: 256)
+            metaFast[66] = 1  // disable speculative early exit
+            metaFast[32 + 0] = 2  // 2 candidates for row 0
+            metaFast[32 + 1] = 2  // 2 candidates for row 1
+            let fastSel = head.runNaxExactStageForTesting(
+                hidden,
+                rowCand1: MLXArray(rc1, [8, 512]),
+                unionList: MLXArray([UInt32](repeating: 0, count: n)),
+                meta: MLXArray(metaFast))
+            eval(fastSel.tokens, fastSel.nonFinite)
+            #expect(fastSel.tokens.asArray(Int32.self) == [1, 2])
+            #expect(fastSel.nonFinite.asArray(Int32.self) == [0, 0])
+
+            // 2. Test union-list `flushExact` path (`meta[40 + r] == 1`, `meta[80] == 4 <= 24`).
+            // Candidates [0, 1, 5, 2, 6] on row 0 (with row 0 using [0, 1]) and row 1 ([5, 2, 6]):
+            // Use row 0 alone on [0, 1] -> must pick 1 (proves flushExact uses SK == 2),
+            // and 2-row batch on [0, 1, 5, 2, 6] -> row 0 picks 6 (+0.75+1ULP > 0.5 > 0.0), row 1 picks 6.
+            var union0 = [UInt32](repeating: 0, count: n)
+            union0[0] = 0
+            union0[1] = 1
+            var metaUnion0 = [UInt32](repeating: 0, count: 256)
+            metaUnion0[66] = 1
+            metaUnion0[40 + 0] = 1
+            metaUnion0[80] = 2
+            let unionSel0 = head.runNaxExactStageForTesting(
+                hidden[0 ..< 1],
+                rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
+                unionList: MLXArray(union0),
+                meta: MLXArray(metaUnion0))
+            eval(unionSel0.tokens, unionSel0.nonFinite)
+            #expect(unionSel0.tokens.asArray(Int32.self) == [1])
+            #expect(unionSel0.nonFinite.asArray(Int32.self) == [0])
+
+            var unionBatch = [UInt32](repeating: 0, count: n)
+            unionBatch[0] = 0
+            unionBatch[1] = 1
+            unionBatch[2] = 5
+            unionBatch[3] = 2
+            unionBatch[4] = 6
+            var metaUnionBatch = [UInt32](repeating: 0, count: 256)
+            metaUnionBatch[66] = 1
+            metaUnionBatch[40 + 0] = 1
+            metaUnionBatch[40 + 1] = 1
+            metaUnionBatch[80] = 5
+            let unionSelBatch = head.runNaxExactStageForTesting(
+                hidden,
+                rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
+                unionList: MLXArray(unionBatch),
+                meta: MLXArray(metaUnionBatch))
+            eval(unionSelBatch.tokens, unionSelBatch.nonFinite)
+            #expect(unionSelBatch.tokens.asArray(Int32.self) == [6, 6])
+            #expect(unionSelBatch.nonFinite.asArray(Int32.self) == [0, 0])
+        }
     }
 }

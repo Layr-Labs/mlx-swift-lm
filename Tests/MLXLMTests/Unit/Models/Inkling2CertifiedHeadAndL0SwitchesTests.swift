@@ -224,6 +224,13 @@ extension UnitTests {
 
             #expect(Inkling2StepperTopK.maxThreadgroupBytes <= limit)
             #expect(Inkling2StepperTopK.maxThreadgroupBytes == 8_448)
+
+            // M5 NAX exact stage must match Inkling2Kernels.rowProduct's splitK(K) reduction.
+            for k in [32, 64, 256, 512, 1024, 2304, 4096] {
+                #expect(
+                    Inkling2CertifiedHead.naxExactStageSplitK(k) == Inkling2Kernels.splitK(k),
+                    "NAX exact stage splitK must match rowProduct splitK for K=\(k)")
+            }
         }
 
         @Test func engineV2WiredResidencyCapAndSiblingModelIsolation() {
