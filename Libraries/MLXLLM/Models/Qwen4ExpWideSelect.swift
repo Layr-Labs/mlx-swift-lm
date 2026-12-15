@@ -51,7 +51,9 @@ enum Qwen4ExpWideSelect {
     static func applies(
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
-        guard let modelType, modelType.hasPrefix("qwen4_") else { return false }
+        guard let modelType, modelType.hasPrefix("qwen4_"),
+            Qwen4ExpDecodeSelector.enabled(environment: environment)
+        else { return false }
         if let enabledOverride { return enabledOverride }
         let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()

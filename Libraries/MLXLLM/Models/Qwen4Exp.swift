@@ -1092,7 +1092,8 @@ final class Qwen4ExpAttention: Module {
         self.batchedSparseRows =
             exactMultirow && Qwen4ExpBatchedSparseQSA.applies(modelType: args.modelType)
         self.batchedSparseSelect =
-            batchedSparseRows && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
+            decodeSelector && batchedSparseRows
+            && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
         self.wideSparseSelect =
             batchedSparseSelect && Qwen4ExpWideSelect.applies(modelType: args.modelType)
         self.denseDecodeRead = Qwen4ExpDenseDecodeRead.applies(modelType: args.modelType)

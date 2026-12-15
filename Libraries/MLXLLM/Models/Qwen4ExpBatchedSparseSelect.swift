@@ -41,6 +41,7 @@ enum Qwen4ExpBatchedSparseSelect {
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
         guard let modelType, modelType.hasPrefix("qwen4_"),
+            Qwen4ExpDecodeSelector.enabled(environment: environment),
             Qwen4ExpBatchedSparseQSA.applies(modelType: modelType, environment: environment)
         else { return false }
         if let enabledOverride { return enabledOverride && modelType.hasPrefix("qwen4_moe") }

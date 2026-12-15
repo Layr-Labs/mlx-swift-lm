@@ -104,6 +104,12 @@ struct Qwen4ExpBatchedSparseSelectTests {
         #expect(!Select.applies(modelType: "qwen4_exp", environment: [:]))
         #expect(!Select.applies(modelType: "qwen3_5_moe", environment: [key: "1"]))
         for off in ["0", "false", "no", "off", " OFF "] {
+            let disabled = [
+                Qwen4ExpDecodeSelector.environmentKey: off, key: "1",
+                Qwen4ExpWideSelect.environmentKey: "1",
+            ]
+            #expect(!Select.applies(modelType: "qwen4_moe", environment: disabled))
+            #expect(!Qwen4ExpWideSelect.applies(modelType: "qwen4_moe", environment: disabled))
             #expect(!Select.applies(modelType: "qwen4_moe", environment: [key: off]), "\(off)")
         }
         // Never without stage A.
