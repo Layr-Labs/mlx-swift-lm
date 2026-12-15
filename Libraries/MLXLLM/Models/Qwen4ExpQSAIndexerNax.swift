@@ -33,12 +33,18 @@ enum Qwen4ExpQSAIndexerNax {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
 
+    static func supportsCompression(_ ratio: Int) -> Bool {
+        ratio == Qwen4ExpNativeIndexer.maskRatio
+    }
+
     /// `[1, M, N]` fp32 for queries `[1, 4, M, 128]` and pooled keys
     /// `[1, 1, N, 128]` of one 16-bit dtype; nil where it does not apply.
-    static func scores(queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray)
-        -> MLXArray?
-    {
-        guard isEnabled(), Qwen4ExpHCPrefillNax.available,
+    static func scores(
+        queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray, compressRatio: Int,
+        environment: [String: String]
+    ) -> MLXArray? {
+        guard supportsCompression(compressRatio), isEnabled(environment: environment),
+            Qwen4ExpHCPrefillNax.available,
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 4, queries.dim(3) == 128,
             pooled.ndim == 4, pooled.dim(0) == 1, pooled.dim(1) == 1, pooled.dim(3) == 128,
             queries.dtype == pooled.dtype,

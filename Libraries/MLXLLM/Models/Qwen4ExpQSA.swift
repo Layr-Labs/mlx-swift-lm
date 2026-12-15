@@ -370,7 +370,8 @@ enum Qwen4ExpGatheredQSA {
         let chunk = queryChunk(
             keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible,
             scoreTile: scoreTile,
-            queryTokens: queryTokens, qualifiedForBalance: inexactPrefill)
+            queryTokens: queryTokens,
+            qualifiedForBalance: inexactPrefill && ratio == Qwen4ExpNativeIndexer.maskRatio)
         let pooled: MLXArray?
         if maxBlocks > 0 {
             if let pooledIndexKeys {
@@ -406,7 +407,7 @@ enum Qwen4ExpGatheredQSA {
                         queryHeads: chunkIndexQueries.dim(2), headDim: indexerHeadDim),
                         let nativeScores = Qwen4ExpNativeIndexer.scores(
                             queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset,
-                            inexactPrefill: inexactPrefill)
+                            compressRatio: ratio, inexactPrefill: inexactPrefill)
                     {
                         return nativeScores
                     }

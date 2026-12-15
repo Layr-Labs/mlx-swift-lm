@@ -1077,7 +1077,9 @@ final class Qwen4ExpAttention: Module {
         self.tileProjectionFold = Qwen4ExpTileQMV.qsaFoldApplies(modelType: args.modelType)
         self.batchedQSAEnabled = Qwen4ExpBatchedQSA.isEnabled() || exactMultirow
         self.decodeSelector = Qwen4ExpDecodeSelector.applies(modelType: args.modelType)
-        self.selectorV2 = Qwen4ExpDecodeSelector.usesV2(modelType: args.modelType)
+        self.selectorV2 =
+            args.indexerCompressRatio == Qwen4ExpNativeIndexer.maskRatio
+            && Qwen4ExpDecodeSelector.usesV2(modelType: args.modelType)
         self.fusedGather = Qwen4ExpCompactQSA.fusedGatherApplies(modelType: args.modelType)
         self.decodeCore = Qwen4ExpDecodePV.applies(modelType: args.modelType)
         self.decodeQK = Qwen4ExpDecodePV.qkApplies(modelType: args.modelType)

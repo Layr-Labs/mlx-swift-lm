@@ -141,7 +141,7 @@ it off restores those launches.
 | `DARKBLOOM_QWEN4_QSA_ONE_WARP` | not in the SDK (dropped before merge) | no SDK code reads it; setting it changes nothing (the provider's forwarding pin lists it as inert) | — | Qwen4 (GQA 8) |
 | `DARKBLOOM_QWEN4_GDN_DEFER_Y` | **off** | `on`: each step's y reduction runs during the next step (the same bits) | `on` | opt-in |
 | `DARKBLOOM_QWEN4_QSA_NAX` | on (M5 NAX, >16 rows, two KV heads, compression 4) | off: legacy sparse attention | `off` | A3B |
-| `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` | on (M5 NAX, ≥32 rows) | off: legacy MMA indexer | `off` | A3B |
+| `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` | on (M5 NAX, ≥32 rows, ratio 4) | off: legacy MMA indexer | `off` | A3B |
 | `DARKBLOOM_QWEN4_GDN_PIPELINED` | on (M5, unmasked T ≥64) | off: packed/blocked Kahan GDN | `off` | A3B |
 | `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB` | 512 only for unquantized M5 A3B pools passing `modelType` to `segmented`, nominal length ≥32,768 and grant ≥512 MiB; otherwise 64 | 64 restores smaller segments; 512 cannot bypass eligibility. Larger segments can retain more memory after turnover. | 64 or 512 | A3B |
 | `DARKBLOOM_QWEN4_PREFILL_PROFILE` | off | `1`: synchronized per-stage samples | `exact 1` | diagnostic |

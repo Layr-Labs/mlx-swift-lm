@@ -355,7 +355,51 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertGreaterThanOrEqual(agreement, 0.99)
     }
 
+    func testRatioTwoPrefillExcludesFutureValue() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let queries = MLXArray.zeros([1, 2, 32, 64], dtype: .bfloat16)
+        let keys = MLXArray.zeros([1, 1, 2052, 64], dtype: .bfloat16)
+        let indexQueries = MLXArray.ones([1, 32, 4, 128], dtype: .bfloat16)
+        let indexKeys = MLXArray.zeros([1, 2052, 128], dtype: .bfloat16)
+        let positions = Qwen4ExpGatheredQSA.int32Range(2052).reshaped([1, 2052])
+        // Block 1025 scores highest but is incomplete at 2051 visible tokens.
+        let pooled = concatenated(
+            [
+                MLXArray.zeros([1, 1025, 128], dtype: .bfloat16),
+                MLXArray.ones([1, 1, 128], dtype: .bfloat16),
+            ], axis: 1)
+        func prefill(_ values: MLXArray) -> MLXArray {
+            // Request 512 blocks so the parent scorer need not select masked ties here.
+            Qwen4ExpGatheredQSA.attend(
+                queries: queries, keys: keys, values: values, indexQueries: indexQueries,
+                indexKeys: indexKeys, indexPositionIds: positions, queryHeads: 2, kvHeads: 1,
+                headDim: 64, indexerHeadDim: 128, compressRatio: 2, tokenBudget: 1024,
+                indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
+                pooledIndexKeys: pooled, inexactPrefill: true)
+        }
+        let changed = concatenated(
+            [
+                MLXArray.zeros([1, 1, 2051, 64], dtype: .bfloat16),
+                MLXArray.ones([1, 1, 1, 64], dtype: .bfloat16),
+            ], axis: 2)
+        let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
+        Qwen4ExpIndexerScoreInvocation.reset()
+        let baseline = prefill(keys)
+        let perturbed = prefill(changed)
+        eval(baseline, perturbed)
+        let scores = Qwen4ExpIndexerScoreInvocation.snapshot()
+        XCTAssertEqual(scores.steel + scores.jit, 2)
+        XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before)
+        XCTAssertEqual(
+            Qwen4ExpKernelSupport.bitPatterns(baseline[0, 30]),
+            Qwen4ExpKernelSupport.bitPatterns(perturbed[0, 30]))
+    }
+
     func testNativeIndexerGeometryIsFusionContract() {
+        for ratio in [0, 1, 2, 4, 8] {
+            XCTAssertEqual(Qwen4ExpQSAIndexerNax.supportsCompression(ratio), ratio == 4)
+        }
         XCTAssertTrue(
             Qwen4ExpNativeIndexer.matchesScoreGeometry(queryHeads: 4, headDim: 128))
         XCTAssertFalse(

@@ -123,7 +123,7 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask_ratio=4. Writes fp32 `[1,M,N]`.
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
-        inexactPrefill: Bool = false,
+        compressRatio: Int = 4, inexactPrefill: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
@@ -145,7 +145,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
         if inexactPrefill,
-            let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset)
+            let nax = Qwen4ExpQSAIndexerNax.scores(
+                queries: q, pooled: k, maskQOffset: offset, compressRatio: compressRatio,
+                environment: environment)
         {
             return nax
         }
