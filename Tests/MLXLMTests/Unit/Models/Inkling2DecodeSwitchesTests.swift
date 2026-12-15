@@ -15,8 +15,7 @@ extension UnitTests {
     struct Inkling2DecodeSwitchesTests {
 
         @Test func killSwitchEnvironmentParsing() {
-            let keys = [
-                Inkling2DecodeSwitches.losslessCodecKey,
+            let defaultOnKeys = [
                 Inkling2DecodeSwitches.paged8Key,
                 "DARKBLOOM_INKLING2_CODED_PROJECTIONS",
                 "DARKBLOOM_INKLING2_W21_RING_BIAS",
@@ -32,8 +31,10 @@ extension UnitTests {
                 "DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED",
                 "DARKBLOOM_INKLING2_PREFILL_UNEMBED",
                 "DARKBLOOM_INKLING2_OPROJ_POSTATTN",
+                "DARKBLOOM_INKLING2_DENSE_PREFILL",
+                "DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES",
             ]
-            for key in keys {
+            for key in defaultOnKeys {
                 #expect(Inkling2DecodeSwitches.envFlag(key, environment: [:]), "\(key) unset")
                 for off in ["0", "false", "FALSE", "off", "no", " 0 ", "\tfalse\n"] {
                     #expect(
@@ -46,6 +47,37 @@ extension UnitTests {
                         "\(key)=\(on)")
                 }
             }
+
+            // Lossless decode codecs are opt-in (default OFF) until SlotSizingSnapshot budgets
+            // the ~16.4 GiB resident codec sidecars alongside raw weights.
+            let codecKey = Inkling2DecodeSwitches.losslessCodecKey
+            #expect(
+                !Inkling2DecodeSwitches.envFlag(codecKey, default: false, environment: [:]),
+                "\(codecKey) must default OFF when unset")
+            #expect(
+                !Inkling2DecodeSwitches.envFlag(
+                    codecKey, default: false, environment: [codecKey: "   "]))
+            #expect(
+                !Inkling2DecodeSwitches.envFlag(
+                    codecKey, default: false, environment: [codecKey: "garbage"]))
+            for off in ["0", "false", "FALSE", "off", "no", " 0 ", "\tfalse\n"] {
+                #expect(
+                    !Inkling2DecodeSwitches.envFlag(
+                        codecKey, default: false, environment: [codecKey: off]),
+                    "\(codecKey)=\(off)")
+            }
+            for on in ["1", "true", "TRUE", "on", "yes", " 1 ", "\ttrue\n"] {
+                #expect(
+                    Inkling2DecodeSwitches.envFlag(
+                        codecKey, default: false, environment: [codecKey: on]),
+                    "\(codecKey)=\(on)")
+            }
+            if !Inkling2Env.isSet(codecKey) {
+                #expect(!Inkling2DecodeSwitches.losslessCodecEnabled)
+                #expect(!Inkling2DecodeSwitches.losslessCodecActive)
+                #expect(!Inkling2BytesProjection.active)
+            }
+
             #expect(
                 !Inkling2DecodeSwitches.envFlag(
                     "DARKBLOOM_INKLING2_CODEC_LOG", default: false, environment: [:]))
@@ -72,7 +104,8 @@ extension UnitTests {
             #expect(Inkling2ExpertWeightTiles.parseBitrevMode("99") == 1)
             #expect(Inkling2ExpertWeightTiles.parseBitrevMode("invalid") == 1)
 
-            // Exercise `Inkling2Kernels.expertGroupKnob` directly for `DARKBLOOM_INKLING2_MOE_PLANE_STREAM`.
+            // Exercise `Inkling2Kernels.expertGroupKnob` directly for `DARKBLOOM_INKLING2_MOE_PLANE_STREAM`
+            // including whitespace trimming via `Inkling2Env`.
             let streamKey = "DARKBLOOM_INKLING2_MOE_PLANE_STREAM"
             #expect(Inkling2Kernels.expertGroupKnob(streamKey, default: 1, environment: [:]) == 1)
             #expect(
@@ -80,7 +113,13 @@ extension UnitTests {
                     streamKey, default: 1, environment: [streamKey: "0"]) == 0)
             #expect(
                 Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: " 0\n"]) == 0)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
                     streamKey, default: 1, environment: [streamKey: "1"]) == 1)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: " 1 "]) == 1)
             #expect(
                 Inkling2Kernels.expertGroupKnob(
                     streamKey, default: 1, environment: [streamKey: "2"]) == 1)

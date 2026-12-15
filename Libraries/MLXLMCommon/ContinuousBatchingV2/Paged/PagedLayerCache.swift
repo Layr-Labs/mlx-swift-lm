@@ -2802,6 +2802,53 @@ extension PagedLayerCache {
     /// call has at most `bucketing.maximumQueries` tokens; otherwise it reads a
     /// gathered copy of exactly those pages (same values, same bits).
     /// Returns nil after a write-validation fault.
+    /// Variant of `attendWithModelKernel(keys:values:...)` for fused-prep callers
+    /// that write new K/V directly from raw projections inside `kernel` when
+    /// `pages.writesTokens` is true and only materialize fallback `(keys, values)`
+    /// when `gatheredWrite`, `!fused`, or a kernel fallback actually needs them.
+    package func attendWithModelKernel(
+        queries l: Int, batch b: Int, kvHeads: Int, headDim: Int, dtype: DType,
+        boundaryArrays: @autoclosure () -> [MLXArray],
+        fusedWriteTokens: Int,
+        bucketing: CBv2ModelAttentionBucketing? = nil,
+        fallbackKV: () -> (keys: MLXArray, values: MLXArray),
+        _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
+    ) -> MLXArray? {
+        let expected = pool.layerDTypes[layerIndex]
+        let groupKey = pool.groupKey(forLayer: layerIndex)
+        guard !pool.writeValidation.isFaulted else { return nil }
+        guard dtype == expected else {
+            pool.writeValidation.record(
+                CBv2PagedKVWriteError(
+                    layerIndex: layerIndex, expected: expected, keys: dtype, values: dtype))
+            return nil
+        }
+        guard l >= 0, b == pagedRows.count, kvHeads == groupKey.kvHeads,
+            headDim == groupKey.headDim, headDim == groupKey.valueHeadDim
+        else {
+            pool.writeValidation.refuse(
+                "projected K/V shape differs from native role geometry", expected: groupKey.dtype,
+                layerIndex: layerIndex)
+            return nil
+        }
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, boundaryArrays())
+        return attendWithModelKernelValidated(
+            queries: l, expected: expected, groupKey: groupKey,
+            fusedWriteTokens: fusedWriteTokens, bucketing: bucketing,
+            writeKeysValues: {
+                let kv = fallbackKV()
+                guard
+                    pool.writeValidation.validate(
+                        keys: kv.keys, values: kv.values, expected: expected,
+                        layerIndex: layerIndex),
+                    pool.writeValidation.validateShape(
+                        keys: kv.keys, values: kv.values, group: groupKey, rank: 4,
+                        batch: pagedRows.count, tokens: l, layerIndex: layerIndex)
+                else { return nil }
+                return kv
+            }, kernel)
+    }
+
     package func attendWithModelKernel(
         keys: MLXArray, values: MLXArray, fusedWriteTokens: Int,
         bucketing: CBv2ModelAttentionBucketing? = nil,
@@ -2817,6 +2864,18 @@ extension PagedLayerCache {
                 layerIndex: layerIndex)
         else { return nil }
         CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
+        return attendWithModelKernelValidated(
+            queries: keys.dim(2), expected: dtype, groupKey: groupKey,
+            fusedWriteTokens: fusedWriteTokens, bucketing: bucketing,
+            writeKeysValues: { (keys, values) }, kernel)
+    }
+
+    private func attendWithModelKernelValidated(
+        queries l: Int, expected dtype: DType, groupKey: PagedKVGroupKey,
+        fusedWriteTokens: Int, bucketing: CBv2ModelAttentionBucketing?,
+        writeKeysValues: () -> (keys: MLXArray, values: MLXArray)?,
+        _ kernel: (CBv2ModelAttentionPages) -> (output: MLXArray, writeFence: MLXArray)
+    ) -> MLXArray? {
         guard kind.headDim == kind.valueHeadDim, kind.sharesKVWithLayer == nil,
             !pagedRows.isEmpty, groupKey.quantization == nil, !groupKey.isAsymmetric,
             boundSpanContext == nil
@@ -2827,7 +2886,6 @@ extension PagedLayerCache {
             return nil
         }
         let rows = pagedRows
-        let l = keys.dim(2)
         let pageSize = pool.config.pageSize
         let group = pool.group(rows[0].groupKey)
         let window = rows[0].windowSize
@@ -2947,6 +3005,7 @@ extension PagedLayerCache {
         let result = kernel(pages)
         group.writeFence = result.writeFence
         if gatheredWrite {
+            guard let (keys, values) = writeKeysValues() else { return nil }
             // Slots were reserved but the kernel read a gathered copy: scatter the
             // tokens into their reserved pages behind the kernel's fence.
             for (index, row) in rows.enumerated() {
@@ -2957,6 +3016,7 @@ extension PagedLayerCache {
                     group: row.groupKey, slots: slots, keys: keys[index], values: values[index])
             }
         } else if !fused {
+            guard let (keys, values) = writeKeysValues() else { return nil }
             for (index, row) in rows.enumerated() {
                 row.write(keys: keys[index], values: values[index])
             }

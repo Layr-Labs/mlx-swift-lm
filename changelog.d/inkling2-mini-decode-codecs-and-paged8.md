@@ -2,31 +2,35 @@
 
 - Ports the Inkling 2 Mini decode lossless codec, 8-simdgroup split-phase paged
   attention, and decode layer fusion stack from the frozen challenge winner
-  (`ff3ebdaa`, stacked on `#597` @ `01c9a417`, excluding PR 3 certified
-  projections / stepper top-K / layer-0 vocab precompute, PR 4 sibling verify /
-  PromptSAM / DSpark Q4-VQ, and all shared `MLXLMCommon` / static pool edits):
-  - **GPU-verified `0-ULP` lossless codecs** with automatic raw fallback on any
-    mismatch and full eviction on `Inkling2Model.invalidateDecodeProjections()` /
-    `deinit`:
+  (`ff3ebdaa`, stacked on `#597` @ `0dbfc212`, excluding PR 3 certified
+  projections / stepper top-K / layer-0 vocab precompute and PR 4 sibling
+  verify / PromptSAM / DSpark Q4-VQ):
+  - **Opt-in GPU-verified `0-ULP` lossless codecs (default OFF:
+    `DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` to enable)** with automatic raw
+    fallback on any mismatch and full eviction on
+    `Inkling2Model.invalidateDecodeProjections()` / `deinit`:
     - `Inkling2BytesProjection`: 12-bit BF16 window + outlier escapes for decode
       projections, fused `outputGate` + `oProj` + `postAttnConv`, and `lmHead`
-      prefill GEMV (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` /
-      `DARKBLOOM_INKLING2_CODED_PROJECTIONS=0` /
-      `DARKBLOOM_INKLING2_OPROJ_POSTATTN=0` /
+      prefill GEMV (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` opt-in; per-feature
+      opt-outs `DARKBLOOM_INKLING2_CODED_PROJECTIONS=0`,
+      `DARKBLOOM_INKLING2_OPROJ_POSTATTN=0`,
       `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0`).
     - `Inkling2NVFP4Scales5`: `SC5_MODE6` / `SC5_MODE3` NVFP4 scale compression
       and `Inkling2ExpertWeightTiles` (`WTILE`/`BITREV`) expert bank repacking
-      (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` / `DARKBLOOM_INKLING2_NVFP4_SC5=0` /
-      `DARKBLOOM_INKLING2_SC5_MODE6=0` [falls back to mode-1 packed scales] /
-      `DARKBLOOM_INKLING2_DEC_BITREV=0` / `DARKBLOOM_INKLING2_EXPERT_WTILE_UP=0` /
+      (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` opt-in; per-feature opt-outs
+      `DARKBLOOM_INKLING2_NVFP4_SC5=0`, `DARKBLOOM_INKLING2_SC5_MODE6=0`
+      [falls back to mode-1 packed scales], `DARKBLOOM_INKLING2_DEC_BITREV=0`,
+      `DARKBLOOM_INKLING2_EXPERT_WTILE_UP=0`,
       `DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN=0`).
     - `Inkling2MXPlane`: MXFP8 `SC3` plane encoding and compressed scale
-      decoding (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` /
-      `DARKBLOOM_INKLING2_MXFP8_SC3=0` / `INK2_MX_PLANE=0`).
+      decoding (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` opt-in; per-feature
+      opt-outs `DARKBLOOM_INKLING2_MXFP8_SC3=0`, `INK2_MX_PLANE=0`).
   - **8-simdgroup split-phase paged attention** (`fused8Body`, `split8Body`,
     `sequential8Body`, `fused8PrepBody` through `Inkling2KernelAttentionCore`
-    with zero `MLXLMCommon` changes), gated by `DARKBLOOM_INKLING2_PAGED8=0`
-    and `DARKBLOOM_INKLING2_FUSED_ATTN_PREP=0`.
+    plus a lazy-KV `PagedLayerCache.attendWithModelKernel` overload so fused
+    prep never builds or submits unfused `attentionPrepKernel` graphs on the
+    happy path), gated by `DARKBLOOM_INKLING2_PAGED8=0` and
+    `DARKBLOOM_INKLING2_FUSED_ATTN_PREP=0`.
     - `w21RingBias` (`DARKBLOOM_INKLING2_W21_RING_BIAS=0`) is strictly bounded to
       `extent == 1024 && l >= 64 && l <= extent` and falls back cleanly at
       `l = 2048` and `l = 4096`.
@@ -35,7 +39,11 @@
       before multi-TG `.sequential` reads them; (2) fused prefill output-gate
       epilogues keep MLX's default `ensureRowContiguous: true` so unevaluated
       transposed inputs are never misread under stale pre-eval strides.
-  - **Tenant isolation & `<= 24 KB` non-NAX TG cap**:
+  - **Unified `Inkling2Env`, tenant isolation & `<= 24 KB` non-NAX TG cap**:
+    - Routes every environment switch in `Libraries/MLXLLM/Models/Inkling2/`
+      through PR 1's unified `Inkling2Env` (whitespace-trimmed boolean/integer
+      parsing; zero raw `ProcessInfo.processInfo.environment` reads outside
+      `Inkling2Env.swift`).
     - Moves `lastExpertIds` off shared `PreparedLayer` onto per-step
       `StepContext.PassRoutingHint` and scopes `prevExpertIdsBySlot` by weak
       `CBv2SequenceKV` identity + monotonic `(offset, length)` with automatic
@@ -47,9 +55,11 @@
       `mixDownKernel`), catching and gating real `> 24 KB` configurations
       (`fused8PrepBody` at `headDim = 256` and `mixDownKernel` FP32 outputs at
       `H = 2304, S = 7, NQ = 3`).
-- **Resident GPU memory note (follow-up required in `d-inference`):**
-  Default-on lossless codec caches retain sidecar buffers alongside raw weights
-  for model lifetime (freed on `invalidateDecodeProjections()` / `deinit`).
+- **Resident GPU memory note (default OFF; opt-in follow-up in `d-inference`):**
+  Lossless decode codecs default **OFF** (`0 B` extra residency until
+  `DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` is explicitly set). When opted in,
+  codec caches retain sidecar buffers alongside raw weights for model lifetime
+  (freed on `invalidateDecodeProjections()` / `deinit`).
   For Inkling 2 Mini checkpoint geometry (24 layers: 18 sliding + 6 full, 12
   loop layers, 20 NVFP4 layers `0..19` + 4 MXFP8 layers `20..23`, `H = 2304`,
   `heads = 24`, `kvHeads = 8`, `headDim = 128`, `dRel = 16`, `E = 128`,
@@ -69,10 +79,10 @@
     (44.4% of scales) = `56,623,104 B` (`0.05 GiB`).
   - `Inkling2Kernels.halfCopies` (optional FP32 router/projection half copies)
     `< 20 MiB`.
-  - **Grand total extra resident GPU memory (default-on):** **`~16.3–16.4 GiB`
-    (`~17.5–17.6 GB`)** on top of base checkpoint weights (`0 B` when
-    `DARKBLOOM_INKLING2_LOSSLESS_CODEC=0`). Follow up in `d-inference` to
-    account for these resident buffers in `SlotSizingSnapshot` /
-    `Inkling2MemorySizingTests`, or disable via
-    `DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` on memory-constrained hosts.
-- Tests: `Inkling2DecodeSwitchesTests`, `Inkling2DecodeCodecsAndPaged8Tests`.
+  - **Grand total extra resident GPU memory when opted in (`=1`):**
+    **`~16.3–16.4 GiB` (`~17.5–17.6 GB`)** on top of base checkpoint weights
+    (`0 B` by default). Keep `DARKBLOOM_INKLING2_LOSSLESS_CODEC` off by default
+    until `d-inference` `SlotSizingSnapshot` / `Inkling2MemorySizingTests`
+    budgets these sidecar buffers.
+- Tests: `Inkling2PrefillSwitchesTests`, `Inkling2DecodeSwitchesTests`,
+  `Inkling2DecodeCodecsAndPaged8Tests`.

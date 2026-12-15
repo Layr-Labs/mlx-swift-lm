@@ -31,7 +31,7 @@ enum Inkling2ExpertWeightTiles {
     }
 
     static let bitrevMode: Int = parseBitrevMode(
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV"])
+        Inkling2Env.raw("DARKBLOOM_INKLING2_DEC_BITREV"))
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
 
     struct WeightEntry {

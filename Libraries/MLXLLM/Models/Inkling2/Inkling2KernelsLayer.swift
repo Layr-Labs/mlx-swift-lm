@@ -23,16 +23,15 @@ extension Inkling2Kernels {
     /// keeps one row per threadgroup). `DARKBLOOM_INKLING2_TAIL_MULTI_TA`
     /// chooses its threadgroup size (32, 64, 128 or 256; default 64 -> 16 TGs
     /// per gate, 48 for attention).
-    static let gateTailSharedEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_SHARED"] != "0"
+    static let gateTailSharedEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_TAIL_SHARED", default: true)
     static let gateTailMultiThreads: Int = {
-        let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_MULTI_TA"] ?? "") ?? 64
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_TAIL_MULTI_TA", default: 64)
         return [32, 64, 128, 256].contains(v) ? v : 64
     }()
     /// `DARKBLOOM_INKLING2_GATE_TAIL_COALESCED=0` keeps the partial+scale path.
-    static let gateTailCoalescedEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_COALESCED"] != "0"
+    static let gateTailCoalescedEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_GATE_TAIL_COALESCED", default: true)
     /// Threadgroup size of the fused `gate_tail_flat` kernel (`NN = 3`: 256 -> 54 TGs vs 108 TGs at 128).
     static let gateTailFlatThreads = 256
 
@@ -1155,8 +1154,7 @@ extension Inkling2Kernels {
     /// value in parallel (the lanes that already finish each sum before the barrier), instead of
     /// identically by all 32 simdgroups after it. The record's mix-down and mix-router paths
     /// already do exactly this. Same expressions on the same values: same bits.
-    static let mixOnceEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIX_ONCE"] != "0"
+    static let mixOnceEnabled = Inkling2Env.bool("DARKBLOOM_INKLING2_MIX_ONCE", default: true)
 
     private static let mixBodyOnce: String = {
         var s = replacingOnce(
@@ -1449,8 +1447,8 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let pairsOnlyEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAIRS_ONLY"] != "0"
+    private static let pairsOnlyEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PAIRS_ONLY", default: true)
 
     private static func mixKernel(
         convolved: Bool, gates: Bool, projectionPairs: Bool = false, pairsOnly: Bool = false,
@@ -2573,7 +2571,7 @@ extension Inkling2Kernels {
         header: rowHeader)
 
     private static let gateIndexSuffix =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_INDEX"] != "0" ? "_idx" : ""
+        Inkling2Env.bool("DARKBLOOM_INKLING2_GATE_INDEX", default: true) ? "_idx" : ""
 
     // Both grids round 2*H up to TA. On a whole number of groups
     // both lane mappings cover H exactly. A single gate has g == 0.
@@ -2601,14 +2599,12 @@ extension Inkling2Kernels {
     /// 16 = gate_tail_scale_reduce(_pairs) (row values, norm weights, eps before barrier; opt-in),
     /// 32 = given-rows mix + norms (queries and norm weights before the state reductions),
     /// 64 = Wave-2 liveRows deferral + router rbias/eps hoist + loop_messages hoist across 2|4|8|32.
-    static let skHoist: Int =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SK_HOIST"] ?? "") ?? 110
+    static let skHoist: Int = Inkling2Env.int("DARKBLOOM_INKLING2_SK_HOIST", default: 110)
 
     /// W27 enables gate_tail_flat_h at width four. Its two epilogue
     /// rows per lane are isG and 2 + isG. Both callers cap dv at 16 KiB.
     /// Widths two and three still require the SK_HOIST bit.
-    static let gtfHoist4 =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W27_GTF_HOIST4"] != "0"
+    static let gtfHoist4 = Inkling2Env.bool("DARKBLOOM_INKLING2_W27_GTF_HOIST4", default: true)
 
     private static func useHoistedGateTail(
         rows: Int, rank: Int, gateType: DType, hidden: Int, threads: Int
@@ -2623,8 +2619,8 @@ extension Inkling2Kernels {
     /// tanh values and stores, instead of each later row's loads sitting behind the previous
     /// row's `vals` store (`hg` and `vals` are both FP32: may alias). Same values, same expression,
     /// same stores; the loads live only in the tail, after the dot product. 0 = record.
-    static let gateTailLoadsFirst =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST"] != "0"
+    static let gateTailLoadsFirst = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST", default: true)
 
     private static func gateTailFlatSource(_ src: String) -> String {
         guard gateTailLoadsFirst else { return src }
@@ -2658,19 +2654,17 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT` (default 1): in `inkling2_gate_tail_flat` the gain
     /// lane of each (forget, gain) pair finishes the odd rows instead of idling while the forget lane
     /// finishes every row in a chain. Same expression on the same values: same bits. 0 = record.
-    static let gateTailRowSplit =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT"] != "0"
+    static let gateTailRowSplit = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_GATE_TAIL_ROWSPLIT", default: true)
 
     /// `DARKBLOOM_INKLING2_FUSED_MLP_ROUTER=0` keeps separate `mix_conv_norms`/`gate_tail_scale` + `router`.
-    static let fusedMlpRouterEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_MLP_ROUTER"] != "0"
+    static let fusedMlpRouterEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_MLP_ROUTER", default: true)
     /// Outputs per threadgroup for fused MLP+router kernels (`DARKBLOOM_INKLING2_FUSED_MLP_ROUTER_OPG`,
     /// default `16` -> 24 TGs = 1 wave on 40-core M5 Max vs 48 TGs = 2 waves at `8`, 0-ULP exact).
     static let fusedMlpRouterOPG: Int = {
-        guard
-            let raw = ProcessInfo.processInfo.environment[
-                "DARKBLOOM_INKLING2_FUSED_MLP_ROUTER_OPG"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v == 8 || v == 16
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_FUSED_MLP_ROUTER_OPG"),
+            v == 8 || v == 16
         else { return 16 }
         return v
     }()
@@ -2710,8 +2704,8 @@ extension Inkling2Kernels {
             }
             """
 
-    private static let routerSIMDPlan =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_SIMD_PLAN"] != "0"
+    private static let routerSIMDPlan = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_ROUTER_SIMD_PLAN", default: true)
     private static let routerPlanSuffix = routerSIMDPlan ? "_simdplan" : ""
 
     private static let routerPackedStore = """
@@ -3367,8 +3361,8 @@ extension Inkling2Kernels {
     /// one at a time behind its own `out`/`packedX` stores (same element type: may alias), a chain
     /// of three dependent load round trips after the sum. Same values, same expressions, same
     /// stores. 0 = record.
-    static let scaleReduceNwFirst =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SCALE_NW_FIRST"] != "0"
+    static let scaleReduceNwFirst = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_SCALE_NW_FIRST", default: true)
 
     private static func gateTailScaleReduce(
         projectionPairs: Bool, pairsOnly: Bool = false, hoist: Bool = false
@@ -3517,7 +3511,7 @@ extension Inkling2Kernels {
     /// the value RMS norm per head, sinks, and the K/V conv states after the
     /// step. One simdgroup per (token, unit): query heads, key heads, value
     /// heads, then relative-state heads (the first also copies the sinks).
-    private static let attentionPrepKernel = MLXFast.metalKernel(
+    static let attentionPrepKernel = MLXFast.metalKernel(
         name: "inkling2_attention_prep",
         inputNames: ["p", "qs", "rsc", "kw", "vw", "kp", "vp", "pos", "prm", "lp", "liveRows"],
         outputNames: ["q", "k", "v", "rs", "sk", "cn"],
@@ -4139,8 +4133,8 @@ extension Inkling2Kernels {
     /// The per-row chain keeps one load round trip (`y`, `res`) instead of four. Same values, same
     /// stored words (each `sn` element written once either way). The copied values live only
     /// before the row chain. 0 = record.
-    static let capture1DAnFirst =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CAP1D_AN_FIRST"] != "0"
+    static let capture1DAnFirst = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CAP1D_AN_FIRST", default: true)
 
     private static func capture1DSource(_ src: String) -> String {
         guard capture1DAnFirst else { return src }
@@ -4201,8 +4195,8 @@ extension Inkling2Kernels {
     /// TOPK expert slots with one thread per slot (ROWS x TOPK threads, 8 comparisons each) instead
     /// of one thread per row (TOPK x TOPK comparisons in a chain) before its first barrier. Same
     /// ranks, same order: same bits. 0 = the record's per-row loop.
-    static let postMLPParallelRank =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_PAR_RANK"] != "0"
+    static let postMLPParallelRank = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_POSTMLP_PAR_RANK", default: true)
     static var postMLPCapture1DActive: Bool { postMLPCapture1DOverride ?? postMLPCapture1DEnabled }
 
     /// Single-batch verify capture `postMLP` (`KS = 4`, `ROWS in 2...8`): dispatches either

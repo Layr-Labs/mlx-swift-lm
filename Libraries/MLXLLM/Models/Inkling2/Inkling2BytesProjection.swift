@@ -1448,8 +1448,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     private static let segmentedPreFourSource = makeSegmentedPreSource(rows: 4)
 
     private static let segmentedTailSuffix =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_QKV_PAIR_TAIL"] != "0"
-        ? "_tail" : ""
+        Inkling2Env.bool("DARKBLOOM_INKLING2_QKV_PAIR_TAIL", default: true) ? "_tail" : ""
 
     // Compact mode 2 uses 256 threads for at most 64 outputs. The
     // linear map's only short tile is the sink's duplicated second half.
@@ -2570,7 +2569,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 }
 
 /// Coded projections for row-exact steps of at most `maxRows` rows, keyed by weight identity.
-/// Enabled by default (`DARKBLOOM_INKLING2_CODED_PROJECTIONS=0` disables it).
+/// Gated by `DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` (opt-in default off;
+/// `DARKBLOOM_INKLING2_CODED_PROJECTIONS=0` disables coded projections individually).
 public enum Inkling2BytesProjection {
     public static let maxRows = 8
     public static let enabled: Bool = Inkling2DecodeSwitches.envFlag(
@@ -2619,28 +2619,26 @@ public enum Inkling2BytesProjection {
     /// `oProjPostAttnConv` epilogue: one thread per (live row, output) instead of one thread per
     /// output walking the live rows in a chain (`DARKBLOOM_INKLING2_OPROJ_PAR_ROWS`, default 1;
     /// 0 = record). Each thread re-sums the earlier rows' partials its conv needs. Same bits.
-    static let oProjParallelRows =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PAR_ROWS"] != "0"
-    private static let oProjWave4 =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_O_WAVE4"] != "0"
-    private static let oProjCompact =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_O_COMPACT"] != "0"
+    static let oProjParallelRows = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_OPROJ_PAR_ROWS", default: true)
+    private static let oProjWave4 = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_O_WAVE4", default: true)
+    private static let oProjCompact = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_O_COMPACT", default: true)
     /// `DARKBLOOM_INKLING2_W11_O_SWIZZLE` (default 1): the parallel epilogue of the fused O-proj +
     /// post-attn conv (compact wave, or full tile with <= 4 rows) uses the bank-conflict-free
     /// `SEG_COMPACT == 2` partial tile. Fixed per process; same partials and summation order.
     /// 0 = the original tiles.
-    private static let oProjSwizzle =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W11_O_SWIZZLE"] != "0"
+    private static let oProjSwizzle = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_W11_O_SWIZZLE", default: true)
     /// `DARKBLOOM_INKLING2_OPROJ_EPI_HOIST` (default 1): the parallel epilogue's conv weights,
     /// residual and conv-state reads are issued before the K loop. Same values: same bits. 0 = record.
-    static let oProjEpilogueHoist =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_EPI_HOIST"] != "0"
+    static let oProjEpilogueHoist = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_OPROJ_EPI_HOIST", default: true)
     /// Tile output-group multiplier for `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR`:
     /// `1`, `2`, or `3` (default)).
     static let oProjPostAttnNR: Int = {
-        guard
-            let v = Int(
-                ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"] ?? ""),
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_OPROJ_POSTATTN_NR"),
             (1 ... 3).contains(v)
         else { return 3 }
         return v
@@ -2650,34 +2648,25 @@ public enum Inkling2BytesProjection {
     /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `3`
     /// when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
     static let slcTouchQkvMB: Int = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            let v = Int(raw)
-        {
+        if let v = Inkling2Env.int("DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB") {
             return max(0, min(v, 32))
         }
         return Inkling2PrefillOpt.d75Enabled ? 3 : 0
     }()
 
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
-    static let oProjPreEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_OPROJ_PRE"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let oProjPreEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_OPROJ_PRE", default: true)
 
     /// `INK2_OPROJ_PREPACK=0|1` (default `1`): store pregated BF16 attention output from `attendFusedPrep`
     /// directly in W3 pair layout so `oProjPostAttnConvPreKernel` uses one `uint4` load/lane/K32 and drops
     /// 4 SIMD shuffles (`0-ULP`, `0 B` extra wired RAM).
-    static let oProjPrepackEnabled: Bool =
-        ProcessInfo.processInfo.environment["INK2_OPROJ_PREPACK"] != "0"
+    static let oProjPrepackEnabled: Bool = Inkling2Env.bool("INK2_OPROJ_PREPACK", default: true)
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB`: MB of `oProj` `packedPreTile` to pre-load into SLC
     /// concurrently with `attendFusedPrep` (default `5` when `oProjPreEnabled && slcTouchQkvMB > 0`, else `0`; 0-ULP).
     static let slcTouchOProjMB: Int = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            let v = Int(raw)
-        {
+        if let v = Inkling2Env.int("DARKBLOOM_INKLING2_SLC_TOUCH_OPROJ_MB") {
             return max(0, min(v, 16))
         }
         return (oProjPreEnabled && slcTouchQkvMB > 0) ? 5 : 0
@@ -2685,34 +2674,24 @@ public enum Inkling2BytesProjection {
 
     /// Master toggle for D7-6 decode optimizations (`DARKBLOOM_INKLING2_D7_6`, default ON; `"0"` reverts
     /// all 3 levers to exact `eddd0641` baseline for clean single-binary ABBA).
-    static let d76Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_6"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let d76Enabled: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_6", default: true)
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_TGS`: threadgroups (256 threads each) for `slcTouchKernel`
     /// (default `16`).
-    static let slcTouchTGs: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_TOUCH_TGS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return max(1, min(raw.flatMap(Int.init) ?? 16, 128))
-    }()
+    static let slcTouchTGs: Int = max(
+        1, min(Inkling2Env.int("DARKBLOOM_INKLING2_SLC_TOUCH_TGS", default: 16), 128))
 
     /// `DARKBLOOM_INKLING2_SLC_DSPARK_MB`: MB of DSpark O-proj + MLP weights to pre-load during
     /// `sdpaMerge` / `postAttentionNorm` (`STRIDE=8`, `TGS=16`; default `4` when `D7_6` ON, else `0`; 0-ULP).
-    static let slcDsparkMB: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_DSPARK_MB"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { max(0, min($0, 16)) } ?? (d76Enabled ? 4 : 0)
-    }()
+    static let slcDsparkMB: Int =
+        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_DSPARK_MB").map { max(0, min($0, 16)) }
+        ?? (d76Enabled ? 4 : 0)
 
     /// `DARKBLOOM_INKLING2_SLC_MOE_EXP`: number of live-row support-ranked predicted experts to
     /// pre-load into SLC (`1024 KB`/expert, `STRIDE=8`, `TGS=8`; default `6` when `D7_6` ON, else `0`).
-    static let slcMoeExp: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_EXP"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { max(0, min($0, 32)) } ?? (d76Enabled ? 6 : 0)
-    }()
+    static let slcMoeExp: Int =
+        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_MOE_EXP").map { max(0, min($0, 32)) }
+        ?? (d76Enabled ? 6 : 0)
 
     private struct BankEntry {
         let snapshots: [MLXArray]
@@ -2960,8 +2939,8 @@ public enum Inkling2BytesProjection {
     // Three separate Metal barrier intervals are available on the two revisits.
     // 1 retains the original walk, 2 overlaps the mix and router, 3 adds the flat gate.
     static let expertTouchWaves: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SLC_MOE_WAVES"]
-        guard let n = raw.flatMap(Int.init), (1 ... 3).contains(n) else { return 2 }
+        guard let n = Inkling2Env.int("DARKBLOOM_INKLING2_SLC_MOE_WAVES"), (1 ... 3).contains(n)
+        else { return 2 }
         return n
     }()
 
@@ -3179,8 +3158,9 @@ public enum Inkling2BytesProjection {
     // Fixed per process, so existing launch keys already distinguish every
     // shape affecting dispatch. Zero restores the original shared-memory tile.
     private static let segmentedCompact: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SEG_COMPACT"]
-        guard let mode = raw.flatMap(Int.init), (0 ... 2).contains(mode) else { return 2 }
+        guard let mode = Inkling2Env.int("DARKBLOOM_INKLING2_SEG_COMPACT"),
+            (0 ... 2).contains(mode)
+        else { return 2 }
         return mode
     }()
 
@@ -3482,11 +3462,8 @@ public enum Inkling2BytesProjection {
 
     /// `DARKBLOOM_INKLING2_ATTN_PREGATE=0` keeps the output-gate sigmoid in the oProj kernel
     /// instead of applying it once in the fused-prep attention epilogue (bit-identical either way).
-    static let attnPregateEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_PREGATE"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let attnPregateEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_ATTN_PREGATE", default: true)
 
     /// The coded bank `oProjPostAttnConv` launches with for a BF16 `[rows, k]` attention output,
     /// or nil when it would decline (shared by the call and the attention pregate predicate).

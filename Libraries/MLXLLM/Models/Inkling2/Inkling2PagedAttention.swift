@@ -73,24 +73,18 @@ public enum Inkling2PagedAttention {
     /// (`DARKBLOOM_INKLING2_FUSED8_U4_OPT`, default `3`: bit 0 = K/Q `uint4` ON for the full key pages;
     /// bit 1 = the page holding `qstart` in the same `uint4` form in the fused-prep attention; `1` = the
     /// record's behaviour, `0` for A/B).
-    nonisolated(unsafe) public static var fused8U4Opt: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED8_U4_OPT"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return 3 }
-        return v
-    }()
+    nonisolated(unsafe) public static var fused8U4Opt: Int = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_FUSED8_U4_OPT", default: 3)
 
     /// `DARKBLOOM_INKLING2_CS_ROLL` (default 64; 0 = the record's kernel): the fused-prep attention's
     /// final partition merge one partition per step, same arithmetic in the same order (`fusedPrepBodyCS`).
     public static let csRoll: Int =
-        (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CS_ROLL"] ?? "") ?? 64) & 64
+        Inkling2Env.int("DARKBLOOM_INKLING2_CS_ROLL", default: 64) & 64
 
     /// `DARKBLOOM_INKLING2_PREFILL_ATTN_GRID` (default 3; 0 = the record's kernel): dense r8 prefill bits
     /// 1 = threadgroups ordered (query tile, block, kv head), 2 = early first value load. Same bits.
     public static let prefillAttnGrid: Int = {
-        let bits =
-            (Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ATTN_GRID"] ?? "")
-                ?? 3) & 3
+        let bits = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_ATTN_GRID", default: 3) & 3
         // A missing anchor keeps the record kernel, name included.
         let found = [false, true].allSatisfy {
             Inkling2PagedAttentionMetal.prefillGridSource(
@@ -471,8 +465,8 @@ public enum Inkling2PagedAttention {
 
     /// `DARKBLOOM_INKLING2_NEW_STRIDES_ONCE=0` restores the per-axis stride fetch
     /// (each `strides` read builds a fresh `[Int]`); default reads them once per array.
-    static let stridesOnceEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_STRIDES_ONCE"] != "0"
+    static let stridesOnceEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_NEW_STRIDES_ONCE", default: true)
 
     /// Row-major contiguity check: strides are fetched at most once per array.
     private static func isRowContiguous(_ a: MLXArray) -> Bool {
@@ -1340,12 +1334,11 @@ public enum Inkling2PagedAttention {
     static let prefillQueriesPerThreadgroup = 16
 
     /// `DARKBLOOM_INKLING2_DENSE_PREFILL=0` disables the dense fresh-prompt NAX prefill specialization.
-    static let densePrefillEnabled =
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DENSE_PREFILL"] ?? "1") == "1"
+    static let densePrefillEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DENSE_PREFILL", default: true)
 
-    private static let densePrefillValueStagesEnabled =
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES"] ?? "1")
-        == "1"
+    private static let densePrefillValueStagesEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES", default: true)
 
     struct PrepVariant: Hashable {
         let kvHeads: Int
@@ -1764,8 +1757,8 @@ public enum Inkling2PagedAttention {
         /// `DARKBLOOM_INKLING2_NEW_LAUNCH_MRU=0` disables the most-recent-launch
         /// ring: decode alternates a few keys per layer kind, so a field-wise `==`
         /// against them skips SipHash over the whole `Variant` on almost every call.
-        static let mruEnabled =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NEW_LAUNCH_MRU"] != "0"
+        static let mruEnabled = Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_NEW_LAUNCH_MRU", default: true)
         static let mruSlots = 8
         private var mruKeys: [LaunchKey] = []
         private var mruLaunches: [MLXFast.MLXFastKernel.Launch] = []

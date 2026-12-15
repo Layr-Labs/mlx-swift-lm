@@ -618,8 +618,7 @@ extension Inkling2Kernels {
         let fallback = expertGroupKnob("DARKBLOOM_INKLING2_EXPERT_NP1_PF", default: 1)
         return expertGroupKnob(
             "DARKBLOOM_INKLING2_NVFP4_SC5_DN_PF",
-            default: ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_NP1_PF"] == nil
-                ? 0 : fallback)
+            default: Inkling2Env.isSet("DARKBLOOM_INKLING2_EXPERT_NP1_PF") ? fallback : 0)
     }()
     /// Multi-pair (`np == 2, 3`) direct-`float2` contiguous `uint4` optimization
     /// for NVFP4 Sc5 grouped GEMV (`DARKBLOOM_INKLING2_MOE_SC5_OPT`):
@@ -646,7 +645,7 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32, 64, 128;
     /// `_UP_TG` defaults to 64 when `DARKBLOOM_INKLING2_D7_4 != 0`, else 32).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
-        let d74 = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
+        let d74 = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_4", default: true)
         let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: d74 ? 64 : 32)
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
@@ -662,21 +661,16 @@ extension Inkling2Kernels {
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
     /// `rows == 1` serial NVFP4-sc4/sc5 + MXFP8-sc3 decode (default on).
-    static let expertGemv2Sc5Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let expertGemv2Sc5Enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_GEMV2_SC5", default: true)
     static let expertGemv2Sc5Threads: Int = {
-        let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5_TG"] ?? "") ?? 64
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_GEMV2_SC5_TG", default: 64)
         return [32, 64, 128].contains(v) ? v : 64
     }()
     /// Low-GPR `fusedDownPostSc5` prefetch override (`DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF=0|1|2`;
     /// unset defaults to `1` for `DT=16` `Halb-Kachel` [`93-94` GPR, `0 B` spill] and `0` for `DT=32` `TG=768`).
     static let fusedDownSc5PFOverride: Int? = {
-        guard
-            let v = Int(
-                ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF"] ?? ""),
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF"),
             (0 ... 2).contains(v)
         else { return nil }
         return v
@@ -684,9 +678,7 @@ extension Inkling2Kernels {
     static var fusedDownSc5PF: Int { fusedDownSc5PFOverride ?? 0 }
     /// Low-GPR `fusedDownPostSc5` (`TG=768`) multi-pair opt (`1` default: drops `nwv` prefetch regs).
     static let fusedDownSc5Opt: Int = {
-        guard
-            let v = Int(
-                ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_SC5_OPT"] ?? ""),
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_FUSED_DOWN_SC5_OPT"),
             (0 ... 2).contains(v)
         else { return 1 }
         return v
@@ -706,20 +698,20 @@ extension Inkling2Kernels {
     /// `0-ULP` decode NVFP4 scale-word running right-shift (`INK2_DEC_SW_SHIFT=0|1`, default `1`):
     /// replaces per-iteration `it * 10` variable shifts in `ink2e_sc5_f2` with a running `sw >>= 10` (`8` for mode 2).
     static let expertDecSwShift: Bool = {
-        let env = ProcessInfo.processInfo.environment
-        let raw = (env["INK2_DEC_SW_SHIFT"] ?? env["DARKBLOOM_INKLING2_DEC_SW_SHIFT"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        if Inkling2Env.isSet("INK2_DEC_SW_SHIFT") {
+            return Inkling2Env.bool("INK2_DEC_SW_SHIFT", default: true)
+        }
+        return Inkling2Env.bool("DARKBLOOM_INKLING2_DEC_SW_SHIFT", default: true)
     }()
     /// `0-ULP` decode NVFP4 narrow `half2` weight-scale multiply (`DARKBLOOM_INKLING2_DEC_NARROW_MUL=0|1`, default `1`):
     /// multiplies unpacked `half2` E2M1 weights by exact FP16 `E4M3 * 128` scales (halving scale multiplies via F16x2
     /// and dropping `gateUp`/`fusedDown` register footprint from `108/102 -> 96 GPR` on `applegpu_g17s`) with exact
     /// power-of-2 epilogue `* 128.0f` (`0 B` extra RAM).
     static let expertDecNarrowMul: Bool = {
-        let env = ProcessInfo.processInfo.environment
-        let raw = (env["DARKBLOOM_INKLING2_DEC_NARROW_MUL"] ?? env["INK2_DEC_NARROW_MUL"])?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        if Inkling2Env.isSet("DARKBLOOM_INKLING2_DEC_NARROW_MUL") {
+            return Inkling2Env.bool("DARKBLOOM_INKLING2_DEC_NARROW_MUL", default: true)
+        }
+        return Inkling2Env.bool("INK2_DEC_NARROW_MUL", default: true)
     }()
     /// Decode MoE `MX_U4` + `np==4` bitmask (`DARKBLOOM_INKLING2_MOE_R2_OPT`, default `4` = ON;
     /// set `0` for A/B): bit 4 = isolated `MX_U4` on MXFP8 Sc3 + upgraded `np==4` `uint4`/PF1 on NVFP4 & MXFP8.
@@ -734,11 +726,8 @@ extension Inkling2Kernels {
     static var expertMoeR3Opt: Int { expertMoeR3OptOverride ?? expertMoeR3OptEnv }
     /// `DARKBLOOM_INKLING2_MOE_SKIP_ZERO=0` keeps dead-row global zeroing on capture-gated unfused down launches.
     /// Default ON: `postMLPCapture1D/2D` strictly gates on `liveRows[0]` and never reads omitted rows (0-ULP).
-    static let expertSkipDeadZeroEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_SKIP_ZERO"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let expertSkipDeadZeroEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_MOE_SKIP_ZERO", default: true)
 
     /// Values the grouped GEMVs' row and pair knobs take: gate/up rows per
     /// lane, the tile threshold (at most a work item's pairs), and the step
@@ -776,9 +765,8 @@ extension Inkling2Kernels {
         else { return fallback }
         return value
     }
-    private static let expertPairDecodeEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE"]
-        .map { $0 == "1" } ?? false
+    private static let expertPairDecodeEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_EXPERT_PAIR_DECODE", default: false)
 
     /// Helpers of the version-2 one-row kernels. Each lane runs split-K chain
     /// `ks` (superblocks ks, ks + SK, ...) of R weight rows at once: one wide
@@ -3622,7 +3610,7 @@ extension Inkling2Kernels {
     }
 
     private static func makePlannedGateUpSc5Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        let bits = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UP_SC5_BITS"] != "0"
+        let bits = Inkling2Env.bool("DARKBLOOM_INKLING2_UP_SC5_BITS", default: true)
         let name = "inkling2_experts_gate_up_group_blocks_sc5" + (withTouch ? "_touch" : "")
         // SK=8, two adjacent halves per output. The 32/64/128-thread
         // launches all tile 1152 outputs exactly. A scale tile spans 32
@@ -4022,8 +4010,8 @@ extension Inkling2Kernels {
         }
         """
 
-    private static let directDownEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SC5_DIRECT_DOWN"] != "0"
+    private static let directDownEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_SC5_DIRECT_DOWN", default: true)
     private static let fusedDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: false)
     private static let directDownPostSc5Kernel = makeFusedDownPostSc5Kernel(direct: true)
 
@@ -4034,8 +4022,8 @@ extension Inkling2Kernels {
     /// sublane chains, `simd_shuffle` totals, `MX_PLANE` reads and `T` rounding), stored to `ysh`
     /// instead of `y`. The capture tail is the sc5 fused tail (bit-identical to
     /// `inkling2_post_mlp_cap1d`). Same bits; one dependent launch and the `y` round-trip fewer.
-    static let w20MxFusedDownPostEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W20_MX_FUSED_DOWN_POST"] != "0"
+    static let w20MxFusedDownPostEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_W20_MX_FUSED_DOWN_POST", default: true)
     private static let fusedDownPostMxSc3Kernel: MLXFast.MLXFastKernel? = {
         let source = fusedDownPostSc5Source
         guard let start = source.range(of: "if (expert >= 0) {\n    const int sgPairs"),
@@ -4086,7 +4074,7 @@ extension Inkling2Kernels {
     private static func makeFusedDownPostSc5Kernel(direct: Bool) -> MLXFast.MLXFastKernel {
         let tail =
             direct
-            && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DOWN_TAIL_INDEX"] != "0"
+            && Inkling2Env.bool("DARKBLOOM_INKLING2_DOWN_TAIL_INDEX", default: true)
         var source = fusedDownPostSc5Source
         var header = expertsGemvHeader
         if direct {
@@ -4188,41 +4176,35 @@ extension Inkling2Kernels {
     }
     @TaskLocal static var fusedPostRequest: FusedPostRequest? = nil
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST=0` keeps the separate down and capture post-MLP launches.
-    static let fusedDownPostEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST"] != "0"
+    static let fusedDownPostEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_DOWN_POST", default: true)
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS` (default 1): the fused down + capture post-MLP
     /// tail runs one thread per (live row, element) instead of `PT` threads each walking the live
     /// rows in a chain; each thread re-sums the earlier rows' combines its conv needs from `ysh`.
     /// Same sums, same conv chain, same stores: same bits. 0 = the record's chain.
-    static let fusedDownPostParallelRows =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS"] != "0"
+    static let fusedDownPostParallelRows = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_DOWN_POST_PAR_ROWS", default: true)
     /// `DARKBLOOM_INKLING2_FUSED_DOWN_DT16=0` disables `Halb-Kachel` (`DT=16, PT=2, TG=384, PF1=1`)
     /// on `W=3` (and, with `W12_ROWS4_FAST`, `W=4`: `TG=512`) packed-plan `fusedDownPostSc5` (default ON; `0-ULP`, halves TG size `768 -> 384` for
     /// `2` concurrent TGs/core and `1,152` TGs with zero-divergence `simd_max(pairs)` pairing).
-    static let fusedDownPostDT16Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_DOWN_DT16"] != "0"
+    static let fusedDownPostDT16Enabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_DOWN_DT16", default: true)
     /// `DARKBLOOM_INKLING2_PARTAIL_SHUF=0` disables reusing each live row's rounded `h3` MoE combine
     /// across SIMD group 0 via `simd_shuffle` inside `PARTAIL` when `PT * ROWS <= 32` (default ON; 0-ULP).
-    static let fusedDownPostParTailShuf =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PARTAIL_SHUF"] != "0"
+    static let fusedDownPostParTailShuf = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PARTAIL_SHUF", default: true)
     /// `DARKBLOOM_INKLING2_W12_ROWS4_FAST=0` restores the `W<=3` limits of the packed plan and of
     /// `DT16` `fusedDownPostSc5` (default ON): `W=4` plans pack `7-bit expert | 3-bit count |
     /// 4 x 5-bit pair | 2-bit (DT16 pair width - 1)` and run the `DT=16, PT=2, TG=512` fused down.
-    static let w12Rows4FastEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W12_ROWS4_FAST"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let w12Rows4FastEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_W12_ROWS4_FAST", default: true)
     /// `DARKBLOOM_INKLING2_PACK_PLAN`: packs each `W<=3` expert plan item into one 32-bit word
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
     /// (default ON when `D7_6` ON, else OFF; `0-ULP`).
-    static let packPlanEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACK_PLAN"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) }
-            ?? Inkling2BytesProjection.d76Enabled
-    }()
+    static let packPlanEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PACK_PLAN", default: Inkling2BytesProjection.d76Enabled)
 
     static func canUsePackedPlan(
         dtype: DType, rows: Int, experts: Int, topK: Int,
@@ -4260,8 +4242,8 @@ extension Inkling2Kernels {
     /// Default on: packed single-block `MAXP == 3` table epilogues place the p-th dot on sublane p
     /// and read both activation factors in parallel, as the NVFP4 sc5 gate/up does. Same factors,
     /// same product, same BF16 store: same bits.
-    static let mxActSublaneEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE"] != "0"
+    static let mxActSublaneEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_W8_MX_ACT_SUBLANE", default: true)
     private static let mxSc3SublaneEpilogue = """
             if constexpr (PACK_PLAN && SINGLE && ACT_TABLE && SK == 8 && MAXP == 3) {
                 float mine = ink2e_chain_total<SK>(acc[0]);

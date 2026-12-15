@@ -191,11 +191,16 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
             fallbackCache = made
             return made
         }
-        let fb = materializedFallback()
+        let fallbackKV: () -> (keys: MLXArray, values: MLXArray) = {
+            let fb = materializedFallback()
+            return (fb.inputs.keys, fb.inputs.values)
+        }
         let output = paged.attendWithModelKernel(
-            keys: fb.inputs.keys, values: fb.inputs.values,
+            queries: l, batch: b, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            boundaryArrays: [prep.products, prep.convPrev],
             fusedWriteTokens: Inkling2PagedAttention.splitMaximumQueries,
-            bucketing: bucketing
+            bucketing: bucketing,
+            fallbackKV: fallbackKV
         ) { pages in
             precondition(pages.window == window, "Inkling2 slot \(slot): window mismatch")
             let plan = self.plan(
@@ -227,6 +232,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 prepacked = fused.oProjPrepacked
                 return (fused.output, fused.writeFence)
             }
+            let fb = materializedFallback()
             convResult = fb.convState
             let queries = fb.inputs.queries.transposed(0, 2, 1, 3)
             let keys = fb.inputs.keys.transposed(0, 2, 1, 3)
@@ -248,10 +254,6 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let finalConv = convResult ?? materializedFallback().convState
         return (finalOut, finalConv, gated && output != nil, prepacked && output != nil)
     }
-
-    /// `DARKBLOOM_INKLING2_ATTN_DEAD_TILE=0` computes every row of a row-limited window.
-    static let skipDeadTiles =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_DEAD_TILE"] != "0"
 
     /// Prefill chunks run on the neural accelerators when the GPU has them:
     /// every prompt chunk (`isPrefill`, any length), and, for callers that do

@@ -17,15 +17,18 @@ enum Inkling2DecodeSwitches {
     static func envFlag(
         _ name: String,
         default fallback: Bool = true,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Bool {
-        Inkling2PrefillSwitches.envFlag(name, default: fallback, environment: environment)
+        Inkling2Env.bool(name, default: fallback, environment: environment)
     }
 
-    /// Master kill switch (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0`) disabling all
+    /// Master opt-in switch (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1`) enabling all
     /// GPU-verified 0-ULP decode codecs (12-bit BF16 window, NVFP4 SC5/SC5_MODE6
     /// + weight tiles/bitrev, MXFP8 SC3 + plane) and their warmup caches.
-    static let losslessCodecEnabled: Bool = envFlag(losslessCodecKey)
+    ///
+    /// Default OFF until `d-inference` `SlotSizingSnapshot` budgets the ~16.4 GiB
+    /// resident codec sidecars alongside raw weights.
+    static let losslessCodecEnabled: Bool = envFlag(losslessCodecKey, default: false)
     @TaskLocal static var losslessCodecOverride: Bool? = nil
     static var losslessCodecActive: Bool { losslessCodecOverride ?? losslessCodecEnabled }
 
