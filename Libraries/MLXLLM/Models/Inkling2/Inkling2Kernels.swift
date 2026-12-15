@@ -4,6 +4,7 @@
 // rows run in the same step.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Row-exact kernels for steps that run under `Inkling2RowExact.active`.
 ///
@@ -99,9 +100,10 @@ public enum Inkling2Kernels {
         dtype == .bfloat16 || dtype == .float16 || dtype == .float32
     }
 
-    /// Helpers shared by every kernel: eight-element loads widened to FP32 and
-    /// exact FP8 / FP4 decoders.
+    /// Helpers shared by every kernel: eight-element loads widened to FP32,
+    /// exact FP8 / FP4 decoders and the threadgroup scratch clears.
     static let header = """
+        \(ThreadgroupScratch.metalSource)
         #include <metal_simdgroup_matrix>
 
         // Eight FP32 values.
