@@ -364,9 +364,11 @@ enum Qwen4ExpGatheredQSA {
         let groups = queryHeads / kvHeads
         let keyRows = keys.transposed(0, 2, 1, 3)
         let valueRows = values.transposed(0, 2, 1, 3)
-        let nativeEligible = Qwen4ExpNativeSparseGQA.canAttend(
-            queries: queries, keys: keys, values: values,
-            selectedWidth: min(maxBlocks, blockBudget))
+        let nativeEligible =
+            ratio == 4
+            && Qwen4ExpNativeSparseGQA.canAttend(
+                queries: queries, keys: keys, values: values,
+                selectedWidth: min(maxBlocks, blockBudget))
         let chunk = queryChunk(
             keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible,
             scoreTile: scoreTile,
@@ -406,7 +408,7 @@ enum Qwen4ExpGatheredQSA {
                         queryHeads: chunkIndexQueries.dim(2), headDim: indexerHeadDim),
                         let nativeScores = Qwen4ExpNativeIndexer.scores(
                             queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset,
-                            inexactPrefill: inexactPrefill)
+                            compressRatio: ratio, inexactPrefill: inexactPrefill)
                     {
                         return nativeScores
                     }
@@ -585,10 +587,10 @@ enum Qwen4ExpGatheredQSA {
     static func decodeSelectedBlocks(
         indexQueries: MLXArray, pooledIndexKeys: MLXArray, keyTokens: Int,
         indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int,
-        decodeSelector: Bool = false, selectorV2: Bool = false
+        ratio: Int = 4, decodeSelector: Bool = false, selectorV2: Bool = false
     ) -> MLXArray {
         var blockScores: MLXArray
-        if decodeSelector,
+        if ratio == 4, decodeSelector,
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
                 queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let narrowScores = Qwen4ExpDecodeSelector.scores(
@@ -599,7 +601,8 @@ enum Qwen4ExpGatheredQSA {
         } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
             queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let nativeScores = Qwen4ExpNativeIndexer.scores(
-                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1)
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1,
+                compressRatio: ratio)
         {
             blockScores = nativeScores
         } else {
@@ -639,7 +642,7 @@ enum Qwen4ExpGatheredQSA {
             int32Range(queryStart, keyTokens) + 1, ratio
         ).reshaped([1, queryTokens])
         var blockScores: MLXArray
-        if decodeSelector,
+        if ratio == 4, decodeSelector,
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
                 queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let narrowScores = Qwen4ExpDecodeSelector.scores(
@@ -650,7 +653,8 @@ enum Qwen4ExpGatheredQSA {
         } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
             queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let nativeScores = Qwen4ExpNativeIndexer.scores(
-                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart)
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart,
+                compressRatio: ratio)
         {
             blockScores = nativeScores
         } else {
@@ -746,11 +750,12 @@ enum Qwen4ExpGatheredQSA {
         let selectedBlocks = decodeSelectedBlocks(
             indexQueries: indexQueries, pooledIndexKeys: pooledIndexKeys, keyTokens: keyTokens,
             indexerHeadDim: indexerHeadDim, maxBlocks: maxBlocks, blockBudget: blockBudget,
-            decodeSelector: decodeSelector, selectorV2: decodeSelector)
+            ratio: ratio, decodeSelector: decodeSelector && ratio == 4,
+            selectorV2: decodeSelector && ratio == 4)
         // Fusion #3244 native sparse-GQA for L=1: same selector, full KV, no
         // host gather+SDPA. Geometry miss falls through to the gathered path
         // (tiny decode tests, kill-switch). Prefill already uses this kernel.
-        if !decodeGatherEnabled(),
+        if ratio == 4, !decodeGatherEnabled(),
             Qwen4ExpNativeSparseGQA.canAttend(
                 queries: queries, keys: keys, values: values, selectedWidth: blockBudget),
             let native = Qwen4ExpNativeSparseGQA.attend(
@@ -1078,7 +1083,7 @@ enum Qwen4ExpGatheredQSA {
         // MTP verify is S=2..15. Union+masked SDPA is lossless but walks a
         // rectangular gather; native sparse-GQA is the same kernel prefill
         // already uses for qL>1. Tiny-geometry tests fall through.
-        if selectedWidth == Qwen4ExpNativeSparseGQA.blockBudget,
+        if ratio == 4, selectedWidth == Qwen4ExpNativeSparseGQA.blockBudget,
             Qwen4ExpNativeSparseGQA.canAttend(
                 queries: queries, keys: keys, values: values, selectedWidth: selectedWidth),
             let native = Qwen4ExpNativeSparseGQA.attend(

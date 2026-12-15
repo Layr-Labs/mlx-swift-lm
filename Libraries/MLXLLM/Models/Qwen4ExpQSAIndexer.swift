@@ -114,8 +114,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         enabled(environment[compactTopKEnvFlag])
     }
 
-    static func matchesScoreGeometry(queryHeads: Int, headDim: Int) -> Bool {
-        queryHeads == indexerHeads && headDim == Self.headDim
+    static func matchesScoreGeometry(queryHeads: Int, headDim: Int, compressRatio: Int = 4) -> Bool
+    {
+        compressRatio == 4 && queryHeads == indexerHeads && headDim == Self.headDim
     }
 
     /// Fusion `qwen4_qsa_indexer_scores`: q `[1,M,4,128]` → transposed
@@ -123,12 +124,13 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask_ratio=4. Writes fp32 `[1,M,N]`.
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
-        inexactPrefill: Bool = false,
+        compressRatio: Int = 4, inexactPrefill: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
         guard maskQOffset >= 0, queries.ndim == 4, queries.dim(0) == 1,
-            queries.dim(2) == indexerHeads, queries.dim(3) == headDim,
+            matchesScoreGeometry(
+                queryHeads: queries.dim(2), headDim: queries.dim(3), compressRatio: compressRatio),
             pooledKeys.ndim == 3, pooledKeys.dim(0) == 1,
             pooledKeys.dim(2) == headDim
         else { return nil }
@@ -145,7 +147,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
         if inexactPrefill,
-            let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset)
+            let nax = Qwen4ExpQSAIndexerNax.scores(
+                queries: q, pooled: k, maskQOffset: offset, compressRatio: compressRatio,
+                environment: environment)
         {
             return nax
         }
