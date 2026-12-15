@@ -2,6 +2,7 @@
 // Reference: transformers PR 51050 `modeling_inkling2_loop.py` (Apache-2.0).
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// Chains of a layer application that are not matmuls, one kernel each: the
@@ -237,13 +238,18 @@ enum Inkling2StageFusion {
     static let messageGateKernel = MLXFast.metalKernel(
         name: "inkling2_stage_message_gate", inputNames: ["x", "w", "h", "m"],
         outputNames: ["y"],
-        source: #"""
+        source: messageGateSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
+
+    static var messageGateSource: String {
+        return #"""
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM];
-            threadgroup float wf[BK][BN];
-            threadgroup float wg[BK][BN];
+            alignas(16) threadgroup float xs[BK][BM];
+            alignas(16) threadgroup float wf[BK][BN];
+            alignas(16) threadgroup float wg[BK][BN];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0] / 2;
@@ -311,6 +317,7 @@ enum Inkling2StageFusion {
                     }
                 }
             }
-            """#,
-        ensureRowContiguous: true)
+            threadgroup_clear(tid, 256, xs, wf, wg);
+            """#
+    }
 }

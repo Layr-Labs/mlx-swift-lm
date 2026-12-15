@@ -870,11 +870,14 @@ def:
             record the drafter's prompt history (`checkpointsNonSpeculatingRows`), so they save the same
             checkpoints as a drafting row. The vision tower, processor and VLM wrapper are in the
             vision-language section.
+            The Inkling 2 kernels zero their threadgroup arrays and request-derived threadgroup scalars
+            before each threadgroup exits (`ThreadgroupScratch.metalSource`).
           globs:
             - "Libraries/MLXLLM/Models/Inkling2/**"
             - "Tests/MLXLMTests/Inkling2*.swift"
             - "Tests/MLXLMTests/Integration/Inkling2/**"
             - "changelog.d/inkling2-mini-*.md"
+            - "changelog.d/inkling2-threadgroup-scratch-clear.md"
             - "changelog.d/inkling2-mini-non-speculating-row-checkpoints.md"
             - "tools/inkling2_dspark_reference.py"
         - title: "Qwen 3.8 Next (native Qwen4 architecture)"

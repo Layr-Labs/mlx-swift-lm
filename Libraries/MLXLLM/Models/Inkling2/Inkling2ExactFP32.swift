@@ -3,6 +3,7 @@
 // not depend on how many rows run together or how a prompt is chunked.
 import Foundation
 import MLX
+import MLXLMCommon
 
 enum Inkling2ExactFP32 {
     /// `DARKBLOOM_INKLING2_PREFILL_FP32_KERNEL=0` keeps the per-row gemv in prefill.
@@ -24,12 +25,18 @@ enum Inkling2ExactFP32 {
         name: "inkling2_exact_fp32_matmul_t",
         inputNames: ["x", "w"],
         outputNames: ["y"],
-        source: """
+        source: kernelSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true
+    )
+
+    static var kernelSource: String {
+        return """
             constexpr int BM = 64;
             constexpr int BN = 64;
             constexpr int BK = 16;
-            threadgroup float xs[BK][BM];
-            threadgroup float ws[BK][BN];
+            alignas(16) threadgroup float xs[BK][BM];
+            alignas(16) threadgroup float ws[BK][BN];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -85,9 +92,9 @@ enum Inkling2ExactFP32 {
                     }
                 }
             }
-            """,
-        ensureRowContiguous: true
-    )
+            threadgroup_clear(tid, 256, xs, ws);
+            """
+    }
 
     /// `DARKBLOOM_INKLING2_PREFILL_FP32_TILES=0` keeps the 64 x 64 tile with
     /// 4 x 4 outputs a thread for every product.
@@ -174,12 +181,18 @@ enum Inkling2ExactFP32 {
         name: "inkling2_exact_fp32_matmul_tiled",
         inputNames: ["x", "w"],
         outputNames: ["y"],
-        source: """
+        source: tiledSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true
+    )
+
+    static var tiledSource: String {
+        return """
             constexpr int TX = BN / RN;
             constexpr int TY = BM / RM;
             constexpr int NT = TX * TY;
-            threadgroup float xs[BK][BM];
-            threadgroup float ws[BK][BN];
+            alignas(16) threadgroup float xs[BK][BM];
+            alignas(16) threadgroup float ws[BK][BN];
             const int M = x_shape[0];
             const int K = x_shape[1];
             const int N = w_shape[0];
@@ -237,9 +250,9 @@ enum Inkling2ExactFP32 {
                     }
                 }
             }
-            """,
-        ensureRowContiguous: true
-    )
+            threadgroup_clear(tid, NT, xs, ws);
+            """
+    }
 
     private struct LaunchKey: Hashable {
         let tile: Tile

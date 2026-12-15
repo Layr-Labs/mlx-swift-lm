@@ -1,6 +1,7 @@
 // Inkling 2 block-attention residual mix for prefill as one kernel per row.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// `inkling2AttentionResidual` for prefill: per token, RMS-normalize each of
 /// the S states, score them against every learned query, softmax over S and
@@ -46,100 +47,107 @@ enum Inkling2ResidualMix {
 
     private static func make(states: Int) -> MLXFast.MLXFastKernel {
         let names = (0 ..< states).map { "s\($0)" }
-        let load = names.enumerated().map { i, name in
-            "x[\(i)][j] = float(\(name)[base + h]);"
-        }.joined(separator: "\n                    ")
         return MLXFast.metalKernel(
             name: "inkling2_residual_mix_s\(states)",
             inputNames: names + ["queries"],
             outputNames: ["out"],
-            source: """
-                constexpr int S = \(states);
-                constexpr int T = \(threads);
-                constexpr int PER = (H + T - 1) / T;
-                constexpr int SIMDS = T / 32;
-                constexpr float EPS = 1e-6f;
-                const float SCALE = 1.0f / sqrt(float(H));
-                threadgroup float partial[NQ * S * SIMDS];
-                threadgroup float stat[S * SIMDS];
-                threadgroup float weights[NQ * S];
-                const uint row = threadgroup_position_in_grid.y;
-                const uint tid = thread_position_in_threadgroup.x;
-                const uint lane = thread_index_in_simdgroup;
-                const uint simd = simdgroup_index_in_threadgroup;
-                const size_t base = size_t(row) * H;
-                float x[S][PER];
+            source: source(states: states),
+            header: ThreadgroupScratch.metalSource,
+            ensureRowContiguous: true
+        )
+    }
+
+    static func source(states: Int) -> String {
+        let names = (0 ..< states).map { "s\($0)" }
+        let load = names.enumerated().map { i, name in
+            "x[\(i)][j] = float(\(name)[base + h]);"
+        }.joined(separator: "\n                    ")
+        return """
+            constexpr int S = \(states);
+            constexpr int T = \(threads);
+            constexpr int PER = (H + T - 1) / T;
+            constexpr int SIMDS = T / 32;
+            constexpr float EPS = 1e-6f;
+            const float SCALE = 1.0f / sqrt(float(H));
+            alignas(16) threadgroup float partial[NQ * S * SIMDS];
+            alignas(16) threadgroup float stat[S * SIMDS];
+            alignas(16) threadgroup float weights[NQ * S];
+            const uint row = threadgroup_position_in_grid.y;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint simd = simdgroup_index_in_threadgroup;
+            const size_t base = size_t(row) * H;
+            float x[S][PER];
+            for (int j = 0; j < PER; ++j) {
+                const int h = int(tid) + j * T;
+                if (h < H) {
+                \(load)
+                } else {
+                    for (int s = 0; s < S; ++s) { x[s][j] = 0.0f; }
+                }
+            }
+            // RMS statistics per state: lane sums, simd_sum, simdgroups in order.
+            for (int s = 0; s < S; ++s) {
+                float acc = 0.0f;
+                for (int j = 0; j < PER; ++j) { acc = fma(x[s][j], x[s][j], acc); }
+                acc = simd_sum(acc);
+                if (lane == 0) { stat[s * SIMDS + simd] = acc; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv[S];
+            for (int s = 0; s < S; ++s) {
+                float total = 0.0f;
+                for (int g = 0; g < SIMDS; ++g) { total += stat[s * SIMDS + g]; }
+                inv[s] = rsqrt(total / float(H) + EPS);
+                for (int j = 0; j < PER; ++j) { x[s][j] *= inv[s]; }
+            }
+            // Scores: every (query, state) dot product.
+            for (int q = 0; q < NQ; ++q) {
+                float qv[PER];
+                for (int j = 0; j < PER; ++j) {
+                    const int h = int(tid) + j * T;
+                    qv[j] = h < H ? queries[q * H + h] : 0.0f;
+                }
+                for (int s = 0; s < S; ++s) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < PER; ++j) { acc = fma(x[s][j], qv[j], acc); }
+                    acc = simd_sum(acc);
+                    if (lane == 0) { partial[(q * S + s) * SIMDS + simd] = acc; }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Softmax over the states, one query per thread.
+            for (int q = int(tid); q < NQ; q += T) {
+                float score[S];
+                float top = -INFINITY;
+                for (int s = 0; s < S; ++s) {
+                    float total = 0.0f;
+                    for (int g = 0; g < SIMDS; ++g) { total += partial[(q * S + s) * SIMDS + g]; }
+                    score[s] = total * SCALE;
+                    top = max(top, score[s]);
+                }
+                float sum = 0.0f;
+                for (int s = 0; s < S; ++s) {
+                    score[s] = exp(score[s] - top);
+                    sum += score[s];
+                }
+                for (int s = 0; s < S; ++s) { weights[q * S + s] = score[s] / sum; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Mix: states in order for every query.
+            const size_t outBase = size_t(row) * NQ * H;
+            for (int q = 0; q < NQ; ++q) {
                 for (int j = 0; j < PER; ++j) {
                     const int h = int(tid) + j * T;
                     if (h < H) {
-                    \(load)
-                    } else {
-                        for (int s = 0; s < S; ++s) { x[s][j] = 0.0f; }
-                    }
-                }
-                // RMS statistics per state: lane sums, simd_sum, simdgroups in order.
-                for (int s = 0; s < S; ++s) {
-                    float acc = 0.0f;
-                    for (int j = 0; j < PER; ++j) { acc = fma(x[s][j], x[s][j], acc); }
-                    acc = simd_sum(acc);
-                    if (lane == 0) { stat[s * SIMDS + simd] = acc; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                float inv[S];
-                for (int s = 0; s < S; ++s) {
-                    float total = 0.0f;
-                    for (int g = 0; g < SIMDS; ++g) { total += stat[s * SIMDS + g]; }
-                    inv[s] = rsqrt(total / float(H) + EPS);
-                    for (int j = 0; j < PER; ++j) { x[s][j] *= inv[s]; }
-                }
-                // Scores: every (query, state) dot product.
-                for (int q = 0; q < NQ; ++q) {
-                    float qv[PER];
-                    for (int j = 0; j < PER; ++j) {
-                        const int h = int(tid) + j * T;
-                        qv[j] = h < H ? queries[q * H + h] : 0.0f;
-                    }
-                    for (int s = 0; s < S; ++s) {
                         float acc = 0.0f;
-                        for (int j = 0; j < PER; ++j) { acc = fma(x[s][j], qv[j], acc); }
-                        acc = simd_sum(acc);
-                        if (lane == 0) { partial[(q * S + s) * SIMDS + simd] = acc; }
+                        for (int s = 0; s < S; ++s) { acc = fma(weights[q * S + s], x[s][j], acc); }
+                        out[outBase + size_t(q) * H + h] = acc;
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                // Softmax over the states, one query per thread.
-                for (int q = int(tid); q < NQ; q += T) {
-                    float score[S];
-                    float top = -INFINITY;
-                    for (int s = 0; s < S; ++s) {
-                        float total = 0.0f;
-                        for (int g = 0; g < SIMDS; ++g) { total += partial[(q * S + s) * SIMDS + g]; }
-                        score[s] = total * SCALE;
-                        top = max(top, score[s]);
-                    }
-                    float sum = 0.0f;
-                    for (int s = 0; s < S; ++s) {
-                        score[s] = exp(score[s] - top);
-                        sum += score[s];
-                    }
-                    for (int s = 0; s < S; ++s) { weights[q * S + s] = score[s] / sum; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                // Mix: states in order for every query.
-                const size_t outBase = size_t(row) * NQ * H;
-                for (int q = 0; q < NQ; ++q) {
-                    for (int j = 0; j < PER; ++j) {
-                        const int h = int(tid) + j * T;
-                        if (h < H) {
-                            float acc = 0.0f;
-                            for (int s = 0; s < S; ++s) { acc = fma(weights[q * S + s], x[s][j], acc); }
-                            out[outBase + size_t(q) * H + h] = acc;
-                        }
-                    }
-                }
-                """,
-            ensureRowContiguous: true
-        )
+            }
+            threadgroup_clear(tid, T, partial, stat, weights);
+            """
     }
 
     /// Whether the kernel covers this mix.
@@ -187,11 +195,17 @@ enum Inkling2GateInput {
         name: "inkling2_gate_input",
         inputNames: ["h", "m"],
         outputNames: ["out"],
-        source: """
+        source: source,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true
+    )
+
+    static var source: String {
+        return """
             constexpr int T = 256;
             constexpr int PER = (H + T - 1) / T;
             constexpr int SIMDS = T / 32;
-            threadgroup float stat[2 * SIMDS];
+            alignas(16) threadgroup float stat[2 * SIMDS];
             const uint row = threadgroup_position_in_grid.y;
             const uint tid = thread_position_in_threadgroup.x;
             const uint lane = thread_index_in_simdgroup;
@@ -231,9 +245,9 @@ enum Inkling2GateInput {
                     out[outBase + H + i] = static_cast<OutT>(xm[j] * im);
                 }
             }
-            """,
-        ensureRowContiguous: true
-    )
+            threadgroup_clear(tid, T, stat);
+            """
+    }
 
     static func supported(_ h: MLXArray, _ m: MLXArray, dtype: DType) -> Bool {
         enabled && h.shape == m.shape && [DType.bfloat16, .float16].contains(dtype)
