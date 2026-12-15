@@ -187,12 +187,12 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// columns where `k` is 512 (A3B's and Flash-Next's 2,048-token budget at
     /// ratio 4), nil otherwise, so a smaller budget takes the generic top-k
     /// instead of 512 columns.
-    static func topKIndices(_ scores: MLXArray, k: Int) -> MLXArray? {
-        k == topK ? topKIndices(scores) : nil
+    static func topKIndices(_ scores: MLXArray, k: Int, v2: Bool = false) -> MLXArray? {
+        k == topK ? topKIndices(scores, v2: v2) : nil
     }
 
     /// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
-    static func topKIndices(_ scores: MLXArray) -> MLXArray? {
+    static func topKIndices(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
         guard topKEnabled(), !isTopKDisabled else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
         else { return nil }
@@ -200,7 +200,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let cols = scores.dim(2)
         guard rows >= 1, cols >= topK else { return nil }
         let kernel =
-            compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
+            v2
+            ? (compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel)
+            : (compactTopKEnabled() ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel)
         let output = kernel(
             [scores],
             grid: (topKThreads * rows, 1, 1),
@@ -663,7 +665,7 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
 /// (`compactTopKEnabled`): the exact same threshold, `(key desc, index desc)`
 /// tie rule, selected set, and ascending uint32 output order.
 private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices_compact",
+    name: "darkbloom_qwen4_qsa_topk_indices_compact_v2",
     inputNames: ["scores"],
     outputNames: ["indices"],
     source: """
@@ -933,7 +935,7 @@ private let qwen4TopKCompactHeader = """
     """
 
 private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices",
+    name: "darkbloom_qwen4_qsa_topk_indices_v2",
     inputNames: ["scores"],
     outputNames: ["indices"],
     source: """

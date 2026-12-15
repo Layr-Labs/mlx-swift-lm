@@ -174,7 +174,7 @@ extension KernelTests {
                 ] {
                     let s = scores.asType(.float32)
                     eval(s)
-                    let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s))
+                    let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s, v2: true))
                     let canonical = try Qwen4ExpKernelSupport.withEnvironment([
                         Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
                     ]) { try #require(Qwen4ExpNativeIndexer.topKIndices(s)) }
@@ -223,7 +223,7 @@ extension KernelTests {
             }
             let s512 = MLXArray(exact512, [1, 1, 512])
             eval(s512)
-            let out512 = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s512))
+            let out512 = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s512, v2: true))
             eval(out512)
             #expect(out512.asArray(Int32.self) == (0 ..< Int32(512)).map { $0 })
 
@@ -240,11 +240,11 @@ extension KernelTests {
                 }
                 let s = MLXArray(row, [1, 1, blocks])
                 eval(s)
-                let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s))
-                let compact = try #require(Qwen4ExpNativeIndexer.topKIndices(s))
+                let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s, v2: true))
+                let compact = try #require(Qwen4ExpNativeIndexer.topKIndices(s, v2: true))
                 let canonical = try Qwen4ExpKernelSupport.withEnvironment([
                     Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
-                ]) { try #require(Qwen4ExpNativeIndexer.topKIndices(s)) }
+                ]) { try #require(Qwen4ExpNativeIndexer.topKIndices(s, v2: true)) }
                 eval(actual, compact, canonical)
                 let expected = canonical.asArray(UInt32.self).map(Int32.init)
                 #expect(actual.asArray(Int32.self) == expected, "blocks=\(blocks) decode")

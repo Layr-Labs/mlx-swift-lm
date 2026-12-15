@@ -1026,6 +1026,7 @@ final class Qwen4ExpAttention: Module {
     /// Sparse windows of at most eight query rows select their blocks with
     /// `Qwen4ExpDecodeSelector` (`qwen4_moe`).
     let decodeSelector: Bool
+    let selectorV2: Bool
     /// Sparse windows copy their selected K/V rows with one slot-computing
     /// gather (`Qwen4ExpCompactQSA.fusedGatherEnvFlag`, `qwen4_moe`).
     let fusedGather: Bool
@@ -1074,6 +1075,7 @@ final class Qwen4ExpAttention: Module {
         self.tileProjectionFold = Qwen4ExpTileQMV.qsaFoldApplies(modelType: args.modelType)
         self.batchedQSAEnabled = Qwen4ExpBatchedQSA.isEnabled() || exactMultirow
         self.decodeSelector = Qwen4ExpDecodeSelector.applies(modelType: args.modelType)
+        self.selectorV2 = Qwen4ExpDecodeSelector.usesV2(modelType: args.modelType)
         self.fusedGather = Qwen4ExpCompactQSA.fusedGatherApplies(modelType: args.modelType)
         self.decodeCore = Qwen4ExpDecodePV.applies(modelType: args.modelType)
         self.decodeQK = Qwen4ExpDecodePV.qkApplies(modelType: args.modelType)
@@ -1095,7 +1097,7 @@ final class Qwen4ExpAttention: Module {
             decodeSelector && batchedSparseRows
             && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
         self.wideSparseSelect =
-            batchedSparseSelect && Qwen4ExpWideSelect.applies(modelType: args.modelType)
+            selectorV2 && batchedSparseSelect && Qwen4ExpWideSelect.applies(modelType: args.modelType)
         self.denseDecodeRead = Qwen4ExpDenseDecodeRead.applies(modelType: args.modelType)
         self.denseRowsRead = Qwen4ExpDenseRowsRead.applies(modelType: args.modelType)
         self.asyncIndexerRelease = Qwen4ExpAsyncIndexerRelease.applies(modelType: args.modelType)
@@ -1668,7 +1670,7 @@ final class Qwen4ExpAttention: Module {
                 applyIndexRope: { states, positions in
                     self.applyIndexRope(states, positions: positions)
                 },
-                decodeSelector: decodeSelector, fusedGather: fusedGather,
+                decodeSelector: decodeSelector, selectorV2: selectorV2, fusedGather: fusedGather,
                 decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
                 decodeQK: Qwen4ExpDecodePV.coreApplies(decodeQK, batchedRow: batchedRow),
                 incrementalDecode: pooledIncrementalDecode, compactVerify: compactVerify)
@@ -1781,7 +1783,7 @@ final class Qwen4ExpAttention: Module {
                 indexKeyNorm: indexKeyNorm,
                 applyIndexRope: applyIndexRope,
                 pooledIndexKeys: pooled,
-                scoreTile: scoreTile, inexactPrefill: inexactPrefill)
+                scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2)
             Qwen4ExpQSALayerSync.afterAttend(output, keyTokens: views[0].keys.dim(2))
             if boundedPrefillGather, let gathersBefore,
                 (cache as? PagedLayerCache)?.prefillHistoryGathers != gathersBefore
@@ -1830,7 +1832,7 @@ final class Qwen4ExpAttention: Module {
                     indexerHeadDim: indexer.headDim,
                     compressRatio: indexer.compressRatio,
                     tokenBudget: indexer.tokenBudget,
-                    decodeSelector: decodeSelector)
+                    decodeSelector: selectorV2)
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
         }

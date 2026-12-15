@@ -29,6 +29,16 @@ import MLXLMCommon
 /// once) keeps the four-launch selector.
 enum Qwen4ExpDecodeSelector {
     static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR"
+    static let versionKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_V2"
+
+    static func usesV2(
+        modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        gpu == "Apple M5 Ultra" && Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+            && enabled(environment: environment)
+            && Qwen4ExpInexactOptIn.isEnabled(versionKey, environment: environment)
+    }
     /// Widest query window the score strip holds (one 8-row MMA fragment).
     static let maxQueries = 8
     static let topK = 512
@@ -69,6 +79,7 @@ enum Qwen4ExpDecodeSelector {
     /// where today's path would not take the JIT score kernel.
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
+        v2: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard Qwen4ExpNativeIndexer.scoresEnabled(environment: environment),
@@ -92,6 +103,13 @@ enum Qwen4ExpDecodeSelector {
         let q = queries.transposed(0, 2, 1, 3).asType(dtype)
         let k = pooledKeys.reshaped([1, 1, blocks, Qwen4ExpNativeIndexer.headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
+        if !v2 {
+            let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
+            return narrowScoreKernel(
+                [q, k, offset], template: [("T", dtype)],
+                grid: (tiles * scoreThreads, 1, 1), threadGroup: (scoreThreads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]], outputDTypes: [.float32])[0]
+        }
         let subtiles = (blocks + wideScoreSubtileBlocks - 1) / wideScoreSubtileBlocks
         let groupsOne = (subtiles + wideScoreSimdgroups - 1) / wideScoreSimdgroups
         let groups =
@@ -112,12 +130,17 @@ enum Qwen4ExpDecodeSelector {
     /// each row ascending. Single-TG 1,024-thread 3-pass 11-bit radix for
     /// `N <= 8,192`; 2-stage multi-TG parallel Top-K (`P = min(32, ceil(N/2048))`)
     /// for `N > 8,192`. Nil where today's path would not take the native top-k.
-    static func ascendingTopK(_ scores: MLXArray) -> MLXArray? {
+    static func ascendingTopK(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
         guard Qwen4ExpNativeIndexer.topKEnabled() else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32 else { return nil }
         let rows = scores.dim(1)
         let blocks = scores.dim(2)
         guard rows >= 1, blocks >= topK else { return nil }
+        if !v2 {
+            return ascendingTopKKernel(
+                [scores], grid: (topKThreads * rows, 1, 1), threadGroup: (topKThreads, 1, 1),
+                outputShapes: [[1, rows, topK]], outputDTypes: [.int32])[0]
+        }
         let partitions = topKPartitions(blocks: blocks)
         if partitions == 1 {
             return wideAscendingTopKKernel(
@@ -403,6 +426,16 @@ let qwen4AscendingTopKSource = """
             }
         }
     """
+
+private let narrowScoreKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_narrow",
+    inputNames: ["queries", "pooled", "mask_q_offset"], outputNames: ["scores"],
+    source: qwen4NarrowScoreSource, header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+
+private let ascendingTopKKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_topk_ascending",
+    inputNames: ["scores"], outputNames: ["indices"],
+    source: qwen4AscendingTopKSource, header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
 
 /// Wide 4-SIMD-group (128-thread, 8.3 KB TG mem) 8x8 MMA scorer for 1...8
 /// query rows: exact same MMA chain, head-order ReLU sum, mask and scale as

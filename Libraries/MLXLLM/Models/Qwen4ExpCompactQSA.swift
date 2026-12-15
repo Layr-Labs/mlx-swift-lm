@@ -109,6 +109,7 @@ enum Qwen4ExpCompactQSA {
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
         decodeSelector: Bool = false,
+        selectorV2: Bool = false,
         fusedGather: Bool = false,
         decodeCore: Bool = false,
         decodeQK: Bool = false,
@@ -161,13 +162,13 @@ enum Qwen4ExpCompactQSA {
             selected = Qwen4ExpGatheredQSA.decodeSelectedBlocks(
                 indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
-                decodeSelector: decodeSelector)
+                decodeSelector: decodeSelector, selectorV2: selectorV2)
         } else {
             selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
                 indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                 ratio: 4,
-                decodeSelector: decodeSelector)
+                decodeSelector: decodeSelector, selectorV2: selectorV2)
         }
         // Stage A: the same write and rows, gathered into the step's shared
         // batch; its attention runs with every deferred row's after the last.

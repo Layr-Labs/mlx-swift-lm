@@ -4,6 +4,24 @@ import XCTest
 @testable import MLXLMCommon
 
 final class Qwen4PerformanceDefaultsTests: XCTestCase {
+    func testSelectorV2RequiresUltraAndBothSwitches() {
+        typealias Selector = Qwen4ExpDecodeSelector
+        let ultra = "Apple M5 Ultra"
+        for model in ["qwen4_moe", "qwen4_moe_text"] {
+            XCTAssertTrue(Selector.usesV2(modelType: model, gpu: ultra, environment: [:]))
+            for key in [Selector.versionKey, Selector.environmentKey] {
+                XCTAssertFalse(
+                    Selector.usesV2(modelType: model, gpu: ultra, environment: [key: "0"]))
+            }
+            for gpu in ["Apple M5 Max", "Apple M4 Ultra", ""] {
+                XCTAssertFalse(
+                    Selector.usesV2(
+                        modelType: model, gpu: gpu, environment: [Selector.versionKey: "1"]))
+            }
+        }
+        XCTAssertFalse(Selector.usesV2(modelType: "qwen4_exp", gpu: ultra, environment: [:]))
+    }
+
     func testNaxAttentionRequiresFixedGeometry() {
         XCTAssertTrue(Qwen4ExpQSANax.supports(kvHeads: 2, compressRatio: 4))
         for heads in [0, 1, 4] {
@@ -31,9 +49,14 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
 
     func testInexactPrefillQualification() {
         for model in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe_x"] {
-            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M4", "Apple M3", ""] {
+            for gpu in [
+                "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M4",
+                "Apple M3", "",
+            ] {
                 let allowed = Qwen4ExpInexactOptIn.qualified(modelType: model, gpu: gpu)
-                XCTAssertEqual(allowed, ["qwen4_moe", "qwen4_moe_text"].contains(model) && gpu.hasPrefix("Apple M5"))
+                XCTAssertEqual(
+                    allowed,
+                    ["qwen4_moe", "qwen4_moe_text"].contains(model) && gpu.hasPrefix("Apple M5"))
             }
         }
         XCTAssertTrue(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))

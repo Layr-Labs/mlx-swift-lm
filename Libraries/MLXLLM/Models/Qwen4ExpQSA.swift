@@ -341,7 +341,7 @@ enum Qwen4ExpGatheredQSA {
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
         pooledIndexKeys: MLXArray?,
-        scoreTile: Bool = false, inexactPrefill: Bool = false
+        scoreTile: Bool = false, inexactPrefill: Bool = false, selectorV2: Bool = false
     ) -> MLXArray {
         precondition(queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(2) > 1)
         precondition(queries.dim(1) == queryHeads && queries.dim(3) == headDim)
@@ -421,13 +421,27 @@ enum Qwen4ExpGatheredQSA {
                 }
                 let selectedWidth = min(maxBlocks, blockBudget)
                 let selectedBlockRows = Qwen4ExpDecodeProfile.substage("qsa.topk") {
+                    if !selectorV2 {
+                        var selected = broadcast(
+                            int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
+                            to: [batch, chunkTokens, selectedWidth])
+                        if maxBlocks > blockBudget {
+                            let kth = maxBlocks - blockBudget
+                            let ranked = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget)
+                                ?? argPartition(blockScores, kth: kth, axis: -1)[0..., 0..., kth...]
+                            selected = MLX.where(
+                                (completeCounts .<= Int32(blockBudget)).reshaped([batch, chunkTokens, 1]),
+                                selected, ranked.asType(.int32))
+                        }
+                        return sorted(selected, axis: -1).asType(.int32)
+                    }
                     if maxBlocks <= blockBudget {
                         return broadcast(
                             int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
                             to: [batch, chunkTokens, selectedWidth])
                     }
                     if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(
-                        blockScores, k: blockBudget)
+                        blockScores, k: blockBudget, v2: true)
                     {
                         // Native Top-K guarantees strictly ascending uint32 block IDs
                         // directly, eliminating the redundant MLX.sorted launch.
@@ -565,14 +579,15 @@ enum Qwen4ExpGatheredQSA {
     static func decodeSelectedBlocks(
         indexQueries: MLXArray, pooledIndexKeys: MLXArray, keyTokens: Int,
         indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int,
-        decodeSelector: Bool = false
+        decodeSelector: Bool = false, selectorV2: Bool = false
     ) -> MLXArray {
         var blockScores: MLXArray
         if decodeSelector,
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
                 queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let narrowScores = Qwen4ExpDecodeSelector.scores(
-                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1)
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1,
+                v2: selectorV2)
         {
             blockScores = narrowScores
         } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
@@ -586,14 +601,13 @@ enum Qwen4ExpGatheredQSA {
                 queries: indexQueries, pooledKeys: pooledIndexKeys, headDim: indexerHeadDim)
         }
         if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
-            let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
+            let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores, v2: selectorV2)
         {
             return ascending
         }
 
-        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget) {
-            // Native Top-K returns strictly ascending uint32 block IDs directly.
-            return nativeTopK.asType(.int32)
+        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget, v2: selectorV2) {
+            return (selectorV2 ? nativeTopK : sorted(nativeTopK, axis: -1)).asType(.int32)
         }
         let kth = maxBlocks - blockBudget
         let selectedBlocks = argPartition(blockScores, kth: kth, axis: -1)[0..., 0..., kth...]
@@ -609,7 +623,7 @@ enum Qwen4ExpGatheredQSA {
     static func verifySelectedBlocks(
         indexQueries: MLXArray, pooledIndexKeys: MLXArray, keyTokens: Int,
         indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int, ratio: Int,
-        decodeSelector: Bool = false
+        decodeSelector: Bool = false, selectorV2: Bool = false
     ) -> MLXArray {
         let queryTokens = indexQueries.dim(1)
         let queryStart = keyTokens - queryTokens
@@ -621,7 +635,8 @@ enum Qwen4ExpGatheredQSA {
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
                 queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let narrowScores = Qwen4ExpDecodeSelector.scores(
-                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart)
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart,
+                v2: selectorV2)
         {
             blockScores = narrowScores
         } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
@@ -648,17 +663,18 @@ enum Qwen4ExpGatheredQSA {
             // Rows still inside the budget keep `0 ..< budget` (ascending),
             // the others their ascending top-k: already sorted, already int32.
             if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
-                let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
+                let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores, v2: selectorV2)
             {
                 return MLX.where(
                     (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows, ascending)
             }
-            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget) {
-                return MLX.where(
+            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget, v2: selectorV2) {
+                let selected = MLX.where(
                     (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows,
                     nativeTopK.asType(.int32))
+                return selectorV2 ? selected : sorted(selected, axis: -1).asType(.int32)
             }
             let kth = maxBlocks - blockBudget
             let ranked = argPartition(blockScores, kth: kth, axis: -1)[
@@ -668,9 +684,8 @@ enum Qwen4ExpGatheredQSA {
                 (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                 selectedBlockRows.asType(ranked.dtype),
                 ranked)
-            selectedBlockRows = sorted(selectedBlockRows, axis: -1).asType(.int32)
         }
-        return selectedBlockRows
+        return sorted(selectedBlockRows, axis: -1).asType(.int32)
     }
 
     /// Fusion `contiguous_causal_gathered_qsa_decode`: singleton exact QSA
@@ -692,8 +707,7 @@ enum Qwen4ExpGatheredQSA {
         indexerHeadDim: Int,
         compressRatio: Int,
         tokenBudget: Int,
-        decodeSelector: Bool = Qwen4ExpDecodeSelector.enabled(
-            environment: Qwen4ExpEnvironment.snapshot)
+        decodeSelector: Bool = false
     ) -> MLXArray {
         precondition(
             queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(1) == queryHeads
@@ -722,7 +736,7 @@ enum Qwen4ExpGatheredQSA {
         let selectedBlocks = decodeSelectedBlocks(
             indexQueries: indexQueries, pooledIndexKeys: pooledIndexKeys, keyTokens: keyTokens,
             indexerHeadDim: indexerHeadDim, maxBlocks: maxBlocks, blockBudget: blockBudget,
-            decodeSelector: decodeSelector)
+            decodeSelector: decodeSelector, selectorV2: decodeSelector)
         // Fusion #3244 native sparse-GQA for L=1: same selector, full KV, no
         // host gather+SDPA. Geometry miss falls through to the gathered path
         // (tiny decode tests, kill-switch). Prefill already uses this kernel.

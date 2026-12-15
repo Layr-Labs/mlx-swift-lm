@@ -324,8 +324,9 @@ enum Qwen4ExpBatchedSparseSelect {
         for row in blocks.indices {
             guard
                 let scores = Qwen4ExpDecodeSelector.scores(
-                    queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row]),
-                let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores)
+                    queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row],
+                    v2: false),
+                let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores, v2: false)
             else { return false }
             references.append((scores, selected))
         }

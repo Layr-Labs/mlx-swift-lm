@@ -23,10 +23,10 @@ final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
     private func compactAndCanonical(_ scores: MLXArray) throws -> ([UInt32], [UInt32]) {
         let scores = scores.asType(.float32)
         eval(scores)
-        let compact = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores))
+        let compact = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores, v2: true))
         let canonical = try Qwen4ExpKernelSupport.withEnvironment([
             Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
-        ]) { try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores)) }
+        ]) { try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores, v2: true)) }
         eval(compact, canonical)
         return (compact.asArray(UInt32.self), canonical.asArray(UInt32.self))
     }

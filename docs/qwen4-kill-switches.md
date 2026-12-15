@@ -337,7 +337,8 @@ launches back. **Accepts** codes as above.
 
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
-| `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR` | on (A3B) | `off` | Sparse-QSA block selection past the 2,048-key budget (decode, MTP verify windows of up to 6 rows, batched rows) in four launches: the JIT index-score kernel, the radix top-k, an MLX sort and an int32 cast. The default is `Qwen4ExpDecodeSelector`'s narrow scorer and ascending top-k |
+| `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR` | on (A3B) | `off` | Off disables selector prechecks, batched selection and V2. Use native index scores, parent radix top-k, sort and cast. |
+| `DARKBLOOM_QWEN4_QSA_SELECTOR_V2` | on only for A3B on M5 Ultra with decode selector enabled | `off` | Off restores parent compact narrow scoring and 256-thread ascending top-k, gathered native selection, and legacy native top-k plus sort for prefill and fallback. On enables wide singleton scoring, parallel radix selection, ascending native IDs and gathered decode selection. |
 | `DARKBLOOM_QWEN4_QSA_FUSED_GATHER` | on (A3B) | `off` | The compact selected-KV rows from `Qwen4ExpCompactQSA.tokenIndices` (MLX ops) and a zero-filled `PagedSelectedGather`. The default is `PagedSelectedBlockGather`, which computes each slot's token in the gather kernel |
 | `DARKBLOOM_QWEN4_QSA_DECODE_CORE` | on (A3B) | `off` | The uint32 cast of the selected block ids and the original ordered-PV values kernel of the compact sparse-QSA core. The default is `Qwen4ExpDecodePV`'s pipelined values kernel with int32 ids |
 | `DARKBLOOM_QWEN4_QSA_DECODE_QK` | on (A3B) | `off` | The original QK score kernel of the compact sparse-QSA core. The default is `Qwen4ExpDecodePV.scoresSource`, the pipelined one |

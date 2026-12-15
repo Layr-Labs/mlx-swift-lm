@@ -11,7 +11,9 @@
   slot metadata and vectorizes copies. Segment refcounts cost expected O(1)
   per changed page. Rewinds reuse the uploaded prefix; extension and COW
   still upload the full page table.
-- **Wide decode scorer & multi-TG 11-bit coalesced radix Top-K**: Folded the
+- **Wide decode scorer & multi-TG 11-bit coalesced radix Top-K**: A3B on M5
+  Ultra only; `DARKBLOOM_QWEN4_QSA_SELECTOR_V2=0` restores the parent selector.
+  Folded the
   4-SIMD-group (8.3 KB TG memory) scorer and 1,024-thread stride-1 coalesced
   3-pass 11-bit radix + 2-stage multi-TG parallel Top-K (`N > 8,192`, scaling
   past 524K context with exact `(key desc, index desc)` tie-breaking) into
