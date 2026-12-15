@@ -423,8 +423,13 @@ def:
         and hold partial ones by Unicode scalar, so a prepend or combining mark next to one no longer
         hides it (`DARKBLOOM_TOOL_PARSER_FIXES`; `ReasoningEventEmitterUnicodeEdgeTests`,
         `StopStringFilterUnicodeEdgeTests`).
+        The custom Metal kernels of TurboQuant, ParoQuant, the weight-only NVFP4 row-exact matrix, the
+        MiMo V2.6 decode path and DeepSeek V4 zero their threadgroup arrays after their last use, before
+        the threadgroup exits, with the shared `threadgroup_clear` helper (`ModelKernelScratchClearTests`).
       globs:
         - "Libraries/MLXLMCommon/*.swift"
+        - "Libraries/MLXLMCommon/ParoQuant/PairwiseRotation.swift"
+        - "changelog.d/model-threadgroup-scratch-clear.md"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
