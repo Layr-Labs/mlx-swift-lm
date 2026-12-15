@@ -87,12 +87,13 @@ public enum ResidualRMSNorm {
     /// read at once. Only where the GPU waits changes, never a value.
     private static let kernel = MLXFast.metalKernel(
         name: "residual_rms_norm", inputNames: ["x", "res", "w", "eps"],
-        outputNames: ["h", "n"], source: source, fencedInputs: ["res"])
+        outputNames: ["h", "n"], source: source, header: ThreadgroupScratch.metalSource,
+        fencedInputs: ["res"])
 
     // The bodies of MLX's binary Add, astype copy and rms_single_row /
     // rms_looped (mlx/backend/metal/kernels/rms_norm.metal, N_READS = 4),
     // with the sum stored once and the norm reading it as MLX's reads x.
-    private static let source = """
+    static let source = """
         constexpr int N_READS = 4;
         constexpr int SIMD_SIZE = 32;
         const uint gid = threadgroup_position_in_grid.x;
@@ -101,8 +102,8 @@ public enum ResidualRMSNorm {
         const uint simd_lane_id = thread_index_in_simdgroup;
         const uint simd_group_id = simdgroup_index_in_threadgroup;
         const uint axis_size = D;
-        threadgroup float local_inv_mean[1];
-        threadgroup float local_sums[SIMD_SIZE];
+        alignas(16) threadgroup float local_inv_mean[1];
+        alignas(16) threadgroup float local_sums[SIMD_SIZE];
         // Every thread reaches this before reading `res` (it holds a threadgroup barrier).
         MLX_FENCED_INPUT_WAIT(res);
 
@@ -215,5 +216,6 @@ public enum ResidualRMSNorm {
             }
           }
         }
+        threadgroup_clear(lid, lsize, local_inv_mean, local_sums);
         """
 }

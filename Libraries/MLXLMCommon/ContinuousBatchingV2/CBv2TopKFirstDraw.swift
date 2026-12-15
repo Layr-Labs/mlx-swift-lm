@@ -381,12 +381,12 @@ public enum CBv2TopKFirstDraw {
         constexpr uint EMPTY = 0xFFFFFFFFu;
         // The kept candidates' tokens (EMPTY where not kept) in the first W
         // words, or the scan's token bitmap over all WORDS words.
-        threadgroup atomic_uint scratch[WORDS];
-        threadgroup atomic_uint crowded;
-        threadgroup float local_max[32];
-        threadgroup float local_normalizer[32];
-        threadgroup uint local_idx[32];
-        threadgroup uint local_count[32];
+        alignas(16) threadgroup atomic_uint scratch[WORDS];
+        alignas(16) threadgroup atomic_uint crowded[1];
+        alignas(16) threadgroup float local_max[32];
+        alignas(16) threadgroup float local_normalizer[32];
+        alignas(16) threadgroup uint local_idx[32];
+        alignas(16) threadgroup uint local_count[32];
         const uint tid = thread_position_in_threadgroup.x;
         const uint simd_lane_id = thread_index_in_simdgroup;
         const uint simd_group_id = simdgroup_index_in_threadgroup;
@@ -425,12 +425,15 @@ public enum CBv2TopKFirstDraw {
             t[cbase + j] = -0.5f;
             p[cbase + j] = 0.0f;
           }
+          // The whole threadgroup takes this branch: modes[row] is per row.
+          threadgroup_clear(
+              tid, L, scratch, crowded, local_max, local_normalizer, local_idx, local_count);
           return;
         }
         // 1. The kept candidates, and each thread's own kept tokens: MLX's
         //    softmax_looped reads token v in thread (v mod L * N) / N.
         if (tid == 0) {
-          atomic_store_explicit(&crowded, 0u, memory_order_relaxed);
+          atomic_store_explicit(&crowded[0], 0u, memory_order_relaxed);
         }
         uint kept_here = 0;
         for (uint j = tid; j < W; j += L) {
@@ -456,10 +459,10 @@ public enum CBv2TopKFirstDraw {
           }
         }
         if (count > OWNED) {
-          atomic_store_explicit(&crowded, 1u, memory_order_relaxed);
+          atomic_store_explicit(&crowded[0], 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const bool scan = atomic_load_explicit(&crowded, memory_order_relaxed) != 0u;
+        const bool scan = atomic_load_explicit(&crowded[0], memory_order_relaxed) != 0u;
         // 2. softmax_looped over the masked row, statement for statement; a
         //    block with no kept token is skipped (no bit changes).
         float prevmax;
@@ -569,6 +572,8 @@ public enum CBv2TopKFirstDraw {
           // token 0.
           special[row] = (total == 0u || !metal::isfinite(normalizer)) ? 0 : (scan ? -2 : -1);
         }
+        threadgroup_clear(
+            tid, L, scratch, crowded, local_max, local_normalizer, local_idx, local_count);
         """
 
     static let pickSource = """
@@ -598,7 +603,8 @@ public enum CBv2TopKFirstDraw {
         name: "cbv2_topk_first_draw_kept",
         inputNames: ["x", "sidx", "keep", "keys", "modes"],
         outputNames: ["idx", "t", "p", "special"],
-        source: keptSource, header: header, ensureRowContiguous: true)
+        source: keptSource, header: ThreadgroupScratch.metalSource + header,
+        ensureRowContiguous: true)
 
     private static let pickKernel = MLXFast.metalKernel(
         name: "cbv2_topk_first_draw_pick",

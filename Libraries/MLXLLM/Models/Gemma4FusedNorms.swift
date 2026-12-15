@@ -374,67 +374,70 @@ enum Gemma4FusedNorms {
         return (outputs[0], outputs[1], outputs[2])
     }
 
+    static let attentionPrologueSource = """
+        constexpr int N_READS = 4;
+        constexpr int SIMD_SIZE = 32;
+        const uint slot = threadgroup_position_in_grid.x;
+        const uint r = threadgroup_position_in_grid.y;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint simd_lane_id = thread_index_in_simdgroup;
+        const uint simd_group_id = simdgroup_index_in_threadgroup;
+        const uint axis_size = D;
+        alignas(16) threadgroup float local_inv_mean[1];
+        alignas(16) threadgroup float local_sums[SIMD_SIZE];
+        alignas(16) threadgroup T normed[D];
+        const uint b = r / TOKENS;
+        const uint t = r % TOKENS;
+        const bool is_q = slot < NQ;
+        const bool is_k = !is_q && slot < NQ + NK;
+        const uint head = is_q ? slot : (is_k ? slot - NQ : slot - NQ - NK);
+        const uint heads = is_q ? NQ : NK;
+        const device T* src = is_q ? q : (is_k ? k : v);
+        const size_t row = (size_t(r) * heads + head) * axis_size;
+        const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
+        const uint base = lid * N_READS;
+        const bool full = base + N_READS <= axis_size;
+        float acc = 0;
+        float xv[N_READS];
+        for (int i = 0; i < N_READS; i++) {
+          xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
+        }
+
+        """ + squares("xv") + reduce("inv") + """
+              if (is_q || is_k) {
+                const device T* w = is_q ? wq : wk;
+                for (int i = 0; i < N_READS; i++) {
+                  if (full || base + i < axis_size) {
+                    normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+                  }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                device T* dst = is_q ? qo : ko;
+                const float position = static_cast<float>(t + uint(offsets[b]));
+                for (uint i = lid; i < HALF; i += TPG) {
+                  const float x1 = static_cast<float>(normed[i]);
+                  const float x2 = static_cast<float>(normed[i + HALF]);
+                  \(RoPEForm.rotationSource)
+                  dst[out_row + i] = static_cast<T>(rx1);
+                  dst[out_row + i + HALF] = static_cast<T>(rx2);
+                }
+              } else {
+                for (int i = 0; i < N_READS; i++) {
+                  if (full || base + i < axis_size) {
+                    vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
+                  }
+                }
+              }
+              threadgroup_clear(lid, TPG, local_inv_mean, local_sums, normed);
+            """
+
     private static let attentionPrologueKernel = MLXFast.metalKernel(
         name: "gemma4_attention_prologue",
         inputNames: [
             "q", "k", "v", "wq", "wk", "offsets", "rope_base", "rope_freqs", "eps",
         ],
         outputNames: ["qo", "ko", "vo"],
-        source: """
-            constexpr int N_READS = 4;
-            constexpr int SIMD_SIZE = 32;
-            const uint slot = threadgroup_position_in_grid.x;
-            const uint r = threadgroup_position_in_grid.y;
-            const uint lid = thread_position_in_threadgroup.x;
-            const uint simd_lane_id = thread_index_in_simdgroup;
-            const uint simd_group_id = simdgroup_index_in_threadgroup;
-            const uint axis_size = D;
-            threadgroup float local_inv_mean[1];
-            threadgroup float local_sums[SIMD_SIZE];
-            threadgroup T normed[D];
-            const uint b = r / TOKENS;
-            const uint t = r % TOKENS;
-            const bool is_q = slot < NQ;
-            const bool is_k = !is_q && slot < NQ + NK;
-            const uint head = is_q ? slot : (is_k ? slot - NQ : slot - NQ - NK);
-            const uint heads = is_q ? NQ : NK;
-            const device T* src = is_q ? q : (is_k ? k : v);
-            const size_t row = (size_t(r) * heads + head) * axis_size;
-            const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
-            const uint base = lid * N_READS;
-            const bool full = base + N_READS <= axis_size;
-            float acc = 0;
-            float xv[N_READS];
-            for (int i = 0; i < N_READS; i++) {
-              xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
-            }
-
-            """ + squares("xv") + reduce("inv") + """
-                  if (is_q || is_k) {
-                    const device T* w = is_q ? wq : wk;
-                    for (int i = 0; i < N_READS; i++) {
-                      if (full || base + i < axis_size) {
-                        normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
-                      }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    device T* dst = is_q ? qo : ko;
-                    const float position = static_cast<float>(t + uint(offsets[b]));
-                    for (uint i = lid; i < HALF; i += TPG) {
-                      const float x1 = static_cast<float>(normed[i]);
-                      const float x2 = static_cast<float>(normed[i + HALF]);
-                      \(RoPEForm.rotationSource)
-                      dst[out_row + i] = static_cast<T>(rx1);
-                      dst[out_row + i + HALF] = static_cast<T>(rx2);
-                    }
-                  } else {
-                    for (int i = 0; i < N_READS; i++) {
-                      if (full || base + i < axis_size) {
-                        vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
-                      }
-                    }
-                  }
-                """)
+        source: attentionPrologueSource, header: ThreadgroupScratch.metalSource)
 
     // MARK: - Expert routing
 
@@ -490,50 +493,53 @@ enum Gemma4FusedNorms {
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
     }
 
+    static let routeSource = """
+        const uint r = threadgroup_position_in_grid.x;
+        const uint j = thread_position_in_threadgroup.x;
+        const uint simd_lane_id = thread_index_in_simdgroup;
+        const uint simd_group_id = simdgroup_index_in_threadgroup;
+        alignas(16) threadgroup float vals[E];
+        alignas(16) threadgroup uint top_index[AXIS];
+        alignas(16) threadgroup float top_value[AXIS];
+        alignas(16) threadgroup float local_max[32];
+        alignas(16) threadgroup float local_normalizer[32];
+        const size_t row = size_t(r) * E;
+        for (uint e = j; e < E; e += TPG) { vals[e] = static_cast<float>(scores[row + e]); }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A stable ascending sort's position: the values before this one
+        // (MLX's LessThan: NaN last), then equal values with lower indices.
+        for (uint e = j; e < E; e += TPG) {
+          const float v = vals[e];
+          const bool vn = metal::isnan(v);
+          uint rank = 0;
+          for (uint i = 0; i < E; i++) {
+            const float u = vals[i];
+            const bool un = metal::isnan(u);
+            const bool before = (un | vn) ? (!un & vn) : (u < v);
+            const bool after = (un | vn) ? (!vn & un) : (v < u);
+            rank += (before || (!after && i < e)) ? 1u : 0u;
+          }
+          if (rank >= E - AXIS) {
+            top_index[rank - (E - AXIS)] = e;
+            top_value[rank - (E - AXIS)] = v;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #define softmax_load(p) top_value[(p)]
+        #define softmax_store(p, value) \
+          weights[size_t(r) * AXIS + (p)] = static_cast<T>(value) * scale[top_index[(p)]]
+        \(SoftmaxForm.rowSource)
+        #undef softmax_load
+        #undef softmax_store
+        for (uint p = j; p < AXIS; p += TPG) { indices[size_t(r) * AXIS + p] = top_index[p]; }
+        threadgroup_clear(j, TPG, vals, top_index, top_value, local_max, local_normalizer);
+        """
+
     private static let routeKernel = MLXFast.metalKernel(
         name: "gemma4_route",
         inputNames: ["scores", "scale"],
         outputNames: ["indices", "weights"],
-        source: """
-            const uint r = threadgroup_position_in_grid.x;
-            const uint j = thread_position_in_threadgroup.x;
-            const uint simd_lane_id = thread_index_in_simdgroup;
-            const uint simd_group_id = simdgroup_index_in_threadgroup;
-            threadgroup float vals[E];
-            threadgroup uint top_index[AXIS];
-            threadgroup float top_value[AXIS];
-            threadgroup float local_max[32];
-            threadgroup float local_normalizer[32];
-            const size_t row = size_t(r) * E;
-            for (uint e = j; e < E; e += TPG) { vals[e] = static_cast<float>(scores[row + e]); }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // A stable ascending sort's position: the values before this one
-            // (MLX's LessThan: NaN last), then equal values with lower indices.
-            for (uint e = j; e < E; e += TPG) {
-              const float v = vals[e];
-              const bool vn = metal::isnan(v);
-              uint rank = 0;
-              for (uint i = 0; i < E; i++) {
-                const float u = vals[i];
-                const bool un = metal::isnan(u);
-                const bool before = (un | vn) ? (!un & vn) : (u < v);
-                const bool after = (un | vn) ? (!vn & un) : (v < u);
-                rank += (before || (!after && i < e)) ? 1u : 0u;
-              }
-              if (rank >= E - AXIS) {
-                top_index[rank - (E - AXIS)] = e;
-                top_value[rank - (E - AXIS)] = v;
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            #define softmax_load(p) top_value[(p)]
-            #define softmax_store(p, value) \
-              weights[size_t(r) * AXIS + (p)] = static_cast<T>(value) * scale[top_index[(p)]]
-            \(SoftmaxForm.rowSource)
-            #undef softmax_load
-            #undef softmax_store
-            for (uint p = j; p < AXIS; p += TPG) { indices[size_t(r) * AXIS + p] = top_index[p]; }
-            """)
+        source: routeSource, header: ThreadgroupScratch.metalSource)
 
     // MARK: - Kernels
 
@@ -546,12 +552,18 @@ enum Gemma4FusedNorms {
         const uint simd_lane_id = thread_index_in_simdgroup;
         const uint simd_group_id = simdgroup_index_in_threadgroup;
         const uint axis_size = D;
-        threadgroup float local_inv_mean[1];
-        threadgroup float local_sums[SIMD_SIZE];
+        alignas(16) threadgroup float local_inv_mean[1];
+        alignas(16) threadgroup float local_sums[SIMD_SIZE];
         const size_t row = gid * size_t(axis_size);
         const uint base = lid * N_READS;
         const bool full = base + N_READS <= axis_size;
         float acc = 0;
+
+        """
+
+    // Zeroes the prologue's threadgroup arrays after their last use.
+    private static let epilogue = """
+          threadgroup_clear(lid, threads_per_threadgroup.x, local_inv_mean, local_sums);
 
         """
 
@@ -596,7 +608,7 @@ enum Gemma4FusedNorms {
         """
     }
 
-    private static func attentionTailSource(norms: Int) -> String {
+    static func attentionTailSource(norms: Int) -> String {
         let names = norms == 3 ? ["n1", "n2", "n3"] : ["n1"]
         let weights = norms == 3 ? ["w1", "w2", "w3"] : ["w1"]
         let writes = zip(names, weights).map { n, w in
@@ -622,7 +634,7 @@ enum Gemma4FusedNorms {
                     }
                   }
 
-                """
+                """ + epilogue
     }
 
     // The experts' weighted sum as `weightedExpertSum` writes it.
@@ -644,7 +656,7 @@ enum Gemma4FusedNorms {
 
         """
 
-    private static func feedforwardTailSource(experts: Bool, next: Bool, rows: Bool = false)
+    static func feedforwardTailSource(experts: Bool, next: Bool, rows: Bool = false)
         -> String
     {
         var s = prologue + load("dense", into: "dv")
@@ -704,17 +716,19 @@ enum Gemma4FusedNorms {
 
                     """
         }
-        return s
+        return s + epilogue
     }
 
     private static let attentionTailThree = MLXFast.metalKernel(
         name: "gemma4_attention_tail_moe",
         inputNames: ["attn", "res", "wpa", "w1", "w2", "w3", "eps"],
-        outputNames: ["h", "n1", "n2", "n3"], source: attentionTailSource(norms: 3))
+        outputNames: ["h", "n1", "n2", "n3"], source: attentionTailSource(norms: 3),
+        header: ThreadgroupScratch.metalSource)
     private static let attentionTailOne = MLXFast.metalKernel(
         name: "gemma4_attention_tail_dense",
         inputNames: ["attn", "res", "wpa", "w1", "eps"],
-        outputNames: ["h", "n1"], source: attentionTailSource(norms: 1))
+        outputNames: ["h", "n1"], source: attentionTailSource(norms: 1),
+        header: ThreadgroupScratch.metalSource)
 
     private static func feedforwardTailKernel(experts: Bool, next: Bool, rows: Bool = false)
         -> MLXFast.MLXFastKernel
@@ -728,7 +742,8 @@ enum Gemma4FusedNorms {
             name:
                 "gemma4_feedforward_tail_\(experts ? (rows ? "moe_rows" : "moe") : "dense")\(next ? "_next" : "")",
             inputNames: inputs, outputNames: next ? ["out", "nn"] : ["out"],
-            source: feedforwardTailSource(experts: experts, next: next, rows: rows))
+            source: feedforwardTailSource(experts: experts, next: next, rows: rows),
+            header: ThreadgroupScratch.metalSource)
     }
     private static let feedforwardTailExpertRowsNext = feedforwardTailKernel(
         experts: true, next: true, rows: true)
