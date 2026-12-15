@@ -150,7 +150,7 @@ enum MiMoV26DecodeRowsMetalSources {
           typedef float U;
 
           thread U o[elem_per_thread] = {0};
-          threadgroup U outputs[BN * BD];
+          alignas(16) threadgroup U outputs[BN * BD];
 
           const int head_idx = threadgroup_position_in_grid.x;
           const int q_seq_idx = threadgroup_position_in_grid.y;
@@ -203,6 +203,7 @@ enum MiMoV26DecodeRowsMetalSources {
               op[i] = static_cast<T>(o[i]);
             }
           }
+          threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, outputs);
 
         """#
 }

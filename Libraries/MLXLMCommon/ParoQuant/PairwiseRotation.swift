@@ -36,7 +36,7 @@ import MLXNN
 ///   rounding to the element type on write-back.
 /// - Requires groupSize == 128 (64 pair slots per group = 2 per lane) and
 ///   krot >= 1; both are enforced by `dispatchPairwiseRotation`.
-private func simdgroupMetalSource(
+func simdgroupMetalSource(
     rowsPerTile: Int, krot: Int, elementType t: String, elementType4 t4: String
 ) -> String {
     """
@@ -68,7 +68,7 @@ private func simdgroupMetalSource(
         }
     }
 
-    threadgroup float tile[ROWS_PER_TILE * 128];
+    alignas(16) threadgroup float tile[ROWS_PER_TILE * 128];
 
     // Load activation tile into shared memory (fuse channel scales).
     // Lane owns channels lane*4 .. lane*4+3 of the group.
@@ -119,6 +119,7 @@ private func simdgroupMetalSource(
             *(device \(t4)*)(out + row * hidden_size + gbase + lane * 4) = ov;
         }
     }
+    threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tile);
     """
 }
 
@@ -188,7 +189,8 @@ nonisolated private func getRotationKernel(
                 "x", "packed_pairs", "cos_theta", "sin_theta", "channel_scales", "params",
             ],
             outputNames: ["out"],
-            source: source
+            source: source,
+            header: ThreadgroupScratch.metalSource
         )
         kernelCache[key] = kernel
         return kernel
@@ -205,7 +207,7 @@ nonisolated private func getRotationKernel(
 /// fixed ceiling, and the write-back casts explicitly like the simdgroup
 /// kernel. Any even groupSize whose half fits one threadgroup (<= 2048)
 /// works; the loader and `dispatchPairwiseRotation` enforce the geometry.
-private func genericMetalSource(
+func genericMetalSource(
     rowsPerTile: Int, groupSize: Int, krot: Int, elementType t: String
 ) -> String {
     """
@@ -235,7 +237,7 @@ private func genericMetalSource(
     }
 
     // Load activation tile into shared memory (fuse channel scales)
-    threadgroup float tile[GROUP_SIZE * ROWS_PER_TILE];
+    alignas(16) threadgroup float tile[GROUP_SIZE * ROWS_PER_TILE];
 
     const int ch_lo = group_idx * GROUP_SIZE + tid;
     const int ch_hi = ch_lo + half_gs;
@@ -274,6 +276,7 @@ private func genericMetalSource(
             out[row * hidden_size + ch_hi] = \(t)(tile[(tid + half_gs) * ROWS_PER_TILE + r]);
         }
     }
+    threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tile);
     """
 }
 
