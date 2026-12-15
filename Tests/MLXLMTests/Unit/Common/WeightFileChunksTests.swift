@@ -193,6 +193,65 @@ extension UnitTests {
             #expect(again.chunks == measured.chunks && again.sha256 == measured.sha256)
         }
 
+        @Test func blockDigestsCoverTheRequestedRangesAndCheckCopies() throws {
+            // Three chunks and a short tail; ranges inside the first chunk and
+            // running to the end of the file.
+            let size = 3 * WeightFileChunkDigests.defaultChunkSize + 1000
+            let file = try PatternFile(size: size)
+            let block = WeightFileBlockDigests.defaultBlockSize
+            let ranges = [5000 ..< 40000, 2_100_000 ..< size, 30000 ..< 50000]
+            let measured = try ChunkVerifiedWeightFile.measuring(url: file.url, blockRanges: ranges)
+            #expect(measured.sha256 == SHA256.hash(data: file.bytes))
+            let blocks = measured.file.chunkDigests.blocks
+            for range in ranges { #expect(blocks.covers(range)) }
+            // The first and last ranges overlap, so they share one run of blocks.
+            let first = 5000 / block * block
+            #expect(blocks.covers(first ..< first + 10))
+            #expect(!blocks.covers(first - 10 ..< first))
+            #expect(!blocks.covers(1_000_000 ..< 1_000_010))
+            #expect(!blocks.covers(40000 ..< 70000))
+            #expect(
+                blocks.blockCount
+                    == (49_999 / block - 5000 / block + 1)
+                    + ((size - 1) / block - 2_100_000 / block + 1))
+            for index in [5000 / block, 49_999 / block, 2_100_000 / block, (size - 1) / block] {
+                let bytes = blocks.byteRange(ofBlock: index)
+                file.bytes[bytes].withUnsafeBytes { #expect(blocks.matches(block: index, $0)) }
+            }
+
+            func copy(_ range: Range<Int>, through verified: WeightFileVerifiedBlock) throws -> Data
+            {
+                // A mapping keeps the bytes it was made with, so map for each copy.
+                let mapped = try Data(contentsOf: file.url, options: .alwaysMapped)
+                var out = Data(count: range.count)
+                try mapped.withUnsafeBytes { source in
+                    try out.withUnsafeMutableBytes { destination in
+                        try blocks.copy(
+                            range, from: source.baseAddress!, to: destination.baseAddress!,
+                            through: verified, path: file.url.path)
+                    }
+                }
+                return out
+            }
+            // Across a block boundary, and the file's short last block.
+            #expect(
+                try copy(16000 ..< 17000, through: WeightFileVerifiedBlock())
+                    == file.bytes[16000 ..< 17000])
+            #expect(
+                try copy(size - 300 ..< size, through: WeightFileVerifiedBlock())
+                    == file.bytes[(size - 300)...])
+
+            try file.flip(at: 33000)
+            let changed = 33000 / block
+            #expect(throws: WeightFileReadError.blockMismatch(path: file.url.path, block: changed))
+            {
+                _ = try copy(32800 ..< 32900, through: WeightFileVerifiedBlock())
+            }
+            #expect(
+                try copy(5000 ..< 6000, through: WeightFileVerifiedBlock())
+                    == file.bytes[5000 ..< 6000])
+        }
+
         @Test func contentsAreReadThroughAnInstalledSource() throws {
             let file = try PatternFile(size: Self.size)
             let measured = try WeightFileChunkDigests.measure(

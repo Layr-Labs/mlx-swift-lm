@@ -295,8 +295,16 @@ final class Qwen4ExpSafeTensorMMap {
     private let dataOrigin: Int
     private let tensors: [String: Tensor]
     let advise: Bool
+    /// The process's installed source for this file. With one, the header is read
+    /// through it, and rows are checked against its block digests or read through it.
+    private let source: (any WeightFileSource)?
+    private let blocks: WeightFileBlockDigests?
 
-    init(url: URL, advise: Bool? = nil) throws {
+    convenience init(url: URL, advise: Bool? = nil) throws {
+        try self.init(url: url, advise: advise, source: WeightFileSources.source(for: url))
+    }
+
+    init(url: URL, advise: Bool?, source: (any WeightFileSource)?) throws {
         self.url = url
         self.advise = advise ?? Qwen4ExpPLEMadvise.isEnabled()
         // `.mappedIfSafe` may silently fall back to a full heap copy.
@@ -304,25 +312,59 @@ final class Qwen4ExpSafeTensorMMap {
         // read-only VM mapping so load/reload residency cannot unexpectedly
         // duplicate a 30 GiB learned table.
         let mapped = try Data(contentsOf: url, options: [.alwaysMapped])
-        guard mapped.count >= 8 else {
-            throw Qwen4ExpPLEError.safetensors("header too small: \(url.lastPathComponent)")
+        if let source, source.byteCount != mapped.count {
+            throw Qwen4ExpPLEError.safetensors(
+                "\(url.lastPathComponent) is not the size that was verified")
         }
-        let rawHeaderSize = mapped.prefix(8).withUnsafeBytes {
-            $0.load(as: UInt64.self).littleEndian
+        let (headerEnd, parsed) = try Self.header(
+            byteCount: mapped.count, name: url.lastPathComponent
+        ) { offset, count in
+            guard let source else { return mapped.subdata(in: offset ..< offset + count) }
+            var bytes = Data(count: count)
+            try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: offset) }
+            return bytes
+        }
+        self.data = mapped
+        self.dataOrigin = headerEnd
+        self.tensors = parsed
+        self.source = source
+        self.blocks = (source as? any WeightFileDigestSource)?.chunkDigests.blocks
+        Qwen4ExpPLEResourceMetrics.adjustMappedFiles(by: 1)
+        if self.advise {
+            // Rows are read at random; read-ahead around each one is wasted I/O.
+            let advised = mapped.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return false }
+                return madvise(UnsafeMutableRawPointer(mutating: base), raw.count, MADV_RANDOM)
+                    == 0
+            }
+            if advised { Qwen4ExpPLEMadvise.recordRandomMapping() }
+        }
+    }
+
+    /// Parses a safetensors header with `read(offset, count)`; returns where the
+    /// payload starts and each tensor's entry.
+    static func header(
+        byteCount: Int, name: String, read: (Int, Int) throws -> Data
+    ) throws -> (payloadStart: Int, tensors: [String: Tensor]) {
+        guard byteCount >= 8 else {
+            throw Qwen4ExpPLEError.safetensors("header too small: \(name)")
+        }
+        let rawHeaderSize = try read(0, 8).withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).littleEndian
         }
         guard rawHeaderSize <= UInt64(Self.maxHeaderBytes) else {
             throw Qwen4ExpPLEError.safetensors(
-                "header exceeds \(Self.maxHeaderBytes) bytes: \(url.lastPathComponent)")
+                "header exceeds \(Self.maxHeaderBytes) bytes: \(name)")
         }
         let headerSize = Int(rawHeaderSize)
         let headerEnd = 8 + headerSize
-        guard headerEnd <= mapped.count else {
-            throw Qwen4ExpPLEError.safetensors("header overflow: \(url.lastPathComponent)")
+        guard headerEnd <= byteCount else {
+            throw Qwen4ExpPLEError.safetensors("header overflow: \(name)")
         }
-        let headerJSON = mapped.subdata(in: 8 ..< headerEnd)
+        let headerJSON = try read(8, headerSize)
         guard let object = try JSONSerialization.jsonObject(with: headerJSON) as? [String: Any]
         else {
-            throw Qwen4ExpPLEError.safetensors("header JSON: \(url.lastPathComponent)")
+            throw Qwen4ExpPLEError.safetensors("header JSON: \(name)")
         }
         var parsed: [String: Tensor] = [:]
         for (key, raw) in object {
@@ -334,13 +376,11 @@ final class Qwen4ExpSafeTensorMMap {
                 let offsets = entry["data_offsets"] as? [Any],
                 offsets.count == 2
             else {
-                throw Qwen4ExpPLEError.safetensors(
-                    "malformed tensor entry \(key) in \(url.lastPathComponent)")
+                throw Qwen4ExpPLEError.safetensors("malformed tensor entry \(key) in \(name)")
             }
             let shape = try shapeRaw.map { value in
                 guard let dimension = Self.nonnegativeInteger(value) else {
-                    throw Qwen4ExpPLEError.safetensors(
-                        "invalid shape for \(key) in \(url.lastPathComponent)")
+                    throw Qwen4ExpPLEError.safetensors("invalid shape for \(key) in \(name)")
                 }
                 return dimension
             }
@@ -348,8 +388,7 @@ final class Qwen4ExpSafeTensorMMap {
                 let dataEnd = Self.nonnegativeInteger(offsets[1]),
                 dataEnd >= dataStart
             else {
-                throw Qwen4ExpPLEError.safetensors(
-                    "invalid data offsets for \(key) in \(url.lastPathComponent)")
+                throw Qwen4ExpPLEError.safetensors("invalid data offsets for \(key) in \(name)")
             }
             parsed[key] = Tensor(
                 dtype: dtype,
@@ -357,19 +396,7 @@ final class Qwen4ExpSafeTensorMMap {
                 dataStart: dataStart,
                 dataEnd: dataEnd)
         }
-        self.data = mapped
-        self.dataOrigin = headerEnd
-        self.tensors = parsed
-        Qwen4ExpPLEResourceMetrics.adjustMappedFiles(by: 1)
-        if self.advise {
-            // Rows are read at random; read-ahead around each one is wasted I/O.
-            let advised = mapped.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return false }
-                return madvise(UnsafeMutableRawPointer(mutating: base), raw.count, MADV_RANDOM)
-                    == 0
-            }
-            if advised { Qwen4ExpPLEMadvise.recordRandomMapping() }
-        }
+        return (headerEnd, parsed)
     }
 
     private static func nonnegativeInteger(_ value: Any) -> Int? {
@@ -522,12 +549,22 @@ final class Qwen4ExpSafeTensorMMap {
         }
         let origin = dataOrigin + tensor.dataStart
         let limit = tensor.shape[0]
+        let checked = blocks.flatMap {
+            $0.covers(origin ..< dataOrigin + tensor.dataEnd) ? $0 : nil
+        }
+        let verifiedBlock = checked.map { WeightFileVerifiedBlock(capacity: $0.blockSize) }
+        // Checked rows go in file order, so rows that share a block check it once.
+        let order =
+            checked == nil
+            ? Array(sourceRows.indices)
+            : sourceRows.indices.sorted { sourceRows[$0] < sourceRows[$1] }
         try data.withUnsafeBytes { raw in
             guard let srcBase = raw.baseAddress else {
                 throw Qwen4ExpPLEError.safetensors("PLE mmap row gather has a null buffer")
             }
             let dstBase = UnsafeMutableRawPointer(destination)
-            for (output, row) in sourceRows.enumerated() {
+            for output in order {
+                let row = sourceRows[output]
                 guard row >= 0, row < limit else {
                     throw Qwen4ExpPLEError.safetensors(
                         "row \(row) out of range for shape \(tensor.shape)")
@@ -542,8 +579,19 @@ final class Qwen4ExpSafeTensorMMap {
                 guard end <= dataOrigin + tensor.dataEnd else {
                     throw Qwen4ExpPLEError.safetensors("row slice overflow")
                 }
-                dstBase.advanced(by: destinationRow * rowBytes)
-                    .copyMemory(from: srcBase.advanced(by: start), byteCount: rowBytes)
+                let rowDestination = dstBase.advanced(by: destinationRow * rowBytes)
+                if let checked, let verifiedBlock {
+                    try checked.copy(
+                        start ..< end, from: srcBase, to: rowDestination, through: verifiedBlock,
+                        path: url.path)
+                } else if let source {
+                    try source.read(
+                        into: UnsafeMutableRawBufferPointer(start: rowDestination, count: rowBytes),
+                        at: start)
+                } else {
+                    rowDestination.copyMemory(
+                        from: srcBase.advanced(by: start), byteCount: rowBytes)
+                }
             }
         }
     }
@@ -563,6 +611,52 @@ final class Qwen4ExpSafeTensorMMap {
                 destinationRowCount: rows.count,
                 destination: destBase)
         }
+    }
+}
+
+/// Where a snapshot's PLE n-gram tables lie in its files, so the pass that verifies
+/// the files can also take the block digests `Qwen4ExpSafeTensorMMap` checks rows against.
+public enum Qwen4ExpPLETableRanges {
+    /// The byte ranges of every n-gram table tensor, keyed by the file name the index
+    /// gives. Empty for a snapshot without n-gram tables.
+    public static func byteRanges(inSnapshot directory: URL) throws -> [String: [Range<Int>]] {
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard FileManager.default.fileExists(atPath: indexURL.path) else { return [:] }
+        let index = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL))
+        guard let weightMap = (index as? [String: Any])?["weight_map"] as? [String: String]
+        else { return [:] }
+        var keysByFile: [String: [String]] = [:]
+        for (key, file) in weightMap where isTableTensor(key) {
+            keysByFile[file, default: []].append(key)
+        }
+        let root = directory.standardizedFileURL
+        var ranges: [String: [Range<Int>]] = [:]
+        for (file, keys) in keysByFile {
+            let url = root.appendingPathComponent(file).standardizedFileURL
+            guard url.path.hasPrefix(root.path + "/") else { continue }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let byteCount = Int(try handle.seekToEnd())
+            let (payloadStart, tensors) = try Qwen4ExpSafeTensorMMap.header(
+                byteCount: byteCount, name: file
+            ) { offset, count in
+                try handle.seek(toOffset: UInt64(offset))
+                let bytes = try handle.read(upToCount: count) ?? Data()
+                guard bytes.count == count else {
+                    throw Qwen4ExpPLEError.safetensors("short header read: \(file)")
+                }
+                return bytes
+            }
+            ranges[file] = keys.compactMap { tensors[$0] }.map {
+                payloadStart + $0.dataStart ..< payloadStart + $0.dataEnd
+            }
+        }
+        return ranges
+    }
+
+    static func isTableTensor(_ key: String) -> Bool {
+        key.contains(".ple.ple_embedding.ngram_embedding.")
+            && [".weight", ".scales", ".biases"].contains { key.hasSuffix($0) }
     }
 }
 

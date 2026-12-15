@@ -21,6 +21,9 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
     public let chunkSize: Int
     /// 32 bytes per chunk, in file order.
     private let digests: Data
+    /// Digests of the small blocks under the byte ranges a caller asked for; empty
+    /// when none were.
+    public let blocks: WeightFileBlockDigests
 
     public var chunkCount: Int { digests.count / SHA256.byteCount }
 
@@ -69,7 +72,10 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
         public mutating func finalize() -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
             if chunkFill > 0 { closeChunk() }
             let chunks = WeightFileChunkDigests(
-                byteCount: byteCount, chunkSize: chunkSize, digests: digests)
+                byteCount: byteCount, chunkSize: chunkSize, digests: digests,
+                blocks: WeightFileBlockDigests(
+                    byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
+                    ranges: []))
             return (chunks, whole.finalize())
         }
 
@@ -102,16 +108,24 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
             read: source.read)
     }
 
-    /// Reads blocks of whole chunks; the file digest and each block's chunk
-    /// digests are computed in parallel.
+    /// Reads windows of whole chunks; the file digest, each window's chunk digests
+    /// and the block digests under `blockRanges` are computed in parallel.
     fileprivate static func measure(
-        byteCount: Int, chunkSize: Int, isCancelled: () -> Bool,
-        read: (UnsafeMutableRawBufferPointer, Int) throws -> Void
+        byteCount: Int, chunkSize: Int, blockRanges: [Range<Int>] = [],
+        isCancelled: () -> Bool, read: (UnsafeMutableRawBufferPointer, Int) throws -> Void
     ) throws -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
         precondition(chunkSize > 0)
-        let blockSize = max(1, (8 << 20) / chunkSize) * chunkSize
-        let block = UnsafeMutableRawBufferPointer.allocate(byteCount: blockSize, alignment: 16384)
-        defer { block.deallocate() }
+        let blocks = WeightFileBlockDigests(
+            byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
+            ranges: blockRanges)
+        precondition(blocks.isEmpty || chunkSize % blocks.blockSize == 0)
+        let blockDigests = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: blocks.digests.count, alignment: 16)
+        defer { blockDigests.deallocate() }
+        let blockOutput = UncheckedBuffer(blockDigests)
+        let windowSize = max(1, (8 << 20) / chunkSize) * chunkSize
+        let window = UnsafeMutableRawBufferPointer.allocate(byteCount: windowSize, alignment: 16384)
+        defer { window.deallocate() }
         let chunkCount = (byteCount + chunkSize - 1) / chunkSize
         let digests = UnsafeMutableRawBufferPointer.allocate(
             byteCount: chunkCount * SHA256.byteCount, alignment: 16)
@@ -121,8 +135,8 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
         var offset = 0
         while offset < byteCount {
             if isCancelled() { throw CancellationError() }
-            let count = min(blockSize, byteCount - offset)
-            let region = UncheckedBuffer(UnsafeMutableRawBufferPointer(rebasing: block[..<count]))
+            let count = min(windowSize, byteCount - offset)
+            let region = UncheckedBuffer(UnsafeMutableRawBufferPointer(rebasing: window[..<count]))
             try read(region.buffer, offset)
             let firstChunk = offset / chunkSize
             let chunks = (count + chunkSize - 1) / chunkSize
@@ -142,17 +156,22 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
                         rebasing: output.buffer[slot ..< slot + SHA256.byteCount]
                     ).copyMemory(from: digestBytes)
                 }
+                if !blocks.isEmpty {
+                    blocks.measure(chunk: bytes, at: offset + start, into: blockOutput.buffer)
+                }
             }
             offset += count
         }
+        var measuredBlocks = blocks
+        measuredBlocks.digests = Data(UnsafeRawBufferPointer(blockDigests))
         let chunkDigests = WeightFileChunkDigests(
             byteCount: byteCount, chunkSize: chunkSize,
-            digests: Data(UnsafeRawBufferPointer(digests)))
+            digests: Data(UnsafeRawBufferPointer(digests)), blocks: measuredBlocks)
         return (chunkDigests, whole.hasher.finalize())
     }
 }
 
-/// The whole-file hasher; one task of each block updates it.
+/// The whole-file hasher; one task of each window updates it.
 private final class WholeFileHasher: @unchecked Sendable {
     var hasher = SHA256()
 }
@@ -167,6 +186,7 @@ public enum WeightFileReadError: Error, Equatable, CustomStringConvertible {
     case sizeChanged(path: String, expected: Int, actual: Int)
     case outOfRange(path: String, offset: Int, count: Int)
     case chunkMismatch(path: String, chunk: Int)
+    case blockMismatch(path: String, block: Int)
 
     public var description: String {
         switch self {
@@ -178,6 +198,8 @@ public enum WeightFileReadError: Error, Equatable, CustomStringConvertible {
             "read of \(count) bytes at \(offset) is outside \(path)"
         case .chunkMismatch(let path, let chunk):
             "chunk \(chunk) of \(path) no longer matches its verified digest"
+        case .blockMismatch(let path, let block):
+            "block \(block) of \(path) no longer matches its verified digest"
         }
     }
 }
@@ -241,7 +263,7 @@ final class WeightFileDescriptor: @unchecked Sendable {
 /// Every byte handed to a reader comes from a chunk that was read into process memory
 /// and matched its digest first, so a change to the file after it was measured fails
 /// the read instead of reaching the model.
-public final class ChunkVerifiedWeightFile: WeightFileSource, @unchecked Sendable {
+public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked Sendable {
     /// Whole chunks a single request reads and checks per worker.
     static let batchChunks = 32
     /// Verified chunks kept for requests that start or end inside a chunk.
@@ -268,11 +290,14 @@ public final class ChunkVerifiedWeightFile: WeightFileSource, @unchecked Sendabl
     }
 
     /// Measures the file at `url` and reads it through the descriptor it was measured with.
+    /// `blockRanges` are byte ranges whose 4 KiB blocks also get digests, for
+    /// small reads that are checked without reading a whole chunk.
     public static func measuring(
         url: URL, chunkSize: Int = WeightFileChunkDigests.defaultChunkSize,
-        isCancelled: () -> Bool = { false }
+        blockRanges: [Range<Int>] = [], isCancelled: () -> Bool = { false }
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
-        try measuring(WeightFileDescriptor(url: url), reopenURL: url, chunkSize, isCancelled)
+        try measuring(
+            WeightFileDescriptor(url: url), reopenURL: url, chunkSize, blockRanges, isCancelled)
     }
 
     /// Measures the open file `descriptor` refers to and reads it through a duplicate,
@@ -283,15 +308,16 @@ public final class ChunkVerifiedWeightFile: WeightFileSource, @unchecked Sendabl
         isCancelled: () -> Bool = { false }
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
         let file = try WeightFileDescriptor(duplicating: descriptor, path: path)
-        return try measuring(file, reopenURL: nil, chunkSize, isCancelled)
+        return try measuring(file, reopenURL: nil, chunkSize, [], isCancelled)
     }
 
     private static func measuring(
-        _ file: WeightFileDescriptor, reopenURL: URL?, _ chunkSize: Int, _ isCancelled: () -> Bool
+        _ file: WeightFileDescriptor, reopenURL: URL?, _ chunkSize: Int,
+        _ blockRanges: [Range<Int>], _ isCancelled: () -> Bool
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
         let measured = try WeightFileChunkDigests.measure(
-            byteCount: file.byteCount, chunkSize: chunkSize, isCancelled: isCancelled,
-            read: file.readFully)
+            byteCount: file.byteCount, chunkSize: chunkSize, blockRanges: blockRanges,
+            isCancelled: isCancelled, read: file.readFully)
         let verified = try ChunkVerifiedWeightFile(
             file: file, chunks: measured.chunks, reopenURL: reopenURL)
         return (verified, measured.sha256)
@@ -311,6 +337,7 @@ public final class ChunkVerifiedWeightFile: WeightFileSource, @unchecked Sendabl
     }
 
     public var byteCount: Int { chunks.byteCount }
+    public var chunkDigests: WeightFileChunkDigests { chunks }
 
     /// Frees the verified chunk copies and, for a reader opened by path, its descriptor.
     /// The next read reopens the file and checks every chunk it uses again.

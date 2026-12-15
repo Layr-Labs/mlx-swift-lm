@@ -153,9 +153,9 @@ public final class GLM5NextArtifactLoader {
     private let directoryFD: Int32
     private let directoryStamp: Stamp
     private let stamps: [String: Stamp]
-    /// Chunk digests from `.beforeLoad` verification; every later read of a
-    /// verified file is checked against them.
-    private let verifiedChunks: [String: WeightFileChunkDigests]
+    /// Chunk digests from verification (`.beforeLoad`, or `prepare`'s pass);
+    /// every later read of a verified file is checked against them.
+    private(set) var verifiedChunks: [String: WeightFileChunkDigests]
     private let regions: [String: Region]
     private var consumed: Set<String> = []
     private weak var loadedTextModel: GLM5NextTextModel?
@@ -1126,7 +1126,7 @@ extension GLM5NextArtifactLoader {
             }
         }
         for key in segments.keys { segments[key]!.sort { $0.start < $1.start } }
-        try preparedPass(segments, keepFileCache: keepFileCache)
+        let chunks = try preparedPass(segments, keepFileCache: keepFileCache)
         try verifyUnchanged()
         func parts(_ units: [PreparedUnit]) throws -> GLM5NextPreparedParts {
             try MLX.withError { error in
@@ -1146,6 +1146,7 @@ extension GLM5NextArtifactLoader {
         }
         preparedText = (PreparedPlan(plan), try parts(text))
         preparedMTP = includeMTP ? try parts(mtp) : nil
+        verifiedChunks = chunks
         unverified = false
     }
 
@@ -1214,7 +1215,7 @@ extension GLM5NextArtifactLoader {
 
     private func preparedPass(
         _ segments: [String: [GLM5NextPreparedSegment]], keepFileCache: Bool
-    ) throws {
+    ) throws -> [String: WeightFileChunkDigests] {
         // Largest files first, so the last ones to finish are the small ones.
         let names = identity.files.keys.sorted {
             (identity.files[$0]!.bytes, $1) > (identity.files[$1]!.bytes, $0)
@@ -1222,6 +1223,7 @@ extension GLM5NextArtifactLoader {
         let workers = max(
             1, min(names.count, Self.verificationHostBytes / Self.preparedWindowBytes))
         let failures = GLM5NextVerificationFailures()
+        let measuredChunks = GLM5NextVerifiedChunks()
         let (directory, files, fileStamps, prefixes, control) = (
             directoryFD, identity.files, self.stamps, parsedPrefixes, descriptorControl
         )
@@ -1234,12 +1236,13 @@ extension GLM5NextArtifactLoader {
             while let index = failures.next(limit: names.count) {
                 let name = names[index]
                 do {
-                    try Self.verifyAndCopy(
+                    let chunks = try Self.verifyAndCopy(
                         directory: directory, name: name, file: files[name]!,
                         before: fileStamps[name], window: window, parsed: prefixes[name],
                         segments: segments[name] ?? [], keepFileCache: keepFileCache,
                         descriptorControl: control,
                         stopped: { failures.stopped || (worker == 0 && Task.isCancelled) })
+                    measuredChunks.store(chunks, for: name)
                 } catch {
                     failures.record(index: index, error)
                 }
@@ -1247,17 +1250,18 @@ extension GLM5NextArtifactLoader {
         }
         if let error = failures.first { throw error }
         try Task.checkCancellation()
+        return measuredChunks.all
     }
 
     /// `verify`, reading at explicit window offsets, plus: the bytes the
     /// initializer parsed must be the file's own, and each window's selected
-    /// bytes are copied to their buffers.
+    /// bytes are copied to their buffers. Returns the file's chunk digests.
     private static func verifyAndCopy(
         directory: Int32, name: String, file: GLM5NextArtifactIdentity.File, before: Stamp?,
         window: UnsafeMutableRawPointer, parsed: Data?, segments: [GLM5NextPreparedSegment],
         keepFileCache: Bool, descriptorControl: (Int32, Int32, Int32) -> Int32,
         stopped: () -> Bool
-    ) throws {
+    ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
         if keepFileCache && name.hasSuffix(".safetensors") {
@@ -1270,7 +1274,7 @@ extension GLM5NextArtifactLoader {
         else {
             throw GLM5NextArtifactError.changed(name)
         }
-        var hash = SHA256()
+        var hash = WeightFileChunkDigests.Builder()
         var position = 0
         var next = 0
         while position < file.bytes {
@@ -1284,7 +1288,7 @@ extension GLM5NextArtifactLoader {
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 filled += n
             }
-            hash.update(bufferPointer: UnsafeRawBufferPointer(start: window, count: count))
+            hash.update(UnsafeRawBufferPointer(start: window, count: count))
             let upper = position + count
             if position < parsed.count {
                 let length = min(upper, parsed.count) - position
@@ -1301,13 +1305,15 @@ extension GLM5NextArtifactLoader {
             }
             position = upper
         }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let (chunks, sha256) = hash.finalize()
+        let digest = sha256.map { String(format: "%02x", $0) }.joined()
         guard digest == file.sha256 else {
             throw GLM5NextArtifactError.invalid("SHA-256 \(name)")
         }
         guard try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
+        return chunks
     }
 
     /// The prepared parts of exactly this plan, once; nil for an owner that
