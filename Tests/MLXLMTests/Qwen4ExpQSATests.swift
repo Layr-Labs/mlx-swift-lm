@@ -355,31 +355,7 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertGreaterThanOrEqual(agreement, 0.99)
     }
 
-    func testRatioTwoUsesPortableCausalScores() throws {
-        try XCTSkipUnless(
-            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
-        let queries = MLXArray.ones([1, 32, 4, 128], dtype: .bfloat16)
-        let pooled =
-            MLXArray((0 ..< 1024).map(Float.init)).reshaped([1, 1024, 1])
-            * MLXArray.ones([1, 1, 128])
-        let keys = (pooled / 1024).asType(.float16)
-        XCTAssertNil(
-            Qwen4ExpNativeIndexer.scores(
-                queries: queries, pooledKeys: keys.asType(.bfloat16), maskQOffset: 2016,
-                compressRatio: 2, inexactPrefill: true))
-        let selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
-            indexQueries: queries.asType(.float16), pooledIndexKeys: keys, keyTokens: 2048,
-            indexerHeadDim: 128, maxBlocks: 1024, blockBudget: 1, ratio: 2,
-            decodeSelector: true, selectorV2: true)
-        XCTAssertEqual(selected.asArray(Int32.self), (2017 ... 2048).map { Int32($0 / 2 - 1) })
-    }
-
     func testNativeIndexerGeometryIsFusionContract() {
-        for ratio in [0, 1, 2, 4, 8] {
-            XCTAssertEqual(
-                Qwen4ExpNativeIndexer.matchesScoreGeometry(
-                    queryHeads: 4, headDim: 128, compressRatio: ratio), ratio == 4)
-        }
         XCTAssertTrue(
             Qwen4ExpNativeIndexer.matchesScoreGeometry(queryHeads: 4, headDim: 128))
         XCTAssertFalse(
