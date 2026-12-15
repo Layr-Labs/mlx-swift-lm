@@ -258,7 +258,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
 
 /// MMA helpers shared with Steel s64 (load converts T → fp32 accumulate).
 /// Also `Qwen4ExpDecodeSelector`'s kernels (the same helpers, the same bits).
-let qwen4IndexerScoreHeader = """
+let qwen4IndexerScoreHeader = ThreadgroupScratch.metalSource + qwen4IndexerScoreHelpers
+
+private let qwen4IndexerScoreHelpers = """
         #include <metal_stdlib>
         #include <metal_simdgroup>
         #include <metal_simdgroup_matrix>
@@ -401,124 +403,129 @@ private let qwen4IndexerScoreKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_indexer_score",
     inputNames: ["queries", "pooled", "mask_q_offset"],
     outputNames: ["scores"],
-    source: """
-            constexpr int BM = 64;
-            constexpr int BN = 64;
-            constexpr int BK = 16;
-            constexpr int LDA = 24;
-            constexpr int H = 4;
-            constexpr int D = 128;
-            constexpr int WM = 2;
-            constexpr int WN = 2;
-            constexpr float kInvSqrtD = 0.08838834764831845f;
-            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
-
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint tile_n = threadgroup_position_in_grid.x;
-            const uint tile_m = threadgroup_position_in_grid.y;
-            const int M = int(queries_shape[2]);
-            const int N = int(pooled_shape[2]);
-            const int tiles_n = (N + BN - 1) / BN;
-            if (int(tile_n) >= tiles_n || int(tid) >= 128) {
-                return;
-            }
-
-            const int c_row = int(tile_m) * BM;
-            const int c_col = int(tile_n) * BN;
-            const int sg_m = int(sg / WN) * 32;
-            const int sg_n = int(sg % WN) * 32;
-            const bool interior = (c_row + BM <= M) && (c_col + BN <= N);
-            const int mask_off = int(mask_q_offset[0]);
-            const ulong q_h = ulong(queries_strides[1]);
-            const ulong q_m = ulong(queries_strides[2]);
-            const ulong q_d = ulong(queries_strides[3]);
-            const ulong k_n = ulong(pooled_strides[2]);
-            const ulong k_d = ulong(pooled_strides[3]);
-
-            threadgroup T As[BM * LDA];
-            threadgroup T Bs[BN * LDA];
-
-            using Frag = QsaBaseMMAFrag<float>;
-            QsaMMATile<float, 4, 4> Acc;
-            Acc.clear();
-            const short2 coord = Frag::get_coord(ushort(lane));
-
-            STEEL_PRAGMA_UNROLL
-            for (int h = 0; h < H; ++h) {
-                QsaMMATile<float, 4, 4> Ctile;
-                Ctile.clear();
-                const device T* q_head = queries + ulong(h) * q_h;
-                for (int d0 = 0; d0 < D; d0 += BK) {
-                    if (interior && q_d == 1 && k_d == 1) {
-                        const int r = int(tid) >> 1;
-                        const int c = (int(tid) & 1) * 8;
-                        const device T* q_src = q_head
-                            + ulong(c_row + r) * q_m + ulong(d0 + c);
-                        const device T* k_src = pooled
-                            + ulong(c_col + r) * k_n + ulong(d0 + c);
-                        *((threadgroup uint4*)(As + r * LDA + c)) =
-                            *((const device uint4*)q_src);
-                        *((threadgroup uint4*)(Bs + r * LDA + c)) =
-                            *((const device uint4*)k_src);
-                    } else {
-                        for (int i = int(tid); i < BM * BK; i += 128) {
-                            const int r = i / BK;
-                            const int c = i - r * BK;
-                            const int gr = c_row + r;
-                            const int gc = d0 + c;
-                            const int gn = c_col + r;
-                            As[r * LDA + c] = (gr < M && gc < D)
-                                ? q_head[ulong(gr) * q_m + ulong(gc) * q_d]
-                                : T(0);
-                            Bs[r * LDA + c] = (gn < N && gc < D)
-                                ? pooled[ulong(gn) * k_n + ulong(gc) * k_d]
-                                : T(0);
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    STEEL_PRAGMA_UNROLL
-                    for (int kk = 0; kk < BK; kk += 8) {
-                        QsaMMATile<float, 4, 1> Atile;
-                        QsaMMATile<float, 1, 4> Btile;
-                        Atile.template load<T, 1, 1, LDA, 1>(
-                            &As[(sg_m + coord.y) * LDA + kk + coord.x]);
-                        Btile.template load<T, 1, 1, 1, LDA>(
-                            &Bs[(sg_n + coord.x) * LDA + kk + coord.y]);
-                        qsa_tile_matmad<float, 4, 4, 1>(Ctile, Atile, Btile, Ctile);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 32; ++t) {
-                    Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
-                }
-            }
-
-            const short sm = coord.y;
-            const short sn = coord.x;
-            STEEL_PRAGMA_UNROLL
-            for (int i = 0; i < 4; ++i) {
-                const int row = c_row + sg_m + i * 8 + sm;
-                STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < 4; ++j) {
-                    const thread auto& frag = Acc.frag_at(i, j);
-                    STEEL_PRAGMA_UNROLL
-                    for (int e = 0; e < 2; ++e) {
-                        const int col = c_col + sg_n + j * 8 + sn + e;
-                        const bool masked = col >= (mask_off + row + 1) / 4;
-                        if (row < M && col < N) {
-                            scores[size_t(row) * size_t(N) + size_t(col)] =
-                                masked ? kSentinel : frag[e] * kInvSqrtD;
-                        }
-                    }
-                }
-            }
-        """,
+    source: qwen4IndexerScoreSource,
     header: qwen4IndexerScoreHeader,
     ensureRowContiguous: true
 )
+
+let qwen4IndexerScoreSource = """
+        constexpr int BM = 64;
+        constexpr int BN = 64;
+        constexpr int BK = 16;
+        constexpr int LDA = 24;
+        constexpr int H = 4;
+        constexpr int D = 128;
+        constexpr int WM = 2;
+        constexpr int WN = 2;
+        constexpr float kInvSqrtD = 0.08838834764831845f;
+        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile_n = threadgroup_position_in_grid.x;
+        const uint tile_m = threadgroup_position_in_grid.y;
+        const int M = int(queries_shape[2]);
+        const int N = int(pooled_shape[2]);
+        const int tiles_n = (N + BN - 1) / BN;
+        // The dispatch has exactly 128 threads (`scoreThreads`).
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (int(tile_n) >= tiles_n) {
+            return;
+        }
+
+        const int c_row = int(tile_m) * BM;
+        const int c_col = int(tile_n) * BN;
+        const int sg_m = int(sg / WN) * 32;
+        const int sg_n = int(sg % WN) * 32;
+        const bool interior = (c_row + BM <= M) && (c_col + BN <= N);
+        const int mask_off = int(mask_q_offset[0]);
+        const ulong q_h = ulong(queries_strides[1]);
+        const ulong q_m = ulong(queries_strides[2]);
+        const ulong q_d = ulong(queries_strides[3]);
+        const ulong k_n = ulong(pooled_strides[2]);
+        const ulong k_d = ulong(pooled_strides[3]);
+
+        alignas(16) threadgroup T As[BM * LDA];
+        alignas(16) threadgroup T Bs[BN * LDA];
+
+        using Frag = QsaBaseMMAFrag<float>;
+        QsaMMATile<float, 4, 4> Acc;
+        Acc.clear();
+        const short2 coord = Frag::get_coord(ushort(lane));
+
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            QsaMMATile<float, 4, 4> Ctile;
+            Ctile.clear();
+            const device T* q_head = queries + ulong(h) * q_h;
+            for (int d0 = 0; d0 < D; d0 += BK) {
+                if (interior && q_d == 1 && k_d == 1) {
+                    const int r = int(tid) >> 1;
+                    const int c = (int(tid) & 1) * 8;
+                    const device T* q_src = q_head
+                        + ulong(c_row + r) * q_m + ulong(d0 + c);
+                    const device T* k_src = pooled
+                        + ulong(c_col + r) * k_n + ulong(d0 + c);
+                    *((threadgroup uint4*)(As + r * LDA + c)) =
+                        *((const device uint4*)q_src);
+                    *((threadgroup uint4*)(Bs + r * LDA + c)) =
+                        *((const device uint4*)k_src);
+                } else {
+                    for (int i = int(tid); i < BM * BK; i += 128) {
+                        const int r = i / BK;
+                        const int c = i - r * BK;
+                        const int gr = c_row + r;
+                        const int gc = d0 + c;
+                        const int gn = c_col + r;
+                        As[r * LDA + c] = (gr < M && gc < D)
+                            ? q_head[ulong(gr) * q_m + ulong(gc) * q_d]
+                            : T(0);
+                        Bs[r * LDA + c] = (gn < N && gc < D)
+                            ? pooled[ulong(gn) * k_n + ulong(gc) * k_d]
+                            : T(0);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                STEEL_PRAGMA_UNROLL
+                for (int kk = 0; kk < BK; kk += 8) {
+                    QsaMMATile<float, 4, 1> Atile;
+                    QsaMMATile<float, 1, 4> Btile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(sg_m + coord.y) * LDA + kk + coord.x]);
+                    Btile.template load<T, 1, 1, 1, LDA>(
+                        &Bs[(sg_n + coord.x) * LDA + kk + coord.y]);
+                    qsa_tile_matmad<float, 4, 4, 1>(Ctile, Atile, Btile, Ctile);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            STEEL_PRAGMA_UNROLL
+            for (int t = 0; t < 32; ++t) {
+                Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
+            }
+        }
+
+        const short sm = coord.y;
+        const short sn = coord.x;
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            const int row = c_row + sg_m + i * 8 + sm;
+            STEEL_PRAGMA_UNROLL
+            for (int j = 0; j < 4; ++j) {
+                const thread auto& frag = Acc.frag_at(i, j);
+                STEEL_PRAGMA_UNROLL
+                for (int e = 0; e < 2; ++e) {
+                    const int col = c_col + sg_n + j * 8 + sn + e;
+                    const bool masked = col >= (mask_off + row + 1) / 4;
+                    if (row < M && col < N) {
+                        scores[size_t(row) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : frag[e] * kInvSqrtD;
+                    }
+                }
+            }
+        }
+        threadgroup_clear(tid, 128u, As, Bs);
+    """
 
 /// `qwen4IndexerScoreKernel` with the pooled-key tile staged once for all
 /// four heads and the query tile 64 dimensions deep (`stagedScoresEnabled`).
@@ -526,133 +533,138 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_indexer_score_staged",
     inputNames: ["queries", "pooled", "mask_q_offset"],
     outputNames: ["scores"],
-    source: """
-            constexpr int BM = 64;
-            constexpr int BN = 64;
-            constexpr int H = 4;
-            constexpr int D = 128;
-            constexpr int AK = 64;
-            constexpr int LDA = AK + 8;
-            constexpr int LDB = D + 8;
-            constexpr int WN = 2;
-            constexpr float kInvSqrtD = 0.08838834764831845f;
-            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
-
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint lane = thread_index_in_simdgroup;
-            const uint tile_n = threadgroup_position_in_grid.x;
-            const uint tile_m = threadgroup_position_in_grid.y;
-            const int M = int(queries_shape[2]);
-            const int N = int(pooled_shape[2]);
-            const int tiles_n = (N + BN - 1) / BN;
-            if (int(tile_n) >= tiles_n || int(tid) >= 128) {
-                return;
-            }
-
-            const int c_row = int(tile_m) * BM;
-            const int c_col = int(tile_n) * BN;
-            const int sg_m = int(sg / WN) * 32;
-            const int sg_n = int(sg % WN) * 32;
-            const bool rows_full = c_row + BM <= M;
-            const bool cols_full = c_col + BN <= N;
-            const int mask_off = int(mask_q_offset[0]);
-            const ulong q_h = ulong(queries_strides[1]);
-            const ulong q_m = ulong(queries_strides[2]);
-            const ulong q_d = ulong(queries_strides[3]);
-            const ulong k_n = ulong(pooled_strides[2]);
-            const ulong k_d = ulong(pooled_strides[3]);
-
-            threadgroup T As[BM * LDA];
-            threadgroup T Bs[BN * LDB];
-
-            // The pooled-key tile, all 128 dimensions, once for the four heads.
-            if (cols_full && k_d == 1) {
-                for (int p = int(tid); p < BN * (D / 8); p += 128) {
-                    const int r = p / (D / 8);
-                    const int c = (p - r * (D / 8)) * 8;
-                    *((threadgroup uint4*)(Bs + r * LDB + c)) =
-                        *((const device uint4*)(pooled + ulong(c_col + r) * k_n + ulong(c)));
-                }
-            } else {
-                for (int p = int(tid); p < BN * D; p += 128) {
-                    const int r = p / D;
-                    const int c = p - r * D;
-                    const int gn = c_col + r;
-                    Bs[r * LDB + c] = gn < N ? pooled[ulong(gn) * k_n + ulong(c) * k_d] : T(0);
-                }
-            }
-
-            using Frag = QsaBaseMMAFrag<float>;
-            QsaMMATile<float, 4, 4> Acc;
-            Acc.clear();
-            const short2 coord = Frag::get_coord(ushort(lane));
-
-            STEEL_PRAGMA_UNROLL
-            for (int h = 0; h < H; ++h) {
-                QsaMMATile<float, 4, 4> Ctile;
-                Ctile.clear();
-                const device T* q_head = queries + ulong(h) * q_h;
-                for (int d0 = 0; d0 < D; d0 += AK) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (rows_full && q_d == 1) {
-                        for (int p = int(tid); p < BM * (AK / 8); p += 128) {
-                            const int r = p / (AK / 8);
-                            const int c = (p - r * (AK / 8)) * 8;
-                            *((threadgroup uint4*)(As + r * LDA + c)) =
-                                *((const device uint4*)(q_head + ulong(c_row + r) * q_m
-                                    + ulong(d0 + c)));
-                        }
-                    } else {
-                        for (int p = int(tid); p < BM * AK; p += 128) {
-                            const int r = p / AK;
-                            const int c = p - r * AK;
-                            const int gr = c_row + r;
-                            As[r * LDA + c] = gr < M
-                                ? q_head[ulong(gr) * q_m + ulong(d0 + c) * q_d] : T(0);
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    STEEL_PRAGMA_UNROLL
-                    for (int kk = 0; kk < AK; kk += 8) {
-                        QsaMMATile<float, 4, 1> Atile;
-                        QsaMMATile<float, 1, 4> Btile;
-                        Atile.template load<T, 1, 1, LDA, 1>(
-                            &As[(sg_m + coord.y) * LDA + kk + coord.x]);
-                        Btile.template load<T, 1, 1, 1, LDB>(
-                            &Bs[(sg_n + coord.x) * LDB + d0 + kk + coord.y]);
-                        qsa_tile_matmad<float, 4, 4, 1>(Ctile, Atile, Btile, Ctile);
-                    }
-                }
-                STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 32; ++t) {
-                    Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
-                }
-            }
-
-            const short sm = coord.y;
-            const short sn = coord.x;
-            STEEL_PRAGMA_UNROLL
-            for (int i = 0; i < 4; ++i) {
-                const int row = c_row + sg_m + i * 8 + sm;
-                STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < 4; ++j) {
-                    const thread auto& frag = Acc.frag_at(i, j);
-                    STEEL_PRAGMA_UNROLL
-                    for (int e = 0; e < 2; ++e) {
-                        const int col = c_col + sg_n + j * 8 + sn + e;
-                        const bool masked = col >= (mask_off + row + 1) / 4;
-                        if (row < M && col < N) {
-                            scores[size_t(row) * size_t(N) + size_t(col)] =
-                                masked ? kSentinel : frag[e] * kInvSqrtD;
-                        }
-                    }
-                }
-            }
-        """,
+    source: qwen4IndexerScoreStagedSource,
     header: qwen4IndexerScoreHeader,
     ensureRowContiguous: true
 )
+
+let qwen4IndexerScoreStagedSource = """
+        constexpr int BM = 64;
+        constexpr int BN = 64;
+        constexpr int H = 4;
+        constexpr int D = 128;
+        constexpr int AK = 64;
+        constexpr int LDA = AK + 8;
+        constexpr int LDB = D + 8;
+        constexpr int WN = 2;
+        constexpr float kInvSqrtD = 0.08838834764831845f;
+        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile_n = threadgroup_position_in_grid.x;
+        const uint tile_m = threadgroup_position_in_grid.y;
+        const int M = int(queries_shape[2]);
+        const int N = int(pooled_shape[2]);
+        const int tiles_n = (N + BN - 1) / BN;
+        // The dispatch has exactly 128 threads (`scoreThreads`).
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (int(tile_n) >= tiles_n) {
+            return;
+        }
+
+        const int c_row = int(tile_m) * BM;
+        const int c_col = int(tile_n) * BN;
+        const int sg_m = int(sg / WN) * 32;
+        const int sg_n = int(sg % WN) * 32;
+        const bool rows_full = c_row + BM <= M;
+        const bool cols_full = c_col + BN <= N;
+        const int mask_off = int(mask_q_offset[0]);
+        const ulong q_h = ulong(queries_strides[1]);
+        const ulong q_m = ulong(queries_strides[2]);
+        const ulong q_d = ulong(queries_strides[3]);
+        const ulong k_n = ulong(pooled_strides[2]);
+        const ulong k_d = ulong(pooled_strides[3]);
+
+        alignas(16) threadgroup T As[BM * LDA];
+        alignas(16) threadgroup T Bs[BN * LDB];
+
+        // The pooled-key tile, all 128 dimensions, once for the four heads.
+        if (cols_full && k_d == 1) {
+            for (int p = int(tid); p < BN * (D / 8); p += 128) {
+                const int r = p / (D / 8);
+                const int c = (p - r * (D / 8)) * 8;
+                *((threadgroup uint4*)(Bs + r * LDB + c)) =
+                    *((const device uint4*)(pooled + ulong(c_col + r) * k_n + ulong(c)));
+            }
+        } else {
+            for (int p = int(tid); p < BN * D; p += 128) {
+                const int r = p / D;
+                const int c = p - r * D;
+                const int gn = c_col + r;
+                Bs[r * LDB + c] = gn < N ? pooled[ulong(gn) * k_n + ulong(c) * k_d] : T(0);
+            }
+        }
+
+        using Frag = QsaBaseMMAFrag<float>;
+        QsaMMATile<float, 4, 4> Acc;
+        Acc.clear();
+        const short2 coord = Frag::get_coord(ushort(lane));
+
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            QsaMMATile<float, 4, 4> Ctile;
+            Ctile.clear();
+            const device T* q_head = queries + ulong(h) * q_h;
+            for (int d0 = 0; d0 < D; d0 += AK) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (rows_full && q_d == 1) {
+                    for (int p = int(tid); p < BM * (AK / 8); p += 128) {
+                        const int r = p / (AK / 8);
+                        const int c = (p - r * (AK / 8)) * 8;
+                        *((threadgroup uint4*)(As + r * LDA + c)) =
+                            *((const device uint4*)(q_head + ulong(c_row + r) * q_m
+                                + ulong(d0 + c)));
+                    }
+                } else {
+                    for (int p = int(tid); p < BM * AK; p += 128) {
+                        const int r = p / AK;
+                        const int c = p - r * AK;
+                        const int gr = c_row + r;
+                        As[r * LDA + c] = gr < M
+                            ? q_head[ulong(gr) * q_m + ulong(d0 + c) * q_d] : T(0);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                STEEL_PRAGMA_UNROLL
+                for (int kk = 0; kk < AK; kk += 8) {
+                    QsaMMATile<float, 4, 1> Atile;
+                    QsaMMATile<float, 1, 4> Btile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(sg_m + coord.y) * LDA + kk + coord.x]);
+                    Btile.template load<T, 1, 1, 1, LDB>(
+                        &Bs[(sg_n + coord.x) * LDB + d0 + kk + coord.y]);
+                    qsa_tile_matmad<float, 4, 4, 1>(Ctile, Atile, Btile, Ctile);
+                }
+            }
+            STEEL_PRAGMA_UNROLL
+            for (int t = 0; t < 32; ++t) {
+                Acc.elems()[t] += metal::max(Ctile.elems()[t], 0.0f);
+            }
+        }
+
+        const short sm = coord.y;
+        const short sn = coord.x;
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            const int row = c_row + sg_m + i * 8 + sm;
+            STEEL_PRAGMA_UNROLL
+            for (int j = 0; j < 4; ++j) {
+                const thread auto& frag = Acc.frag_at(i, j);
+                STEEL_PRAGMA_UNROLL
+                for (int e = 0; e < 2; ++e) {
+                    const int col = c_col + sg_n + j * 8 + sn + e;
+                    const bool masked = col >= (mask_off + row + 1) / 4;
+                    if (row < M && col < N) {
+                        scores[size_t(row) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : frag[e] * kInvSqrtD;
+                    }
+                }
+            }
+        }
+        threadgroup_clear(tid, 128u, As, Bs);
+    """
 
 /// `qwen4IndexerTopKKernel` with four reads of the score row
 /// (`compactTopKEnabled`): the same threshold, set and output order.
@@ -660,158 +672,165 @@ private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_topk_indices_compact",
     inputNames: ["scores"],
     outputNames: ["indices"],
-    source: """
-            constexpr int TOPK = 512;
-            constexpr int THREADS = 256;
-            constexpr uint kSimdgroups = THREADS / 32;
-            constexpr int BINS = 4096;
-            constexpr int CAP = 1536;
-
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint row = threadgroup_position_in_grid.x;
-            const uint rows = uint(scores_shape[1]);
-            const uint K = uint(scores_shape[2]);
-            if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
-                return;
-            }
-
-            threadgroup atomic_uint hist[BINS];
-            threadgroup uint state[4];
-            threadgroup uint partial_a[kSimdgroups];
-            threadgroup uint partial_b[kSimdgroups];
-            threadgroup atomic_uint cand_count;
-            threadgroup uint cand_low[CAP];
-            threadgroup uint cand_idx[CAP];
-            threadgroup atomic_uint seg_greater[THREADS];
-            threadgroup atomic_uint seg_ties[THREADS];
-
-            const uint lane = tid & 31u;
-            const uint simd = tid >> 5;
-            const uint logical_tid = THREADS - 1 - tid;
-            const uint segment = (K + THREADS - 1) / THREADS;
-            const uint start = logical_tid * segment;
-            const uint stop = metal::min(start + segment, K);
-            const uint count = start < K ? stop - start : 0u;
-            const device float* row_scores =
-                scores + size_t(row) * size_t(scores_strides[1]);
-
-            // Pass 1: the top 12 bits.
-            for (int b = int(tid); b < BINS; b += THREADS) {
-                atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint step = 0; step < count; ++step) {
-                const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                atomic_fetch_add_explicit(&hist[key >> 20], 1, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin(hist, BINS, 0u, tid, lane, simd, partial_a, partial_b, state);
-            const uint d1 = state[0];
-            const uint above1 = state[1];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Pass 2: the next 12 bits of the keys in that bucket.
-            for (int b = int(tid); b < BINS; b += THREADS) {
-                atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint step = 0; step < count; ++step) {
-                const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                if ((key >> 20) == d1) {
-                    atomic_fetch_add_explicit(&hist[(key >> 8) & 0xFFFu], 1, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin(hist, BINS, above1, tid, lane, simd, partial_a, partial_b, state);
-            const uint prefix24 = (d1 << 12) | state[0];
-            const uint above2 = state[1];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // Pass 3: the low byte of the keys sharing the top 24 bits, which
-            // are kept (low byte and index) when they fit; keys above that
-            // bucket are greater than the threshold whatever its low byte.
-            for (int b = int(tid); b < 256; b += THREADS) {
-                atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
-            }
-            atomic_store_explicit(&seg_greater[tid], 0, memory_order_relaxed);
-            atomic_store_explicit(&seg_ties[tid], 0, memory_order_relaxed);
-            if (tid == 0) {
-                atomic_store_explicit(&cand_count, 0, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint local_above = 0;
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
-                const uint key = qwen4_ordered_key_32(row_scores[index]);
-                const uint top = key >> 8;
-                if (top > prefix24) {
-                    local_above += 1;
-                } else if (top == prefix24) {
-                    atomic_fetch_add_explicit(&hist[key & 0xFFu], 1, memory_order_relaxed);
-                    const uint slot = atomic_fetch_add_explicit(&cand_count, 1, memory_order_relaxed);
-                    if (slot < uint(CAP)) {
-                        cand_low[slot] = key & 0xFFu;
-                        cand_idx[slot] = index;
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin(hist, 256, above2, tid, lane, simd, partial_a, partial_b, state);
-            const uint threshold = (prefix24 << 8) | state[0];
-            const uint greater_total = state[1];
-            const uint low = state[0];
-            const uint candidates = atomic_load_explicit(&cand_count, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint local_greater = 0;
-            uint local_ties = 0;
-            if (candidates <= uint(CAP)) {
-                for (uint c = tid; c < candidates; c += THREADS) {
-                    const uint owner = uint(THREADS - 1) - cand_idx[c] / segment;
-                    if (cand_low[c] > low) {
-                        atomic_fetch_add_explicit(&seg_greater[owner], 1, memory_order_relaxed);
-                    } else if (cand_low[c] == low) {
-                        atomic_fetch_add_explicit(&seg_ties[owner], 1, memory_order_relaxed);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                local_greater = local_above
-                    + atomic_load_explicit(&seg_greater[tid], memory_order_relaxed);
-                local_ties = atomic_load_explicit(&seg_ties[tid], memory_order_relaxed);
-            } else {
-                for (uint step = 0; step < count; ++step) {
-                    const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                    local_greater += key > threshold ? 1u : 0u;
-                    local_ties += key == threshold ? 1u : 0u;
-                }
-            }
-
-            // Output: the canonical kernel's counts, tie rule and order.
-            uint pre_ties = qsa_exclusive_scan(local_ties, lane, simd, partial_a, partial_b);
-            const uint tie_budget = uint(TOPK) - greater_total;
-            const uint selected_ties = pre_ties >= tie_budget
-                ? 0u
-                : metal::min(local_ties, tie_budget - pre_ties);
-            const uint local_selected = local_greater + selected_ties;
-            uint output_pos = qsa_exclusive_scan(local_selected, lane, simd, partial_a, partial_b);
-            uint ties_seen = pre_ties;
-            device uint* row_out = indices + size_t(row) * size_t(TOPK);
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
-                const uint key = qwen4_ordered_key_32(row_scores[index]);
-                bool selected = key > threshold;
-                if (key == threshold) {
-                    selected = ties_seen < tie_budget;
-                    ties_seen++;
-                }
-                if (selected) {
-                    row_out[output_pos++] = index;
-                }
-            }
-        """,
+    source: qwen4IndexerTopKCompactSource,
     header: qwen4IndexerScoreHeader + qwen4TopKCompactHeader,
     ensureRowContiguous: true
 )
+
+let qwen4IndexerTopKCompactSource = """
+        constexpr int TOPK = 512;
+        constexpr int THREADS = 256;
+        constexpr uint kSimdgroups = THREADS / 32;
+        constexpr int BINS = 4096;
+        constexpr int CAP = 1536;
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint rows = uint(scores_shape[1]);
+        const uint K = uint(scores_shape[2]);
+        // The dispatch has exactly THREADS threads (`topKThreads`).
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (row >= rows || K < uint(TOPK)) {
+            return;
+        }
+
+        alignas(16) threadgroup atomic_uint hist[BINS];
+        alignas(16) threadgroup uint state[4];
+        alignas(16) threadgroup uint partial_a[kSimdgroups];
+        alignas(16) threadgroup uint partial_b[kSimdgroups];
+        alignas(16) threadgroup atomic_uint cand_count[1];
+        alignas(16) threadgroup uint cand_low[CAP];
+        alignas(16) threadgroup uint cand_idx[CAP];
+        alignas(16) threadgroup atomic_uint seg_greater[THREADS];
+        alignas(16) threadgroup atomic_uint seg_ties[THREADS];
+
+        const uint lane = tid & 31u;
+        const uint simd = tid >> 5;
+        const uint logical_tid = THREADS - 1 - tid;
+        const uint segment = (K + THREADS - 1) / THREADS;
+        const uint start = logical_tid * segment;
+        const uint stop = metal::min(start + segment, K);
+        const uint count = start < K ? stop - start : 0u;
+        const device float* row_scores =
+            scores + size_t(row) * size_t(scores_strides[1]);
+
+        // Pass 1: the top 12 bits.
+        for (int b = int(tid); b < BINS; b += THREADS) {
+            atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0; step < count; ++step) {
+            const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
+            atomic_fetch_add_explicit(&hist[key >> 20], 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_find_bin(hist, BINS, 0u, tid, lane, simd, partial_a, partial_b, state);
+        const uint d1 = state[0];
+        const uint above1 = state[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 2: the next 12 bits of the keys in that bucket.
+        for (int b = int(tid); b < BINS; b += THREADS) {
+            atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0; step < count; ++step) {
+            const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
+            if ((key >> 20) == d1) {
+                atomic_fetch_add_explicit(&hist[(key >> 8) & 0xFFFu], 1, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_find_bin(hist, BINS, above1, tid, lane, simd, partial_a, partial_b, state);
+        const uint prefix24 = (d1 << 12) | state[0];
+        const uint above2 = state[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Pass 3: the low byte of the keys sharing the top 24 bits, which
+        // are kept (low byte and index) when they fit; keys above that
+        // bucket are greater than the threshold whatever its low byte.
+        for (int b = int(tid); b < 256; b += THREADS) {
+            atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
+        }
+        atomic_store_explicit(&seg_greater[tid], 0, memory_order_relaxed);
+        atomic_store_explicit(&seg_ties[tid], 0, memory_order_relaxed);
+        if (tid == 0) {
+            atomic_store_explicit(&cand_count[0], 0, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint local_above = 0;
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
+            const uint key = qwen4_ordered_key_32(row_scores[index]);
+            const uint top = key >> 8;
+            if (top > prefix24) {
+                local_above += 1;
+            } else if (top == prefix24) {
+                atomic_fetch_add_explicit(&hist[key & 0xFFu], 1, memory_order_relaxed);
+                const uint slot = atomic_fetch_add_explicit(&cand_count[0], 1, memory_order_relaxed);
+                if (slot < uint(CAP)) {
+                    cand_low[slot] = key & 0xFFu;
+                    cand_idx[slot] = index;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_find_bin(hist, 256, above2, tid, lane, simd, partial_a, partial_b, state);
+        const uint threshold = (prefix24 << 8) | state[0];
+        const uint greater_total = state[1];
+        const uint low = state[0];
+        const uint candidates = atomic_load_explicit(&cand_count[0], memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint local_greater = 0;
+        uint local_ties = 0;
+        if (candidates <= uint(CAP)) {
+            for (uint c = tid; c < candidates; c += THREADS) {
+                const uint owner = uint(THREADS - 1) - cand_idx[c] / segment;
+                if (cand_low[c] > low) {
+                    atomic_fetch_add_explicit(&seg_greater[owner], 1, memory_order_relaxed);
+                } else if (cand_low[c] == low) {
+                    atomic_fetch_add_explicit(&seg_ties[owner], 1, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            local_greater = local_above
+                + atomic_load_explicit(&seg_greater[tid], memory_order_relaxed);
+            local_ties = atomic_load_explicit(&seg_ties[tid], memory_order_relaxed);
+        } else {
+            for (uint step = 0; step < count; ++step) {
+                const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
+                local_greater += key > threshold ? 1u : 0u;
+                local_ties += key == threshold ? 1u : 0u;
+            }
+        }
+
+        // Output: the canonical kernel's counts, tie rule and order.
+        uint pre_ties = qsa_exclusive_scan(local_ties, lane, simd, partial_a, partial_b);
+        const uint tie_budget = uint(TOPK) - greater_total;
+        const uint selected_ties = pre_ties >= tie_budget
+            ? 0u
+            : metal::min(local_ties, tie_budget - pre_ties);
+        const uint local_selected = local_greater + selected_ties;
+        uint output_pos = qsa_exclusive_scan(local_selected, lane, simd, partial_a, partial_b);
+        uint ties_seen = pre_ties;
+        device uint* row_out = indices + size_t(row) * size_t(TOPK);
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
+            const uint key = qwen4_ordered_key_32(row_scores[index]);
+            bool selected = key > threshold;
+            if (key == threshold) {
+                selected = ties_seen < tie_budget;
+                ties_seen++;
+            }
+            if (selected) {
+                row_out[output_pos++] = index;
+            }
+        }
+        threadgroup_clear(
+            tid, uint(THREADS), hist, state, partial_a, partial_b, cand_count, cand_low,
+            cand_idx, seg_greater, seg_ties);
+    """
 
 /// Threadgroup scans of the compact top-512 kernel (256 threads).
 private let qwen4TopKCompactHeader = """
@@ -874,149 +893,154 @@ private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_topk_indices",
     inputNames: ["scores"],
     outputNames: ["indices"],
-    source: """
-            constexpr int TOPK = 512;
-            constexpr int THREADS = 256;
-            constexpr uint kSimdgroups = THREADS / 32;
-
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint row = threadgroup_position_in_grid.x;
-            const uint rows = uint(scores_shape[1]);
-            const uint K = uint(scores_shape[2]);
-            if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
-                return;
-            }
-
-            threadgroup atomic_uint hist[256];
-            threadgroup uint state[2];
-            threadgroup uint partial_a[kSimdgroups];
-            threadgroup uint partial_b[kSimdgroups];
-
-            if (tid == 0) {
-                state[0] = 0;
-                state[1] = 0;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const uint logical_tid = THREADS - 1 - tid;
-            const uint segment = (K + THREADS - 1) / THREADS;
-            const uint start = logical_tid * segment;
-            const uint stop = metal::min(start + segment, K);
-            const uint count = start < K ? stop - start : 0u;
-            const device float* row_scores =
-                scores + size_t(row) * size_t(scores_strides[1]);
-
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                if (tid < 256) {
-                    atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                const uint prefix = state[0];
-                for (uint step = 0; step < count; ++step) {
-                    const uint index = stop - 1 - step;
-                    const uint key = qwen4_ordered_key_32(row_scores[index]);
-                    const bool prefix_match = shift == 24 ||
-                        (key >> uint(shift + 8)) == (prefix >> uint(shift + 8));
-                    if (prefix_match) {
-                        atomic_fetch_add_explicit(
-                            &hist[(key >> uint(shift)) & 255u],
-                            1, memory_order_relaxed);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-
-                if (tid == 0) {
-                    uint greater = state[1];
-                    uint selected_byte = 0;
-                    for (int byte = 255; byte >= 0; --byte) {
-                        const uint bucket = atomic_load_explicit(
-                            &hist[byte], memory_order_relaxed);
-                        if (greater + bucket >= uint(TOPK)) {
-                            selected_byte = uint(byte);
-                            break;
-                        }
-                        greater += bucket;
-                    }
-                    state[0] |= selected_byte << uint(shift);
-                    state[1] = greater;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            const uint threshold = state[0];
-            const uint greater_total = state[1];
-            uint local_greater = 0;
-            uint local_ties = 0;
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
-                const uint key = qwen4_ordered_key_32(row_scores[index]);
-                local_greater += key > threshold ? 1u : 0u;
-                local_ties += key == threshold ? 1u : 0u;
-            }
-
-            const uint lane = tid & 31u;
-            const uint simd = tid >> 5;
-            uint pre_greater = metal::simd_prefix_exclusive_sum(local_greater);
-            uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
-            if (lane == 31) {
-                partial_a[simd] = pre_greater + local_greater;
-                partial_b[simd] = pre_ties + local_ties;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd == 0) {
-                const uint group_greater = lane < kSimdgroups ? partial_a[lane] : 0u;
-                const uint group_ties = lane < kSimdgroups ? partial_b[lane] : 0u;
-                const uint group_pre_greater =
-                    metal::simd_prefix_exclusive_sum(group_greater);
-                const uint group_pre_ties =
-                    metal::simd_prefix_exclusive_sum(group_ties);
-                if (lane < kSimdgroups) {
-                    partial_a[lane] = group_pre_greater;
-                    partial_b[lane] = group_pre_ties;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            pre_greater += partial_a[simd];
-            pre_ties += partial_b[simd];
-
-            const uint tie_budget = uint(TOPK) - greater_total;
-            const uint selected_ties = pre_ties >= tie_budget
-                ? 0u
-                : metal::min(local_ties, tie_budget - pre_ties);
-            const uint local_selected = local_greater + selected_ties;
-
-            uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
-            if (lane == 31) {
-                partial_a[simd] = pre_selected + local_selected;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd == 0) {
-                const uint group_selected = lane < kSimdgroups ? partial_a[lane] : 0u;
-                const uint group_pre_selected =
-                    metal::simd_prefix_exclusive_sum(group_selected);
-                if (lane < kSimdgroups) {
-                    partial_a[lane] = group_pre_selected;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint output_pos = partial_a[simd] + pre_selected;
-            uint ties_seen = pre_ties;
-            device uint* row_out = indices + size_t(row) * size_t(TOPK);
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
-                const uint key = qwen4_ordered_key_32(row_scores[index]);
-                bool selected = key > threshold;
-                if (key == threshold) {
-                    selected = ties_seen < tie_budget;
-                    ties_seen++;
-                }
-                if (selected) {
-                    row_out[output_pos++] = index;
-                }
-            }
-        """,
+    source: qwen4IndexerTopKSource,
     header: qwen4IndexerScoreHeader,
     ensureRowContiguous: true
 )
+
+let qwen4IndexerTopKSource = """
+        constexpr int TOPK = 512;
+        constexpr int THREADS = 256;
+        constexpr uint kSimdgroups = THREADS / 32;
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint rows = uint(scores_shape[1]);
+        const uint K = uint(scores_shape[2]);
+        // The dispatch has exactly THREADS threads (`topKThreads`).
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (row >= rows || K < uint(TOPK)) {
+            return;
+        }
+
+        alignas(16) threadgroup atomic_uint hist[256];
+        alignas(16) threadgroup uint state[2];
+        alignas(16) threadgroup uint partial_a[kSimdgroups];
+        alignas(16) threadgroup uint partial_b[kSimdgroups];
+
+        if (tid == 0) {
+            state[0] = 0;
+            state[1] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint logical_tid = THREADS - 1 - tid;
+        const uint segment = (K + THREADS - 1) / THREADS;
+        const uint start = logical_tid * segment;
+        const uint stop = metal::min(start + segment, K);
+        const uint count = start < K ? stop - start : 0u;
+        const device float* row_scores =
+            scores + size_t(row) * size_t(scores_strides[1]);
+
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            if (tid < 256) {
+                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint prefix = state[0];
+            for (uint step = 0; step < count; ++step) {
+                const uint index = stop - 1 - step;
+                const uint key = qwen4_ordered_key_32(row_scores[index]);
+                const bool prefix_match = shift == 24 ||
+                    (key >> uint(shift + 8)) == (prefix >> uint(shift + 8));
+                if (prefix_match) {
+                    atomic_fetch_add_explicit(
+                        &hist[(key >> uint(shift)) & 255u],
+                        1, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0) {
+                uint greater = state[1];
+                uint selected_byte = 0;
+                for (int byte = 255; byte >= 0; --byte) {
+                    const uint bucket = atomic_load_explicit(
+                        &hist[byte], memory_order_relaxed);
+                    if (greater + bucket >= uint(TOPK)) {
+                        selected_byte = uint(byte);
+                        break;
+                    }
+                    greater += bucket;
+                }
+                state[0] |= selected_byte << uint(shift);
+                state[1] = greater;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const uint threshold = state[0];
+        const uint greater_total = state[1];
+        uint local_greater = 0;
+        uint local_ties = 0;
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
+            const uint key = qwen4_ordered_key_32(row_scores[index]);
+            local_greater += key > threshold ? 1u : 0u;
+            local_ties += key == threshold ? 1u : 0u;
+        }
+
+        const uint lane = tid & 31u;
+        const uint simd = tid >> 5;
+        uint pre_greater = metal::simd_prefix_exclusive_sum(local_greater);
+        uint pre_ties = metal::simd_prefix_exclusive_sum(local_ties);
+        if (lane == 31) {
+            partial_a[simd] = pre_greater + local_greater;
+            partial_b[simd] = pre_ties + local_ties;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            const uint group_greater = lane < kSimdgroups ? partial_a[lane] : 0u;
+            const uint group_ties = lane < kSimdgroups ? partial_b[lane] : 0u;
+            const uint group_pre_greater =
+                metal::simd_prefix_exclusive_sum(group_greater);
+            const uint group_pre_ties =
+                metal::simd_prefix_exclusive_sum(group_ties);
+            if (lane < kSimdgroups) {
+                partial_a[lane] = group_pre_greater;
+                partial_b[lane] = group_pre_ties;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pre_greater += partial_a[simd];
+        pre_ties += partial_b[simd];
+
+        const uint tie_budget = uint(TOPK) - greater_total;
+        const uint selected_ties = pre_ties >= tie_budget
+            ? 0u
+            : metal::min(local_ties, tie_budget - pre_ties);
+        const uint local_selected = local_greater + selected_ties;
+
+        uint pre_selected = metal::simd_prefix_exclusive_sum(local_selected);
+        if (lane == 31) {
+            partial_a[simd] = pre_selected + local_selected;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            const uint group_selected = lane < kSimdgroups ? partial_a[lane] : 0u;
+            const uint group_pre_selected =
+                metal::simd_prefix_exclusive_sum(group_selected);
+            if (lane < kSimdgroups) {
+                partial_a[lane] = group_pre_selected;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint output_pos = partial_a[simd] + pre_selected;
+        uint ties_seen = pre_ties;
+        device uint* row_out = indices + size_t(row) * size_t(TOPK);
+        for (uint step = 0; step < count; ++step) {
+            const uint index = stop - 1 - step;
+            const uint key = qwen4_ordered_key_32(row_scores[index]);
+            bool selected = key > threshold;
+            if (key == threshold) {
+                selected = ties_seen < tie_budget;
+                ties_seen++;
+            }
+            if (selected) {
+                row_out[output_pos++] = index;
+            }
+        }
+        threadgroup_clear(tid, uint(THREADS), hist, state, partial_a, partial_b);
+    """

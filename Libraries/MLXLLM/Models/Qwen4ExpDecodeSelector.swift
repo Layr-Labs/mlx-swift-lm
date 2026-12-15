@@ -127,7 +127,9 @@ let qwen4NarrowScoreSource = """
         const int M = int(queries_shape[2]);
         const int N = int(pooled_shape[2]);
         const int tiles_n = (N + BN - 1) / BN;
-        if (int(tile_n) >= tiles_n || int(tid) >= 64) {
+        // The dispatch has exactly 64 threads (`scoreThreads`).
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (int(tile_n) >= tiles_n) {
             return;
         }
 
@@ -142,8 +144,8 @@ let qwen4NarrowScoreSource = """
 
         // Query rows 0 ..< M of every head (rows M ..< 8 zero, as the JIT
         // kernel's padded rows) and the tile's 64 pooled keys, all of D.
-        threadgroup T As[8 * LDA];
-        threadgroup T Bs[BN * LDB];
+        alignas(16) threadgroup T As[8 * LDA];
+        alignas(16) threadgroup T Bs[BN * LDB];
         for (int i = int(tid); i < 8 * H * D; i += 64) {
             const int r = i / (H * D);
             const int c = i - r * (H * D);
@@ -212,6 +214,7 @@ let qwen4NarrowScoreSource = """
                 }
             }
         }
+        threadgroup_clear(tid, 64u, As, Bs);
     """
 
 /// `ascendingTopKKernel`'s source (also the batched sparse rows' top-k
@@ -225,14 +228,16 @@ let qwen4AscendingTopKSource = """
         const uint row = threadgroup_position_in_grid.x;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
+        // The dispatch has exactly THREADS threads.
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (row >= rows || K < uint(TOPK)) {
             return;
         }
 
-        threadgroup atomic_uint hist[256];
-        threadgroup uint state[2];
-        threadgroup uint partial_a[kSimdgroups];
-        threadgroup uint partial_b[kSimdgroups];
+        alignas(16) threadgroup atomic_uint hist[256];
+        alignas(16) threadgroup uint state[2];
+        alignas(16) threadgroup uint partial_a[kSimdgroups];
+        alignas(16) threadgroup uint partial_b[kSimdgroups];
 
         if (tid == 0) {
             state[0] = 0;
@@ -369,6 +374,7 @@ let qwen4AscendingTopKSource = """
                 output_pos++;
             }
         }
+        threadgroup_clear(tid, uint(THREADS), hist, state, partial_a, partial_b);
     """
 
 /// `qwen4IndexerScoreKernel` for an 8-row query strip: two SIMD groups of 32

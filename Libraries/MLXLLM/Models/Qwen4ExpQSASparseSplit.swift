@@ -89,6 +89,8 @@ enum Qwen4ExpQSASparseSplit {
             + tileLoop(keyMode: keyMode, fast: false)
             + "    }\n"
             + epilogue
+            // Direct K reads keys from memory and never uses its one-element `Ks`.
+            + "\n    threadgroup_clear(uint(lane), 64u, Ss, selected_pos\(keyMode == 0 ? ", Ks" : ""));\n"
     }
 
     private static func prelude(keyMode: Int) -> String {
@@ -99,6 +101,7 @@ enum Qwen4ExpQSASparseSplit {
             uint3 tid = threadgroup_position_in_grid;
             uint qL = uint(queries_shape[2]);
             uint kL = uint(keys_shape[2]);
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tid.x >= qL || tid.y >= 2u || tid.z >= 1u) {
                 return;
             }
@@ -118,9 +121,9 @@ enum Qwen4ExpQSASparseSplit {
             const int q_pos = int(tid.x);
             const int kv_head = int(tid.y);
 
-            threadgroup float Ss[GQA * LDS];
-            threadgroup int selected_pos[BK];
-            threadgroup T Ks[KMODE == 1 ? 1 : 2 * (BK / 2) * LDKS];
+            alignas(16) threadgroup float Ss[GQA * LDS];
+            alignas(16) threadgroup int selected_pos[BK];
+            alignas(16) threadgroup T Ks[KMODE == 1 ? 1 : 2 * (BK / 2) * LDKS];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, 1, 1> Qtile;

@@ -108,6 +108,7 @@ enum Qwen4ExpDecodePV {
             constexpr int kTopk = 512;
             constexpr int selected_tokens = kTopk * kCompressRatio + kTail;
             constexpr int n_tiles = (selected_tokens + BK - 1) / BK;
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tid.x >= qL || tid.y >= 2u || tid.z >= uint(n_tiles)) {
                 return;
             }
@@ -134,9 +135,9 @@ enum Qwen4ExpDecodePV {
             const int q_pos = int(tid.x);
             const int kv_head = int(tid.y);
 
-            threadgroup T Qs[2][H_PAD * LDQ];
-            threadgroup T Ks[2][BK * LDV];
-            threadgroup int selected_pos[BK];
+            alignas(16) threadgroup T Qs[2][H_PAD * LDQ];
+            alignas(16) threadgroup T Ks[2][BK * LDV];
+            alignas(16) threadgroup int selected_pos[BK];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, TQ, 1> Qtile;
@@ -266,6 +267,7 @@ enum Qwen4ExpDecodePV {
                 + size_t(topk_off + sn);
             Stile.template store_safe<float, 1, 1>(
                 dst, padded_tokens, short2(BK - sn, H_PAD - (tm + sm)));
+            threadgroup_clear(uint(lane), uint(tgp_size), Qs, Ks, selected_pos);
         """
     }
 
@@ -294,6 +296,7 @@ enum Qwen4ExpDecodePV {
             uint3 tid = threadgroup_position_in_grid;
             uint qL = uint(queries_shape[2]);
             uint kL = uint(q_offset[1]);
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tid.x >= qL || tid.y >= 2u || tid.z >= uint(OPARTS)) {
                 return;
             }
@@ -325,8 +328,8 @@ enum Qwen4ExpDecodePV {
             const int q_pos = int(tid.x);
             const int kv_head = int(tid.y);
 
-            threadgroup int selected_pos[padded_tokens];
-            threadgroup T KVs[2][BK * LDV];
+            alignas(16) threadgroup int selected_pos[padded_tokens];
+            alignas(16) threadgroup T KVs[2][BK * LDV];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, TQ, TK> Stile;
@@ -492,6 +495,7 @@ enum Qwen4ExpDecodePV {
             if (rows_left > 0) {
                 Otile.template store_safe<T, 1, 1>(out, o_ld, short2(O_CHUNKS * DC - sn, rows_left));
             }
+            threadgroup_clear(uint(lane), uint(tgp_size), selected_pos, KVs);
         """
     }
 }

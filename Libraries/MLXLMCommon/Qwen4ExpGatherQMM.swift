@@ -131,8 +131,7 @@ public enum Qwen4ExpGatherQMMInvocation: Sendable {
 
 enum Qwen4ExpGatherQMM: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_GATHER_QMM"
-    /// Flash-Next's expert count: its tile builder keeps the original name
-    /// and source.
+    /// Flash-Next's expert count: its tile builder keeps the original kernel name.
     static let expertCount = 512
     static let minAssignments = 2048
     /// Banks whose sorted prefill takes the expert tiles. A3B's 256-expert
@@ -359,7 +358,7 @@ private func builderKernel(experts: Int) -> MLXFast.MLXFastKernel? {
             inputNames: ["indices", "M"],
             outputNames: ["descriptors", "count"],
             source: qwen4GatherBuilderSource(experts: experts),
-            header: "",
+            header: ThreadgroupScratch.metalSource,
             ensureRowContiguous: true)
         qwen4GatherBuilders[experts] = kernel
         return kernel
@@ -377,8 +376,7 @@ private let tileKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-/// Builder body for `experts` threads. At 512 experts it is the original
-/// source byte for byte.
+/// Builder body for `experts` threads.
 func qwen4GatherBuilderSource(experts: Int) -> String {
     """
     constexpr uint expert_count = \(experts);
@@ -388,9 +386,9 @@ func qwen4GatherBuilderSource(experts: Int) -> String {
     uint lid = thread_index_in_threadgroup;
     uint simd_gid = simdgroup_index_in_threadgroup;
     uint simd_lid = thread_index_in_simdgroup;
-    threadgroup uint segment_starts[expert_count + 1];
-    threadgroup uint inclusive_tile_offsets[expert_count];
-    threadgroup uint violation_votes[simdgroup_count];
+    alignas(16) threadgroup uint segment_starts[expert_count + 1];
+    alignas(16) threadgroup uint inclusive_tile_offsets[expert_count];
+    alignas(16) threadgroup uint violation_votes[simdgroup_count];
 
     int lower = 0;
     int upper = M_i;
@@ -472,10 +470,12 @@ func qwen4GatherBuilderSource(experts: Int) -> String {
       descriptors[slot * 4 + 2] = expert;
       descriptors[slot * 4 + 3] = 0;
     }
+    threadgroup_clear(
+        lid, expert_count, segment_starts, inclusive_tile_offsets, violation_votes);
     """
 }
 
-private let qwen4GatherTileSource = """
+let qwen4GatherTileSource = """
     constexpr int BM = 32;
     constexpr int BK = 32;
     constexpr int BN = 32;
@@ -485,11 +485,12 @@ private let qwen4GatherTileSource = """
     constexpr int pack_factor = get_pack_factor<bits, 8>();
     constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
     constexpr int BK_padded = BK + 16 / sizeof(T);
-    threadgroup T Xs[BM * BK_padded];
-    threadgroup T Ws[BN * BK_padded];
+    alignas(16) threadgroup T Xs[BM * BK_padded];
+    alignas(16) threadgroup T Ws[BN * BK_padded];
 
     const uint descriptor_count = count[0];
     const uint slot = threadgroup_position_in_grid.y;
+    // The whole threadgroup returns here, before it uses threadgroup memory.
     if (slot >= descriptor_count) {
       return;
     }
@@ -527,6 +528,10 @@ private let qwen4GatherTileSource = """
           simdgroup_index_in_threadgroup,
           thread_index_in_simdgroup);
     }
+    threadgroup_clear(
+        thread_index_in_threadgroup,
+        threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+        Xs, Ws);
     """
 
 private let qwen4GatherQmmValueWrapper = """
@@ -625,5 +630,6 @@ private func qwen4GatherQMMHeader() -> String? {
     {
         quantized = String(quantized[..<kernel.lowerBound])
     }
-    return gemm + "\n" + quantizedUtils + "\n" + quantized + qwen4GatherQmmValueWrapper
+    return ThreadgroupScratch.metalSource + gemm + "\n" + quantizedUtils + "\n" + quantized
+        + qwen4GatherQmmValueWrapper
 }
