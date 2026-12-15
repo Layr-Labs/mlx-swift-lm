@@ -341,7 +341,7 @@ enum Qwen4ExpGatheredQSA {
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
         pooledIndexKeys: MLXArray?,
-        scoreTile: Bool = false
+        scoreTile: Bool = false, inexactPrefill: Bool = false
     ) -> MLXArray {
         precondition(queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(2) > 1)
         precondition(queries.dim(1) == queryHeads && queries.dim(3) == headDim)
@@ -402,7 +402,8 @@ enum Qwen4ExpGatheredQSA {
                     if Qwen4ExpNativeIndexer.matchesScoreGeometry(
                         queryHeads: chunkIndexQueries.dim(2), headDim: indexerHeadDim),
                         let nativeScores = Qwen4ExpNativeIndexer.scores(
-                            queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset)
+                            queries: chunkIndexQueries, pooledKeys: pooled, maskQOffset: qOffset,
+                            inexactPrefill: inexactPrefill)
                     {
                         return nativeScores
                     }
@@ -460,7 +461,7 @@ enum Qwen4ExpGatheredQSA {
                         ranked)
                     return sorted(selected, axis: -1).asType(.int32)
                 }
-                if selectedWidth == Qwen4ExpQSANax.topK,
+                if inexactPrefill, selectedWidth == Qwen4ExpQSANax.topK,
                     chunkTokens > optimizedVerifyMaxQueryTokens,
                     let nax = Qwen4ExpDecodeProfile.substage(
                         "qsa.sparse",

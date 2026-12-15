@@ -996,6 +996,7 @@ final class Qwen4ExpAttention: Module {
     /// Sparse prompt tiles shrink past 128K keys to bound their scores
     /// (`Qwen4ExpGatheredQSA.scoreTileApplies`: `qwen4_moe` by default).
     let scoreTile: Bool
+    let inexactPrefill: Bool
     /// Mirror-less prompt chunks gather one bounded range and end the layer
     /// (`Qwen4ExpPrefillMirror.boundedGatherApplies`: `qwen4_moe` by default).
     let boundedPrefillGather: Bool
@@ -1079,6 +1080,7 @@ final class Qwen4ExpAttention: Module {
         self.pooledIncrementalDecode = Qwen4ExpPooledIndex.decodeEnabled(modelType: args.modelType)
         self.releasesPrefillMirror = Qwen4ExpPrefillMirror.releaseApplies(modelType: args.modelType)
         self.scoreTile = Qwen4ExpGatheredQSA.scoreTileApplies(modelType: args.modelType)
+        self.inexactPrefill = Qwen4ExpInexactOptIn.qualified(modelType: args.modelType)
         self.boundedPrefillGather = Qwen4ExpPrefillMirror.boundedGatherApplies(
             modelType: args.modelType)
         self.chargedPrefillMirror = Qwen4ExpPrefillMirror.chargedApplies(modelType: args.modelType)
@@ -1778,7 +1780,7 @@ final class Qwen4ExpAttention: Module {
                 indexKeyNorm: indexKeyNorm,
                 applyIndexRope: applyIndexRope,
                 pooledIndexKeys: pooled,
-                scoreTile: scoreTile)
+                scoreTile: scoreTile, inexactPrefill: inexactPrefill)
             Qwen4ExpQSALayerSync.afterAttend(output, keyTokens: views[0].keys.dim(2))
             if boundedPrefillGather, let gathersBefore,
                 (cache as? PagedLayerCache)?.prefillHistoryGathers != gathersBefore
@@ -2148,7 +2150,8 @@ final class Qwen4ExpDecoderLayer: Module {
             _linearAttn.wrappedValue = Qwen35GatedDeltaNet(
                 bridge, qkNormalization: .qwen4L2, outputGate: try args.recurrentOutputGate(),
                 qwen4Tile: Qwen4ExpTileQMV.applies(modelType: args.modelType),
-                qwen4NarrowTile: Qwen4ExpNarrowQMV.applies(modelType: args.modelType))
+                qwen4NarrowTile: Qwen4ExpNarrowQMV.applies(modelType: args.modelType),
+                inexactPrefill: Qwen4ExpInexactOptIn.qualified(modelType: args.modelType))
         } else {
             _selfAttn.wrappedValue = Qwen4ExpAttention(args)
         }

@@ -17,8 +17,15 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
         XCTAssertFalse(
             PagedSelectedGather.boundEnabled(environment: [PagedSelectedGather.boundEnvFlag: "0"]))
 
-        // M5 prefill NAX and pipelined GDN default on for prefill with clean off-word kill switches.
-        XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
+    }
+
+    func testInexactPrefillQualification() {
+        for model in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "qwen4_moe_x"] {
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M4", "Apple M3", ""] {
+                let allowed = Qwen4ExpInexactOptIn.qualified(modelType: model, gpu: gpu)
+                XCTAssertEqual(allowed, ["qwen4_moe", "qwen4_moe_text"].contains(model) && gpu.hasPrefix("Apple M5"))
+            }
+        }
         XCTAssertTrue(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
         XCTAssertTrue(Qwen4ExpQSANax.isEnabled(environment: [:]))
         XCTAssertTrue(Qwen4ExpGDNPipelined.isEnabled(environment: [:]))

@@ -293,15 +293,17 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     /// `out_proj` take the narrow-tile QMV (`Qwen4ExpNarrowQMV`). False for
     /// every other model.
     let qwen4NarrowTile: Bool
+    let inexactPrefill: Bool
 
     init(
         _ args: Qwen35TextConfiguration,
         qkNormalization: QwenGDNQKNormalization = .qwen35RMSScaled,
         outputGate: QwenGatedNormActivation = .silu,
         qwen4Tile: Bool = false,
-        qwen4NarrowTile: Bool = false
+        qwen4NarrowTile: Bool = false, inexactPrefill: Bool = false
     ) {
         self.qwen4Tile = qkNormalization == .qwen4L2 && qwen4Tile
+        self.inexactPrefill = inexactPrefill
         self.qwen4NarrowTile = qkNormalization == .qwen4L2 && qwen4NarrowTile
         self.hiddenSize = args.hiddenSize
         self.numVHeads = args.linearNumValueHeads
@@ -897,6 +899,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             aLog: aLog, dtBias: dtBias,
             state: state, mask: mask,
             useBlockedSeq: qkNormalization == .qwen4L2,
+            inexactPrefill: inexactPrefill,
             fuseQwen35Gates: qkNormalization == .qwen35RMSScaled && Qwen35DecodeFusions.isEnabled,
             precomputedGates: gates)
     }

@@ -191,7 +191,6 @@ final class Qwen4ExpQSATests: XCTestCase {
     /// The M5 prefill NAX and pipelined GDN switches: default on in both Debug
     /// and Release builds, with clean off-word kill switches.
     func testPrefillNaxAndPipelinedGdnDefaultOnWithKillSwitches() {
-        XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
         for flag in [
             Qwen4ExpQSANax.envFlag, Qwen4ExpQSAIndexerNax.envFlag, Qwen4ExpGDNPipelined.envFlag,
         ] {
@@ -338,7 +337,7 @@ final class Qwen4ExpQSATests: XCTestCase {
         let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let nax = try XCTUnwrap(
             Qwen4ExpNativeIndexer.scores(
-                queries: queries, pooledKeys: pooled, maskQOffset: offset))
+                queries: queries, pooledKeys: pooled, maskQOffset: offset, inexactPrefill: true))
         eval(nax)
         XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
         XCTAssertEqual(nax.shape, jit.shape)

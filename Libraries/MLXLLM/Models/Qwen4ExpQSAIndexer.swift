@@ -123,6 +123,7 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask_ratio=4. Writes fp32 `[1,M,N]`.
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
+        inexactPrefill: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
@@ -143,7 +144,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let q = queries.transposed(0, 2, 1, 3).asType(dtype)
         let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
-        if let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset) {
+        if inexactPrefill,
+            let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset)
+        {
             return nax
         }
         if let steel = Qwen4ExpSteelIndexer.scores(
