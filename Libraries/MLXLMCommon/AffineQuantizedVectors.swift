@@ -773,6 +773,7 @@ public enum AffineQuantizedVectors {
               }
             }
           }
+          threadgroup_clear(uint(flat), uint(NSG * 32), xs_tg, xsum_tg);
         }
 
         #pragma unroll
@@ -786,9 +787,6 @@ public enum AffineQuantizedVectors {
               }
             }
           }
-        }
-        if (ALG == 2) {
-          threadgroup_clear(uint(sgi * 32 + lane), uint(NSG * 32), xs_tg, xsum_tg);
         }
         }
         """
