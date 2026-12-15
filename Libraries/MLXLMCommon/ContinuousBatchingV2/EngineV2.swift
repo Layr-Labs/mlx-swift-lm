@@ -1111,7 +1111,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
                 assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
                 checkpointQuantization: checkpointQuantization,
-                historicalPrefillPolicy: guardedText ? .widthOneText(schedulerConfig) : .ordinary)
+                historicalPrefillPolicy: guardedText
+                    ? .widthOneText(schedulerConfig)
+                    : (needsGrid ? .recompute : .ordinary))
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
