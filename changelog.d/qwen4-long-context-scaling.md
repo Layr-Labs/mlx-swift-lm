@@ -20,10 +20,9 @@
   `Qwen4ExpDecodeSelector`, `Qwen4ExpWideSelect`, and `Qwen4ExpQSAIndexer`
   (emitting ascending `.uint32` block IDs directly so `Qwen4ExpQSA` drops
   redundant `MLX.sorted` launches).
-- **M5 Max batched sparse decode & multi-column MTP verify (`B > 1, L = 1...6`)**:
-  Enabled `applegpu_g17s` in `Qwen4ExpBatchedSparseQSA` / `Select` / `WideSelect`
-  and generalized batched sparse selection, gather (`PagedSelectedBlockBatch`),
-  and attention across `L = 1...6` verify columns.
+- **M5 Ultra batched sparse decode**: Multi-column verify (`L = 2...6`) is
+  opt-in with `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1` and V2. M5 Max keeps
+  per-row execution.
 - **Long-context memory, sidecar donation, & MTP rollback**: Bounded
   `PagedLayerCache.mirrorCapacity` (16K-token steps above 32K) and
   `Qwen4ExpPooledIndex.growthCapacity` (4,096-block steps above 8,192 blocks),

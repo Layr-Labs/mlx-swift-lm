@@ -89,14 +89,20 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
     }
 
-    /// M5 Ultra (`applegpu_g17d`) and M5 Max (`applegpu_g17s`) are verified;
-    /// another GPU checks nothing and defers nothing.
+    @Test func verifyBatchingIsOptIn() {
+        #expect(!Batched.verifyEnabled(environment: [:]))
+        #expect(!Batched.verifyEnabled(environment: [Batched.verifyKey: "0"]))
+        #expect(Batched.verifyEnabled(environment: [Batched.verifyKey: "1"]))
+        for width in 0 ... 7 {
+            #expect(Batched.batches(width: width, verify: false) == (width == 1))
+            #expect(Batched.batches(width: width, verify: true) == (1 ... 6).contains(width))
+        }
+    }
+
     @Test func otherGPUsKeepThePerRowPath() {
-        for arch in ["applegpu_g17d", "applegpu_g17s"] {
-            #expect(Batched.verifiedArchitectures.contains(arch), "\(arch)")
-            Batched.$architectureOverride.withValue(arch) {
-                #expect(Batched.architectureVerified, "\(arch)")
-            }
+        #expect(Batched.verifiedArchitectures == ["applegpu_g17d"])
+        Batched.$architectureOverride.withValue("applegpu_g17s") {
+            #expect(!Batched.architectureVerified)
         }
         Batched.$architectureOverride.withValue("applegpu_g99x") {
             #expect(!Batched.architectureVerified)
@@ -357,11 +363,10 @@ struct Qwen4ExpBatchedSparseQSATests {
 
     /// End-to-end `Collector` + `Qwen4ExpCompactQSA.attend` exactness for
     /// `B = 2, 4` x `L = 1, 2, 3, 4` under both Stage A+B (`selects: true`)
-    /// and Stage A alone (`selects: false`), verified on M5 Max
-    /// (`applegpu_g17s`): every row's output bits and cache offsets match
+    /// and Stage A alone (`selects: false`): output bits and cache offsets match
     /// per-row execution bit for bit.
     @Test func collectorMultiColumnMatchesPerRowBitExact() throws {
-        try Batched.$architectureOverride.withValue("applegpu_g17s") {
+        try Batched.$architectureOverride.withValue("applegpu_g17d") {
             let qsaCheck = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
             let selCheck = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16])
             #expect(qsaCheck.checked == 1 && qsaCheck.failed == 0)

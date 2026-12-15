@@ -347,7 +347,7 @@ enum Qwen4ExpBatchedSparseSelect {
 
     /// Load-time self-check of every binding class at `dtypes`. Returns
     /// (kinds checked, failed); nothing on another GPU.
-    static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+    static func preCheck(dtypes: [DType], verify: Bool = false) -> (checked: Int, failed: Int) {
         guard Qwen4ExpBatchedSparseQSA.architectureVerified,
             Device.defaultDevice().deviceType == .gpu
         else { return (0, 0) }
@@ -358,7 +358,7 @@ enum Qwen4ExpBatchedSparseSelect {
             for bindings in bindingClasses {
                 let kind = Kind(dtype: String(describing: dtype), bindings: bindings)
                 checked += 1
-                if let known = verdict(kind) {
+                if !verify, let known = verdict(kind) {
                     if !known { failed += 1 }
                     continue
                 }
@@ -368,9 +368,10 @@ enum Qwen4ExpBatchedSparseSelect {
                             dtype: dtype, blocks: Array(counts.prefix(rows)),
                             seed: 41 + UInt64(bindings * 10 + rows))
                     }
-                    && check(
-                        dtype: dtype, blocks: Array(counts.prefix(bindings)),
-                        seed: 97 + UInt64(bindings * 10), queryTokens: 4)
+                    && (!verify
+                        || check(
+                            dtype: dtype, blocks: Array(counts.prefix(bindings)),
+                            seed: 97 + UInt64(bindings * 10), queryTokens: 4))
                 lock.withLock { verdicts[kind] = same }
                 if !same { failed += 1 }
             }

@@ -33,6 +33,18 @@ import os
 /// keeps today's per-row attention; an on word extends it to Flash-Next.
 enum Qwen4ExpBatchedSparseQSA {
     static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH"
+    static let verifyKey = "DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH"
+
+    static func verifyEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool
+    {
+        let raw = environment[verifyKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+
+    static func batches(width: Int, verify: Bool) -> Bool {
+        width == 1 || (verify && (2 ... 6).contains(width))
+    }
 
     /// Tests only: the switch for models built in this scope (nil: the
     /// environment's).
@@ -442,9 +454,8 @@ enum Qwen4ExpBatchedSparseQSA {
 
     // MARK: Self-check
 
-    /// GPUs the batched kernels were measured on (Apple M5 Ultra, M5 Max); any
-    /// other keeps the per-row path.
-    static let verifiedArchitectures: Set<String> = ["applegpu_g17d", "applegpu_g17s"]
+    /// Only M5 Ultra is qualified. Other GPUs keep the per-row path.
+    static let verifiedArchitectures: Set<String> = ["applegpu_g17d"]
     /// Tests only (nil: the running GPU).
     @TaskLocal static var architectureOverride: String?
     static var architectureVerified: Bool {
@@ -558,7 +569,8 @@ enum Qwen4ExpBatchedSparseQSA {
     /// (`dtypes`, the configured value partitions). Returns (kinds checked,
     /// failed); nothing on another GPU or when off.
     static func preCheck(
-        gqa: Int, dtypes: [DType], environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        gqa: Int, dtypes: [DType], verify: Bool = false,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (checked: Int, failed: Int) {
         guard architectureVerified, Device.defaultDevice().deviceType == .gpu,
             qwen4SparseGQAGroups.contains(gqa)
@@ -570,7 +582,7 @@ enum Qwen4ExpBatchedSparseQSA {
         var failed = 0
         for dtype in dtypes {
             let kind = Kind(gqa: gqa, dtype: String(describing: dtype), partitions: partitions)
-            if let known = verdict(kind) {
+            if !verify, let known = verdict(kind) {
                 if !known { failed += 1 }
                 continue
             }
@@ -581,9 +593,10 @@ enum Qwen4ExpBatchedSparseQSA {
                 && check(
                     gqa: gqa, dtype: dtype, partitions: partitions,
                     rowOffsets: [2_051, 4_442, 9_003, 16_389, 33_000])
-                && check(
-                    gqa: gqa, dtype: dtype, partitions: partitions,
-                    rowOffsets: [2_051, 16_389], width: 4)
+                && (!verify
+                    || check(
+                        gqa: gqa, dtype: dtype, partitions: partitions,
+                        rowOffsets: [2_051, 16_389], width: 4))
             lock.withLock { verdicts[kind] = same }
             if !same { failed += 1 }
         }

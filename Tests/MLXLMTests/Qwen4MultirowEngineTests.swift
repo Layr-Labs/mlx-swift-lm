@@ -998,7 +998,8 @@ struct Qwen4MultirowEngineTests {
         let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
             productionAttentionModel()
         }
-        #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
+        let eligible = Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
+        #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == eligible)
         #expect(!off.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
         wide.prepareSparseRowsSelfChecks()
         let requests = Self.budgetRequests([
@@ -1014,7 +1015,7 @@ struct Qwen4MultirowEngineTests {
             let together = try await budgetRun(wide, depth: 0, rows: batch.count, batch)
             let after = Qwen4ExpWideSelectInvocation.snapshot()
             print("qwen4 wide sparse select rows \(batch.count): \(before) -> \(after)")
-            if Qwen4ExpBatchedSparseQSA.architectureVerified {
+            if eligible && Qwen4ExpBatchedSparseQSA.architectureVerified {
                 #expect(after > before)
             }
             for request in batch {

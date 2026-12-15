@@ -1045,6 +1045,7 @@ final class Qwen4ExpAttention: Module {
     /// Exact multirow sparse decode rows attend in one batched launch pair
     /// (`Qwen4ExpBatchedSparseQSA`, `qwen4_moe` by default).
     let batchedSparseRows: Bool
+    let batchedSparseVerify: Bool
     /// ... and select their blocks in one score and one top-k launch
     /// (`Qwen4ExpBatchedSparseSelect`, `qwen4_moe` by default).
     let batchedSparseSelect: Bool
@@ -1096,8 +1097,10 @@ final class Qwen4ExpAttention: Module {
         self.batchedSparseSelect =
             decodeSelector && batchedSparseRows
             && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
+        self.batchedSparseVerify = selectorV2 && Qwen4ExpBatchedSparseQSA.verifyEnabled()
         self.wideSparseSelect =
-            selectorV2 && batchedSparseSelect && Qwen4ExpWideSelect.applies(modelType: args.modelType)
+            selectorV2 && batchedSparseSelect
+            && Qwen4ExpWideSelect.applies(modelType: args.modelType)
         self.denseDecodeRead = Qwen4ExpDenseDecodeRead.applies(modelType: args.modelType)
         self.denseRowsRead = Qwen4ExpDenseRowsRead.applies(modelType: args.modelType)
         self.asyncIndexerRelease = Qwen4ExpAsyncIndexerRelease.applies(modelType: args.modelType)
@@ -1256,7 +1259,8 @@ final class Qwen4ExpAttention: Module {
             // their attention to one batched launch pair
             // (`Qwen4ExpBatchedSparseQSA`, this call's collector).
             let sparseRows =
-                batchedSparseRows && (1 ... 6).contains(L)
+                batchedSparseRows
+                    && Qwen4ExpBatchedSparseQSA.batches(width: L, verify: batchedSparseVerify)
                     && maximumBatchRows == Qwen4ExpMultirow.maximumRows
                 ? Qwen4ExpBatchedSparseQSA.Collector(
                     rows: B, width: L, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
@@ -1890,10 +1894,14 @@ final class Qwen4ExpAttention: Module {
             headDim == Qwen4ExpBatchedSparseQSA.headDim
         else { return (0, 0) }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(qNorm.weight.dtype)
-        let rows = Qwen4ExpBatchedSparseQSA.preCheck(gqa: attentionHeads / kvHeads, dtypes: [dtype])
+        let rows = Qwen4ExpBatchedSparseQSA.preCheck(
+            gqa: attentionHeads / kvHeads, dtypes: [dtype], verify: batchedSparseVerify)
         guard batchedSparseSelect else { return rows }
-        let select = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [dtype])
-        let wide = wideSparseSelect ? Qwen4ExpWideSelect.preCheck(dtypes: [dtype]) : (0, 0)
+        let select = Qwen4ExpBatchedSparseSelect.preCheck(
+            dtypes: [dtype], verify: batchedSparseVerify)
+        let wide =
+            wideSparseSelect
+            ? Qwen4ExpWideSelect.preCheck(dtypes: [dtype], verify: batchedSparseVerify) : (0, 0)
         return (
             rows.checked + select.checked + wide.0, rows.failed + select.failed + wide.1
         )
