@@ -216,6 +216,162 @@ extension KernelTests {
             }
         }
 
+        /// Every table width (2 ... `maxRows`) on its own table geometry,
+        /// launched directly (no self-check in the way): each row keeps its
+        /// one-row bits, through several window chunks (9 ... 16 rows) and the
+        /// partial last chunks of the prime widths (11 and 13 rows: 3 and 1
+        /// rows at `TC = 4`). The GDN in-projection and 4096 -> 2048 banks at
+        /// 8 bits, the 6-bit 248,320-row head (random packed bits, no float
+        /// copy) and the QSA fold. Widths on different runtime paths never
+        /// share a verdict, and no other bits or shape takes the tile.
+        @Test
+        func tableWidthsKeepTheirOneRowBitsThroughSixteenRows() throws {
+            let maxRows = Qwen4ExpTileQMV.maxRows
+            let head = 248_320
+            let shapes: [(inputs: Int, outputs: Int, bits: Int)] = [
+                (2048, 12_352, 8), (4096, 2048, 8), (2048, head, 6),
+            ]
+            var compared = 0
+            for (index, shape) in shapes.enumerated() {
+                let seed = UInt64(6_900 + index)
+                let bank: (weight: MLXArray, scales: MLXArray, biases: MLXArray)
+                if shape.outputs == head {
+                    let packedShape = [shape.outputs, shape.inputs * shape.bits / 32]
+                    let high = MLXRandom.randInt(
+                        0 ..< Int32(1 << 16), packedShape, key: MLXRandom.key(seed))
+                    let low = MLXRandom.randInt(
+                        0 ..< Int32(1 << 16), packedShape, key: MLXRandom.key(seed + 1))
+                    let scales =
+                        (abs(
+                            MLXRandom.normal(
+                                [shape.outputs, shape.inputs / 64], key: MLXRandom.key(seed + 2)))
+                        * Float(0.002) + Float(0.002)).asType(.bfloat16)
+                    bank = (
+                        high.asType(.uint32) * MLXArray(UInt32(1 << 16)) + low.asType(.uint32),
+                        scales, (scales.asType(.float32) * Float(-32)).asType(.bfloat16)
+                    )
+                    eval(bank.weight, bank.scales, bank.biases)
+                } else {
+                    bank = Support.packed(
+                        [shape.outputs, shape.inputs], bits: shape.bits, groupSize: 64,
+                        seed: seed)
+                }
+                let x = Support.input([maxRows, 1, shape.inputs], seed: seed + 50)
+                let ones = try (0 ..< maxRows).map { row in
+                    try #require(
+                        Qwen4ExpAffineQMV.tryMatmul(
+                            x: x[row ..< row + 1], weight: bank.weight, scales: bank.scales,
+                            biases: bank.biases, bits: shape.bits, groupSize: 64,
+                            environment: [:]))
+                }
+                for rows in 2 ... maxRows {
+                    let geometry = try #require(
+                        Qwen4ExpTileQMV.geometry(
+                            rows: rows, inputDim: shape.inputs, outputDim: shape.outputs,
+                            bits: shape.bits), "\(shape) rows=\(rows)")
+                    let y = try #require(
+                        Qwen4ExpTileQMV.apply(
+                            x: x[0 ..< rows].reshaped(1, rows, shape.inputs),
+                            weight: bank.weight, scales: bank.scales, biases: bank.biases,
+                            bits: shape.bits, groupSize: 64, rows: rows,
+                            outputShape: [1, rows, shape.outputs], geometry: geometry))
+                    eval(y)
+                    for row in 0 ..< rows {
+                        compared += 1
+                        #expect(
+                            Support.isEqual(
+                                y[0..., row ..< row + 1].reshaped(1, 1, shape.outputs), ones[row]),
+                            "\(shape) rows=\(rows) \(geometry) row \(row)")
+                    }
+                }
+                // Widths on different paths of one compiled tile never share
+                // a verdict: a lone chunk vs several, a last chunk of 3 vs 1.
+                func key(_ rows: Int) throws -> String {
+                    let geometry = try #require(
+                        Qwen4ExpTileQMV.geometry(
+                            rows: rows, inputDim: shape.inputs, outputDim: shape.outputs,
+                            bits: shape.bits))
+                    return Qwen4ExpTileQMV.kind(
+                        bits: shape.bits, groupSize: 64, inputDim: shape.inputs,
+                        outputDim: shape.outputs, rows: rows, geometry: geometry,
+                        dtype: .bfloat16)
+                }
+                #expect(try key(11) != key(13), "\(shape)")
+                for bits in [4, 5, 7] {
+                    #expect(
+                        (1 ... maxRows + 1).allSatisfy {
+                            Qwen4ExpTileQMV.geometry(
+                                rows: $0, inputDim: shape.inputs, outputDim: shape.outputs,
+                                bits: bits) == nil
+                        }, "\(shape) bits=\(bits)")
+                }
+                for (inputs, outputs) in [
+                    (shape.inputs, shape.outputs + 64), (shape.inputs + 512, shape.outputs),
+                ] {
+                    #expect(
+                        (1 ... maxRows + 1).allSatisfy {
+                            Qwen4ExpTileQMV.geometry(
+                                rows: $0, inputDim: inputs, outputDim: outputs,
+                                bits: shape.bits) == nil
+                        }, "\(inputs) x \(outputs)")
+                }
+                Memory.clearCache()
+            }
+            // The in-projection runs 3 rows in one chunk and 9 in three.
+            let three = try #require(
+                Qwen4ExpTileQMV.geometry(rows: 3, inputDim: 2048, outputDim: 12_352, bits: 8))
+            let nine = try #require(
+                Qwen4ExpTileQMV.geometry(rows: 9, inputDim: 2048, outputDim: 12_352, bits: 8))
+            #expect(
+                three.rowsPerSimdgroup == nine.rowsPerSimdgroup
+                    && three.rowsPerThreadgroup == nine.rowsPerThreadgroup)
+            #expect(
+                Qwen4ExpTileQMV.kind(
+                    bits: 8, groupSize: 64, inputDim: 2048, outputDim: 12_352, rows: 3,
+                    geometry: three, dtype: .bfloat16)
+                    != Qwen4ExpTileQMV.kind(
+                        bits: 8, groupSize: 64, inputDim: 2048, outputDim: 12_352, rows: 9,
+                        geometry: nine, dtype: .bfloat16))
+
+            // The QSA fold at every width its table serves.
+            let banks = Support.foldTableOutputs.enumerated().map { (p, n) in
+                Support.packed([n, 2048], bits: 8, groupSize: 64, seed: UInt64(6_950 + p))
+            }
+            let projections = banks.map { ($0.weight, $0.scales, $0.biases, 8, 64) }
+            let x = Support.input([maxRows, 1, 2048], seed: 6_960)
+            let ones = try (0 ..< maxRows).map { row in
+                try #require(
+                    Qwen4ExpAffineQMV.tryMulti(
+                        x: x[row ..< row + 1], projections: projections, environment: [:]))
+            }
+            for rows in 2 ... maxRows {
+                guard
+                    let geometry = Qwen4ExpTileQMV.foldGeometry(
+                        rows: rows, inputDim: 2048, outputDims: Support.foldTableOutputs,
+                        bits: 8, groupSize: 64)
+                else {
+                    #expect(rows == 2, "only two rows keep the grouped fold")
+                    continue
+                }
+                let ys = try #require(
+                    Qwen4ExpTileQMV.applyFold(
+                        x: x[0 ..< rows].reshaped(1, rows, 2048), projections: projections,
+                        rows: rows, leading: [1, rows], geometry: geometry))
+                eval(ys)
+                for p in 0 ..< projections.count {
+                    for row in 0 ..< rows {
+                        compared += 1
+                        let one = ones[row][p]
+                        #expect(
+                            Support.isEqual(ys[p][0..., row ..< row + 1].reshaped(one.shape), one),
+                            "fold rows=\(rows) \(geometry) p\(p) row \(row)")
+                    }
+                }
+            }
+            #expect(compared > 0)
+            Memory.clearCache()
+        }
+
         /// The first-use self-check: a kind that fails it is never used (the
         /// call keeps its route, same values) and the verdict sticks; a kind
         /// that passes it is used from then on.
@@ -257,8 +413,10 @@ extension KernelTests {
         }
 
         /// The load-time pre-check: every table width of a bank gets a verdict
-        /// (in-projection: 8 kinds, 4096 -> 2048 projection: 6 kinds); a
-        /// second pre-check checks nothing; a call then takes the tile with no
+        /// (in-projection: 13 kinds, 4096 -> 2048 projection: 11 kinds; one
+        /// per runtime path, so widths that predicate a different last chunk
+        /// or run several chunks are checked on their own); a second
+        /// pre-check checks nothing; a call then takes the tile with no
         /// first-use check, with the row-alone bits.
         @Test
         func preCheckCoversEveryTableWidthBeforeFirstUse() throws {
@@ -270,7 +428,9 @@ extension KernelTests {
                 let first = Qwen4ExpAffineQMV.preCheckTiles(
                     weight: packed.weight, scales: packed.scales, biases: packed.biases, bits: 8,
                     groupSize: 64)
-                let expectedChecked = shape.0 == 2048 ? 8 : 6
+                let expectedChecked = Support.tableKindCount(
+                    inputDim: shape.0, outputDim: shape.1, bits: 8)
+                #expect(expectedChecked == (shape.0 == 2048 ? 13 : 11), "\(shape)")
                 #expect(first.checked == expectedChecked && first.failed == 0, "\(shape): \(first)")
                 for rows in 2 ... 16 {
                     let geometry = try #require(
@@ -488,7 +648,8 @@ extension KernelTests {
             Qwen4ExpTileQMV.resetForTesting()
             defer { Qwen4ExpTileQMV.resetForTesting() }
             let pre = Qwen4ExpAffineQMV.preCheckFoldTiles(projections: projections)
-            #expect(pre.checked == 7 && pre.failed == 0, "\(pre)")
+            #expect(Support.foldTablePathCount == 12)
+            #expect(pre.checked == Support.foldTablePathCount && pre.failed == 0, "\(pre)")
             let x = Support.input([16, 1, 2048], seed: 6_850)
             func fold(_ input: MLXArray, tile: Bool?) throws -> [MLXArray] {
                 let ys = try #require(

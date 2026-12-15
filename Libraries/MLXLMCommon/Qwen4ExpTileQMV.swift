@@ -139,8 +139,8 @@ public enum Qwen4ExpTileQMV {
     // never used in this process; its calls keep the earlier route.
     //
     // `preCheck` runs every kind of a bank's table at model load
-    // (`Qwen4ExpTextModel.prepare`, `qwen4_moe`: 30 kinds across GDN, o_proj,
-    // head, and QSA fold, 9 of them the head's), so serving never
+    // (`Qwen4ExpTextModel.prepare`, `qwen4_moe`: 49 kinds across GDN, o_proj,
+    // head, and QSA fold, 13 of them the head's), so serving never
     // syncs on a first call. The first-use check in `checkedApply` is only the
     // fallback for a kind that was not pre-checked; it evaluates, so a call
     // site inside an MLX `compile` trace must have been pre-checked (every
@@ -163,17 +163,30 @@ public enum Qwen4ExpTileQMV {
     /// Tests only: make every self-check fail (the fallback path).
     @TaskLocal public static var failSelfCheckForTesting = false
 
-    /// A compiled tile and the width it runs: every template value and whether
-    /// the last chunk is partial. Widths that compile the same `(R, TC, PARTIAL)`
-    /// pipeline share one verdict so load-time self-check covers 2 ... 16 with
-    /// minimal extra probes.
+    /// A compiled tile and the path a width takes through it: every template
+    /// value, then one chunk or several, and how many rows the last chunk
+    /// keeps (`widthPath`). Widths on the same path share one verdict.
     static func kind(
         bits: Int, groupSize: Int, inputDim: Int, outputDim: Int, rows: Int,
         geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int), dtype: DType
     ) -> String {
-        let widthTag = rows % geometry.rowsPerThreadgroup == 0 ? "full" : "partial"
-        return "b\(bits) g\(groupSize) k\(inputDim) n\(outputDim) \(widthTag)"
+        let path = widthPath(rows: rows, geometry: geometry)
+        return "b\(bits) g\(groupSize) k\(inputDim) n\(outputDim) \(path)"
             + " r\(geometry.rowsPerSimdgroup) tc\(geometry.rowsPerThreadgroup) \(dtype)"
+    }
+
+    /// `PARTIAL` and the chunk index are the only things a width changes in
+    /// one compiled tile. A partial last chunk predicates on its row count,
+    /// so 11 rows (last chunk 3) and 13 rows (last chunk 1) at `TC = 4` take
+    /// different branches; a later chunk offsets `x` and `y`. Each path gets
+    /// its own self-check.
+    static func widthPath(
+        rows: Int, geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)
+    ) -> String {
+        let tc = geometry.rowsPerThreadgroup
+        let chunks = (rows + tc - 1) / tc
+        let last = rows - (chunks - 1) * tc
+        return "\(chunks == 1 ? "one" : "many")-chunk last\(last)"
     }
 
     /// The tile for `rows` vectors of `x` once its kind has matched
@@ -456,7 +469,7 @@ extension Qwen4ExpTileQMV {
     static let qsaFoldEnvironmentKey = "DARKBLOOM_QWEN4_QSA_TILE"
 
     /// `qsaFoldEnvironmentKey` as this process started with it: the QSA
-    /// q / k / v / indexer projection fold's 3 ... 8-row calls on the
+    /// q / k / v / indexer projection fold's 3 ... `maxRows`-row calls on the
     /// multi-projection tile. On unless `0/false/no/off`.
     public static let qsaFoldEnabledInProcess: Bool = qsaFoldEnabled(
         environment: Qwen4ExpEnvironment.snapshot)
@@ -509,9 +522,9 @@ extension Qwen4ExpTileQMV {
     ) -> String {
         let first = projections[0]
         let sizes = projections.map { String($0.weight.dim(0)) }.joined(separator: "/")
-        let widthTag = rows % geometry.rowsPerThreadgroup == 0 ? "full" : "partial"
+        let path = widthPath(rows: rows, geometry: geometry)
         return "fold b\(first.bits) g\(first.groupSize) k\(first.scales.dim(1) * first.groupSize)"
-            + " n\(sizes) \(widthTag) r\(geometry.rowsPerSimdgroup)"
+            + " n\(sizes) \(path) r\(geometry.rowsPerSimdgroup)"
             + " tc\(geometry.rowsPerThreadgroup) \(first.scales.dtype)"
     }
 
