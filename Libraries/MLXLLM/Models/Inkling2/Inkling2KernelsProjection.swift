@@ -56,14 +56,32 @@ extension Inkling2Kernels {
             const device T* row0 = w + size_t(nb) * K;
             const ink2_rows_contiguous src{start};
             const int rb = count <= 8 ? 1 : count <= 16 ? 2 : count <= 32 ? 4 : 8;
-            if (rb == 1) {
+            if constexpr (MAXRB == 1) {
                 ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
-            } else if (rb == 2) {
-                ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
-            } else if (rb == 4) {
-                ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+            } else if constexpr (MAXRB == 2) {
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
+            } else if constexpr (MAXRB == 4) {
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 2) {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
             } else {
-                ink2_mma_tile<T, T, 0, K, SK, 8, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 2) {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 4) {
+                    ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 8, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // Split-K partials added in order; outputs below a simdgroup's first

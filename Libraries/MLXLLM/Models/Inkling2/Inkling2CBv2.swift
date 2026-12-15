@@ -386,6 +386,23 @@ final class Inkling2EngineStepState: Inkling2StepState {
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
     }
 
+    func attendFusedPrep(
+        slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool, prepacked: Bool)? {
+        guard let pagedCore = core as? Inkling2KernelAttentionCore,
+            caches[slot] is PagedLayerCache
+        else { return nil }
+        pendingFlushSlots.append(slot)
+        return pagedCore.attendFusedPrep(
+            slot: slot, cache: caches[slot], batch: batch, queries: queries,
+            queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            window: window, scale: scale, relativeProjection: relativeProjection,
+            prep: prep, fallback: fallback)
+    }
+
     private func hasPendingWriteFault() -> Bool {
         if let pagedCaches {
             return pendingFlushSlots.contains { pagedCaches[$0].qwen4HasWriteFault }
@@ -673,6 +690,7 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
+        model.clearLayerRoutingHints()
         let length = inputEmbedding?.dim(1) ?? inputs.dim(1)
         let finalLayer: Int? =
             invariantPrefillBlockRows == nil && length > Self.promptHeadRows

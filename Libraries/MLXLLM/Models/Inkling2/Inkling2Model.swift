@@ -35,6 +35,70 @@ public final class Inkling2FullSequenceState: Inkling2StepState {
 /// under the key `visitCount`.
 public typealias Inkling2CapturedHidden = [Int: MLXArray]
 
+private final class Inkling2PreparedModelCell: @unchecked Sendable {
+    final class Snapshot: @unchecked Sendable {
+        let dtype: DType
+        let hidden: Int
+        let layers: [Inkling2Kernels.PreparedLayer?]
+        let messageQuerySrc, messageQueryFP32: MLXArray
+        init(
+            _ dtype: DType, _ hidden: Int, _ layers: [Inkling2Kernels.PreparedLayer?],
+            _ src: MLXArray, _ fp32: MLXArray
+        ) {
+            self.dtype = dtype
+            self.hidden = hidden
+            self.layers = layers
+            self.messageQuerySrc = src
+            self.messageQueryFP32 = fp32
+        }
+    }
+
+    private let lock = NSLock()
+    private var current: Snapshot?
+
+    func invalidate() {
+        let dropped: Snapshot? = lock.withLock {
+            let prev = current
+            current = nil
+            return prev
+        }
+        for layer in dropped?.layers ?? [] { layer?.clearExpertIds() }
+    }
+
+    func clearExpertIds() {
+        let snap = lock.withLock { current }
+        for layer in snap?.layers ?? [] { layer?.clearExpertIds() }
+    }
+
+    func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
+        let mq = model.messageInput.query
+        if let s = lock.withLock({ current }), s.dtype == dtype, s.hidden == hidden,
+            s.messageQuerySrc === mq
+        {
+            return s
+        }
+        let prepared = model.layers.map {
+            Inkling2Kernels.prepareLayer($0, dtype: dtype, hidden: hidden)
+        }
+        let built = Snapshot(
+            dtype, hidden, prepared, mq, mq.dtype == .float32 ? mq : mq.asType(.float32))
+        let replaced: Snapshot? = lock.withLock {
+            let prev = current
+            current = built
+            return prev
+        }
+        for layer in replaced?.layers ?? [] { layer?.clearExpertIds() }
+        return built
+    }
+
+    func prepare(for model: Inkling2TextModel, dtype: DType) {
+        let s = snapshot(for: model, dtype: dtype, hidden: model.configuration.hiddenSize)
+        var v = s.layers.compactMap { $0?.preparedViewsToEval }.flatMap { $0 }
+        if s.messageQueryFP32 !== s.messageQuerySrc { v.append(s.messageQueryFP32) }
+        if !v.isEmpty { eval(v) }
+    }
+}
+
 public final class Inkling2TextModel: Module {
     public let configuration: Inkling2TextConfiguration
     @ModuleInfo(key: "embed") var embedding: Embedding
@@ -43,6 +107,7 @@ public final class Inkling2TextModel: Module {
     @ModuleInfo(key: "message_input") var messageInput: Inkling2MessageAttentionResidual
     @ModuleInfo(key: "final_input") var finalInput: Inkling2BlockAttentionResidual
     @ModuleInfo(key: "norm") var norm: Inkling2RMSNorm
+    private let _prepared = Inkling2PreparedModelCell()
 
     public init(_ c: Inkling2TextConfiguration, expertFormat: Inkling2ExpertFormat = .dense) {
         configuration = c
@@ -59,15 +124,31 @@ public final class Inkling2TextModel: Module {
     }
 
     deinit {
+        _prepared.invalidate()
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
         Inkling2StageFusion.invalidateSigmoidTable()
+        Inkling2BytesProjection.invalidate(self)
+        Inkling2NVFP4Scales5.invalidate(self)
+        Inkling2Kernels.invalidateHalfCopies(for: self)
     }
 
-    func invalidateDecodeProjections() {
+    func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
+
+    func clearLayerRoutingHints() { _prepared.clearExpertIds() }
+
+    func preparedLayersSnapshot(dtype: DType, hidden: Int) -> [Inkling2Kernels.PreparedLayer?] {
+        _prepared.snapshot(for: self, dtype: dtype, hidden: hidden).layers
+    }
+
+    func invalidateDecodeProjections(lmHead: MLXArray? = nil) {
+        _prepared.invalidate()
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
         Inkling2StageFusion.invalidateSigmoidTable()
+        Inkling2BytesProjection.invalidate(self, lmHead: lmHead)
+        Inkling2NVFP4Scales5.invalidate(self)
+        Inkling2Kernels.invalidateHalfCopies(for: self)
         for layer in layers { layer.invalidatePreparedState() }
     }
 
@@ -110,6 +191,25 @@ public final class Inkling2TextModel: Module {
 
     /// `norm(final_input(blocks, hidden))` in the model dtype of `hidden`.
     public func finalNorm(blocks: [MLXArray], hidden: MLXArray, dtype: DType) -> MLXArray {
+        if Inkling2RowExact.active, Inkling2Kernels.fusedLayerActive,
+            hidden.ndim >= 2, Inkling2Kernels.supportsActivation(dtype),
+            Inkling2Kernels.supportsActivation(norm.weight.dtype),
+            hidden.dtype == dtype || hidden.dtype == .float32,
+            blocks.count <= 6, blocks.allSatisfy({ $0.dtype == dtype && $0.shape == hidden.shape })
+        {
+            let h = hidden.dim(-1)
+            let rows = hidden.size / h
+            if h % 32 == 0, rows > 0 {
+                let fq = finalInput.query
+                let out = Inkling2Kernels.rowMix(
+                    partial: hidden.reshaped(rows, h), convolved: nil,
+                    blocks: blocks.map { $0.reshaped(rows, h) },
+                    queries: fq.dtype == .float32 ? fq : fq.asType(.float32),
+                    norms: [norm.weight], gates: false, messages: nil, msg0: 0,
+                    eps: norm.eps, dtype: dtype, rows: rows, hidden: h)[0]
+                return out.squeezed(axis: 0).reshaped(hidden.shape)
+            }
+        }
         if !Inkling2RowExact.active,
             let fused = Inkling2ResidualMix.mixNormCast1(
                 queries: finalInput.query, states: blocks + [hidden], norm: norm, dtype: dtype)
@@ -153,7 +253,12 @@ public final class Inkling2TextModel: Module {
 
         let rowExact = Inkling2RowExact.active
         let isLongPrefill = !rowExact && inputs.dim(1) > 16 && Inkling2Diagnostics.section == nil
-        let engine = state as? Inkling2EngineStepState
+        let stepCtx =
+            (rowExact && Inkling2Kernels.fusedLayerActive)
+            ? Inkling2Kernels.StepContext(inputs: inputs, state: state) : nil
+        let snap = stepCtx.map { _prepared.snapshot(for: self, dtype: $0.dtype, hidden: $0.h) }
+        var preparedLayers = snap?.layers
+        let engine = stepCtx?.engine ?? (state as? Inkling2EngineStepState)
         let totalVisits = c.visitCount
         let dropPrefix =
             lastRowOnly && Inkling2PromptTail.enabled && !rowExact && capture.isEmpty
@@ -162,23 +267,48 @@ public final class Inkling2TextModel: Module {
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
 
         func run(
-            _ layer: Int, pass: Int, messages: MLXArray?,
+            _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
             factoredMessages: Inkling2FactoredMessages? = nil
         ) {
             if !capture.isEmpty, capture.contains(visit) { captured[visit] = hidden }
             let decoder = layers[layer]
             let slot = c.slot(layer: layer, pass: pass)
-            let next: MLXArray
-            if dropPrefix && visit == totalVisits - 1 {
-                next = Inkling2PromptTail.$dropPrefix.withValue(true) {
-                    decoder(
-                        hidden, blocks: blocks, messages: messages,
-                        factoredMessages: factoredMessages, slot: slot, state: state)
+            let prep: Inkling2Kernels.PreparedLayer?
+            if let step = stepCtx, let candidate = preparedLayers?[layer] {
+                if (pass != 0 && visitOutput == nil)
+                    || candidate.matches(decoder, dtype: step.dtype, hidden: step.h)
+                {
+                    prep = candidate
+                } else {
+                    prep = nil
+                    if visitOutput == nil { preparedLayers?[layer] = nil }
                 }
             } else {
-                next = decoder(
-                    hidden, blocks: blocks, messages: messages,
-                    factoredMessages: factoredMessages, slot: slot, state: state)
+                prep = nil
+            }
+            let next: MLXArray
+            if let step = stepCtx, let prep,
+                let y = Inkling2Kernels.decoderLayer(
+                    decoder, prepared: prep, hidden, blocks: blocks,
+                    flatMessages: flatMessages, messages: messages, slot: slot, state: state,
+                    step: step)
+            {
+                next = y
+            } else {
+                let full =
+                    messages
+                    ?? flatMessages?.reshaped(inputs.dim(0), inputs.dim(1), 4, inputs.dim(2))
+                if dropPrefix && visit == totalVisits - 1 {
+                    next = Inkling2PromptTail.$dropPrefix.withValue(true) {
+                        decoder(
+                            hidden, blocks: blocks, messages: full,
+                            factoredMessages: factoredMessages, slot: slot, state: state)
+                    }
+                } else {
+                    next = decoder(
+                        hidden, blocks: blocks, messages: full,
+                        factoredMessages: factoredMessages, slot: slot, state: state)
+                }
             }
             if decoder.isBlockBoundary { blocks.append(hidden) }
             hidden = next
@@ -206,13 +336,20 @@ public final class Inkling2TextModel: Module {
             // Row-exact steps take every loop layer's messages from one kernel
             // launch per pass (decode kernels); prefill factors the 2-state
             // mix across all loop layers in one pass when eligible.
-            let precomputed =
-                rowExact
+            let precomputedFlat: MLXArray? = stepCtx.flatMap { step in
+                snap.flatMap {
+                    Inkling2Kernels.loopMessagesFlat(
+                        queries: $0.messageQueryFP32, blocks: previousBlocks,
+                        partial: previousHidden, launchCache: step.launchCache)
+                }
+            }
+            let precomputed: MLXArray? =
+                (precomputedFlat == nil && rowExact)
                 ? Inkling2Kernels.loopMessages(
                     queries: messageInput.query, blocks: previousBlocks, partial: previousHidden)
                 : nil
             let precomputedFactored =
-                (!rowExact && precomputed == nil
+                (!rowExact && precomputedFlat == nil && precomputed == nil
                     && Inkling2StageFusion.active && Inkling2StageFusion.messageGateNormFuseEnabled
                     && Inkling2StageFusion.rmsNormCastFuseEnabled && Inkling2GateInput.enabled
                     && Inkling2ExactFP32.active && Inkling2Diagnostics.section == nil
@@ -221,7 +358,11 @@ public final class Inkling2TextModel: Module {
                     queries: messageInput.query, s0: previousBlocks[0], s1: previousHidden)
                 : nil
             for (i, layer) in (c.loop.coreStart ..< c.loop.coreEnd).enumerated() {
-                if let pf = precomputedFactored {
+                if let precomputedFlat {
+                    run(
+                        layer, pass: pass, messages: nil,
+                        flatMessages: Inkling2Kernels.plane(precomputedFlat, i))
+                } else if let pf = precomputedFactored {
                     let f = Inkling2FactoredMessages(
                         s0: pf.s0, s1: pf.s1, inv0: pf.inv0, inv1: pf.inv1,
                         weights: pf.weights[i ..< i + 1].squeezed(axis: 0))
@@ -305,6 +446,12 @@ public final class Inkling2Model: Module, LLMModel {
     /// FP32 softcapped logits for normed hidden states.
     public func logits(_ hidden: MLXArray) -> MLXArray {
         if let placeholder = certifiedLogits(hidden) { return placeholder }
+        if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
+            let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
+        {
+            return Inkling2Math.softcap(
+                coded.asType(.float32), configuration.text.finalLogitSoftcap)
+        }
         return Inkling2RowExact.withPrefill(blockRows: invariantPrefillBlockRows) {
             Inkling2Math.softcap(
                 // Prefill needs one row here; 64-row calls keep it cheap and invariant.
@@ -355,9 +502,20 @@ public final class Inkling2Model: Module, LLMModel {
 
     public func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
 
+    deinit {
+        Inkling2BytesProjection.invalidate(weights: [lmHead.weight])
+    }
+
+    /// Evicts all prepared layer snapshots, fused decode projections, and lossless codec caches
+    /// for this model (including `lmHead` coded banks and expert scale/tile/plane caches).
+    public func invalidateDecodeProjections() {
+        model.invalidateDecodeProjections(lmHead: lmHead.weight)
+    }
+
     /// `LanguageModel.prepare()`: concatenated attention projections and
     /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`),
-    /// plus exact BF16 router/gate weight copies and M5 NAX MoE prefill warmup.
+    /// exact BF16 router/gate weight copies, M5 NAX MoE prefill warmup, fused
+    /// decode layer views, and GPU-verified 0-ULP lossless codec banks.
     public func prepare() throws {
         let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
         let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive
@@ -373,6 +531,7 @@ public final class Inkling2Model: Module, LLMModel {
                 }
             }
         }
+        model.prepareFusedLayers(dtype: activationDType)
         if Inkling2MoEPrefill.active {
             if let first = model.layers.first,
                 first.mlp.gateSoftcap.isFinite, first.mlp.gateSoftcap > 0,
@@ -383,6 +542,9 @@ public final class Inkling2Model: Module, LLMModel {
             }
             Inkling2MoEPrefill.warm(self)
         }
+        Inkling2BytesProjection.warm(self)
+        Inkling2NVFP4Scales5.warm(self)
+        Inkling2Kernels.prepareThreeRowGateUp(self)
     }
 
     /// A parameter update anywhere below drops the concatenated projections
@@ -391,7 +553,7 @@ public final class Inkling2Model: Module, LLMModel {
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        model.invalidateDecodeProjections()
+        invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }

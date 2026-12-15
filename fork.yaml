@@ -864,7 +864,16 @@ def:
             and last-visit prompt-tail pruning on `cbv2RecurrentPrefill`, with production kill
             switches (`DARKBLOOM_INKLING2_NAX_PREFILL=0`, `DARKBLOOM_INKLING2_STAGE_FUSION=0`,
             `DARKBLOOM_INKLING2_EXACT_ROUTER=0`, `DARKBLOOM_INKLING2_PROMPT_TAIL=0`,
-            `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0`) and weight-cache invalidation on model teardown. The image processor refuses a request of more than 64 images before it decodes
+            `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0`) and weight-cache invalidation on model teardown.
+            Decode uses opt-in GPU-verified `0-ULP` lossless codecs (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1`;
+            `Inkling2BytesProjection` 12-bit BF16 window, `Inkling2NVFP4Scales5` `SC5_MODE6` + expert
+            weight tiles, `Inkling2MXPlane` MXFP8 `SC3`), 8-simdgroup split-phase paged attention
+            (`fused8Body`/`split8Body`/`sequential8Body`/`fused8PrepBody` with `w21RingBias`
+            bounded to `extent == 1024, 64 <= l <= 1024`), fused decode layers with slot/request-scoped
+            `prevExpertIdsBySlot` tenant isolation, `<= 24 KB` non-NAX TG caps, production switches
+            (`DARKBLOOM_INKLING2_LOSSLESS_CODEC`, `DARKBLOOM_INKLING2_PAGED8=0`,
+            `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0`), and full codec cache eviction on
+            `invalidateDecodeProjections()` / `deinit`. The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
