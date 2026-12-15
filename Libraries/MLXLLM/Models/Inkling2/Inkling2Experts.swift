@@ -237,7 +237,8 @@ final class Inkling2SparseMoE: Module {
         if !Inkling2RowExact.active, let y = Inkling2MoEPrefill.sparseMoE(self, x) { return y }
         let shape = x.shape
         let flat = x.reshaped(-1, shape.last!)
-        let (indices, weights) = router(flat)
+        let (indices, weights) =
+            Inkling2ExactFP32.routePrefill(router, flat, sortAscending: false) ?? router(flat)
         Inkling2Diagnostics.section?("router", [indices, weights])
         let rows = expandedDimensions(flat, axes: [-2, -3])
         // Sorting groups rows by expert for the tiled kernel. Decode steps

@@ -857,7 +857,13 @@ def:
             The seam binds segment pages in place only when each page's local index fits the 24 bits of its
             table entry; otherwise the call reads the gathered copy. The grouped expert row and pair knobs
             (`DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`, `_FROM`, `_TILE_AT`, `_UP_ROWS`) ignore values outside
-            their ranges. The image processor refuses a request of more than 64 images before it decodes
+            their ranges. Prefill uses M5-gated Metal 4 NAX MoE/GEMM/router kernels (`isNAXAvailable`,
+            0-ULP GPU-verified `deqFast`, opt-out `RegNax` repacked expert cache via
+            `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0`), `<= 24 KB` TG-capped M1–M4 fallback tiles, fused
+            prefill stage/residual/projection kernels, and last-visit prompt-tail pruning on
+            `cbv2RecurrentPrefill`, with production kill switches (`DARKBLOOM_INKLING2_NAX_PREFILL=0`,
+            `DARKBLOOM_INKLING2_STAGE_FUSION=0`, `DARKBLOOM_INKLING2_EXACT_ROUTER=0`) and weight-cache
+            invalidation on model teardown. The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
