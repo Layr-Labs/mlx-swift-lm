@@ -346,7 +346,7 @@ public final class SchedulerV2 {
     /// (`maxFinishingClaimsPerPartialPrefill`); pruned to live mid-prefill rows.
     /// `rollback(_:)` does not undo a count, so a rolled-back claim still
     /// spends one of the row's passes (conservative: fewer claims, never more).
-    private var finishingClaimsPassed: [CBv2RequestID: Int] = [:]
+    private(set) var finishingClaimsPassed: [CBv2RequestID: Int] = [:]
     /// The most claims one mid-prefill row is passed by under the fixed grid:
     /// each costs it one step, so its extra wait is at most this many cells.
     static let maxFinishingClaimsPerPartialPrefill = 2
