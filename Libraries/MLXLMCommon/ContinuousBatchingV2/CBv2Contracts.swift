@@ -1787,3 +1787,68 @@ package protocol MiMoV26BlockBatchAllocatingModel: AnyObject {
     var cbv2MiMoBlockBatchLayerCount: Int? { get }
     func cbv2TryInstallBlockBatchBudget(_ budget: MiMoV26BlockBatchBudget) -> Bool
 }
+
+/// Request context for single-row top-K logit masking (`Inkling2StepperTopK`).
+///
+/// Top-K masked logits write `-inf` outside the top-8 vocabulary entries and are
+/// legal ONLY when the caller reads greedy top-K (`1 ... 8`) without probabilities,
+/// sampling, logit bias, or penalties. All serving paths in `EngineLoopV2` bind
+/// `CBv2StepperForward.active == false` and `topKContext == nil` so full finite
+/// vocabulary logits are always returned.
+public struct CBv2StepperTopKContext: Sendable {
+    public static let maximumTopK = 8
+
+    public let topK: Int
+    public let needsProbabilities: Bool
+    public let isSampled: Bool
+    public let logitBias: [Int: Float]?
+    public let penalties: CBv2SamplingParams?
+
+    public init(
+        topK: Int,
+        needsProbabilities: Bool = false,
+        isSampled: Bool = false,
+        logitBias: [Int: Float]? = nil,
+        penalties: CBv2SamplingParams? = nil
+    ) {
+        self.topK = topK
+        self.needsProbabilities = needsProbabilities
+        self.isSampled = isSampled
+        self.logitBias = logitBias
+        self.penalties = penalties
+    }
+
+    /// True iff top-8 `-inf`-masked logits are sound for this caller.
+    public var allowsTopKMaskedLogits: Bool {
+        topK > 0 && topK <= Self.maximumTopK && !needsProbabilities && !isSampled
+            && logitBias == nil && penalties == nil
+    }
+}
+
+/// Distinguishes explicit opt-in single-row stepper forwards (`active == true` with a
+/// valid `topKContext`) from `EngineLoopV2` serving forwards (`active == false`,
+/// `topKContext == nil`). Fail-closed: `active == nil` or missing/ineligible context
+/// always falls back to full finite vocabulary logits.
+public enum CBv2StepperForward {
+    @TaskLocal public static var active: Bool? = nil
+    @TaskLocal public static var topKContext: CBv2StepperTopKContext? = nil
+
+    public static func withTopK<R>(
+        _ context: CBv2StepperTopKContext, _ body: () throws -> R
+    ) rethrows -> R {
+        try $active.withValue(true) {
+            try $topKContext.withValue(context, operation: body)
+        }
+    }
+}
+
+/// Opt-in marker for models that benefit from raising Metal's wired residency
+/// limit (strictly below `recommendedMaxWorkingSetSize`) at first `EngineV2` build.
+/// Sibling models that do not conform (or return `false`) are completely unaffected.
+public protocol CBv2WiredResidencyModel: AnyObject {
+    var cbv2PrefersWiredWeightResidency: Bool { get }
+}
+
+extension CBv2WiredResidencyModel {
+    public var cbv2PrefersWiredWeightResidency: Bool { false }
+}

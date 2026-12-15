@@ -104,10 +104,15 @@ public protocol Inkling2DSparkTarget: AnyObject {
     /// exact row product), shared with the target's own certified sampling; nil
     /// when unavailable. The drafter then reads the full unembedding.
     func dsparkCertifiedHead() -> Inkling2CertifiedHead?
+    /// Raw embedding table and `embed_norm` parameters for RAM-gated Layer-0 seed precompute.
+    var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? { get }
 }
 
 extension Inkling2DSparkTarget {
     public func dsparkCertifiedHead() -> Inkling2CertifiedHead? { nil }
+    public var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? {
+        nil
+    }
 }
 
 /// Plain-array target used by tests and drafter-only runs.
@@ -136,6 +141,10 @@ public final class Inkling2DSparkArrayTarget: Inkling2DSparkTarget {
     }
 
     public var dsparkUnembedWeight: MLXArray { unembedding }
+
+    public var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? {
+        (embedding, embeddingNorm, eps)
+    }
 }
 
 /// The Markov head folded through the target's unembedding:
@@ -310,6 +319,11 @@ public final class Inkling2DSparkModel: Module {
     private var rnnStateWeight: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnBias: MLXArray?
+    private var seedTable:
+        (
+            key: Inkling2BytesProjection.ActivationKey, rows: MLXArray, qDim: Int, kDim: Int,
+            vDim: Int, residentBytes: Int
+        )?
 
     public init(_ configuration: Inkling2DSparkConfiguration) {
         self.configuration = configuration
@@ -325,11 +339,32 @@ public final class Inkling2DSparkModel: Module {
         _maskEmbedding.wrappedValue = MLXArray.zeros([configuration.hiddenSize])
     }
 
+    deinit {
+        invalidateSeedTable()
+    }
+
     var eps: Float { configuration.rmsNormEps }
     var dtype: DType { maskEmbedding.dtype }
+    var isSeedTablePopulated: Bool { seedTable != nil }
+    var seedTableResidentBytes: Int { seedTable?.residentBytes ?? 0 }
+
+    /// Evicts the Layer-0 DSpark seed/mask QKV precompute table (`0 B` retained).
+    public func invalidateSeedTable() {
+        seedTable = nil
+    }
+
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateSeedTable()
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
 
     /// Weights derived from loaded parameters. Call after every weight update.
     public func prepareDerivedWeights() {
+        invalidateSeedTable()
         let c = configuration
         let r = c.markovRank
         fuseAlpha = softmax(fuseWeight.asType(.float32), axis: -1)
@@ -423,6 +458,139 @@ public final class Inkling2DSparkModel: Module {
         return (inkling2DSparkRMS(sum, weight, eps: eps).asType(dtype), sum.asType(dtype))
     }
 
+    private func seedSources(
+        _ ep: (weight: MLXArray, normWeight: MLXArray, eps: Float)
+    ) -> [MLXArray] {
+        let attn = layers[0].attention
+        return [
+            ep.weight, ep.normWeight, maskEmbedding, layers[0].inputNorm.weight,
+            attn.qProj.weight, attn.kProj.weight, attn.vProj.weight,
+        ]
+    }
+
+    private func projectLayer0QKVRowExact(_ h: MLXArray) -> (q: MLXArray, k: MLXArray, v: MLXArray)
+    {
+        let attn = layers[0].attention
+        let q =
+            Inkling2Kernels.rowProduct(h, transposedWeight: attn.qProj.weight)
+            ?? attn.qProj(h)
+        let k =
+            Inkling2Kernels.rowProduct(h, transposedWeight: attn.kProj.weight)
+            ?? attn.kProj(h)
+        let v =
+            Inkling2Kernels.rowProduct(h, transposedWeight: attn.vProj.weight)
+            ?? attn.vProj(h)
+        return (q, k, v)
+    }
+
+    /// Precomputes Layer-0 seed + mask QKV projections `[V + 1, qDim + kDim + vDim]` in `dtype`
+    /// (`2,058,496,000 B` / `1.917 GiB` at `V = 201,024, QKV = 5,120`, bf16).
+    /// Strictly gated to hosts with `physicalMemory >= 96 GiB` and `DARKBLOOM_INKLING2_L0_PRECOMPUTE != 0`,
+    /// verified bit-exact (`0-ULP`) on GPU before installation, and evicted on
+    /// `invalidateSeedTable()`, `prepareDerivedWeights()`, `update(parameters:...)`, and `deinit`.
+    public func prepareSeedTable(
+        _ embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?, chunk: Int = 16384
+    ) {
+        let c = configuration
+        guard
+            Inkling2Layer0Precompute.isActive(
+                tableEnabled: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment),
+            seedTable == nil, !layers.isEmpty,
+            let ep = embed, ep.weight.ndim == 2, ep.weight.dim(1) == c.hiddenSize,
+            ep.weight.dtype == .bfloat16, dtype == .bfloat16,
+            ep.normWeight.shape == [c.hiddenSize],
+            ep.normWeight.dtype == .bfloat16 || ep.normWeight.dtype == .float32,
+            maskEmbedding.size == c.hiddenSize
+        else { return }
+        let attn = layers[0].attention
+        guard attn.qProj.bias == nil, attn.kProj.bias == nil, attn.vProj.bias == nil,
+            attn.qProj.weight.dtype == .bfloat16, attn.kProj.weight.dtype == .bfloat16,
+            attn.vProj.weight.dtype == .bfloat16
+        else { return }
+        let v = ep.weight.dim(0)
+        let qDim = c.numAttentionHeads * c.headDim
+        let kDim = c.numKeyValueHeads * c.headDim
+        let vDim = c.numKeyValueHeads * c.headDim
+        let qkvDim = qDim + kDim + vDim
+        guard v > 0, qkvDim > 0 else { return }
+        let totalBytes = (v + 1) * qkvDim * 2
+        guard
+            Inkling2Layer0Precompute.hasDeviceHeadroom(
+                bytes: totalBytes, largestBuffer: totalBytes),
+            let key = Inkling2BytesProjection.ActivationKey(seedSources(ep), eps: [ep.eps, eps])
+        else { return }
+
+        let normW = layers[0].inputNorm.weight
+        let step = max(1, chunk)
+        var chunks: [MLXArray] = []
+        chunks.reserveCapacity((v + step - 1) / step + 1)
+        for start in stride(from: 0, to: v, by: step) {
+            let end = min(start + step, v)
+            let emb = inkling2DSparkRMS(ep.weight[start ..< end], ep.normWeight, eps: ep.eps)
+                .asType(dtype)
+            let h = inkling2DSparkRMS(emb, normW, eps: eps).asType(dtype)
+            let (q, k, vv) = projectLayer0QKVRowExact(h)
+            let packed = concatenated([q, k, vv], axis: -1)
+            eval(packed)
+            chunks.append(packed)
+        }
+        let maskH = inkling2DSparkRMS(
+            maskEmbedding.reshaped(1, c.hiddenSize), normW, eps: eps
+        ).asType(dtype)
+        let (mq, mk, mv) = projectLayer0QKVRowExact(maskH)
+        let maskRow = concatenated([mq, mk, mv], axis: -1)
+        eval(maskRow)
+        chunks.append(maskRow)
+        let rows = concatenated(chunks, axis: 0)
+        eval(rows)
+
+        // Load-time 0-ULP GPU self-check across boundary token ids and mask row.
+        let probeIds = Array(Set([0, min(7, v - 1), v - 1])).sorted()
+        let probe = MLXArray(probeIds.map { Int32($0) })
+        let refEmb = inkling2DSparkRMS(ep.weight[probe], ep.normWeight, eps: ep.eps).asType(dtype)
+        let refRows = concatenated(
+            [refEmb, maskEmbedding.reshaped(1, c.hiddenSize).asType(dtype)], axis: 0)
+        let refH = inkling2DSparkRMS(refRows, normW, eps: eps).asType(dtype)
+        let (rq, rk, rv) = projectLayer0QKVRowExact(refH)
+        let refPacked = concatenated([rq, rk, rv], axis: -1)
+        let gatherIdx = MLXArray((probeIds + [v]).map { Int32($0) })
+        let hitPacked = rows[gatherIdx]
+        let exact = (refPacked.view(dtype: .uint16) .== hitPacked.view(dtype: .uint16)).all()
+        eval(exact)
+        guard exact.item(Bool.self) else { return }
+
+        seedTable = (key, rows, qDim, kDim, vDim, totalBytes)
+    }
+
+    func seedQKV(
+        seedTokens: MLXArray, block: Int,
+        embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
+        guard
+            Inkling2Layer0Precompute.isActive(
+                tableEnabled: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment),
+            let table = seedTable, let ep = embed,
+            table.key.matches(seedSources(ep), eps: [ep.eps, eps])
+        else { return nil }
+        let c = configuration
+        let flatSeeds = seedTokens.reshaped(-1).asType(.int32)
+        let batch = flatSeeds.dim(0)
+        let v = table.rows.dim(0) - 1
+        let seedRows = table.rows[flatSeeds].reshaped(batch, 1, -1)
+        let maskRow = broadcast(
+            table.rows[v ..< (v + 1)].reshaped(1, 1, -1),
+            to: [batch, block - 1, table.rows.dim(1)])
+        let packed = concatenated([seedRows, maskRow], axis: 1)
+        let q = packed[0..., 0..., 0 ..< table.qDim]
+            .reshaped(batch, block, c.numAttentionHeads, c.headDim)
+        let k = packed[0..., 0..., table.qDim ..< (table.qDim + table.kDim)]
+            .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+        let val = packed[0..., 0..., (table.qDim + table.kDim)...]
+            .reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+            .transposed(0, 2, 1, 3)
+        return (q, k, val)
+    }
+
     /// Final draft hidden [B, block, hidden] for blocks whose anchors have the
     /// normed embeddings `anchors` [B, hidden] and sit at `positions` [B].
     /// `contexts[i]` holds layer i's context K/V [B, kvHeads, T, headDim]
@@ -430,7 +598,9 @@ public final class Inkling2DSparkModel: Module {
     /// [B, 1, block, T + block] for padded rows.
     func blockHidden(
         anchors: MLXArray, positions: [Int],
-        contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)]
+        contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)],
+        seedTokens: MLXArray? = nil,
+        embedParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = nil
     ) -> MLXArray {
         let c = configuration
         let batch = anchors.dim(0)
@@ -441,7 +611,13 @@ public final class Inkling2DSparkModel: Module {
         var x = concatenated(
             [anchors.reshaped(batch, 1, c.hiddenSize).asType(dtype), masks], axis: 1)
         var residual = x
-        var h = inkling2DSparkRMS(x, layers[0].inputNorm.weight, eps: eps).asType(dtype)
+        let seeded0 = seedTokens.flatMap {
+            seedQKV(seedTokens: $0, block: block, embed: embedParameters)
+        }
+        var h =
+            seeded0 != nil
+            ? x
+            : inkling2DSparkRMS(x, layers[0].inputNorm.weight, eps: eps).asType(dtype)
         let offsets = MLXArray(positions.map { Int32($0) })
         let scale = 1 / Float(c.headDim).squareRoot()
         for (index, layer) in layers.enumerated() {
@@ -449,10 +625,17 @@ public final class Inkling2DSparkModel: Module {
                 (h, residual) = addNorm(x, residual, layer.inputNorm.weight)
             }
             let attention = layer.attention
-            var q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
-            var k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-            let v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
-                .transposed(0, 2, 1, 3)
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if index == 0, let s0 = seeded0 {
+                (q, k, v) = s0
+            } else {
+                q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
+                k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = attention.vProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
+            }
             q = inkling2DSparkRMS(q, attention.qNorm.weight, eps: eps).asType(dtype)
                 .transposed(0, 2, 1, 3)
             k = inkling2DSparkRMS(k, attention.kNorm.weight, eps: eps).asType(dtype)

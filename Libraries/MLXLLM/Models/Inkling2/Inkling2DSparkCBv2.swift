@@ -13,6 +13,9 @@ extension Inkling2Model: Inkling2DSparkTarget {
     public var dsparkUnembedWeight: MLXArray { lmHead.weight }
     /// The drafter shares the head the certified sampler builds from `lm_head`.
     public func dsparkCertifiedHead() -> Inkling2CertifiedHead? { certifiedHeadIfSupported() }
+    public var dsparkEmbeddingParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? {
+        (model.embedding.weight, model.embeddingNorm.weight, model.embeddingNorm.eps)
+    }
 }
 
 extension Inkling2Model {
@@ -110,10 +113,13 @@ extension Inkling2DSparkDrafter {
         else {
             throw Inkling2DSparkError.target("drafter and target layer visits or width differ")
         }
-        return Inkling2DSparkDrafter(
+        let drafter = Inkling2DSparkDrafter(
             model: model, target: target,
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
+        target.model.prepareFirstVisit()
+        model.prepareSeedTable(target.dsparkEmbeddingParameters)
+        return drafter
     }
 }
 

@@ -1,0 +1,472 @@
+// Copyright © 2026 Eigen Labs.
+
+import Foundation
+import MLX
+import MLXNN
+import Testing
+
+@testable import MLXLLM
+@testable import MLXLMCommon
+
+extension KernelTests {
+
+    /// PR 3 Metal GPU verification suite:
+    /// 1. Exact BF16 tie-break, near-tie, and B=1/B=2 argmax parity for `Inkling2CertifiedHead`
+    ///    vs full BF16 `lmHead` (`MLX.matmul` + softcap), plus `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypass.
+    /// 2. Strict API-gate GPU tests proving `Inkling2StepperTopK` NEVER returns `-inf`-masked logits
+    ///    when `CBv2StepperForward.active == false`, `temperature > 0` / sampled, `logitBias != nil`,
+    ///    `penalties != nil`, `topLogprobs` / `needsProbabilities`, or `topK > 8`.
+    /// 3. `>= 96 GiB` RAM gate, `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`, GPU `0-ULP` parity, and `100%`
+    ///    eviction on `invalidateDecodeProjections()` and `deinit` for `prepareFirstVisit()` and
+    ///    `prepareSeedTable(_:)`.
+    @Suite(.serialized)
+    struct Inkling2CertifiedHeadPR3Tests {
+
+        private static func makeSyntheticInkling2Model(
+            vocabSize: Int = 256, hiddenSize: Int = 256,
+            attentionHeads: Int = 8, kvHeads: Int = 2, headDim: Int = 32
+        ) throws -> Inkling2Model {
+            let json = """
+                {
+                  "model_type": "inkling2_loop_text",
+                  "hidden_size": \(hiddenSize),
+                  "num_hidden_layers": 6,
+                  "vocab_size": \(vocabSize),
+                  "unpadded_vocab_size": \(vocabSize),
+                  "num_attention_heads": \(attentionHeads),
+                  "num_key_value_heads": \(kvHeads),
+                  "head_dim": \(headDim),
+                  "d_rel": 16,
+                  "rel_extent": 64,
+                  "rms_norm_eps": 1e-6,
+                  "local_layer_ids": [0, 1, 2, 4, 5],
+                  "sconv_kernel_size": 4,
+                  "final_logit_softcapping": 30.0,
+                  "sliding_window_size": 64,
+                  "n_layers_per_attn_res_block": 2,
+                  "n_routed_experts": 4,
+                  "num_experts_per_tok": 2,
+                  "intermediate_size": 128,
+                  "mlp_gate_softcap": 8.0,
+                  "mlp_up_softcap": 8.0,
+                  "route_scale": 1.0,
+                  "loop_config": {
+                    "core_start": 2,
+                    "core_end": 4,
+                    "num_passes": 2,
+                    "gate_rank": 32
+                  }
+                }
+                """
+            let text = try JSONDecoder().decode(
+                Inkling2TextConfiguration.self, from: Data(json.utf8))
+            let model = try Inkling2Model(text: text)
+            let flat = model.parameters().flattened()
+            var casted: [String: MLXArray] = [:]
+            casted.reserveCapacity(flat.count)
+            for (k, v) in flat {
+                if Inkling2Checkpoint.keepsFP32(k) {
+                    casted[k] = v.asType(.float32)
+                } else {
+                    casted[k] = v.asType(.bfloat16)
+                }
+            }
+            _ = try model.update(parameters: ModuleParameters.unflattened(casted), verify: .none)
+            eval(model)
+            try model.prepare()
+            return model
+        }
+
+        private static func makeSyntheticDSparkModel(
+            vocabSize: Int = 256, hiddenSize: Int = 256
+        ) throws -> Inkling2DSparkModel {
+            let root: [String: Any] = [
+                "model_type": "inkling2_loop",
+                "text_config": [
+                    "hidden_size": hiddenSize,
+                    "num_hidden_layers": 6,
+                    "vocab_size": vocabSize,
+                    "unpadded_vocab_size": vocabSize,
+                    "final_logit_softcapping": 30.0,
+                    "loop_config": ["core_start": 2, "core_end": 4, "num_passes": 2],
+                ],
+                "mtp_config": [
+                    "hidden_size": hiddenSize,
+                    "intermediate_size": 512,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "head_dim": 64,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000.0,
+                    "sliding_window_size": 64,
+                    "local_layer_ids": [0],
+                    "block_size": 4,
+                    "markov_rank": 32,
+                    "markov_head_type": "rnn_hidden",
+                    "target_layer_ids": [0, 2, 4, 8],
+                ],
+            ]
+            let config = try Inkling2DSparkConfiguration.parse(
+                rootConfig: JSONSerialization.data(withJSONObject: root))
+            let dspark = Inkling2DSparkModel(config)
+            let flat = dspark.parameters().flattened()
+            var casted: [String: MLXArray] = [:]
+            casted.reserveCapacity(flat.count)
+            for (k, v) in flat {
+                casted[k] = v.asType(.bfloat16)
+            }
+            _ = try dspark.update(parameters: ModuleParameters.unflattened(casted), verify: .none)
+            eval(dspark)
+            dspark.prepareDerivedWeights()
+            return dspark
+        }
+
+        /// Exhaustive BF16 exact-tie, 1-ULP near-tie, and B=1/B=2 argmax parity between
+        /// `Inkling2CertifiedHead` (across fused tail-opt and warp-block modes) and full
+        /// BF16 `lmHead` (`MLX.matmul` + softcap).
+        @Test func certifiedHeadBF16TieBreakAndBatchParity() throws {
+            let n = 4096
+            let k = 512
+            let cap: Float = 30
+
+            // Build weight with exact ties (rows 5 == 10 == 3000 == 4095) and 1-ULP near-ties (row 200 vs 201).
+            let base = (MLXRandom.normal([n, k], key: MLXRandom.key(42)) * Float(0.05)).asType(
+                .bfloat16)
+            var wBits = base.view(dtype: .uint16).asArray(UInt16.self)
+            for dup in [10, 3000, n - 1] {
+                for j in 0 ..< k { wBits[dup * k + j] = wBits[5 * k + j] }
+            }
+            for j in 0 ..< k { wBits[201 * k + j] = wBits[200 * k + j] }
+            let baseVal = Float(bitPattern: UInt32(wBits[200 * k]) << 16)
+            let posVal: Float = abs(baseVal) + 0.125
+            let posBits = UInt16(posVal.bitPattern >> 16)
+            wBits[200 * k] = posBits
+            wBits[201 * k] = posBits &+ 1  // +1 BF16 ULP strictly larger
+            let weight = MLXArray(wBits, [n, k]).view(dtype: .bfloat16)
+            eval(weight)
+
+            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+
+            // Verify softcap envelope matches CPU FP32 reference across BF16 bit patterns
+            // (explicit regression guard against #580's BF16 constant-buffer compiler bug).
+            let envTable = head.softcapEnvelope.table.asArray(Float.self)
+            #expect(envTable.count == 65536)
+            for sampleBits in [
+                UInt16(0x0000), 0x8000, 0x3F80, 0xBF80, 0x41F0, 0xC1F0, 0x7F80, 0xFF80,
+            ] {
+                let f = Float(bitPattern: UInt32(sampleBits) << 16)
+                let expected = Inkling2Math.softcap(MLXArray(f), cap).item(Float.self)
+                #expect(
+                    envTable[Int(sampleBits)].bitPattern == expected.bitPattern,
+                    "softcap table mismatch at bf16 bits 0x\(String(sampleBits, radix: 16))")
+            }
+
+            let tieRow = (weight[5].asType(.float32) * Float(32)).reshaped(1, k).asType(.bfloat16)
+            var nearVec = weight[200].asType(.float32).asArray(Float.self)
+            nearVec[0] = 4.0
+            let nearRow = MLXArray(nearVec, [1, k]).asType(.bfloat16)
+            let randRows = MLXRandom.normal([6, k], key: MLXRandom.key(99)).asType(.bfloat16)
+            let allRows = concatenated([tieRow, nearRow, randRows], axis: 0)
+            eval(allRows)
+
+            func fullReference(_ h: MLXArray) -> [Int32] {
+                let exact =
+                    Inkling2Kernels.rowProduct(h, transposedWeight: weight)
+                    ?? MLX.matmul(h, weight.transposed())
+                let logits = Inkling2Math.softcap(exact.asType(.float32), cap)
+                return argMax(logits, axis: -1).asType(.int32).asArray(Int32.self)
+            }
+
+            let tieRef = fullReference(tieRow)
+            #expect(tieRef == [5])
+            let nearRef = fullReference(nearRow)
+            #expect(nearRef == [201])
+
+            for tailOpt in [6, 0] {
+                Inkling2CertifiedHead.$certTailOptOverride.withValue(tailOpt) {
+                    for batch in [1, 2, 4, 8] {
+                        for start in stride(from: 0, through: allRows.dim(0) - batch, by: batch) {
+                            let slice = allRows[start ..< (start + batch)]
+                            let ref = fullReference(slice)
+                            let got = head.greedy(slice).tokens.asArray(Int32.self)
+                            #expect(
+                                got == ref,
+                                "mismatch at tailOpt=\(tailOpt) B=\(batch) start=\(start): got=\(got) ref=\(ref)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Proves `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypasses the certified head completely
+        /// (0 B sidecar built, full finite logits returned).
+        @Test func certifiedHeadKillSwitchBypassesAndAllocatesZeroBytes() throws {
+            let model = try Self.makeSyntheticInkling2Model(vocabSize: 256, hiddenSize: 256)
+            let hidden = MLXRandom.normal([1, 1, 256], key: MLXRandom.key(11)).asType(.bfloat16)
+            eval(hidden)
+
+            Inkling2Model.$certifiedHeadOverride.withValue(false) {
+                #expect(!model.cbv2SupportsCertifiedTokens)
+                #expect(model.certifiedHeadIfSupported() == nil)
+
+                let request = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true], temperature: nil, noise: nil)
+                let out = CBv2CertifiedTokenRequest.$current.withValue(request) {
+                    Inkling2RowExact.$active.withValue(true) {
+                        model.logits(hidden)
+                    }
+                }
+                eval(out)
+                #expect(!request.isFulfilled)
+                #expect(!model.certifiedHead.isPopulated)
+                #expect(out.shape == [1, 1, 256])
+                let vals = out.asArray(Float.self)
+                #expect(vals.allSatisfy { $0.isFinite })
+            }
+        }
+
+        /// Proves `Inkling2StepperTopK` NEVER returns `-inf`-masked logits when called from
+        /// `EngineLoopV2` serving (`active == false`), sampling (`isSampled`), `logitBias`,
+        /// `penalties`, `topLogprobs` (`needsProbabilities`), `topK > 8`, or kill switch = 0;
+        /// and proves exact top-8 parity when explicitly eligible.
+        @Test func stepperTopKStrictAPIGateReturnsFullFiniteLogitsWhenIneligible() throws {
+            let vocab = 512
+            let hiddenSize = 256
+            let model = try Self.makeSyntheticInkling2Model(
+                vocabSize: vocab, hiddenSize: hiddenSize)
+            let hidden = MLXRandom.normal([1, 1, hiddenSize], key: MLXRandom.key(77)).asType(
+                .bfloat16)
+            eval(hidden)
+
+            let refLogits = CBv2StepperForward.$active.withValue(false) {
+                CBv2StepperForward.$topKContext.withValue(nil) {
+                    Inkling2RowExact.$active.withValue(true) {
+                        model.logits(hidden)
+                    }
+                }
+            }
+            eval(refLogits)
+            let refArray = refLogits.reshaped(vocab).asArray(Float.self)
+            #expect(refArray.count == vocab)
+            #expect(refArray.allSatisfy { $0.isFinite })
+
+            let ineligibleCases: [(String, Bool?, CBv2StepperTopKContext?)] = [
+                ("serving default active=false", false, nil),
+                (
+                    "serving active=false even with valid ctx", false,
+                    CBv2StepperTopKContext(topK: 8)
+                ),
+                ("unset active=nil", nil, CBv2StepperTopKContext(topK: 8)),
+                ("missing context", true, nil),
+                (
+                    "sampled / temperature > 0", true,
+                    CBv2StepperTopKContext(topK: 8, isSampled: true)
+                ),
+                (
+                    "topLogprobs / needsProbabilities", true,
+                    CBv2StepperTopKContext(topK: 8, needsProbabilities: true)
+                ),
+                ("logitBias != nil", true, CBv2StepperTopKContext(topK: 8, logitBias: [0: 1.0])),
+                (
+                    "penalties != nil", true,
+                    CBv2StepperTopKContext(
+                        topK: 8, penalties: CBv2SamplingParams(repetitionPenalty: 1.15))
+                ),
+                ("topK == 9 (> 8)", true, CBv2StepperTopKContext(topK: 9)),
+                ("topK == 16 (> 8)", true, CBv2StepperTopKContext(topK: 16)),
+                ("topK == 0", true, CBv2StepperTopKContext(topK: 0)),
+            ]
+
+            for (label, active, ctx) in ineligibleCases {
+                let got = CBv2StepperForward.$active.withValue(active) {
+                    CBv2StepperForward.$topKContext.withValue(ctx) {
+                        Inkling2RowExact.$active.withValue(true) {
+                            model.logits(hidden)
+                        }
+                    }
+                }
+                eval(got)
+                let arr = got.reshaped(vocab).asArray(Float.self)
+                #expect(arr.allSatisfy { $0.isFinite }, "\(label): must NEVER contain -inf")
+                #expect(arr == refArray, "\(label): must match full logits exactly")
+            }
+
+            let killSwitchOut = Inkling2StepperTopK.$enabledOverride.withValue(false) {
+                CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
+                    Inkling2RowExact.$active.withValue(true) {
+                        model.logits(hidden)
+                    }
+                }
+            }
+            eval(killSwitchOut)
+            #expect(killSwitchOut.reshaped(vocab).asArray(Float.self) == refArray)
+
+            let sparse = CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
+                Inkling2RowExact.$active.withValue(true) {
+                    model.logits(hidden)
+                }
+            }
+            eval(sparse)
+            #expect(sparse.shape == [1, 1, vocab])
+            let sparseArr = sparse.reshaped(vocab).asArray(Float.self)
+            let finiteIndices = sparseArr.indices.filter { sparseArr[$0].isFinite }
+            #expect(
+                sparseArr.contains { $0 == -.infinity }, "eligible path must emit sparse -inf mask")
+            #expect(finiteIndices.count >= 8 && finiteIndices.count < vocab)
+
+            let expectedTop8 = refArray.enumerated()
+                .sorted {
+                    $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
+                }
+                .prefix(8)
+                .map(\.offset)
+            let sparseTop8 = sparseArr.enumerated()
+                .sorted {
+                    $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
+                }
+                .prefix(8)
+                .map(\.offset)
+            #expect(sparseTop8 == expectedTop8)
+            for idx in finiteIndices {
+                #expect(
+                    sparseArr[idx].bitPattern == refArray[idx].bitPattern,
+                    "candidate logit mismatch at idx \(idx)")
+            }
+        }
+
+        /// Proves Layer-0 vocabulary precompute (`prepareFirstVisit()` & `prepareSeedTable(_:)`)
+        /// auto-skips on `< 96 GiB` hosts (`0 B`), respects `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`
+        /// (`0 B`), matches live compute `0-ULP` when enabled on `>= 96 GiB`, and evicts `100%`
+        /// on `invalidateDecodeProjections()` and `deinit`.
+        @Test func layer0PrecomputeRamGateParityAndCleanTeardown() throws {
+            let gib: UInt64 = 1024 * 1024 * 1024
+            let vocab = 128
+            let hiddenSize = 512
+
+            let model = try Self.makeSyntheticInkling2Model(
+                vocabSize: vocab, hiddenSize: hiddenSize,
+                attentionHeads: 24, kvHeads: 4, headDim: 128)
+            let dspark = try Self.makeSyntheticDSparkModel(
+                vocabSize: vocab, hiddenSize: hiddenSize)
+            let embedParams = model.dsparkEmbeddingParameters
+
+            // 1. Simulated < 96 GiB host -> auto-skip, 0 B allocated.
+            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(64 * gib) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams)
+                #expect(!model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes == 0)
+                #expect(!dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == 0)
+            }
+
+            // 2. Kill switch DARKBLOOM_INKLING2_L0_PRECOMPUTE=0 on 128 GiB host -> 0 B allocated.
+            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                Inkling2Layer0Precompute.$enabledOverride.withValue(false) {
+                    model.model.prepareFirstVisit()
+                    dspark.prepareSeedTable(embedParams)
+                    #expect(!model.model.isFirstVisitTablePopulated)
+                    #expect(model.model.firstVisitResidentBytes == 0)
+                    #expect(!dspark.isSeedTablePopulated)
+                    #expect(dspark.seedTableResidentBytes == 0)
+                }
+            }
+
+            // 3. Enabled on >= 96 GiB host -> populates both tables with GPU 0-ULP parity.
+            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
+                    model.model.prepareFirstVisit()
+                    dspark.prepareSeedTable(embedParams)
+
+                    #expect(model.model.isFirstVisitTablePopulated)
+                    #expect(model.model.firstVisitResidentBytes > 0)
+                    #expect(dspark.isSeedTablePopulated)
+                    #expect(
+                        dspark.seedTableResidentBytes
+                            == (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2)
+
+                    let ids = MLXArray([Int32(0), Int32(7), Int32(vocab - 1)]).reshaped(1, 3)
+                    let fv = Inkling2RowExact.$active.withValue(true) {
+                        model.model.firstVisit(ids)
+                    }
+                    #expect(fv != nil)
+                    if let fv {
+                        let refEmbed = model.model.embed(ids)
+                        eval(refEmbed, fv.hidden, fv.products)
+                        #expect(
+                            (refEmbed.view(dtype: .uint16) .== fv.hidden.view(dtype: .uint16))
+                                .all().item(Bool.self))
+                    }
+
+                    let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
+                    let hit = dspark.seedQKV(
+                        seedTokens: seedIds, block: dspark.configuration.blockSize,
+                        embed: embedParams)
+                    #expect(hit != nil)
+                    if let hit {
+                        let anchors = model.dsparkNormedEmbedding(seedIds.reshaped(2, 1))
+                            .reshaped(2, hiddenSize)
+                        let masks = broadcast(
+                            dspark.maskEmbedding.reshaped(1, 1, hiddenSize),
+                            to: [2, dspark.configuration.blockSize - 1, hiddenSize])
+                        let x = concatenated(
+                            [anchors.reshaped(2, 1, hiddenSize), masks], axis: 1)
+                        let h = MLXFast.rmsNorm(
+                            x.asType(.float32),
+                            weight: dspark.layers[0].inputNorm.weight.asType(.float32),
+                            eps: dspark.eps
+                        ).asType(.bfloat16)
+                        let attn = dspark.layers[0].attention
+                        let refQ =
+                            (Inkling2Kernels.rowProduct(
+                                h, transposedWeight: attn.qProj.weight) ?? attn.qProj(h))
+                            .reshaped(2, dspark.configuration.blockSize, 4, 64)
+                        eval(refQ, hit.q)
+                        #expect(
+                            (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16)).all()
+                                .item(Bool.self))
+                    }
+                }
+            }
+
+            _ = model.certifiedHeadIfSupported()
+            #expect(model.certifiedHead.isPopulated)
+
+            // 4. Explicit eviction on invalidateDecodeProjections() and invalidateSeedTable().
+            model.invalidateDecodeProjections()
+            dspark.invalidateSeedTable()
+            #expect(!model.model.isFirstVisitTablePopulated)
+            #expect(model.model.firstVisitResidentBytes == 0)
+            #expect(!model.certifiedHead.isPopulated)
+            #expect(!dspark.isSeedTablePopulated)
+            #expect(dspark.seedTableResidentBytes == 0)
+
+            // 5. Clean deinit teardown (no reference cycles retaining tables).
+            weak var weakModel: Inkling2Model?
+            weak var weakDSpark: Inkling2DSparkModel?
+            try {
+                let scopedModel = try Self.makeSyntheticInkling2Model(
+                    vocabSize: vocab, hiddenSize: hiddenSize,
+                    attentionHeads: 24, kvHeads: 4, headDim: 128)
+                let scopedDSpark = try Self.makeSyntheticDSparkModel(
+                    vocabSize: vocab, hiddenSize: hiddenSize)
+                weakModel = scopedModel
+                weakDSpark = scopedDSpark
+                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
+                        scopedModel.model.prepareFirstVisit()
+                        scopedDSpark.prepareSeedTable(scopedModel.dsparkEmbeddingParameters)
+                        _ = scopedModel.certifiedHeadIfSupported()
+                    }
+                }
+                #expect(scopedModel.model.isFirstVisitTablePopulated)
+                #expect(scopedDSpark.isSeedTablePopulated)
+                #expect(scopedModel.certifiedHead.isPopulated)
+            }()
+            #expect(weakModel == nil, "Inkling2Model must deallocate cleanly")
+            #expect(weakDSpark == nil, "Inkling2DSparkModel must deallocate cleanly")
+        }
+    }
+}
