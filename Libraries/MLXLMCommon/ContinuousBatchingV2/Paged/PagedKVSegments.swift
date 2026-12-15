@@ -5,7 +5,7 @@ import MLX
 /// Stable address ranges, independent of a pool's current byte grant. Retired
 /// ranges are reused by size class; live pages never move when the grant grows.
 struct PagedKVSegmentLayout: Sendable {
-    static let defaultTargetBytes = 512 << 20
+    static let defaultTargetBytes = 64 << 20
 
     let pageBytes: Int
     let maximumUsablePages: Int

@@ -21,7 +21,7 @@ extension UnitTests {
     @Suite struct PagedKVAllocationTraceTests {
 
         /// Qwen 3.6 under GPQA at c = 4: 10 full-attention layers, 32 KiB
-        /// pages (8,192-page segments), short prompts, long reasoning
+        /// pages (1,024-page segments), short prompts, long reasoning
         /// outputs, `max_tokens` 131,072.
         @Test func reasoningRowsKeepTheFreshDispatchCount() throws {
             let summary = try Trace(
@@ -34,7 +34,7 @@ extension UnitTests {
         }
 
         /// The 9B under production-like load at c = 3: 8 full-attention
-        /// layers, 64 KiB pages (4,096-page segments), ~4K-token prompts,
+        /// layers, 64 KiB pages (512-page segments), ~4K-token prompts,
         /// ~350-token outputs, mixed `max_tokens`.
         @Test func productionRowsKeepTheFreshDispatchCount() throws {
             let summary = try Trace(
@@ -49,15 +49,38 @@ extension UnitTests {
             summary.expectBounded(layers: 8)
         }
 
+        @Test func onlyLongContextA3BPoolsUseLargeSegments() {
+            func target(
+                _ model: String?, _ value: String? = nil, length: Int = 131_072,
+                gpu: String = "Apple M5 Ultra", grant: Int = 1 << 30
+            ) -> Int {
+                PagedKVBackend.segmentTarget(
+                    modelType: model, maxLength: length, grant: grant, gpu: gpu,
+                    environment: value.map { ["DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB": $0] } ?? [:])
+            }
+            #expect(PagedKVBackend.servingSegmentBytes == 64 << 20)
+            for model in [nil, "gemma4", "qwen3_5", "qwen4_exp", "qwen4_exp_text", "glm5"] {
+                #expect(target(model) == 64 << 20)
+                #expect(target(model, "512") == 64 << 20)
+            }
+            for model in ["qwen4_moe", "qwen4_moe_text"] {
+                #expect(target(model) == 512 << 20)
+                #expect(target(model, "512") == 512 << 20)
+                #expect(target(model, "64") == 64 << 20)
+                #expect(target(model, "512", length: 8_192) == 64 << 20)
+                #expect(target(model, "512", gpu: "Apple M4") == 64 << 20)
+                #expect(target(model, "512", grant: 256 << 20) == 64 << 20)
+            }
+        }
+
         /// The 512 MiB segment target gives 8,192 usable 32 KiB pages per
         /// segment (one 17-binding pass through 222.8K tokens across 10 QSA
         /// layers) while decomposing small demands into the exact same
         /// power-of-two size classes <= needed.
-        @Test func defaultSegmentTargetScalesToLongContextAndKeepsSmallClasses() throws {
-            #expect(PagedKVSegmentLayout.defaultTargetBytes == 512 << 20)
+        @Test func largeSegmentTargetScalesToLongContextAndKeepsSmallClasses() throws {
             let pageBytes = 32 << 10
             let layout = try PagedKVSegmentLayout(
-                pageBytes: pageBytes, targetBytes: PagedKVSegmentLayout.defaultTargetBytes,
+                pageBytes: pageBytes, targetBytes: 512 << 20,
                 maximumBufferBytes: 1 << 40)
             #expect(layout.maximumUsablePages == 8_192)
             let fullPass = try layout.adding(usablePages: 17 * 8_192, excluding: [])
