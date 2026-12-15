@@ -7,6 +7,8 @@ enum Inkling2PrefillSwitches {
     static let naxPrefillKey = "DARKBLOOM_INKLING2_NAX_PREFILL"
     static let stageFusionKey = "DARKBLOOM_INKLING2_STAGE_FUSION"
     static let exactRouterKey = "DARKBLOOM_INKLING2_EXACT_ROUTER"
+    static let regNaxKey = "DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX"
+    static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
 
     /// Maximum threadgroup memory permitted on default-on M1–M4 (non-NAX) fallback kernels.
     static let nonNAXThreadgroupLimit = 24_576
@@ -14,13 +16,52 @@ enum Inkling2PrefillSwitches {
     static func envFlag(
         _ name: String,
         default fallback: Bool = true,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Bool {
-        let raw = environment[name]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if fallback { return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true }
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        Inkling2Env.bool(name, default: fallback, environment: environment)
+    }
+
+    static func envInt(
+        _ name: String,
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int? {
+        Inkling2Env.int(name, environment: environment)
+    }
+
+    static func envInt(
+        _ name: String,
+        default fallback: Int,
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        Inkling2Env.int(name, default: fallback, environment: environment)
+    }
+
+    /// Single definition of `DARKBLOOM_INKLING2_PREFILL_CB_OPS`: unset or `<= 0`
+    /// keeps MLX's default command-buffer limits (`nil` -> `(0, 0)`); positive `v`
+    /// sets `(operations: v, megabytes: 1 << 20)`.
+    static func parsePrefillCommandBufferOperations(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int? {
+        guard let v = Inkling2Env.int(prefillCommandBufferOperationsKey, environment: environment),
+            v > 0
+        else { return nil }
+        return v
+    }
+
+    static let prefillCommandBufferOperations: Int? = parsePrefillCommandBufferOperations()
+
+    static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        prefillCommandBufferOperations.map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+    }
+
+    static func withPrefillCommandBufferLimits<T>(_ body: () -> T) -> T {
+        if let limits = prefillCommandBufferLimits {
+            return GPU.withCommandBufferLimits(limits, body)
+        }
+        return GPU.withCommandBufferLimits(
+            GPU.CommandBufferLimits(operations: 0, megabytes: 0), body)
     }
 
     /// True iff the GPU exposes Metal 4 neural accelerators (Apple Silicon M5 / G17+).
@@ -160,12 +201,11 @@ enum Inkling2PrefillGEMM {
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
-        let env = ProcessInfo.processInfo.environment
         guard
-            let raw =
-                (env["DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG"]
-                ?? env["DARKBLOOM_INKLING2_PREFILL_GEMM_MODE"])?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty
+            let raw = Inkling2Env.firstRaw([
+                "DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG",
+                "DARKBLOOM_INKLING2_PREFILL_GEMM_MODE",
+            ])
         else { return (false, nil) }
         if raw.lowercased() == "mlx" { return (true, nil) }
         if let hit = fastCandidates.first(where: { $0.name == raw }) { return (true, hit) }

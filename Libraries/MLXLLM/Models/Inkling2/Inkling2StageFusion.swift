@@ -19,9 +19,9 @@ enum Inkling2StageFusion {
 
     static func envFlag(
         _ name: String,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Bool {
-        Inkling2PrefillSwitches.envFlag(name, default: true, environment: environment)
+        Inkling2Env.bool(name, default: true, environment: environment)
     }
 
     /// `DARKBLOOM_INKLING2_STAGE_FUSION=0` keeps the chains.
@@ -31,26 +31,19 @@ enum Inkling2StageFusion {
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_STREAM=0` keeps `convolutionKernel`.
     static let convPrefillStreamEnabled: Bool = envFlag("DARKBLOOM_INKLING2_CONV_PREFILL_STREAM")
     static let convPrefillTile = {
-        let value =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_BT"]
-            .flatMap(Int.init) ?? 8
+        let value = Inkling2Env.int("DARKBLOOM_INKLING2_CONV_PREFILL_BT", default: 8)
         return (1 ... 32).contains(value) ? value : 8
     }()
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_TG` (32, 64, ..., 1024): prompt conv threadgroup width.
     /// Default 64 = 1017714; #368 used 32. Same bits either way.
     static let convPrefillThreads: Int = {
-        let value =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_TG"]
-            .flatMap(Int.init) ?? 64
+        let value = Inkling2Env.int("DARKBLOOM_INKLING2_CONV_PREFILL_TG", default: 64)
         return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
     }()
     /// `DARKBLOOM_INKLING2_CONV_PREFILL_PAIR=1` turns on #368's paired-lane `uint4` BF16 conv
     /// loads and stores. Default off = 1017714's per-lane `vec4` access. Same bits.
-    static let convPrefillPairEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONV_PREFILL_PAIR"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    static let convPrefillPairEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CONV_PREFILL_PAIR", default: false)
     private static let convPrefillPairExpr = convPrefillPairEnabled ? "true" : "false"
     /// `DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE=0` keeps `norm(x).asType(dtype)`.
     static let rmsNormCastFuseEnabled: Bool = envFlag("DARKBLOOM_INKLING2_RMSNORM_CAST_FUSE")
@@ -60,29 +53,17 @@ enum Inkling2StageFusion {
     /// `rmsNormCast3` threadgroups in prompt steps too. Default: prompt steps
     /// (`Inkling2PrefillStep.active`) take 1017714's 9 simdgroups, and decode / verify keeps #368's 18.
     /// Same bits either way.
-    static let rmsNormSimds18Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_RMSNORM_SIMDS18"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    static let rmsNormSimds18Enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_RMSNORM_SIMDS18", default: false)
     static var rmsNormSimds18: Bool { rmsNormSimds18Enabled || !Inkling2PrefillStep.active }
     /// `DARKBLOOM_INKLING2_MG_REINDEX=0` disables reindexed `makeFactoredStagedBody` threadgroup tiles
     /// (`sg[k8][row]` and `swf/swg[k8][j][tx]`; same footprint & `uint4` loads, 0-ULP, default ON).
-    static let mgReindexEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MG_REINDEX"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let mgReindexEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_MG_REINDEX", default: true)
     /// `DARKBLOOM_INKLING2_MSGGATE_QFAST=0` disables `q = tgid.x % 3` in `msggate_fact3`
     /// so the 3 gates share `(h, s0, s1)` in L2 (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
-    static let msgGateQFastEnabled: Bool = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MSGGATE_QFAST"]?
-            .lowercased()
-        {
-            return !["0", "false", "off", "no"].contains(raw)
-        }
-        return Inkling2PrefillOpt.d75Enabled
-    }()
+    static let msgGateQFastEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_MSGGATE_QFAST", default: Inkling2PrefillOpt.d75Enabled)
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil

@@ -8,27 +8,17 @@ import MLXNN
 /// plain MLX): unified `prepareAll` (Q+R+K+V in one launch on fresh prefill),
 /// vectorized clips with in-kernel `logScale`, and streaming short convolutions.
 enum Inkling2ProjectionFusion {
-    static let enabled: Bool = {
-        let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROJECTION_FUSION"]?
-            .lowercased()
-        return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    static let prepAllEnabled: Bool = {
-        let r = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREP_ALL"]?.lowercased()
-        return r.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PROJECTION_FUSION", default: true)
+    static let prepAllEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREP_ALL", default: true)
     static let prepAllTile = {
-        let value =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREPARE_ALL_BT"]
-            .flatMap(Int.init) ?? 8
+        let value = Inkling2Env.int("DARKBLOOM_INKLING2_PREPARE_ALL_BT", default: 8)
         // Q, relative state and sink work shares one token per lane.
         return (1 ... 32).contains(value) ? value : 8
     }()
-    static let packedPrefillKVEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_KV"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? true
-    }()
+    static let packedPrefillKVEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PACKED_PREFILL_KV", default: true)
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2StageFusion.active }
 

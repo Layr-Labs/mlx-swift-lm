@@ -26,19 +26,13 @@ struct Inkling2FactoredMessages {
 
 enum Inkling2ResidualMix {
     /// `DARKBLOOM_INKLING2_PREFILL_MIX_KERNEL=0` keeps the plain graph in prefill.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MIX_KERNEL"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_MIX_KERNEL", default: true)
 
     /// `DARKBLOOM_INKLING2_PAR_RMS_FOLD=0` disables parallel-lane RMS fold + `rsqrt` (`simd_shuffle`
     /// broadcast) in `singlePassAndSoftmax`, `gate1Metal`, and `gate3SharedMetal` (0-ULP, default ON).
-    static let parRmsFoldEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PAR_RMS_FOLD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let parRmsFoldEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PAR_RMS_FOLD", default: true)
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -451,11 +445,8 @@ enum Inkling2ResidualMix {
         .reshaped(outer + [count, hidden])
     }
 
-    private static let mixNormFuseEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIX_NORM_FUSE"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    private static let mixNormFuseEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_MIX_NORM_FUSE", default: true)
 
     private static func mixNormCast(
         queries: MLXArray, states: [MLXArray], norms: [Inkling2RMSNorm], dtype: DType
@@ -1006,11 +997,8 @@ enum Inkling2ResidualMix {
 /// Decode and verify steps keep the plain graph.
 enum Inkling2GateInput {
     /// `DARKBLOOM_INKLING2_PREFILL_GATE_KERNEL=0` keeps the plain graph in prefill.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_GATE_KERNEL"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_GATE_KERNEL", default: true)
 
     private struct LaunchKey: Hashable {
         let kind: Int

@@ -8,18 +8,12 @@ import MLXLMCommon
 
 enum Inkling2Fused {
     /// `DARKBLOOM_INKLING2_FUSED=0` restores the plain op-by-op graphs.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_FUSED", default: true)
 
     /// `DARKBLOOM_INKLING2_CONCAT_PROJECTIONS=0` keeps the separate attention
     /// projections at `prepare()` (no concatenated row-exact buffers).
-    static let concatenatedProjections: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CONCAT_PROJECTIONS"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let concatenatedProjections: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CONCAT_PROJECTIONS", default: true)
 
     /// Test hook: overrides `concatenatedProjections` at run time for the
     /// current task (the buffers themselves are built by `prepare()`).

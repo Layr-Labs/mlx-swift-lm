@@ -24,8 +24,7 @@ import MLX
 /// `DARKBLOOM_INKLING2_PREFILL_CTRL_OPT` (default `1`): 1=0-ULP fused attnMixGate3Factored.
 enum Inkling2PrefillOpt {
     private static func envInt(_ key: String, default fallback: Int) -> Int {
-        ProcessInfo.processInfo.environment[key]
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? fallback
+        Inkling2Env.int(key, default: fallback)
     }
 
     static let envMask: Int = envInt("DARKBLOOM_INKLING2_PREFILL_OPT", default: 24)
@@ -39,12 +38,9 @@ enum Inkling2PrefillOpt {
     static var fuseMask: Int { fuseOverride ?? fuseEnvMask }
     static var fusePostAttnMlp: Bool { (fuseMask & 1) != 0 }
 
-    private static let d71Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_1"] != "0"
-    private static let d74Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_4"] != "0"
-    static let d75Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_5"] != "0"
+    private static let d71Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_1", default: true)
+    private static let d74Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_4", default: true)
+    static let d75Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_5", default: true)
     static let regNaxOpt: Int = envInt(
         "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
     static let ctrlOpt: Int = envInt(
@@ -93,10 +89,10 @@ enum Inkling2PrefillOpt {
     /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP` (default `2` when `D7_4 != 0` and `MOE_BK16_TIGHT` is unset, else `moeBK16Tight`):
     /// uses `DUAL16` (`TIGHT=2`) on `UP` (`K=2304, N=2304`) while keeping `TIGHT=1` on `DOWN`.
     static let moeBK16TightUp: Int = {
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP"] != nil {
+        if Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP") {
             return envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP", default: moeBK16Tight)
         }
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_BK16_TIGHT"] != nil {
+        if Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_BK16_TIGHT") {
             return moeBK16Tight
         }
         return d74Enabled ? 2 : 0
@@ -124,26 +120,27 @@ enum Inkling2PrefillOpt {
     /// `INK2_PRE_GRID_TILES_DN` (default `160` when `INK2_PRE_GRID_TILES` is unset, else `preGridTilesNum`):
     /// compact tile-row ratio for NVFP4 `DOWN` (`160/256` saves tail launch overhead vs `176/256`).
     static let preGridTilesDn: Int = {
-        if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES_DN"] != nil {
+        if Inkling2Env.isSet("INK2_PRE_GRID_TILES_DN") {
             let v = envInt("INK2_PRE_GRID_TILES_DN", default: 160)
             return (1 ... 256).contains(v) ? v : 0
         }
-        if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES"] != nil {
+        if Inkling2Env.isSet("INK2_PRE_GRID_TILES") {
             return preGridTilesNum
         }
         return 160
     }()
     /// `INK2_PRE_MX_GRID_COMPACT` (`0|1`, default `1`): also compact `regNaxMXFP8Kernel` (L20..L23)
     /// using the active NV ratio (or `160/256` if `INK2_PRE_GRID_TILES=0` and `INK2_PRE_MX_GRID_COMPACT=1`).
-    static let preMxGridCompact: Bool = envInt("INK2_PRE_MX_GRID_COMPACT", default: 1) != 0
+    static let preMxGridCompact: Bool = Inkling2Env.bool(
+        "INK2_PRE_MX_GRID_COMPACT", default: true)
     /// `DARKBLOOM_INKLING2_PF_MX_DN_GT` (`0` = inherit, `1...256`, default `160`): compact tile-row ratio
     /// for MXFP8 `DOWN` (`160/256` gives exact 40-core waves for `colBand2`/`colBand3`).
     static let preMxGridTilesDn: Int = {
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_MX_DN_GT"] != nil {
+        if Inkling2Env.isSet("DARKBLOOM_INKLING2_PF_MX_DN_GT") {
             let v = envInt("DARKBLOOM_INKLING2_PF_MX_DN_GT", default: 160)
             return (1 ... 256).contains(v) ? v : 0
         }
-        if ProcessInfo.processInfo.environment["INK2_PRE_GRID_TILES"] != nil {
+        if Inkling2Env.isSet("INK2_PRE_GRID_TILES") {
             return preGridTilesNum
         }
         return 160
@@ -170,9 +167,8 @@ enum Inkling2PrefillOpt {
 }
 
 enum Inkling2MoEPrefill {
-    static func envFlag(_ name: String) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+    static func envFlag(_ name: String, default fallback: Bool = true) -> Bool {
+        Inkling2Env.bool(name, default: fallback)
     }
 
     /// `DARKBLOOM_INKLING2_MOE_PREFILL=0` keeps the sorted `gather_qmm` route.
@@ -186,24 +182,23 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_W12_PAIR3=0` keeps 33..48-row wide strips on one output panel per SIMD group:
     /// no `PAIR3` compile and no per-bank `pair3` selection at load time.
     static let pair3Enabled: Bool = dualPanelEnabled && envFlag("DARKBLOOM_INKLING2_W12_PAIR3")
-    static let packedSSMEnabled =
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PACKED_PREFILL_SSM"] ?? "1") == "1"
+    static let packedSSMEnabled = envFlag("DARKBLOOM_INKLING2_PACKED_PREFILL_SSM")
 
-    /// `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=0` (or `DARKBLOOM_INKLING2_MOE_PREFILL_REG_NAX=0`)
-    /// falls back to TG-staged `gemmKernel`.
-    static let regNaxEnabled: Bool =
-        envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX")
-        && envFlag("DARKBLOOM_INKLING2_MOE_PREFILL_REG_NAX")
+    /// Opt-in M5 register-resident repacked expert banks (`DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=1`).
+    /// Default OFF in the SDK because repacked banks retain ~96% NVFP4 / ~98% MXFP8 duplicate
+    /// expert weight memory alongside decode weights until `d-inference` budgets them in
+    /// `SlotSizingSnapshot`. When off, M5 uses TG-staged `gemmKernel` with zero extra weight RAM.
+    static let regNaxEnabled: Bool = envFlag(
+        Inkling2PrefillSwitches.regNaxKey, default: false)
     @TaskLocal static var regNaxOverride: Bool? = nil
+    static var regNaxRequested: Bool { regNaxOverride ?? regNaxEnabled }
     static var regNaxActive: Bool {
-        active && (regNaxOverride ?? regNaxEnabled) && tileOverride == nil && envTile == nil
+        active && regNaxRequested && tileOverride == nil && envTile == nil
             && envDownTile == nil
     }
     /// `0` (default) = ADAPT 1x4/2x2 + 3-bucket LPT (`xitem` W13, `xnt` W2, zero-IPF);
     /// `1` = fixed `2x4` (`xitem`) W13 + `2x2` (`xnt`) W2 (zero-IPF).
-    static let regNaxMode: Int = {
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_REGNAX_MODE"] ?? "") ?? 0
-    }()
+    static let regNaxMode: Int = Inkling2Env.int("DARKBLOOM_INKLING2_MOE_REGNAX_MODE", default: 0)
 
     /// `DARKBLOOM_INKLING2_PREFILL_DEQ_FAST=0` keeps the original dequant-to-threadgroup code
     /// (`dequant8_nvfp4`, MXFP8 `store_one`). On (default): the same BF16 tile bits with fewer
@@ -217,10 +212,8 @@ enum Inkling2MoEPrefill {
     /// barrier, 2 = gate_up and down. Only the wide NVFP4 paths (`EXACT_W32`, `EXACT_W32_2`)
     /// change; the same values reach the same threadgroup slots, so outputs are bit-identical.
     static let earlyDeqMode: Int = {
-        guard
-            let raw = ProcessInfo.processInfo.environment[
-                "DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ"],
-            let v = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 2).contains(v)
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_MOE_EARLY_DEQ"),
+            (0 ... 2).contains(v)
         else { return earlyDeqDefault }
         return v
     }()
@@ -287,8 +280,10 @@ enum Inkling2MoEPrefill {
     @TaskLocal static var useActivationFactors = true
 
     static func parseEnvTile(_ name: String) -> Tile? {
-        let raw = ProcessInfo.processInfo.environment[name]
-        let v = raw?.split(separator: ",").compactMap { Int($0) } ?? []
+        let raw = Inkling2Env.raw(name)
+        let v =
+            raw?.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            ?? []
         guard v.count == 6 || v.count == 7 else { return nil }
         let tile = Tile(
             rows: v[0], columns: v[1], depth: v[2], rowGroups: v[3], columnGroups: v[4],
@@ -330,8 +325,7 @@ enum Inkling2MoEPrefill {
         rows: 64, columns: 64, depth: 128, rowGroups: 2, columnGroups: 2, padding: 8,
         singleBuffered: true)
     /// `DARKBLOOM_INKLING2_MOE_USE_C1K64P8=0` reverts from `k128` defaults to `adaptiveTile` (default `1`).
-    static let useC1k64P8: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_USE_C1K64P8"] != "0"
+    static let useC1k64P8: Bool = envFlag("DARKBLOOM_INKLING2_MOE_USE_C1K64P8")
 
     /// `DARKBLOOM_INKLING2_MOE_WIDE32=0` disables 128-bit `uint4` (32-weight) NVFP4 loads (default `1`).
     static let wide32Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_WIDE32")
@@ -339,8 +333,7 @@ enum Inkling2MoEPrefill {
     static var wide32Active: Bool { wide32Override ?? wide32Enabled }
 
     /// `DARKBLOOM_INKLING2_MOE_VF1_KK16=1` uses `kk += 16` (`65 GPR`) in `vf == 1` (default `0`).
-    static let vf1KK16Enabled: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_VF1_KK16"] == "1"
+    static let vf1KK16Enabled: Bool = envFlag("DARKBLOOM_INKLING2_MOE_VF1_KK16", default: false)
     @TaskLocal static var vf1KK16Override: Bool? = nil
     static var vf1KK16Active: Bool { vf1KK16Override ?? vf1KK16Enabled }
 
@@ -377,9 +370,9 @@ enum Inkling2MoEPrefill {
     }
 
     static let envModeTile: Tile? = parseModeTile(
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_MODE"])
+        Inkling2Env.raw("DARKBLOOM_INKLING2_MOE_PREFILL_MODE"))
     static let envDownModeTile: Tile? = parseModeTile(
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_MODE"])
+        Inkling2Env.raw("DARKBLOOM_INKLING2_MOE_PREFILL_DOWN_MODE"))
 
     /// Selects the tile for a prefill call: honors `tileOverride`, `DARKBLOOM_INKLING2_MOE_PREFILL_TILE`,
     /// `DARKBLOOM_INKLING2_MOE_PREFILL_MODE`, else defaults to `k128N32P8Tile` (with `c1k128P8Tile` for down).
@@ -615,8 +608,7 @@ enum Inkling2MoEPrefill {
             return launches.launch(key) {
                 let tgEff =
                     u4
-                    ? (ProcessInfo.processInfo.environment[
-                        "DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"] != nil ? tg : 32)
+                    ? (Inkling2Env.isSet("DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG") ? tg : 32)
                     : tg
                 let kernel: MLXFast.MLXFastKernel
                 if u4 && res16 {
@@ -914,8 +906,7 @@ enum Inkling2MoEPrefill {
     /// enough single-tile (<= 16 pair) experts move ahead of the heavy tiers that the tiles past the
     /// 5/8-capacity compact grid pair with small ones (same tiles, only their order changes; 0-ULP).
     private static let w21WorklistFlag =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_W21_WORKLIST"] == "0"
-        ? "false" : "true"
+        envFlag("DARKBLOOM_INKLING2_W21_WORKLIST") ? "true" : "false"
 
     /// One threadgroup of 1024 threads groups the pairs by expert: `order`
     /// lists the pairs by ascending expert and `tiles` has one
@@ -1998,9 +1989,8 @@ enum Inkling2MoEPrefill {
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH_CHECK=1`: the first fused call of each variant
     /// also runs the old kernel on the same inputs and prints `pfmoe check: identical|MISMATCH`
     /// to stderr (forces one eval mid-prompt; diagnostics only).
-    static let combinePrefetchCheck: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH_CHECK"]
-        == "1"
+    static let combinePrefetchCheck: Bool = envFlag(
+        "DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_PREFETCH_CHECK", default: false)
     private static let combineCheckLock = NSLock()
     nonisolated(unsafe) private static var combineChecked = Set<Int>()
 
@@ -2008,15 +1998,11 @@ enum Inkling2MoEPrefill {
     /// `BT = 16`, `TG = 64`). `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...32, default 32) and
     /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default 32). Same bits either way.
     static let combineTile: Int = {
-        let value =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT"]
-            .flatMap(Int.init) ?? 16
+        let value = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT", default: 16)
         return (1 ... 32).contains(value) ? value : 16
     }()
     static let combineThreads: Int = {
-        let value =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG"]
-            .flatMap(Int.init) ?? 64
+        let value = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG", default: 64)
         return (32 ... 1024).contains(value) && value % 32 == 0 ? value : 64
     }()
 
@@ -2859,13 +2845,13 @@ enum Inkling2MoEPrefill {
     }
 
     static func regNaxLookup(_ weight: MLXArray) -> RegNaxBank? {
-        guard regNaxEnabled else { return nil }
+        guard regNaxRequested else { return nil }
         return regNaxLock.withLock { regNaxBanks[ObjectIdentifier(weight)]?.1 }
     }
 
     @discardableResult
     static func warmRegNaxBank(_ bank: Inkling2QuantizedExpertBank, isW13: Bool) -> RegNaxBank? {
-        guard active, regNaxEnabled else { return nil }
+        guard active, regNaxRequested else { return nil }
         let id = ObjectIdentifier(bank.weight)
         if let hit = regNaxLock.withLock({ regNaxBanks[id] }) { return hit.1 }
         let built = encodeAndVerifyRegNax(bank, isW13: isW13)
@@ -2875,7 +2861,7 @@ enum Inkling2MoEPrefill {
 
     /// Load-time GPU packing (mandatory 0-bit-error round-trip check) + PSO pre-warming.
     static func warm(_ model: Inkling2Model) {
-        guard active, regNaxEnabled else { return }
+        guard active, regNaxRequested else { return }
         typealias Sample = (
             up: (Bank, RegNaxBank), dn: (Bank, RegNaxBank), gCap: Float, uCap: Float, topK: Int
         )
@@ -3029,9 +3015,9 @@ enum Inkling2MoEPrefill {
     /// baseline on two synthetic 24x/40x-occupancy plans and >= 4% faster (median of 8 ABBA pairs).
     /// `DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE=0` (or legacy `INK2_PREFILL_TUNE_GRID=0`) disables.
     private static let tuneGateUpGrid =
-        ProcessInfo.processInfo.environment["INK2_PREFILL_TUNE_GRID"] != "0"
-        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE"] != "0"
-        && ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_UP_GRIDXY"] == nil
+        envFlag("INK2_PREFILL_TUNE_GRID")
+        && envFlag("DARKBLOOM_INKLING2_PF_UP_TRAVERSAL_TUNE")
+        && !Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_UP_GRIDXY")
 
     private struct GridSample {
         let x, tiles, order: MLXArray
@@ -3203,7 +3189,7 @@ enum Inkling2MoEPrefill {
         GateUpTraversal?, GateUpTraversal?
     ) {
         guard Inkling2PrefillOpt.preDnTune, regNaxUsesAdapt, regNaxAdaptMode > 0,
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY"] == nil,
+            !Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY"),
             Device.defaultDevice().deviceType == .gpu
         else { return (nil, nil) }
 

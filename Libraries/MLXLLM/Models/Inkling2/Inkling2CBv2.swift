@@ -725,31 +725,24 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     /// Operations per decode command buffer: 400 (M5 Max: 400 and 1000 decode
     /// ~10 % faster than 100 at one and eight streams).
     /// `DARKBLOOM_INKLING2_DECODE_CB_OPS` overrides it; 0 keeps MLX's defaults.
-    static let decodeCommandBufferOperations: Int? = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECODE_CB_OPS"]
-        guard let raw, let value = Int(raw) else { return 400 }
-        return value > 0 ? value : nil
-    }()
+    static let decodeCommandBufferOperations = commandBufferOperations(
+        Inkling2Env.raw("DARKBLOOM_INKLING2_DECODE_CB_OPS"))
 
     static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
 
     /// Operations per MTP-round command buffer: 400, as decode.
     /// `DARKBLOOM_INKLING2_MTP_CB_OPS` overrides it; 0 keeps MLX's defaults.
     static let mtpCommandBufferOperations = commandBufferOperations(
-        ProcessInfo.processInfo.environment[mtpCommandBufferOperationsKey])
+        Inkling2Env.raw(mtpCommandBufferOperationsKey))
 
-    static let prefillCommandBufferOperationsKey = "DARKBLOOM_INKLING2_PREFILL_CB_OPS"
-    static let prefillCommandBufferOperations: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment[prefillCommandBufferOperationsKey],
-            let v = Int(raw)
-        else { return nil }
-        return v > 0 ? v : nil
-    }()
-
+    static var prefillCommandBufferOperationsKey: String {
+        Inkling2PrefillSwitches.prefillCommandBufferOperationsKey
+    }
+    static var prefillCommandBufferOperations: Int? {
+        Inkling2PrefillSwitches.prefillCommandBufferOperations
+    }
     static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
-        prefillCommandBufferOperations.map {
-            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
-        }
+        Inkling2PrefillSwitches.prefillCommandBufferLimits
     }
 
     /// A whole number of operations; 0 or less is nil (MLX's defaults); unset

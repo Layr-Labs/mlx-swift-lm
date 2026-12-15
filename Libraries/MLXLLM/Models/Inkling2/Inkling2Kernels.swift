@@ -15,10 +15,8 @@ import MLX
 /// alone equals the same row among any company.
 public enum Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_KERNELS=0` keeps the plain MLX decode path.
-    public static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_KERNELS"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    public static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_KERNELS", default: true)
 
     /// Overrides `enabled` for the current task (tests and benchmarks).
     @TaskLocal public static var override: Bool? = nil
@@ -66,10 +64,10 @@ public enum Inkling2Kernels {
     /// launches of fewer than `prefetchThreadgroups` threadgroups (small grids
     /// wait on DRAM latency), else 1. Bits never change (same MMAs, same order).
     /// `DARKBLOOM_INKLING2_PREFETCH`: small (default) | none | all.
-    static let prefetchPolicy: String =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH"] ?? "small"
-    static let prefetchThreadgroups =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFETCH_TG"] ?? "") ?? 64
+    static let prefetchPolicy: String = Inkling2Env.string(
+        "DARKBLOOM_INKLING2_PREFETCH", default: "small")
+    static let prefetchThreadgroups = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_PREFETCH_TG", default: 64)
     /// Largest MMA row block (8-column tiles) a launch over `rows` input rows
     /// can use: sizes the threadgroup result buffer (64 rows per work item).
     static func maxRB(_ rows: Int) -> Int {

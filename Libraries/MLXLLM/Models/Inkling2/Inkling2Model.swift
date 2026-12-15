@@ -118,36 +118,23 @@ public final class Inkling2TextModel: Module {
             norm, finalInput(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...], dtype: dtype)
     }
 
-    private static func envInt(_ key: String) -> Int? {
-        ProcessInfo.processInfo.environment[key].flatMap {
-            Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
+    /// Enlarged command-buffer limits for prefill submissions (`DARKBLOOM_INKLING2_PREFILL_CB_OPS`,
+    /// single definition owned by `Inkling2PrefillSwitches`: unset or `0` keeps MLX defaults).
+    static var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Inkling2PrefillSwitches.prefillCommandBufferLimits
     }
-
-    /// Enlarged command-buffer limits for prefill submissions (`DARKBLOOM_INKLING2_PREFILL_CB_OPS`:
-    /// 0 keeps MLX defaults, else `(operations: v, megabytes: 1 << 20)`, default 400).
-    static let prefillCommandBufferLimits: GPU.CommandBufferLimits? = {
-        guard let v = envInt("DARKBLOOM_INKLING2_PREFILL_CB_OPS") else {
-            return GPU.CommandBufferLimits(operations: 400, megabytes: 1 << 20)
-        }
-        return v > 0 ? GPU.CommandBufferLimits(operations: v, megabytes: 1 << 20) : nil
-    }()
 
     /// Periodic prefill flush cadence: stride (default 12; 0 = single flush at visit 8)
     /// and first visit (default 2 when periodic, 8 when single; 0 disables early flushes).
     static let prefillEarlyStride: Int = max(
-        0, envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE") ?? 12)
+        0, Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE", default: 12))
     static let prefillEarlyFirst: Int = {
-        if let v = envInt("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
+        if let v = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST") { return max(0, v) }
         return prefillEarlyStride == 0 ? 8 : 2
     }()
 
     static func withPrefillLimits(_ body: () -> Void) {
-        if let limits = prefillCommandBufferLimits {
-            GPU.withCommandBufferLimits(limits, body)
-        } else {
-            body()
-        }
+        Inkling2PrefillSwitches.withPrefillCommandBufferLimits(body)
     }
 
     /// `visitOutput` receives each visit's output. When `lastRowOnly` is true,

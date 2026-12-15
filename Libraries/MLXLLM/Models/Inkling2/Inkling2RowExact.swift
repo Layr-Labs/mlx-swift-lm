@@ -79,11 +79,8 @@ enum Inkling2RowExact {
     /// the default of new models (`Inkling2Model.invariantPrefillBlockRows`).
     /// Off by default: MLX's own kernel choice, which varies with the chunk
     /// length, under the fixed chunk grid.
-    static let invariantPrefillDefault: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_INVARIANT_PREFILL"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    static let invariantPrefillDefault: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_INVARIANT_PREFILL", default: false)
 
     /// The products of the current step: set from the model's
     /// `invariantPrefillBlockRows` around each engine step (`cbv2Hidden`).
@@ -110,10 +107,8 @@ enum Inkling2RowExact {
     /// that size costs about what one row's weight read costs), while a
     /// 2,048-token chunk makes 32 calls per product.
     /// `DARKBLOOM_INKLING2_PREFILL_BLOCK_ROWS` overrides it (cost studies).
-    static let prefillBlockRowsDefault: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_BLOCK_ROWS"]
-        return raw.flatMap { Int($0) }.map { max(1, $0) } ?? 64
-    }()
+    static let prefillBlockRowsDefault: Int =
+        Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_BLOCK_ROWS").map { max(1, $0) } ?? 64
 
     static var prefillBlockRows: Int { prefillBlockRowsOverride ?? prefillBlockRowsDefault }
 

@@ -134,11 +134,8 @@ final class Inkling2Router: Module {
 
     /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_SELECT=0` keeps the graph below
     /// after the logits of a prompt chunk.
-    static let selectKernelEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_SELECT"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let selectKernelEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_ROUTER_SELECT", default: true)
 
     /// Test hook: overrides `selectKernelEnabled` for the current task.
     @TaskLocal static var selectKernelOverride: Bool? = nil

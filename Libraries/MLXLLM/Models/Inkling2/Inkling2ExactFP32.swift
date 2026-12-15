@@ -6,11 +6,8 @@ import MLX
 
 enum Inkling2ExactFP32 {
     /// `DARKBLOOM_INKLING2_PREFILL_FP32_KERNEL=0` keeps the per-row gemv in prefill.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FP32_KERNEL"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_FP32_KERNEL", default: true)
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -21,12 +18,10 @@ enum Inkling2ExactFP32 {
     /// - `1` (default when NAX available): 0-ULP certified Metal 4.0 NAX screen + exact FMA survivor recompute
     /// - `2`: diagnostic verify mode (runs both certified and exact dense on every visit, logs stats & verifies 0 mismatches)
     static let certRouterEnv: Int = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 2).contains(v)
-        {
+        if let v = Inkling2Env.int("DARKBLOOM_INKLING2_CERT_ROUTER"), (0 ... 2).contains(v) {
             return v
         }
-        return ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_D7_1"] == "0" ? 0 : 1
+        return Inkling2Env.bool("DARKBLOOM_INKLING2_D7_1", default: true) ? 1 : 0
     }()
     @TaskLocal static var certRouterOverride: Int? = nil
     static var certRouterMode: Int {
@@ -37,15 +32,15 @@ enum Inkling2ExactFP32 {
 
     /// Outward safety multiplier on `gamma_K * ||x_r||_2 * ||w_e||_2` (`DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE`, default `2.0`).
     static let certRouterCSafe: Float = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE"],
-            let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite, v >= 1.0
+        guard let v = Inkling2Env.float("DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE"),
+            v.isFinite, v >= 1.0
         else { return 2.0 }
         return v
     }()
 
     // K32 prompt logits and expert-ordered exact recomputation from benbuschmann, Yukon cbfbf882.
-    private static let orderedK32Enabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ORDERED_K32_ROUTER"] != "0"
+    private static let orderedK32Enabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_ORDERED_K32_ROUTER", default: true)
 
     private static let certNaxHeader = #"""
         #if __METAL_VERSION__ >= 400 && __has_include(<metal_tensor>) && __has_include(<metal_cooperative_tensor>)
@@ -180,11 +175,8 @@ enum Inkling2ExactFP32 {
 
     /// `DARKBLOOM_INKLING2_PREFILL_FP32_TILES=0` keeps the 64 x 64 tile with
     /// 4 x 4 outputs a thread for every product.
-    static let tilesEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FP32_TILES"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let tilesEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_FP32_TILES", default: true)
 
     /// Test hook: overrides `tilesEnabled` for the current task.
     @TaskLocal static var tilesOverride: Bool? = nil
@@ -248,9 +240,7 @@ enum Inkling2ExactFP32 {
 
     /// Bench hook: `DARKBLOOM_INKLING2_PREFILL_FP32_TILE` forces one tile.
     static let environmentTile: Tile? =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_FP32_TILE"].flatMap {
-            Tile($0)
-        }
+        Inkling2Env.raw("DARKBLOOM_INKLING2_PREFILL_FP32_TILE").flatMap { Tile($0) }
 
     /// Test hook: one tile for every product of the current task.
     @TaskLocal static var tileOverride: Tile? = nil
@@ -263,8 +253,39 @@ enum Inkling2ExactFP32 {
             : Inkling2PrefillSwitches.nonNAXThreadgroupLimit
     }
 
+    /// Single source of truth for `tiledKernel` threadgroup padding and buffering constants,
+    /// interpolated directly into MSL and reused by `estimatedThreadgroupBytes` and `tile(...)`.
+    enum TileTGLayout {
+        static let u4DepthAlign = 8
+        static let u4WeightPad = 8
+        static let r1VecAlign = 4
+        static let r1EvenBankPad = 4
+        static let r1StaticDbufMaxDepth = 64
+        static let generalPadRM2 = 2
+        static let generalPadRN4 = 4
+        static let generalPadDefault = 1
+        static let fp32ElementBytes = 4
+        static let bf16ElementBytes = 2
+        static let doubleBufferStages = 2
+        static let singleBufferStages = 1
+
+        static func r1Bytes(tile: Tile, inputType: DType, weightType: DType) -> Int {
+            let xtBytes = inputType == .bfloat16 ? bf16ElementBytes : fp32ElementBytes
+            let wtBytes = weightType == .bfloat16 ? bf16ElementBytes : fp32ElementBytes
+            let u4 =
+                inputType == .bfloat16 && weightType == .bfloat16
+                && (tile.depth % u4DepthAlign == 0)
+            let wstrR1 =
+                u4
+                ? (tile.depth + u4WeightPad)
+                : (((tile.depth / r1VecAlign) % 2 == 0)
+                    ? (tile.depth + r1EvenBankPad) : tile.depth)
+            return tile.rows * tile.depth * xtBytes + tile.columns * wstrR1 * wtBytes
+        }
+    }
+
     /// Exact threadgroup byte footprint of `tiledKernel` for the given tile, operand types,
-    /// and threadgroup budget.
+    /// and threadgroup budget (derived from `TileTGLayout`, shared with MSL).
     static func estimatedThreadgroupBytes(
         tile: Tile, inputType: DType, weightType: DType,
         tgLimit: Int = threadgroupByteLimit, routerDbuf: Bool = routerDbufEnabled
@@ -274,23 +295,31 @@ enum Inkling2ExactFP32 {
         let bk = tile.depth
         let rm = tile.threadRows
         let rn = tile.threadColumns
-        let xtBytes = inputType == .bfloat16 ? 2 : 4
-        let wtBytes = weightType == .bfloat16 ? 2 : 4
-        let u4 = inputType == .bfloat16 && weightType == .bfloat16 && (bk % 8 == 0)
-        let wstrR1 = u4 ? (bk + 8) : (((bk / 4) % 2 == 0) ? (bk + 4) : bk)
-        let tgR1 = bm * bk * xtBytes + bn * wstrR1 * wtBytes
-        if rn == 1 && bk >= 4 && (bk % 4 == 0) && tgR1 <= tgLimit {
-            let allowDbuf = routerDbuf || !u4 || bk <= 64
-            let dbuf = (tgR1 * 2 <= tgLimit && allowDbuf) ? 2 : 1
+        let u4 =
+            inputType == .bfloat16 && weightType == .bfloat16
+            && (bk % TileTGLayout.u4DepthAlign == 0)
+        let tgR1 = TileTGLayout.r1Bytes(tile: tile, inputType: inputType, weightType: weightType)
+        if rn == 1 && bk >= TileTGLayout.r1VecAlign && (bk % TileTGLayout.r1VecAlign == 0)
+            && tgR1 <= tgLimit
+        {
+            let allowDbuf = routerDbuf || !u4 || bk <= TileTGLayout.r1StaticDbufMaxDepth
+            let dbuf =
+                (tgR1 * TileTGLayout.doubleBufferStages <= tgLimit && allowDbuf)
+                ? TileTGLayout.doubleBufferStages : TileTGLayout.singleBufferStages
             return tgR1 * dbuf
         }
-        let xpRaw = rm == 2 ? (bm + 2) : (bm + 1)
-        let wpRaw = (rn == 4 && bn % 4 == 0) ? (bn + 4) : (bn + 1)
-        let canPad = (xpRaw + wpRaw) * bk * 4 <= tgLimit
+        let xpRaw =
+            rm == 2 ? (bm + TileTGLayout.generalPadRM2) : (bm + TileTGLayout.generalPadDefault)
+        let wpRaw =
+            (rn == 4 && bn % 4 == 0)
+            ? (bn + TileTGLayout.generalPadRN4) : (bn + TileTGLayout.generalPadDefault)
+        let canPad = (xpRaw + wpRaw) * bk * TileTGLayout.fp32ElementBytes <= tgLimit
         let xp = canPad ? xpRaw : bm
         let wp = canPad ? wpRaw : bn
-        let single = (xp + wp) * bk * 4
-        let dbuf = single * 2 <= tgLimit ? 2 : 1
+        let single = (xp + wp) * bk * TileTGLayout.fp32ElementBytes
+        let dbuf =
+            single * TileTGLayout.doubleBufferStages <= tgLimit
+            ? TileTGLayout.doubleBufferStages : TileTGLayout.singleBufferStages
         return single * dbuf
     }
 
@@ -312,17 +341,9 @@ enum Inkling2ExactFP32 {
         }
         guard outputs <= 256 else { return .tall }
         let candidate = Tile.routerWide
-        let xtBytes = inputType == .bfloat16 ? 2 : 4
-        let wtBytes = weightType == .bfloat16 ? 2 : 4
-        let u4 = inputType == .bfloat16 && weightType == .bfloat16 && (candidate.depth % 8 == 0)
-        let wstrR1 =
-            u4
-            ? (candidate.depth + 8)
-            : (((candidate.depth / 4) % 2 == 0) ? (candidate.depth + 4) : candidate.depth)
-        let tgR1 =
-            candidate.rows * candidate.depth * xtBytes
-            + candidate.columns * wstrR1 * wtBytes
-        if tgR1 <= tgLimit {
+        if TileTGLayout.r1Bytes(tile: candidate, inputType: inputType, weightType: weightType)
+            <= tgLimit
+        {
             return candidate
         }
         return .wide
@@ -333,18 +354,14 @@ enum Inkling2ExactFP32 {
     /// single-buffered staging. Same bits.
     static let routerDbufEnabled: Bool = {
         guard Inkling2PrefillSwitches.isNAXAvailable else { return false }
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_DBUF"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        return Inkling2Env.bool("DARKBLOOM_INKLING2_PREFILL_ROUTER_DBUF", default: false)
     }()
-    private static let routerDbufGuard = routerDbufEnabled ? "" : "&&(!U4||BK<=64)"
+    private static let routerDbufGuard =
+        routerDbufEnabled ? "" : "&&(!U4||BK<=\(TileTGLayout.r1StaticDbufMaxDepth))"
     /// `DARKBLOOM_INKLING2_PREFILL_ROUTER_F4=1` turns on #368's `float4` `routerSelect` lane mapping
     /// (`e = 4 lane + j`). Default off = 1017714's strided `e = lane + 32 j` scalar loads. Same bits.
-    static let routerSelectF4Enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PREFILL_ROUTER_F4"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    static let routerSelectF4Enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREFILL_ROUTER_F4", default: false)
     private static let routerSelectF4Expr = routerSelectF4Enabled ? "(EPL==4)" : "false"
 
     /// Tiled exact FP32 matmul supporting both BF16 and FP32 `x`/`w` (`XT`, `WT`):
@@ -360,11 +377,11 @@ enum Inkling2ExactFP32 {
             const int tid=ty*TX+tx, m0=int(threadgroup_position_in_grid.y)*BM, n0=int(threadgroup_position_in_grid.x)*BN;
             float acc[RM][RN];
             _Pragma("clang loop unroll(full)") for (int i=0; i<RM; ++i) _Pragma("clang loop unroll(full)") for (int j=0; j<RN; ++j) acc[i][j]=0.0f;
-            constexpr bool U4=(metal::is_same<XT,bfloat>::value&&metal::is_same<WT,bfloat>::value&&(BK%8==0));
-            constexpr int WSTR_R1=U4?(BK+8):(((BK/4)%2==0)?(BK+4):BK);
+            constexpr bool U4=(metal::is_same<XT,bfloat>::value&&metal::is_same<WT,bfloat>::value&&(BK%\#(TileTGLayout.u4DepthAlign)==0));
+            constexpr int WSTR_R1=U4?(BK+\#(TileTGLayout.u4WeightPad)):(((BK/\#(TileTGLayout.r1VecAlign))%2==0)?(BK+\#(TileTGLayout.r1EvenBankPad)):BK);
             constexpr int TG_R1=BM*BK*int(sizeof(XT))+BN*WSTR_R1*int(sizeof(WT));
-            if constexpr (RN==1 && BK>=4 && (BK%4==0) && TG_R1<=TG_LIMIT) {
-            constexpr int DBUF=(TG_R1*2<=TG_LIMIT\#(routerDbufGuard))?2:1;
+            if constexpr (RN==1 && BK>=\#(TileTGLayout.r1VecAlign) && (BK%\#(TileTGLayout.r1VecAlign)==0) && TG_R1<=TG_LIMIT) {
+            constexpr int DBUF=(TG_R1*\#(TileTGLayout.doubleBufferStages)<=TG_LIMIT\#(routerDbufGuard))?\#(TileTGLayout.doubleBufferStages):\#(TileTGLayout.singleBufferStages);
             const bool kVec=U4
                 ? (((K&7)==0)&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(w)&15ul)==0ul))
                 : (((K&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul));
@@ -471,9 +488,9 @@ enum Inkling2ExactFP32 {
             }
             } else {
             const bool kVec=((K&3)==0)&&((BK&3)==0)&&((reinterpret_cast<ulong>(x)&(sizeof(vec<XT,4>)-1ul))==0ul)&&((reinterpret_cast<ulong>(w)&(sizeof(vec<WT,4>)-1ul))==0ul);
-            constexpr int XP_RAW=(RM==2)?(BM+2):(BM+1), WP_RAW=(RN==4&&(BN%4==0))?(BN+4):(BN+1);
-            constexpr bool CAN_PAD=(XP_RAW+WP_RAW)*BK*4<=TG_LIMIT;
-            constexpr int XP=CAN_PAD?XP_RAW:BM, WP=CAN_PAD?WP_RAW:BN, DBUF=((XP+WP)*BK*4*2<=TG_LIMIT)?2:1;
+            constexpr int XP_RAW=(RM==2)?(BM+\#(TileTGLayout.generalPadRM2)):(BM+\#(TileTGLayout.generalPadDefault)), WP_RAW=(RN==4&&(BN%4==0))?(BN+\#(TileTGLayout.generalPadRN4)):(BN+\#(TileTGLayout.generalPadDefault));
+            constexpr bool CAN_PAD=(XP_RAW+WP_RAW)*BK*\#(TileTGLayout.fp32ElementBytes)<=TG_LIMIT;
+            constexpr int XP=CAN_PAD?XP_RAW:BM, WP=CAN_PAD?WP_RAW:BN, DBUF=((XP+WP)*BK*\#(TileTGLayout.fp32ElementBytes)*\#(TileTGLayout.doubleBufferStages)<=TG_LIMIT)?\#(TileTGLayout.doubleBufferStages):\#(TileTGLayout.singleBufferStages);
             threadgroup float xs[DBUF][BK][XP], ws[DBUF][BK][WP];
             for (int kb=0, k0=0; k0<K; ++kb, k0+=BK) {
             const int buf=(DBUF==2)?(kb&1):0; bool lv=false;
@@ -576,15 +593,15 @@ enum Inkling2ExactFP32 {
         ensureRowContiguous: true
     )
 
-    private static let useUpperAnchors =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_UPPER_ANCHORS"] != "0"
+    private static let useUpperAnchors = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_UPPER_ANCHORS", default: true)
 
     /// `DARKBLOOM_INKLING2_CERT_ROUTER_LAT=0` keeps the record kernel source byte for byte. Default on:
     /// same approximate logits, survivors and exact fma chains, with a two-phase stage-1 partial fold
     /// (K quarters 0..2 store unordered, quarter 3 folds them in the record's order) and an
     /// unpipelined, 36x-unrolled stage-2 chain loop.
-    private static let certRouterLat =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERT_ROUTER_LAT"] != "0"
+    private static let certRouterLat = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CERT_ROUTER_LAT", default: true)
 
     private static func makeRouterCertNaxKernel(diag: Bool) -> MLXFast.MLXFastKernel {
         let diagInit =

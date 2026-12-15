@@ -548,13 +548,9 @@ final class Inkling2DecoderLayer: Module {
 
 /// Last-visit prompt-tail pruning when callers read only the final row.
 enum Inkling2PromptTail {
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    static let rowsOverride: Int? =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS"].flatMap(Int.init)
+    static let enabled: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_PROMPT_TAIL", default: true)
+    static let rowsOverride: Int? = Inkling2Env.int("DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS")
+    @TaskLocal static var rowsTaskOverride: Int? = nil
     @TaskLocal static var finalLayer: Int? = nil
     @TaskLocal static var dropPrefix = false
 
@@ -576,7 +572,8 @@ enum Inkling2PromptTail {
         else { return nil }
         let rows = max(
             kernel,
-            rowsOverride ?? (grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens))
+            rowsTaskOverride ?? rowsOverride
+                ?? (grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens))
         return length >= 2 * rows ? rows : nil
     }
 }

@@ -769,10 +769,9 @@ public enum Inkling2PagedAttention {
     /// The cap in effect: `DARKBLOOM_INKLING2_ATTN_FUSED_CAP=0` turns it off,
     /// another number sets it (A/B).
     static let fusedMultiBlockCap: Int? = {
-        guard
-            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ATTN_FUSED_CAP"],
-            let value = Int(raw)
-        else { return fusedMultiBlockMaximumPartitions }
+        guard let value = Inkling2Env.int("DARKBLOOM_INKLING2_ATTN_FUSED_CAP") else {
+            return fusedMultiBlockMaximumPartitions
+        }
         return value > 0 ? value : nil
     }()
 
