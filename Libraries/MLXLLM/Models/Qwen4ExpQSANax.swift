@@ -38,6 +38,10 @@ enum Qwen4ExpQSANax {
     /// the bit-exact kernels.
     static let minimumQueries = 17
 
+    static func supports(kvHeads: Int, compressRatio: Int) -> Bool {
+        kvHeads == 2 && compressRatio == 4
+    }
+
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
@@ -57,13 +61,14 @@ enum Qwen4ExpQSANax {
     /// nil where the kernel does not apply.
     static func attend(
         queries: MLXArray, keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray,
-        qOffset: Int, scale: Float
+        qOffset: Int, scale: Float, compressRatio: Int
     ) -> MLXArray? {
         guard isEnabled(), available,
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(3) == headDim,
             keys.ndim == 4, keys.dim(0) == 1, keys.dim(3) == headDim, values.shape == keys.shape,
             queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,
-            keys.dim(1) > 0, queries.dim(1) % keys.dim(1) == 0,
+            supports(kvHeads: keys.dim(1), compressRatio: compressRatio),
+            queries.dim(1) % keys.dim(1) == 0,
             [8, 12].contains(queries.dim(1) / keys.dim(1)),
             selectedBlocks.size == queries.dim(2) * topK
         else { return nil }

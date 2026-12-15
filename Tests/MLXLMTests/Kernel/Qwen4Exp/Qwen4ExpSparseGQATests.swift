@@ -406,7 +406,7 @@ extension KernelTests {
                 Qwen4ExpQSANax.attend(
                     queries: decodeWindow.queries16, keys: decodeWindow.keys,
                     values: decodeWindow.values, selectedBlocks: decodeWindow.blocks,
-                    qOffset: decodeWindow.offset, scale: 1.0 / 16) == nil,
+                    qOffset: decodeWindow.offset, scale: 1.0 / 16, compressRatio: 4) == nil,
                 "decode and MTP verify widths must stay on bit-exact kernels")
             for (width, keyTokens) in [(64, 2101), (300, 4103)] {
                 let w = Self.window(
@@ -426,7 +426,8 @@ extension KernelTests {
                             queries: queries,
                             keys: spareKeys[0..., 0..., 0 ..< keyTokens, 0...],
                             values: spareValues[0..., 0..., 0 ..< keyTokens, 0...],
-                            selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
+                            selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16,
+                            compressRatio: 4))
                     eval(nax)
                     #expect(Qwen4ExpQSANaxInvocation.snapshot() == before + 1, "\(label)")
                     #expect(nax.shape == steel.shape, "\(label)")
@@ -438,7 +439,8 @@ extension KernelTests {
                 let nax16 = try #require(
                     Qwen4ExpQSANax.attend(
                         queries: w.queries16, keys: w.keys, values: w.values,
-                        selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
+                        selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16,
+                        compressRatio: 4))
                 #expect(Support.isClose(nax16, expected, atol: 2e-2, rtol: 2e-2))
             }
         }

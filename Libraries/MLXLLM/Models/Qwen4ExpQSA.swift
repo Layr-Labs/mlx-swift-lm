@@ -470,7 +470,7 @@ enum Qwen4ExpGatheredQSA {
                                 queries: queries[0..., 0..., start ..< stop, 0...],
                                 keys: keys, values: values, selectedBlocks: selectedBlockRows,
                                 qOffset: queryStart + start,
-                                scale: 1 / Float(headDim).squareRoot())
+                                scale: 1 / Float(headDim).squareRoot(), compressRatio: ratio)
                         }, arrays: { $0.map { [$0] } ?? [] })
                 {
                     Qwen4ExpQSAInvocation.recordNative()

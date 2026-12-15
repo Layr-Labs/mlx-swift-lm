@@ -4,6 +4,16 @@ import XCTest
 @testable import MLXLMCommon
 
 final class Qwen4PerformanceDefaultsTests: XCTestCase {
+    func testNaxAttentionRequiresFixedGeometry() {
+        XCTAssertTrue(Qwen4ExpQSANax.supports(kvHeads: 2, compressRatio: 4))
+        for heads in [0, 1, 4] {
+            XCTAssertFalse(Qwen4ExpQSANax.supports(kvHeads: heads, compressRatio: 4))
+        }
+        for ratio in [1, 2, 8] {
+            XCTAssertFalse(Qwen4ExpQSANax.supports(kvHeads: 2, compressRatio: ratio))
+        }
+    }
+
     func testAbsentFlagsEnableNativeReadAndLayerProfile() {
         XCTAssertTrue(Qwen4ExpParallelQSA.fullKVEnabled(environment: [:]))
         XCTAssertTrue(Qwen4ExpLayerSubmission.enabled(environment: [:]))
