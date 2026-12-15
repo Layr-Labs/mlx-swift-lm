@@ -1,0 +1,1312 @@
+import CoreGraphics
+import CoreImage
+import CoreText
+import CryptoKit
+import Darwin
+import Foundation
+import MLX
+import MLXHuggingFace
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+import MLXVLM
+import Tokenizers
+
+// MARK: - Process & Telemetry Helpers
+
+func physFootprintBytes() -> Int {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(
+        MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return kr == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+}
+
+func gib(_ bytes: Int) -> Double {
+    Double(bytes) / 1_073_741_824.0
+}
+
+func thermalLabel() -> String {
+    switch ProcessInfo.processInfo.thermalState {
+    case .nominal: return "nominal"
+    case .fair: return "fair"
+    case .serious: return "serious"
+    case .critical: return "critical"
+    @unknown default: return "unknown"
+    }
+}
+
+func waitForNominalThermalIfRequested(env: [String: String]) async {
+    let raw = env["REQUIRE_NOMINAL_THERMAL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    guard raw == "1" || raw == "true" || raw == "yes" else { return }
+    let maxWaitSeconds = Int(env["THERMAL_MAX_WAIT_SECONDS"] ?? "180") ?? 180
+    let deadline = Date().addingTimeInterval(Double(max(0, maxWaitSeconds)))
+    while ProcessInfo.processInfo.thermalState != .nominal && Date() < deadline {
+        try? await Task.sleep(for: .seconds(2))
+    }
+}
+
+func median(_ xs: [Double]) -> Double {
+    let s = xs.sorted()
+    guard !s.isEmpty else { return 0 }
+    return s.count % 2 == 1 ? s[s.count / 2] : 0.5 * (s[s.count / 2 - 1] + s[s.count / 2])
+}
+
+func tokenSHA256(_ tokens: [Int]) -> String {
+    let joined = tokens.map(String.init).joined(separator: ",")
+    let digest = SHA256.hash(data: Data(joined.utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+struct LogprobBitRecord: Equatable {
+    let token: Int
+    let logprobBits: UInt32
+    let topTokens: [Int]
+    let topBits: [UInt32]
+
+    init(_ value: CBv2TokenLogprob) {
+        self.token = value.token
+        self.logprobBits = value.logprob.bitPattern
+        self.topTokens = value.topLogprobs.map(\.token)
+        self.topBits = value.topLogprobs.map(\.logprob.bitPattern)
+    }
+
+    var canonicalString: String {
+        let top = zip(topTokens, topBits).map { "\($0):\($1)" }.joined(separator: ";")
+        return "\(token):\(logprobBits)[\(top)]"
+    }
+}
+
+func logprobsSHA256(_ records: [LogprobBitRecord]) -> String {
+    let joined = records.map(\.canonicalString).joined(separator: "|")
+    let digest = SHA256.hash(data: Data(joined.utf8))
+    return digest.map { String(format: "%02x", $0) }.joined()
+}
+
+func firstDiffIndex(_ a: [Int], _ b: [Int]) -> Int {
+    for i in 0 ..< min(a.count, b.count) where a[i] != b[i] {
+        return i
+    }
+    return a.count == b.count ? -1 : min(a.count, b.count)
+}
+
+func emitJSON(_ dict: [String: Any]) {
+    if let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+        let str = String(data: data, encoding: .utf8)
+    {
+        print("JSON_RESULT: \(str)")
+        fflush(stdout)
+    }
+}
+
+func activeInklingEnvSnapshot(_ env: [String: String]) -> [String: String] {
+    var out: [String: String] = [:]
+    for (k, v) in env
+    where k.hasPrefix("DARKBLOOM_INKLING2_")
+        || k.hasPrefix("DARKBLOOM_PREWARM_")
+        || k == "DARKBLOOM_TTFT_SHAPE_WARMUP"
+        || k == "DARKBLOOM_CBV2_PAGED_PTOK_TARGET"
+        || k == "DARKBLOOM_CERTIFIED_TOKENS"
+    {
+        out[k] = v
+    }
+    return out
+}
+
+// MARK: - Synthetic Proof Images (Vision-Mixed Parity)
+
+enum ProofImages {
+    static let receiptLines = [
+        "FERN & FOUNDRY MARKET",
+        "2026-12-15",
+        "Oat milk 1L 3.49",
+        "Sourdough loaf 5.25",
+        "Free-range eggs x12 6.80",
+        "Green apples 1kg 4.10",
+        "Dark chocolate 2.95",
+        "Coffee beans 250g 11.40",
+        "Subtotal 33.99",
+        "Tax 8% 2.72",
+        "Total 36.71",
+    ]
+    static let swatches: [(name: String, red: CGFloat, green: CGFloat, blue: CGFloat)] = [
+        ("red", 0.86, 0.1, 0.1),
+        ("green", 0.1, 0.62, 0.2),
+        ("blue", 0.1, 0.25, 0.86),
+        ("yellow", 0.96, 0.84, 0.1),
+    ]
+
+    static func canvas(width: Int, height: Int, _ draw: (CGContext) -> Void) -> CIImage {
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        draw(context)
+        return CIImage(cgImage: context.makeImage()!)
+    }
+
+    static func text(_ string: String, x: CGFloat, y: CGFloat, size: CGFloat, in context: CGContext)
+    {
+        let font = CTFontCreateWithName("Helvetica" as CFString, size, nil)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+                red: 0, green: 0, blue: 0, alpha: 1),
+        ]
+        let line = CTLineCreateWithAttributedString(
+            NSAttributedString(string: string, attributes: attributes))
+        context.textPosition = CGPoint(x: x, y: y)
+        CTLineDraw(line, context)
+    }
+
+    static func receipt() -> CIImage {
+        canvas(width: 640, height: 900) { context in
+            var y: CGFloat = 830
+            for (index, line) in receiptLines.enumerated() {
+                let size: CGFloat = index == 0 ? 34 : 28
+                if let split = line.lastIndex(of: " "), index >= 2 {
+                    text(String(line[..<split]), x: 40, y: y, size: size, in: context)
+                    text(
+                        String(line[line.index(after: split)...]), x: 500, y: y, size: size,
+                        in: context)
+                } else {
+                    text(line, x: 40, y: y, size: size, in: context)
+                }
+                y -= index == 1 || index == 7 ? 90 : 62
+            }
+        }
+    }
+
+    static func swatchCard() -> CIImage {
+        canvas(width: 800, height: 300) { context in
+            for (index, swatch) in swatches.enumerated() {
+                let x = CGFloat(40 + index * 190)
+                context.setFillColor(
+                    CGColor(red: swatch.red, green: swatch.green, blue: swatch.blue, alpha: 1))
+                context.fill(CGRect(x: x, y: 90, width: 150, height: 170))
+                text("\(index + 1)", x: x + 64, y: 30, size: 40, in: context)
+            }
+        }
+    }
+}
+
+// MARK: - In-Memory Complete Checkpoint Prefix Store
+
+final class BenchCompleteCheckpointStore: CBv2CompletePrefixCache, @unchecked Sendable {
+    struct Chunk: Sendable {
+        let tensor: Int
+        let offset: Int
+        let bytes: Data
+    }
+    struct Archive: Sendable {
+        let manifest: CBv2CompleteCheckpointManifest
+        let chunks: [Chunk]
+    }
+
+    let identity = CBv2CompleteCheckpointIdentity(
+        modelAggregateHash: "inkling2-parity-bench",
+        promptContractID: "inkling2-parity-bench-v1",
+        buildID: "inkling2-parity-bench",
+        numericsFingerprint: "native-bf16")
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "inkling2.parity-bench.prefix-store")
+    private var archives: [Archive] = []
+    private var tickets: [CBv2RequestID: CBv2StagedCompleteCheckpoint] = [:]
+    private var closed = false
+    let segmentBytes: Int
+
+    init(segmentBytes: Int = 1 << 20) {
+        self.segmentBytes = segmentBytes
+    }
+
+    var savedCount: Int {
+        lock.withLock { archives.count }
+    }
+
+    func acceptsCheckpoint(position: Int, packedBytes: Int) -> Bool {
+        true
+    }
+
+    func takeStaged(
+        requestID: CBv2RequestID, tokens: [Int], cacheSalt: String?, maximumSequenceLength: Int
+    ) -> CBv2StagedCompleteCheckpoint? {
+        lock.withLock { tickets.removeValue(forKey: requestID) }
+    }
+
+    func stage(engine: EngineV2, request: CBv2Request) throws -> Bool {
+        guard let receipt = request.prefixCacheReceiptID else { return false }
+        let matching = lock.withLock {
+            archives.filter {
+                $0.manifest.cacheSalt == request.checkpointCacheSalt
+                    && $0.manifest.position < request.promptTokens.count
+                    && $0.manifest.prefixTokens.elementsEqual(
+                        request.promptTokens.prefix($0.manifest.position))
+            }.max { $0.manifest.position < $1.manifest.position }
+        }
+        guard let matching else { return false }
+        let plan = try engine.planCompleteCheckpointImport(
+            manifest: matching.manifest, request: request)
+        let sink = try plan.allocate {}
+        defer { sink.close() }
+        for chunk in matching.chunks {
+            try sink.appendSegment(
+                tensorIndex: chunk.tensor, byteOffset: chunk.offset, data: chunk.bytes)
+        }
+        let ready = try sink.finish()
+        lock.withLock { tickets[receipt] = ready }
+        return true
+    }
+
+    func donate(
+        _ source: CBv2CompleteCheckpointExport, requestID: CBv2RequestID?, tokens: [Int],
+        cacheSalt: String?, completion: @escaping @Sendable ([Int]) -> Void
+    ) {
+        queue.async { [self, source] in
+            let cancelled = lock.withLock { closed }
+            guard !cancelled else {
+                source.close()
+                completion([])
+                return
+            }
+            do {
+                var chunks: [Chunk] = []
+                for (index, tensor) in source.manifest.tensors.enumerated() {
+                    var offset = 0
+                    while offset < tensor.byteCount {
+                        let data = try source.readSegment(
+                            tensorIndex: index, byteOffset: offset, maximumBytes: segmentBytes)
+                        chunks.append(.init(tensor: index, offset: offset, bytes: data))
+                        offset += data.count
+                    }
+                }
+                let manifest = try JSONDecoder().decode(
+                    CBv2CompleteCheckpointManifest.self,
+                    from: JSONEncoder().encode(source.manifest))
+                source.close()
+                let committed = lock.withLock { () -> Bool in
+                    guard !closed else { return false }
+                    archives.append(.init(manifest: manifest, chunks: chunks))
+                    return true
+                }
+                withExtendedLifetime(source) {
+                    completion(committed ? [source.manifest.position] : [])
+                }
+            } catch {
+                source.close()
+                completion([])
+            }
+        }
+    }
+
+    func drainDonations() {
+        queue.sync {}
+    }
+
+    func close() {
+        let old = lock.withLock { () -> [CBv2StagedCompleteCheckpoint] in
+            closed = true
+            let values = Array(tickets.values)
+            tickets.removeAll()
+            return values
+        }
+        for staged in old { staged.close() }
+    }
+}
+
+// MARK: - Engine Execution Helpers
+
+struct RunResult {
+    let tokens: [Int]
+    let logprobs: [LogprobBitRecord]
+    let stamps: [Double]
+    let ttft: Double
+    let totalSeconds: Double
+    let finishReason: CBv2FinishReason?
+    let mtpMetrics: CBv2MTPMetrics?
+    let peakMemBytes: Int
+    let activeMemBytes: Int
+    let footprintBytes: Int
+
+    var decodeTokS: Double {
+        Double(max(tokens.count - 1, 1)) / max(totalSeconds - ttft, 1e-6)
+    }
+}
+
+func makeInklingEngine(
+    model: Inkling2VLM,
+    drafter: Inkling2DSparkDrafter?,
+    maxConcurrent: Int,
+    chunk: Int = 2048,
+    maxSequence: Int = 16_384,
+    capacityBytes: Int = 4 << 30,
+    segmentBytes: Int = 64 << 20,
+    fixedDraftTokens: Int? = nil,
+    logprobSpeculation: Bool = false,
+    prefixStore: BenchCompleteCheckpointStore? = nil
+) throws -> EngineV2 {
+    let kinds = model.cbv2LayerKinds
+    let layerDTypes = Array(repeating: DType.bfloat16, count: kinds.count)
+    let paged = try PagedKVBackend(
+        layerKinds: kinds,
+        config: .init(
+            capacityBytes: capacityBytes,
+            dtype: .bfloat16,
+            maxPrefillChunk: chunk,
+            nominalMaxSequenceLength: maxSequence,
+            segmentSizeBytes: segmentBytes,
+            layerDTypes: layerDTypes))
+    let storage = paged.makeLayerCaches()
+    let caches = model.newCacheV2 { index, _ in storage[index] }
+
+    var mtpConfig = CBv2MTPConfig()
+    if drafter != nil {
+        mtpConfig = Inkling2DSparkDrafter.defaultMTPConfig(adaptive: fixedDraftTokens == nil)
+        mtpConfig.maxSpeculativeBatch = max(8, maxConcurrent)
+        mtpConfig.maxAutomaticRectangularTokens = max(64, maxConcurrent * 8)
+        mtpConfig.logprobSpeculation = logprobSpeculation
+        if let fixed = fixedDraftTokens {
+            mtpConfig.fixedDraftTokens = fixed
+        }
+    }
+
+    return EngineV2(
+        model: CBv2SteppableLanguageModelAdapter(model),
+        layerKinds: kinds,
+        backend: paged,
+        cacheProvider: CBv2LayerCacheBank(caches: caches, permitsCausalMedia: true),
+        sampler: CBv2DefaultSampler(fallbackSeed: 0),
+        schedulerConfig: .init(
+            maxConcurrentRequests: maxConcurrent,
+            maxBatchedTokensPerStep: max(chunk, maxConcurrent * 16),
+            prefillChunkSize: chunk,
+            soloPrefillStripeTokens: chunk,
+            maxWaiting: max(4, maxConcurrent * 2),
+            enablePrefixCache: prefixStore != nil),
+        admissionConfig: .init(watermarkFraction: 0),
+        completePrefixCache: prefixStore,
+        completeCheckpointKVDTypes: prefixStore == nil ? nil : layerDTypes,
+        mtpDrafter: drafter,
+        mtpConfig: mtpConfig)
+}
+
+func runSingleRequest(
+    model: Inkling2VLM,
+    drafter: Inkling2DSparkDrafter?,
+    promptTokens: [Int],
+    maxTokens: Int,
+    sampling: CBv2SamplingParams = .init(temperature: 0, seed: 0),
+    stopTokens: Set<Int> = [],
+    chunk: Int = 2048,
+    maxSequence: Int = 16_384,
+    capacityBytes: Int = 4 << 30,
+    fixedDraftTokens: Int? = nil,
+    logprobSpeculation: Bool = false,
+    multimodal: CBv2MultimodalInput? = nil
+) async throws -> RunResult {
+    let engine = try makeInklingEngine(
+        model: model,
+        drafter: drafter,
+        maxConcurrent: 1,
+        chunk: chunk,
+        maxSequence: maxSequence,
+        capacityBytes: capacityBytes,
+        fixedDraftTokens: fixedDraftTokens,
+        logprobSpeculation: logprobSpeculation)
+
+    var request = CBv2Request(
+        id: .init(1),
+        promptTokens: promptTokens,
+        sampling: sampling,
+        maxTokens: maxTokens,
+        prefixCacheEnabled: false,
+        multimodal: multimodal)
+    request.stopTokens = stopTokens
+
+    Memory.peakMemory = 0
+    let start = Date()
+    var stamps: [Double] = []
+    var tokens: [Int] = []
+    var logprobs: [LogprobBitRecord] = []
+    var finishReason: CBv2FinishReason?
+    let stream = try engine.submit(request)
+    for await event in stream {
+        switch event {
+        case .delta(_, let newTokens, let newLogprobs):
+            let now = Date().timeIntervalSince(start)
+            for t in newTokens {
+                stamps.append(now)
+                tokens.append(t)
+            }
+            if let newLogprobs {
+                logprobs.append(contentsOf: newLogprobs.map(LogprobBitRecord.init))
+            }
+        case .finished(let reason, _):
+            finishReason = reason
+        }
+    }
+    let totalSeconds = Date().timeIntervalSince(start)
+    let metrics = engine.mtpMetricsSnapshot()
+    let peak = Memory.peakMemory
+    let active = Memory.activeMemory
+    let footprint = physFootprintBytes()
+    await engine.shutdown()
+    return RunResult(
+        tokens: tokens,
+        logprobs: logprobs,
+        stamps: stamps,
+        ttft: stamps.first ?? totalSeconds,
+        totalSeconds: totalSeconds,
+        finishReason: finishReason,
+        mtpMetrics: metrics,
+        peakMemBytes: peak,
+        activeMemBytes: active,
+        footprintBytes: footprint)
+}
+
+func runConcurrentBatch(
+    model: Inkling2VLM,
+    drafter: Inkling2DSparkDrafter?,
+    prompts: [[Int]],
+    maxTokens: Int,
+    fixedDraftTokens: Int? = nil,
+    chunk: Int = 2048,
+    capacityBytes: Int = 8 << 30
+) async throws -> (
+    wallSeconds: Double,
+    decodeWallSeconds: Double,
+    totalTokens: Int,
+    totalDecodeTokens: Int,
+    perReqTokS: [Double],
+    ttfts: [Double],
+    mtpMetrics: CBv2MTPMetrics?,
+    peakMemBytes: Int,
+    activeMemBytes: Int,
+    footprintBytes: Int
+) {
+    let c = prompts.count
+    let engine = try makeInklingEngine(
+        model: model,
+        drafter: drafter,
+        maxConcurrent: c,
+        chunk: chunk,
+        maxSequence: 16_384,
+        capacityBytes: capacityBytes,
+        fixedDraftTokens: fixedDraftTokens)
+
+    Memory.peakMemory = 0
+    let start = Date()
+    var streams: [AsyncStream<CBv2Event>] = []
+    for (idx, prompt) in prompts.enumerated() {
+        let req = CBv2Request(
+            id: .init(UInt64(idx + 1)),
+            promptTokens: prompt,
+            sampling: .init(temperature: 0, seed: 0),
+            maxTokens: maxTokens,
+            prefixCacheEnabled: false)
+        streams.append(try engine.submit(req))
+    }
+
+    struct ReqStat: Sendable {
+        let count: Int
+        let firstStamp: Double
+        let lastStamp: Double
+    }
+
+    let stats: [ReqStat] = await withTaskGroup(of: ReqStat.self) { group in
+        for stream in streams {
+            group.addTask {
+                var count = 0
+                var first = -1.0
+                var last = 0.0
+                for await event in stream {
+                    if case .delta(_, let newTokens, _) = event {
+                        let now = Date().timeIntervalSince(start)
+                        if first < 0 && !newTokens.isEmpty { first = now }
+                        count += newTokens.count
+                        last = now
+                    }
+                }
+                return ReqStat(count: count, firstStamp: first < 0 ? last : first, lastStamp: last)
+            }
+        }
+        var out: [ReqStat] = []
+        for await s in group { out.append(s) }
+        return out
+    }
+    let wall = Date().timeIntervalSince(start)
+    let minFirst = stats.map(\.firstStamp).min() ?? 0
+    let maxLast = stats.map(\.lastStamp).max() ?? wall
+    let decodeWall = max(maxLast - minFirst, 1e-6)
+    let totalTokens = stats.reduce(0) { $0 + $1.count }
+    let totalDecodeTokens = stats.reduce(0) { $0 + max($1.count - 1, 0) }
+    let perReqTokS = stats.map { s -> Double in
+        Double(max(s.count - 1, 1)) / max(s.lastStamp - s.firstStamp, 1e-6)
+    }
+    let ttfts = stats.map(\.firstStamp)
+    let metrics = engine.mtpMetricsSnapshot()
+    let peak = Memory.peakMemory
+    let active = Memory.activeMemory
+    let footprint = physFootprintBytes()
+    await engine.shutdown()
+    return (
+        wall, decodeWall, totalTokens, totalDecodeTokens, perReqTokS, ttfts, metrics, peak, active,
+        footprint
+    )
+}
+
+func renderTextPrompt(_ text: String, tokenizer: any MLXLMCommon.Tokenizer) throws -> [Int] {
+    let messages: [[String: any Sendable]] = [
+        ["role": "user", "content": text]
+    ]
+    if let templated = try? tokenizer.applyChatTemplate(messages: messages) {
+        return templated
+    }
+    return tokenizer.encode(text: text, addSpecialTokens: true)
+}
+
+func makeRepeatedPrompt(base: [Int], filler: [Int], targetLength: Int) -> [Int] {
+    var out = base
+    while out.count < targetLength {
+        out.append(contentsOf: filler)
+    }
+    return Array(out.prefix(targetLength))
+}
+
+func prepareVisionPrompt(
+    model: Inkling2VLM,
+    processor: Inkling2Processor,
+    image: CIImage,
+    question: String
+) async throws -> (tokens: [Int], multimodal: CBv2MultimodalInput) {
+    let input = UserInput(
+        chat: [.user(question, images: [.ciImage(image)])])
+    let prepared = try await processor.prepare(input: input)
+    let tokens = prepared.text.tokens.asType(.int32).asArray(Int32.self).map(Int.init)
+    guard let img = prepared.image else {
+        throw NSError(
+            domain: "Inkling2ParityBench", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Inkling2Processor returned nil image"])
+    }
+    let features = try model.perImageVisionFeatures(pixels: img.pixels, frames: img.frames)
+    eval(features)
+    let placeholder = model.imagePlaceholderTokenId
+    guard let start = tokens.firstIndex(of: placeholder) else {
+        throw NSError(
+            domain: "Inkling2ParityBench", code: 3,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "Image placeholder token \(placeholder) missing from prepared prompt"
+            ])
+    }
+    let span = CBv2ImageSpan(tokenOffset: start, length: features[0].dim(1))
+    let multimodal = CBv2MultimodalInput(spans: [span], attention: .causal) {
+        [features[0][0]]
+    }
+    return (tokens, multimodal)
+}
+
+// MARK: - CLI Entry Point
+
+@main
+struct Inkling2ParityBench {
+    static let standardPrompts: [(name: String, text: String)] = [
+        (
+            "code",
+            "Write a complete, well-structured Python implementation of an LRU cache using a doubly linked list and hash map, including get, put, and unit tests."
+        ),
+        (
+            "math",
+            "Derive the quadratic formula from ax^2 + bx + c = 0 step by step, then solve 3x^2 - 7x + 2 = 0 and verify both roots."
+        ),
+        (
+            "math-greedy",
+            "Compute the exact value of (17^2 - 13^2) / 15 + 7 * 11. Show your steps briefly and give the final number."
+        ),
+        (
+            "prose",
+            "Explain how paged attention and sliding-window KV caches cooperate in hybrid recurrent-attention language models."
+        ),
+    ]
+
+    static let concurrencyPrompts: [String] = [
+        "Write a Python implementation of an LRU cache using a doubly linked list and hash map, including get, put, and unit tests.",
+        "Derive the quadratic formula from ax^2 + bx + c = 0 step by step, then solve 3x^2 - 7x + 2 = 0 and verify both roots.",
+        "Explain how paged attention manages KV cache fragmentation across concurrent LLM inference requests.",
+        "Write a Swift actor that implements a bounded async semaphore with FIFO waiter ordering and cancellation support.",
+        "Compare B-trees, LSM-trees, and hash indexes for point lookups, range scans, and write amplification.",
+        "Prove by induction that the sum of the first n odd positive integers equals n^2, then compute the sum for n = 25.",
+        "Describe the memory hierarchy of Apple Silicon GPUs including threadgroup memory, L1/L2 caches, and unified RAM.",
+        "Implement Dijkstra shortest path algorithm in Rust with a binary heap and explain its time complexity.",
+    ]
+
+    static func parseModelDirectory(args: [String], env: [String: String]) -> String? {
+        if let idx = args.firstIndex(of: "--model"), idx + 1 < args.count {
+            return args[idx + 1]
+        }
+        return env["INKLING2_MODEL_DIR"]
+    }
+
+    static func main() async throws {
+        let args = Array(CommandLine.arguments.dropFirst())
+        let env = ProcessInfo.processInfo.environment
+        let mode = args.first(where: { !$0.hasPrefix("--") }) ?? "describe"
+        let label = env["BENCH_LABEL"] ?? "inkling2-pr5"
+
+        if mode == "describe" || args.contains("--help") || args.contains("-h") {
+            emitJSON([
+                "kind": "describe",
+                "label": label,
+                "modes": [
+                    "describe",
+                    "parity-suite",
+                    "diag-parity",
+                    "bench-single",
+                    "concurrency-suite",
+                ],
+                "default_prefill_chunk": 2048,
+                "prewarm_enabled": CBv2PrewarmAll.enabled,
+                "prewarm_prompt_rows": CBv2PrewarmAll.promptRows,
+                "thermal": thermalLabel(),
+                "physical_memory_gib": gib(Int(ProcessInfo.processInfo.physicalMemory)),
+                "env_overrides": activeInklingEnvSnapshot(env),
+            ])
+            return
+        }
+
+        guard let modelDirPath = parseModelDirectory(args: args, env: env) else {
+            fputs(
+                "Error: set INKLING2_MODEL_DIR or pass --model <path-to-inkling2-mini-checkpoint>.\n",
+                stderr)
+            Foundation.exit(2)
+        }
+        let modelURL = URL(fileURLWithPath: modelDirPath, isDirectory: true)
+        let chunk = Int(env["INKLING2_BENCH_CHUNK"] ?? "2048") ?? 2048
+
+        let configData = try Data(contentsOf: modelURL.appendingPathComponent("config.json"))
+        let loaded = try await VLMTypeRegistry.shared.createModel(
+            configuration: configData, modelType: "inkling2_loop")
+        guard let model = loaded as? Inkling2VLM else {
+            throw NSError(
+                domain: "Inkling2ParityBench", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Loaded model is not Inkling2VLM"])
+        }
+        try await loadWeights(modelDirectory: modelURL, model: model)
+
+        let tokenizer = try await #huggingFaceTokenizerLoader().load(from: modelURL)
+        let processor: Inkling2Processor? = {
+            let procURL = modelURL.appendingPathComponent("preprocessor_config.json")
+            guard let data = try? Data(contentsOf: procURL),
+                let procConfig = try? JSONDecoder().decode(
+                    Inkling2ProcessorConfiguration.self, from: data)
+            else { return nil }
+            return Inkling2Processor(procConfig, tokenizer: tokenizer)
+        }()
+
+        let noDrafter = args.contains("--no-drafter") || env["INKLING2_NO_DRAFTER"] == "1"
+        let drafter: Inkling2DSparkDrafter? =
+            noDrafter
+            ? nil
+            : try Inkling2DSparkDrafter.load(directory: modelURL, target: model.languageModel)
+        if let drafter, CBv2PrewarmAll.enabled {
+            let rows = CBv2PrewarmAll.promptRows.isEmpty ? [chunk] : CBv2PrewarmAll.promptRows
+            drafter.prewarm(promptRows: rows)
+        }
+
+        switch mode {
+        case "parity-suite":
+            try await runParitySuite(
+                model: model, drafter: drafter, tokenizer: tokenizer, processor: processor,
+                label: label, chunk: chunk, env: env)
+        case "diag-parity":
+            try await runDiagParity(
+                model: model, drafter: drafter, tokenizer: tokenizer, label: label, chunk: chunk,
+                env: env)
+        case "bench-single":
+            try await runBenchSingle(
+                model: model, drafter: drafter, tokenizer: tokenizer, label: label, chunk: chunk,
+                env: env)
+        case "concurrency-suite", "concurrency-sweep":
+            try await runConcurrencySuite(
+                model: model, drafter: drafter, tokenizer: tokenizer, label: label, chunk: chunk,
+                env: env)
+        default:
+            fputs(
+                "Unknown mode '\(mode)'. Expected: describe | parity-suite | diag-parity | bench-single | concurrency-suite\n",
+                stderr)
+            Foundation.exit(2)
+        }
+    }
+
+    // MARK: - Mode: parity-suite
+
+    static func runParitySuite(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        processor: Inkling2Processor?,
+        label: String,
+        chunk: Int,
+        env: [String: String]
+    ) async throws {
+        guard let drafter else {
+            fputs("Error: parity-suite requires inline DSpark drafter.\n", stderr)
+            Foundation.exit(2)
+        }
+        let maxTok = Int(env["PARITY_MAX_TOKENS"] ?? "192") ?? 192
+        let prompts: [(String, [Int])] = try standardPrompts.map {
+            ($0.name, try renderTextPrompt($0.text, tokenizer: tokenizer))
+        }
+
+        // 1. Greedy parity (adaptive + fixed7)
+        for (name, pTokens) in prompts {
+            let targetRef = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: pTokens, maxTokens: maxTok,
+                sampling: .init(temperature: 0, seed: 0), chunk: chunk)
+
+            for (draftMode, fixed) in [("adaptive", nil as Int?), ("fixed7", Optional(7))] {
+                let spec = try await runSingleRequest(
+                    model: model, drafter: drafter, promptTokens: pTokens, maxTokens: maxTok,
+                    sampling: .init(temperature: 0, seed: 0), chunk: chunk,
+                    fixedDraftTokens: fixed)
+                let m = spec.mtpMetrics!
+                let acc =
+                    m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+                emitJSON([
+                    "kind": "parity_greedy",
+                    "label": label,
+                    "prompt_name": name,
+                    "draft_mode": draftMode,
+                    "thermal": thermalLabel(),
+                    "exact_parity": spec.tokens == targetRef.tokens,
+                    "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
+                    "target_sha256": tokenSHA256(targetRef.tokens),
+                    "dspark_sha256": tokenSHA256(spec.tokens),
+                    "tokens": spec.tokens.count,
+                    "target_tok_s": targetRef.decodeTokS,
+                    "dspark_tok_s": spec.decodeTokS,
+                    "acceptance_rate": acc,
+                    "rounds": m.rounds,
+                    "rectangular_rounds": m.rectangularVerificationRounds,
+                    "serial_rounds": m.serialVerificationRounds,
+                    "prefold_windows": m.prefoldWindows,
+                    "peak_gib": gib(spec.peakMemBytes),
+                    "active_gib": gib(spec.activeMemBytes),
+                    "footprint_gib": gib(spec.footprintBytes),
+                ])
+            }
+        }
+
+        // 2. Sampled parity (t=0.6 and t=1.0)
+        for (temp, seed) in [(Float(0.6), UInt64(42)), (Float(1.0), UInt64(1337))] {
+            let (_, pTokens) = prompts[0]
+            let sampling = CBv2SamplingParams(temperature: temp, seed: seed)
+            let targetRef = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: pTokens, maxTokens: maxTok,
+                sampling: sampling, chunk: chunk)
+            let spec = try await runSingleRequest(
+                model: model, drafter: drafter, promptTokens: pTokens, maxTokens: maxTok,
+                sampling: sampling, chunk: chunk)
+            let m = spec.mtpMetrics!
+            emitJSON([
+                "kind": "parity_sampled",
+                "label": label,
+                "temperature": temp,
+                "seed": seed,
+                "thermal": thermalLabel(),
+                "exact_parity": spec.tokens == targetRef.tokens,
+                "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
+                "target_sha256": tokenSHA256(targetRef.tokens),
+                "dspark_sha256": tokenSHA256(spec.tokens),
+                "rounds": m.rounds,
+                "rectangular_rounds": m.rectangularVerificationRounds,
+                "serial_rounds": m.serialVerificationRounds,
+            ])
+        }
+
+        // 3. Logprobs bit-exact parity (greedy + sampled t=0.6)
+        for (temp, seed) in [(Float(0.0), UInt64(0)), (Float(0.6), UInt64(77))] {
+            let (_, pTokens) = prompts[1]
+            let sampling = CBv2SamplingParams(temperature: temp, seed: seed, topLogprobs: 5)
+            let targetRef = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: pTokens, maxTokens: min(maxTok, 64),
+                sampling: sampling, chunk: chunk)
+            let spec = try await runSingleRequest(
+                model: model, drafter: drafter, promptTokens: pTokens, maxTokens: min(maxTok, 64),
+                sampling: sampling, chunk: chunk, logprobSpeculation: true)
+            let m = spec.mtpMetrics!
+            let exactTokens = spec.tokens == targetRef.tokens
+            let exactLogprobBits = spec.logprobs == targetRef.logprobs
+            emitJSON([
+                "kind": "parity_logprobs",
+                "label": label,
+                "temperature": temp,
+                "top_logprobs": 5,
+                "thermal": thermalLabel(),
+                "exact_tokens": exactTokens,
+                "exact_logprobs_bits": exactLogprobBits,
+                "target_tokens_sha256": tokenSHA256(targetRef.tokens),
+                "dspark_tokens_sha256": tokenSHA256(spec.tokens),
+                "target_logprobs_sha256": logprobsSHA256(targetRef.logprobs),
+                "dspark_logprobs_sha256": logprobsSHA256(spec.logprobs),
+                "rounds": m.rounds,
+            ])
+        }
+
+        // 4. Prefix cache parity (cold / warm-same / warm-branch)
+        try await runPrefixCacheParity(
+            model: model, drafter: drafter, tokenizer: tokenizer, label: label, chunk: chunk,
+            maxTok: min(maxTok, 96))
+
+        // 5. Long-context parity (> 1024, > 2048, > 4096) exercising w21RingBias fallback & 2048 grid
+        let filler = tokenizer.encode(
+            text:
+                "Apple Silicon unified memory and hybrid sliding-window attention enable exact long-context inference across chunk boundaries. ",
+            addSpecialTokens: false)
+        for targetLen in [1152, 2304, 4352] {
+            let longPrompt = makeRepeatedPrompt(
+                base: prompts[0].1, filler: filler, targetLength: targetLen)
+            let targetRef = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: longPrompt, maxTokens: 48,
+                sampling: .init(temperature: 0, seed: 0), chunk: chunk, maxSequence: 8192)
+            let spec = try await runSingleRequest(
+                model: model, drafter: drafter, promptTokens: longPrompt, maxTokens: 48,
+                sampling: .init(temperature: 0, seed: 0), chunk: chunk, maxSequence: 8192)
+            let m = spec.mtpMetrics!
+            emitJSON([
+                "kind": "parity_long_context",
+                "label": label,
+                "prompt_tokens": longPrompt.count,
+                "chunk_size": chunk,
+                "thermal": thermalLabel(),
+                "exact_parity": spec.tokens == targetRef.tokens,
+                "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
+                "target_sha256": tokenSHA256(targetRef.tokens),
+                "dspark_sha256": tokenSHA256(spec.tokens),
+                "rounds": m.rounds,
+                "prefill_tok_s": Double(longPrompt.count) / max(spec.ttft, 1e-6),
+            ])
+        }
+
+        // 6. Vision-mixed batch parity (Inkling2VLM text + image in same EngineV2 batch)
+        if model.servesVision, let processor {
+            try await runVisionMixedParity(
+                model: model, drafter: drafter, processor: processor, textPrompt: prompts[0].1,
+                label: label, chunk: chunk, maxTok: min(maxTok, 64))
+        } else {
+            emitJSON([
+                "kind": "parity_vision_mixed",
+                "label": label,
+                "skipped": true,
+                "reason": model.servesVision
+                    ? "preprocessor_config.json absent" : "checkpoint has no vision_config",
+            ])
+        }
+    }
+
+    static func runPrefixCacheParity(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        label: String,
+        chunk: Int,
+        maxTok: Int
+    ) async throws {
+        let filler = tokenizer.encode(
+            text:
+                "Deterministic recurrent and paged-KV checkpoints capture sliding windows, full KV pages, convolutional states, and DSpark prompt history. ",
+            addSpecialTokens: false)
+        let basePrefix = makeRepeatedPrompt(
+            base: try renderTextPrompt(
+                "Shared system context for prefix cache verification.", tokenizer: tokenizer),
+            filler: filler,
+            targetLength: chunk)
+        let suffixA = tokenizer.encode(
+            text: " Now write a short Python function to compute Fibonacci numbers iteratively.",
+            addSpecialTokens: false)
+        let suffixB = tokenizer.encode(
+            text: " Now explain the difference between mutexes and semaphores concisely.",
+            addSpecialTokens: false)
+        let promptA = basePrefix + suffixA
+        let promptB = basePrefix + suffixB
+
+        func execSequence(useDrafter: Bool) async throws -> ([Int], [Int], [Int], Int) {
+            let store = BenchCompleteCheckpointStore(segmentBytes: 1 << 20)
+            defer { store.close() }
+            let salt = "inkling2-bench-prefix"
+
+            func submitAndCollect(
+                id: UInt64, prompt: [Int], stageFromStore: Bool
+            ) async throws -> [Int] {
+                let engine = try makeInklingEngine(
+                    model: model,
+                    drafter: useDrafter ? drafter : nil,
+                    maxConcurrent: 1,
+                    chunk: chunk,
+                    maxSequence: max(4096, prompt.count + maxTok + 256),
+                    capacityBytes: 4 << 30,
+                    prefixStore: store)
+                let req = CBv2Request(
+                    id: .init(id),
+                    promptTokens: prompt,
+                    sampling: .init(temperature: 0, seed: 0),
+                    maxTokens: maxTok,
+                    cacheSalt: salt,
+                    prefixCacheReceiptID: .init(id + 1000),
+                    prefixCheckpointTargetTokens: chunk)
+                if stageFromStore {
+                    _ = try store.stage(engine: engine, request: req)
+                }
+                var out: [Int] = []
+                for await ev in try engine.submit(req) {
+                    if case .delta(_, let ts, _) = ev { out.append(contentsOf: ts) }
+                }
+                await engine.shutdown()
+                store.drainDonations()
+                return out
+            }
+
+            let coldA = try await submitAndCollect(id: 1, prompt: promptA, stageFromStore: false)
+            let warmA = try await submitAndCollect(id: 2, prompt: promptA, stageFromStore: true)
+            let warmB = try await submitAndCollect(id: 3, prompt: promptB, stageFromStore: true)
+            return (coldA, warmA, warmB, store.savedCount)
+        }
+
+        let (tColdA, tWarmA, tWarmB, tSaved) = try await execSequence(useDrafter: false)
+        let (dColdA, dWarmA, dWarmB, dSaved) = try await execSequence(useDrafter: true)
+        emitJSON([
+            "kind": "parity_prefix_cache",
+            "label": label,
+            "thermal": thermalLabel(),
+            "checkpoint_target_tokens": chunk,
+            "prefix_a_tokens": promptA.count,
+            "prefix_b_tokens": promptB.count,
+            "target_saved_checkpoints": tSaved,
+            "dspark_saved_checkpoints": dSaved,
+            "target_warm_eq_cold": tWarmA == tColdA,
+            "dspark_cold_eq_target": dColdA == tColdA,
+            "dspark_warm_eq_target": dWarmA == tColdA,
+            "dspark_branch_eq_target": dWarmB == tWarmB,
+            "target_cold_a_sha256": tokenSHA256(tColdA),
+            "target_warm_a_sha256": tokenSHA256(tWarmA),
+            "dspark_cold_a_sha256": tokenSHA256(dColdA),
+            "dspark_warm_a_sha256": tokenSHA256(dWarmA),
+            "target_warm_b_sha256": tokenSHA256(tWarmB),
+            "dspark_warm_b_sha256": tokenSHA256(dWarmB),
+        ])
+    }
+
+    static func runVisionMixedParity(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter,
+        processor: Inkling2Processor,
+        textPrompt: [Int],
+        label: String,
+        chunk: Int,
+        maxTok: Int
+    ) async throws {
+        let receipt = try await prepareVisionPrompt(
+            model: model, processor: processor, image: ProofImages.receipt(),
+            question: "Read the store name and total from this receipt.")
+        let swatch = try await prepareVisionPrompt(
+            model: model, processor: processor, image: ProofImages.swatchCard(),
+            question: "List the numbered color swatches shown in this image.")
+
+        func runMixed(useDrafter: Bool) async throws -> ([[Int]], CBv2MTPMetrics?) {
+            let engine = try makeInklingEngine(
+                model: model,
+                drafter: useDrafter ? drafter : nil,
+                maxConcurrent: 3,
+                chunk: chunk,
+                maxSequence: 8192,
+                capacityBytes: 4 << 30)
+            let requests: [CBv2Request] = [
+                CBv2Request(
+                    id: .init(1), promptTokens: textPrompt,
+                    sampling: .init(temperature: 0, seed: 0), maxTokens: maxTok,
+                    prefixCacheEnabled: false),
+                CBv2Request(
+                    id: .init(2), promptTokens: receipt.tokens,
+                    sampling: .init(temperature: 0, seed: 0), maxTokens: maxTok,
+                    prefixCacheEnabled: false, multimodal: receipt.multimodal),
+                CBv2Request(
+                    id: .init(3), promptTokens: swatch.tokens,
+                    sampling: .init(temperature: 0, seed: 0), maxTokens: maxTok,
+                    prefixCacheEnabled: false, multimodal: swatch.multimodal),
+            ]
+            let streams = try requests.map { try engine.submit($0) }
+            var outputs: [[Int]] = []
+            for stream in streams {
+                var toks: [Int] = []
+                for await ev in stream {
+                    if case .delta(_, let ts, _) = ev { toks.append(contentsOf: ts) }
+                }
+                outputs.append(toks)
+            }
+            let metrics = engine.mtpMetricsSnapshot()
+            await engine.shutdown()
+            return (outputs, metrics)
+        }
+
+        let (off, _) = try await runMixed(useDrafter: false)
+        let (on, metrics) = try await runMixed(useDrafter: true)
+        emitJSON([
+            "kind": "parity_vision_mixed",
+            "label": label,
+            "thermal": thermalLabel(),
+            "text_exact_parity": on[0] == off[0],
+            "receipt_image_exact_parity": on[1] == off[1],
+            "swatch_image_exact_parity": on[2] == off[2],
+            "text_sha256": tokenSHA256(on[0]),
+            "receipt_sha256": tokenSHA256(on[1]),
+            "swatch_sha256": tokenSHA256(on[2]),
+            "rounds": metrics?.rounds ?? 0,
+            "rectangular_rounds": metrics?.rectangularVerificationRounds ?? 0,
+        ])
+    }
+
+    // MARK: - Mode: diag-parity (Kill-Switch Verification)
+
+    static func runDiagParity(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        label: String,
+        chunk: Int,
+        env: [String: String]
+    ) async throws {
+        guard let drafter else {
+            fputs("Error: diag-parity requires inline DSpark drafter.\n", stderr)
+            Foundation.exit(2)
+        }
+        let which = env["DIAG_PROMPT"] ?? "all"
+        let maxTok = Int(env["DIAG_MAX_TOKENS"] ?? "192") ?? 192
+        let selected =
+            which == "all"
+            ? Array(standardPrompts.prefix(3))
+            : standardPrompts.filter { $0.name == which }
+        let cases = selected.isEmpty ? [standardPrompts[0]] : selected
+        let overrides = activeInklingEnvSnapshot(env)
+
+        for item in cases {
+            let pTokens = try renderTextPrompt(item.text, tokenizer: tokenizer)
+            let targetRef = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: pTokens, maxTokens: maxTok,
+                sampling: .init(temperature: 0, seed: 0), chunk: chunk)
+            let spec = try await runSingleRequest(
+                model: model, drafter: drafter, promptTokens: pTokens, maxTokens: maxTok,
+                sampling: .init(temperature: 0, seed: 0), chunk: chunk)
+            let m = spec.mtpMetrics!
+            let acc = m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+            emitJSON([
+                "kind": "diag_parity",
+                "label": label,
+                "prompt_name": item.name,
+                "thermal": thermalLabel(),
+                "exact_parity": spec.tokens == targetRef.tokens,
+                "first_diff_idx": firstDiffIndex(spec.tokens, targetRef.tokens),
+                "target_sha256": tokenSHA256(targetRef.tokens),
+                "dspark_sha256": tokenSHA256(spec.tokens),
+                "target_tok_s": targetRef.decodeTokS,
+                "dspark_tok_s": spec.decodeTokS,
+                "acceptance_rate": acc,
+                "rounds": m.rounds,
+                "rectangular_rounds": m.rectangularVerificationRounds,
+                "serial_rounds": m.serialVerificationRounds,
+                "prefold_windows": m.prefoldWindows,
+                "dspark_peak_gib": gib(spec.peakMemBytes),
+                "dspark_active_gib": gib(spec.activeMemBytes),
+                "dspark_cache_gib": gib(Memory.cacheMemory),
+                "dspark_footprint_gib": gib(spec.footprintBytes),
+                "env_overrides": overrides,
+            ])
+        }
+    }
+
+    // MARK: - Mode: bench-single
+
+    static func runBenchSingle(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        label: String,
+        chunk: Int,
+        env: [String: String]
+    ) async throws {
+        let codePrompt = try renderTextPrompt(standardPrompts[0].text, tokenizer: tokenizer)
+        let mathPrompt = try renderTextPrompt(standardPrompts[1].text, tokenizer: tokenizer)
+        let filler = tokenizer.encode(
+            text:
+                "Apple Silicon unified memory enables high-bandwidth local inference for dense and mixture-of-experts transformers. ",
+            addSpecialTokens: false)
+        let long2048 = makeRepeatedPrompt(base: codePrompt, filler: filler, targetLength: 2048)
+        let long4096 = makeRepeatedPrompt(base: codePrompt, filler: filler, targetLength: 4096)
+        let short256 = Array(long2048.prefix(256))
+
+        // Warmup
+        _ = try await runSingleRequest(
+            model: model, drafter: drafter, promptTokens: short256, maxTokens: 32, chunk: chunk)
+
+        // 1. Target decode
+        await waitForNominalThermalIfRequested(env: env)
+        let dec = try await runSingleRequest(
+            model: model, drafter: nil, promptTokens: short256, maxTokens: 264, chunk: chunk)
+        let warmSkip = min(32, max(0, dec.stamps.count - 2))
+        let measuredToks = max(1, dec.stamps.count - 1 - warmSkip)
+        let decTps =
+            Double(measuredToks)
+            / max(dec.stamps[dec.stamps.count - 1] - dec.stamps[warmSkip], 1e-6)
+        emitJSON([
+            "kind": "single_target_decode",
+            "label": label,
+            "thermal": thermalLabel(),
+            "decode_tok_s": decTps,
+            "ttft_s": dec.ttft,
+            "active_gib": gib(dec.activeMemBytes),
+            "cache_gib": gib(Memory.cacheMemory),
+            "peak_gib": gib(dec.peakMemBytes),
+            "footprint_gib": gib(dec.footprintBytes),
+        ])
+
+        // 2. 2048 & 4096 prefill on fixed chunk grid
+        for (len, prompt) in [(2048, long2048), (4096, long4096)] {
+            await waitForNominalThermalIfRequested(env: env)
+            let pref = try await runSingleRequest(
+                model: model, drafter: nil, promptTokens: prompt, maxTokens: 4, chunk: chunk)
+            emitJSON([
+                "kind": "single_prefill_\(len)",
+                "label": label,
+                "prompt_tokens": len,
+                "chunk_size": chunk,
+                "thermal": thermalLabel(),
+                "prefill_tok_s": Double(len) / max(pref.ttft, 1e-6),
+                "ttft_s": pref.ttft,
+                "active_gib": gib(pref.activeMemBytes),
+                "cache_gib": gib(Memory.cacheMemory),
+                "peak_gib": gib(pref.peakMemBytes),
+                "footprint_gib": gib(pref.footprintBytes),
+            ])
+        }
+
+        // 3. DSpark code + math
+        if let drafter {
+            for (name, pTokens) in [("code", codePrompt), ("math", mathPrompt)] {
+                await waitForNominalThermalIfRequested(env: env)
+                let spec = try await runSingleRequest(
+                    model: model, drafter: drafter, promptTokens: pTokens, maxTokens: 256,
+                    sampling: .init(temperature: 0, seed: 0), chunk: chunk)
+                let m = spec.mtpMetrics!
+                let acc =
+                    m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+                let emitPerRound = m.rounds > 0 ? Double(m.emittedTokens) / Double(m.rounds) : 0
+                emitJSON([
+                    "kind": "single_dspark_\(name)",
+                    "label": label,
+                    "thermal": thermalLabel(),
+                    "dspark_tok_s": spec.decodeTokS,
+                    "ttft_s": spec.ttft,
+                    "acceptance_rate": acc,
+                    "mean_tokens_per_round": emitPerRound,
+                    "rounds": m.rounds,
+                    "rectangular_rounds": m.rectangularVerificationRounds,
+                    "prefold_windows": m.prefoldWindows,
+                    "active_gib": gib(spec.activeMemBytes),
+                    "cache_gib": gib(Memory.cacheMemory),
+                    "peak_gib": gib(spec.peakMemBytes),
+                    "footprint_gib": gib(spec.footprintBytes),
+                ])
+            }
+        }
+    }
+
+    // MARK: - Mode: concurrency-suite
+
+    static func runConcurrencySuite(
+        model: Inkling2VLM,
+        drafter: Inkling2DSparkDrafter?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        label: String,
+        chunk: Int,
+        env: [String: String]
+    ) async throws {
+        let allPrompts = try concurrencyPrompts.map {
+            try renderTextPrompt($0, tokenizer: tokenizer)
+        }
+        let levelsStr = env["CONCURRENCY_LEVELS"] ?? "1,2,4,8"
+        let levels = levelsStr.split(separator: ",").compactMap {
+            Int($0.trimmingCharacters(in: .whitespaces))
+        }
+        let sweepKind = env["SWEEP_KIND"] ?? "both"
+        let maxTok = Int(env["SWEEP_MAX_TOKENS"] ?? "192") ?? 192
+
+        // Warmup once before timed sweep
+        _ = try await runSingleRequest(
+            model: model, drafter: drafter, promptTokens: allPrompts[0], maxTokens: 32,
+            chunk: chunk)
+
+        for c in levels where c >= 1 {
+            let batch = (0 ..< c).map { allPrompts[$0 % allPrompts.count] }
+            if sweepKind == "both" || sweepKind == "target" {
+                await waitForNominalThermalIfRequested(env: env)
+                let r = try await runConcurrentBatch(
+                    model: model, drafter: nil, prompts: batch, maxTokens: maxTok, chunk: chunk)
+                emitJSON([
+                    "kind": "concurrency_target",
+                    "label": label,
+                    "concurrency": c,
+                    "thermal": thermalLabel(),
+                    "wall_s": r.wallSeconds,
+                    "decode_wall_s": r.decodeWallSeconds,
+                    "total_tokens": r.totalTokens,
+                    "agg_wall_tok_s": Double(r.totalTokens) / max(r.wallSeconds, 1e-6),
+                    "agg_decode_tok_s": Double(r.totalDecodeTokens) / r.decodeWallSeconds,
+                    "mean_per_req_tok_s": r.perReqTokS.reduce(0, +) / Double(max(c, 1)),
+                    "median_ttft_s": median(r.ttfts),
+                    "active_gib": gib(r.activeMemBytes),
+                    "cache_gib": gib(Memory.cacheMemory),
+                    "peak_gib": gib(r.peakMemBytes),
+                    "footprint_gib": gib(r.footprintBytes),
+                ])
+            }
+            if let drafter, sweepKind == "both" || sweepKind == "dspark" {
+                await waitForNominalThermalIfRequested(env: env)
+                let r = try await runConcurrentBatch(
+                    model: model, drafter: drafter, prompts: batch, maxTokens: maxTok, chunk: chunk)
+                let m = r.mtpMetrics!
+                let acc =
+                    m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
+                let emitPerRound = m.rounds > 0 ? Double(m.emittedTokens) / Double(m.rounds) : 0
+                emitJSON([
+                    "kind": "concurrency_dspark",
+                    "label": label,
+                    "concurrency": c,
+                    "thermal": thermalLabel(),
+                    "wall_s": r.wallSeconds,
+                    "decode_wall_s": r.decodeWallSeconds,
+                    "total_tokens": r.totalTokens,
+                    "agg_wall_tok_s": Double(r.totalTokens) / max(r.wallSeconds, 1e-6),
+                    "agg_decode_tok_s": Double(r.totalDecodeTokens) / r.decodeWallSeconds,
+                    "mean_per_req_tok_s": r.perReqTokS.reduce(0, +) / Double(max(c, 1)),
+                    "median_ttft_s": median(r.ttfts),
+                    "acceptance_rate": acc,
+                    "mean_tokens_per_round": emitPerRound,
+                    "rounds": m.rounds,
+                    "rectangular_rounds": m.rectangularVerificationRounds,
+                    "serial_rounds": m.serialVerificationRounds,
+                    "prefold_windows": m.prefoldWindows,
+                    "active_gib": gib(r.activeMemBytes),
+                    "cache_gib": gib(Memory.cacheMemory),
+                    "peak_gib": gib(r.peakMemBytes),
+                    "footprint_gib": gib(r.footprintBytes),
+                ])
+            }
+        }
+    }
+}

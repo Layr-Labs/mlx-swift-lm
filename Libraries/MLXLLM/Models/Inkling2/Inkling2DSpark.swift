@@ -6013,6 +6013,18 @@ public final class Inkling2DSparkModel: Module {
         shortlistTouchWeights = nil
     }
 
+    /// Compile-only prewarm of the Q3/VQ shortlist SLC-touch Metal pipeline so
+    /// the first speculated decode round does not pay JIT compilation latency.
+    func prewarmShortlistTouch() {
+        guard CBv2PrewarmAll.enabled, Self.slcTouch, Inkling2CertifiedHead.dsparkVQActive,
+            let prepared = shortlistTouchWeights
+        else { return }
+        let hidden = configuration.hiddenSize
+        guard hidden > 0 else { return }
+        let dep = MLXArray.zeros([1, 2, hidden], dtype: .bfloat16)
+        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
+    }
+
     private func finalNorm(_ down: MLXArray, residual: MLXArray) -> MLXArray {
         let hidden = addNorm(down, residual, norm.weight, writeSum: false).0
         guard canTouch(down, rows: 2), Inkling2CertifiedHead.dsparkVQActive,

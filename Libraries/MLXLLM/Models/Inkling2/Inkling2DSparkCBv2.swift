@@ -84,6 +84,16 @@ extension Inkling2Model {
             """,
         ensureRowContiguous: false)
 
+    /// Compile-only prewarm of the one-copy feature-pack Metal pipeline for a
+    /// serving prompt-row bucket and per-visit hidden width.
+    static func prewarmFeaturesOneCopy(rows: Int, width: Int) {
+        guard CBv2PrewarmAll.enabled, featuresOneCopyEnabled,
+            rows > 0, rows <= CBv2PrewarmAll.maxPromptRowsBucket, width > 0
+        else { return }
+        let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
+        if let out = featuresOneCopy([z, z, z, z]) { eval(out) }
+    }
+
     static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
         guard rows.count == 4, let a = rows.first, a.ndim >= 1, a.ndim <= 4,
             rows.allSatisfy({ $0.shape == a.shape && $0.dtype == a.dtype })
@@ -189,6 +199,9 @@ extension Inkling2DSparkDrafter {
             target.dsparkEmbeddingParameters,
             normedEmbedding: { target.dsparkNormedEmbedding($0) })
         model.prepareShortlistTouch(head: drafter.head)
+        if CBv2PrewarmAll.enabled {
+            drafter.prewarm(promptRows: CBv2PrewarmAll.promptRows)
+        }
         return drafter
     }
 }
