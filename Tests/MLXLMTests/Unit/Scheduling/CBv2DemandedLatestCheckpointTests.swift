@@ -202,5 +202,180 @@ extension UnitTests {
                 #expect(work.scheduledSteps == (latest ? 9 : 8))
             }
         }
+
+        private func companyInvariantPrefillRanges(
+            _ config: CBv2SchedulerConfig, _ request: CBv2Request, grid: Int = 4_096,
+            disarmsSoloStripe: Bool = true, company: Bool = false
+        ) throws -> (ranges: [Int], markedEnds: [Int]) {
+            let scheduler = SchedulerV2(config: config)
+            scheduler.fixedPrefillChunkGrid = grid
+            scheduler.disarmsSoloStripe = disarmsSoloStripe
+            let neighbour = CBv2Request(id: .init(9_998), promptTokens: [1], maxTokens: 512)
+            func confirmNeighbour() {
+                scheduler.markPendingSamples(ids: [neighbour.id])
+                scheduler.recordSampled(id: neighbour.id, token: 2)
+            }
+            if company {
+                try scheduler.enqueue(neighbour)
+                #expect(scheduler.plan().assignments.map(\.numTokens) == [1])
+                confirmNeighbour()
+            }
+            let record = try scheduler.enqueue(request)
+            var ranges: [Int] = []
+            var markedEnds: [Int] = []
+            while record.numComputedTokens < request.promptTokens.count, ranges.count < 256 {
+                let plan = scheduler.plan()
+                if company { confirmNeighbour() }
+                if let count = plan.assignments.first(where: { $0.id == request.id })?.numTokens {
+                    ranges.append(count)
+                    if plan.demandedShortCheckpointRows.contains(request.id) {
+                        markedEnds.append(record.numComputedTokens)
+                    }
+                }
+            }
+            #expect(record.numComputedTokens == request.promptTokens.count)
+            return (ranges, markedEnds)
+        }
+
+        /// Qwen4's company-invariant grid (`fixedPrefillChunkGrid = 4096`,
+        /// `disarmsSoloStripe = true`) captures prompt-end checkpoints for both
+        /// `< 4096` prompts and off-grid long prompts (capping tail re-prefill
+        /// to `65...320` tokens) while remaining 100% company-invariant. A
+        /// strict `requiresFixedPrefillChunkGrid` (`disarmsSoloStripe = false`)
+        /// still bypasses demanded cuts.
+        @Test func companyInvariantGridCapturesShortAndLongPromptEndCheckpoints() throws {
+            var qwen4 = config()
+            qwen4.maxBatchedTokensPerStep = 4_096
+            // Short prompt (< 4,096): captures 1,280 with 220-token tail.
+            let shortAlone = try companyInvariantPrefillRanges(
+                qwen4, donor(20, prompt: 1_500, hint: nil), company: false)
+            let shortCompany = try companyInvariantPrefillRanges(
+                qwen4, donor(21, prompt: 1_500, hint: nil), company: true)
+            #expect(shortAlone.ranges == [1_280, 220])
+            #expect(shortAlone.markedEnds == [1_280])
+            #expect(shortCompany.ranges == shortAlone.ranges)
+            #expect(shortCompany.markedEnds == shortAlone.markedEnds)
+
+            // Exact 4,096-token prompt: captures 3,840 instead of 0 checkpoints.
+            let exactGrid = try companyInvariantPrefillRanges(
+                qwen4, donor(22, prompt: 4_096, hint: nil), company: true)
+            #expect(exactGrid.ranges == [3_840, 256])
+            #expect(exactGrid.markedEnds == [3_840])
+
+            // Long off-grid prompt (32,123 tok): captures 32,000, tail = 123 tok.
+            let longAlone = try companyInvariantPrefillRanges(
+                qwen4, donor(23, prompt: 32_123, hint: nil), company: false)
+            let longCompany = try companyInvariantPrefillRanges(
+                qwen4, donor(24, prompt: 32_123, hint: nil), company: true)
+            let expectedLong = Array(repeating: 4_096, count: 7) + [3_328, 123]
+            #expect(longAlone.ranges == expectedLong)
+            #expect(longAlone.markedEnds == [32_000])
+            #expect(longCompany.ranges == expectedLong)
+            #expect(longCompany.markedEnds == [32_000])
+
+            // Short tail past last 4K boundary (28,672 + 628 = 29,300): cuts at
+            // 29,184 (512-token cut >= 256 >= historyCompactViews) so tail is
+            // 116 tokens instead of 628.
+            let shortTailAlone = try companyInvariantPrefillRanges(
+                qwen4, donor(25, prompt: 29_300, hint: nil), company: false)
+            let shortTailCompany = try companyInvariantPrefillRanges(
+                qwen4, donor(26, prompt: 29_300, hint: nil), company: true)
+            #expect(shortTailAlone.ranges == Array(repeating: 4_096, count: 7) + [512, 116])
+            #expect(shortTailCompany.ranges == shortTailAlone.ranges)
+
+            // Tight step budget (< 4,096) beside a decoding row stays identical.
+            var tight = qwen4
+            tight.maxBatchedTokensPerStep = 2_048
+            let tightShort = try companyInvariantPrefillRanges(
+                tight, donor(27, prompt: 1_500, hint: nil), company: true)
+            let tightLong = try companyInvariantPrefillRanges(
+                tight, donor(28, prompt: 32_123, hint: nil), company: true)
+            #expect(tightShort.ranges == [1_280, 220])
+            #expect(tightLong.ranges == expectedLong)
+
+            // Strict `requiresFixedPrefillChunkGrid` (`disarmsSoloStripe = false`)
+            // keeps demanded cuts bypassed.
+            let strictShort = try companyInvariantPrefillRanges(
+                qwen4, donor(29, prompt: 1_500, hint: nil), disarmsSoloStripe: false,
+                company: false)
+            let strictLong = try companyInvariantPrefillRanges(
+                qwen4, donor(30, prompt: 32_123, hint: nil), disarmsSoloStripe: false,
+                company: false)
+            #expect(strictShort.ranges == [1_500])
+            #expect(strictLong.ranges == Array(repeating: 4_096, count: 7) + [3_451])
+        }
+
+        /// Under Qwen4's company-invariant grid, coordinator
+        /// `prefixCheckpointTargetTokens` fork hints cut at the aligned fork
+        /// target AND compose with prompt-end checkpoints identically alone and
+        /// beside decoding rows.
+        @Test func companyInvariantGridHonorsCoordinatorForkHints() throws {
+            var qwen4 = config()
+            qwen4.maxBatchedTokensPerStep = 4_096
+            // Short prompt with fork hint + prompt-end checkpoint.
+            let shortForkAlone = try companyInvariantPrefillRanges(
+                qwen4, donor(31, prompt: 3_500, hint: 2_048), company: false)
+            let shortForkCompany = try companyInvariantPrefillRanges(
+                qwen4, donor(32, prompt: 3_500, hint: 2_048), company: true)
+            #expect(shortForkAlone.ranges == [2_048, 1_280, 172])
+            #expect(ends(shortForkAlone.ranges) == [2_048, 3_328, 3_500])
+            #expect(shortForkCompany.ranges == shortForkAlone.ranges)
+
+            // Tighter short prompt (2,800 tok, hint 2,100): fork at 2,048,
+            // prompt-end at 2,560 (512-token cut), tail 240.
+            let tighterFork = try companyInvariantPrefillRanges(
+                qwen4, donor(33, prompt: 2_800, hint: 2_100), company: true)
+            #expect(tighterFork.ranges == [2_048, 512, 240])
+            #expect(ends(tighterFork.ranges) == [2_048, 2_560, 2_800])
+
+            // Long prompt with fork hint + long-prompt partition enabled.
+            var longForkConfig = qwen4
+            longForkConfig.demandedCheckpointPartitionIncludesLongPrompts = true
+            let longForkAlone = try companyInvariantPrefillRanges(
+                longForkConfig, donor(34, prompt: 32_123, hint: 10_000), company: false)
+            let longForkCompany = try companyInvariantPrefillRanges(
+                longForkConfig, donor(35, prompt: 32_123, hint: 10_000), company: true)
+            let expectedLongFork = [
+                4_096, 4_096, 1_792, 2_304, 4_096, 4_096, 4_096, 4_096, 3_328, 123,
+            ]
+            #expect(longForkAlone.ranges == expectedLongFork)
+            #expect(ends(longForkAlone.ranges).contains(9_984))
+            #expect(ends(longForkAlone.ranges).contains(12_288))
+            #expect(ends(longForkAlone.ranges).contains(32_000))
+            #expect(longForkCompany.ranges == expectedLongFork)
+
+            // Fork inside first cell of a 4,500-token prompt stays on the 4,096
+            // boundary both alone (4,096 budget) and in company (2,048 budget).
+            var tightLongFork = longForkConfig
+            tightLongFork.maxBatchedTokensPerStep = 2_048
+            let crossCellAlone = try companyInvariantPrefillRanges(
+                longForkConfig, donor(36, prompt: 4_500, hint: 1_024), company: false)
+            let crossCellCompany = try companyInvariantPrefillRanges(
+                tightLongFork, donor(37, prompt: 4_500, hint: 1_024), company: true)
+            #expect(crossCellAlone.ranges == [1_024, 3_072, 256, 148])
+            #expect(crossCellCompany.ranges == crossCellAlone.ranges)
+
+            // Fleet-novel (hint = 0) and unscoped (salt = nil) keep uncut grid.
+            let novel = try companyInvariantPrefillRanges(
+                qwen4, donor(38, prompt: 1_500, hint: 0), company: true)
+            let unscoped = try companyInvariantPrefillRanges(
+                qwen4, donor(39, prompt: 1_500, hint: nil, salt: nil), company: true)
+            #expect(novel.ranges == [1_500])
+            #expect(unscoped.ranges == [1_500])
+
+            // Finishing claim does not swallow a scoped <4K prompt that demands
+            // a prompt-end cut (preserving its `[1_280, 220]` partition).
+            var claimConfig = qwen4
+            claimConfig.finishingPromptsClaimUnderFixedGrid = true
+            let scheduler = SchedulerV2(config: claimConfig)
+            scheduler.fixedPrefillChunkGrid = 4_096
+            scheduler.disarmsSoloStripe = true
+            let longDonor = donor(40, prompt: 10_000, hint: nil)
+            let shortWaiter = donor(41, prompt: 1_500, hint: nil)
+            try scheduler.enqueue(longDonor)
+            try scheduler.enqueue(shortWaiter)
+            _ = scheduler.plan()
+            #expect(scheduler.fixedGridFinishingClaimID == nil)
+        }
     }
 }

@@ -384,13 +384,14 @@ public final class CBv2CompleteCheckpointImport: @unchecked Sendable {
         self.reservation = reservation
         self.stageLease = stageLease
         quantizedDecoder = plan.manifest.usesLossyNativeCheckpoint ? .forImport() : nil
+        let hostZeroed = plan.codec.pagedConfig?.hostZeroedSegments == true
         if let storagePlan = plan.pagedStoragePlan {
             pagedStorage = try CBv2PagedCheckpointStorage(
                 plan: storagePlan, evaluate: { try plan.evaluateDestinations([$0]) },
                 admission: plan.codec.admission, hostMaterialized: true,
                 // As the live pool's growth (`hostZeroedSegments`): staged
                 // segments wrap zero-fill-on-demand pages instead of copying zeros.
-                hostZeroed: plan.codec.pagedConfig?.hostZeroedSegments == true)
+                hostZeroed: hostZeroed)
         }
         let destinationDescriptors =
             plan.pagedStoragePlan == nil
@@ -404,7 +405,8 @@ public final class CBv2CompleteCheckpointImport: @unchecked Sendable {
         let destinations = try withError { fault in
             let values = try zip(plan.destinationShapes, destinationDescriptors).map {
                 shape, tensor in
-                try MLXArray.cbv2HostZeros(shape, dtype: tensor.dtype.mlxDType)
+                try MLXArray.cbv2HostZeros(
+                    shape, dtype: tensor.dtype.mlxDType, preferZeroFilledPages: hostZeroed)
             }
             do {
                 try fault.check()

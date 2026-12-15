@@ -218,7 +218,10 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return nil
     }
 
-    func candidate(tokens: [Int], cacheSalt: String?, maximumChunkSize: Int)
+    func candidate(
+        tokens: [Int], cacheSalt: String?, maximumChunkSize: Int,
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
+    )
         -> CBv2ResidentPrefixCandidate?
     {
         guard tokens.count > 1 else { return nil }
@@ -230,7 +233,10 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         {
             if match.values.contains(where: { endpoint in
                 guard let entry = entries[endpoint.entry] else { return false }
-                return entry.checkpoints[endpoint.checkpoint].chunkSize <= maximumChunkSize
+                let checkpoint = entry.checkpoints[endpoint.checkpoint]
+                return checkpoint.chunkSize <= maximumChunkSize
+                    && checkpoint.mediaIdentity == mediaIdentity
+                    && checkpoint.mediaTargetOnly == mediaTargetOnly
             }) {
                 return .init(matchedTokens: match.position, prefillTokensSaved: match.position)
             }
@@ -523,8 +529,30 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return true
     }
 
+    /// Leaf-first, LRU-within-tier eviction: evict unpinned entries that have
+    /// no resident longer descendant in the same scope before shared ancestors,
+    /// so long one-off turns peel inward instead of evicting hot shared roots.
     private func evictionCandidateLocked() -> Entry? {
-        entries.values.filter { $0.pins == 0 }.min { $0.lastUse < $1.lastUse }
+        let candidates = entries.values.filter { $0.pins == 0 }
+        guard !candidates.isEmpty else { return nil }
+        guard candidates.count > 1 else { return candidates[0] }
+        let allEntries = Array(entries.values)
+        var best: Entry?
+        var bestIsLeaf = false
+        for entry in candidates {
+            let length = entry.tokens.count
+            let isLeaf = !allEntries.contains { other in
+                other.id != entry.id && other.scope == entry.scope
+                    && other.tokens.count > length
+                    && (length == 0 || other.tokens[length - 1] == entry.tokens[length - 1])
+                    && other.tokens.starts(with: entry.tokens)
+            }
+            if best == nil || (isLeaf != bestIsLeaf ? isLeaf : entry.lastUse < best!.lastUse) {
+                best = entry
+                bestIsLeaf = isLeaf
+            }
+        }
+        return best
     }
 
     private func removeLocked(_ entry: Entry) {

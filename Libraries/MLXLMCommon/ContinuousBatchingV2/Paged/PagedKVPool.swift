@@ -225,8 +225,10 @@ public final class PagedKVPool {
     var checkpointImportBeforeRollback: (() -> Void)?
     /// Empty-pool retirement boundary; replaceable only for ordering tests.
     var synchronizeEmptyRetirement: (MLX.Stream) -> Void = { $0.synchronize() }
-    /// Last time retained segment backing was parked or reinstalled.
+    /// Last time retained segment backing was parked, preserved, or reinstalled.
     var retainedSegmentsTouchedNanos: UInt64 = 0
+    /// Committed idle segment bytes kept live across turns for resident prefix reuse.
+    private(set) var retainedCachedPrefixSegmentBytes = 0
     /// Last process-wide retained-segment release request this pool honored.
     var retainedReleaseEpoch = CBv2RetainedKVSegments.releaseEpoch
     let groupDemandBytes: [PagedKVGroupKey: Int]
@@ -801,11 +803,23 @@ public final class PagedKVPool {
 
     // MARK: - Reservation (admission)
 
+    private static func isCapacityExhausted(_ error: CBv2KVError) -> Bool {
+        if case .capacityExhausted = error { return true }
+        return false
+    }
+
     /// Atomically reserve worst-case page counts per group; throws
     /// `capacityExhausted` (in bytes) without partial effects.
     public func reserve(_ needs: [PagedKVGroupKey: Int]) throws {
         if segmentGrant != nil {
-            try reserveSegments(needs)
+            do {
+                try reserveSegments(needs)
+            } catch let error as CBv2KVError
+                where Self.isCapacityExhausted(error) && retainedCachedPrefixSegmentBytes > 0
+            {
+                trimFreeSegments(allowCachedPrefixRetention: false)
+                try reserveSegments(needs)
+            }
             return
         }
         // Validate everything first — no partial reservations.
@@ -846,23 +860,60 @@ public final class PagedKVPool {
 
     /// Retire free native segments after reservation/row release. Fixed pools
     /// retain their reference behavior until segmented execution is promoted.
-    func trimFreeSegments() {
+    /// When a resident prefix index (`pageReuseObserver`) is active and
+    /// `allowCachedPrefixRetention` is true, segments holding cached prefix
+    /// pages stay committed up to the pool's retained budget and current grant
+    /// headroom so sequential turns reuse them without wiping the index.
+    func trimFreeSegments(allowCachedPrefixRetention: Bool = true) {
         // Issued native pools keep reusable segments AND their truthful floor
         // until actual engine quiescence. No native wait/refund under commit.
         if nativeModelBinding != nil { return }
         guard config.segmentSizeBytes != nil else { return }
         let previousBytes = bytesMaterialized
+        let preserveCached =
+            allowCachedPrefixRetention && pageReuseObserver != nil
+            && config.retainedFreeSegmentBytes > 0
+        var cachedBudget = 0
+        if preserveCached {
+            let grantBytes = segmentGrant?.snapshot().bytes ?? config.capacityBytes
+            let pinnedBytes = groups.values.reduce(0) {
+                $0 + ($1.committedSegmentBytes - $1.trimmableSegmentBytes)
+            }
+            let grantHeadroom = max(0, grantBytes - pinnedBytes)
+            cachedBudget = min(
+                max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes),
+                grantHeadroom)
+        }
         var retainable = max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes)
+        var totalKeptCachedBytes = 0
         var dropped = false
+        let isCached: ((PagedKVPageHandle) -> Bool)? =
+            preserveCached
+            ? { [unowned self] handle in
+                pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
+            }
+            : nil
         for key in groupKeys {
-            let droppedBacking = group(key).trimSegments(retainingUpTo: &retainable) {
-                [unowned self] handle in
+            let result = group(key).trimSegments(
+                retainingUpTo: &retainable,
+                preservingCachedUpTo: &cachedBudget,
+                isCached: isCached
+            ) { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, willReuse: handle)
             }
-            dropped = dropped || droppedBacking
+            totalKeptCachedBytes += result.keptCachedBytes
+            let remainingRetainedBudget = max(
+                0,
+                config.retainedFreeSegmentBytes - retainedSegmentBytes - totalKeptCachedBytes)
+            retainable = min(retainable, remainingRetainedBudget)
+            cachedBudget = min(cachedBudget, remainingRetainedBudget)
+            dropped = dropped || result.dropped
         }
+        retainedCachedPrefixSegmentBytes = totalKeptCachedBytes
         let remainingBytes = bytesMaterialized
-        if remainingBytes < previousBytes { retainedSegmentsTouchedNanos = Self.uptimeNanos() }
+        if remainingBytes < previousBytes || totalKeptCachedBytes > 0 {
+            retainedSegmentsTouchedNanos = Self.uptimeNanos()
+        }
         if previousBytes > 0 && remainingBytes == 0 && dropped {
             // Eval/readback can signal before Metal completion handlers drop
             // their input-buffer owners. Drain after the pool's owners die,
@@ -879,15 +930,17 @@ public final class PagedKVPool {
         groups.values.reduce(0) { $0 + $1.retainedSegmentBytes }
     }
 
-    /// Drop every retained backing. Uncommitted, so no floor or ledger edit.
+    /// Drop every retained backing (both parked dead segments and idle cached
+    /// prefix segments).
     func releaseRetainedSegments() {
         for group in groups.values { group.releaseRetainedSegments() }
+        trimFreeSegments(allowCachedPrefixRetention: false)
     }
 
     /// Engine-queue idle hook: retained backing untouched for the configured
     /// idle interval goes back to the allocator.
     func releaseRetainedSegmentsIfIdle(nowNanos: UInt64 = PagedKVPool.uptimeNanos()) {
-        guard retainedSegmentBytes > 0 else { return }
+        guard retainedSegmentBytes > 0 || retainedCachedPrefixSegmentBytes > 0 else { return }
         let idle = UInt64(max(0, config.retainedFreeSegmentIdleSeconds) * 1e9)
         guard nowNanos &- retainedSegmentsTouchedNanos >= idle else { return }
         releaseRetainedSegments()
@@ -895,12 +948,20 @@ public final class PagedKVPool {
 
     /// Engine-queue step hook: a process-wide release request (memory
     /// pressure, or a refused charge anywhere in the process) drops retained
-    /// backing, which no allocator cache flush can reach.
+    /// backing, which no allocator cache flush can reach. Also trims cached
+    /// prefix segments if the grant shrank below committed backing while idle.
     func releaseRetainedSegmentsIfRequested() {
         let epoch = CBv2RetainedKVSegments.releaseEpoch
-        guard epoch != retainedReleaseEpoch else { return }
-        retainedReleaseEpoch = epoch
-        releaseRetainedSegments()
+        if epoch != retainedReleaseEpoch {
+            retainedReleaseEpoch = epoch
+            releaseRetainedSegments()
+            return
+        }
+        if retainedCachedPrefixSegmentBytes > 0, let grant = segmentGrant,
+            bytesMaterialized > grant.snapshot().bytes
+        {
+            trimFreeSegments()
+        }
     }
 
     static func uptimeNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
@@ -1232,7 +1293,14 @@ public final class PagedKVPool {
     /// only missing slabs. Segmented buffers publish as one transaction.
     public func materializeSlabs() throws {
         if config.segmentSizeBytes != nil {
-            try materializeSegments(all: true)
+            do {
+                try materializeSegments(all: true)
+            } catch let error as CBv2KVError
+                where Self.isCapacityExhausted(error) && retainedCachedPrefixSegmentBytes > 0
+            {
+                trimFreeSegments(allowCachedPrefixRetention: false)
+                try materializeSegments(all: true)
+            }
             return
         }
         for key in groups.keys.sorted(by: { $0.description < $1.description }) {
@@ -1253,7 +1321,14 @@ public final class PagedKVPool {
     /// A failed allocation cannot leave newly committed backing or queue edits.
     func materializeReservedSegments() throws {
         precondition(config.segmentSizeBytes != nil)
-        try materializeSegments(all: false)
+        do {
+            try materializeSegments(all: false)
+        } catch let error as CBv2KVError
+            where Self.isCapacityExhausted(error) && retainedCachedPrefixSegmentBytes > 0
+        {
+            trimFreeSegments(allowCachedPrefixRetention: false)
+            try materializeSegments(all: false)
+        }
     }
 
 }

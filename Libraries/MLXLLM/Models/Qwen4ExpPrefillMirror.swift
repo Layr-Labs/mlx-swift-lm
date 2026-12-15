@@ -68,6 +68,70 @@ enum Qwen4ExpPrefillMirror {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }
 
+    private struct MirrorKey: Hashable {
+        let cache: ObjectIdentifier
+        let row: ObjectIdentifier
+    }
+
+    private struct TrackedMirror {
+        weak var row: PagedSequenceKV?
+        let expectedOffset: Int
+        let chunksBeforeArm: Int
+        let refusalsBeforeArm: Int
+    }
+
+    private static let trackedLock = NSLock()
+    nonisolated(unsafe) private static var trackedMirrors: [MirrorKey: TrackedMirror] = [:]
+
+    private static func hasTrackedMirror(_ paged: PagedLayerCache, row: PagedSequenceKV) -> Bool {
+        guard paged.prefillMirrorBytes > 0 else { return false }
+        let key = MirrorKey(cache: ObjectIdentifier(paged), row: ObjectIdentifier(row))
+        return trackedLock.withLock {
+            guard let entry = trackedMirrors[key], entry.row === row else { return false }
+            return entry.expectedOffset == row.absoluteOffset
+                && paged.prefillMirrorChunks > entry.chunksBeforeArm
+                && paged.prefillMirrorRefusals == entry.refusalsBeforeArm
+        }
+    }
+
+    private static func updateTrackedMirror(
+        _ paged: PagedLayerCache, row: PagedSequenceKV, allowed: Bool, chunkLength: Int
+    ) {
+        let key = MirrorKey(cache: ObjectIdentifier(paged), row: ObjectIdentifier(row))
+        trackedLock.withLock {
+            if allowed, let prompt = row.admittedPromptLength, prompt > 0,
+                row.absoluteOffset + chunkLength < prompt
+            {
+                trackedMirrors = trackedMirrors.filter { $0.value.row != nil }
+                trackedMirrors[key] = TrackedMirror(
+                    row: row, expectedOffset: row.absoluteOffset + chunkLength,
+                    chunksBeforeArm: paged.prefillMirrorChunks,
+                    refusalsBeforeArm: paged.prefillMirrorRefusals)
+            } else {
+                trackedMirrors.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private static func clearTrackedMirrors(_ paged: PagedLayerCache) {
+        let cacheID = ObjectIdentifier(paged)
+        let rowIDs = paged.rows.compactMap { ($0 as? PagedSequenceKV).map(ObjectIdentifier.init) }
+        guard !rowIDs.isEmpty else { return }
+        trackedLock.withLock {
+            for rowID in rowIDs {
+                trackedMirrors.removeValue(forKey: MirrorKey(cache: cacheID, row: rowID))
+            }
+        }
+    }
+
+    /// Drops and disarms any prompt mirrors on `paged`'s bound rows (used when
+    /// a page-only path such as tiled compact QSA writes past the mirror).
+    static func dropBoundMirrors(_ paged: PagedLayerCache) {
+        paged.prefillMirrorAllowed = false
+        paged.dropPrefillMirrorsOfBoundRows()
+        clearTrackedMirrors(paged)
+    }
+
     /// Called before every Qwen4 QSA window of `rows` rows: a decode or
     /// verification window releases its rows' mirrors (see `releaseEnvFlag`);
     /// a prompt chunk leaves them to `arm`.
@@ -78,8 +142,7 @@ enum Qwen4ExpPrefillMirror {
         guard rows <= maximumVerifyRows, let paged = cache as? PagedLayerCache,
             releaseEnabled(environment: environment)
         else { return }
-        paged.prefillMirrorAllowed = false
-        paged.dropPrefillMirrorsOfBoundRows()
+        dropBoundMirrors(paged)
     }
 
     /// The prompt-chunk gather the mirror falls back to (refused, off, or
@@ -163,9 +226,13 @@ enum Qwen4ExpPrefillMirror {
         paged.qwen4PrefillGatherViews = gatherViews
         paged.qwen4ChargedMirror = charged
         paged.qwen4MirrorRequiresAdmission = requiresAdmission
-        paged.prefillMirrorAllowed = admits(
+        let allowed = admits(
             paged, keys: keys, charged: charged, environment: environment,
             physicalMemory: physicalMemory)
+        paged.prefillMirrorAllowed = allowed
+        if paged.rows.count == 1, let row = paged.rows.first as? PagedSequenceKV {
+            updateTrackedMirror(paged, row: row, allowed: allowed, chunkLength: keys.dim(2))
+        }
     }
 
     /// The charged mirror (`PagedLayerCache.qwen4ChargedMirror`): allocated
@@ -234,6 +301,20 @@ enum Qwen4ExpPrefillMirror {
         return chargedApplies(modelType: modelType, environment: environment)
     }
 
+    /// True when `chunkLength` completes the admitted prompt on a row that
+    /// already holds cached prefix history (`absoluteOffset > 0`) and has no
+    /// live mirror from an earlier prefill chunk: seeding a mirror now would
+    /// allocate and copy the whole prefix only to drop it at decode step 1.
+    static func isFinalWarmSuffixWithoutMirror(
+        _ paged: PagedLayerCache, row: PagedSequenceKV, chunkLength: Int
+    ) -> Bool {
+        guard let prompt = row.admittedPromptLength, prompt > 0,
+            row.absoluteOffset > 0,
+            row.absoluteOffset + chunkLength >= prompt
+        else { return false }
+        return !hasTrackedMirror(paged, row: row)
+    }
+
     static func admits(
         _ paged: PagedLayerCache, keys: MLXArray, charged: Bool = false,
         environment: [String: String], physicalMemory: UInt64
@@ -246,6 +327,9 @@ enum Qwen4ExpPrefillMirror {
         }
         guard paged.rows.count == 1, let row = paged.rows.first as? PagedSequenceKV
         else { return false }
+        if isFinalWarmSuffixWithoutMirror(paged, row: row, chunkLength: keys.dim(2)) {
+            return false
+        }
         if charged { return true }
         let bytes =
             UInt64(2) * UInt64(keys.dim(1)) * UInt64(max(row.maxLength, 0))

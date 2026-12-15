@@ -48,16 +48,15 @@ extension EngineLoopV2 {
             guard capture,
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
-            if let completeCheckpointCapture {
+            if let completeCheckpointCapture, !completeCheckpointCapture.codec.historicalRecurrent,
+                range.upperBound < rec.request.promptTokens.count,
+                rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
+            {
                 // Export refuses a checkpoint at the prompt end (it needs a
                 // token after it), so a terminal capture could only be
-                // staged but never written. The
-                // historical path filters `< promptTokens.count` the same
-                // way; the resident bank below keeps the endpoint. Only what
-                // the durable load accepts is captured.
-                guard range.upperBound < rec.request.promptTokens.count,
-                    rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
-                else { continue }
+                // staged but never written. The historical path filters
+                // `< promptTokens.count` the same way; the resident bank below
+                // keeps the endpoint and mirrors L1 RAM alongside L2 SSD.
                 if completeCheckpointCapture.codec.isNativePagedGLM5Next, nativeCaptureWork == nil {
                     do {
                         nativeCaptureWork = try completeCheckpointCapture.nativeWorkFactory?(nil)
@@ -86,7 +85,6 @@ extension EngineLoopV2 {
                         prefix: .init(
                             tokens: rec.request.promptTokens,
                             cacheSalt: rec.request.checkpointCacheSalt)))
-                continue
             }
             // The durable codec already owns the loaded recurrent geometry.
             // Resolve the resident codec's spec only for an actual capture:
@@ -201,29 +199,25 @@ extension EngineLoopV2 {
     func hybridPublicationIntent(for rec: CBv2ScheduledRequest, reason: CBv2FinishReason)
         -> CBv2DonationIntent?
     {
-        if completeCheckpointCapture?.hasCheckpoints(requestID: rec.id) == true {
-            var intent = CBv2DonationIntent(
-                requestID: rec.id, tokens: rec.request.promptTokens,
-                cacheSalt: rec.request.checkpointCacheSalt,
-                receiptID: rec.request.prefixCacheReceiptID)
-            switch reason {
-            case .stop, .length: intent.allowsCompletePublication = rec.generatedTokenCount > 0
-            case .cancelled, .error, .terminal: intent.allowsCompletePublication = false
-            }
-            return intent
-        }
-        guard hybridPrefixCache?.hasStagedCheckpoints(requestID: rec.id) == true,
-            rec.request.permitsHybridCheckpoint(
-                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints),
-            rec.generatedTokenCount > 0
-        else { return nil }
+        let hasComplete = completeCheckpointCapture?.hasCheckpoints(requestID: rec.id) == true
+        let hasHybrid = hybridPrefixCache?.hasStagedCheckpoints(requestID: rec.id) == true
+        guard hasComplete || hasHybrid else { return nil }
+        let normalFinish: Bool
         switch reason {
-        case .stop, .length:
-            return .init(
-                requestID: rec.id, tokens: rec.request.promptTokens,
-                cacheSalt: rec.request.checkpointCacheSalt,
-                receiptID: rec.request.prefixCacheReceiptID)
-        case .cancelled, .error, .terminal: return nil
+        case .stop, .length: normalFinish = rec.generatedTokenCount > 0
+        case .cancelled, .error, .terminal: normalFinish = false
         }
+        let allowsHybrid =
+            hasHybrid && normalFinish
+            && rec.request.permitsHybridCheckpoint(
+                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
+        guard hasComplete || allowsHybrid else { return nil }
+        var intent = CBv2DonationIntent(
+            requestID: rec.id, tokens: rec.request.promptTokens,
+            cacheSalt: rec.request.checkpointCacheSalt,
+            receiptID: rec.request.prefixCacheReceiptID)
+        intent.allowsCompletePublication = hasComplete && normalFinish
+        intent.allowsHybridPublication = allowsHybrid
+        return intent
     }
 }

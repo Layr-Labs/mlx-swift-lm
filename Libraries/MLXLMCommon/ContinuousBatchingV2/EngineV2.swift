@@ -1804,6 +1804,30 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     private func resolvePrefixLookup(for request: CBv2Request) -> CBv2PrefixLookup {
+        if let hybridPrefixCache, completePrefixCache != nil {
+            let resident = hybridPrefixLookup(for: request, cache: hybridPrefixCache)
+            let durable = completeCheckpointLookup(for: request)
+            if resident.adoption != nil, durable.adoption != nil {
+                if resident.matchedTokens >= durable.matchedTokens {
+                    durable.adoption?.completeCheckpoint?.close()
+                    return resident
+                }
+                if let pin = resident.adoption?.hybridPin {
+                    hybridPrefixCache.endAdoption(pin: pin)
+                }
+                return durable
+            }
+            if resident.adoption != nil { return resident }
+            if durable.adoption != nil { return durable }
+            if durable.outcome == .adoptionFailed { return durable }
+            if resident.outcome == .adoptionFailed { return resident }
+            if resident.outcome == .miss || durable.outcome == .miss {
+                return .init(
+                    adoption: nil, outcome: .miss,
+                    matchedTokens: max(resident.matchedTokens, durable.matchedTokens))
+            }
+            return durable
+        }
         if completePrefixCache != nil {
             return completeCheckpointLookup(for: request)
         }
@@ -1937,7 +1961,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             return hybridPrefixCache.candidate(
                 tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
                 maximumChunkSize: max(
-                    schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0))
+                    schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0),
+                mediaIdentity: request.hybridPrefixIdentity,
+                mediaTargetOnly: request.usesTargetOnlyMediaCheckpoint)
         }
         guard let residentPrefixBackend,
             let probe = makeResidentPrefixProbe(for: request),

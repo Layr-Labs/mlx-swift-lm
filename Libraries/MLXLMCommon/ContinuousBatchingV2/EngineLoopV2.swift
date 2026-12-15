@@ -784,7 +784,49 @@ struct CBv2DonationIntent {
     let cacheSalt: String?
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true
+    var allowsHybridPublication = false
     var retiredReservation: CBv2CheckpointReservation? = nil
+}
+
+/// Engine-queue completion barrier when a retiring donor publishes to both L1
+/// RAM (`CBv2HybridPrefixCache`) and L2 SSD (`CBv2CompleteCheckpointCapture`).
+/// Keeps `state` and its detached admission reservation alive until every
+/// queued consumer finishes reading from the retired rows.
+private final class CBv2HybridRetirementBarrier: @unchecked Sendable {
+    private var remaining: Int
+    private var completePositions: [Int]?
+    private let retired: CBv2CompleteCheckpointRetiredState
+    private let retiredReservation: CBv2CheckpointReservation?
+    private let receiptID: CBv2RequestID?
+    private let completeCapture: CBv2CompleteCheckpointCapture?
+    private let afterPublication: () -> Void
+
+    init(
+        count: Int, state: [CBv2SequenceKV?],
+        retiredReservation: CBv2CheckpointReservation?,
+        receiptID: CBv2RequestID?,
+        completeCapture: CBv2CompleteCheckpointCapture?,
+        afterPublication: @escaping () -> Void
+    ) {
+        self.remaining = count
+        self.retired = CBv2CompleteCheckpointRetiredState(state: state)
+        self.retiredReservation = retiredReservation
+        self.receiptID = receiptID
+        self.completeCapture = completeCapture
+        self.afterPublication = afterPublication
+    }
+
+    func finish(completePositions: [Int]? = nil, backend: any CBv2KVBackend) {
+        if let completePositions { self.completePositions = completePositions }
+        remaining -= 1
+        guard remaining == 0 else { return }
+        retired.release(backend: backend)
+        retiredReservation?.release()
+        if let completeCapture, let positions = self.completePositions {
+            completeCapture.reportPublication(receiptID: receiptID, positions: positions)
+        }
+        afterPublication()
+    }
 }
 
 /// Single-consumer cross-queue handoff of engine-owned values (KV state,
@@ -3082,6 +3124,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             if !queued { pendingDonationReleaseCount -= 1 }
         }
+        dropHybridStagedCheckpoints(id)
+    }
+
+    private func dropHybridStagedCheckpoints(_ id: CBv2RequestID) {
         guard let cache = hybridPrefixCache else { return }
         pendingDonationReleaseCount += 1
         let queued = cache.dropStaged(requestID: id) { [self] in
@@ -6050,7 +6096,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         var hybridPublication = hybridPublicationIntent(for: rec, reason: reason)
         let holdsCompleteExportReservation =
-            completeCheckpointCapture != nil && hybridPublication != nil
+            completeCheckpointCapture?.hasCheckpoints(requestID: id) == true
+            && hybridPublication != nil
         if holdsCompleteExportReservation {
             hybridPublication?.retiredReservation = completeCheckpointCapture?.codec.admission
                 .detachReservation(id: id)
@@ -6309,45 +6356,58 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             return false
         }
-        if let capture = completeCheckpointCapture, let intent = hybridPublication {
-            pendingDonationReleaseCount += 1
-            let retired = CBv2CompleteCheckpointRetiredState(state: state)
-            let handoff = CBv2Handoff(value: afterPublication)
-            capture.publish(intent: intent, state: state) { [self] positions in
-                engineQueue.async { [self] in
-                    retired.release(backend: backend)
-                    intent.retiredReservation?.release()
-                    pendingDonationReleaseCount -= 1
-                    capture.reportPublication(receiptID: intent.receiptID, positions: positions)
-                    handoff.value()
-                    publishGauges()
-                    completeDrainIfReady()
-                }
+        if let intent = hybridPublication {
+            let runComplete =
+                completeCheckpointCapture?.hasCheckpoints(requestID: intent.requestID) == true
+            let hasHybridStaged =
+                hybridPrefixCache?.hasStagedCheckpoints(requestID: intent.requestID) == true
+            let hybridDonor =
+                hasHybridStaged && intent.allowsHybridPublication
+                ? hybridPublicationDonor(state, promptCount: intent.tokens.count)
+                : nil
+            if hasHybridStaged, hybridDonor == nil {
+                dropHybridStagedCheckpoints(intent.requestID)
             }
-            return true
-        }
-        if let cache = hybridPrefixCache, let intent = hybridPublication {
-            let promptCount = intent.tokens.count
-            if let donor = hybridPublicationDonor(state, promptCount: promptCount) {
-                pendingDonationReleaseCount += 1
-                let handoff = CBv2Handoff(value: (state, afterPublication))
-                // The bank decides from `donor.bytes` first and asks for the
-                // rows only when it keeps KV (accepted or compacted).
-                cache.publish(
-                    requestID: intent.requestID, tokens: intent.tokens, cacheSalt: intent.cacheSalt,
-                    receiptID: intent.receiptID, backingBytes: donor.bytes,
-                    kv: {
-                        hybridPublicationKV(
-                            donor.rows, requestID: intent.requestID, promptCount: promptCount,
-                            bytes: donor.bytes)
+            let runHybrid = hybridDonor != nil && hybridPrefixCache != nil
+            if runComplete || runHybrid {
+                let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
+                pendingDonationReleaseCount += count
+                let barrier = CBv2HybridRetirementBarrier(
+                    count: count, state: state,
+                    retiredReservation: intent.retiredReservation,
+                    receiptID: intent.receiptID,
+                    completeCapture: runComplete ? completeCheckpointCapture : nil,
+                    afterPublication: afterPublication)
+                if runComplete, let capture = completeCheckpointCapture {
+                    capture.publish(intent: intent, state: state) { [self] positions in
+                        engineQueue.async { [self] in
+                            pendingDonationReleaseCount -= 1
+                            barrier.finish(completePositions: positions, backend: backend)
+                            publishGauges()
+                            completeDrainIfReady()
+                        }
                     }
-                ) { [self] in
-                    engineQueue.async { [self] in
-                        backend.release(handoff.value.0)
-                        pendingDonationReleaseCount -= 1
-                        handoff.value.1()
-                        publishGauges()
-                        completeDrainIfReady()
+                }
+                if runHybrid, let cache = hybridPrefixCache, let donor = hybridDonor {
+                    let promptCount = intent.tokens.count
+                    // The bank decides from `donor.bytes` first and asks for the
+                    // rows only when it keeps KV (accepted or compacted).
+                    cache.publish(
+                        requestID: intent.requestID, tokens: intent.tokens,
+                        cacheSalt: intent.cacheSalt, receiptID: intent.receiptID,
+                        backingBytes: donor.bytes,
+                        kv: {
+                            hybridPublicationKV(
+                                donor.rows, requestID: intent.requestID,
+                                promptCount: promptCount, bytes: donor.bytes)
+                        }
+                    ) { [self] in
+                        engineQueue.async { [self] in
+                            pendingDonationReleaseCount -= 1
+                            barrier.finish(backend: backend)
+                            publishGauges()
+                            completeDrainIfReady()
+                        }
                     }
                 }
                 return true

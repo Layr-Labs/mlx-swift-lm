@@ -78,7 +78,7 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES` | off | `1`: copied-draft rounds count as depth-cost samples again (the behaviour before they were excluded) | `on` | Qwen4 targets with context copy |
 | `DARKBLOOM_QWEN4_MTP_D3_BUMP` | off for `qwen4_moe` (a fully accepted two-draft round does not raise the third draft's estimate), on for Flash-Next | `1` restores the bump; `0` removes it | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_COST_REFRESH` | on for `qwen4_moe`, off for Flash-Next | forces cost refresh; tokens unaffected | `tri` | set: every Qwen4 target |
-| `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` | 4,096 for `qwen4_moe`, whole history for Flash-Next | `n` ≥ 0 trusted pairs; `0` = the whole history | integer | set: every Qwen4 target |
+| `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` | 512 for `qwen4_moe`, whole history for Flash-Next | `n` ≥ 0 trusted pairs; `0` = the whole history | integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB` | a tiered head prefix for `qwen4_moe`, off for Flash-Next | `off`: the whole head; `n` ≥ 1024: one prefix (drafts only) | `off` or integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL` | on for `qwen4_moe` | off: a round's first draft step scores the whole head | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT` | 3 for `qwen4_moe`, 4 for Flash-Next | `1...5` draft tokens | integer | **also the Qwen 3.5/3.6 MTP** |

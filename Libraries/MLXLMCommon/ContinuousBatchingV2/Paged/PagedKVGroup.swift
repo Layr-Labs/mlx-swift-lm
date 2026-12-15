@@ -486,11 +486,65 @@ final class PagedKVGroup {
     func trimSegments(
         retainingUpTo budget: inout Int, willRetire: (PagedKVPageHandle) -> Void
     ) -> Bool {
-        guard segmentLayout != nil else { return false }
+        var noCachedBudget = 0
+        return trimSegments(
+            retainingUpTo: &budget, preservingCachedUpTo: &noCachedBudget,
+            isCached: nil, willRetire: willRetire
+        ).dropped
+    }
+
+    /// Same retirement, additionally keeping free segments that hold cached
+    /// prefix pages committed up to `cachedBudget` (lowest segment index first
+    /// so shared root segments survive ahead of newer suffixes).
+    /// Returns whether any backing was dropped and the bytes of idle cached
+    /// segments kept committed.
+    @discardableResult
+    func trimSegments(
+        retainingUpTo budget: inout Int,
+        preservingCachedUpTo cachedBudget: inout Int,
+        isCached: ((PagedKVPageHandle) -> Bool)?,
+        willRetire: (PagedKVPageHandle) -> Void
+    ) -> (dropped: Bool, keptCachedBytes: Int) {
+        guard segmentLayout != nil else { return (false, 0) }
         var remaining = committedUsablePages
         var dropped = false
+        var keptCachedBytes = 0
+        var preservedCachedIndices: Set<Int> = []
+
+        if let isCached, cachedBudget > 0 {
+            var trimmableCached: [(index: Int, usable: Int, bytes: Int)] = []
+            var freeUsableAfterUncachedTrim = remaining
+            for index in segments.keys.sorted(by: >) {
+                guard let segment = segments[index] else { continue }
+                let usable = segment.pages.count - 1
+                let pages = segment.pages.dropFirst()
+                guard pages.allSatisfy({ refCounts[$0] == 0 }) else { continue }
+                if pages.contains(where: { isCached(currentHandle(Int32($0))) }) {
+                    trimmableCached.append((index, usable, segment.allocatedBytes))
+                } else if freeUsableAfterUncachedTrim - usable >= pagesReserved {
+                    freeUsableAfterUncachedTrim -= usable
+                }
+            }
+            var nonCachedRemaining =
+                freeUsableAfterUncachedTrim - trimmableCached.reduce(0) { $0 + $1.usable }
+            for entry in trimmableCached.reversed() {
+                if nonCachedRemaining < pagesReserved {
+                    // Already pinned by `pagesReserved` — keep without spending `cachedBudget`.
+                    nonCachedRemaining += entry.usable
+                    preservedCachedIndices.insert(entry.index)
+                } else if entry.bytes <= cachedBudget {
+                    cachedBudget -= entry.bytes
+                    keptCachedBytes += entry.bytes
+                    preservedCachedIndices.insert(entry.index)
+                }
+            }
+            budget = max(0, budget - keptCachedBytes)
+        }
+
         for index in segments.keys.sorted(by: >) {
-            guard let segment = segments[index] else { continue }
+            guard !preservedCachedIndices.contains(index),
+                let segment = segments[index]
+            else { continue }
             let usable = segment.pages.count - 1
             guard remaining - usable >= pagesReserved else { continue }
             let pages = segment.pages.dropFirst()
@@ -514,7 +568,7 @@ final class PagedKVGroup {
                 dropped = true
             }
         }
-        return dropped
+        return (dropped, keptCachedBytes)
     }
 
     func releaseRetainedSegments() {

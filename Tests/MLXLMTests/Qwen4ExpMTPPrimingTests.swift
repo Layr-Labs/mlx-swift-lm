@@ -414,10 +414,63 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
-                modelType: "qwen4_moe_text", override: nil) == 4096)
+                modelType: "qwen4_moe_text", override: nil) == 512)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                modelType: "qwen4_moe_text", override: 4096) == 4096)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                modelType: "qwen4_moe_text", override: 0) == 0)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
                 modelType: "qwen4_exp_text", override: nil) == 0)
+    }
+
+    @Test func observeCommittedTargetTrimsColdBacklogPastPrimeLimit() throws {
+        let c = configuration()
+        MLXRandom.seed(8422)
+        let target = Qwen4ExpTextModel(c)
+        let bounded = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 8)
+        let reference = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 0)
+        reference.update(parameters: bounded.parameters())
+        eval(target.parameters(), bounded.parameters(), reference.parameters())
+
+        let state = bounded.makeRequestState()
+        let refState = reference.makeRequestState()
+        defer {
+            bounded.releaseRequestState(state)
+            reference.releaseRequestState(refState)
+        }
+        let typed = try #require(state as? Qwen4ExpInlineMTPAssistant.RequestState)
+        var bytesAfterSecondChunk = 0
+        for (index, range) in [0 ..< 10, 10 ..< 20, 20 ..< 30, 30 ..< 40].enumerated() {
+            observe(bounded, state, range: range)
+            let maintenance = bounded.historyMaintenanceTargets(requestState: state)
+            #expect(!maintenance.isEmpty)
+            #expect(bounded.historyMaintenanceTargets(requestState: state).isEmpty)
+            eval(maintenance + bounded.evaluationTargets(for: state))
+            #expect(typed.backlogInputCount == 8)
+            #expect(typed.committedInputCount == range.upperBound - 1)
+            #expect(typed.logicalInputBase == (range.upperBound - 1) - 8)
+            if index == 1 {
+                bytesAfterSecondChunk = typed.materializedBytes
+            } else if index > 1 {
+                // Live backlog stays flat across subsequent prompt chunks.
+                #expect(typed.materializedBytes <= bytesAfterSecondChunk)
+            }
+        }
+        // Reference observes only the newest 8 tokens (7 backlog pairs + frontier)
+        // matching what the bounded cold head replays with the carry.
+        observe(reference, refState, range: 32 ..< 40)
+        let actual = draft(bounded, state, seed: 40)
+        let expected = draft(reference, refState, seed: 40)
+        #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
     }
 
     @Test func coldSkipDiscardRestoresTrustedHistoryForRetry() throws {

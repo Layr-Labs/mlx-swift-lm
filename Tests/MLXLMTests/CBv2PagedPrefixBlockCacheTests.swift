@@ -5,6 +5,7 @@
 // ledgers: value-parity tests cannot distinguish sharing from a hidden copy.
 
 import Foundation
+import MLX
 import Testing
 
 @testable import MLXLMCommon
@@ -135,7 +136,7 @@ struct CBv2PagedPrefixBlockCacheTests {
 
     @Test func physicalPagesAreSharedAndZeroRefPagesCanBeResurrected() throws {
         let backend = try makeBackend()
-        let tokens = Array(0 ..< 65) // two reusable blocks plus the required live token
+        let tokens = Array(0 ..< 65)  // two reusable blocks plus the required live token
         let donor = try makeState(backend: backend, tokenCount: 64, maxLength: 96)
         defer { backend.release(donor.state) }
 
@@ -400,5 +401,172 @@ struct CBv2PagedPrefixBlockCacheTests {
             backend.longestResidentPrefix(for: try probe(backend, tokens: tokens)))
         #expect(afterSuccessor.matchedTokens == 64)
         #expect(backend.residentPrefixCacheStats?.blockCount == 2)
+    }
+
+    private func makeSegmentedBackend(
+        capacityBytes: Int,
+        segmentPages: Int = 5,
+        retainedFreeSegmentBytes: Int
+    ) throws -> PagedKVBackend {
+        let kind = fullKind()
+        let pageBytes = 2 * Self.pageSize * kind.kvHeads * kind.headDim * DType.float16.size
+        return try PagedKVBackend(
+            layerKinds: [kind],
+            config: PagedKVPoolConfig(
+                pageSize: Self.pageSize,
+                capacityBytes: capacityBytes,
+                dtype: .float16,
+                maxPrefillChunk: Self.pageSize,
+                nominalMaxSequenceLength: 256,
+                maxBufferLength: Int.max,
+                segmentSizeBytes: pageBytes * segmentPages,
+                retainedFreeSegmentBytes: retainedFreeSegmentBytes),
+            residentPrefixCache: CBv2PagedPrefixCacheConfig(
+                blockSize: Self.blockSize,
+                promptContractID: "segmented-resident-cache-tests",
+                scopeID: "default-scope"))
+    }
+
+    private func makeSegmentedState(
+        backend: PagedKVBackend, tokenCount: Int, maxLength: Int
+    ) throws -> (state: [CBv2SequenceKV?], row: PagedSequenceKV) {
+        let kind = try #require(backend.layerKinds.first)
+        let needs = backend.pageNeeds(layerKinds: backend.layerKinds, maxLength: maxLength)
+        try backend.pool.reserve(needs)
+        try backend.pool.materializeReservedSegments()
+        let row = PagedSequenceKV(
+            pool: backend.pool,
+            kind: kind,
+            groupKey: backend.pool.groupKey(forLayer: 0),
+            maxLength: maxLength,
+            reservedPages: PagedKVPool.pageDemand(
+                kind: kind, maxLength: maxLength, config: backend.pool.config))
+        let state: [CBv2SequenceKV?] = [row]
+        for _ in 0 ..< tokenCount {
+            _ = row.prepareDecodeWrite()
+        }
+        return (state, row)
+    }
+
+    @Test func segmentedPoolPreservesCachedPrefixSegmentsAcrossIdleTurns() throws {
+        Memory.clearCache()
+        defer { Memory.clearCache() }
+        let backend = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 2 << 20)
+        let tokens = Array(0 ..< 65)
+        let donor = try makeSegmentedState(backend: backend, tokenCount: 64, maxLength: 64)
+        let donorPages = donor.row.table
+        let handles = try #require(donor.row.prefixPageHandles(tokens: 0 ..< 64))
+        _ = try publish(backend, state: donor.state, tokens: tokens)
+        let wiredBeforeRelease = backend.bytesWired
+        #expect(wiredBeforeRelease > 0)
+
+        // Releasing the donor leaves pages at refCount == 0, but cached prefix
+        // segments remain committed up to `retainedFreeSegmentBytes` so the
+        // next sequential turn hits L1 instead of suffering 0% hit rate.
+        backend.release(donor.state)
+        #expect(backend.bytesReserved == 0)
+        #expect(backend.bytesWired == wiredBeforeRelease)
+        #expect(backend.pool.retainedCachedPrefixSegmentBytes == wiredBeforeRelease)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 2)
+        for handle in handles {
+            #expect(backend.pool.refCount(for: handle) == 0)
+        }
+
+        var allocations = 0
+        backend.pool.slabEval = {
+            allocations += 1
+            eval($0)
+        }
+        let match = try #require(
+            backend.longestResidentPrefix(for: try probe(backend, tokens: tokens)))
+        #expect(match.matchedTokens == 64)
+        let adopter = try adoptResolvedPages(backend: backend, match: match, maxLength: 64)
+        let adopterRow = try #require(adopter[0] as? PagedSequenceKV)
+        #expect(
+            allocations == 0,
+            "sequential L1 hit must resurrect committed prefix pages without reallocating")
+        #expect(adopterRow.table == donorPages)
+        for handle in handles {
+            #expect(backend.pool.refCount(for: handle) == 1)
+        }
+        backend.release(adopter)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 2)
+
+        // Process-wide release request retires idle cached segments cleanly.
+        CBv2RetainedKVSegments.requestRelease()
+        backend.pool.releaseRetainedSegmentsIfRequested()
+        #expect(backend.bytesWired == 0)
+        #expect(backend.pool.retainedCachedPrefixSegmentBytes == 0)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 0)
+    }
+
+    @Test func segmentedCachedPrefixSegmentsRetireOnGrantShrinkAllocationPressureAndZeroBudget()
+        throws
+    {
+        Memory.clearCache()
+        defer { Memory.clearCache() }
+        // 1. Grant shrink retires idle cached segments on the next step hook.
+        let shrinkable = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 2 << 20)
+        let tokens = Array(0 ..< 65)
+        let donor = try makeSegmentedState(backend: shrinkable, tokenCount: 64, maxLength: 64)
+        let oneSegmentAllocated = shrinkable.bytesWired
+        _ = try publish(shrinkable, state: donor.state, tokens: tokens)
+        shrinkable.release(donor.state)
+        #expect(shrinkable.pool.retainedCachedPrefixSegmentBytes == oneSegmentAllocated)
+        shrinkable.updateBytesCapacity(0)
+        shrinkable.pool.releaseRetainedSegmentsIfRequested()
+        #expect(shrinkable.bytesWired == 0)
+        #expect(shrinkable.pool.retainedCachedPrefixSegmentBytes == 0)
+        #expect(shrinkable.residentPrefixCacheStats?.blockCount == 0)
+
+        // 2. Budget cap preserves lower-index root segment ahead of newer suffix segment.
+        let oneSegmentUpperBound = shrinkable.pool.group(shrinkable.pool.groupKey(forLayer: 0))
+            .segmentLayout!.allocationBytes(addingUsablePages: 4)!
+        let capped = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5,
+            retainedFreeSegmentBytes: oneSegmentAllocated)
+        let rootTokens = Array(100 ..< 165)
+        let suffixTokens = Array(200 ..< 265)
+        let first = try makeSegmentedState(backend: capped, tokenCount: 64, maxLength: 64)
+        let firstSegmentAllocated = capped.bytesWired
+        let second = try makeSegmentedState(backend: capped, tokenCount: 64, maxLength: 64)
+        _ = try publish(capped, state: first.state, tokens: rootTokens)
+        _ = try publish(capped, state: second.state, tokens: suffixTokens)
+        capped.release(first.state)
+        capped.release(second.state)
+        #expect(capped.pool.retainedCachedPrefixSegmentBytes == firstSegmentAllocated)
+        #expect(
+            capped.pool.retainedSegmentBytes + capped.pool.retainedCachedPrefixSegmentBytes
+                <= oneSegmentAllocated,
+            "live cached prefix segments and parked dead segments share one hard retained budget")
+        #expect(capped.longestResidentPrefix(for: try probe(capped, tokens: rootTokens)) != nil)
+        #expect(capped.longestResidentPrefix(for: try probe(capped, tokens: suffixTokens)) == nil)
+
+        // 3. Allocation pressure evicts idle cached prefix segments instead of failing capacity:
+        //    grant fits one 5-page segment (4 usable + 1 poison), NOT two 3-page segments (6 pages).
+        //    Turn 1 caches a 3-page segment (32 tokens); Turn 2 needs 64 tokens (4 usable pages),
+        //    forcing `reserve` to evict the idle 3-page cached segment and succeed with one 5-page segment.
+        let oneSegCap = try makeSegmentedBackend(
+            capacityBytes: oneSegmentUpperBound, segmentPages: 5,
+            retainedFreeSegmentBytes: oneSegmentUpperBound)
+        let cachedFirst = try makeSegmentedState(backend: oneSegCap, tokenCount: 32, maxLength: 32)
+        _ = try publish(oneSegCap, state: cachedFirst.state, tokens: Array(rootTokens.prefix(33)))
+        oneSegCap.release(cachedFirst.state)
+        #expect(oneSegCap.pool.retainedCachedPrefixSegmentBytes > 0)
+        #expect(oneSegCap.residentPrefixCacheStats?.blockCount == 1)
+        let pressured = try makeSegmentedState(backend: oneSegCap, tokenCount: 64, maxLength: 64)
+        #expect(oneSegCap.residentPrefixCacheStats?.blockCount == 0)
+        oneSegCap.release(pressured.state)
+
+        // 4. Zero retained budget keeps reference immediate-trim behavior.
+        let zeroBudget = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 0)
+        let ephemeral = try makeSegmentedState(backend: zeroBudget, tokenCount: 64, maxLength: 64)
+        _ = try publish(zeroBudget, state: ephemeral.state, tokens: tokens)
+        zeroBudget.release(ephemeral.state)
+        #expect(zeroBudget.bytesWired == 0)
+        #expect(zeroBudget.residentPrefixCacheStats?.blockCount == 0)
     }
 }

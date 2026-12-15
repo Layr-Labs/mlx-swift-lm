@@ -855,6 +855,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         var backlogHidden: [MLXArray] = []
         var backlogTokens: [MLXArray] = []
         var targetHiddenFrontier: MLXArray?
+        /// Newly detached `MLX.where` slices created by `trimColdBacklogIfNeeded`,
+        /// drained by `historyMaintenanceTargets(requestState:)` so the engine's
+        /// step `asyncEval` materializes them and releases old chunk buffers
+        /// without any synchronous `eval()`.
+        var pendingTrimDetaches: [MLXArray] = []
         var roundBaseOffset = 0
         var roundValidHistoryOffset = 0
         var roundDraftSteps = 0
@@ -986,6 +991,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             roundDraftSteps = 0
             roundSkippedColdInputCount = 0
             roundInFlight = false
+            pendingTrimDetaches.removeAll(keepingCapacity: true)
             roundTrustedHidden.removeAll(keepingCapacity: true)
             roundTrustedTokens.removeAll(keepingCapacity: true)
             roundRoots.removeAll(keepingCapacity: true)
@@ -999,6 +1005,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             backlogHidden.removeAll(keepingCapacity: false)
             backlogTokens.removeAll(keepingCapacity: false)
             targetHiddenFrontier = nil
+            pendingTrimDetaches.removeAll(keepingCapacity: false)
             roundTrustedHidden.removeAll(keepingCapacity: false)
             roundTrustedTokens.removeAll(keepingCapacity: false)
             roundRoots.removeAll(keepingCapacity: false)
@@ -1591,22 +1598,28 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     static let historySharedRowsBound = 48
 
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
-        guard compactsHistory, let state = requestState as? RequestState, !state.isReleased,
-            !state.roundInFlight
+        guard let state = requestState as? RequestState, !state.isReleased, !state.roundInFlight
         else { return [] }
+        var targets: [MLXArray] = []
+        if !state.pendingTrimDetaches.isEmpty {
+            targets.append(contentsOf: state.pendingTrimDetaches)
+            state.pendingTrimDetaches.removeAll(keepingCapacity: true)
+        }
+        guard compactsHistory else { return targets }
         let views = Self.trailingHistoryViews(state.backlogTokens)
         let compacts =
             views >= Self.historyCompactViews
             && state.backlogHidden.count == state.backlogTokens.count
         historyMaintenanceWitness.record(trailingViews: views, compacted: compacts)
-        guard compacts else { return [] }
+        guard compacts else { return targets }
         let start = state.backlogTokens.count - views
         let hidden = concatenated(Array(state.backlogHidden[start...]), axis: 1)
         let tokens = concatenated(Array(state.backlogTokens[start...]), axis: 1)
         state.backlogHidden.replaceSubrange(start..., with: [hidden])
         state.backlogTokens.replaceSubrange(start..., with: [tokens])
         Qwen4ExpHistoryCompaction.record(views: views)
-        return [hidden, tokens]
+        targets.append(contentsOf: [hidden, tokens])
+        return targets
     }
 
     /// Trailing queued fragments short enough to be a step's views.
@@ -1962,8 +1975,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         let state = RequestState(
             owner: ObjectIdentifier(self), caches: caches,
-            coldPromptReplayEligible: skipUnprimedRestoredReplay
-                && snapshot.logicalInputBase == 0 && commonOffset == 0,
+            coldPromptReplayEligible: skipUnprimedRestoredReplay && commonOffset == 0,
             contextCopy: usesContextCopy)
         state.backlogHidden = snapshot.backlogHidden
         state.backlogTokens = snapshot.backlogTokens
@@ -2045,6 +2057,60 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         state.targetHiddenFrontier =
             observation.hidden[0..., (count - 1) ..< count, 0...]
+        trimColdBacklogIfNeeded(state, observationCount: count)
+    }
+
+    /// Trims a cold (`cacheOffset == 0`) request's backlog past `primeTokenLimit`
+    /// as prompt chunks commit, advancing `logicalInputBase` by the dropped count
+    /// so `committedInputCount` stays exact while releasing old prefill chunk
+    /// residual buffers immediately instead of pinning full-prompt history.
+    private func trimColdBacklogIfNeeded(_ state: RequestState, observationCount: Int) {
+        let limit = primeTokenLimit
+        guard limit > 0, state.cacheOffset == 0 else { return }
+        let backlogCount = state.backlogInputCount
+        let drop = backlogCount - limit
+        guard drop > 0 else { return }
+        let (nextBase, overflow) = state.logicalInputBase.addingReportingOverflow(drop)
+        precondition(!overflow, "Lightning MTP logical input frontier overflowed")
+        var remaining = drop
+        var hiddenParts: [MLXArray] = []
+        var tokenParts: [MLXArray] = []
+        var detached: [MLXArray] = []
+        for (hiddenRows, tokenRows) in zip(state.backlogHidden, state.backlogTokens) {
+            let count = tokenRows.dim(1)
+            if remaining >= count {
+                remaining -= count
+                continue
+            }
+            if remaining > 0 {
+                // Detach the partial leading slice so it cannot pin an entire
+                // multi-thousand-token prefill chunk residual buffer.
+                let slicedHidden = hiddenRows[0..., remaining..., 0...]
+                let slicedTokens = tokenRows[0..., remaining...]
+                let detachedHidden = MLX.where(MLXArray(true), slicedHidden, slicedHidden)
+                let detachedTokens = MLX.where(MLXArray(true), slicedTokens, slicedTokens)
+                hiddenParts.append(detachedHidden)
+                tokenParts.append(detachedTokens)
+                detached.append(contentsOf: [detachedHidden, detachedTokens])
+                remaining = 0
+            } else {
+                hiddenParts.append(hiddenRows)
+                tokenParts.append(tokenRows)
+            }
+        }
+        state.backlogHidden = hiddenParts
+        state.backlogTokens = tokenParts
+        state.logicalInputBase = nextBase
+        if observationCount > 1, let frontier = state.targetHiddenFrontier {
+            // Detach the 1-row frontier slice so it does not keep the chunk
+            // residual buffer alive after the leading rows were dropped.
+            let detachedFrontier = MLX.where(MLXArray(true), frontier, frontier)
+            state.targetHiddenFrontier = detachedFrontier
+            detached.append(detachedFrontier)
+        }
+        if !detached.isEmpty {
+            state.pendingTrimDetaches = detached
+        }
     }
 
     public func observeCommittedHostTokens(
@@ -2480,7 +2546,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// skipped cold inputs exactly like the carry-only policy's. Bounds the
     /// head's one-time catch-up after a long prompt or a restored prefix (one
     /// head layer over the history, in `primeChunkTokens` chunks, delays the
-    /// first round). `0` replays the whole history. Unset: 4,096 for
+    /// first round). `0` replays the whole history. Unset: 512 for
     /// `qwen4_moe` targets, whole history for Flash-Next. Read once.
     static let primeTokensOverride: Int? = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PRIME_TOKENS"],
@@ -2488,7 +2554,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         else { return nil }
         return value
     }()
-    static let qwen4MoEPrimeTokens = 4096
+    static let qwen4MoEPrimeTokens = 512
 
     static func resolvedPrimeTokens(modelType: String, override: Int?) -> Int {
         override ?? (isMoETarget(modelType: modelType) ? qwen4MoEPrimeTokens : 0)

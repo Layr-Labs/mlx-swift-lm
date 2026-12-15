@@ -71,6 +71,24 @@ enum Qwen4ExpCompactQSA {
         eligible(offset: offset, width: width) && width * slotsPerQuery < offset + width
     }
 
+    /// Widest warm-hit suffix tiled through `<= 6`-token compact selected-KV
+    /// micro-batches (`tiledSuffixEligible`), strictly inside
+    /// `PagedSelectedGather`'s `(1 ... 6)` kernel variant guard.
+    static let tiledSuffixMaxQueryTokens = 64
+    static let tiledSuffixMinOffset = Qwen4ExpGatheredQSA.verifyMinKeyTokensDefault
+
+    /// Short warm-hit suffixes (`L` in `7...64` at `offset >= 16_384` where
+    /// `L * 2051 < offset + L`) avoid gathering full KV history from pages or
+    /// draining each QSA layer with `eval()`.
+    static func tiledSuffixEligible(offset: Int, width: Int) -> Bool {
+        width > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
+            && width <= tiledSuffixMaxQueryTokens
+            && offset >= tiledSuffixMinOffset
+            && Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                offset: offset, compressRatio: 4, tokenBudget: 2048)
+            && width * slotsPerQuery < offset + width
+    }
+
     /// Exact physical rows for Steel's fixed 2,051-slot loop, one packed bank
     /// per query. Preserve duplicate/order semantics; invalid tail slots are
     /// zero-filled, while the attention kernel still masks ABSOLUTE positions.
@@ -118,6 +136,15 @@ enum Qwen4ExpCompactQSA {
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         let width = queries.dim(2)
+        if width > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
+            return attendTiledSuffix(
+                queries: queries, keys: keys, values: values, indexQueries: indexQueries,
+                cache: cache, offset: offset, indexerHeadDim: indexerHeadDim,
+                indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+                decodeSelector: decodeSelector, selectorV2: selectorV2, fusedGather: fusedGather,
+                decodeCore: decodeCore, decodeQK: decodeQK,
+                incrementalDecode: incrementalDecode, environment: environment)
+        }
         let keyTokens = offset + width
         guard enabled(environment: environment),
             isSparsityWin(offset: offset, width: width)
@@ -213,6 +240,112 @@ enum Qwen4ExpCompactQSA {
         }
         Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
         return output
+    }
+
+    /// Tiles a short warm-hit suffix (`7...64` tokens at `offset >= 16_384`
+    /// with `width * 2051 < offset + width`) in `<= 6`-token compact
+    /// selected-KV micro-batches. Preserves exact per-query selection and
+    /// Steel attention arithmetic with zero new Metal kernel variants.
+    private static func attendTiledSuffix(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        indexQueries: MLXArray, cache: any CBv2Qwen4SelectedKVCache,
+        offset: Int, indexerHeadDim: Int,
+        indexKeyNorm: (MLXArray) -> MLXArray,
+        applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        decodeSelector: Bool,
+        selectorV2: Bool,
+        fusedGather: Bool,
+        decodeCore: Bool,
+        decodeQK: Bool,
+        incrementalDecode: Bool,
+        environment: [String: String]
+    ) -> MLXArray? {
+        let width = queries.dim(2)
+        let keyTokens = offset + width
+        let tileMax = Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
+        guard enabled(environment: environment),
+            tiledSuffixEligible(offset: offset, width: width),
+            Qwen4ExpNativeSparseGQA.steelEnabled(), !Qwen4ExpGatheredQSA.decodeGatherEnabled(),
+            queries.ndim == 4, queries.dim(0) == 1,
+            keys.shape == values.shape, keys.ndim == 4, keys.dim(0) == 1, keys.dim(2) == width,
+            indexQueries.ndim == 4, indexQueries.dim(0) == 1, indexQueries.dim(1) == width,
+            Qwen4ExpNativeSparseGQA.canAttend(
+                queries: queries, keys: keys, values: values, selectedWidth: 512)
+        else { return nil }
+        // Pre-validate both distinct tile widths (`tileMax` and any trailing
+        // remainder) before writing any K/V row into the paged cache.
+        let firstEnd = min(tileMax, width)
+        let firstKeys = keys[0..., 0..., 0 ..< firstEnd, 0...]
+        let firstValues = values[0..., 0..., 0 ..< firstEnd, 0...]
+        guard cache.qwen4CanGatherSelectedKV(keys: firstKeys, values: firstValues)
+        else { return nil }
+        let useFusedGather =
+            fusedGather && cache.qwen4CanGatherSelectedBlocks(keys: firstKeys, values: firstValues)
+        let remainder = width % tileMax
+        if remainder > 0 {
+            let tailKeys = keys[0..., 0..., (width - remainder) ..< width, 0...]
+            let tailValues = values[0..., 0..., (width - remainder) ..< width, 0...]
+            guard cache.qwen4CanGatherSelectedKV(keys: tailKeys, values: tailValues)
+            else { return nil }
+            if useFusedGather {
+                guard cache.qwen4CanGatherSelectedBlocks(keys: tailKeys, values: tailValues)
+                else { return nil }
+            }
+        }
+        if let paged = cache as? PagedLayerCache {
+            Qwen4ExpPrefillMirror.dropBoundMirrors(paged)
+        }
+        let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
+            cache: cache, compressRatio: 4, logicalTokens: keyTokens,
+            indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            promptRows: width, incrementalDecode: incrementalDecode)
+        let selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
+            indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+            indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
+            ratio: 4, decodeSelector: decodeSelector, selectorV2: selectorV2)
+        let selectedInt32 = useFusedGather ? selected.asType(.int32) : selected
+
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity((width + tileMax - 1) / tileMax)
+        var start = 0
+        while start < width {
+            let end = min(start + tileMax, width)
+            let tileOffset = offset + start
+            let tileKeyTokens = offset + end
+            let tileQueries = queries[0..., 0..., start ..< end, 0...]
+            let tileKeys = keys[0..., 0..., start ..< end, 0...]
+            let tileValues = values[0..., 0..., start ..< end, 0...]
+            let tileSelected = selected[0..., start ..< end, 0...]
+            let compact: (keys: MLXArray, values: MLXArray)
+            if useFusedGather {
+                let tileSelectedInt32 = selectedInt32[0..., start ..< end, 0...]
+                compact = cache.qwen4UpdateAndGatherSelectedBlocks(
+                    keys: tileKeys, values: tileValues, selectedBlocks: tileSelectedInt32,
+                    queryOffset: tileOffset)
+            } else {
+                let indices = tokenIndices(
+                    selected: tileSelected, offset: tileOffset, keyTokens: tileKeyTokens)
+                compact = cache.qwen4UpdateAndGatherSelectedKV(
+                    keys: tileKeys, values: tileValues, tokenIndices: indices)
+            }
+            // All optional checks preceded the first write. A nil here is a
+            // programming error, never permission to write/advance a second time.
+            guard
+                let tileOutput = Qwen4ExpNativeSparseGQA.attend(
+                    queries: tileQueries, keys: compact.keys, values: compact.values,
+                    selectedBlocks: tileSelected, qOffset: tileOffset,
+                    outputPartitions: 1,
+                    compactLogicalKeyTokens: tileKeyTokens,
+                    decodeCore: decodeCore, decodeQK: decodeQK)
+            else {
+                preconditionFailure("Qwen4 compact KV violated its prevalidated native geometry")
+            }
+            outputs.append(tileOutput)
+            start = end
+        }
+        Qwen4ExpQSAInvocation.recordVerify()
+        Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
+        return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 1)
     }
 }
 

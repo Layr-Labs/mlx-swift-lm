@@ -1222,4 +1222,131 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         XCTAssertTrue(engine.loopForTesting.recurrentStates.isEmpty)
         store.close()
     }
+
+    func testManifestFitsFastPathMatchesExactStorageEncodingBoundary() throws {
+        let kinds = [
+            CBv2LayerKind(
+                attention: .full, headDim: 64, kvHeads: 2, queryHeads: 4, modelLayerIndex: 0)
+        ]
+        let recurrentSpec = CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0, convShape: [1, 4, 64], convDType: .bfloat16,
+                ssmShape: [1, 2, 16, 16], ssmDType: .float32)
+        ])
+        let admission = AdmissionV2(
+            layerKinds: kinds, bytesCapacity: 64 << 20,
+            config: .init(watermarkFraction: 0, elementBytes: 2))
+        let codec = CBv2CompleteCheckpointCodec(
+            identity: .init(
+                modelAggregateHash: "model-hash-fixture",
+                promptContractID: "prompt-contract/v1",
+                buildID: "build-1234",
+                numericsFingerprint: "native-bf16"),
+            layerKinds: kinds, recurrentSpec: recurrentSpec, kvDTypes: [.bfloat16],
+            assistant: nil, admission: admission)
+
+        func makeCapture(maxBytes: Int) -> CBv2CompleteCheckpointCapture {
+            CBv2CompleteCheckpointCapture(
+                codec: codec,
+                store: CompleteCheckpointFixtureStore(maximumManifestBytes: maxBytes))
+        }
+
+        func exactEncodedBytes(
+            position: Int, chunkSize: Int, prefix: CBv2CheckpointManifestPrefix,
+            descriptors: [CBv2CheckpointTensorDescriptor],
+            mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
+        ) throws -> Int {
+            var manifest = CBv2CompleteCheckpointManifest(
+                identity: codec.identity, position: position, chunkSize: chunkSize,
+                prefixTokens: Array(prefix.tokens.prefix(position)), cacheSalt: prefix.cacheSalt,
+                assistantCodecID: mediaTargetOnly ? nil : codec.assistant?.prefixCheckpointCodecID,
+                tensors: descriptors, backendLayout: codec.backendLayout,
+                attentionLayers: codec.glm5NextLayout?.attention.layers
+                    ?? codec.contiguousLayout?.layers ?? codec.historicalLayout?.layers,
+                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly,
+                glm5NextState: codec.glm5NextLayout?.state(position: position),
+                checkpointQuantization: codec.checkpointQuantization,
+                checkpointNativeDTypes: codec.checkpointNativeDTypes)
+            manifest.historicalPrefillGrid = codec.historicalPrefillGrid
+            return try manifest.storageEncoding().count
+        }
+
+        // 1. O(1) fast path avoids exact JSON encoding at 1,500 and 32,000 tokens
+        // under the default 1 MiB bound, and zero-alloc packed bound avoids
+        // encoding at 65,538 and 200,000 tokens.
+        let oneMiB = makeCapture(maxBytes: CBv2CompleteCheckpointManifest.maximumEncodedBytes)
+        for position in [1_500, 32_000, 65_536, 65_538, 200_000] {
+            let tokens = (0 ..< position).map { Int((UInt64($0) &* 2_654_435_761) % 201_024) }
+            let prefix = CBv2CheckpointManifestPrefix(tokens: tokens, cacheSalt: "tenant-fixture")
+            let descriptors = try codec.tensorDescriptors(position: position)
+            XCTAssertTrue(
+                oneMiB.manifestFits(
+                    position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors),
+                "position \(position) should fit 1 MiB")
+        }
+        XCTAssertEqual(
+            oneMiB.manifestFitsExactEncodeCountForTesting, 0,
+            "O(1) / zero-alloc fast path must skip storageEncoding() well under 1 MiB")
+
+        // 2. Exact boundary parity (exact - 1, exact, exact + 1) for both
+        // unpacked (with JSON-escaped cacheSalt + mediaIdentity) and packed
+        // manifests.
+        let escapedSalt = "tenant\"\\\u{0007}\n/scope"
+        let media = try CBv2HybridPrefixIdentity(digest: Data(repeating: 0xAB, count: 32))
+        for (position, mediaId) in [(2_048, media as CBv2HybridPrefixIdentity?), (65_538, nil)] {
+            let tokens = (0 ..< position).map { Int((UInt64($0) &* 2_654_435_761) % 201_024) }
+            let prefix = CBv2CheckpointManifestPrefix(tokens: tokens, cacheSalt: escapedSalt)
+            let descriptors = try codec.tensorDescriptors(position: position)
+            let exact = try exactEncodedBytes(
+                position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors,
+                mediaIdentity: mediaId)
+
+            let below = makeCapture(maxBytes: exact - 1)
+            XCTAssertFalse(
+                below.manifestFits(
+                    position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors,
+                    mediaIdentity: mediaId))
+            XCTAssertEqual(below.manifestFitsExactEncodeCountForTesting, 1)
+
+            let atBound = makeCapture(maxBytes: exact)
+            XCTAssertTrue(
+                atBound.manifestFits(
+                    position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors,
+                    mediaIdentity: mediaId))
+            XCTAssertEqual(atBound.manifestFitsExactEncodeCountForTesting, 1)
+
+            let above = makeCapture(maxBytes: exact + 1)
+            XCTAssertTrue(
+                above.manifestFits(
+                    position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors,
+                    mediaIdentity: mediaId))
+        }
+
+        // 3. Invalid packed tokens (< 0 or > Int32.max) fail closed without
+        // encoding, matching CBv2NativeBlockPackedTokens validation.
+        let packedPos = CBv2CompleteCheckpointManifest.packedPrefixTokenThreshold + 2
+        let packedDescriptors = try codec.tensorDescriptors(position: packedPos)
+        for badToken in [-1, Int(Int32.max) + 1] {
+            var tokens = Array(repeating: 7, count: packedPos)
+            tokens[packedPos - 1] = badToken
+            let prefix = CBv2CheckpointManifestPrefix(tokens: tokens, cacheSalt: "tenant")
+            let capture = makeCapture(maxBytes: CBv2CompleteCheckpointManifest.maximumEncodedBytes)
+            XCTAssertFalse(
+                capture.manifestFits(
+                    position: packedPos, chunkSize: 4_096, prefix: prefix,
+                    descriptors: packedDescriptors))
+            XCTAssertEqual(capture.manifestFitsExactEncodeCountForTesting, 0)
+        }
+
+        // 4. Nil prefix passes; out-of-range position fails closed.
+        let smallDescriptors = try codec.tensorDescriptors(position: 256)
+        XCTAssertTrue(
+            oneMiB.manifestFits(
+                position: 256, chunkSize: 256, prefix: nil, descriptors: smallDescriptors))
+        XCTAssertFalse(
+            oneMiB.manifestFits(
+                position: 512, chunkSize: 256,
+                prefix: .init(tokens: Array(repeating: 1, count: 256), cacheSalt: "t"),
+                descriptors: smallDescriptors))
+    }
 }
