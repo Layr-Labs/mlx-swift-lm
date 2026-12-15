@@ -1112,7 +1112,8 @@ public struct CBv2MTPMetrics: Sendable {
     /// Stable controller/fallback reasons (warmup, exploration, hysteresis,
     /// unprofitable depth zero, batch gate, token/KV headroom, and so on).
     public var controllerFallbacks: [String: Int] = [:]
-    /// Verify windows folded into the drafter's head behind their
+    /// Verify windows folded into the drafter's head (one per verify step,
+    /// regardless of cohort size) behind their
     /// verification (`CBv2MTPRequestStatefulDrafter.prefoldVerifyWindow`), so
     /// the next round starts from a proposal already on the GPU: the fast
     /// path, not a fallback (it counted as the controller reason `prefold`

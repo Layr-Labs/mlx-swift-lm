@@ -2959,7 +2959,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let h = configuration.hiddenSize
             let hc = configuration.hcCount
             let hcHidden = hc * h
-            for (b, t) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            for (b, t) in [(1, 1), (1, 2), (2, 1), (2, 2)] where b <= cohortRows {
                 let hyper = MLXArray.zeros([b, t, hcHidden], dtype: dtype)
                 let (attnMixed, _, _) = layer.attnHyperConnection(hyper)
                 warmed.append(attnMixed)
@@ -3010,7 +3010,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 {
                     warmed.append(y1)
                 }
-                for rows in [2, 4, 8] {
+                for rows in [2, 4, 8] where cohortRows > 1 {
                     if let y = Qwen4ExpAffineQMV.tryMatmul(
                         x: MLXArray.zeros([rows, 1, h], dtype: dtype),
                         weight: w, scales: s, biases: b,
@@ -3031,7 +3031,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             {
                 warmed.append(yFull)
             }
-            for batch in [1, 2] {
+            for batch in [1, 2] where batch <= cohortRows {
                 let topTwo = cbv2MTPTopTwo(
                     MLXArray.zeros([batch, 2, head.weight.dim(0)], dtype: dtype))
                 warmed.append(topTwo.ids)

@@ -498,7 +498,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 warmed.append(argMax(y1[0..., -1, 0...], axis: -1).asType(.int32))
             }
         }
-        for rows in [1, 2, 4] {
+        for rows in 1 ... cohortRows {
             let full = batchedHeadLogits(MLXArray.zeros([rows, 1, h], dtype: dtype))
             warmed.append(argMax(full[0..., -1, 0...], axis: -1).asType(.int32))
         }
@@ -2946,8 +2946,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         let residual = take(output.residual, accepted, axis: 1)
         let mixed = take(output.mixed, accepted, axis: 1)
+        // This proposal starts the next round, just like a cohort prefold.
         let draft = draftToken(
-            hidden: mixed, shortlist: nil, chained: true,
+            hidden: mixed, shortlist: nil, chained: false,
             maximumHostToken: state.maximumHostToken)
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
         return [draft, residual] + state.caches.flatMap { $0.innerState() } + state.qwen4Sidecars
