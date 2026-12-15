@@ -630,6 +630,16 @@ public final class Inkling2DSparkModel: Module {
             let v: MLXArray
             if index == 0, let s0 = seeded0 {
                 (q, k, v) = s0
+            } else if index == 0,
+                dtype == .bfloat16,
+                attention.qProj.bias == nil, attention.kProj.bias == nil,
+                attention.vProj.bias == nil
+            {
+                let (rq, rk, rv) = projectLayer0QKVRowExact(h)
+                q = rq.reshaped(batch, block, c.numAttentionHeads, c.headDim)
+                k = rk.reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                v = rv.reshaped(batch, block, c.numKeyValueHeads, c.headDim)
+                    .transposed(0, 2, 1, 3)
             } else {
                 q = attention.qProj(h).reshaped(batch, block, c.numAttentionHeads, c.headDim)
                 k = attention.kProj(h).reshaped(batch, block, c.numKeyValueHeads, c.headDim)

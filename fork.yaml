@@ -881,7 +881,7 @@ def:
             M5-gated deterministic 4-SG NAX `H256 + 4D-SignSym` Stage 1 (`DARKBLOOM_INKLING2_CERTIFIED_HEAD=0`,
             `DARKBLOOM_INKLING2_CERTIFIED_NAX=0`). `Inkling2StepperTopK` is fail-closed behind
             `CBv2StepperForward.active == true` and `CBv2StepperTopKContext` (`topK <= 8`, no
-            sampling/probabilities/bias/penalties; `EngineLoopV2` binds `active = false`).
+            sampling/probabilities/constraints/bias/penalties; `EngineLoopV2` binds `active = false`).
             Layer-0 vocabulary precompute (`prepareFirstVisit()` + DSpark `prepareSeedTable(_:)`)
             is RAM-gated to `>= 96 GiB` hosts (`DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`, GPU `0-ULP`
             self-checked, evicted on `invalidateDecodeProjections()`/`deinit`), and `EngineV2` raises

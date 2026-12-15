@@ -6,9 +6,13 @@ import MLXNN
 /// Stepper last row: exact logits where a certified upper bound reaches the 8th-largest seed
 /// logit, `-inf` elsewhere, so the top-8 is unchanged.
 ///
+/// Uses the exact `Inkling2Kernels.rowProduct` 8x8 BF16 MMA `SK = splitK(K)` reduction so every
+/// unmasked candidate logit matches `Inkling2Model.logits(_:)` under `Inkling2RowExact.active`
+/// bit-for-bit (`0-ULP`).
+///
 /// Strictly API-gated: allowed ONLY when `CBv2StepperForward.active == true`,
 /// `DARKBLOOM_INKLING2_STEPPER_TOPK != 0`, and `CBv2StepperForward.topKContext` satisfies
-/// `topK <= 8 && !needsProbabilities && !isSampled && logitBias == nil && penalties == nil`.
+/// `topK <= 8 && !needsProbabilities && !isSampled && !hasConstraints && logitBias == nil && penalties == nil`.
 /// All `EngineLoopV2` serving paths bind `CBv2StepperForward.active == false` and fall back
 /// to full finite vocabulary logits.
 enum Inkling2StepperTopK {
@@ -31,8 +35,12 @@ enum Inkling2StepperTopK {
     static let seeds = 64
     static let exactThreadgroups = 128
 
-    /// Maximum threadgroup memory used by any `Inkling2StepperTopK` kernel (`seedKernel`: `64 * 4 = 256 B`).
-    static let maxThreadgroupBytes: Int = seeds * MemoryLayout<Float>.size
+    /// Maximum threadgroup memory used by any `Inkling2StepperTopK` kernel:
+    /// `seedKernel` (`1024` threads = `32` SGs, `SK = 2` -> `16` slots):
+    /// `vals[64]` (`256 B`) + `buf[16 * 2 * 64]` (`8,192 B`) = `8,448 B` (`<= 24,576 B`).
+    /// `exactKernel` (`256` threads = `8` SGs, `SK = 2` -> `4` slots): `2,048 B`.
+    static let maxThreadgroupBytes: Int =
+        (seeds + 32 * 64) * MemoryLayout<Float>.size
 
     /// Strict fail-closed API gate: returns `true` ONLY when an opt-in single-row stepper
     /// forward explicitly provides an eligible `CBv2StepperTopKContext`.
@@ -74,6 +82,7 @@ enum Inkling2StepperTopK {
             if let hit = cache[n &* 65536 &+ k] { return hit }
             let bm = 8
             let tm = 4
+            let sk = Inkling2Kernels.splitK(k)
             let groups = (n + tm * bm - 1) / (tm * bm)
             let built = Launches(
                 stage1: stage1Kernel.prepare(
@@ -81,7 +90,7 @@ enum Inkling2StepperTopK {
                     grid: (groups * 32 * bm, 1, 1), threadGroup: (32 * bm, 1, 1),
                     outputShapes: [[n]], outputDTypes: [.uint16]),
                 seed: seedKernel.prepare(
-                    template: [("K", k), ("N", n), ("SEEDS", seeds), ("DEPTH", depth)],
+                    template: [("K", k), ("N", n), ("SK", sk), ("SEEDS", seeds), ("DEPTH", depth)],
                     grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                     outputShapes: [[2]], outputDTypes: [.uint32]),
                 compact: compactKernel.prepare(
@@ -89,7 +98,7 @@ enum Inkling2StepperTopK {
                     grid: (((n + 3) / 4 + 255) / 256 * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[n]], outputDTypes: [.uint32]),
                 exact: exactKernel.prepare(
-                    template: [("K", k), ("N", n)],
+                    template: [("K", k), ("N", n), ("SK", sk)],
                     grid: (exactThreadgroups * 256, 1, 1), threadGroup: (256, 1, 1),
                     outputShapes: [[n]], outputDTypes: [.float32], initValue: -Float.infinity))
             cache[n &* 65536 &+ k] = built
@@ -97,27 +106,7 @@ enum Inkling2StepperTopK {
         }
     }
 
-    /// One row of MLX `gemv_bfloat16_bm8_bn1_sm1_sn32_tm4_tn4`: lane `l` chains `K / 128` blocks
-    /// of 4 columns at `128 i + 4 l` in FP32, then the shuffle-down tree; lane 0 holds the sum.
-    static let header =
-        Inkling2CertifiedHead.certifiedHeader + """
-            template <int K>
-            static inline float ink2_topk_gemv_row(const device bfloat* w, const device bfloat* x, uint lane) {
-                float a = 0.0f;
-                for (int i = 0; i < K / 128; i++) {
-                    const uint col0 = uint(i) * 128u + lane * 4u;
-                    const uint2 x2 = *((const device uint2*)(x + col0));
-                    const uint2 w2 = *((const device uint2*)(w + col0));
-                    const float2 xv0 = float2(as_type<bfloat2>(x2.x));
-                    const float2 xv1 = float2(as_type<bfloat2>(x2.y));
-                    const bfloat2 w01 = as_type<bfloat2>(w2.x), w23 = as_type<bfloat2>(w2.y);
-                    a = fma(float(w01.x), xv0.x, a); a = fma(float(w01.y), xv0.y, a);
-                    a = fma(float(w23.x), xv1.x, a); a = fma(float(w23.y), xv1.y, a);
-                }
-                for (ushort sn = 16; sn >= 1; sn >>= 1) a += simd_shuffle_down(a, sn);
-                return a;
-            }
-            """ + "\n"
+    static let header = Inkling2CertifiedHead.certifiedHeader
 
     /// LM16 int4 bounds of every row (`hi`: ordered bf16 upper bound of the product) and, per
     /// bucket `row % 64`, the row with the largest proxy (`tauBits[64...]` as ulong pairs).
@@ -165,27 +154,59 @@ enum Inkling2StepperTopK {
 
     /// `state[1]`: least `hi` order whose upper envelope reaches the DEPTH-th largest exact seed
     /// logit (`-inf` if a seed is NaN); `state[0]`: list count.
+    /// Uses `rowProduct`'s exact 8x8 BF16 MMA `SK = splitK(K)` reduction (`0-ULP` vs `Inkling2RowExact`).
     static let seedKernel = MLXFast.metalKernel(
         name: "inkling2_stepper_topk_seed",
         inputNames: ["x", "w", "table", "upper", "tauBits", "hi"],
         outputNames: ["state"],
         source: """
             const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-            const uint tid = thread_index_in_threadgroup, sgs = threads_per_threadgroup.x / 32u;
+            const uint tid = thread_index_in_threadgroup;
             (void)hi;  // orders this after stage 1
+            constexpr uint SLOTS = 32u / uint(SK);
+            const uint slot = sg / uint(SK);
+            const uint ks = sg % uint(SK);
             threadgroup float vals[SEEDS];
+            threadgroup float buf[32 * 64];
+            threadgroup float* mine = buf + (slot * uint(SK) + ks) * 64u;
+            const int qid = int(lane) / 4;
+            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+            const uint sh = uint(fm & 1) * 16u;
             const device ulong* pairs = reinterpret_cast<const device ulong*>(tauBits + 64);
-            for (uint s = sg; s < uint(SEEDS); s += sgs) {
+            for (uint base = 0u; base < uint(SEEDS); base += SLOTS) {
+                const uint s = base + slot;
                 const ulong p = pairs[s];
                 const uint j = uint(p & 0xFFFFFFFFul);
-                float v = -INFINITY;
-                if (p != 0ul && j < uint(N)) {
-                    const float a = ink2_topk_gemv_row<K>(w + size_t(j) * K, x, lane);
-                    v = table[as_type<ushort>(static_cast<bfloat>(a))];
+                const bool valid = (p != 0ul && j < uint(N));
+                if (valid) {
+                    const device bfloat* wrow = w + size_t(j) * K;
+                    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    for (int blk = int(ks); blk < K / 32; blk += SK) {
+                        const uint4 aw = *((const device uint4*)(wrow + blk * 32 + (fn / 2) * 8));
+                        simdgroup_matrix<bfloat, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = as_type<bfloat>(ushort(aw.x)); A0.thread_elements()[1] = as_type<bfloat>(ushort(aw.x >> 16));
+                        A1.thread_elements()[0] = as_type<bfloat>(ushort(aw.y)); A1.thread_elements()[1] = as_type<bfloat>(ushort(aw.y >> 16));
+                        A2.thread_elements()[0] = as_type<bfloat>(ushort(aw.z)); A2.thread_elements()[1] = as_type<bfloat>(ushort(aw.z >> 16));
+                        A3.thread_elements()[0] = as_type<bfloat>(ushort(aw.w)); A3.thread_elements()[1] = as_type<bfloat>(ushort(aw.w >> 16));
+                        const uint4 u = *((const device uint4*)(x + blk * 32 + (fm / 2) * 8));
+                        ink2_mma_b4(acc, A0, A1, A2, A3, u, u, sh);
+                    }
+                    simdgroup_store(acc, mine, 8);
                 }
-                if (lane == 0u) vals[s] = v;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (ks == 0u && lane == 0u) {
+                    float v = -INFINITY;
+                    if (valid) {
+                        float sum = buf[slot * uint(SK) * 64u];
+                        #pragma unroll
+                        for (int sp = 1; sp < SK; sp++) sum += buf[(slot * uint(SK) + uint(sp)) * 64u];
+                        v = table[as_type<ushort>(static_cast<bfloat>(sum))];
+                    }
+                    vals[s] = v;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
                 float top[DEPTH];
                 for (int i = 0; i < DEPTH; i++) top[i] = -INFINITY;
@@ -233,19 +254,54 @@ enum Inkling2StepperTopK {
             """,
         header: header, mutableInputs: ["state"])
 
-    /// Exact softcapped logits of the listed rows; `out` is pre-filled with `-inf`.
+    /// Exact softcapped logits of the listed rows using `rowProduct`'s 8x8 BF16 MMA `SK = splitK(K)`
+    /// reduction (`0-ULP` vs `Inkling2RowExact`); `out` is pre-filled with `-inf`.
     static let exactKernel = MLXFast.metalKernel(
         name: "inkling2_stepper_topk_exact",
         inputNames: ["x", "w", "table", "list", "state"],
         outputNames: ["out"],
         source: """
-            const uint lane = thread_index_in_simdgroup, sgs = threads_per_threadgroup.x / 32u;
-            const uint first = threadgroup_position_in_grid.x * sgs + simdgroup_index_in_threadgroup;
-            const uint stride = threadgroups_per_grid.x * sgs, count = state[0];
-            for (uint e = first; e < count; e += stride) {
-                const uint j = list[e];
-                const float a = ink2_topk_gemv_row<K>(w + size_t(j) * K, x, lane);
-                if (lane == 0u) out[j] = table[as_type<ushort>(static_cast<bfloat>(a))];
+            const uint tg = threadgroup_position_in_grid.x;
+            const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+            constexpr uint SLOTS = 8u / uint(SK);
+            const uint slot = sg / uint(SK);
+            const uint ks = sg % uint(SK);
+            const uint count = state[0];
+            const uint stride = threadgroups_per_grid.x * SLOTS;
+            threadgroup float buf[8 * 64];
+            threadgroup float* mine = buf + (slot * uint(SK) + ks) * 64u;
+            const int qid = int(lane) / 4;
+            const int fm = (qid & 4) + ((int(lane) / 2) % 4);
+            const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
+            const uint sh = uint(fm & 1) * 16u;
+            for (uint base = tg * SLOTS; base < count; base += stride) {
+                const uint e = base + slot;
+                const bool valid = (e < count);
+                uint j = 0u;
+                if (valid) {
+                    j = list[e];
+                    const device bfloat* wrow = w + size_t(j) * K;
+                    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    for (int blk = int(ks); blk < K / 32; blk += SK) {
+                        const uint4 aw = *((const device uint4*)(wrow + blk * 32 + (fn / 2) * 8));
+                        simdgroup_matrix<bfloat, 8, 8> A0, A1, A2, A3;
+                        A0.thread_elements()[0] = as_type<bfloat>(ushort(aw.x)); A0.thread_elements()[1] = as_type<bfloat>(ushort(aw.x >> 16));
+                        A1.thread_elements()[0] = as_type<bfloat>(ushort(aw.y)); A1.thread_elements()[1] = as_type<bfloat>(ushort(aw.y >> 16));
+                        A2.thread_elements()[0] = as_type<bfloat>(ushort(aw.z)); A2.thread_elements()[1] = as_type<bfloat>(ushort(aw.z >> 16));
+                        A3.thread_elements()[0] = as_type<bfloat>(ushort(aw.w)); A3.thread_elements()[1] = as_type<bfloat>(ushort(aw.w >> 16));
+                        const uint4 u = *((const device uint4*)(x + blk * 32 + (fm / 2) * 8));
+                        ink2_mma_b4(acc, A0, A1, A2, A3, u, u, sh);
+                    }
+                    simdgroup_store(acc, mine, 8);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (valid && ks == 0u && lane == 0u) {
+                    float sum = buf[slot * uint(SK) * 64u];
+                    #pragma unroll
+                    for (int sp = 1; sp < SK; sp++) sum += buf[(slot * uint(SK) + uint(sp)) * 64u];
+                    out[j] = table[as_type<ushort>(static_cast<bfloat>(sum))];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             """,
         header: header)

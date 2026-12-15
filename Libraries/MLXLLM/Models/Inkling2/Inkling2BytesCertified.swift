@@ -614,29 +614,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             0xBC002A00u, 0xBC003088u, 0xBC0033B0u, 0xBC003588u, 0xBC003758u, 0xBC0038C0u, 0xBC003A10u, 0xBC003C00u,
             0xBC00AA00u, 0xBC00B088u, 0xBC00B3B0u, 0xBC00B588u, 0xBC00B758u, 0xBC00B8C0u, 0xBC00BA10u, 0xBC00BC00u
         };
-        static inline __attribute__((always_inline)) void ink2_u4_f16(
-            uint4 u, thread half4& lo, thread half4& hi) {
-            lo = half4(float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xFFFF0000u),
-                              as_type<float>(u.y << 16), as_type<float>(u.y & 0xFFFF0000u)));
-            hi = half4(float4(as_type<float>(u.z << 16), as_type<float>(u.z & 0xFFFF0000u),
-                              as_type<float>(u.w << 16), as_type<float>(u.w & 0xFFFF0000u)));
-        }
-        static inline __attribute__((always_inline)) uint ink2_s4_idx(float r) {
-            if (r < 0.6123046875f) {
-                if (r < 0.4306640625f) {
-                    if (r < 0.2626953125f) return r < 0.10107421875f ? 0u : 1u;
-                    return r < 0.36279296875f ? 2u : 3u;
-                }
-                if (r < 0.5283203125f) return r < 0.48291015625f ? 4u : 5u;
-                return r < 0.57080078125f ? 6u : 7u;
-            }
-            if (r < 0.78564453125f) {
-                if (r < 0.6962890625f) return r < 0.65380859375f ? 8u : 9u;
-                return r < 0.73974609375f ? 10u : 11u;
-            }
-            if (r < 0.89208984375f) return r < 0.83544921875f ? 12u : 13u;
-            return r < 0.96142578125f ? 14u : 15u;
-        }
         static inline uint ink2_dep_zero(float v) { return as_type<uint>(v) & 0u; }
         static inline uint ink2_dep_zero(ushort v) { return uint(v) & 0u; }
         static inline uint ink2_bf16_to_ord(uint b) {
@@ -715,13 +692,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             simdgroup_multiply_accumulate(part, A1, B1, part);
             simdgroup_multiply_accumulate(part, A2, B2, part);
             simdgroup_multiply_accumulate(part, A3, B3, part);
-        }
-        static inline __attribute__((always_inline)) float ink2_dot_u32_f16(uint u, float4 xv0, float4 xv1) {
-            const half4 w0 = half4(INK2_LM16_F16[u & 15u], INK2_LM16_F16[(u >> 4) & 15u],
-                                   INK2_LM16_F16[(u >> 8) & 15u], INK2_LM16_F16[(u >> 12) & 15u]);
-            const half4 w1 = half4(INK2_LM16_F16[(u >> 16) & 15u], INK2_LM16_F16[(u >> 20) & 15u],
-                                   INK2_LM16_F16[(u >> 24) & 15u], INK2_LM16_F16[u >> 28]);
-            return dot(float4(w0), xv0) + dot(float4(w1), xv1);
         }
         template <int RC, int TM, int K, int N, int ACC_R, bool P2 = false, bool WARPBLK = false>
         static inline __attribute__((always_inline)) void ink2_lm16_kloop(
@@ -1002,7 +972,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         hOut[t] = ushort(ink2_bf16_to_ord(hb));
                     } else { hOut[t] = 0u; }
                 }
-                if (TM == 4 && base + 4u <= uint(N)) {
+                if (TM == 4 && (N % 4 == 0 || R_CONST == 1) && base + 4u <= uint(N)) {
                     *((device ushort4*)(hi + size_t(lane) * N + base)) = ushort4(hOut[0], hOut[1], hOut[2], hOut[3]);
                 } else {
                     #pragma unroll
@@ -2955,7 +2925,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: """
             const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
             const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
-            constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+3u)&~3u;
+            constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+7u)&~7u;
             const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
             const device half4* rn4=(const device half4*)rnorm4;
             threadgroup ulong tgLutN[256];
@@ -3110,7 +3080,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
               }
               if (tid==0u) { meta[68u]=uint(lr); tauDep[0]=depZ; }
             }
-            constexpr uint nStride=(uint(N)+3u)&~3u;
+            constexpr uint nStride=(uint(N)+7u)&~7u;
             const uint chunks=(uint(N)+2047u)/2048u;
             for (uint chunk=tg;chunk<chunks;chunk+=uint(TILEGROUPS)) {
               const uint base8=(chunk*256u+tid)*8u;
@@ -3526,7 +3496,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             s1XHalf = xHalf
         }
         let vPad32 = (rows + 31) & ~31
-        let hi4Stride = (rows + 3) & ~3
+        let hi4Stride = (rows + 7) & ~7
         let s1SG = Self.certNaxSG
         let rc1Cap = Self.naxRc1Cap
         let numBlks = (vPad32 + s1SG * 32 - 1) / (s1SG * 32)

@@ -1792,15 +1792,16 @@ package protocol MiMoV26BlockBatchAllocatingModel: AnyObject {
 ///
 /// Top-K masked logits write `-inf` outside the top-8 vocabulary entries and are
 /// legal ONLY when the caller reads greedy top-K (`1 ... 8`) without probabilities,
-/// sampling, logit bias, or penalties. All serving paths in `EngineLoopV2` bind
-/// `CBv2StepperForward.active == false` and `topKContext == nil` so full finite
-/// vocabulary logits are always returned.
+/// sampling, token/grammar constraints, logit bias, or penalties. All serving paths
+/// in `EngineLoopV2` bind `CBv2StepperForward.active == false` and `topKContext == nil`
+/// so full finite vocabulary logits are always returned.
 public struct CBv2StepperTopKContext: Sendable {
     public static let maximumTopK = 8
 
     public let topK: Int
     public let needsProbabilities: Bool
     public let isSampled: Bool
+    public let hasConstraints: Bool
     public let logitBias: [Int: Float]?
     public let penalties: CBv2SamplingParams?
 
@@ -1808,12 +1809,14 @@ public struct CBv2StepperTopKContext: Sendable {
         topK: Int,
         needsProbabilities: Bool = false,
         isSampled: Bool = false,
+        hasConstraints: Bool = false,
         logitBias: [Int: Float]? = nil,
         penalties: CBv2SamplingParams? = nil
     ) {
         self.topK = topK
         self.needsProbabilities = needsProbabilities
         self.isSampled = isSampled
+        self.hasConstraints = hasConstraints
         self.logitBias = logitBias
         self.penalties = penalties
     }
@@ -1821,7 +1824,7 @@ public struct CBv2StepperTopKContext: Sendable {
     /// True iff top-8 `-inf`-masked logits are sound for this caller.
     public var allowsTopKMaskedLogits: Bool {
         topK > 0 && topK <= Self.maximumTopK && !needsProbabilities && !isSampled
-            && logitBias == nil && penalties == nil
+            && !hasConstraints && logitBias == nil && penalties == nil
     }
 }
 

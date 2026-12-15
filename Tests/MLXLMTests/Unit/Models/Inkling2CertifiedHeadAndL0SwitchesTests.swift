@@ -73,7 +73,8 @@ extension UnitTests {
             }
             #expect(CBv2CertifiedTokenRequest.parseEnabled(" 1 "))
 
-            // Exercise Inkling2CertifiedHead.parseIntSwitch directly.
+            // Exercise Inkling2CertifiedHead.parseIntSwitch directly (including integer bitmasks
+            // DARKBLOOM_INKLING2_CERT_TAIL_OPT default 6 and DARKBLOOM_INKLING2_CERT_OPT default 2).
             #expect(
                 Inkling2CertifiedHead.parseIntSwitch(
                     "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8, valid: { $0 == 4 || $0 == 8 },
@@ -86,6 +87,30 @@ extension UnitTests {
                 Inkling2CertifiedHead.parseIntSwitch(
                     "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8, valid: { $0 == 4 || $0 == 8 },
                     environment: ["DARKBLOOM_INKLING2_CERTIFIED_BM": "99"]) == 8)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_TAIL_OPT", default: 6, valid: { $0 >= 0 },
+                    environment: [:]) == 6)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_TAIL_OPT", default: 6, valid: { $0 >= 0 },
+                    environment: ["DARKBLOOM_INKLING2_CERT_TAIL_OPT": " 0 "]) == 0)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_TAIL_OPT", default: 6, valid: { $0 >= 0 },
+                    environment: ["DARKBLOOM_INKLING2_CERT_TAIL_OPT": "false"]) == 6)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_OPT", default: 2, valid: { (0 ... 7).contains($0) },
+                    environment: [:]) == 2)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_OPT", default: 2, valid: { (0 ... 7).contains($0) },
+                    environment: ["DARKBLOOM_INKLING2_CERT_OPT": " 0 "]) == 0)
+            #expect(
+                Inkling2CertifiedHead.parseIntSwitch(
+                    "DARKBLOOM_INKLING2_CERT_OPT", default: 2, valid: { (0 ... 7).contains($0) },
+                    environment: ["DARKBLOOM_INKLING2_CERT_OPT": "false"]) == 2)
         }
 
         @Test func layer0PrecomputeRamGateAndKillSwitches() {
@@ -156,7 +181,7 @@ extension UnitTests {
                 #expect(!Inkling2StepperTopK.isEligible(active: true, context: ctx))
             }
 
-            // Sampling, probabilities / topLogprobs, logit bias, and penalties MUST bypass.
+            // Sampling, probabilities / topLogprobs, constraints, logit bias, and penalties MUST bypass.
             #expect(
                 !Inkling2StepperTopK.isEligible(
                     active: true,
@@ -165,6 +190,10 @@ extension UnitTests {
                 !Inkling2StepperTopK.isEligible(
                     active: true,
                     context: CBv2StepperTopKContext(topK: 8, isSampled: true)))
+            #expect(
+                !Inkling2StepperTopK.isEligible(
+                    active: true,
+                    context: CBv2StepperTopKContext(topK: 8, hasConstraints: true)))
             #expect(
                 !Inkling2StepperTopK.isEligible(
                     active: true,
@@ -194,7 +223,7 @@ extension UnitTests {
             }
 
             #expect(Inkling2StepperTopK.maxThreadgroupBytes <= limit)
-            #expect(Inkling2StepperTopK.maxThreadgroupBytes == 256)
+            #expect(Inkling2StepperTopK.maxThreadgroupBytes == 8_448)
         }
 
         @Test func engineV2WiredResidencyCapAndSiblingModelIsolation() {

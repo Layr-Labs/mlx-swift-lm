@@ -10,31 +10,39 @@
       memory across every M1–M4 kernel) and an M5-gated deterministic 4-SG NAX
       `H256 + 4D-SignSym` Stage 1 (`naxSg4TgLutStage1Kernel`, no wall-clock
       startup trials or dead SIMT/signed variants).
-    - Kill switches: `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` (and legacy
+    - Boolean kill switches (`0`/`false`/`off`/`no`):
+      `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` (and legacy
       `DARKBLOOM_INKLING2_CERTIFIED=0`), `DARKBLOOM_INKLING2_CERTIFIED_NAX=0`,
-      `DARKBLOOM_INKLING2_LM16_WARPBLK=0`, `DARKBLOOM_INKLING2_CERT_TAIL_OPT=0`,
-      and `DARKBLOOM_CERTIFIED_TOKENS=0`.
+      `DARKBLOOM_INKLING2_LM16_WARPBLK=0`, and `DARKBLOOM_CERTIFIED_TOKENS=0`.
+      Integer bitmask switches (numeric `"0"` disables):
+      `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (default `6`: bit 0 = `compactFastU4`,
+      bit 1 = `fusedExactTauCompact`, bit 2 = `PRE_SEED`) and
+      `DARKBLOOM_INKLING2_CERT_OPT` (default `2`, range `0...7`: bit 1 selects
+      `SLIM_UNR` inside `adaptiveExactSelectKernel`).
     - Full sidecar eviction on `Inkling2Model.invalidateDecodeProjections()` and
       `deinit`.
   - **Strictly-gated `Inkling2StepperTopK` (`Inkling2StepperTopK.swift`,
     `CBv2Contracts.swift`, `EngineLoopV2.swift`)**:
-    - Emits `-inf`-masked top-8 logits ONLY when `CBv2StepperForward.active ==
-      true`, `CBv2StepperTopKContext` satisfies `topK in 1...8 &&
-      !needsProbabilities && !isSampled && logitBias == nil && penalties == nil`,
-      and `DARKBLOOM_INKLING2_STEPPER_TOPK != 0`.
+    - Emits `-inf`-masked top-8 logits (`0-ULP` identical to
+      `Inkling2Kernels.rowProduct` 8x8 MMA `SK = splitK(K)`) ONLY when
+      `CBv2StepperForward.active == true`, `CBv2StepperTopKContext` satisfies
+      `topK in 1...8 && !needsProbabilities && !isSampled && !hasConstraints &&
+      logitBias == nil && penalties == nil`, and
+      `DARKBLOOM_INKLING2_STEPPER_TOPK != 0`.
     - `EngineLoopV2.checkedModelForward` binds `CBv2StepperForward.active =
       false` and `topKContext = nil`, so all serving paths, sampling,
-      `topLogprobs`, logit bias, penalties, and `topK > 8` unconditionally fall
-      back to full finite vocabulary logits.
+      `topLogprobs`, token/grammar constraints, logit bias, penalties, and
+      `topK > 8` unconditionally fall back to full finite vocabulary logits.
   - **RAM-gated Layer-0 vocabulary precompute (`Inkling2Model.swift`,
     `Inkling2CBv2.swift`, `Inkling2KernelsLayer.swift`, `Inkling2DSpark.swift`,
     `Inkling2DSparkCBv2.swift`, `Inkling2DSparkDrafter.swift`)**:
     - `Inkling2TextModel.prepareFirstVisit()` and
       `Inkling2DSparkModel.prepareSeedTable(_:)` auto-enable ONLY on hosts with
       `ProcessInfo.processInfo.physicalMemory >= 96 GiB` (`96 * 1024^3 B`),
-      default OFF (`0 B`) on `< 96 GiB` hosts, verify GPU `0-ULP` parity before
-      installation, and evict 100% on `invalidateDecodeProjections()` /
-      `invalidateSeedTable()` / `deinit`.
+      default OFF (`0 B`) on `< 96 GiB` hosts, verify GPU `0-ULP` parity against
+      live Layer-0 computation (including `blockHidden`'s Layer-0 row-exact QKV
+      projection) before installation, and evict 100% on
+      `invalidateDecodeProjections()` / `invalidateSeedTable()` / `deinit`.
     - Kill switches: `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0` (master),
       `DARKBLOOM_INKLING2_FIRST_VISIT_TABLE=0`,
       `DARKBLOOM_INKLING2_DSPARK_SEED_TABLE=0`.

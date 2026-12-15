@@ -198,6 +198,44 @@ extension KernelTests {
                     }
                 }
             }
+
+            // Boundary non-4-aligned and non-8-aligned vocab sizes (N % 4 != 0, N % 8 in 1...4)
+            // with R >= 2 exercising proxyGemvMultiKernel's scalar store path and aligned row strides.
+            for unalignedN in [4097, 4099, 4100] {
+                let uWeight =
+                    (MLXRandom.normal(
+                        [unalignedN, k], key: MLXRandom.key(UInt64(unalignedN))) * Float(0.05))
+                    .asType(.bfloat16)
+                eval(uWeight)
+                let uHead = try Inkling2CertifiedHead(weight: uWeight) {
+                    Inkling2Math.softcap($0, cap)
+                }
+                let uRows = MLXRandom.normal([3, k], key: MLXRandom.key(UInt64(unalignedN + 1)))
+                    .asType(.bfloat16)
+                eval(uRows)
+                let refExact =
+                    Inkling2Kernels.rowProduct(uRows, transposedWeight: uWeight)
+                    ?? MLX.matmul(uRows, uWeight.transposed())
+                let refTokens = argMax(
+                    Inkling2Math.softcap(refExact.asType(.float32), cap), axis: -1
+                ).asType(.int32).asArray(Int32.self)
+                for warpBlk in [false, true] {
+                    Inkling2CertifiedHead.$lm16WarpBlkOverride.withValue(warpBlk) {
+                        for tailOpt in [6, 0] {
+                            Inkling2CertifiedHead.$certTailOptOverride.withValue(tailOpt) {
+                                for batch in [2, 3] {
+                                    let got = uHead.greedy(uRows[0 ..< batch]).tokens.asArray(
+                                        Int32.self)
+                                    #expect(
+                                        got == Array(refTokens.prefix(batch)),
+                                        "unaligned N=\(unalignedN) R=\(batch) warpBlk=\(warpBlk) tailOpt=\(tailOpt)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         /// Proves `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypasses the certified head completely
@@ -268,6 +306,10 @@ extension KernelTests {
                     "topLogprobs / needsProbabilities", true,
                     CBv2StepperTopKContext(topK: 8, needsProbabilities: true)
                 ),
+                (
+                    "grammar / structured constraints", true,
+                    CBv2StepperTopKContext(topK: 8, hasConstraints: true)
+                ),
                 ("logitBias != nil", true, CBv2StepperTopKContext(topK: 8, logitBias: [0: 1.0])),
                 (
                     "penalties != nil", true,
@@ -336,6 +378,86 @@ extension KernelTests {
             }
         }
 
+        /// Proves `Inkling2StepperTopK` matches `Inkling2Kernels.rowProduct` (`Inkling2RowExact`)
+        /// bit-for-bit (`0-ULP`) at production hidden width `K = 2304`, including exact ties,
+        /// 1-ULP near-ties, and high-cancellation near-midpoint BF16 inputs.
+        @Test func stepperTopKProductionWidthK2304BitExactParity() throws {
+            let n = 1024
+            let k = 2304
+            let cap: Float = 30
+
+            // Construct high-cancellation weights where reduction order differences flip BF16 ULP.
+            let base = (MLXRandom.normal([n, k], key: MLXRandom.key(2304)) * Float(1.5)).asType(
+                .bfloat16)
+            var wBits = base.view(dtype: .uint16).asArray(UInt16.self)
+            // Exact top ties across rows 3 == 19 == 511 and 1-ULP near-tie at row 42 vs 43.
+            for dup in [19, 511] {
+                for j in 0 ..< k { wBits[dup * k + j] = wBits[3 * k + j] }
+            }
+            for j in 0 ..< k { wBits[43 * k + j] = wBits[42 * k + j] }
+            let baseVal = Float(bitPattern: UInt32(wBits[42 * k]) << 16)
+            let posBits = UInt16((abs(baseVal) + 0.25).bitPattern >> 16)
+            wBits[42 * k] = posBits
+            wBits[43 * k] = posBits &+ 1
+            let weight = MLXArray(wBits, [n, k]).view(dtype: .bfloat16)
+            eval(weight)
+
+            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+
+            // Test 4 distinct hidden vectors: high-cancellation normal, exact-tie probe, near-tie
+            // probe, and alternating large/tiny magnitude vector stressing FP32 accumulation order.
+            var alt = [Float](repeating: 0, count: k)
+            for j in 0 ..< k {
+                alt[j] =
+                    (j % 4 == 0)
+                    ? 16.0 : ((j % 4 == 1) ? -16.0 : ((j % 2 == 0) ? 0.0625 : -0.03125))
+            }
+            let probes: [MLXArray] = [
+                (MLXRandom.normal([1, 1, k], key: MLXRandom.key(888)) * Float(2.0)).asType(
+                    .bfloat16),
+                (weight[3].asType(.float32) * Float(0.5)).reshaped(1, 1, k).asType(.bfloat16),
+                (weight[42].asType(.float32) * Float(0.5)).reshaped(1, 1, k).asType(.bfloat16),
+                MLXArray(alt, [1, 1, k]).asType(.bfloat16),
+            ]
+            for (probeIdx, hidden) in probes.enumerated() {
+                eval(hidden)
+                let refExact =
+                    Inkling2Kernels.rowProduct(hidden.reshaped(1, k), transposedWeight: weight)
+                    ?? MLX.matmul(hidden.reshaped(1, k), weight.transposed())
+                let refLogits = Inkling2Math.softcap(refExact.asType(.float32), cap)
+                let sparse = CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
+                    Inkling2StepperTopK.logits(head: head, hidden: hidden)
+                }
+                let sparseArr = try #require(sparse)
+                eval(refLogits, sparseArr)
+
+                let refVals = refLogits.reshaped(n).asArray(Float.self)
+                let gotVals = sparseArr.reshaped(n).asArray(Float.self)
+                let finiteIndices = gotVals.indices.filter { gotVals[$0].isFinite }
+                #expect(finiteIndices.count >= 8, "probe \(probeIdx)")
+
+                let expectedTop8 = refVals.enumerated()
+                    .sorted {
+                        $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
+                    }
+                    .prefix(8)
+                    .map(\.offset)
+                let gotTop8 = gotVals.enumerated()
+                    .sorted {
+                        $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
+                    }
+                    .prefix(8)
+                    .map(\.offset)
+                #expect(gotTop8 == expectedTop8, "probe \(probeIdx) top-8 order mismatch")
+
+                for idx in finiteIndices {
+                    #expect(
+                        gotVals[idx].bitPattern == refVals[idx].bitPattern,
+                        "probe \(probeIdx) 0-ULP mismatch at vocab \(idx)")
+                }
+            }
+        }
+
         /// Proves Layer-0 vocabulary precompute (`prepareFirstVisit()` & `prepareSeedTable(_:)`)
         /// auto-skips on `< 96 GiB` hosts (`0 B`), respects `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`
         /// (`0 B`), matches live compute `0-ULP` when enabled on `>= 96 GiB`, and evicts `100%`
@@ -394,10 +516,29 @@ extension KernelTests {
                     #expect(fv != nil)
                     if let fv {
                         let refEmbed = model.model.embed(ids)
-                        eval(refEmbed, fv.hidden, fv.products)
+                        let layer0 = model.model.layers[0]
+                        let refNormed = MLXFast.rmsNorm(
+                            refEmbed.reshaped(3, hiddenSize).asType(.float32),
+                            weight: layer0.inputNorm!.weight.asType(.float32),
+                            eps: layer0.attention.eps
+                        ).asType(.bfloat16)
+                        let attn0 = layer0.attention
+                        let refQ =
+                            Inkling2Kernels.rowProduct(
+                                refNormed, transposedWeight: attn0.queryProjection.weight)
+                            ?? attn0.queryProjection(refNormed)
+                        let qDim = attn0.queryProjection.weight.dim(0)
+                        let fvQ = fv.products[0..., 0 ..< qDim]
+                        eval(refEmbed, fv.hidden, fv.products, refQ, fvQ)
                         #expect(
                             (refEmbed.view(dtype: .uint16) .== fv.hidden.view(dtype: .uint16))
                                 .all().item(Bool.self))
+                        // Verify precomputed Layer-0 Q products stay within 0–1 BF16 ULP of
+                        // standalone rowProduct (exact 0-ULP against live segmentedProduct is
+                        // additionally enforced at prepareFirstVisit() install time).
+                        let qDiff = abs(fvQ.asType(.float32) - refQ.asType(.float32)).max()
+                            .item(Float.self)
+                        #expect(qDiff < 0.05, "fv.products Q mismatch: \(qDiff)")
                     }
 
                     let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
@@ -423,10 +564,44 @@ extension KernelTests {
                             (Inkling2Kernels.rowProduct(
                                 h, transposedWeight: attn.qProj.weight) ?? attn.qProj(h))
                             .reshaped(2, dspark.configuration.blockSize, 4, 64)
-                        eval(refQ, hit.q)
+                        let refK =
+                            (Inkling2Kernels.rowProduct(
+                                h, transposedWeight: attn.kProj.weight) ?? attn.kProj(h))
+                            .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                        let refV =
+                            (Inkling2Kernels.rowProduct(
+                                h, transposedWeight: attn.vProj.weight) ?? attn.vProj(h))
+                            .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                            .transposed(0, 2, 1, 3)
+                        eval(refQ, refK, refV, hit.q, hit.k, hit.v)
                         #expect(
                             (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16)).all()
                                 .item(Bool.self))
+                        #expect(
+                            (refK.view(dtype: .uint16) .== hit.k.view(dtype: .uint16)).all()
+                                .item(Bool.self))
+                        #expect(
+                            (refV.view(dtype: .uint16) .== hit.v.view(dtype: .uint16)).all()
+                                .item(Bool.self))
+
+                        // Prove end-to-end 0-ULP parity between seeded blockHidden and live
+                        // blockHidden (seedTokens: nil) across all layers.
+                        let ctxK = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                        let ctxV = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                        let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = [
+                            (ctxK, ctxV, nil), (ctxK, ctxV, nil),
+                        ]
+                        let outSeeded = dspark.blockHidden(
+                            anchors: anchors, positions: [0, 0], contexts: contexts,
+                            seedTokens: seedIds, embedParameters: embedParams)
+                        let outLive = dspark.blockHidden(
+                            anchors: anchors, positions: [0, 0], contexts: contexts,
+                            seedTokens: nil, embedParameters: nil)
+                        eval(outSeeded, outLive)
+                        #expect(
+                            (outSeeded.view(dtype: .uint16) .== outLive.view(dtype: .uint16))
+                                .all().item(Bool.self),
+                            "DSpark blockHidden seeded vs live fallback must match 0-ULP")
                     }
                 }
             }
