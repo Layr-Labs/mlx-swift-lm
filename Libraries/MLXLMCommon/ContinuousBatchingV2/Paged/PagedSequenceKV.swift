@@ -65,6 +65,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var tableVersion: Int = 0
     private var selectedGatherPlanVersion = -1
     private var selectedGatherPlan: PagedSelectedGather.Plan?
+    private var quantizedGatherPlanVersion = -1
+    private var quantizedGatherPlan: (table: MLXArray, segmentIDs: [Int])?
     var gatherV2 = false {
         didSet {
             guard gatherV2 != oldValue else { return }
@@ -714,6 +716,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private func invalidateDevicePageTable() {
         devicePageTable = nil
         devicePageTableSyncedPrefix = 0
+        quantizedGatherPlan = nil
+        quantizedGatherPlanVersion = -1
     }
 
     private func currentSegmentIDs() -> [Int] {
@@ -749,6 +753,23 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             table: deviceTable, segmentIDs: currentSegmentIDs(), pageCount: table.count)
         selectedGatherPlan = plan
         selectedGatherPlanVersion = tableVersion
+        return plan
+    }
+
+    func quantizedSelectedGatherPlan() -> (table: MLXArray, segmentIDs: [Int])? {
+        let group = pool.group(groupKey)
+        guard let layout = group.segmentLayout, !table.isEmpty else { return nil }
+        if quantizedGatherPlanVersion == tableVersion, let plan = quantizedGatherPlan {
+            return plan
+        }
+        guard table.allSatisfy(group.isAllocatable) else { return nil }
+        let segmentIDs = Array(Set(table.map { layout.segmentIndex(page: $0) })).sorted()
+        let deviceTable = MLXArray(table)
+        let plan: (table: MLXArray, segmentIDs: [Int]) = (
+            table: deviceTable, segmentIDs: segmentIDs
+        )
+        quantizedGatherPlan = plan
+        quantizedGatherPlanVersion = tableVersion
         return plan
     }
 
