@@ -143,8 +143,24 @@ extension EngineLoopV2 {
             // their rings. The settled assistant is attached after its real
             // observation fence; this boundary never snapshots speculative state.
             let historicalRoots = try prepareHistoricalCheckpoints(step)
-            let evaluationTargets =
+            var evaluationTargets =
                 graph.asyncEvalTargets + historicalRoots + (pagedMTPWork?.evaluationTargets ?? [])
+            // Co-submit only immutable work. Scope the handle to this verify,
+            // including on submission failure, cancellation and fallback.
+            var earlyContext: MLXArray?
+            if CBv2MTPPostVerifyOverlap.enabled,
+                let verify = graph.verify, verify.k == 2 || verify.k == 3, !verify.skippedDrafter,
+                Self.mtpPostVerifySpeculationEnabled, nativeShutdownState == nil,
+                verify.rows.count == 1, !verify.hasAcceptMask,
+                verify.shortlistIDs == nil, verify.constraintLogits == nil,
+                verify.rows[0].freeSpan == nil, let state = verify.rows[0].assistantState,
+                let projector = mtp.drafter as? any CBv2MTPEarlyProjecting,
+                let projected = projector.projectVerifyFeatures(
+                    verify.lastHidden, depth: verify.k, requestState: state)
+            {
+                earlyContext = projected
+                evaluationTargets.append(projected)
+            }
             retainNativeWork(
                 evaluationTargets,
                 owners: [step]
@@ -157,12 +173,17 @@ extension EngineLoopV2 {
                 asyncEval(evaluationTargets)
                 try fault.check()
             }
+            evaluationTargets.removeAll(keepingCapacity: false)
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
                     "v2.mtp.asyncEval.submit", seconds: CFAbsoluteTimeGetCurrent() - submitStart)
             }
             pagedMTPWork?.publish()
             try nativeWorkSubmitted()
+            if let verify = graph.verify {
+                mtpSpeculateDeviceOutcomeAfterVerify(
+                    verify, driver: mtp, earlyContext: earlyContext)
+            }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)

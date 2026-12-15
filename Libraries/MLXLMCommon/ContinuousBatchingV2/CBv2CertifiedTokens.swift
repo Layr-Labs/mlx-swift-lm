@@ -25,6 +25,17 @@ extension CBv2CertifiedTokenModel {
     public func cbv2WarmCertifiedTokens() {}
 }
 
+/// Optional, request-owned `[k]` int32 device draft tokens for the current
+/// single-request (`B == 1`) rectangular MTP verification forward.
+/// Position `r` (`0 ..< k`) verifies `draftTokens[r]`; position `k` is the bonus row.
+public enum CBv2MTPVerificationDraftTokens {
+    public struct Value: @unchecked Sendable {
+        public let array: MLXArray
+        public init(_ array: MLXArray) { self.array = array }
+    }
+    @TaskLocal public static var current: Value? = nil
+}
+
 /// One decode forward's offer, set as `current` around the forward. The default sampler makes
 /// it (`CBv2DefaultSampler.planCertifiedTokens`) only when its configured draw for these rows
 /// is `argmax(logits)` (greedy rows) or `argmax(softmax(logits / T) / noise)` (temperature-only

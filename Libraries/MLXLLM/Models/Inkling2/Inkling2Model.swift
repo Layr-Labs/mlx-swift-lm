@@ -352,6 +352,7 @@ public final class Inkling2TextModel: Module {
         let v = embedding.weight.dim(0)
         let h = configuration.hiddenSize
         guard canPrepareFirstVisit, !Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+            CBv2MTPVerificationRowLimit.current == nil,
             v > 0, h > 0, h % 32 == 0,
             configuration.loop.coreStart > 0,
             embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,

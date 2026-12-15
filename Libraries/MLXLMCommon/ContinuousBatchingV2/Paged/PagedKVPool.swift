@@ -268,6 +268,7 @@ public final class PagedKVPool {
     let groupDemandBytes: [PagedKVGroupKey: Int]
     let totalDemandBytes: Int
     private(set) var groups: [PagedKVGroupKey: PagedKVGroup] = [:]
+    private var hasDeferredFrees = false
     /// At most one page-native prefix index may observe a pool. Weak avoids a
     /// cache↔backend ownership cycle; the cache retains the backend/pool.
     weak var pageReuseObserver: (any PagedKVPageReuseObserver)?
@@ -1084,6 +1085,7 @@ public final class PagedKVPool {
         let g = group(key)
         for page in pages {
             g.deferFree(page)
+            hasDeferredFrees = true
         }
     }
 
@@ -1101,6 +1103,8 @@ public final class PagedKVPool {
     /// would break this and must not be introduced without making the
     /// queue per-row.
     func drainDeferredFrees() {
+        guard hasDeferredFrees else { return }
+        hasDeferredFrees = false
         for g in groups.values {
             g.drainDeferredFrees { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
@@ -1113,6 +1117,11 @@ public final class PagedKVPool {
     // All bulk writes go through the in-place write kernel and advance the
     // group's fence chain (see file header — slice updates on the slabs
     // are forbidden). Runtime K/V must match their observed native dtype.
+
+    /// Segmented, unquantized, symmetric groups only (`PagedSequenceKV.batchedPromotionEligible`).
+    func gatherSlots(group key: PagedKVGroupKey, slots: [Int32]) -> MLXArray {
+        PagedSegmentTransfers.gatherCombined(group: group(key), slots: slots)
+    }
 
     /// Scatter `slots.count` tokens into the group's slabs. `keys`/`values`
     /// are `[kvHeads, n, headDim]`; `slots[i]` is token `i`'s physical

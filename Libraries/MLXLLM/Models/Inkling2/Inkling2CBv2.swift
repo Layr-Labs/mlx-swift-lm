@@ -788,6 +788,10 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let mtpCommandBufferOperations = commandBufferOperations(
         Inkling2Env.raw(mtpCommandBufferOperationsKey))
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Self.prefillCommandBufferLimits
+    }
+
     static var prefillCommandBufferOperationsKey: String {
         Inkling2PrefillSwitches.prefillCommandBufferOperationsKey
     }
@@ -803,5 +807,12 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+}
+
+extension Inkling2Model: CBv2MTPDynamicTreeVerifying {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        (rows == 3 || rows == 4) && Inkling2SiblingVerify.enabled
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
     }
 }

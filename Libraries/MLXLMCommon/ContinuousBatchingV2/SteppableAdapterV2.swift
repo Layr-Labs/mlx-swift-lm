@@ -40,6 +40,10 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
             .singleTokenSpeculativeCommandBufferLimits
     }
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.prefillCommandBufferLimits
+    }
+
     public func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),
@@ -73,6 +77,11 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPDynamicTreeVerifying {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        (model as? any CBv2MTPDynamicTreeVerifying)?.supportsDynamicTreeVerify(rows: rows) ?? false
+    }
+}
 extension CBv2SteppableLanguageModelAdapter: CBv2PositionAxisProviding {
     public var cbv2PositionAxisCount: Int? {
         (model as? any CBv2PositionAxisProviding)?.cbv2PositionAxisCount
