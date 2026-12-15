@@ -416,6 +416,8 @@ extension EngineLoopV2 {
             CBv2MTPPostVerifyOverlap.enabled,
             mtp.config.fixedDraftTokens != nil,
             mtp.usesRequestStatefulDrafter,
+            mtp.drafter is any CBv2MTPBatchedBlockDrafter
+                || mtp.drafter is any CBv2MTPDeviceOutcomeSpeculating,
             round.committedObservationRows.isEmpty,
             round.seedHidden == nil,
             round.prefillCarries.isEmpty,
@@ -473,9 +475,19 @@ extension EngineLoopV2 {
                     let rejectionObserved = accepted < k && confirmed > accepted
                     let acceptanceTruncated =
                         !rejectionObserved && confirmed <= accepted && confirmed < k
-                    mtp.observeFastAdaptiveAcceptance(
-                        id: id, draftedDepth: k, acceptedDepth: observedAccepted,
-                        endedByTruncation: acceptanceTruncated)
+                    let copiedRound: Bool =
+                        if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                            let state = metadata.assistantState
+                        {
+                            stateful.roundUsesCopiedDrafts(state)
+                        } else {
+                            false
+                        }
+                    if !copiedRound {
+                        mtp.observeFastAdaptiveAcceptance(
+                            id: id, draftedDepth: k, acceptedDepth: observedAccepted,
+                            endedByTruncation: acceptanceTruncated)
+                    }
                     let committedDraftCount = min(accepted, max(0, confirmed - 1))
                     let hiddenColumn =
                         (siblingBranch2 && confirmed == siblingAt + 1)
@@ -658,6 +670,7 @@ extension EngineLoopV2 {
                     let detokRef = detokenizers[id]
                     let historyArrays = [verify.draftIDs, verify.lastHidden]
                     let stepMeasurement = step.mtpMeasurement
+                    let sampledRows = step.sampledRows
                     let wallStarted = step.wallStartedNanos
                     let readbackDone = step.readbackDoneNanos
                     let forwardShapes = step.forwardShapes
@@ -673,6 +686,14 @@ extension EngineLoopV2 {
                             audit: CBv2MTPRoundAuditRecord(
                                 requestID: id.raw, drafted: k,
                                 accepted: naturalAccepted, committed: confirmed))
+                        if !copiedRound {
+                            mtp.observeRequestAcceptance(
+                                id: id,
+                                draftedDepth: k,
+                                acceptedDepth: observedAccepted,
+                                rejectionObserved: rejectionObserved,
+                                endedByTruncation: acceptanceTruncated)
+                        }
                         streamRef?.reserveEmission()
                         enqueueDetokenization(owner: detokRef) {
                             let text =
@@ -690,6 +711,12 @@ extension EngineLoopV2 {
                             observedDrafts: observedDrafts,
                             decodeRowBucket: decodeRowBucket,
                             measurement: stepMeasurement)
+                        mtp.recordCommittedDecodeBaseline(
+                            measurement: stepMeasurement,
+                            completedAtNanos: readbackDone,
+                            sampledRows: sampledRows,
+                            finalizedPlainRowCount: 0,
+                            hasChainedSuccessor: false)
                         if let stepMeasurement {
                             let elapsed = completedAtNanos &- wallStarted
                             mtp.recordStepCost(
@@ -722,6 +749,14 @@ extension EngineLoopV2 {
                         pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
+                            if !copiedRound {
+                                mtp.observeRequestAcceptance(
+                                    id: id,
+                                    draftedDepth: k,
+                                    acceptedDepth: observedAccepted,
+                                    rejectionObserved: rejectionObserved,
+                                    endedByTruncation: acceptanceTruncated)
+                            }
                             let claimedSeedCost = mtp.claimPendingSeedCost(
                                 decodeRowBucket: decodeRowBucket,
                                 finalizedVerifyIDs: [id],
@@ -731,6 +766,12 @@ extension EngineLoopV2 {
                                 observedDrafts: observedDrafts,
                                 decodeRowBucket: decodeRowBucket,
                                 measurement: stepMeasurement)
+                            mtp.recordCommittedDecodeBaseline(
+                                measurement: stepMeasurement,
+                                completedAtNanos: readbackDone,
+                                sampledRows: sampledRows,
+                                finalizedPlainRowCount: 0,
+                                hasChainedSuccessor: false)
                             if let stepMeasurement {
                                 mtp.recordStepCost(
                                     stepMeasurement,

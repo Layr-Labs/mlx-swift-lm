@@ -591,34 +591,37 @@ public final class Inkling2DSparkModel: Module {
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
-    /// Fuse `addNorm` + `prepareAffQ4InputKernel` on `M=8` layers (`DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP`, default ON).
-    static let fuseAddNormPrepEnabled: Bool = boolEnvDefaultOn(
-        "DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_PREP")
     static let dsparkNaxMlpActive: Bool = Inkling2PagedAttention.neuralAcceleratorsAvailable
 
     /// Exact threadgroup memory (bytes) for every non-NAX Metal kernel in `Inkling2DSparkModel`
-    /// at worst-case template instantiation (`SK <= 8`, `NSG <= 8`, `D <= 4096`, `BK = 16`, `GQA = 3`, `BLOCK = 8`, `R <= 256`, `K_LIM <= 64`).
+    /// at worst-case admitted template instantiation (`SK <= 8`, `NSG <= 8`, `D <= 4096`,
+    /// `BK = 16`, `GQA <= 16` via `canUseFusedContiguousSDPA`, `BLOCK = 8`, `R <= 256`, `K_LIM <= 64`).
     /// Used by unit tests to enforce the `<= 24,576 B` (`24 KB`) M1-M4 ceiling.
     static func nonNAXKernelThreadgroupBytes() -> [String: Int] {
-        let maxD = 4096
         let maxR = 256
         let bk = 16
         let headDim = 128
-        let gqa = 3
+        let maxGqa = 16
         let block = 8
         let kLim = 64
+        // `sdpaPartKernel`: `SEPARATE_PROBABILITIES` is only enabled at `gqa == 3` (`8,032 B`),
+        // while worst-case admitted `gqa == 16` (`SEPARATE_PROBABILITIES = false`) allocates
+        // `tgKV[BK * D]` + `tgS[2 * GQA * BLOCK * BK]` + `tgAlpha/tgM/tgL[GQA * BLOCK]` + `tgP[1]`.
+        let sdpaDirectGqa16 =
+            bk * headDim * 2 + 2 * maxGqa * block * bk * 4 + 3 * maxGqa * block * 4
+        let sdpaDirectGqa3Sep =
+            bk * headDim * 2 + 2 * 3 * block * bk * 4 + 3 * block * 4 + 3 * block * bk * 2
         return [
             "argmaxKernel": 256 * (4 + 4 + 4),
             "affQ4Gemm": 8 * 8 * 64 * 4,
             "affQ4GemmPrepared": 8 * 8 * 64 * 4,
-            "addNormPrepAffQ4": 2 * maxD * 2 + 8 * 4,
+            "addNormPrepareAffQ4": 8 * 4,
             "symQ8Gemm": 8 * 8 * 64 * 4,
             "symQ6Gemm": 8 * 8 * 64 * 4,
             "symQ5Gemm": 8 * 8 * 64 * 4,
             "addNorm": 8 * 4,
             "initBlockNorm": 8 * 4,
-            "sdpaDirect": bk * headDim * 2 + 2 * gqa * block * bk * 4 + 3 * gqa * block * 4 + gqa
-                * block * bk * 2,
+            "sdpaDirect": max(sdpaDirectGqa16, sdpaDirectGqa3Sep),
             "markovStep": 2 * (maxR / 4) * 16 + 16 * 4,
             "shortlistFoldArgmax": (2304 / 8) * 16 + 32 * 16 + 128 * 8 + kLim * 4 + kLim * 4,
         ]
@@ -1320,85 +1323,6 @@ public final class Inkling2DSparkModel: Module {
             }
             sx += simd_shuffle_xor(sx, 2); sx += simd_shuffle_xor(sx, 4); sx += simd_shuffle_xor(sx, 16);
             if (fm == 0) gs2[(size_t(mTile) * NG + g) * 4u + q] = sx;
-            """,
-        header: metalHeader)
-
-    /// 0-ULP fused `addNorm` + `prepareAffQ4Input` for `M = 8` (`4` TGs × `256` threads, 1 row-pair per TG,
-    /// `9 KB` TG SRAM): writes `newResidual`, lane-aligned `xPrep`, and exact FP16 `gSums` in 1 launch.
-    private static let addNormPrepAffQ4Kernel = MLXFast.metalKernel(
-        name: "inkling2_dspark_add_norm_prep_aff_q4",
-        inputNames: ["x", "residual", "weight"],
-        outputNames: ["newResidual", "xPrep", "gSums"],
-        source: """
-            constexpr uint D8 = uint(D / 8), NG = uint(D / 64);
-            const uint q = threadgroup_position_in_grid.x;
-            const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-            const device uint4* w4 = (const device uint4*)weight;
-            threadgroup half tgH0[D], tgH1[D];
-            threadgroup float smem[8];
-            #define RUN_ROW(ROW_IDX, TGH) { \
-                const size_t base8 = size_t(ROW_IDX) * D8; \
-                const device uint4* x4 = (const device uint4*)x + base8; \
-                const device uint4* r4 = (const device uint4*)residual + base8; \
-                device uint4* nr4 = (device uint4*)newResidual + base8; \
-                float4 a0 = float4(0.0f), a1 = float4(0.0f), b0 = float4(0.0f), b1 = float4(0.0f); \
-                float ss = 0.0f; \
-                if (tid < D8) { \
-                    float4 x0, x1, r0, r1; \
-                    dspark_u4_bf16(x4[tid], x0, x1); dspark_u4_bf16(r4[tid], r0, r1); \
-                    a0 = r0 + x0; a1 = r1 + x1; \
-                    nr4[tid] = dspark_pack8(a0, a1); \
-                    ss += dot(a0, a0) + dot(a1, a1); \
-                } \
-                if (tid + 256u < D8) { \
-                    const uint i1 = tid + 256u; \
-                    float4 x0, x1, r0, r1; \
-                    dspark_u4_bf16(x4[i1], x0, x1); dspark_u4_bf16(r4[i1], r0, r1); \
-                    b0 = r0 + x0; b1 = r1 + x1; \
-                    nr4[i1] = dspark_pack8(b0, b1); \
-                    ss += dot(b0, b0) + dot(b1, b1); \
-                } \
-                const float inv = dspark_inv_rms(ss, sg, lane, D, as_type<float>(uint(EPS_BITS)), smem); \
-                if (tid < D8) { \
-                    float4 w0, w1; dspark_u4_bf16(w4[tid], w0, w1); \
-                    const uint4 p = dspark_pack8(a0 * inv * w0, a1 * inv * w1); \
-                    *((threadgroup half4*)(TGH + tid * 8u)) = half4(as_type<bfloat4>(p.xy)); \
-                    *((threadgroup half4*)(TGH + tid * 8u + 4u)) = half4(as_type<bfloat4>(p.zw)); \
-                } \
-                if (tid + 256u < D8) { \
-                    const uint i1 = tid + 256u; \
-                    float4 w0, w1; dspark_u4_bf16(w4[i1], w0, w1); \
-                    const uint4 p = dspark_pack8(b0 * inv * w0, b1 * inv * w1); \
-                    *((threadgroup half4*)(TGH + i1 * 8u)) = half4(as_type<bfloat4>(p.xy)); \
-                    *((threadgroup half4*)(TGH + i1 * 8u + 4u)) = half4(as_type<bfloat4>(p.zw)); \
-                } \
-            }
-            RUN_ROW(2u * q, tgH0)
-            RUN_ROW(2u * q + 1u, tgH1)
-            #undef RUN_ROW
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            device half4* xp4 = (device half4*)xPrep;
-            device half2* gs2 = (device half2*)gSums;
-            for (uint idx = tid; idx < NG * 8u; idx += 256u) {
-                const uint g = idx >> 3, fm = idx & 7u;
-                const uint laneOut = ((fm & 4u) << 2) | ((q & 2u) << 2) | ((fm & 3u) << 1) | (q & 1u);
-                const uint odd = fm & 1u;
-                half2 sx = half2(0.0h);
-                #pragma unroll
-                for (uint half_ = 0u; half_ < 2u; half_++) {
-                    const uint kb = (g * 2u + half_) * 32u + (fm >> 1) * 8u + odd;
-                    const half2 b0 = half2(tgH0[kb + 0u], tgH1[kb + 0u]);
-                    const half2 b1 = half2(tgH0[kb + 2u], tgH1[kb + 2u]);
-                    const half2 b2 = half2(tgH0[kb + 4u], tgH1[kb + 4u]);
-                    const half2 b3 = half2(tgH0[kb + 6u], tgH1[kb + 6u]);
-                    sx += (b0 + b1) + (b2 + b3);
-                    const size_t base = (size_t(g) * 2u + half_) * 64u + size_t(laneOut) * 2u;
-                    xp4[base + 0u] = half4(b0.x, b0.y, b1.x, b1.y);
-                    xp4[base + 1u] = half4(b2.x, b2.y, b3.x, b3.y);
-                }
-                sx += simd_shuffle_xor(sx, 1); sx += simd_shuffle_xor(sx, 2); sx += simd_shuffle_xor(sx, 4);
-                if (fm == 0u) gs2[size_t(g) * 4u + q] = sx;
-            }
             """,
         header: metalHeader)
 
@@ -6781,7 +6705,8 @@ public final class Inkling2DSparkModel: Module {
                 head.foldWeight.dim(1) == 256
             {
                 let useFast1TPR =
-                    shortlist != nil && head.shortlistFoldCount == vocabCount
+                    Inkling2CertifiedHead.dsparkVQActive
+                    && shortlist != nil && head.shortlistFoldCount == vocabCount
                     && head.shortlistFoldW != nil && head.shortlistFoldScales != nil
                     && (head.shortlistFoldBits == 2 || head.shortlistFoldBits == 4)
                 let groupsTopK =
@@ -6952,7 +6877,8 @@ public final class Inkling2DSparkModel: Module {
         let topK = Self.topKRefine
         let activeGate = (gateStep > 0 && step > 0) ? gateStep : 0
         let useFast1TPR =
-            shortlist != nil && head.shortlistFoldCount == vocabCount
+            Inkling2CertifiedHead.dsparkVQActive
+            && shortlist != nil && head.shortlistFoldCount == vocabCount
             && head.shortlistFoldW != nil && head.shortlistFoldScales != nil
             && (head.shortlistFoldBits == 2 || head.shortlistFoldBits == 4)
         let groupsUsed = useFast1TPR ? 256 : groups

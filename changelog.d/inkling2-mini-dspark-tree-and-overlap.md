@@ -1,7 +1,7 @@
 ### Inkling 2 Mini: DSpark tree drafting, sibling verification, shortlist/VQ kernels, PromptSAM, and post-verify async overlap
 
 - Ports PR 4 from the frozen challenge winner (`ff3ebdaa`, stacked on `#599` @
-  `256268ea`, keeping PR 5 prewarm / parity bench cleanly separate and touching
+  `1078f042`, keeping PR 5 prewarm / parity bench cleanly separate and touching
   zero `Package.*`, `mlx-swift`, or sibling-model files):
   - **DSpark shortlist, Q3/2.25-bpw VQ base logits, and 1TPR SWAR folded head
     (`Inkling2DSparkShortlist.swift`, `Inkling2BytesCertified.swift`,
@@ -62,8 +62,9 @@
       the target's verify command buffer (`DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`
       disables).
     - Adds `CBv2DecodeCommandBuffers.prefillCommandBufferLimits` (`nil` by
-      default for all sibling models; Inkling 2 opts in to `(16, 4)` with
-      `DARKBLOOM_INKLING2_PREFILL_CB_LIMITS=0` rollback).
+      default for all sibling models; Inkling 2 opts in to
+      `(operations: 400, megabytes: 1 << 20)` with
+      `DARKBLOOM_INKLING2_PREFILL_CB_OPS=0` rollback restoring MLX defaults).
 - **Resident GPU memory note (production Inkling 2 Mini geometry: `V = 200,058`,
   `M = 60,274`, `K = 2,304`, `R = 256`):**
   - `Inkling2DSparkShortlist` (`rows`, `tokens`, `foldBias`, Q4 `foldWeight` /

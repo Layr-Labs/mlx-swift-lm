@@ -463,9 +463,8 @@ final class Inkling2EngineStepState: Inkling2StepState {
                 asyncEval(roots)
             }
         }
-        if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
-            GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+        if isLongPrefill, let limits = Inkling2Model.prefillCommandBufferLimits {
+            GPU.withCommandBufferLimits(limits, submit)
         } else {
             submit()
         }
@@ -594,8 +593,7 @@ extension Inkling2Model {
             if let limits = Self.prefillCommandBufferLimits {
                 return GPU.withCommandBufferLimits(limits, flushRemaining)
             }
-            return GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), flushRemaining)
+            return flushRemaining()
         }
         return runModel()
     }

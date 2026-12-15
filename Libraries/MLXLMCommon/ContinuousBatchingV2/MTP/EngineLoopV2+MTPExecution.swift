@@ -568,7 +568,7 @@ extension EngineLoopV2 {
             }
             let certified: CBv2CertifiedTokenRequest? =
                 row.samples && !visionChunk && rec.prefillSlice == nil
-                ? mtpPrefillCertifiedTokenRequest(
+                ? prefillCertifiedTokenRequest(
                     for: rec,
                     otherLogitReaders: prefillCarryMargins
                         && !mtp.requiresTargetOnlyMedia(rec.request))
@@ -1115,24 +1115,6 @@ extension EngineLoopV2 {
         }
     }
 
-    private func mtpPrefillCertifiedTokenRequest(
-        for rec: CBv2ScheduledRequest, otherLogitReaders: Bool
-    ) -> CBv2CertifiedTokenRequest? {
-        guard CBv2CertifiedTokenRequest.enabled, !otherLogitReaders,
-            logitDiagnostic == nil, prefillFrontierCapture() == nil,
-            rec.request.tokenConstraint == nil, rec.request.sampling.topLogprobs == 0,
-            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-            !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
-            rec.request.sampling.logitBias.isEmpty,
-            sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler,
-            let certifying = model as? any CBv2CertifiedTokenModel,
-            certifying.cbv2SupportsCertifiedTokens
-        else { return nil }
-        return CBv2CertifiedTokenRequest(
-            vocabularySize: certifying.cbv2CertifiedVocabularySize,
-            greedy: [true], temperature: nil, noise: nil)
-    }
-
     private func mtpBuildVerifyGraph(
         _ verifyRows: [CBv2MTPRowWork],
         driver mtp: CBv2MTPRoundDriver,
@@ -1262,9 +1244,10 @@ extension EngineLoopV2 {
         var skippedDrafter = false
         var externalBypassRefused = false
         var lookupProposal: [Int]?
-        if batch == 1, mtp.drafter is any CBv2MTPBatchedBlockDrafter,
+        if batch == 1, mtp.drafter is any CBv2MTPExternalDraftBypassing,
             CBv2PromptSAM.enabled,
             mtp.config.acceptance == .exact,
+            verifyRows[0].rec.request.tokenConstraint == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             let carry = verifyRows[0].carry
         {
@@ -1504,6 +1487,11 @@ extension EngineLoopV2 {
             mtp.config.acceptance == .exact,
             mtp.config.verificationMode == .rectangularExact,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
+            verifyRows[0].rec.request.tokenConstraint == nil,
+            rowMetadata[0].freeSpan == nil,
+            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling),
+            verifyRows[0].rec.request.sampling.logitBias.isEmpty,
             let state = rowMetadata[0].assistantState,
             let provider = mtp.drafter as? any CBv2MTPVerificationRowLimitProvider
         {
@@ -1525,7 +1513,11 @@ extension EngineLoopV2 {
                 == true,
             logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
             verifyRows[0].rec.request.tokenConstraint == nil,
+            rowMetadata[0].freeSpan == nil,
+            verifyRows[0].rec.request.positionState == nil,
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling),
+            verifyRows[0].rec.request.sampling.logitBias.isEmpty,
             let state = rowMetadata[0].assistantState,
             let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider
         {

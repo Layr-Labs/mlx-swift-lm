@@ -153,7 +153,30 @@ extension UnitTests {
                 #expect(!CBv2MTPPostVerifyOverlap.enabled)
             }
 
-            // 7. DARKBLOOM_INKLING2_MTP_CB_OPS (unset -> useDefault, <=0 -> mlxDefaults, >0 -> operations)
+            // 7. DARKBLOOM_INKLING2_PREFILL_CB_OPS (unset/invalid -> 400, <=0 -> nil MLX defaults, >0 -> N)
+            #expect(
+                Inkling2TextModel.prefillCommandBufferOperationsKey
+                    == "DARKBLOOM_INKLING2_PREFILL_CB_OPS")
+            #expect(
+                Inkling2Model.prefillCommandBufferOperationsKey
+                    == "DARKBLOOM_INKLING2_PREFILL_CB_OPS")
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations(nil) == 400)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations("") == 400)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations("abc") == 400)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations("0") == nil)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations(" 0 ") == nil)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations("-1") == nil)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations("256") == 256)
+            #expect(Inkling2TextModel.parsePrefillCommandBufferOperations(" 800 ") == 800)
+            #expect(Inkling2TextModel.prefillCommandBufferLimits(for: "0") == nil)
+            let defaultPrefillLimits = Inkling2TextModel.prefillCommandBufferLimits(for: nil)
+            #expect(defaultPrefillLimits?.operations == 400)
+            #expect(defaultPrefillLimits?.megabytes == (1 << 20))
+            let customPrefillLimits = Inkling2TextModel.prefillCommandBufferLimits(for: " 512 ")
+            #expect(customPrefillLimits?.operations == 512)
+            #expect(customPrefillLimits?.megabytes == (1 << 20))
+
+            // 8. DARKBLOOM_INKLING2_MTP_CB_OPS (unset -> useDefault, <=0 -> mlxDefaults, >0 -> operations)
             #expect(EngineLoopV2.parseSpeculativeCommandBufferOps(nil) == .useDefault)
             #expect(EngineLoopV2.parseSpeculativeCommandBufferOps("abc") == .useDefault)
             #expect(EngineLoopV2.parseSpeculativeCommandBufferOps("0") == .mlxDefaults)
@@ -280,13 +303,17 @@ extension UnitTests {
 
             let dsparkKernels = Inkling2DSparkModel.nonNAXKernelThreadgroupBytes()
             #expect(!dsparkKernels.isEmpty)
+            #expect(dsparkKernels["addNormPrepAffQ4"] == nil)
             for required in [
-                "initBlockNorm", "addNorm", "sdpaDirect", "markovStep", "shortlistFoldArgmax",
+                "addNormPrepareAffQ4", "initBlockNorm", "addNorm", "sdpaDirect", "markovStep",
+                "shortlistFoldArgmax",
             ] {
                 #expect(
                     dsparkKernels[required] != nil,
                     "Missing PR 4 DSpark kernel TG audit entry: \(required)")
             }
+            // Worst-case admitted `gqa = 16` in `canUseFusedContiguousSDPA` is 22,016 B <= 24,576 B.
+            #expect((dsparkKernels["sdpaDirect"] ?? 0) >= 22_016)
             for (name, bytes) in dsparkKernels {
                 #expect(
                     bytes <= limit,
