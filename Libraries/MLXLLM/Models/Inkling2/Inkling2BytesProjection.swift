@@ -2881,7 +2881,8 @@ public enum Inkling2BytesProjection {
     }
 
     private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
-        lock.withLock {
+        guard active else { return nil }
+        return lock.withLock {
             guard let id = weightIdentity(w) else { return nil }
             if let entry = codes[id] { return entry.1 }
             let snapshot = w.sharingArray()

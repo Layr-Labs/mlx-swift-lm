@@ -5,6 +5,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 import Testing
+import os
 
 @testable import MLXLLM
 
@@ -57,6 +58,35 @@ extension KernelTests {
             func rollback(_ n: Int) {
                 absoluteOffset = max(0, absoluteOffset - n)
             }
+        }
+
+        /// Minimal `CBv2AttendingLayerCache` stub for testing `StepContext.expertSlotScope`
+        /// single-row (`b == 1`) scoping vs multi-row (`b > 1`) suppression.
+        final class StubAttendingLayerCache: CBv2AttendingLayerCache {
+            let layerIndex: Int
+            let kind: CBv2LayerKind
+            private(set) var rows: [CBv2SequenceKV]
+            var positionOffsets: MLXArray {
+                MLXArray(rows.map { Int32($0.absoluteOffset) })
+            }
+
+            init(layerIndex: Int, kind: CBv2LayerKind, rows: [CBv2SequenceKV]) {
+                self.layerIndex = layerIndex
+                self.kind = kind
+                self.rows = rows
+            }
+
+            func setRows(_ rows: [CBv2SequenceKV]) { self.rows = rows }
+
+            func updateAndAttend(
+                queries: MLXArray, keys: MLXArray, values: MLXArray,
+                scale: Float, sinks: MLXArray?
+            ) -> MLXArray { queries }
+
+            func attendBorrowing(
+                source: CBv2AttendingLayerCache,
+                queries: MLXArray, scale: Float, sinks: MLXArray?
+            ) -> MLXArray { queries }
         }
 
         /// Builds a compact `Inkling2Model` with production hidden/head geometry
@@ -399,9 +429,44 @@ extension KernelTests {
             #expect(uncodableMx == nil, "MXFP8 scales spanning > 8 codes must fall back to raw")
         }
 
-        // MARK: - 4. 8-SG Paged Attention Parity, Kill Switch & w21RingBias Boundary/Fallback
+        // MARK: - 1b. lmHead prefillGemv 0-ULP Parity at Production Width (N >= 32768)
 
-        @Test func paged8AttentionParityKillSwitchAndW21RingBiasFallback() {
+        @Test func lmHeadPrefillGemvMatchesMatmulAtProductionWidth() throws {
+            let n = 32_768
+            let k = 2304
+            let w = (MLXRandom.normal([n, k], key: MLXRandom.key(191)) * 0.05).asType(.bfloat16)
+            let x = (MLXRandom.normal([1, 1, k], key: MLXRandom.key(192)) * 0.1).asType(.bfloat16)
+            eval(w, x)
+            defer { Inkling2BytesProjection.invalidate(weights: [w]) }
+
+            let ref = matmul(x, w.transposed())
+            let coded = try #require(
+                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    Inkling2BytesProjection.prefillGemv(x, w)
+                }, "prefillGemv must run at production lmHead threshold N=\(n), K=\(k)")
+            eval(ref, coded)
+
+            #expect(coded.shape == [1, 1, n])
+            #expect(Self.isAllFinite(coded))
+            #expect(
+                Self.bitsEqual(coded, ref),
+                "lmHead prefillGemv must be 0-ULP bit-identical to MLX.matmul at N=\(n), K=\(k)")
+
+            let bypassed = Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                Inkling2BytesProjection.prefillGemv(x, w)
+            }
+            #expect(bypassed == nil, "DARKBLOOM_INKLING2_LOSSLESS_CODEC=0 must bypass prefillGemv")
+
+            let before = Inkling2BytesProjection.cachedEntryCounts(for: [w])
+            #expect(before.codes == 1)
+            Inkling2BytesProjection.invalidate(weights: [w])
+            let after = Inkling2BytesProjection.cachedEntryCounts(for: [w])
+            #expect(after.codes == 0 && after.banks == 0)
+        }
+
+        // MARK: - 4. 8-SG Paged Attention Parity, Kill Switch & Sliding-Window Fallback
+
+        @Test func paged8AttentionParityAndSequentialSlidingWindowFallback() {
             let proj = Inkling2PagedAttentionTests.makeProj(seed: 501, dtype: .bfloat16)
             eval(proj)
 
@@ -436,18 +501,19 @@ extension KernelTests {
                         ).output
                     }
                     eval(classic, paged8)
-                    let diff = Self.maxAbsDiff(paged8, classic)
                     #expect(Self.isAllFinite(paged8))
                     #expect(
-                        diff <= 1e-2,
-                        "8-SG paged attention \(kernel) B=\(b) diverged from classic baseline: maxDiff=\(diff)"
+                        Self.bitsEqual(paged8, classic),
+                        "8-SG paged attention \(kernel) B=\(b) must be bit-identical to classic baseline (maxDiff=\(Self.maxAbsDiff(paged8, classic)))"
                     )
                 }
             }
 
-            // Part B: Sliding window extent=1024 at l = 64, 1024, 2048, and 4096.
-            // Explicitly verifies w21RingBias predicate (`true` at 64/1024, `false` fallback at 2048/4096)
-            // and runs real GPU paged attention at all four lengths comparing paged8 vs classic baseline.
+            // Part B (M1–M4 / non-NAX `.sequential` sliding-window fallback coverage):
+            // Verifies the `usesW21RingBias` boundary predicate (`true` at 64/1024, `false` fallback
+            // at 2048/4096) AND runs the `.sequential` sliding-window kernel on GPU at all four
+            // lengths comparing `PAGED8=1` vs `PAGED8=0`. Actual NAX `.prefill` (`ringBias`)
+            // execution is covered separately by `w21RingBiasPrefillParityOnM5`.
             let longSeq = Inkling2PagedAttentionTests.makeSequence(
                 total: 4096, seed: 590, dtype: .bfloat16)
             for l in [64, 1024, 2048, 4096] {
@@ -483,11 +549,50 @@ extension KernelTests {
                     }
                 }
                 eval(classic, fast)
-                let diff = Self.maxAbsDiff(fast, classic)
                 #expect(Self.isAllFinite(fast))
                 #expect(
+                    Self.bitsEqual(fast, classic),
+                    "Sliding-window .sequential paged8 l=\(l) (window=1024) must be bit-identical to classic (maxDiff=\(Self.maxAbsDiff(fast, classic)))"
+                )
+            }
+        }
+
+        @Test(
+            .enabled(
+                if: Inkling2PagedAttention.neuralAcceleratorsAvailable,
+                "Requires Apple M5 neural accelerators (NAX) to execute the .prefill ringBias kernel"
+            ))
+        func w21RingBiasPrefillParityOnM5() {
+            let proj = Inkling2PagedAttentionTests.makeProj(seed: 651, dtype: .bfloat16)
+            eval(proj)
+            let longSeq = Inkling2PagedAttentionTests.makeSequence(
+                total: 4096, seed: 652, dtype: .bfloat16)
+            for l in [64, 1024, 2048, 4096] {
+                let (pool, tables, lengths) = Inkling2PagedAttentionTests.layout(
+                    [longSeq], history: [l], ringPages: nil, dtype: .bfloat16,
+                    seed: UInt64(660 + l))
+                let call = Inkling2PagedAttentionTests.call(
+                    [longSeq], start: [0], l: l, tableLengths: lengths, dtype: .bfloat16)
+
+                let baseline = Inkling2PagedAttention.$w21RingBiasOverride.withValue(false) {
+                    Inkling2PagedAttentionTests.run(
+                        call, pool: pool, tables: tables, proj: proj, window: 1024,
+                        kernel: .prefill
+                    ).output
+                }
+                let ringBias = Inkling2PagedAttention.$w21RingBiasOverride.withValue(true) {
+                    Inkling2PagedAttentionTests.run(
+                        call, pool: pool, tables: tables, proj: proj, window: 1024,
+                        kernel: .prefill
+                    ).output
+                }
+                eval(baseline, ringBias)
+                #expect(Self.isAllFinite(ringBias))
+                let diff = Self.maxAbsDiff(ringBias, baseline)
+                #expect(
                     diff <= 2e-2,
-                    "Sliding-window paged attention l=\(l) (window=1024) maxDiff=\(diff)")
+                    "M5 .prefill w21RingBias l=\(l) (window=1024) diverged from .prefill baseline: maxDiff=\(diff)"
+                )
             }
         }
 
@@ -514,25 +619,40 @@ extension KernelTests {
                 eval(emb)
 
                 let pos = MLXArray((0 ..< l).map { Int32($0) }, [1, l])
-                func run(_ fused: Bool, _ codec: Bool) -> (MLXArray, [Int: MLXArray]) {
+                func run(_ fused: Bool, _ codec: Bool) -> (MLXArray, [Int: MLXArray], Int) {
                     var visits: [Int: MLXArray] = [:]
+                    let fusedHits = OSAllocatedUnfairLock(initialState: 0)
                     let h = Inkling2RowExact.$active.withValue(true) {
                         Inkling2Kernels.$fusedLayerOverride.withValue(fused) {
                             Inkling2DecodeSwitches.$losslessCodecOverride.withValue(codec) {
-                                model.model(
-                                    embeddings: emb,
-                                    state: Inkling2FullSequenceState(length: l, positions: pos),
-                                    visitOutput: { visits[$0] = $1 }
-                                ).hidden
+                                Inkling2Kernels.$decoderLayerInvocationHook.withValue({
+                                    fusedHits.withLock { $0 += 1 }
+                                }) {
+                                    model.model(
+                                        embeddings: emb,
+                                        state: Inkling2FullSequenceState(length: l, positions: pos),
+                                        visitOutput: { visits[$0] = $1 }
+                                    ).hidden
+                                }
                             }
                         }
                     }
                     eval(h)
-                    return (h, visits)
+                    return (h, visits, fusedHits.withLock { $0 })
                 }
-                let (refOut, refVisits) = run(false, false)
-                let (fusedNoCodec, _) = run(true, false)
-                let (fusedOut, fusedVisits) = run(true, true)
+                let (refOut, refVisits, refHits) = run(false, false)
+                let (fusedNoCodec, _, fusedNoCodecHits) = run(true, false)
+                let (fusedOut, fusedVisits, fusedCodecHits) = run(true, true)
+
+                #expect(refHits == 0, "Module-graph reference must not invoke fused decoderLayer")
+                #expect(
+                    fusedNoCodecHits == 6,
+                    "Fused raw path must execute Inkling2Kernels.decoderLayer on all 6 visits at B=\(b) L=\(l) (got \(fusedNoCodecHits))"
+                )
+                #expect(
+                    fusedCodecHits == 6,
+                    "Fused codec path must execute Inkling2Kernels.decoderLayer on all 6 visits at B=\(b) L=\(l) (got \(fusedCodecHits))"
+                )
 
                 #expect(Self.isAllFinite(fusedOut))
                 // Lossless codec path inside the fused layer must be 0-ULP bit-identical to fused raw.
@@ -723,6 +843,157 @@ extension KernelTests {
             #expect(afterTiles == 0)
             #expect(afterMXPlane == 0)
             #expect(afterHalf == 0)
+        }
+
+        // MARK: - 7. Automatic `deinit` Cache Eviction & `expertSlotScope` Batch Guard (`b > 1` -> `nil`)
+
+        @Test func modelDeinitEvictsCodecCachesAndBatchGt1DisablesExpertSlotScope() throws {
+            var projWeights: [MLXArray] = []
+            var scaleArrays: [MLXArray] = []
+            var nvWeights: [MLXArray] = []
+            var mxWeights: [MLXArray] = []
+            var routerWeights: [MLXArray] = []
+
+            // Scope the model lifetime without calling `invalidateDecodeProjections()` manually:
+            // dropping `model` must trigger `Inkling2Model.deinit` and `Inkling2TextModel.deinit`
+            // to evict every codec cache entry.
+            do {
+                let model = try Self.makeProductionGeometryModel(
+                    hiddenLayers: 2, coreStart: 1, coreEnd: 2, passes: 2, experts: 16, topK: 8,
+                    seed: 901)
+
+                // Verify `StepContext.expertSlotScope` returns non-nil for `b == 1` and `nil` for `b == 2`.
+                let cfg = model.model.configuration
+                let layerKinds = model.cbv2LayerKinds
+                let core = Inkling2KernelAttentionCore()
+                let seqA = StubSequenceKV(offset: 12)
+                let seqB = StubSequenceKV(offset: 14)
+
+                let reqStateSingle = try CBv2RecurrentRequestState(
+                    spec: model.cbv2RecurrentStateSpec)
+                let reqStateBatch0 = try CBv2RecurrentRequestState(
+                    spec: model.cbv2RecurrentStateSpec)
+                let reqStateBatch1 = try CBv2RecurrentRequestState(
+                    spec: model.cbv2RecurrentStateSpec)
+
+                let singleCaches: [any CBv2AttendingLayerCache] = layerKinds.enumerated().map {
+                    StubAttendingLayerCache(layerIndex: $0.offset, kind: $0.element, rows: [seqA])
+                }
+                let singleState = Inkling2EngineStepState(
+                    configuration: cfg, caches: singleCaches, kvCaches: [], pagedCaches: nil,
+                    recurrentState: [try reqStateSingle.bind()], length: 1,
+                    positionIds: nil, core: core, dtype: .bfloat16)
+                let singleStep = try #require(
+                    Inkling2Kernels.StepContext(
+                        inputs: MLXArray.zeros([1, 1, 2304], dtype: .bfloat16), state: singleState))
+                let scopeB1 = singleStep.expertSlotScope(slot: 0)
+                #expect(scopeB1 != nil, "b == 1 CBv2 decode step must produce an expertSlotScope")
+                #expect(scopeB1?.sequenceID == ObjectIdentifier(seqA))
+                #expect(scopeB1?.offset == 12)
+
+                let batchCaches: [any CBv2AttendingLayerCache] = layerKinds.enumerated().map {
+                    StubAttendingLayerCache(
+                        layerIndex: $0.offset, kind: $0.element, rows: [seqA, seqB])
+                }
+                let batchState = Inkling2EngineStepState(
+                    configuration: cfg, caches: batchCaches, kvCaches: [], pagedCaches: nil,
+                    recurrentState: [
+                        try reqStateBatch0.bind(),
+                        try reqStateBatch1.bind(),
+                    ], length: 1, positionIds: nil, core: core, dtype: .bfloat16)
+                let batchStep = try #require(
+                    Inkling2Kernels.StepContext(
+                        inputs: MLXArray.zeros([2, 1, 2304], dtype: .bfloat16), state: batchState))
+                #expect(
+                    batchStep.expertSlotScope(slot: 0) == nil,
+                    "Multi-row batch (b > 1) must disable per-slot expertSlotScope")
+
+                // Populate every codec cache on the scoped model.
+                let l0 = model.model.layers[0]
+                l0.mlp.experts.install(format: .nvfp4)
+                let nvUpW = Inkling2ExpertKernelTests.randomWords([16, 2304, 2304 / 8], seed: 910)
+                let nvUpS = Inkling2ExpertKernelTests.uniformInts(
+                    [16, 2304, 2304 / 16], 40, 52, seed: 911
+                ).asType(.uint8)
+                let nvUpG = MLXRandom.uniform(low: 0.5, high: 2.0, [16], key: MLXRandom.key(912))
+                let nvDnW = Inkling2ExpertKernelTests.randomWords([16, 2304, 1152 / 8], seed: 913)
+                let nvDnS = Inkling2ExpertKernelTests.uniformInts(
+                    [16, 2304, 1152 / 16], 40, 52, seed: 914
+                ).asType(.uint8)
+                let nvDnG = MLXRandom.uniform(low: 0.5, high: 2.0, [16], key: MLXRandom.key(915))
+                try l0.mlp.experts.gateUp.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("weight", nvUpW), ("scales", nvUpS), ("global_scale", nvUpG),
+                    ]), verify: [.all])
+                try l0.mlp.experts.down.update(
+                    parameters: ModuleParameters.unflattened([
+                        ("weight", nvDnW), ("scales", nvDnS), ("global_scale", nvDnG),
+                    ]), verify: [.all])
+
+                let l1 = model.model.layers[1]
+                l1.mlp.experts.install(format: .mxfp8)
+                let mxUpW =
+                    (Inkling2ExpertKernelTests.randomWords([16, 2304, 2304 / 4], seed: 920)
+                        & MLXArray(UInt32(0xDFDF_DFDF)))
+                    | MLXArray(UInt32(0x4040_4040))
+                let mxUpS = Inkling2ExpertKernelTests.uniformInts(
+                    [16, 2304, 2304 / 32], 120, 127, seed: 921
+                ).asType(.uint8)
+                let mxDnW =
+                    (Inkling2ExpertKernelTests.randomWords([16, 2304, 1152 / 4], seed: 922)
+                        & MLXArray(UInt32(0xDFDF_DFDF)))
+                    | MLXArray(UInt32(0x4040_4040))
+                let mxDnS = Inkling2ExpertKernelTests.uniformInts(
+                    [16, 2304, 1152 / 32], 120, 127, seed: 923
+                ).asType(.uint8)
+                try l1.mlp.experts.gateUp.update(
+                    parameters: ModuleParameters.unflattened([("weight", mxUpW), ("scales", mxUpS)]
+                    ),
+                    verify: [.all])
+                try l1.mlp.experts.down.update(
+                    parameters: ModuleParameters.unflattened([("weight", mxDnW), ("scales", mxDnS)]
+                    ),
+                    verify: [.all])
+
+                let fp32RouterW = l0.mlp.router.weight.asType(.float32)
+                try l0.mlp.router.update(
+                    parameters: ModuleParameters.unflattened([("weight", fp32RouterW)]),
+                    verify: [.noUnusedKeys])
+                eval(
+                    nvUpW, nvUpS, nvUpG, nvDnW, nvDnS, nvDnG, mxUpW, mxUpS, mxDnW, mxDnS,
+                    fp32RouterW)
+
+                try model.prepare()
+                let xLm = (MLXRandom.normal([1, 2304], key: MLXRandom.key(929)) * 0.1)
+                    .asType(.bfloat16)
+                eval(xLm)
+                _ = Inkling2BytesProjection.segmentedProduct(
+                    [xLm], [Inkling2Kernels.Segment(input: 0, weight: model.lmHead.weight)],
+                    outType: .bfloat16)
+                _ = Inkling2Kernels.halfCopiesForRouter(l0.mlp.router.weight)
+
+                projWeights = Inkling2BytesProjection.modelWeights(
+                    model.model, lmHead: model.lmHead.weight)
+                scaleArrays = [nvUpS, nvDnS, mxUpS, mxDnS]
+                nvWeights = [nvUpW, nvDnW]
+                mxWeights = [mxUpW, mxDnW]
+                routerWeights = [l0.mlp.router.weight]
+
+                let beforeBytes = Inkling2BytesProjection.cachedEntryCounts(for: projWeights)
+                #expect(beforeBytes.codes > 0 || beforeBytes.banks > 0)
+                #expect(Inkling2NVFP4Scales5.cachedEntryCount(for: scaleArrays) == 4)
+                #expect(Inkling2ExpertWeightTiles.cachedEntryCount(for: nvWeights) == 2)
+                #expect(Inkling2MXPlane.cachedEntryCount(for: mxWeights) == 2)
+                #expect(Inkling2Kernels.cachedHalfCopyCount(for: routerWeights) == 1)
+            }
+
+            // Without any manual `invalidateDecodeProjections()`, `deinit` must evict all caches.
+            let afterBytes = Inkling2BytesProjection.cachedEntryCounts(for: projWeights)
+            #expect(afterBytes.codes == 0 && afterBytes.banks == 0)
+            #expect(Inkling2NVFP4Scales5.cachedEntryCount(for: scaleArrays) == 0)
+            #expect(Inkling2ExpertWeightTiles.cachedEntryCount(for: nvWeights) == 0)
+            #expect(Inkling2MXPlane.cachedEntryCount(for: mxWeights) == 0)
+            #expect(Inkling2Kernels.cachedHalfCopyCount(for: routerWeights) == 0)
         }
     }
 }

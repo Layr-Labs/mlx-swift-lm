@@ -661,7 +661,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF", default: 1)
     nonisolated(unsafe) static var expertMxSc3DownPrefetch = expertGroupKnob(
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF", default: 0)
-    /// `rows == 1` serial NVFP4-sc4/sc5 + MXFP8-sc3/Pair6 decode (default on).
+    /// `rows == 1` serial NVFP4-sc4/sc5 + MXFP8-sc3 decode (default on).
     static let expertGemv2Sc5Enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5"]?.lowercased()
         return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
@@ -670,17 +670,6 @@ extension Inkling2Kernels {
         let v =
             Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV2_SC5_TG"] ?? "") ?? 64
         return [32, 64, 128].contains(v) ? v : 64
-    }()
-    /// 0-ULP `MX8-Pair6-CF1B` max active-expert bucket (`0` default off — `UE8M0-3b PF1=1` wins live M5 Max; `1` B<=1, `2` B<=2 opt-in).
-    static let expertMxPair6MaxB: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6"] ?? "") ?? 0
-        return max(0, min(2, v))
-    }()
-    /// Enable `MX8-Pair6-CF1B` on Down (`K = 1152`) as well as GateUp (`K = 2304`, default off).
-    static let expertMxPair6Down: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MX8_PAIR6_DOWN"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
     }()
     /// Low-GPR `fusedDownPostSc5` prefetch override (`DARKBLOOM_INKLING2_FUSED_DOWN_SC5_PF=0|1|2`;
     /// unset defaults to `1` for `DT=16` `Halb-Kachel` [`93-94` GPR, `0 B` spill] and `0` for `DT=32` `TG=768`).
@@ -706,11 +695,9 @@ extension Inkling2Kernels {
     /// - `0`: baseline byte-at-a-time E2M1 pair decode (`b * 0x00200200u`).
     /// - `1`: 12-op shared-bias 8-weight unpack (`h8`) across `np = 1..4`.
     static let expertDecUnpack: Int =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_UNPACK"] == "0" ? 0 : 1
-    private static let expertUpPlane3 =
-        expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_PLANE_LOCAL", default: 1) != 0
+        Inkling2DecodeSwitches.envFlag("DARKBLOOM_INKLING2_DEC_UNPACK") ? 1 : 0
     /// `0-ULP` plane-streamed activation loads (`DARKBLOOM_INKLING2_MOE_PLANE_STREAM=0|1`, default `1`):
-    /// extends `UP_PLANE3` (`np == 3` on `gateUp`) to `np == 1, 2, 3` across all `MAXP >= 2` NVFP4 SC5
+    /// uses plane-streamed activation loads across `np == 1, 2, 3` on `MAXP >= 2` NVFP4 SC5
     /// grouped experts (`gateUpSc5`, `fusedDownPostSc5`, `plannedDownGroupBlocksSc5`), keeping `MAXP == 1`
     /// (`gemv2Sc5`) and all FP32 FMA order bit-identical.
     private static let expertPlaneStream =
@@ -773,6 +760,7 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_DN_TG": 32 ... 128,
         "DARKBLOOM_INKLING2_MXFP8_SC3_UP_PF": 0 ... 1,
         "DARKBLOOM_INKLING2_MXFP8_SC3_DN_PF": 0 ... 1,
+        "DARKBLOOM_INKLING2_MOE_PLANE_STREAM": 0 ... 1,
         "DARKBLOOM_INKLING2_MOE_R2_OPT": 0 ... 7,
         "DARKBLOOM_INKLING2_MOE_R3_OPT": 0 ... 15,
     ]
@@ -3389,85 +3377,6 @@ extension Inkling2Kernels {
                     }
                 }
             }
-
-            // 0-ULP (j,q) 8-lane Direct-half2 MX8-Pair6-CF1B (0B TG, PF=0, 633 GB/s K=2304, 601 GB/s K=1152).
-            inline uint ink2e_mxp6_emask(uint c) { const uint x = c & (c >> 3); return x & (x >> 1) & (x >> 2) & 0x00041041u; }
-            inline uint ink2e_mxp6_eh2(uchar b) { return ((uint(b) & 15u) << 10) | ((uint(b) >> 4) << 26); }
-            template <typename T, int NP>
-            __attribute__((always_inline))
-            inline void ink2e_mxp6_row(
-                uint smw, uint bw, uint em, float sf, const device uint* lut, const device uchar* esc, thread uint& ep,
-                const device uint* xs0, const device uint* xs1, thread float& a0, thread float& a1) {
-                const uint p0 = bw & 63u, p1 = (bw >> 6) & 63u, p2 = (bw >> 12) & 63u, p3 = (bw >> 18) & 63u;
-                uint e0 = lut[p0], e1 = lut[p1], e2 = lut[p2], e3 = lut[p3];
-                if (__builtin_expect(em != 0u, 0)) {
-                    if (p0 == 63u) e0 = ink2e_mxp6_eh2(esc[ep++]); if (p1 == 63u) e1 = ink2e_mxp6_eh2(esc[ep++]);
-                    if (p2 == 63u) e2 = ink2e_mxp6_eh2(esc[ep++]); if (p3 == 63u) e3 = ink2e_mxp6_eh2(esc[ep++]);
-                }
-                const uint es[4] = {e0, e1, e2, e3};
-                #pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    const uint b = (smw >> (q * 8)) & 0xFFu, t = (b & 0x0Fu) | ((b & 0xF0u) << 12);
-                    const float2 wf = float2(as_type<half2>(((t & 0x00080008u) << 12) | ((t & 0x00070007u) << 7) | es[q])) * sf;
-                    a0 = ink2e_fma_f2<T>(wf, xs0[q * 4], a0);
-                    if constexpr (NP == 2) a1 = ink2e_fma_f2<T>(wf, xs1[q * 4], a1);
-                }
-            }
-            template <typename T, typename WT, int K, int SK, int NP, int DIV, bool ALL_FIT, typename PL>
-            __attribute__((always_inline))
-            inline void ink2e_mxp6_dot_r1(
-                const device T* x, PL list, const device WT* row, const device uchar* srow,
-                const device uint* p6, const device uint* p6Off, const device uchar* esc, const device uint* lut,
-                size_t warpIdx, ink2e_mxsc3_regs sc, int sub, uint lane, thread float* acc) {
-                constexpr uint NSB = uint(K / 32), FULL = NSB / 8u, REM = NSB % 8u;
-                const device uint* x1 = (const device uint*)x;
-                const uint u0 = (uint(list[0]) / uint(DIV)) * uint(K / 2);
-                const uint u1 = (NP == 2) ? ((uint(list[1]) / uint(DIV)) * uint(K / 2)) : 0u;
-                const device uint* base = p6 + warpIdx * (FULL * 224u);
-                uint cursor = p6Off[warpIdx], sw = sc.sw;
-                float a0 = 0.0f, a1 = 0.0f;
-                #pragma clang loop unroll(disable)
-                for (uint it = 0u; it < FULL; it++, sw >>= 3) {
-                    const device uint* sp = base + it * 224u;
-                    const uint4 sm = ((const device uint4*)sp)[lane];
-                    const uint2 c01 = ((const device uint2*)(sp + 128u))[lane];
-                    const uint c2 = sp[192u + lane];
-                    const uint b0 = c01.x & 0xFFFFFFu, b1 = (c01.x >> 24) | ((c01.y & 0xFFFFu) << 8);
-                    const uint b2 = (c01.y >> 16) | ((c2 & 0xFFu) << 16), b3 = c2 >> 8;
-                    const uint m0 = ink2e_mxp6_emask(b0), m1 = ink2e_mxp6_emask(b1), m2 = ink2e_mxp6_emask(b2), m3 = ink2e_mxp6_emask(b3);
-                    const uint cnt = popcount(m0) + popcount(m1) + popcount(m2) + popcount(m3);
-                    const uint ps = simd_prefix_exclusive_sum(cnt);
-                    uint ep = cursor + ps; cursor += simd_broadcast(ps + cnt, 31);
-                    const uint s = uint(sub) + it * 8u;
-                    const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, int(s), sw);
-                    const device uint *xs0 = x1 + u0 + s * 16u, *xs1 = x1 + u1 + s * 16u;
-                    ink2e_mxp6_row<T, NP>(sm.x, b0, m0, sf, lut, esc, ep, xs0, xs1, a0, a1);
-                    ink2e_mxp6_row<T, NP>(sm.y, b1, m1, sf, lut, esc, ep, xs0 + 1, xs1 + 1, a0, a1);
-                    ink2e_mxp6_row<T, NP>(sm.z, b2, m2, sf, lut, esc, ep, xs0 + 2, xs1 + 2, a0, a1);
-                    ink2e_mxp6_row<T, NP>(sm.w, b3, m3, sf, lut, esc, ep, xs0 + 3, xs1 + 3, a0, a1);
-                }
-                if constexpr (REM > 0u) {
-                    if (uint(sub) < REM) {
-                        const uint s = FULL * 8u + uint(sub);
-                        const device uint4* wq = (const device uint4*)row;
-                        const uint4 w0 = wq[s * 2u], w1 = wq[s * 2u + 1u];
-                        const float sf = ink2e_mxsc3_scale<ALL_FIT>(sc, srow, int(s), sw);
-                        if constexpr (NP == 1) a0 = ink2e_dot_mxfp8_stream_u4<T>(w0, w1, sf, ((const device uint4*)x) + (u0 >> 2) + s * 4u, a0);
-                        else {
-                            #pragma unroll
-                            for (int j = 0; j < 4; j++) {
-                                const device uint *p0 = x1 + u0 + s * 16u + j, *p1 = x1 + u1 + s * 16u + j;
-                                #pragma unroll
-                                for (int q = 0; q < 4; q++) {
-                                    const float2 wf = ink2e_mxfp8_pair_j16(w0, w1, j, q) * sf;
-                                    a0 = ink2e_fma_f2<T>(wf, p0[q * 4], a0); a1 = ink2e_fma_f2<T>(wf, p1[q * 4], a1);
-                                }
-                            }
-                        }
-                    }
-                }
-                acc[0] = a0; if constexpr (NP == 2) acc[1] = a1;
-            }
             """
 
     /// Version-2 gate/up: SK adjacent lanes per (pair, gate/up row pair), each
@@ -4472,18 +4381,6 @@ extension Inkling2Kernels {
             "const float v = ink2e_chain_total<SK>(acc[0]);\nif (valid && sub == 0) out[size_t(pair) * N + n] = static_cast<T>("
             + (nvfp4 ? "v * ((gs[expert] / 2688.0f) * (NARROW_MUL ? 128.0f : 1.0f))" : "v") + ");\n"
     }
-    private static func mxP6BlockLoop(div: String) -> String {
-        """
-        const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
-        const ink2e_mxsc3_regs scRegs = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
-        for (int first = 0; first < (SINGLE ? 1 : pairs); first += MAXP) {
-            const int nb = SINGLE ? pairs : min(MAXP, pairs - first); float acc[MAXP];
-            if (nb == 1) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
-            else if (P6_MAXB >= 2 && nb == 2) ink2e_mxp6_dot_r1<T, WT, K, SK, 2, \(div), ALL_FIT>(x, ink2_list + first, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scRegs, sub, lane, acc);
-            else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, MAXP, \(div), PF1, ALL_FIT, MXOPT>(x, ink2_list + first, nb, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scRegs, sub, acc, 1);
-
-        """
-    }
     private static let gateUpGemv2Sc5Kernel = rowLimitedKernel(
         name: "inkling2_experts_gate_up_gemv2_sc5",
         inputNames: ["x", "idx", "w", "sc5", "sc", "gs", "caps"], outputNames: ["out"],
@@ -4506,86 +4403,27 @@ extension Inkling2Kernels {
             ink2e_group_nvfp4_sc5_r1<T, WT, K, SK, 1, 1, MODE, PF1, 0, ALL_FIT, SPLIT, false, false, DEC_UNPACK, DEC_BITREV, SW_SHIFT, NARROW_MUL>(x, pl, 1, w + r0 * ink2_row_stride<1, K>(), sc + r0 * ink2_scale_stride<1, K>(), scR, sub, acc, 1);
             """ + gemv2Epi(up: false, nvfp4: true), header: expertsGemvHeader)
 
-    private static let gateUpGemv2MxP6Kernel = rowLimitedKernel(
-        name: "inkling2_experts_gate_up_gemv2_mxp6",
-        inputNames: ["x", "idx", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32", "caps"],
+    private static let gateUpGemv2MxSc3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_gate_up_gemv2_mxsc3",
+        inputNames: ["x", "idx", "w", "sc3", "sc", "caps"],
         outputNames: ["out"],
         source: gemv2Pre(up: true) + """
-            const uint lane = thread_index_in_simdgroup;
             const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
             const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
             int pl[1] = {pair}; float acc[1];
-            if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, TOPK, ALL_FIT>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
-            else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+            ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, TOPK, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
             """ + gemv2Epi(up: true, nvfp4: false), header: expertsGemvHeader)
 
-    private static let downGemv2MxP6Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_gemv2_mxp6",
-        inputNames: ["x", "idx", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32"],
+    private static let downGemv2MxSc3Kernel = rowLimitedKernel(
+        name: "inkling2_experts_down_gemv2_mxsc3",
+        inputNames: ["x", "idx", "w", "sc3", "sc"],
         outputNames: ["out"],
         source: gemv2Pre(up: false) + """
-            const uint lane = thread_index_in_simdgroup;
             const size_t r0 = size_t(expert) * uint(N) + row, wIdx = size_t(expert) * uint(N / 4) + (row >> 2);
             const ink2e_mxsc3_regs scR = ink2e_mxsc3_preload<MODE>(sc3 + wIdx * 32u, row & 3u, uint(sub));
             int pl[1] = {pair}; float acc[1];
-            if constexpr (USE_P6) ink2e_mxp6_dot_r1<T, WT, K, SK, 1, 1, ALL_FIT>(x, pl, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), p6, p6Off, esc, lut32, wIdx, scR, sub, lane, acc);
-            else ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
+            ink2e_group_mxfp8_sc3_r1<T, WT, K, SK, 1, 1, PF1, ALL_FIT, 0>(x, pl, 1, w + r0 * ink2_row_stride<2, K>(), sc + r0 * ink2_scale_stride<2, K>(), scR, sub, acc, 1);
             """ + gemv2Epi(up: false, nvfp4: false), header: expertsGemvHeader)
-
-    private static let plannedGateUpGroupBlocksMxP6Kernel = makePlannedGateUpMxP6Kernel(
-        withTouch: false)
-    private static let plannedGateUpGroupBlocksMxP6TouchKernel = makePlannedGateUpMxP6Kernel(
-        withTouch: true)
-    private static func makePlannedGateUpMxP6Kernel(withTouch: Bool) -> MLXFast.MLXFastKernel {
-        rowLimitedKernel(
-            name: withTouch
-                ? "inkling2_experts_gate_up_group_blocks_mxp6_touch"
-                : "inkling2_experts_gate_up_group_blocks_mxp6",
-            inputNames: (withTouch ? ["slcDep"] : []) + [
-                "x", "items", "order", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32", "caps",
-            ], outputNames: ["out"],
-            source: (withTouch ? "(void)slcDep;\n" : "") + plannedGroupPreamble + "\n" + """
-                const int sub = int(tid) % SK, local = int(tid) / SK, hsel = local % 2, perTile = int(nt) / SK / 2;
-                const uint lane = thread_index_in_simdgroup;
-                const int i = int(threadgroup_position_in_grid.x) * perTile + local / 2;
-                const bool valid = i < N / 2; const uint row = uint(2 * (valid ? i : 0) + hsel);
-                """ + "\n" + mxP6BlockLoop(div: "TOPK") + """
-                        #pragma unroll
-                        for (int p = 0; p < MAXP; p++) {
-                            if (p >= nb) break;
-                            float g = ink2e_chain_total<SK>(acc[p]), u = simd_shuffle_down(g, ushort(SK));
-                            if (valid && sub == 0 && hsel == 0) {
-                                if constexpr (ACT_TABLE) {
-                                    out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(
-                                        caps[as_type<ushort>(static_cast<T>(g))] * caps[65536u + as_type<ushort>(static_cast<T>(u))]);
-                                } else {
-                                    g = float(static_cast<T>(g)); u = float(static_cast<T>(u));
-                                    const float gd = (metal::precise::tanh(g / caps[0]) * caps[0]) * (1.0f / (1.0f + metal::precise::exp(-g)));
-                                    out[size_t(ink2_list[first + p]) * (N / 2) + i] = static_cast<T>(gd * (metal::precise::tanh(u / caps[1]) * caps[1]));
-                                }
-                            }
-                        }
-                    }
-                    """, header: expertsGemvHeader)
-    }
-
-    private static let plannedDownGroupBlocksMxP6Kernel = rowLimitedKernel(
-        name: "inkling2_experts_down_group_blocks_mxp6",
-        inputNames: ["x", "items", "order", "w", "sc3", "sc", "p6", "p6Off", "esc", "lut32"],
-        outputNames: ["out"],
-        source: plannedGroupPreamble + "\n" + """
-            const int sub = int(tid) % SK, n = int(threadgroup_position_in_grid.x) * (int(nt) / SK) + int(tid) / SK;
-            const uint lane = thread_index_in_simdgroup;
-            const bool valid = n < N; const uint row = valid ? uint(n) : 0u;
-            """ + "\n" + mxP6BlockLoop(div: "1") + """
-                    #pragma unroll
-                    for (int p = 0; p < MAXP; p++) {
-                        if (p >= nb) break;
-                        const float v = ink2e_chain_total<SK>(acc[p]);
-                        if (valid && sub == 0) out[size_t(ink2_list[first + p]) * N + n] = static_cast<T>(v);
-                    }
-                }
-                """, header: expertsGemvHeader)
 
     /// Work items of TILEAT pairs or more of the blocked grouped GEMVs run as
     /// MMA tiles instead (eight columns per MMA whatever the pair count): TPT
@@ -4901,19 +4739,13 @@ extension Inkling2Kernels {
         return combineLaunch([projected, idx, w])[0]
     }
 
-    struct GateUpPlaneProbe {
-        let enabled: Bool
-        let items: MLXArray
-        let order: MLXArray
-    }
-
     /// Gate/up with the activation and the down projection of every (row,
     /// slot) pair: `[R * topK, H]` in `x.dtype`, pair `r * topK + s` at row
     /// `r * topK + s` (no combine).
     static func expertsUpDown(
         _ x: MLXArray, indices: MLXArray, gateUp: Inkling2ExpertWeights,
         down: Inkling2ExpertWeights, gateCap: Float, upCap: Float,
-        skipDeadZero: Bool = false, slcDep: MLXArray? = nil, planeProbe: GateUpPlaneProbe? = nil,
+        skipDeadZero: Bool = false, slcDep: MLXArray? = nil,
         launchCache: LocalLaunchCache? = nil
     ) -> MLXArray? {
         let localLaunches = launchCache ?? LocalLaunchCache.current
@@ -4997,9 +4829,6 @@ extension Inkling2Kernels {
             let n = up ? gateUp.outputs : hidden
             let k = up ? hidden : intermediate
             let outCols = up ? intermediate : hidden
-            let p6 =
-                (isMx && expertMxPair6MaxB >= 1 && (up || expertMxPair6Down))
-                ? Inkling2MX8Pair6.lookup(bank.weight) : nil
             let wtEntry = !isMx ? Inkling2ExpertWeightTiles.lookupEntry(bank.weight) : nil
             let useBitrev = (wtEntry?.isBitrev == true) && (wtEntry?.isTiled == false)
             let useSwShift = !isMx && expertDecSwShift
@@ -5012,8 +4841,7 @@ extension Inkling2Kernels {
             let actTable =
                 up && expertActTable && x.dtype == .bfloat16
                 && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
-            let kid =
-                (isMx ? (p6 != nil ? (up ? 86 : 87) : (up ? 84 : 85)) : (up ? 82 : 83)) + flags
+            let kid = (isMx ? (up ? 84 : 85) : (up ? 82 : 83)) + flags
             let key = LaunchKey(
                 kernel: kid, dtype: x.dtype, weightType: bank.weight.dtype,
                 a: ps.mode + 10 * pf + (ps.allFit ? 100 : 0) + (!isMx && expertSc5Split ? 200 : 0)
@@ -5024,9 +4852,7 @@ extension Inkling2Kernels {
                 var ex: [(String, any KernelTemplateArg)] = [
                     ("MODE", ps.mode), ("PF1", pf), ("ALL_FIT", ps.allFit),
                 ]
-                if isMx {
-                    ex.append(("USE_P6", p6 != nil))
-                } else {
+                if !isMx {
                     ex.append(("SPLIT", expertSc5Split))
                     ex.append(("DEC_UNPACK", expertDecUnpack))
                     ex.append(("DEC_BITREV", useBitrev))
@@ -5036,7 +4862,7 @@ extension Inkling2Kernels {
                 if up { ex.append(("ACT_TABLE", actTable)) }
                 let kern =
                     isMx
-                    ? (up ? gateUpGemv2MxP6Kernel : downGemv2MxP6Kernel)
+                    ? (up ? gateUpGemv2MxSc3Kernel : downGemv2MxSc3Kernel)
                     : (up ? gateUpGemv2Sc5Kernel : downGemv2Sc5Kernel)
                 let threads = pairs * (up ? intermediate * 16 : hidden * 8)
                 return kern.prepare(
@@ -5047,11 +4873,6 @@ extension Inkling2Kernels {
             let wIn: [MLXArray] =
                 isMx
                 ? [bank.weight, ps.packed, bank.scales!]
-                    + (p6.map { [$0.packed, $0.warpOff, $0.escapes, $0.lut32] }
-                        ?? [
-                            Inkling2MX8Pair6.dummyU32, Inkling2MX8Pair6.dummyU32,
-                            Inkling2MX8Pair6.dummyU8, Inkling2MX8Pair6.dummyU32,
-                        ])
                 : [weight, ps.packed, bank.scales!, bank.globalScale ?? constants.one]
             let capIn: [MLXArray] =
                 up
@@ -5170,10 +4991,7 @@ extension Inkling2Kernels {
             var groupRouting: [MLXArray] = [idx]
             var packedPlan = false
             if groupPlanned {
-                if let planeProbe {
-                    groupRouting = [planeProbe.items, planeProbe.order]
-                    packedPlan = true
-                } else if let cached = fusedPlans.lookup(
+                if let cached = fusedPlans.lookup(
                     indices: idx, experts: experts, topK: topK, rows: rows, slots: slots)
                 {
                     groupRouting = cached.routing
@@ -5218,30 +5036,19 @@ extension Inkling2Kernels {
                     && gateCap.isFinite && gateCap > 0 && upCap.isFinite && upCap > 0
                 let pf = isMx ? expertMxSc3UpPrefetch : expertSc5UpPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
-                let p6 =
-                    (isMx && expertMxPair6MaxB >= 1) ? Inkling2MX8Pair6.lookup(gateUp.weight) : nil
-                let mxPlane =
-                    isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(gateUp.weight) : nil
+                let mxPlane = isMx && moeBit4 ? Inkling2MXPlane.decode(gateUp.weight) : nil
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? gateUp.weight
-                let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let hasTouch = slcDep != nil
-                let usePlane3 =
-                    !isMx && rows == 3 && topK == 8 && hidden == 2304
-                    && x.dtype == .bfloat16 && packedPlan
-                    && (planeProbe?.enabled
-                        ?? (ps.plane3Enabled && ps.plane3Weight === gateUp.weight))
                 let upKey = LaunchKey(
-                    kernel: (p6 != nil
-                        ? (hasTouch ? 588 : 88)
-                        : (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78))) + layoutFlags,
+                    kernel: (isMx ? (hasTouch ? 580 : 80) : (hasTouch ? 578 : 78)) + layoutFlags,
                     dtype: x.dtype, weightType: gateUp.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000
                         * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads + 1_000_000_000 * p6B
+                        + (actTable ? 400_000 : 0) + 1_000_000 * upThreads
                         + (moeBit4 ? 4_000_000_000 : 0)
-                        + (useWTile ? 16_000_000_000 : 0) + (usePlane3 ? 32_000_000_000 : 0)
+                        + (useWTile ? 16_000_000_000 : 0)
                         + (packedPlan ? 1_000_000_000_000 : 0)
                         + (!isMx
                             ? 4_000_000_000_000 * expertDecUnpack
@@ -5263,26 +5070,21 @@ extension Inkling2Kernels {
                                 ("WTILE", useWTile),
                                 ("DEC_UNPACK", expertDecUnpack), ("DEC_BITREV", useBitrev),
                                 ("SW_SHIFT", useSwShift),
-                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", usePlane3),
+                                ("NARROW_MUL", useNarrow), ("UP_PLANE3", false),
                             ])
-                    if isMx && p6 == nil { extra.append(("MX_PLANE", mxPlane != nil)) }
-                    if p6 != nil { extra.append(("P6_MAXB", p6B)) }
+                    if isMx { extra.append(("MX_PLANE", mxPlane != nil)) }
                     let kern =
-                        p6 != nil
-                        ? (hasTouch
-                            ? plannedGateUpGroupBlocksMxP6TouchKernel
-                            : plannedGateUpGroupBlocksMxP6Kernel)
-                        : (isMx
-                            ? (mxActSublaneEnabled
-                                ? (hasTouch
-                                    ? plannedGateUpGroupBlocksMxSc3SublaneTouchKernel
-                                    : plannedGateUpGroupBlocksMxSc3SublaneKernel)
-                                : (hasTouch
-                                    ? plannedGateUpGroupBlocksMxSc3TouchKernel
-                                    : plannedGateUpGroupBlocksMxSc3Kernel))
+                        isMx
+                        ? (mxActSublaneEnabled
+                            ? (hasTouch
+                                ? plannedGateUpGroupBlocksMxSc3SublaneTouchKernel
+                                : plannedGateUpGroupBlocksMxSc3SublaneKernel)
                             : (hasTouch
-                                ? plannedGateUpGroupBlocksSc5TouchKernel
-                                : plannedGateUpGroupBlocksSc5Kernel))
+                                ? plannedGateUpGroupBlocksMxSc3TouchKernel
+                                : plannedGateUpGroupBlocksMxSc3Kernel))
+                        : (hasTouch
+                            ? plannedGateUpGroupBlocksSc5TouchKernel
+                            : plannedGateUpGroupBlocksSc5Kernel)
                     return kern.prepare(
                         template: template(
                             gateUp, n: gateUp.outputs, k: hidden, pf: 1, shared: true) + extra,
@@ -5291,18 +5093,12 @@ extension Inkling2Kernels {
                         outputDTypes: [x.dtype])
                 }
                 let pIn = expertRoutingInputs(
-                    p6.map {
-                        [
-                            weight, ps.packed, gateUp.scales!, $0.packed, $0.warpOff, $0.escapes,
-                            $0.lut32,
-                        ]
-                    }
-                        ?? (isMx
-                            ? [weight, ps.packed, gateUp.scales!]
-                            : [
-                                weight, ps.packed, gateUp.scales!,
-                                gateUp.globalScale ?? constants.one,
-                            ]))
+                    isMx
+                        ? [weight, ps.packed, gateUp.scales!]
+                        : [
+                            weight, ps.packed, gateUp.scales!,
+                            gateUp.globalScale ?? constants.one,
+                        ])
                 let lead: [MLXArray] = slcDep.map { [$0, x] } ?? [x]
                 activated =
                     upLaunch(
@@ -5312,7 +5108,6 @@ extension Inkling2Kernels {
                                     ? Inkling2MoEPrefill.constants.activationFactors(gateCap, upCap)
                                     : constants.caps(gateCap, upCap)
                             ])[0]
-                if planeProbe != nil { return activated }
             } else {
                 let upForm = sharedForm(for: gateUp)
                 let upKey = LaunchKey(
@@ -5358,22 +5153,17 @@ extension Inkling2Kernels {
                 let moeBit4 = (expertMoeR2Opt & 4) != 0
                 let pf = isMx ? expertMxSc3DownPrefetch : expertSc5DownPrefetch
                 let mpOpt = isMx ? expertMxfp8MultiPairOpt : expertSc5MultiPairOpt
-                let p6 =
-                    (isMx && expertMxPair6MaxB >= 1 && expertMxPair6Down)
-                    ? Inkling2MX8Pair6.lookup(down.weight) : nil
-                let mxPlane =
-                    isMx && moeBit4 && p6 == nil ? Inkling2MXPlane.decode(down.weight) : nil
+                let mxPlane = isMx && moeBit4 ? Inkling2MXPlane.decode(down.weight) : nil
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? down.weight
-                let p6B = p6 != nil ? expertMxPair6MaxB : 0
                 let skipZ = false
                 let downKey = LaunchKey(
-                    kernel: (p6 != nil ? 89 : (isMx ? 81 : 79)) + layoutFlags,
+                    kernel: (isMx ? 81 : 79) + layoutFlags,
                     dtype: x.dtype, weightType: down.weight.dtype,
                     a: ps.mode + 10 * maxPairs + (singleBlock ? 100 : 0) + 1000 * pf + 10_000
                         * mpOpt
                         + (ps.allFit ? 100_000 : 0) + (!isMx && expertSc5Split ? 200_000 : 0)
-                        + 1_000_000 * downThreads + 1_000_000_000 * p6B
+                        + 1_000_000 * downThreads
                         + (moeBit4 ? 4_000_000_000 : 0)
                         + (skipZ ? 8_000_000_000 : 0) + (useWTile ? 16_000_000_000 : 0)
                         + (packedPlan ? 1_000_000_000_000 : 0)
@@ -5384,15 +5174,9 @@ extension Inkling2Kernels {
                                 + (useNarrow ? 1_024_000_000_000_000 : 0) : 0),
                     b: hidden, c: intermediate, d: experts, e: topK, f: rows)
                 let pIn = expertRoutingInputs(
-                    p6.map {
-                        [
-                            weight, ps.packed, down.scales!, $0.packed, $0.warpOff, $0.escapes,
-                            $0.lut32,
-                        ]
-                    }
-                        ?? (isMx
-                            ? [weight, ps.packed, down.scales!]
-                            : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one]))
+                    isMx
+                        ? [weight, ps.packed, down.scales!]
+                        : [weight, ps.packed, down.scales!, down.globalScale ?? constants.one])
                 if !isMx, fusedDownPostEnabled, let req = fusedPostRequest,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
@@ -5459,7 +5243,7 @@ extension Inkling2Kernels {
                     req.result = outs
                     return outs[0]
                 }
-                if isMx, p6 == nil, w20MxFusedDownPostEnabled, fusedDownPostEnabled,
+                if isMx, w20MxFusedDownPostEnabled, fusedDownPostEnabled,
                     let req = fusedPostRequest, let mxFusedKernel = fusedDownPostMxSc3Kernel,
                     req.rows == rows, groupRouting.count == 2, slots * downThreads <= 1024,
                     downThreads % 32 == 0, hidden % downPerTile == 0
@@ -5523,17 +5307,11 @@ extension Inkling2Kernels {
                                 ("SW_SHIFT", useSwShift),
                                 ("NARROW_MUL", useNarrow),
                             ])
-                    if isMx && p6 == nil { extra.append(("MX_PLANE", mxPlane != nil)) }
-                    if p6 != nil {
-                        extra.append(("P6_MAXB", p6B))
-                    } else {
-                        extra.append(("SKIP_ZERO", skipZ))
-                    }
+                    if isMx { extra.append(("MX_PLANE", mxPlane != nil)) }
+                    extra.append(("SKIP_ZERO", skipZ))
                     let kern =
-                        p6 != nil
-                        ? plannedDownGroupBlocksMxP6Kernel
-                        : (isMx
-                            ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel)
+                        isMx
+                        ? plannedDownGroupBlocksMxSc3Kernel : plannedDownGroupBlocksSc5Kernel
                     return kern.prepare(
                         template: template(down, n: hidden, k: intermediate, pf: 1, shared: true)
                             + extra,
@@ -6906,404 +6684,5 @@ extension Inkling2Kernels {
             flat, indices: indices, weights: routeWeights, gateUp: gateUp, down: down,
             gateCap: moe.gateSoftcap, upCap: moe.upSoftcap
         )?.reshaped(shape)
-    }
-
-    private static let plane3TuneLock = NSLock()
-
-    static func prepareThreeRowGateUp(_ model: Inkling2Model) {
-        guard active, expertUpPlane3, !expertPlaneStream, expertDecUnpack == 1, packPlanEnabled,
-            Device.defaultDevice().deviceType == .gpu
-        else { return }
-        plane3TuneLock.withLock {
-            for layer in model.model.layers {
-                guard let up = weights(of: layer.mlp.experts.gateUp),
-                    let down = weights(of: layer.mlp.experts.down),
-                    up.format == .nvfp4, up.inputs == 2304, up.outputs == 2304, up.experts == 128,
-                    canUsePackedPlan(
-                        dtype: .bfloat16, rows: 3, experts: up.experts, topK: 8, gateUp: up,
-                        down: down),
-                    layer.mlp.router.topK == 8, let scales = up.scales,
-                    let bank = Inkling2NVFP4Scales5.lookupNVFP4(scales, k: up.inputs),
-                    bank.plane3Weight !== up.weight
-                else { continue }
-                let chosen = measureThreeRowGateUp(
-                    up: up, down: down, gateCap: layer.mlp.gateSoftcap, upCap: layer.mlp.upSoftcap)
-                Inkling2NVFP4Scales5.recordPlane3(
-                    chosen, weight: up.weight, scales: scales, bank: bank)
-            }
-        }
-    }
-
-    private static func measureThreeRowGateUp(
-        up: Inkling2ExpertWeights, down: Inkling2ExpertWeights, gateCap: Float, upCap: Float
-    ) -> Bool {
-        let features: [Float] = (0 ..< 3 * up.inputs).map { (i: Int) in
-            let code: Int = (i * 37 + 13) % 251
-            return Float(code - 125) * 0.01
-        }
-        let x = MLXArray(features, [3, up.inputs]).asType(.bfloat16)
-        let order = MLXArray.zeros([1], dtype: .int32)
-        let touchToken = MLXArray.zeros([64], dtype: .uint32)
-        eval(x, order, touchToken)
-        // One or three experts in each plan serve all rows. The other experts cover one or two rows.
-        let mixes = [
-            [
-                [0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 8, 9, 10, 11], [0, 4, 5, 8, 12, 13, 14, 15],
-            ],
-            [[0, 1, 2, 3, 4, 5, 6, 7], [0, 1, 2, 3, 4, 5, 8, 9], [0, 1, 2, 10, 11, 12, 13, 14]],
-        ]
-        for (mixIndex, mix) in mixes.enumerated() {
-            var batches: [(indices: MLXArray, items: MLXArray)] = []
-            let slots = expertSlots(experts: up.experts, pairs: 24)
-            for band in 0 ..< 4 {
-                let ids = mix.flatMap { $0 }.map { $0 + band * (up.experts / 4) }
-                var pairs = [[Int]](repeating: [], count: up.experts)
-                for (i, e) in ids.enumerated() { pairs[e].append(i) }
-                var words = [Int32]()
-                var active = pairs.indices.filter { !pairs[$0].isEmpty }
-                if (expertMoeR3Opt & 4) != 0 {
-                    active.sort { (-pairs[$0].count, $0) < (-pairs[$1].count, $1) }
-                }
-                for e in active {
-                    var word = e | (pairs[e].count << 7)
-                    for (i, pair) in pairs[e].enumerated() { word |= pair << (9 + 5 * i) }
-                    words.append(Int32(word))
-                }
-                words += [Int32](repeating: 0, count: slots - words.count)
-                let indices = MLXArray(ids.map(UInt32.init), [3, 8])
-                let items = MLXArray(words)
-                eval(indices, items)
-                batches.append((indices, items))
-            }
-            func project(_ enabled: Bool, _ offset: Int) -> [MLXArray]? {
-                var outputs = [MLXArray]()
-                for j in batches.indices {
-                    let batch = batches[(j + offset) % batches.count]
-                    let probe = GateUpPlaneProbe(enabled: enabled, items: batch.items, order: order)
-                    guard
-                        let y = expertsUpDown(
-                            x, indices: batch.indices, gateUp: up, down: down,
-                            gateCap: gateCap, upCap: upCap,
-                            slcDep: mixIndex == 0 ? nil : touchToken, planeProbe: probe),
-                        y.shape == [24, up.outputs / 2], y.dtype == .bfloat16
-                    else { return nil }
-                    outputs.append(y)
-                }
-                return outputs
-            }
-            guard let reference = project(false, 0), let trial = project(true, 0) else {
-                return false
-            }
-            eval(reference + trial)
-            for (a, b) in zip(reference, trial) {
-                guard all(isFinite(a)).item(Bool.self),
-                    all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)).item(Bool.self)
-                else { return false }
-            }
-            var ratios = [Double]()
-            for pair in 0 ..< 6 {
-                func duration(_ enabled: Bool) -> Double? {
-                    let start = DispatchTime.now().uptimeNanoseconds
-                    guard let outputs = project(enabled, pair) else { return nil }
-                    eval(outputs)
-                    let ns = DispatchTime.now().uptimeNanoseconds - start
-                    return ns > 0 ? Double(ns) : nil
-                }
-                let firstPlane = pair % 2 == 1
-                guard let a = duration(firstPlane), let b = duration(!firstPlane) else {
-                    return false
-                }
-                ratios.append(firstPlane ? a / b : b / a)
-            }
-            ratios.sort()
-            guard ratios.allSatisfy({ $0.isFinite && $0 > 0 }),
-                (ratios[2] + ratios[3]) * 0.5 <= 0.975, ratios[3] < 1
-            else { return false }
-        }
-        return true
-    }
-
-    /// Builds & GPU-verifies `MX8-Pair6-CF1B` expert banks (`L20-23`) and pre-warms all decode
-    /// expert PSOs (`Sc5`, `MxP6`, `MxSc3`, `planKernel`) for `rows = 1...8` via lazy graph build.
-    static func warmExpertDecodeCodecs(_ model: Inkling2Model) {
-        guard active else { return }
-        if expertMxPair6MaxB >= 1 { Inkling2MX8Pair6.warm(model) }
-        var seen = Set<String>()
-        var outs: [MLXArray] = []
-        for layer in model.model.layers {
-            guard let gu = weights(of: layer.mlp.experts.gateUp),
-                let dn = weights(of: layer.mlp.experts.down),
-                let psU = gu.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) }),
-                let psD = dn.scales.flatMap({ Inkling2NVFP4Scales5.lookup($0) })
-            else { continue }
-            if !seen.insert("\(psU.mode)_\(psU.allFit)_\(psD.mode)_\(psD.allFit)").inserted {
-                continue
-            }
-            let h = gu.inputs
-            let tk = layer.mlp.router.topK
-            for rows in 1 ... 8 {
-                let x = MLXArray.zeros([rows, h], dtype: .bfloat16)
-                let idx = MLXArray((0 ..< rows * tk).map { UInt32($0 % tk) }, [rows, tk])
-                if let y = expertsUpDown(
-                    x, indices: idx, gateUp: gu, down: dn, gateCap: 4, upCap: 25)
-                {
-                    outs.append(y)
-                }
-            }
-        }
-        if !outs.isEmpty { eval(outs) }
-    }
-}
-
-/// GPU-verified 100% lossless 0-ULP `MX8-Pair6-CF1B` expert bank (`L20-23`, `K=2304` & `K=1152`).
-final class Inkling2MX8Pair6Bank: @unchecked Sendable {
-    let packed: MLXArray
-    let warpOff: MLXArray
-    let escapes: MLXArray
-    let lut32: MLXArray
-    init(packed: MLXArray, warpOff: MLXArray, escapes: MLXArray, lut32: MLXArray) {
-        self.packed = packed
-        self.warpOff = warpOff
-        self.escapes = escapes
-        self.lut32 = lut32
-    }
-}
-
-enum Inkling2MX8Pair6 {
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var banks:
-        [ObjectIdentifier: (MLXArray, Inkling2MX8Pair6Bank?)] = [:]
-    nonisolated(unsafe) static let dummyU32: MLXArray = {
-        let a = MLXArray.zeros([1], dtype: .uint32)
-        eval(a)
-        return a
-    }()
-    nonisolated(unsafe) static let dummyU8: MLXArray = {
-        let a = MLXArray.zeros([1], dtype: .uint8)
-        eval(a)
-        return a
-    }()
-
-    static func lookup(_ weight: MLXArray) -> Inkling2MX8Pair6Bank? {
-        guard Inkling2DecodeSwitches.losslessCodecActive else { return nil }
-        return lock.withLock { banks[ObjectIdentifier(weight)]?.1 }
-    }
-
-    static func invalidate(weights: [MLXArray]) {
-        guard !weights.isEmpty else { return }
-        let ids = Set(weights.map { ObjectIdentifier($0) })
-        lock.withLock {
-            for id in ids { banks.removeValue(forKey: id) }
-        }
-    }
-
-    static func cachedEntryCount(for weights: [MLXArray]) -> Int {
-        guard !weights.isEmpty else { return 0 }
-        let ids = Set(weights.map { ObjectIdentifier($0) })
-        return lock.withLock { ids.reduce(0) { $0 + (banks[$1] != nil ? 1 : 0) } }
-    }
-
-    static func warm(_ model: Inkling2Model) {
-        guard Inkling2DecodeSwitches.losslessCodecActive else { return }
-        for layer in model.model.layers {
-            let list =
-                [Inkling2Kernels.weights(of: layer.mlp.experts.gateUp)]
-                + (Inkling2Kernels.expertMxPair6Down
-                    ? [Inkling2Kernels.weights(of: layer.mlp.experts.down)] : [])
-            for bank in list {
-                guard let b = bank, b.format == .mxfp8, b.outputs % 4 == 0,
-                    b.inputs == 2304 || b.inputs == 1152
-                else { continue }
-                let id = ObjectIdentifier(b.weight)
-                if lock.withLock({ banks[id] != nil }) { continue }
-                let built = encodeAndVerify(b.weight, experts: b.experts, n: b.outputs, k: b.inputs)
-                lock.withLock { if banks[id] == nil { banks[id] = (b.weight, built) } }
-            }
-        }
-        Memory.clearCache()
-    }
-
-    private static let encHeader = """
-        inline uchar mxp6_epair(uint b0, uint b1) { return uchar(((b0 >> 3) & 15u) | (((b1 >> 3) & 15u) << 4)); }
-        inline uchar mxp6_sm(uint b0, uint b1) { return uchar(((b0 & 0x80u) >> 4) | (b0 & 7u) | (b1 & 0x80u) | ((b1 & 7u) << 4)); }
-        inline uint mxp6_pair16(uint4 w0, uint4 w1, int j, int q) {
-            const uint4 qv = (q < 2) ? w0 : w1;
-            const uint w = (j < 2) ? ((q & 1) ? qv.z : qv.x) : ((q & 1) ? qv.w : qv.y);
-            return (j & 1) ? (w >> 16) : (w & 0xFFFFu);
-        }
-        inline uint mxp6_esc_mask24(uint c24) { const uint x = c24 & (c24 >> 3); return x & (x >> 1) & (x >> 2) & 0x00041041u; }
-        """
-
-    private static let histKernel = MLXFast.metalKernel(
-        name: "inkling2_mxp6_hist", inputNames: ["w", "prm"], outputNames: ["hist"],
-        source: """
-            threadgroup atomic_uint lh[256];
-            const uint tid = thread_index_in_threadgroup;
-            atomic_store_explicit(&lh[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint E = prm[0], N = prm[1], NSB = prm[2], FULL_SB = prm[3] * 8u;
-            const size_t total = size_t(E) * N * FULL_SB, stride = size_t(threads_per_grid.x);
-            const device uint4* wq = (const device uint4*)w;
-            for (size_t idx = size_t(thread_position_in_grid.x); idx < total; idx += stride) {
-                const size_t rowAbs = idx / FULL_SB; const uint s = uint(idx % FULL_SB);
-                const uint4 q0 = wq[(rowAbs * NSB + s) * 2u], q1 = wq[(rowAbs * NSB + s) * 2u + 1u];
-                const uint ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-                #pragma unroll
-                for (int i = 0; i < 8; i++) {
-                    const uint v = ws[i];
-                    atomic_fetch_add_explicit(&lh[mxp6_epair(v & 0xFFu, (v >> 8) & 0xFFu)], 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&lh[mxp6_epair((v >> 16) & 0xFFu, v >> 24)], 1u, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint c = atomic_load_explicit(&lh[tid], memory_order_relaxed);
-            if (c) atomic_fetch_add_explicit((device atomic_uint*)(hist + tid), c, memory_order_relaxed);
-            """, header: encHeader)
-
-    private static let warpPre = """
-        const uint E = prm[0], N = prm[1], NSB = prm[2], FULL = prm[3], tpe = N >> 2;
-        const uint gtid = thread_position_in_grid.x, warpIdx = gtid >> 5, lane = gtid & 31u;
-        if (warpIdx >= E * tpe) return;
-        const uint e = warpIdx / tpe, row = (warpIdx % tpe) * 4u + (lane >> 3), sub = lane & 7u;
-        const device uint4* wq = ((const device uint4*)w) + (size_t(e) * N + row) * (NSB * 2u);
-        """
-    private static let countKernel = MLXFast.metalKernel(
-        name: "inkling2_mxp6_count", inputNames: ["w", "encLut", "prm"], outputNames: ["counts"],
-        source: warpPre + """
-            uint tot = 0u;
-            for (uint it = 0u; it < FULL; it++) {
-                const uint s = sub + it * 8u;
-                const uint4 q0 = wq[s * 2u], q1 = wq[s * 2u + 1u];
-                const uint ws[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-                #pragma unroll
-                for (int i = 0; i < 8; i++) {
-                    const uint v = ws[i];
-                    tot += uint(encLut[mxp6_epair(v & 0xFFu, (v >> 8) & 0xFFu)] == 63u)
-                         + uint(encLut[mxp6_epair((v >> 16) & 0xFFu, v >> 24)] == 63u);
-                }
-            }
-            const uint wsum = simd_sum(tot);
-            if (lane == 0u) counts[warpIdx] = wsum;
-            """, header: encHeader)
-
-    private static let packKernel = MLXFast.metalKernel(
-        name: "inkling2_mxp6_pack", inputNames: ["w", "encLut", "warpOff", "prm"],
-        outputNames: ["p6", "esc"],
-        source: warpPre + """
-            device uint* base = p6 + size_t(warpIdx) * (FULL * 224u); uint cursor = warpOff[warpIdx];
-            for (uint it = 0u; it < FULL; it++) {
-                const uint s = sub + it * 8u; const uint4 q0 = wq[s * 2u], q1 = wq[s * 2u + 1u];
-                uint smArr[4], bArr[4]; uchar epBuf[16]; uint cnt = 0u;
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    uint smw = 0u, bw = 0u;
-                    #pragma unroll
-                    for (int q = 0; q < 4; q++) {
-                        const uint pr = mxp6_pair16(q0, q1, j, q), b0 = pr & 0xFFu, b1 = pr >> 8;
-                        const uchar ep = mxp6_epair(b0, b1); const uint code = uint(encLut[ep]);
-                        smw |= uint(mxp6_sm(b0, b1)) << (q * 8); bw |= code << (q * 6);
-                        if (code == 63u) epBuf[cnt++] = ep;
-                    }
-                    smArr[j] = smw; bArr[j] = bw;
-                }
-                const uint ps = simd_prefix_exclusive_sum(cnt);
-                for (uint k = 0u; k < cnt; k++) esc[cursor + ps + k] = epBuf[k];
-                cursor += simd_broadcast(ps + cnt, 31);
-                device uint* sp = base + it * 224u;
-                ((device uint4*)sp)[lane] = uint4(smArr[0], smArr[1], smArr[2], smArr[3]);
-                ((device uint2*)(sp + 128u))[lane] = uint2(bArr[0] | ((bArr[1] & 0xFFu) << 24), (bArr[1] >> 8) | ((bArr[2] & 0xFFFFu) << 16));
-                sp[192u + lane] = (bArr[2] >> 16) | (bArr[3] << 8);
-            }
-            """, header: encHeader)
-
-    private static let verifyKernel = MLXFast.metalKernel(
-        name: "inkling2_mxp6_verify", inputNames: ["w", "p6", "warpOff", "esc", "lut32", "prm"],
-        outputNames: ["mm"],
-        source: warpPre + """
-            const device uint* base = p6 + size_t(warpIdx) * (FULL * 224u); uint cursor = warpOff[warpIdx], bad = 0u;
-            for (uint it = 0u; it < FULL; it++) {
-                const device uint* sp = base + it * 224u;
-                const uint4 sm = ((const device uint4*)sp)[lane];
-                const uint2 c01 = ((const device uint2*)(sp + 128u))[lane]; const uint c2 = sp[192u + lane];
-                const uint bArr[4] = {c01.x & 0xFFFFFFu, (c01.x >> 24) | ((c01.y & 0xFFFFu) << 8), (c01.y >> 16) | ((c2 & 0xFFu) << 16), c2 >> 8};
-                const uint smArr[4] = {sm.x, sm.y, sm.z, sm.w};
-                const uint cnt = popcount(mxp6_esc_mask24(bArr[0])) + popcount(mxp6_esc_mask24(bArr[1]))
-                    + popcount(mxp6_esc_mask24(bArr[2])) + popcount(mxp6_esc_mask24(bArr[3]));
-                const uint ps = simd_prefix_exclusive_sum(cnt); uint ep = cursor + ps; cursor += simd_broadcast(ps + cnt, 31);
-                const uint s = sub + it * 8u; const uint4 q0 = wq[s * 2u], q1 = wq[s * 2u + 1u];
-                #pragma unroll
-                for (int j = 0; j < 4; j++) {
-                    #pragma unroll
-                    for (int q = 0; q < 4; q++) {
-                        const uint code = (bArr[j] >> (q * 6)) & 63u;
-                        const uint e32 = (code == 63u) ? (((uint(esc[ep]) & 15u) << 10) | ((uint(esc[ep]) >> 4) << 26)) : lut32[code];
-                        if (code == 63u) ep++;
-                        const uint smB = (smArr[j] >> (q * 8)) & 0xFFu;
-                        const uint rb0 = ((smB & 8u) << 4) | (((e32 >> 10) & 15u) << 3) | (smB & 7u);
-                        const uint rb1 = (smB & 0x80u) | (((e32 >> 26) & 15u) << 3) | ((smB >> 4) & 7u);
-                        if ((rb0 | (rb1 << 8)) != mxp6_pair16(q0, q1, j, q)) bad++;
-                    }
-                }
-            }
-            if (bad) atomic_fetch_add_explicit((device atomic_uint*)mm, bad, memory_order_relaxed);
-            """, header: encHeader)
-
-    private static func encodeAndVerify(_ w: MLXArray, experts e: Int, n: Int, k: Int)
-        -> Inkling2MX8Pair6Bank?
-    {
-        let nsb = k / 32
-        let full = nsb / 8
-        let totalWarps = e * (n / 4)
-        let prm = MLXArray([UInt32(e), UInt32(n), UInt32(nsb), UInt32(full), 0, 0, 0, 0], [8])
-        let hGroups = max(1, min(256, (e * n * full * 8 + 255) / 256))
-        let hist = histKernel(
-            [w, prm], grid: (hGroups * 256, 1, 1), threadGroup: (256, 1, 1), outputShapes: [[256]],
-            outputDTypes: [.uint32], initValue: 0)[0]
-        eval(hist)
-        let hArr = hist.asArray(UInt32.self)
-        let order = (0 ..< 256).sorted { hArr[$0] > hArr[$1] }
-        var encHost = [UInt8](repeating: 63, count: 256)
-        var lut32Host = [UInt32](repeating: 0, count: 64)
-        for rank in 0 ..< 63 {
-            let ep = order[rank]
-            encHost[ep] = UInt8(rank)
-            lut32Host[rank] = (UInt32(ep & 15) << 10) | (UInt32(ep >> 4) << 26)
-        }
-        let encLut = MLXArray(encHost, [256])
-        let lut32 = MLXArray(lut32Host, [64])
-        let wGrid = ((totalWarps * 32 + 255) / 256) * 256
-        let counts = countKernel(
-            [w, encLut, prm], grid: (wGrid, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[totalWarps]], outputDTypes: [.uint32])[0]
-        eval(counts)
-        var offHost = [UInt32](repeating: 0, count: totalWarps)
-        var totalEsc: UInt32 = 0
-        for (i, c) in counts.asArray(UInt32.self).enumerated() {
-            offHost[i] = totalEsc
-            totalEsc &+= c
-        }
-        let warpOff = MLXArray(offHost, [totalWarps])
-        let packedOut = packKernel(
-            [w, encLut, warpOff, prm], grid: (wGrid, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[totalWarps, full * 224], [max(1, Int(totalEsc))]],
-            outputDTypes: [.uint32, .uint8])
-        let mm = verifyKernel(
-            [w, packedOut[0], warpOff, packedOut[1], lut32, prm], grid: (wGrid, 1, 1),
-            threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
-        eval(packedOut[0], packedOut[1], lut32, warpOff, mm)
-        let mmVal = mm.item(UInt32.self)
-        if Inkling2BytesProjection.codecLogEnabled {
-            let bw =
-                Double(totalWarps * full * 224 * 4 + Int(totalEsc) + e * n * (nsb % 8) * 32) * 8.0
-                / Double(e * n * k)
-            let er = Double(totalEsc) * 100.0 / Double(e * n * full * 128)
-            fputs(
-                String(
-                    format: "[p5-m2-codec] MX8-Pair6 [%d,%d,%d] %.3f b/w esc=%.2f%% mm=%u %@\n", e,
-                    n, k, bw, er, mmVal, mmVal == 0 ? "OK" : "FAIL"), stderr)
-        }
-        guard mmVal == 0 else { return nil }
-        return Inkling2MX8Pair6Bank(
-            packed: packedOut[0], warpOff: warpOff, escapes: packedOut[1], lut32: lut32)
     }
 }

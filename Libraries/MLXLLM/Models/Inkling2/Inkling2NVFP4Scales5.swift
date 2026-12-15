@@ -19,13 +19,19 @@ enum Inkling2ExpertWeightTiles {
     /// - `1`: bitrev-pack both `gateUp` (tiled unless `EXPERT_WTILE_UP=0`, auto `slcTouch` via `upEnabled`)
     ///        and `down` (folded into `WTILE_DOWN` for `0 B` extra RAM).
     /// - `2`: bitrev-pack `down` only (`0 B` extra wired RAM).
-    static let bitrevMode: Int = {
-        guard
-            let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV"] ?? ""),
-            (0 ... 2).contains(v)
+    /// Parses `DARKBLOOM_INKLING2_DEC_BITREV` (`0`/`false`/`off`/`no` -> `0`; `1`/`2` -> mode;
+    /// whitespace-trimmed, default `1`).
+    static func parseBitrevMode(_ raw: String?) -> Int {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !trimmed.isEmpty
         else { return 1 }
-        return v
-    }()
+        if ["0", "false", "off", "no"].contains(trimmed) { return 0 }
+        if let v = Int(trimmed), (0 ... 2).contains(v) { return v }
+        return 1
+    }
+
+    static let bitrevMode: Int = parseBitrevMode(
+        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEC_BITREV"])
     static var upEnabled: Bool { tileUpEnabled || bitrevMode == 1 }
 
     struct WeightEntry {
@@ -201,16 +207,12 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
     let allFit: Bool  // true when 0 rows overflowed to raw fallback (verified on GPU)
     let poolWords: Int  // mode 6: mode 1 words appended after the stride-80 tiles (0 otherwise)
 
-    // Each published copy is immutable and keeps the existing packed buffer alive.
-    private(set) weak var plane3Weight: MLXArray?
-    let plane3Enabled: Bool
-
     /// MXFP8 banks (modes 4, 5); every other mode is an NVFP4 bank.
     var isMX: Bool { mode == 4 || mode == 5 }
 
     init(
         experts: Int, outputs: Int, inputs: Int, mode: Int, packed: MLXArray, allFit: Bool = false,
-        poolWords: Int = 0, plane3Weight: MLXArray? = nil, plane3Enabled: Bool = false
+        poolWords: Int = 0
     ) {
         self.experts = experts
         self.outputs = outputs
@@ -219,8 +221,6 @@ final class Inkling2NVFP4Scales5Bank: @unchecked Sendable {
         self.packed = packed
         self.allFit = allFit
         self.poolWords = poolWords
-        self.plane3Weight = plane3Weight
-        self.plane3Enabled = plane3Enabled
     }
 }
 
@@ -268,8 +268,8 @@ enum Inkling2NVFP4Scales5 {
         return lock.withLock { ids.reduce(0) { $0 + (banks[$1] != nil ? 1 : 0) } }
     }
 
-    /// Evicts every expert scale, tiled/bitrev weight, MXFP8 plane, and MX8 pair6 cache entry
-    /// belonging to `textModel`.
+    /// Evicts every expert scale, tiled/bitrev weight, and MXFP8 plane cache entry belonging to
+    /// `textModel`.
     static func invalidate(_ textModel: Inkling2TextModel) {
         var weights: [MLXArray] = []
         var scales: [MLXArray] = []
@@ -285,21 +285,6 @@ enum Inkling2NVFP4Scales5 {
         invalidate(scales: scales)
         Inkling2ExpertWeightTiles.invalidate(weights: weights)
         Inkling2MXPlane.invalidate(weights: weights)
-        Inkling2MX8Pair6.invalidate(weights: weights)
-    }
-
-    static func recordPlane3(
-        _ enabled: Bool, weight: MLXArray, scales: MLXArray, bank: Inkling2NVFP4Scales5Bank
-    ) {
-        guard let id = scaleIdentity(scales) else { return }
-        lock.withLock {
-            guard let (owner, current) = banks[id], current === bank else { return }
-            let chosen = Inkling2NVFP4Scales5Bank(
-                experts: bank.experts, outputs: bank.outputs, inputs: bank.inputs, mode: bank.mode,
-                packed: bank.packed, allFit: bank.allFit, poolWords: bank.poolWords,
-                plane3Weight: weight, plane3Enabled: enabled)
-            banks[id] = (owner, chosen)
-        }
     }
 
     static func lookupNVFP4(_ scales: MLXArray, k: Int? = nil) -> Inkling2NVFP4Scales5Bank? {

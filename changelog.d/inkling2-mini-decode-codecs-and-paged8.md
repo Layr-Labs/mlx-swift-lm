@@ -17,10 +17,11 @@
     - `Inkling2NVFP4Scales5`: `SC5_MODE6` / `SC5_MODE3` NVFP4 scale compression
       and `Inkling2ExpertWeightTiles` (`WTILE`/`BITREV`) expert bank repacking
       (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` / `DARKBLOOM_INKLING2_NVFP4_SC5=0` /
-      `DARKBLOOM_INKLING2_SC5_MODE6=0` / `DARKBLOOM_INKLING2_DEC_BITREV=0` /
-      `DARKBLOOM_INKLING2_EXPERT_WTILE_UP=0`).
-    - `Inkling2MXPlane` and `Inkling2MX8Pair6`: MXFP8 `SC3` plane encoding and
-      paired scale decoding (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` /
+      `DARKBLOOM_INKLING2_SC5_MODE6=0` [falls back to mode-1 packed scales] /
+      `DARKBLOOM_INKLING2_DEC_BITREV=0` / `DARKBLOOM_INKLING2_EXPERT_WTILE_UP=0` /
+      `DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN=0`).
+    - `Inkling2MXPlane`: MXFP8 `SC3` plane encoding and compressed scale
+      decoding (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` /
       `DARKBLOOM_INKLING2_MXFP8_SC3=0` / `INK2_MX_PLANE=0`).
   - **8-simdgroup split-phase paged attention** (`fused8Body`, `split8Body`,
     `sequential8Body`, `fused8PrepBody` through `Inkling2KernelAttentionCore`
@@ -48,12 +49,30 @@
       `H = 2304, S = 7, NQ = 3`).
 - **Resident GPU memory note (follow-up required in `d-inference`):**
   Default-on lossless codec caches retain sidecar buffers alongside raw weights
-  for model lifetime (freed on `invalidateDecodeProjections()` / `deinit`),
-  including BF16 coded dense projection + `lmHead` banks (~75–85% of covered
-  BF16 projection bytes), repacked NVFP4 `Inkling2ExpertWeightTiles` (~100% of
-  NVFP4 expert weight bytes) + compressed `SC5` scales (~63% of scale bytes),
-  and `Inkling2MXPlane` / `Inkling2MX8Pair6` sidecars (~100% of MXFP8 expert
-  bytes where enabled). Follow up in `d-inference` to account for these resident
-  buffers in `SlotSizingSnapshot` / `Inkling2MemorySizingTests`, or disable via
-  `DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` on memory-constrained hosts.
+  for model lifetime (freed on `invalidateDecodeProjections()` / `deinit`).
+  For Inkling 2 Mini checkpoint geometry (24 layers: 18 sliding + 6 full, 12
+  loop layers, 20 NVFP4 layers `0..19` + 4 MXFP8 layers `20..23`, `H = 2304`,
+  `heads = 24`, `kvHeads = 8`, `headDim = 128`, `dRel = 16`, `E = 128`,
+  `I = 1152`, `V = 131072`):
+  - `Inkling2BytesProjection` retains BOTH `packed` (75% of BF16) AND
+    `packedPreTile`/`packedTile` (75% of BF16) = **~150%** of raw BF16 on
+    pre-tiled attention input + `oProj` banks (`1,934,917,632 B` / `1.80 GiB`),
+    and **~75%** of raw BF16 on non-tiled banks (`lmHead`, routers, loop
+    controllers: `471,564,288 B` / `449.72 MiB`) — subtotal `2,406,481,920 B`
+    (`2.24 GiB`, plus `< 1%` outlier escape tables).
+  - NVFP4 `Inkling2ExpertWeightTiles` (`gateUp` + `down`, 100% of NVFP4 expert
+    weights across 20 layers) = `10,192,158,720 B` (`9.49 GiB`), plus
+    `Inkling2NVFP4Scales5` (`SC5_MODE6`/`SC5_MODE1` + `SC5_MODE3`, 55.6–66.7%
+    of scales) = `754,974,720–849,346,560 B` (`0.70–0.79 GiB`).
+  - MXFP8 `Inkling2MXPlane` (`gateUp` + `down`, 100% of MXFP8 expert weights
+    across 4 layers) = `4,076,863,488 B` (`3.80 GiB`), plus `SC3` scales
+    (44.4% of scales) = `56,623,104 B` (`0.05 GiB`).
+  - `Inkling2Kernels.halfCopies` (optional FP32 router/projection half copies)
+    `< 20 MiB`.
+  - **Grand total extra resident GPU memory (default-on):** **`~16.3–16.4 GiB`
+    (`~17.5–17.6 GB`)** on top of base checkpoint weights (`0 B` when
+    `DARKBLOOM_INKLING2_LOSSLESS_CODEC=0`). Follow up in `d-inference` to
+    account for these resident buffers in `SlotSizingSnapshot` /
+    `Inkling2MemorySizingTests`, or disable via
+    `DARKBLOOM_INKLING2_LOSSLESS_CODEC=0` on memory-constrained hosts.
 - Tests: `Inkling2DecodeSwitchesTests`, `Inkling2DecodeCodecsAndPaged8Tests`.

@@ -24,7 +24,7 @@ enum Inkling2DecodeSwitches {
 
     /// Master kill switch (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=0`) disabling all
     /// GPU-verified 0-ULP decode codecs (12-bit BF16 window, NVFP4 SC5/SC5_MODE6
-    /// + weight tiles/bitrev, MXFP8 SC3 + plane + Pair6) and their warmup caches.
+    /// + weight tiles/bitrev, MXFP8 SC3 + plane) and their warmup caches.
     static let losslessCodecEnabled: Bool = envFlag(losslessCodecKey)
     @TaskLocal static var losslessCodecOverride: Bool? = nil
     static var losslessCodecActive: Bool { losslessCodecOverride ?? losslessCodecEnabled }

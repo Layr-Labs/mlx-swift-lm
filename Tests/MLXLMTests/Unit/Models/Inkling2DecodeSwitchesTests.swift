@@ -21,6 +21,17 @@ extension UnitTests {
                 "DARKBLOOM_INKLING2_CODED_PROJECTIONS",
                 "DARKBLOOM_INKLING2_W21_RING_BIAS",
                 "DARKBLOOM_INKLING2_FUSED_ATTN_PREP",
+                "DARKBLOOM_INKLING2_FUSED_LAYER",
+                "DARKBLOOM_INKLING2_REFERENCE_ROUNDING",
+                "DARKBLOOM_INKLING2_POSTMLP_1D",
+                "DARKBLOOM_INKLING2_EXPERT_WTILE_UP",
+                "DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN",
+                "DARKBLOOM_INKLING2_NVFP4_SC5",
+                "DARKBLOOM_INKLING2_SC5_MODE6",
+                "DARKBLOOM_INKLING2_MXFP8_SC3",
+                "DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED",
+                "DARKBLOOM_INKLING2_PREFILL_UNEMBED",
+                "DARKBLOOM_INKLING2_OPROJ_POSTATTN",
             ]
             for key in keys {
                 #expect(Inkling2DecodeSwitches.envFlag(key, environment: [:]), "\(key) unset")
@@ -44,11 +55,47 @@ extension UnitTests {
                     environment: ["DARKBLOOM_INKLING2_CODEC_LOG": " 1 "]))
         }
 
+        @Test func liveBitrevAndExpertGroupKnobParsers() {
+            // Exercise `Inkling2ExpertWeightTiles.parseBitrevMode` directly (not only `envFlag`).
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode(nil) == 1)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("") == 1)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("   ") == 1)
+            for off in ["0", " 0 ", "false", "FALSE", "\toff\n", "no"] {
+                #expect(
+                    Inkling2ExpertWeightTiles.parseBitrevMode(off) == 0,
+                    "DEC_BITREV=\(off) must parse to 0")
+            }
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("1") == 1)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode(" 1 ") == 1)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("2") == 2)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode(" 2\n") == 2)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("99") == 1)
+            #expect(Inkling2ExpertWeightTiles.parseBitrevMode("invalid") == 1)
+
+            // Exercise `Inkling2Kernels.expertGroupKnob` directly for `DARKBLOOM_INKLING2_MOE_PLANE_STREAM`.
+            let streamKey = "DARKBLOOM_INKLING2_MOE_PLANE_STREAM"
+            #expect(Inkling2Kernels.expertGroupKnob(streamKey, default: 1, environment: [:]) == 1)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: "0"]) == 0)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: "1"]) == 1)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: "2"]) == 1)
+            #expect(
+                Inkling2Kernels.expertGroupKnob(
+                    streamKey, default: 1, environment: [streamKey: "bad"]) == 1)
+        }
+
         @Test func taskLocalKillSwitchesDisableTargets() {
+            let probeWeight = MLXArray.zeros([128, 128], dtype: .bfloat16)
             Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
                 #expect(!Inkling2DecodeSwitches.losslessCodecActive)
                 #expect(!Inkling2BytesProjection.active)
                 #expect(!Inkling2BytesProjection.projectionPairsEnabled)
+                #expect(Inkling2BytesProjection.coded(probeWeight) == nil)
             }
 
             Inkling2DecodeSwitches.$paged8Override.withValue(false) {

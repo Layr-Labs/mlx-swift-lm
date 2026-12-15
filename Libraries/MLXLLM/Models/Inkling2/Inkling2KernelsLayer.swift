@@ -4192,12 +4192,11 @@ extension Inkling2Kernels {
 
     /// `DARKBLOOM_INKLING2_POSTMLP_1D=0` keeps 2D-parallel `postMLPCapture2DKernel`
     /// (default on: 1D single-pass `tg=64`, zero redundant expert combine reads).
-    static let postMLPCapture1DEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POSTMLP_1D"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let postMLPCapture1DEnabled: Bool = Inkling2DecodeSwitches.envFlag(
+        "DARKBLOOM_INKLING2_POSTMLP_1D")
     @TaskLocal static var postMLPCapture1DOverride: Bool? = nil
+    /// Test-only hook invoked whenever `decoderLayer` executes (never when it falls back to `nil`).
+    @TaskLocal static var decoderLayerInvocationHook: (@Sendable () -> Void)? = nil
     /// `DARKBLOOM_INKLING2_POSTMLP_PAR_RANK` (default 1): the 1D capture kernel ranks each row's
     /// TOPK expert slots with one thread per slot (ROWS x TOPK threads, 8 comparisons each) instead
     /// of one thread per row (TOPK x TOPK comparisons in a chain) before its first barrier. Same
@@ -5592,9 +5591,7 @@ extension Inkling2Kernels {
                     stepHint: step.passRoutingHint)
                 : nil
             let moeTouchW: MLXArray
-            if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0
-                && expertMxPair6MaxB == 0
-            {
+            if prediction != nil && prep.gateUp.format == .mxfp8 && (expertMoeR2Opt & 4) != 0 {
                 moeTouchW = Inkling2MXPlane.decode(prep.gateUp.weight) ?? prep.gateUp.weight
             } else if prediction != nil && prep.gateUp.format == .nvfp4
                 && Inkling2ExpertWeightTiles.upEnabled
@@ -5969,6 +5966,7 @@ extension Inkling2Kernels {
         }
         let output = finished[0].reshaped(b, l, h)
         Inkling2Diagnostics.section?("post-mlp", [output, finished[2]])
+        decoderLayerInvocationHook?()
         return output
     }
 }
