@@ -325,6 +325,7 @@ struct Qwen4ExpBatchedSparseQSATests {
                 rows.append(row)
             }
             let slotsPerQuery = Qwen4ExpCompactQSA.slotsPerQuery
+            for row in rows { row.gatherV2 = true }
             for width in [1, 2, 3, 4] {
                 let batch = PagedSelectedBlockBatch(capacity: lengths.count * width)
                 var alone: [(keys: MLXArray, values: MLXArray)] = []
@@ -406,6 +407,7 @@ struct Qwen4ExpBatchedSparseQSATests {
                                     layerKinds: [Self.kind], promptLength: 0, maxLength: 4_096)
                                 pool.states.append(state)
                                 let row = try #require(state[0] as? PagedSequenceKV)
+                                row.gatherV2 = true
                                 let (keys, values) = Self.randomKV(
                                     [2, length, 256],
                                     seed: 12_000 + UInt64(caseIndex * 20 + index) * 2)

@@ -78,8 +78,14 @@ struct Qwen4SelectedBlockGatherTests {
                 let indices = Qwen4ExpCompactQSA.tokenIndices(
                     selected: selected, offset: offset, keyTokens: length)
                 let today = row.gatherSelected(indices)
+                row.gatherV2 = false
+                let parent = row.gatherSelectedBlocks(
+                    selected, queryOffset: offset, keyTokens: length)
+                row.gatherV2 = true
                 let fused = row.gatherSelectedBlocks(
                     selected, queryOffset: offset, keyTokens: length)
+                #expect(Self.bytes(fused.keys) == Self.bytes(parent.keys))
+                #expect(Self.bytes(fused.values) == Self.bytes(parent.values))
                 #expect(fused.keys.shape == today.keys.shape)
                 #expect(fused.values.shape == today.values.shape)
                 #expect(
@@ -180,8 +186,10 @@ struct Qwen4SelectedBlockGatherTests {
                 let offset = length - width
                 let selected = Self.selectedBlocks(
                     offset: offset, width: width, seed: UInt64(9700 + i * 10 + width))
+                row.gatherV2 = false
                 let alone = row.gatherSelectedBlocks(
                     selected, queryOffset: offset, keyTokens: length)
+                row.gatherV2 = true
                 let reshapedK = alone.keys
                     .reshaped([kvHeads, width, PagedSelectedBlockGather.slotsPerQuery, headDim])
                     .transposed(1, 0, 2, 3)
@@ -231,6 +239,7 @@ struct Qwen4SelectedBlockGatherTests {
         defer { backend.release(states) }
         let row = try #require(states[0] as? PagedSequenceKV)
         let group = backend.pool.group(row.groupKey)
+        row.gatherV2 = true
 
         func verify(seed: UInt64, label: String) {
             let length = row.absoluteOffset

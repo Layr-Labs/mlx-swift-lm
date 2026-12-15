@@ -7,10 +7,11 @@
   tokens. Use `0`/`false`/`no`/`off` per switch to restore legacy arithmetic.
 - **Paged KV and selected gather**: Shared segments still target 64 MiB.
   Identified long-context A3B pools can use 512 MiB on M5; set
-  `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64` to roll back. Selected gather caches
+  `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64` to roll back. On M5 Ultra, A3B selected gather caches
   slot metadata and vectorizes copies. Segment refcounts cost expected O(1)
   per changed page. Rewinds reuse the uploaded prefix; extension and COW
-  still upload the full page table.
+  still upload the full page table. `DARKBLOOM_QWEN4_QSA_GATHER_V2=0` restores
+  the scalar fused gather and parent page-table planning.
 - **Wide decode scorer & multi-TG 11-bit coalesced radix Top-K**: A3B on M5
   Ultra only; `DARKBLOOM_QWEN4_QSA_SELECTOR_V2=0` restores the parent selector.
   Folded the
@@ -23,10 +24,14 @@
 - **M5 Ultra batched sparse decode**: Multi-column verify (`L = 2...6`) is
   opt-in with `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1` and V2. M5 Max keeps
   per-row execution.
-- **Long-context memory, sidecar donation, & MTP rollback**: Bounded
+- **Long-context memory, sidecar donation, & MTP rollback**: A3B on M5 Ultra
+  uses bounded mirrors (`DARKBLOOM_QWEN4_MIRROR_BOUNDED=0` restores doubling)
+  and index capacity reuse (`DARKBLOOM_QWEN4_INDEX_CAPACITY_V2=0` restores
+  the parent growth, rollback and B1 evaluation policy). Bounded
   `PagedLayerCache.mirrorCapacity` (16K-token steps above 32K) and
   `Qwen4ExpPooledIndex.growthCapacity` (4,096-block steps above 8,192 blocks),
-  added balanced 64-aligned score-tile splits past 128K, preserved capacity
+  added balanced score tiles for A3B on M5 (`DARKBLOOM_QWEN4_QSA_SCORE_BALANCE=0`
+  keeps the parent budget cap), preserved capacity
   buffers across `reconcileCommittedFrontier` and `Qwen4ExpMTP.trim`, included
   B=1 Qwen4 indexer sidecars in `innerState()` for in-place donation, and wired
   `Qwen4ExpDecodeSelector` into `Qwen4ExpGatheredQSA.attendDecode`.

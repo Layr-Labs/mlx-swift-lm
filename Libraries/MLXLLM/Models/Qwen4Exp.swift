@@ -997,6 +997,7 @@ final class Qwen4ExpAttention: Module {
     /// (`Qwen4ExpGatheredQSA.scoreTileApplies`: `qwen4_moe` by default).
     let scoreTile: Bool
     let inexactPrefill: Bool
+    let cachePolicy: Qwen4CachePolicy
     /// Mirror-less prompt chunks gather one bounded range and end the layer
     /// (`Qwen4ExpPrefillMirror.boundedGatherApplies`: `qwen4_moe` by default).
     let boundedPrefillGather: Bool
@@ -1084,6 +1085,7 @@ final class Qwen4ExpAttention: Module {
         self.releasesPrefillMirror = Qwen4ExpPrefillMirror.releaseApplies(modelType: args.modelType)
         self.scoreTile = Qwen4ExpGatheredQSA.scoreTileApplies(modelType: args.modelType)
         self.inexactPrefill = Qwen4ExpInexactOptIn.qualified(modelType: args.modelType)
+        self.cachePolicy = Qwen4CachePolicy(modelType: args.modelType)
         self.boundedPrefillGather = Qwen4ExpPrefillMirror.boundedGatherApplies(
             modelType: args.modelType)
         self.chargedPrefillMirror = Qwen4ExpPrefillMirror.chargedApplies(modelType: args.modelType)
@@ -1097,7 +1099,8 @@ final class Qwen4ExpAttention: Module {
         self.batchedSparseSelect =
             decodeSelector && batchedSparseRows
             && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
-        self.batchedSparseVerify = selectorV2 && Qwen4ExpBatchedSparseQSA.verifyEnabled()
+        self.batchedSparseVerify =
+            selectorV2 && cachePolicy.gather && Qwen4ExpBatchedSparseQSA.verifyEnabled()
         self.wideSparseSelect =
             selectorV2 && batchedSparseSelect
             && Qwen4ExpWideSelect.applies(modelType: args.modelType)
@@ -1185,6 +1188,7 @@ final class Qwen4ExpAttention: Module {
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
                     && B <= maximumBatchRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
+        cachePolicy.bind(cache)
         // Decode and verification windows end their rows' prefill mirrors
         // before any K/V write (`Qwen4ExpPrefillMirror.release`).
         if releasesPrefillMirror { Qwen4ExpPrefillMirror.release(cache, rows: L) }
@@ -1249,6 +1253,7 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
             }
             let scope = rowProvider.qwen4BeginBatchScope()
+            for view in scope.caches { cachePolicy.bind(view) }
             precondition(scope.caches.count == B, "Qwen4 QSA batch/cache row mismatch")
             let indexProjection = (folded?[3] ?? qwen4Linear(indexer.indexQKProj, x)).reshaped(
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)

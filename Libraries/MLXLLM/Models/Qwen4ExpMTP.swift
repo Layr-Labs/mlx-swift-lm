@@ -937,13 +937,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             return max(0, cacheOffset - roundValidHistoryOffset)
         }
 
-        /// Qwen4 index sidecars held by this B1 request's `CBv2LayerCache`s.
-        /// `CBv2LayerCache.innerState()` already includes these arrays for B1
-        /// rows, so `materializedBytes` and evaluation target lists must not
-        /// append `qwen4Sidecars` a second time.
+        /// Legacy B1 caches omit the sidecars from innerState. V2 includes them.
+        var cacheRoots: [MLXArray] {
+            let roots = caches.flatMap { $0.innerState() }
+            return roots + sidecars(omittedOnly: true)
+        }
+
         var qwen4Sidecars: [MLXArray] {
-            caches.compactMap { $0 as? CBv2LayerCache }.flatMap { layer in
-                [
+            sidecars(omittedOnly: false)
+        }
+
+        private func sidecars(omittedOnly: Bool) -> [MLXArray] {
+            caches.compactMap { $0 as? CBv2LayerCache }.flatMap { layer -> [MLXArray] in
+                if omittedOnly && layer.qwen4IndexCapacityV2 { return [] }
+                return [
                     layer.qwen4IndexKeys, layer.qwen4IndexPositionIds,
                     layer.qwen4PooledIndexKeys,
                 ].compactMap { $0 }
@@ -952,7 +959,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
 
         var materializedBytes: Int {
             let arrays =
-                caches.flatMap { $0.innerState() }
+                cacheRoots
                 + backlogHidden + backlogTokens
                 + [targetHiddenFrontier].compactMap { $0 }
                 + roundTrustedHidden + roundTrustedTokens + roundRoots
@@ -2165,13 +2172,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                                         hidden: hidden, tokens: tokens, cache: state.caches)
                                 },
                                 materialize: { output in
-                                    // A chunk boundary must drain the graph (including
-                                    // the B1 sidecars returned by CBv2LayerCache.innerState()).
+                                    // Drain the graph including B1 sidecars at chunk boundaries.
                                     // Original trusted observations stay owned until settlement.
                                     CBv2DeferredHostFill.resolveBeforeEvaluation()
                                     eval(
                                         [output.mixed, output.residual]
-                                            + state.caches.flatMap { $0.innerState() })
+                                            + state.cacheRoots)
                                 })
                         } else {
                             output = moduleForward(
@@ -2211,7 +2217,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 return (draft, lastResidual)
             },
             targets: { result in
-                [result.0, result.1] + state.caches.flatMap { $0.innerState() }
+                [result.0, result.1] + state.cacheRoots
             })
 
         if isFirstStep {
@@ -2760,7 +2766,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         state.roundDraftSteps = 1
         state.roundValidHistoryOffset = state.cacheOffset
 
-        eval([draft, lastResidual] + state.caches.flatMap { $0.innerState() })
+        eval([draft, lastResidual] + state.cacheRoots)
         _ = forward(
             hidden: lastResidual, tokens: draft.reshaped([1, 1]), cache: state.caches)
         return (draft, lastResidual)
@@ -2772,7 +2778,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
-        return state.caches.flatMap { $0.innerState() }
+        return state.cacheRoots
             + state.backlogHidden + state.backlogTokens
             + [state.targetHiddenFrontier].compactMap { $0 }
             + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
@@ -2946,7 +2952,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             hidden: mixed, shortlist: nil, chained: false,
             maximumHostToken: state.maximumHostToken)
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: residual)
-        return [draft, residual] + state.caches.flatMap { $0.innerState() }
+        return [draft, residual] + state.cacheRoots
     }
 
     /// Cohort prefold (`B > 1`): folds all `B` rows' verify windows through the
@@ -3022,7 +3028,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             state.prefold = Prefold(
                 baseOffset: bases[row], width: width,
                 draft: drafts[row], residual: pickedResidual[row ..< row + 1])
-            targets.append(contentsOf: state.caches.flatMap { $0.innerState() })
+            targets.append(contentsOf: state.cacheRoots)
         }
         return targets
     }
@@ -3106,6 +3112,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
                 row.rollback(rollback)
             }
             layer.setRows(layer.rows)
+            if !layer.qwen4IndexCapacityV2 {
+                if offset > 0 {
+                    layer.qwen4IndexKeys = Qwen4ExpIndexCapacity.logicalTokens(keys, length: offset)
+                    layer.qwen4IndexPositionIds = Qwen4ExpIndexCapacity.logicalPositions(
+                        positions, length: offset)
+                }
+                continue
+            }
             if offset > 0 {
                 // Keep capacity buffers intact on rollback only when the
                 // pre-rollback initialized frontier already covers `offset`

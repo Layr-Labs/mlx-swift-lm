@@ -1072,11 +1072,16 @@ final class Qwen4ExpQSATests: XCTestCase {
         // Above 8,192 blocks (32K tokens), grow in bounded 4,096-block (16K-token)
         // increments instead of doubling 32K -> 65K blocks.
         XCTAssertEqual(
-            Qwen4ExpPooledIndex.growthCapacity(current: 8192, needed: 8193, step: 2048), 12288)
+            Qwen4ExpPooledIndex.growthCapacity(current: 8192, needed: 8193, step: 2048), 16384)
         XCTAssertEqual(
-            Qwen4ExpPooledIndex.growthCapacity(current: 32768, needed: 32769, step: 2048), 36864)
+            Qwen4ExpPooledIndex.growthCapacity(
+                current: 8192, needed: 8193, step: 2048, bounded: true), 12288)
         XCTAssertEqual(
-            Qwen4ExpPooledIndex.growthCapacity(current: 49152, needed: 50000, step: 2048), 53248)
+            Qwen4ExpPooledIndex.growthCapacity(
+                current: 32768, needed: 32769, step: 2048, bounded: true), 36864)
+        XCTAssertEqual(
+            Qwen4ExpPooledIndex.growthCapacity(
+                current: 49152, needed: 50000, step: 2048, bounded: true), 53248)
     }
 
     func testPooledIndexExtendMatchesFullRecompute() {
@@ -1209,6 +1214,14 @@ final class Qwen4ExpQSATests: XCTestCase {
         cache.qwen4PooledIndexBlocks = 2
 
         // Three rejected columns roll the committed frontier from 8 to 5.
+        let bank = cache.qwen4PooledIndexKeys
+        Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+            cache: cache, committedTokens: 5, compressRatio: ratio)
+        XCTAssertEqual(cache.qwen4PooledIndexKeys?.shape, [1, 1, 4])
+        cache.qwen4PooledIndexKeys = bank
+        cache.qwen4PooledIndexBlocks = 2
+        Qwen4CachePolicy(modelType: "qwen4_moe", gpu: "Apple M5 Ultra", environment: [:]).bind(
+            cache)
         // Capacity buffer stays intact; only the logical block frontier rewinds.
         Qwen4ExpPooledIndex.reconcileCommittedFrontier(
             cache: cache, committedTokens: 5, compressRatio: ratio)
@@ -1262,16 +1275,24 @@ final class Qwen4ExpQSATests: XCTestCase {
         cache.qwen4IndexKeys = MLXArray.zeros([1, 16, 4], dtype: .bfloat16)
         cache.qwen4IndexPositionIds = MLXArray.zeros([1, 16], dtype: .int32)
         cache.qwen4PooledIndexKeys = MLXArray.zeros([1, 4, 4], dtype: .bfloat16)
+        XCTAssertEqual(cache.innerState().count, baseCount)
+        Qwen4CachePolicy(modelType: "qwen4_moe", gpu: "Apple M5 Ultra", environment: [:]).bind(
+            cache)
         XCTAssertEqual(cache.innerState().count, baseCount + 3)
 
         // Mirror capacity uses bounded 16,384-token increments above 32,768 tokens.
         XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 2048, maximum: 1 << 20), 16384)
         XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 10000, maximum: 1 << 20), 20480)
-        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 32768, maximum: 1 << 20), 32768)
-        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 34816, maximum: 1 << 20), 49152)
-        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 131072, maximum: 1 << 20), 131072)
-        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 133120, maximum: 1 << 20), 147456)
-        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 200000, maximum: 262144), 212992)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 32768, maximum: 1 << 20, bounded: true), 32768)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 34816, maximum: 1 << 20, bounded: true), 49152)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 131072, maximum: 1 << 20, bounded: true), 131072)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 133120, maximum: 1 << 20, bounded: true), 147456)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 200000, maximum: 262144, bounded: true), 212992)
 
         // DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR=0 disables the decode selector
         // and non-qwen4_moe targets stay gated off.

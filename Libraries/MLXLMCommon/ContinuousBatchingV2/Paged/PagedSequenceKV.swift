@@ -65,6 +65,15 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var tableVersion: Int = 0
     private var selectedGatherPlanVersion = -1
     private var selectedGatherPlan: PagedSelectedGather.Plan?
+    var gatherV2 = false {
+        didSet {
+            guard gatherV2 != oldValue else { return }
+            selectedGatherPlan = nil
+            selectedGatherPlanVersion = -1
+            invalidateDevicePageTable()
+            rebuildSegmentRefCounts()
+        }
+    }
     /// Expected O(1) per changed page. Rollback visits each removed page;
     /// membership changes require sorting the remaining segment IDs.
     private var segmentRefCounts: [Int: Int] = [:]
@@ -475,8 +484,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
                     pool.deferFreePages(
                         group: groupKey, pages: table[keepPages...].reversed())
                 }
-                for page in table[keepPages...] {
-                    recordSegmentRefRemoved(page)
+                if gatherV2 {
+                    for page in table[keepPages...] { recordSegmentRefRemoved(page) }
                 }
                 table.removeSubrange(keepPages...)
                 devicePageTableSyncedPrefix = min(devicePageTableSyncedPrefix, keepPages)
@@ -667,7 +676,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     }
 
     private func recordSegmentRefAdded(_ page: Int32) {
-        guard let layout = pool.group(groupKey).segmentLayout else { return }
+        guard gatherV2, let layout = pool.group(groupKey).segmentLayout else { return }
         let segment = layout.segmentIndex(page: page)
         let count = (segmentRefCounts[segment] ?? 0) + 1
         segmentRefCounts[segment] = count
@@ -675,7 +684,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     }
 
     private func recordSegmentRefRemoved(_ page: Int32) {
-        guard let layout = pool.group(groupKey).segmentLayout else { return }
+        guard gatherV2, let layout = pool.group(groupKey).segmentLayout else { return }
         let segment = layout.segmentIndex(page: page)
         guard let previous = segmentRefCounts[segment] else {
             preconditionFailure(
@@ -693,7 +702,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         segmentRefCounts.removeAll(keepingCapacity: true)
         sortedSegmentIDs.removeAll(keepingCapacity: true)
         sortedSegmentIDsDirty = false
-        guard let layout = pool.group(groupKey).segmentLayout else { return }
+        guard gatherV2, let layout = pool.group(groupKey).segmentLayout else { return }
         for page in table {
             segmentRefCounts[layout.segmentIndex(page: page), default: 0] += 1
         }
@@ -717,6 +726,12 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
 
     private func ensureSelectedGatherPlan() -> PagedSelectedGather.Plan {
         if selectedGatherPlanVersion == tableVersion, let plan = selectedGatherPlan {
+            return plan
+        }
+        if !gatherV2 {
+            let plan = PagedSelectedGather.prepare(group: pool.group(groupKey), pages: table)
+            selectedGatherPlan = plan
+            selectedGatherPlanVersion = tableVersion
             return plan
         }
         let deviceTable: MLXArray
@@ -798,7 +813,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         let plan = ensureSelectedGatherPlan()
         return PagedSelectedBlockGather.gather(
             group: group, plan: plan, selected: selected,
-            queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset)
+            queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset,
+            vectorized: gatherV2)
     }
 
     /// Tests: the table version the selected-gather plan was built for (-1
@@ -811,7 +827,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// `queries` queries of this row (`PagedSelectedBlockGather.accepts`).
     /// Checked before the write.
     func canGatherSelectedBlocks(queries: Int = 1, into batch: PagedSelectedBlockBatch) -> Bool {
-        supportsQwen4SelectedBlockGather
+        supportsQwen4SelectedBlockGather && (queries == 1 || gatherV2)
             && PagedSelectedBlockGather.accepts(
                 group: pool.group(groupKey), batch: batch, queries: queries)
     }
@@ -830,7 +846,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return PagedSelectedBlockGather.gather(
             group: group, plan: plan, selected: selected,
             queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset,
-            into: batch)
+            into: batch, vectorized: gatherV2)
     }
 
     /// Oldest absolute position this row still physically holds.

@@ -4,6 +4,32 @@ import XCTest
 @testable import MLXLMCommon
 
 final class Qwen4PerformanceDefaultsTests: XCTestCase {
+    func testCachePolicyAndParentGrowth() {
+        typealias Policy = Qwen4CachePolicy
+        let flags = [Policy.gatherFlag, Policy.mirrorFlag, Policy.indexFlag]
+        func settings(_ model: String, _ gpu: String, _ env: [String: String]) -> [Bool] {
+            let p = Policy(modelType: model, gpu: gpu, environment: env)
+            return [p.gather, p.mirror, p.index]
+        }
+        let ultra = "Apple M5 Ultra"
+        let forced = Dictionary(uniqueKeysWithValues: flags.map { ($0, "1") })
+        for model in ["qwen4_moe", "qwen4_moe_text"] {
+            XCTAssertEqual(settings(model, ultra, [:]), [true, true, true])
+            for flag in flags {
+                XCTAssertEqual(settings(model, ultra, [flag: "0"]), flags.map { $0 != flag })
+            }
+            for gpu in ["Apple M5 Max", "Apple M4", ""] {
+                XCTAssertEqual(settings(model, gpu, forced), [false, false, false])
+            }
+        }
+        XCTAssertEqual(settings("qwen4_exp", ultra, forced), [false, false, false])
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(needed: 16_385, maximum: 131_072, growth: true), 36_864)
+        XCTAssertEqual(
+            PagedLayerCache.mirrorCapacity(
+                needed: 16_385, maximum: 131_072, growth: true, bounded: true), 32_768)
+    }
+
     func testSelectorV2RequiresUltraAndBothSwitches() {
         typealias Selector = Qwen4ExpDecodeSelector
         let ultra = "Apple M5 Ultra"

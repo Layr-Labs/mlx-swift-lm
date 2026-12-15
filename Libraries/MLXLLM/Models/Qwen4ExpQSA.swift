@@ -1253,9 +1253,13 @@ enum Qwen4ExpPooledIndex: Sendable {
     /// Grow geometrically up to `4 * step` (8,192 blocks = 32K tokens), then in
     /// bounded `2 * step` (4,096 blocks = 16K tokens) increments instead of
     /// doubling 32K -> 65K blocks.
-    static func growthCapacity(current: Int, needed: Int, step: Int) -> Int {
+    static func growthCapacity(current: Int, needed: Int, step: Int, bounded: Bool = false) -> Int {
         let step = max(1, step)
         let needed = max(0, needed)
+        if !bounded {
+            let stepped = ((needed + step - 1) / step) * step
+            return max(stepped, current > 0 ? 2 * current : step)
+        }
         if current >= needed { return current }
         let stepped =
             needed > Int.max - (step - 1)
@@ -1301,7 +1305,10 @@ enum Qwen4ExpPooledIndex: Sendable {
     ) {
         let committedBlocks = max(0, committedTokens) / max(1, compressRatio)
         guard cache.qwen4PooledIndexBlocks > committedBlocks else { return }
-        if committedBlocks == 0 {
+        if !cache.keepsIndexCapacity {
+            cache.qwen4PooledIndexKeys = logicalKeys(
+                cache.qwen4PooledIndexKeys, blocks: committedBlocks)
+        } else if committedBlocks == 0 {
             cache.qwen4PooledIndexKeys = nil
         }
         cache.qwen4PooledIndexBlocks = committedBlocks
@@ -1313,6 +1320,7 @@ enum Qwen4ExpPooledIndex: Sendable {
     static func extend(
         stored: MLXArray?,
         storedBlocks: Int,
+        bounded: Bool = false,
         indexKeys: MLXArray,
         indexPositionIds: MLXArray,
         compressRatio: Int,
@@ -1347,7 +1355,7 @@ enum Qwen4ExpPooledIndex: Sendable {
         } else {
             let step = max(1, tokenStep / max(1, compressRatio))
             let grown = growthCapacity(
-                current: buffer?.dim(1) ?? 0, needed: completeBlocks, step: step)
+                current: buffer?.dim(1) ?? 0, needed: completeBlocks, step: step, bounded: bounded)
             bank = MLXArray.zeros(
                 [suffix.dim(0), grown, suffix.dim(-1)], dtype: suffix.dtype)
             if let buffer, start > 0 {
@@ -1380,6 +1388,7 @@ enum Qwen4ExpPooledIndex: Sendable {
         let (keys, blocks) = extend(
             stored: cache.qwen4PooledIndexKeys,
             storedBlocks: cache.qwen4PooledIndexBlocks,
+            bounded: cache.keepsIndexCapacity,
             indexKeys: indexKeys,
             indexPositionIds: positions,
             compressRatio: compressRatio,

@@ -253,6 +253,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// bank no longer drops it), until the row's first decode or verification
     /// window releases it, the row is released, or the cache goes.
     public var qwen4ChargedMirror = false
+    private var boundedMirror = false
+    private(set) var qwen4IndexCapacityV2 = false
+
+    func configureQwen4Cache(_ policy: Qwen4CachePolicy) {
+        boundedMirror = policy.mirror
+        qwen4IndexCapacityV2 = policy.index
+        for row in pagedRows { row.gatherV2 = policy.gather }
+    }
     /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): a charged mirror needs the pool's
     /// admission (`PagedKVPool.memoryAdmission`). On a pool with none bound the
     /// reservation is refused, so the chunk takes the bounded gather (the same
@@ -319,12 +327,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     @TaskLocal package static var mirrorGrowthOverride: (Int, Int)?
 
     static func mirrorCapacity(
-        needed: Int, maximum: Int, growth: Bool = PagedLayerCache.mirrorGrowthEnabled
+        needed: Int, maximum: Int, growth: Bool = PagedLayerCache.mirrorGrowthEnabled,
+        bounded: Bool = false
     ) -> Int {
         guard growth else { return maximum }
         let (minimum, granule) = mirrorGrowthOverride ?? (mirrorMinimumTokens, mirrorGranuleTokens)
         let wanted: Int
-        if mirrorGrowthOverride == nil && needed > mirrorLargeThresholdTokens / 2 {
+        if bounded && mirrorGrowthOverride == nil && needed > mirrorLargeThresholdTokens / 2 {
             let step = mirrorLargeStepTokens
             let stepped =
                 needed > Int.max - (step - 1)
@@ -2039,7 +2048,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             return nil
         }
         if let existing = mirror, existing.keys.dim(2) < end - start {
-            let grown = Self.mirrorCapacity(needed: end - start, maximum: maximum)
+            let grown = Self.mirrorCapacity(
+                needed: end - start, maximum: maximum, bounded: boundedMirror)
             let held = existing.count
             let keys = MLXArray.zeros(
                 [1, chunkKeys.dim(1), grown, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
@@ -2073,7 +2083,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             let capacity =
                 qwen4ChargedMirror
                 ? min(maximum, max(end - start, Self.qwen4MirrorPromptEnd(row) - start))
-                : Self.mirrorCapacity(needed: end - start, maximum: maximum)
+                : Self.mirrorCapacity(needed: end - start, maximum: maximum, bounded: boundedMirror)
             let keys = MLXArray.zeros(
                 [1, chunkKeys.dim(1), capacity, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
             let values = MLXArray.zeros(
@@ -2466,7 +2476,7 @@ extension PagedLayerCache: KVCache {
         }
         if pagedRows.count > 1 {
             arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
-        } else {
+        } else if qwen4IndexCapacityV2 {
             let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
                 $0
             }

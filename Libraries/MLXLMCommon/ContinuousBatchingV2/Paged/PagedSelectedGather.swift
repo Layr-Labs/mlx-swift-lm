@@ -272,7 +272,8 @@ extension PagedSelectedBlockGather {
     /// Returns the first slot (`slot ..< slot + W`).
     static func gather(
         group: PagedKVGroup, plan: PagedSelectedGather.Plan, selected: MLXArray,
-        queryOffset: Int, keyTokens: Int, length: Int, into batch: PagedSelectedBlockBatch
+        queryOffset: Int, keyTokens: Int, length: Int, into batch: PagedSelectedBlockBatch,
+        vectorized: Bool
     ) -> Int {
         precondition(
             selected.ndim == 3 && selected.dim(0) == 1 && (1 ... 6).contains(selected.dim(1))
@@ -290,16 +291,20 @@ extension PagedSelectedBlockGather {
         batch.geometry = (h, d, group.dtype)
         let slot = batch.claim(count: width)
         let count = width * slotsPerQuery
-        let tgX = copyThreads(headDim: d)
+        precondition(vectorized || width == 1)
+        let gridX = vectorized ? copyThreads(headDim: d) : d
+        let tgX = min(256, gridX)
+        let kernelForPass = vectorized ? batchedKernel : Qwen4LegacyGather.batchedKernel
         let rowElements = h * slotsPerQuery * d
         let rowBase = MLXArray([Int64(slot * rowElements), Int64(batch.capacity * rowElements)])
         let rows = [
             plan.table, selected, MLXArray([Int32(queryOffset), Int32(keyTokens)]),
             MLXArray([Int32(length)]),
         ]
-        let common: [(String, any KernelTemplateArg)] = [
+        var common: [(String, any KernelTemplateArg)] = [
             ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
         ]
+        if !vectorized { common.append(("R", count)) }
         PagedSelectedGatherInvocation.record(
             pages: plan.pageCount, segments: plan.segmentIDs.count,
             passes: batches.count, selectedRows: count)
@@ -329,14 +334,14 @@ extension PagedSelectedBlockGather {
             let tail = [MLXArray(bounds), MLXArray(valueOffsets), rowBase]
             if let destination = batch.destination {
                 fence =
-                    batchedKernel(bindings: bindingCount, fresh: false, zeroElse: first)(
+                    kernelForPass(bindingCount, false, first)(
                         storage + rows + [destination, fence] + tail, template: common,
-                        grid: (tgX, h, count), threadGroup: (tgX, 1, 1),
+                        grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                         outputShapes: [[1]], outputDTypes: [.int32])[0]
             } else {
-                let results = batchedKernel(bindings: bindingCount, fresh: true, zeroElse: true)(
+                let results = kernelForPass(bindingCount, true, true)(
                     storage + rows + [fence] + tail, template: common,
-                    grid: (tgX, h, count), threadGroup: (tgX, 1, 1),
+                    grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                     outputShapes: [[2, batch.capacity, h, slotsPerQuery, d], [1]],
                     outputDTypes: [group.dtype, .int32])
                 batch.destination = results[0]
@@ -401,7 +406,7 @@ enum PagedSelectedBlockGather {
         """
 
     private static let monolithic = MLXFast.metalKernel(
-        name: "cbv2_paged_selected_block_gather",
+        name: "cbv2_paged_selected_block_gather_v2",
         inputNames: ["keys", "values", "table", "selected", "q_offset", "length", "previous"],
         outputNames: ["output", "fence"],
         source: """
@@ -575,13 +580,13 @@ enum PagedSelectedBlockGather {
             let kernel =
                 first
                 ? MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_first\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_first\(bindings)",
                     inputNames: segments + rows + ["previous", "bounds", "value_offsets"],
                     outputNames: ["output", "fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: true),
                     ensureRowContiguous: true)
                 : MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_rest\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_rest\(bindings)",
                     inputNames: segments + rows + [
                         "output", "previous", "bounds", "value_offsets",
                     ],
@@ -610,14 +615,14 @@ enum PagedSelectedBlockGather {
             let kernel =
                 fresh
                 ? MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_batch_first\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_batch_first\(bindings)",
                     inputNames: segments + rows + [
                         "previous", "bounds", "value_offsets", "row_base",
                     ],
                     outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name:
-                        "cbv2_segment_selected_block_gather_batch_\(zeroElse ? "into" : "rest")\(bindings)",
+                        "cbv2_segment_selected_block_gather_v2_batch_\(zeroElse ? "into" : "rest")\(bindings)",
                     inputNames: segments + rows
                         + ["output", "previous", "bounds", "value_offsets", "row_base"],
                     outputNames: ["fence"], source: source, ensureRowContiguous: true,
@@ -640,7 +645,7 @@ enum PagedSelectedBlockGather {
     /// queryOffset, keyTokens), length)`.
     static func gather(
         group: PagedKVGroup, plan: PagedSelectedGather.Plan, selected: MLXArray,
-        queryOffset: Int, keyTokens: Int, length: Int
+        queryOffset: Int, keyTokens: Int, length: Int, vectorized: Bool
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(
             group.key.quantization == nil,
@@ -653,7 +658,8 @@ enum PagedSelectedBlockGather {
         let h = group.key.kvHeads
         let d = group.key.headDim
         let count = selected.dim(1) * slotsPerQuery
-        let tgX = copyThreads(headDim: d)
+        let gridX = vectorized ? copyThreads(headDim: d) : d
+        let tgX = min(256, gridX)
         let rows = [
             plan.table, selected, MLXArray([Int32(queryOffset), Int32(keyTokens)]),
             MLXArray([Int32(length)]),
@@ -664,10 +670,11 @@ enum PagedSelectedBlockGather {
         let outputShape = [2, 1, h, count, d]
         let output: MLXArray
         if group.segmentLayout == nil {
-            let results = monolithic(
+            let kernel = vectorized ? monolithic : Qwen4LegacyGather.monolithic
+            let results = kernel(
                 [group.kSlab, group.vSlab] + rows + [group.writeFence],
                 template: common,
-                grid: (tgX, h, count), threadGroup: (tgX, 1, 1),
+                grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                 outputShapes: [outputShape, [1]], outputDTypes: [group.dtype, .int32])
             output = results[0]
             group.writeFence = results[1]
@@ -678,6 +685,7 @@ enum PagedSelectedBlockGather {
                 pages: plan.pageCount, segments: plan.segmentIDs.count,
                 passes: batches.count, selectedRows: count)
             var fence = group.writeFence
+            let kernelForPass = vectorized ? segmentedKernel : Qwen4LegacyGather.segmentedKernel
             var destination: MLXArray?
             for batch in batches {
                 let bindingCount = PagedSegmentDispatchPlan.bindingClasses.first {
@@ -703,14 +711,14 @@ enum PagedSelectedBlockGather {
                 let tail = [MLXArray(bounds), MLXArray(valueOffsets)]
                 if let current = destination {
                     fence =
-                        segmentedKernel(bindings: bindingCount, first: false)(
+                        kernelForPass(bindingCount, false)(
                             storage + rows + [current, fence] + tail, template: common,
-                            grid: (tgX, h, count), threadGroup: (tgX, 1, 1),
+                            grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                             outputShapes: [[1]], outputDTypes: [.int32])[0]
                 } else {
-                    let results = segmentedKernel(bindings: bindingCount, first: true)(
+                    let results = kernelForPass(bindingCount, true)(
                         storage + rows + [fence] + tail, template: common,
-                        grid: (tgX, h, count), threadGroup: (tgX, 1, 1),
+                        grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                         outputShapes: [outputShape, [1]], outputDTypes: [group.dtype, .int32])
                     destination = results[0]
                     fence = results[1]

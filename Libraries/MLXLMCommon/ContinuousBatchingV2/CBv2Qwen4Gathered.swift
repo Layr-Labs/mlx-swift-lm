@@ -8,6 +8,39 @@
 import Foundation
 import MLX
 
+/// Resolve once per attention layer. Unidentified caches keep the parent policy.
+package struct Qwen4CachePolicy: Sendable {
+    package static let gatherFlag = "DARKBLOOM_QWEN4_QSA_GATHER_V2"
+    package static let mirrorFlag = "DARKBLOOM_QWEN4_MIRROR_BOUNDED"
+    package static let indexFlag = "DARKBLOOM_QWEN4_INDEX_CAPACITY_V2"
+    package let gather: Bool
+    package let mirror: Bool
+    package let index: Bool
+
+    package init(
+        modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        let qualified =
+            gpu == "Apple M5 Ultra"
+            && Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+        func enabled(_ flag: String) -> Bool {
+            qualified && Qwen4ExpInexactOptIn.isEnabled(flag, environment: environment)
+        }
+        gather = enabled(Self.gatherFlag)
+        mirror = enabled(Self.mirrorFlag)
+        index = enabled(Self.indexFlag)
+    }
+
+    package func bind(_ cache: any CBv2AttendingLayerCache) {
+        if let paged = cache as? PagedLayerCache {
+            paged.configureQwen4Cache(self)
+        } else if let layer = cache as? CBv2LayerCache {
+            layer.qwen4IndexCapacityV2 = index
+        }
+    }
+}
+
 /// Write K/V and keep the QSA indexer side-state without paying leftover
 /// dense SDPA. One request per view; experimental multirow models obtain
 /// independent views through `CBv2Qwen4BatchScopeProviding`.
@@ -43,6 +76,10 @@ public protocol CBv2Qwen4GatheredCache: AnyObject {
 }
 
 extension CBv2Qwen4GatheredCache {
+    package var keepsIndexCapacity: Bool {
+        (self as? CBv2LayerCache)?.qwen4IndexCapacityV2
+            ?? (self as? PagedLayerCache)?.qwen4IndexCapacityV2 ?? false
+    }
     public var qwen4HasWriteFault: Bool { false }
     public func qwen4ValidateProjectedKV(keys: MLXArray, values: MLXArray) -> Bool {
         !qwen4HasWriteFault
