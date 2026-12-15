@@ -7,11 +7,8 @@ import MLX
 
 /// One reserved cell. Only the final slice advances the prompt frontier.
 package final class CBv2PrefillLayerSlice {
-    static let stride =
-        Int(
-            ProcessInfo.processInfo.environment[
-                "DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"] ?? "") ?? 0
     let width: Int
+    var inputs: MLXArray?
     var states: [Int: CBv2RecurrentLayerState] = [:]
     package var limit = 0
     package var next = 0
@@ -439,8 +436,11 @@ extension EngineLoopV2 {
             && work.filter { !$0.isDecode && $0.samples }.count == 1
         for row in work where !row.isDecode && row.carry == nil {
             let rec = row.rec
-            let slice = rec.tokens[row.start ..< row.start + row.count]
-            let inputs = MLXArray(slice.map(Int32.init)).reshaped([1, row.count])
+            let inputs =
+                rec.prefillSlice?.inputs
+                ?? MLXArray(
+                    rec.tokens[row.start ..< row.start + row.count].map(Int32.init)
+                ).reshaped([1, row.count])
             let caches = eagerCaches(rowStates: [kvStates[rec.id]!])
             let diagnosticOffset =
                 logitDiagnostic == nil ? 0 : Self.positionOffset(kvStates[rec.id]!)
@@ -503,15 +503,15 @@ extension EngineLoopV2 {
                 }
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
-                let stride = CBv2PrefillLayerSlice.stride
+                let stride = scheduler.mixedPrefillLayers
                 let sharing = stride > 0 && work.contains { $0.isDecode || $0.carry != nil }
                 if rec.prefillSlice != nil
                     || (sharing && row.count >= 128 && positions == nil
-                        && multimodal == nil && scheduler.fixedPrefillChunkGrid == 2048
+                        && multimodal == nil
                         && CBv2NativePagedMTPWork.current == nil)
                 {
                     let slice = rec.prefillSlice ?? CBv2PrefillLayerSlice(width: row.count)
-                    slice.limit = sharing ? min(128, stride) : Int.max
+                    slice.limit = sharing ? stride : Int.max
                     evaluation.resume(slice)
                 }
                 let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
@@ -522,10 +522,13 @@ extension EngineLoopV2 {
                     }
                 }
                 if let slice = evaluation.layerSlice, let pending = slice.pending {
+                    slice.inputs = inputs
                     rec.prefillSlice = slice
                     rec.numComputedTokens = row.start
-                    prefillEvalTargets += [pending.0, pending.1, pending.2]
-                    prefillEvalTargets += evaluation.suspend(slice)
+                    // Submit with this turn's decode. Its readback is the fence;
+                    // don't also synchronously eval the suspended prompt.
+                    cacheInnerState += [pending.0, pending.1, pending.2]
+                    cacheInnerState += evaluation.suspend(slice)
                     continue
                 }
                 rec.prefillSlice = nil
@@ -593,7 +596,8 @@ extension EngineLoopV2 {
                     let packet = makeLogitDiagnostic(
                         logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
                         phase: "prefill", batchIndex: 0, batchSize: 1,
-                        seedToken: slice.last, cacheOffset: diagnosticOffset)
+                        seedToken: rec.tokens[row.start + row.count - 1],
+                        cacheOffset: diagnosticOffset)
                 {
                     diagnostics.append(packet)
                 }

@@ -311,6 +311,14 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
+        if capabilities.prefillPartitionIgnoresCompany,
+            modelType == "qwen4_moe_text" || modelType == "qwen4_moe",
+            hiddenSize == 2048, hiddenLayers == 40, numExperts == 256, numExpertsPerTok == 8
+        {
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
+            let layers = raw.flatMap(Int.init) ?? 2
+            capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
+        }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
         capabilities.topKFirstDrawVocabulary =
             Qwen4ExpTopKFirstDraw.applies(modelType: modelType) ? vocabularySize : 0

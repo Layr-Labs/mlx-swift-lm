@@ -19,6 +19,26 @@ import XCTest
 ///   with 63 / 64 / 65 / 127-row chunks.
 /// Like the lane's suite, these need DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1.
 final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
+    func testMixedLayerDefaultAndRollbackAreModelScoped() {
+        let key = "DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.hiddenLayers = 40
+        config.numExperts = 256
+        config.numExpertsPerTok = 8
+        Qwen4ExpKernelSupport.withEnvironment([
+            key: nil, Qwen4ExpMultirow.environmentKey: "1",
+            "DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL": "1",
+        ]) {
+            XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 2)
+            Qwen4ExpKernelSupport.withEnvironment([key: "0"]) {
+                XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 0)
+            }
+            config.hiddenLayers = 48
+            XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 0)
+        }
+    }
 
     private func compactAndCanonical(_ scores: MLXArray) throws -> ([UInt32], [UInt32]) {
         let scores = scores.asType(.float32)

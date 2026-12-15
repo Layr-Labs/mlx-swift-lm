@@ -292,6 +292,7 @@ public final class SchedulerV2 {
     /// the block snapping (not covered by the grid). Suppressed when
     /// `prefillChunkAlignment` is set.
     public var fixedPrefillChunkGrid: Int?
+    var mixedPrefillLayers = 0
     /// Set with `fixedPrefillChunkGrid` for models whose prompt partition must
     /// not depend on company (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`):
     /// no solo stripe arms, and every text prompt row may take a whole grid

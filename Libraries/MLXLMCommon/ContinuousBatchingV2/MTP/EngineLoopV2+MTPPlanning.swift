@@ -535,7 +535,7 @@ extension EngineLoopV2 {
     func mtpRoundNeeded(_ plan: CBv2StepPlan) -> Bool {
         guard let mtp else { return false }
         // Finish a suspended cell on the same path even if its decoder retired.
-        if CBv2PrefillLayerSlice.stride > 0,
+        if scheduler.mixedPrefillLayers > 0,
             plan.assignments.contains(where: { scheduler.record(for: $0.id)?.prefillSlice != nil })
         {
             return true
