@@ -721,7 +721,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
 
     static func loadMetadata(from directory: URL) throws -> Qwen35InlineMTPMetadata {
         try loadMetadata(
-            configurationData: Data(contentsOf: directory.appendingPathComponent("config.json")))
+            configurationData: weightFileContents(of: directory.appendingPathComponent("config.json")))
     }
 
     static func loadMetadata(configurationData data: Data) throws -> Qwen35InlineMTPMetadata {
@@ -802,7 +802,7 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         let index: WeightIndex
         do {
-            index = try JSONDecoder().decode(WeightIndex.self, from: Data(contentsOf: indexURL))
+            index = try JSONDecoder().decode(WeightIndex.self, from: weightFileContents(of: indexURL))
         } catch {
             throw Qwen35InlineMTPError.invalidWeightIndex(String(describing: error))
         }

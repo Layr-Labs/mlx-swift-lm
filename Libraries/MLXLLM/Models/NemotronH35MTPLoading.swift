@@ -12,7 +12,7 @@ public enum NemotronH35MTPError: Error, LocalizedError {
 
 extension NemotronH35MTPAssistant {
     public static func load(from directory: URL, target: NemotronH35Model) throws -> NemotronH35MTPAssistant {
-        let configData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let configData = try weightFileContents(of: directory.appendingPathComponent("config.json"))
         guard configData.count <= 4 * 1024 * 1024 else { throw NemotronH35MTPError.invalidArtifact("config too large") }
         let args = try JSONDecoder().decode(NemotronH35Configuration.self, from: configData).target
         guard args.numNextnPredictLayers == 1, args.mtpLayersBlockType == ["attention", "moe"] else {
@@ -27,7 +27,7 @@ extension NemotronH35MTPAssistant {
             throw NemotronH35MTPError.invalidArtifact("configuration differs from target")
         }
         struct Index: Decodable { let weight_map: [String: String] }
-        let indexData = try Data(contentsOf: directory.appendingPathComponent("model.safetensors.index.json"))
+        let indexData = try weightFileContents(of: directory.appendingPathComponent("model.safetensors.index.json"))
         guard indexData.count <= 16 * 1024 * 1024 else { throw NemotronH35MTPError.invalidArtifact("index too large") }
         let selected = try JSONDecoder().decode(Index.self, from: indexData).weight_map.filter { $0.key.hasPrefix("mtp.") }
         guard !selected.isEmpty, selected.count <= 512 else { throw NemotronH35MTPError.invalidArtifact("missing or oversized MTP inventory") }

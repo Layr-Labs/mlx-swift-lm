@@ -1361,7 +1361,7 @@ final class Qwen4ExpNGramEmbedding: Module {
             throw Qwen4ExpPLEError.missingModelDirectory
         }
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
-        let data = try Data(contentsOf: indexURL)
+        let data = try weightFileContents(of: indexURL)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
             let weightMap = object["weight_map"] as? [String: String]
         else {

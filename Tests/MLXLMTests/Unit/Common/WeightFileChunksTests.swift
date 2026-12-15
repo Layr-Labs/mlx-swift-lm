@@ -1,0 +1,211 @@
+// Copyright © 2026 Eigen Labs.
+
+import CryptoKit
+import Foundation
+import MLX
+import Testing
+
+@testable import MLXLMCommon
+
+extension UnitTests {
+    @Suite(.serialized) struct WeightFileChunksTests {
+        private static let chunkSize = 4096
+        // More than one batch of whole chunks, and a short last chunk.
+        private static let size = (ChunkVerifiedWeightFile.batchChunks * 2 + 5) * chunkSize + 123
+
+        private final class PatternFile {
+            let url: URL
+            let bytes: Data
+            init(size: Int) throws {
+                url = FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "weight-chunks-\(UUID())")
+                bytes = Data(
+                    (0 ..< size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 9) })
+                try bytes.write(to: url)
+            }
+            /// Changes one byte in place; the size stays the same.
+            func flip(at offset: Int) throws {
+                let handle = try FileHandle(forUpdating: url)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: UInt64(offset))
+                try handle.write(contentsOf: [bytes[offset] ^ 0xff])
+            }
+            deinit { try? FileManager.default.removeItem(at: url) }
+        }
+
+        private func read(_ file: ChunkVerifiedWeightFile, _ offset: Int, _ count: Int) throws
+            -> Data
+        {
+            var data = Data(count: count)
+            try data.withUnsafeMutableBytes { try file.read(into: $0, at: offset) }
+            return data
+        }
+
+        @Test func measuringGivesTheFileDigestAndOneDigestPerChunk() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            #expect(measured.sha256 == SHA256.hash(data: file.bytes))
+            #expect(measured.chunks.byteCount == Self.size)
+            #expect(measured.chunks.chunkCount == (Self.size + Self.chunkSize - 1) / Self.chunkSize)
+            let last = measured.chunks.chunkCount - 1
+            file.bytes[(last * Self.chunkSize)...].withUnsafeBytes {
+                #expect(measured.chunks.matches(chunk: last, $0))
+                #expect(!measured.chunks.matches(chunk: last - 1, $0))
+            }
+            #expect(!Data().withUnsafeBytes { measured.chunks.matches(chunk: last + 1, $0) })
+        }
+
+        @Test(arguments: [4096, 3_000_000])
+        func measuringSeveralBlocksMatchesTheStreamingBuilder(chunkSize: Int) throws {
+            let file = try PatternFile(size: (9 << 20) + 5)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: chunkSize)
+            var builder = WeightFileChunkDigests.Builder(chunkSize: chunkSize)
+            file.bytes.withUnsafeBytes { builder.update($0) }
+            let streamed = builder.finalize()
+            #expect(measured.chunks == streamed.chunks)
+            #expect(measured.sha256 == streamed.sha256)
+            #expect(measured.sha256 == SHA256.hash(data: file.bytes))
+        }
+
+        @Test func readsReturnTheVerifiedBytesAcrossChunkEdges() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            let reader = try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            let c = Self.chunkSize
+            let cases: [(Int, Int)] = [
+                (0, 1), (0, Self.size), (1, c), (c - 1, 2), (c, c), (c, 40 * c), (77, 3 * c + 5),
+                (5 * c + 9, 10), (Self.size - 1, 1), (Self.size - 123, 123),
+                (Self.size - c - 7, c + 7), (0, 0),
+            ]
+            for (offset, count) in cases {
+                #expect(
+                    try read(reader, offset, count)
+                        == file.bytes.subdata(in: offset ..< offset + count))
+            }
+            #expect(
+                throws: WeightFileReadError.outOfRange(
+                    path: file.url.path, offset: Self.size, count: 1)
+            ) {
+                try read(reader, Self.size, 1)
+            }
+        }
+
+        /// -1 is the last byte.
+        @Test(arguments: [0, 4096 * 3 + 17, 4096 * 40 + 1, -1])
+        func aByteChangedAfterMeasuringFailsEveryReadOfItsChunk(at position: Int) throws {
+            let changed = position < 0 ? Self.size - 1 : position
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            let reader = try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            try file.flip(at: changed)
+            let chunk = changed / Self.chunkSize
+            let mismatch = WeightFileReadError.chunkMismatch(path: file.url.path, chunk: chunk)
+            // The whole file, the changed byte alone, and a range that ends inside its chunk.
+            #expect(throws: mismatch) { try read(reader, 0, Self.size) }
+            #expect(throws: mismatch) { try read(reader, changed, 1) }
+            #expect(throws: mismatch) {
+                try read(
+                    reader, max(0, chunk * Self.chunkSize - 5),
+                    min(Self.size, changed + 1) - max(0, chunk * Self.chunkSize - 5))
+            }
+            // Bytes of other chunks still read.
+            let other = chunk == 0 ? Self.chunkSize : 0
+            #expect(try read(reader, other, 100) == file.bytes.subdata(in: other ..< other + 100))
+        }
+
+        @Test func aChunkVerifiedBeforeAChangeIsServedFromItsVerifiedCopy() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            let reader = try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            let expected = file.bytes.subdata(in: 10 ..< 20)
+            #expect(try read(reader, 10, 10) == expected)
+            try file.flip(at: 15)
+            #expect(try read(reader, 10, 10) == expected)
+            // Without its copy the chunk is read and checked again.
+            reader.releaseUntilNextRead()
+            #expect(throws: WeightFileReadError.chunkMismatch(path: file.url.path, chunk: 0)) {
+                _ = try read(reader, 10, 10)
+            }
+        }
+
+        @Test func aMeasuredReaderKeepsItsDescriptorUntilReleased() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try ChunkVerifiedWeightFile.measuring(
+                url: file.url, chunkSize: Self.chunkSize)
+            #expect(measured.sha256 == SHA256.hash(data: file.bytes))
+            // Another file of the same size renamed over the path: the measured
+            // descriptor still reads the measured bytes.
+            let replacement = try PatternFile(size: Self.size)
+            var other = file.bytes
+            other[Self.chunkSize * 3] ^= 0xff
+            try other.write(to: replacement.url)
+            #expect(rename(replacement.url.path, file.url.path) == 0)
+            #expect(try read(measured.file, 0, Self.size) == file.bytes)
+            // Released, it reopens the path and refuses the other bytes.
+            measured.file.releaseUntilNextRead()
+            #expect(throws: WeightFileReadError.chunkMismatch(path: file.url.path, chunk: 3)) {
+                _ = try read(measured.file, 0, Self.size)
+            }
+            #expect(try read(measured.file, 0, Self.chunkSize) == file.bytes.prefix(Self.chunkSize))
+        }
+
+        @Test func aDuplicatedDescriptorIsNeverReopened() throws {
+            let file = try PatternFile(size: Self.size)
+            let descriptor = open(file.url.path, O_RDONLY)
+            #expect(descriptor >= 0)
+            defer { close(descriptor) }
+            let measured = try ChunkVerifiedWeightFile.measuring(
+                duplicating: descriptor, path: file.url.path, chunkSize: Self.chunkSize)
+            let replacement = try PatternFile(size: Self.size)
+            var other = file.bytes
+            other[0] ^= 0xff
+            try other.write(to: replacement.url)
+            #expect(rename(replacement.url.path, file.url.path) == 0)
+            measured.file.releaseUntilNextRead()
+            #expect(try read(measured.file, 0, Self.size) == file.bytes)
+        }
+
+        @Test func aFileOfAnotherSizeIsRefused() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            try (file.bytes + [0]).write(to: file.url)
+            #expect(
+                throws: WeightFileReadError.sizeChanged(
+                    path: file.url.path, expected: Self.size, actual: Self.size + 1)
+            ) {
+                try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            }
+        }
+
+        @Test func measuringASourceMatchesMeasuringItsFile() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            let reader = try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            let again = try WeightFileChunkDigests.measure(
+                source: reader, chunkSize: Self.chunkSize)
+            #expect(again.chunks == measured.chunks && again.sha256 == measured.sha256)
+        }
+
+        @Test func contentsAreReadThroughAnInstalledSource() throws {
+            let file = try PatternFile(size: Self.size)
+            let measured = try WeightFileChunkDigests.measure(
+                fileAt: file.url, chunkSize: Self.chunkSize)
+            let reader = try ChunkVerifiedWeightFile(url: file.url, chunks: measured.chunks)
+            let path = file.url.path
+            WeightFileSources.setOpener { $0.path == path ? reader : nil }
+            defer { WeightFileSources.setOpener(nil) }
+            #expect(try weightFileContents(of: file.url) == file.bytes)
+            try file.flip(at: 9)
+            #expect(throws: WeightFileReadError.chunkMismatch(path: path, chunk: 0)) {
+                try weightFileContents(of: file.url)
+            }
+        }
+    }
+}

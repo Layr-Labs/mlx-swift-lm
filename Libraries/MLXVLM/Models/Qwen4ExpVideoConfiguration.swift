@@ -1,6 +1,7 @@
 // Copyright © 2026 Eigen Labs.
 // Configuration follows Transformers v5.8.0; see docs/qwen4/preprocessing.md.
 import Foundation
+import MLXLMCommon
 
 struct Qwen4ExpVideoConfiguration: Codable, Sendable {
     let size: Qwen4ExpProcessorConfiguration.Size
@@ -100,7 +101,7 @@ enum Qwen4ExpProcessorFiles {
         let processorURL = directory.appendingPathComponent("processor_config.json")
         let root =
             fm.fileExists(atPath: processorURL.path)
-            ? try object(Data(contentsOf: processorURL)) : [:]
+            ? try object(weightFileContents(of: processorURL)) : [:]
         var image = try object(fallbackImage)
         if let nested = root["image_processor"] {
             guard let value = nested as? [String: Any] else {
@@ -116,11 +117,11 @@ enum Qwen4ExpProcessorFiles {
             }
             video = value
         } else if fm.fileExists(atPath: videoURL.path) {
-            video = try object(Data(contentsOf: videoURL))
+            video = try object(weightFileContents(of: videoURL))
         } else {
             let imageURL = directory.appendingPathComponent("preprocessor_config.json")
             video =
-                fm.fileExists(atPath: imageURL.path) ? try object(Data(contentsOf: imageURL)) : nil
+                fm.fileExists(atPath: imageURL.path) ? try object(weightFileContents(of: imageURL)) : nil
         }
         image["video_processor"] = video ?? NSNull()
         return try JSONSerialization.data(withJSONObject: image, options: [.sortedKeys])

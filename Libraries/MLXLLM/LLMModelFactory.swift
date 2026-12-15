@@ -767,7 +767,7 @@ public final class LLMModelFactory: GenericModelFactory {
         let configurationURL = modelDirectory.appending(component: "config.json")
         let configData: Data
         do {
-            configData = try Data(contentsOf: configurationURL)
+            configData = try weightFileContents(of: configurationURL)
         } catch {
             throw ModelFactoryError.configurationFileError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -798,7 +798,7 @@ public final class LLMModelFactory: GenericModelFactory {
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
             let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
             let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
+                if let generationData = try? weightFileContents(of: generationConfigURL) {
                     try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
                 } else {
                     nil

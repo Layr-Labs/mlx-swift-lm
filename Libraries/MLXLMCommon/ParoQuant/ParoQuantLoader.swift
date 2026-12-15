@@ -11,7 +11,7 @@ private let logger = Logger(subsystem: "mlx-swift-lm", category: "paroquant")
 /// Inspects `config.json` for `quant_method == "paroquant"` in `quantization_config`
 /// and verifies a supported architecture is declared.
 public func isParoQuantModel(directory: URL) -> Bool {
-    guard let configData = try? Data(contentsOf: directory.appendingPathComponent("config.json"))
+    guard let configData = try? weightFileContents(of: directory.appendingPathComponent("config.json"))
     else {
         return false
     }
@@ -584,7 +584,7 @@ public func loadParoQuantModel<T: LanguageModel>(
 
     // 1. Parse config.json (flatten VLM text_config if present)
     let configURL = directory.appendingPathComponent("config.json")
-    var configData = try Data(contentsOf: configURL)
+    var configData = try weightFileContents(of: configURL)
     guard isSupportedParoQuantModel(directory: directory, configData: configData) else {
         throw ParoQuantError.unsupportedModel
     }
@@ -616,7 +616,7 @@ public func loadParoQuantModel<T: LanguageModel>(
     var eosTokenIds = Set(baseConfig.eosTokenIds?.values ?? [])
     let genConfigURL = directory.appendingPathComponent("generation_config.json")
     let genConfig: GenerationConfigFile? =
-        if let genData = try? Data(contentsOf: genConfigURL) {
+        if let genData = try? weightFileContents(of: genConfigURL) {
             try? JSONDecoder().decode(GenerationConfigFile.self, from: genData)
         } else {
             nil

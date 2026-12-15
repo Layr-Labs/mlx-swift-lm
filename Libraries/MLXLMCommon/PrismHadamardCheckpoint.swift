@@ -77,7 +77,7 @@ struct PrismHadamardCheckpoint {
         guard values.isRegularFile == true,
             let size = values.fileSize, size > 0, size <= 8 * 1024 * 1024
         else { throw PrismCheckpointError.invalid("unsafe transform metadata") }
-        transforms = try JSONDecoder().decode(PrismHadamardConfiguration.self, from: Data(contentsOf: file))
+        transforms = try JSONDecoder().decode(PrismHadamardConfiguration.self, from: weightFileContents(of: file))
         let normalizers = weights.filter {
             $0.key.hasPrefix("language_model.model.layers.")
                 && ($0.key.hasSuffix(".input_layernorm.weight") || $0.key.hasSuffix(".post_attention_layernorm.weight"))
