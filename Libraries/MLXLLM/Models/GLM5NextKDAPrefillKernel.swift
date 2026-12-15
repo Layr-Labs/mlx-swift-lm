@@ -17,6 +17,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 #if canImport(IOKit)
 import IOKit
@@ -359,6 +360,7 @@ enum GLM5NextKDAPrefillKernel {
                 : ["query", "key", "value", "log_decay", "beta", "state_in", "token_count"],
             outputNames: variant.fused ? ["core", "state_out"] : ["y", "state_out"],
             source: Source.text(fused: variant.fused, order: variant.order, block: variant.block),
+            header: ThreadgroupScratch.metalSource,
             ensureRowContiguous: true)
     }
 
@@ -370,6 +372,7 @@ enum GLM5NextKDAPrefillKernel {
         ],
         outputNames: ["core", "state_out"],
         source: Pipelined.text(),
+        header: ThreadgroupScratch.metalSource,
         ensureRowContiguous: true)
 
     // MARK: - Pipelined kernel (fused inputs, serving order)
@@ -492,11 +495,11 @@ enum GLM5NextKDAPrefillKernel {
             // boundary, or the buffer of a range within one head. Rows are
             // lane-major: key i * 8 + l (i < 16, l < 8) sits at
             // 32 * (i / 4) + 4 * l + i % 4.
-            threadgroup float4 q_s[2][TB][Q4];
-            threadgroup float4 k_s[2][TB][Q4];
-            threadgroup float4 g_s[2][TB][Q4];
-            threadgroup float v_s[2][TB][MR];
-            threadgroup float b_s[2][TB];
+            alignas(16) threadgroup float4 q_s[2][TB][Q4];
+            alignas(16) threadgroup float4 k_s[2][TB][Q4];
+            alignas(16) threadgroup float4 g_s[2][TB][Q4];
+            alignas(16) threadgroup float v_s[2][TB][MR];
+            alignas(16) threadgroup float b_s[2][TB];
 
             const int tid = int(thread_position_in_threadgroup.x);
             const int tg = int(threadgroup_position_in_grid.x);
@@ -551,6 +554,8 @@ enum GLM5NextKDAPrefillKernel {
                     }
                 }
             }
+            threadgroup_clear(
+                thread_index_in_threadgroup, threads_per_threadgroup.x, q_s, k_s, g_s, v_s, b_s);
             """
         }
 
@@ -1083,11 +1088,11 @@ enum GLM5NextKDAPrefillKernel {
                 // Staged block, FP32. q/k/decay rows are lane-major: key
                 // i * 8 + l (i < 16, l < 8) sits at 32 * (i / 4) + 4 * l + i % 4,
                 // so lane l of a value row reads float4 8 * j + l, j < 4.
-                threadgroup float4 q_s[SLOTS][TB][Q4];
-                threadgroup float4 k_s[SLOTS][TB][Q4];
-                threadgroup float4 g_s[SLOTS][TB][Q4];
-                threadgroup float v_s[TB][MR];
-                threadgroup float b_s[SLOTS][TB];
+                alignas(16) threadgroup float4 q_s[SLOTS][TB][Q4];
+                alignas(16) threadgroup float4 k_s[SLOTS][TB][Q4];
+                alignas(16) threadgroup float4 g_s[SLOTS][TB][Q4];
+                alignas(16) threadgroup float v_s[TB][MR];
+                alignas(16) threadgroup float b_s[SLOTS][TB];
 
                 const int tid = int(thread_position_in_threadgroup.x);
                 const int tg = int(threadgroup_position_in_grid.x);
@@ -1153,6 +1158,8 @@ enum GLM5NextKDAPrefillKernel {
                         }
                     }
                 }
+                threadgroup_clear(
+                    thread_index_in_threadgroup, threads_per_threadgroup.x, q_s, k_s, g_s, v_s, b_s);
                 """
         }
 

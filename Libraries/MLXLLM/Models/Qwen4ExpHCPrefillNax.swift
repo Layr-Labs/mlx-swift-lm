@@ -118,6 +118,7 @@ enum Qwen4ExpHCPrefillNax {
         ensureRowContiguous: true)
 
     static let header = #"""
+        \#(ThreadgroupScratch.metalSource)
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
         using namespace metal;
@@ -365,14 +366,14 @@ enum Qwen4ExpHCPrefillNax {
     // {s*H + h0 + j : s < 4, j < 16}. Simdgroups 2x2 of 32x32: column half
     // 0 holds streams 0 and 1, half 1 streams 2 and 3. The epilogue is
     // `qwen4_hc_tail`'s per element; half 0 hands its partial sum over.
-    private static let source = #"""
+    static let source = #"""
                 constexpr int BKP = 64 + 16 / sizeof(T);
                 using L = HcnLoader<BITS>;
                 constexpr int KW = R * L::BPP / L::PF;
                 constexpr int KG = R / 64;
                 constexpr int WIDTH = 4 * H;
-                threadgroup T Ws[64 * BKP];
-                threadgroup T half01[64 * 16];
+                alignas(16) threadgroup T Ws[64 * BKP];
+                alignas(16) threadgroup T half01[64 * 16];
                 const int M = int(act_shape[0]);
                 const uint t = thread_index_in_threadgroup;
                 const uint sg = simdgroup_index_in_threadgroup;
@@ -467,5 +468,6 @@ enum Qwen4ExpHCPrefillNax {
                         inj[(size_t)row * 4 + r] = T(2.0f) * gate;
                     }
                 }
+                threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, Ws, half01);
         """#
 }

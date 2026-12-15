@@ -2,6 +2,7 @@
 // Reference: transformers PR 51050 `Inkling2LoopExperts` (Apache-2.0).
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Prefill experts as grouped GEMMs on the M5 neural accelerators.
 ///
@@ -291,64 +292,70 @@ enum Inkling2MoEPrefill {
     /// count, 0) row per tile of at most BM pairs, expert -1 past the last.
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"], outputNames: ["tiles", "order"],
-        source: #"""
-            threadgroup atomic_int counts[E];
-            threadgroup int first[E];
-            threadgroup int tile0[E];
-            threadgroup int ntiles;
-            constexpr int EPL = (E + 31) / 32;
-            const int tid = int(thread_index_in_threadgroup);
-            const int nt = int(threads_per_threadgroup.x);
-            const int P = int(idx_shape[0]);
-            for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simdgroup_index_in_threadgroup == 0) {
-                const int lane = int(thread_index_in_simdgroup);
-                int tot[EPL];
-                int pairs = 0;
-                int chunks = 0;
-                for (int j = 0; j < EPL; j++) {
-                    const int x = lane * EPL + j;
-                    tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-                    pairs += tot[j];
-                    chunks += (tot[j] + BM - 1) / BM;
-                }
-                int at = simd_prefix_exclusive_sum(pairs);
-                int item = simd_prefix_exclusive_sum(chunks);
-                for (int j = 0; j < EPL; j++) {
-                    const int x = lane * EPL + j;
-                    if (x < E) {
-                        first[x] = at;
-                        tile0[x] = item;
-                        for (int q = 0; q * BM < tot[j]; q++) {
-                            tiles[(item + q) * 4] = x;
-                            tiles[(item + q) * 4 + 1] = at + q * BM;
-                            tiles[(item + q) * 4 + 2] = min(BM, tot[j] - q * BM);
-                            tiles[(item + q) * 4 + 3] = 0;
-                        }
-                        at += tot[j];
-                        item += (tot[j] + BM - 1) / BM;
+        source: planSource, header: ThreadgroupScratch.metalSource)
+
+    static let planSource = #"""
+        alignas(16) threadgroup atomic_int counts[E];
+        alignas(16) threadgroup int first[E];
+        alignas(16) threadgroup int tile0[E];
+        threadgroup int ntiles;
+        constexpr int EPL = (E + 31) / 32;
+        const int tid = int(thread_index_in_threadgroup);
+        const int nt = int(threads_per_threadgroup.x);
+        const int P = int(idx_shape[0]);
+        for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdgroup_index_in_threadgroup == 0) {
+            const int lane = int(thread_index_in_simdgroup);
+            int tot[EPL];
+            int pairs = 0;
+            int chunks = 0;
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                tot[j] = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+                pairs += tot[j];
+                chunks += (tot[j] + BM - 1) / BM;
+            }
+            int at = simd_prefix_exclusive_sum(pairs);
+            int item = simd_prefix_exclusive_sum(chunks);
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                if (x < E) {
+                    first[x] = at;
+                    tile0[x] = item;
+                    for (int q = 0; q * BM < tot[j]; q++) {
+                        tiles[(item + q) * 4] = x;
+                        tiles[(item + q) * 4 + 1] = at + q * BM;
+                        tiles[(item + q) * 4 + 2] = min(BM, tot[j] - q * BM);
+                        tiles[(item + q) * 4 + 3] = 0;
                     }
+                    at += tot[j];
+                    item += (tot[j] + BM - 1) / BM;
                 }
-                if (lane == 31) ntiles = item;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Order inside an expert is not fixed: every pair's result depends only on its own row.
-            for (int i = tid; i < P; i += nt) {
-                const uint e = idx[i];
-                order[first[e] + atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed)] = i;
-            }
-            for (int row = ntiles + tid; row < MAXT; row += nt) {
-                tiles[row * 4] = -1;
-                tiles[row * 4 + 1] = 0;
-                tiles[row * 4 + 2] = 0;
-                tiles[row * 4 + 3] = 0;
-            }
-            """#)
+            if (lane == 31) ntiles = item;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Order inside an expert is not fixed: every pair's result depends only on its own row.
+        for (int i = tid; i < P; i += nt) {
+            const uint e = idx[i];
+            order[first[e] + atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed)] = i;
+        }
+        for (int row = ntiles + tid; row < MAXT; row += nt) {
+            tiles[row * 4] = -1;
+            tiles[row * 4 + 1] = 0;
+            tiles[row * 4 + 2] = 0;
+            tiles[row * 4 + 3] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(&ntiles, 1u, thread_index_in_threadgroup, threads_per_threadgroup.x);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x, counts, first, tile0);
+        """#
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
     /// (column tile, row tile), weight tiles dequantized into double-buffered

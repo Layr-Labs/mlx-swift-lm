@@ -942,8 +942,13 @@ def:
             separately in docs/mimo-v26; draft support is not a release gate pass.
             Model-owned independent-history forwards and page caches preserve full/sliding
             attention order for cluster requests without changing standalone defaults.
+            The NAX tile scan (`MiMoV26NAXMetalSources.scanSource`, shared with Qwen4Exp and ModelOpt)
+            and the other NAX-gated kernels with threadgroup arrays (the ModelOpt and GLM5 Next routes,
+            GLM5 Next KDA and sparse prefill, Nemotron Super SSD, Qwen4Exp HC/QSA NAX and the Inkling 2
+            MoE prefill plan) zero those arrays before the threadgroup exits (`NAXScratchClearTests`).
           globs:
             - "Libraries/MLXLLM/Models/MiMo/**"
+            - "changelog.d/nax-threadgroup-scratch-clear.md"
             - "Libraries/MLXLMCommon/Models/MiMo/**"
             - "Libraries/MLXLMCommon/Tool/Parsers/MiMo/**"
             - "Libraries/MLXVLM/Models/MiMo/**"
