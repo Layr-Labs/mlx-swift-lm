@@ -1211,6 +1211,10 @@ enum Inkling2PagedAttentionMetal {
                     for (int e = 0; e < 4; e++) orow[c * 16 + fc.x + e] = T(ink2::finish_value(o[c][r * 4 + e], f));
                 }
             }
+            // Each simdgroup used only its own slice of scratch_all, so it zeroes that
+            // slice. A simdgroup that returned early never used its slice.
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(scratch, 16 * 64, lane, 32);
         """#
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,

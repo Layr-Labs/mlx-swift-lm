@@ -12,4 +12,6 @@
   before they touch threadgroup memory.
 - The paged attention split, fused and sequential kernels zero their arrays
   with element stores (`threadgroup_zero_span`), so the threadgroup byte model
-  in `Inkling2PagedAttention` stays exact. Outputs are unchanged.
+  in `Inkling2PagedAttention` stays exact. In the prefill kernel, which needs
+  Neural Accelerators, each simdgroup zeroes its own slice of the scratch
+  array. Outputs are unchanged.

@@ -154,6 +154,29 @@ extension KernelTests {
             }
         }
 
+        /// Each simdgroup of the prefill kernel uses its own slice of
+        /// `scratch_all`, so each zeroes that slice after its last use. The
+        /// only return comes before the array is declared.
+        @Test func pagedPrefillZeroesEachSimdgroupSlice() throws {
+            let code = ThreadgroupClearAssertions.withoutComments(
+                Inkling2PagedAttentionMetal.prefillBody)
+            #expect(ThreadgroupClearAssertions.declaredArrays(code) == ["scratch_all"])
+            let declaration = try #require(
+                code.range(of: "threadgroup float scratch_all[NS * 16 * 64];"))
+            #expect(code.contains("threadgroup float* scratch = scratch_all + sg * 16 * 64;"))
+            let spans = code.ranges(of: "threadgroup_zero_span(scratch, 16 * 64, lane, 32);")
+            try #require(spans.count == 1)
+            let span = spans[0]
+            #expect(
+                code[..<span.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .hasSuffix("simdgroup_barrier(mem_flags::mem_threadgroup);"))
+            #expect(
+                code[span.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            for exit in code.matches(of: /\breturn\b/) {
+                #expect(exit.range.lowerBound < declaration.lowerBound)
+            }
+        }
+
         @Test func kernelHeadersCarryTheScratchHelpers() {
             for header in [
                 Inkling2Kernels.header, Inkling2Kernels.rowHeader,
