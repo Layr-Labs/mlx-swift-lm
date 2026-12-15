@@ -7,6 +7,12 @@ import MLX
 
 /// One reserved cell. Only the final slice advances the prompt frontier.
 package final class CBv2PrefillLayerSlice {
+    // Warm A3B first cells take 58 ms at 320 rows and 62 ms at 384.
+    // Interpolate the 60 ms cutoff. A suffix may also gather restored history.
+    static func exceedsBudget(start: Int, width: Int) -> Bool {
+        start == 0 ? width > 352 : width >= 128
+    }
+
     let width: Int
     var inputs: MLXArray?
     var states: [Int: CBv2RecurrentLayerState] = [:]
@@ -506,7 +512,9 @@ extension EngineLoopV2 {
                 let stride = scheduler.mixedPrefillLayers
                 let sharing = stride > 0 && work.contains { $0.isDecode || $0.carry != nil }
                 if rec.prefillSlice != nil
-                    || (sharing && row.count >= 128 && positions == nil
+                    || (sharing
+                        && CBv2PrefillLayerSlice.exceedsBudget(start: row.start, width: row.count)
+                        && positions == nil
                         && multimodal == nil
                         && CBv2NativePagedMTPWork.current == nil)
                 {

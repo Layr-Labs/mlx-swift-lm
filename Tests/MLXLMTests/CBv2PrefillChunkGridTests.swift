@@ -90,6 +90,12 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
 
     // MARK: Cuts
 
+    func testMixedLayerBudgetDistinguishesShortPromptsFromRestoredTails() {
+        XCTAssertFalse(CBv2PrefillLayerSlice.exceedsBudget(start: 0, width: 330))
+        XCTAssertTrue(CBv2PrefillLayerSlice.exceedsBudget(start: 0, width: 2048))
+        XCTAssertTrue(CBv2PrefillLayerSlice.exceedsBudget(start: 4096, width: 330))
+    }
+
     func testSuspendedCellKeepsOneReservationAcrossRetries() throws {
         let capacity = CBv2SchedMockCapacity(tokenLimit: 4096)
         let scheduler = SchedulerV2(
