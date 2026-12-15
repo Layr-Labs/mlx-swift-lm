@@ -604,7 +604,7 @@ enum Qwen4ExpGDNFusedStep {
         return out
     }
 
-    private static let rowsSource: String = {
+    static let rowsSource: String = {
         let select = (1 ..< maximumStateRows).map { row in
             "      case \(row): row_state = state_in\(row); break;"
         }.joined(separator: "\n")
@@ -635,7 +635,7 @@ enum Qwen4ExpGDNFusedStep {
         return rows
     }()
 
-    private static let source = """
+    static let source = """
         constexpr int D = 128;
         constexpr int N_READS = 4;
         constexpr int KEPT = 3;
@@ -647,12 +647,12 @@ enum Qwen4ExpGDNFusedStep {
         const uint bb = n / uint(HV);
         const uint hv = n % uint(HV);
         const uint hk = hv / uint(HV / HK);
-        threadgroup T tq[S * D];
-        threadgroup T tk[S * D];
-        threadgroup T tv[S * D];
-        threadgroup T ty[S * D];
-        threadgroup float tg_g[S];
-        threadgroup float tg_beta[S];
+        alignas(16) threadgroup T tq[S * D];
+        alignas(16) threadgroup T tk[S * D];
+        alignas(16) threadgroup T tv[S * D];
+        alignas(16) threadgroup T ty[S * D];
+        alignas(16) threadgroup float tg_g[S];
+        alignas(16) threadgroup float tg_beta[S];
 
         // SIMD group s < S's gated-norm inputs (z gate and norm weight),
         // loaded up front.
@@ -851,9 +851,12 @@ enum Qwen4ExpGDNFusedStep {
                 static_cast<T>(g * static_cast<float>(normed));
           }
         }
+        threadgroup_clear(sg * 32 + lane, NSG * 32, tq, tk, tv, ty, tg_g, tg_beta);
         """
 
-    private static let header = """
+    private static let header = ThreadgroupScratch.metalSource + helpers
+
+    private static let helpers = """
         // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
         // SiLU equals the unfused depthwise conv + compiled `silu`.
         struct Qwen4StepConvSigmoid {

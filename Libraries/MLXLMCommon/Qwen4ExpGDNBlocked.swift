@@ -80,12 +80,14 @@ package enum Qwen4ExpGDNBlockedSeq: Sendable {
     }
 }
 
-private let gdnBlockedHeader = """
+private let gdnBlockedHeader = ThreadgroupScratch.metalSource + gdnBlockedIncludes
+
+private let gdnBlockedIncludes = """
     #include <metal_stdlib>
     using namespace metal;
     """
 
-private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
+func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
         constexpr int TB = \(blockT);
         constexpr int DB = \(valueBlock);
@@ -109,11 +111,11 @@ private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
         const int lane = tid % 32;
         const int d0 = lane * 4;
 
-        threadgroup InT k_s[TB][Dk + 8];
-        threadgroup InT q_s[TB][Dk + 8];
-        threadgroup InT v_s[TB][DB + 8];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
+        alignas(16) threadgroup InT k_s[TB][Dk + 8];
+        alignas(16) threadgroup InT q_s[TB][Dk + 8];
+        alignas(16) threadgroup InT v_s[TB][DB + 8];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
 
         const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
         const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
@@ -193,10 +195,11 @@ private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
             for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
         }
+        threadgroup_clear(uint(tid), 256u, k_s, q_s, v_s, g_s, b_s);
     """
 }
 
-private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
+func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
         constexpr int TB = \(blockT);
         constexpr int DB = \(valueBlock);
@@ -220,12 +223,12 @@ private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
         const int lane = tid % 32;
         const int d0 = lane * 4;
 
-        threadgroup InT k_s[TB][Dk + 8];
-        threadgroup InT q_s[TB][Dk + 8];
-        threadgroup InT v_s[TB][DB + 8];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
-        threadgroup InT y_s[TB][DB];
+        alignas(16) threadgroup InT k_s[TB][Dk + 8];
+        alignas(16) threadgroup InT q_s[TB][Dk + 8];
+        alignas(16) threadgroup InT v_s[TB][DB + 8];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
+        alignas(16) threadgroup InT y_s[TB][DB];
 
         const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
         const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
@@ -321,6 +324,7 @@ private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
             for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
         }
+        threadgroup_clear(uint(tid), 256u, k_s, q_s, v_s, g_s, b_s, y_s);
     """
 }
 
@@ -517,7 +521,7 @@ package func gatedDeltaPipelined(
     return (outputs[0], outputs[1])
 }
 
-private let gdnPipelinedSource = #"""
+let gdnPipelinedSource = #"""
         constexpr int TB = 12;
         constexpr int DB = 16;
         constexpr int NT = 128;
@@ -529,12 +533,12 @@ private let gdnPipelinedSource = #"""
         const int rg = tid / 8;   // value row within the threadgroup
         const int seg = tid % 8;  // lane within the row
 
-        threadgroup InT k_s[TB][Dk];
-        threadgroup InT q_s[TB][Dk];
-        threadgroup float v_s[TB][DB];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
-        threadgroup InT y_s[TB][DB];
+        alignas(16) threadgroup InT k_s[TB][Dk];
+        alignas(16) threadgroup InT q_s[TB][Dk];
+        alignas(16) threadgroup float v_s[TB][DB];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
+        alignas(16) threadgroup InT y_s[TB][DB];
 
         const size_t krow = (size_t)Hk * Dk;
         const size_t vrow = (size_t)Hv * Dv;
@@ -1123,4 +1127,5 @@ private let gdnPipelinedSource = #"""
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
             for (int i = 0; i < 4; ++i) S_out[seg + 8 * i] = st[i];
         }
+        threadgroup_clear(uint(tid), uint(NT), k_s, q_s, v_s, g_s, b_s, y_s);
     """#

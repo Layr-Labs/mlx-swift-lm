@@ -24,9 +24,10 @@ extension KernelTests {
     struct Qwen4ExpSparseGQATests {
         typealias Support = Qwen4ExpKernelSupport
 
-        /// Flash-Next keeps its kernel names and its exact source text. The
-        /// checksums are those of the sources before GQA became a parameter.
-        @Test func flashNextKernelSourcesAreUnchanged() {
+        /// Flash-Next keeps its kernel names. Without their threadgroup scratch
+        /// clear, its sources are those from before GQA became a parameter, byte
+        /// for byte (checksums).
+        @Test func flashNextKernelSourcesDifferOnlyByTheScratchClear() {
             #expect(
                 qwen4SparseGQASteelKernelName(preserveKVStrides: false, gqa: 12)
                     == "darkbloom_qwen4_qsa_sparse_gqa_s64")
@@ -36,7 +37,9 @@ extension KernelTests {
             #expect(
                 qwen4SparseGQASteelKernelName(preserveKVStrides: false, gqa: 8)
                     == "darkbloom_qwen4_qsa_sparse_gqa_s64_gqa8")
-            let steel = qwen4SparseGQASteelSource(gqa: 12)
+            let clear = qwen4SparseGQASteelScratchClear()
+            let steel =
+                Support.withoutScratchClear(qwen4SparseGQASteelSource(gqa: 12), clear: clear) ?? ""
             #expect(steel.utf8.count == 10727)
             #expect(Support.fnv1a64(steel) == 0x0E1B_19DF_D6A1_9164)
             #expect(qwen4SparseGQASteelSource(gqa: 8).contains("constexpr int GQA = 8;"))
@@ -49,8 +52,13 @@ extension KernelTests {
             #expect(Support.fnv1a64(scalarSource) == 0x7814_3B6D_5086_13A3)
             #expect(qwen4SparseGQAScalarSource(gqa: 8).contains("float acc[8][8];"))
 
-            let scores = Qwen4ExpParallelQSA.scoresSource(gqa: 12)
-            let values = Qwen4ExpParallelQSA.valuesSource(gqa: 12)
+            let scores =
+                Support.withoutScratchClear(
+                    Qwen4ExpParallelQSA.scoresSource(gqa: 12), clear: clear) ?? ""
+            let values =
+                Support.withoutScratchClear(
+                    Qwen4ExpParallelQSA.valuesSource(gqa: 12),
+                    clear: qwen4SparseGQASteelScratchClear(stagesQueries: false)) ?? ""
             #expect(scores.utf8.count == 7406)
             #expect(Support.fnv1a64(scores) == 0x4811_C636_0D15_C784)
             #expect(values.utf8.count == 8013)
