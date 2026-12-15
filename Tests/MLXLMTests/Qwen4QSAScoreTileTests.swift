@@ -22,10 +22,24 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
                         environment: env), 2_048)
             }
         }
-        XCTAssertEqual(
+        func step(_ model: String, _ gpu: String, _ env: [String: String] = [:]) -> Int {
             QSA.queryChunk(
-                keyTokens: 131_076, native: true, scoreTile: true, queryTokens: 2_048,
-                environment: [:]), 1_024)
+                keyTokens: 131_076, native: true,
+                scoreTile: QSA.scoreTileApplies(modelType: model, environment: env),
+                queryTokens: 2_048,
+                qualifiedForBalance: Qwen4ExpInexactOptIn.qualified(modelType: model, gpu: gpu),
+                environment: env)
+        }
+        XCTAssertEqual(step("qwen4_moe", "Apple M5"), 1_024)
+        XCTAssertEqual(step("qwen4_moe", "Apple M5", [QSA.scoreTileEnvFlag: "0"]), 2_048)
+        for off in ["0", "false", "no", "off"] {
+            XCTAssertEqual(step("qwen4_moe", "Apple M5", [QSA.balanceFlag: off]), 1_984)
+        }
+        for gpu in ["Apple M4", ""] {
+            XCTAssertEqual(step("qwen4_moe_text", gpu, [QSA.balanceFlag: "1"]), 1_984)
+        }
+        XCTAssertEqual(step("qwen4_exp", "Apple M5"), 2_048)
+        XCTAssertEqual(step("qwen4_exp", "Apple M5", [QSA.scoreTileEnvFlag: "1"]), 1_984)
     }
 
     func testTheTileShrinksPast128KKeysOnly() {

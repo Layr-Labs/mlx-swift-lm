@@ -183,7 +183,7 @@ enum Qwen4ExpGatheredQSA {
 
     static func queryChunk(
         keyTokens: Int, compressRatio: Int = 4, native: Bool = false, scoreTile: Bool = false,
-        queryTokens: Int? = nil,
+        queryTokens: Int? = nil, qualifiedForBalance: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Int {
         let portable: Int
@@ -203,6 +203,9 @@ enum Qwen4ExpGatheredQSA {
             blocks: keyTokens / max(1, compressRatio),
             heads: native ? 1 : Qwen4ExpNativeIndexer.indexerHeads)
         guard cap < chunk else { return chunk }
+        guard qualifiedForBalance,
+            Qwen4ExpInexactOptIn.isEnabled(balanceFlag, environment: environment)
+        else { return cap }
         return queryTokens.map { balancedTileRows(queryTokens: $0, maxTileRows: cap) } ?? cap
     }
 
@@ -216,6 +219,7 @@ enum Qwen4ExpGatheredQSA {
     /// (`scoreTileApplies`); Flash-Next keeps its tile unless the switch is
     /// on. Kill: DARKBLOOM_QWEN4_QSA_SCORE_TILE=0 (the tile as before).
     static let scoreTileEnvFlag = "DARKBLOOM_QWEN4_QSA_SCORE_TILE"
+    static let balanceFlag = "DARKBLOOM_QWEN4_QSA_SCORE_BALANCE"
     static let scoreTileBudgetBytes = 256 << 20
     /// Tests only: the budget in place of `scoreTileBudgetBytes`.
     @TaskLocal static var scoreTileBudgetOverride: Int?
@@ -366,7 +370,7 @@ enum Qwen4ExpGatheredQSA {
         let chunk = queryChunk(
             keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible,
             scoreTile: scoreTile,
-            queryTokens: queryTokens)
+            queryTokens: queryTokens, qualifiedForBalance: inexactPrefill)
         let pooled: MLXArray?
         if maxBlocks > 0 {
             if let pooledIndexKeys {
