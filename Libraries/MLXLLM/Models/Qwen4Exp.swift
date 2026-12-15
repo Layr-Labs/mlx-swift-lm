@@ -2870,11 +2870,23 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareConcurrentMTPKernels()
     }
 
-    static let prepareMTPKernelsEnabled: Bool = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS"]?
+    /// `DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS`: on unless `0/false/no/off`.
+    /// Read once.
+    static let prepareMTPKernelsEnabled: Bool = preparesMTPKernels(
+        environment: Qwen4ExpEnvironment.snapshot)
+
+    static func preparesMTPKernels(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
-    }()
+    }
+
+    /// Decode rows the MTP warm-ups cover: every cohort that drafts under the
+    /// default cap (`moeDefaultCohortMaximumRows`, one to four rows). Larger
+    /// cohorts (cap raised or removed) compile on first use.
+    static var preparedCohortRows: Int {
+        Qwen4ExpInlineMTPAssistant.moeDefaultCohortMaximumRows - 1
+    }
 
     /// Pre-compiles the bounded Metal kernels hit on solo and concurrent MTP
     /// verify/draft paths so cold Metal pipeline caches (fresh signed binaries,
@@ -2887,8 +2899,10 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         let start = DispatchTime.now().uptimeNanoseconds
         var warmed: [MLXArray] = []
         let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
+        // Cohort shapes only where exact multirow decodes several rows.
+        let cohortRows = model.exactMultirow ? Self.preparedCohortRows : 1
 
-        // 1. GDN fused window step (B=1 solo & B=2 multirow, S=1...4).
+        // 1. GDN fused window step (B=1 solo & B>1 multirow rows, S=1...4).
         if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
             let channels = (2 * gdn.numKHeads + gdn.numVHeads) * 128
             let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
@@ -2910,6 +2924,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                     {
                         warmed.append(out.normed)
                     }
+                    guard cohortRows > 1 else { continue }
                     let qkv2 = MLXArray.zeros([2, steps, channels], dtype: .bfloat16)
                     let z2 = MLXArray.zeros([2, steps, gdn.numVHeads, 128], dtype: .bfloat16)
                     let ab2 = MLXArray.zeros([2, steps, gdn.numVHeads], dtype: .bfloat16)
@@ -2929,7 +2944,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         // 2. PLE shard gather (window = 1...4) and n-gram ID kernel.
         if let ple = model.layers.first(where: { $0.ple != nil })?.ple {
             let hcHidden = configuration.hcCount * configuration.hiddenSize
-            for batch in [1, 2] {
+            for batch in 1 ... cohortRows {
                 for width in 1 ... 4 {
                     let y = ple(
                         MLXArray.zeros([batch, width, hcHidden], dtype: dtype),
@@ -2960,10 +2975,11 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             }
         }
 
-        // 4. MoE routed decode/verify folds and router GEMV (R = 1, 2, 3, 4, 6, 8).
+        // 4. MoE routed decode/verify folds and router GEMV (B = 1 ... 4 rows of
+        // widths 1 ... 4: 1 ... 16 token rows).
         if let moe = model.layers.first?.mlp {
             let h = configuration.hiddenSize
-            for batch in [1, 2] {
+            for batch in 1 ... cohortRows {
                 for width in 1 ... 4 {
                     let x = MLXArray.zeros([batch, width, h], dtype: dtype)
                     let y = SwitchGLUSortScope.$minimumAssignments.withValue(

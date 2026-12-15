@@ -404,10 +404,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         return assistant
     }
 
-    /// Pre-compiles the MTP module's bounded forward shapes (B=1,2 x W=1...4
-    /// on both empty and offset>0 caches, plus prefix/full draft head logits)
-    /// so cold Metal pipeline caches do not stall solo or concurrent rounds.
-    private func prepareMTPModuleKernels() {
+    /// Pre-compiles the MTP module's bounded forward shapes (B = 1 ... 4 x
+    /// W = 1 ... 4 on both empty and offset > 0 caches, the cohort prefold's
+    /// acceptance selection, plus prefix/full draft head logits) so cold
+    /// Metal pipeline caches do not stall solo or concurrent rounds.
+    func prepareMTPModuleKernels() {
         guard Qwen4ExpTextModel.prepareMTPKernelsEnabled,
             target.configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu
@@ -450,31 +451,43 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 embedTokens: target.model.embedTokens, cache: soloCaches)
             warmed.append(out.mixed)
         }
-        let rowACaches = makeSingleRowCaches()
-        let rowBCaches = makeSingleRowCaches()
-        let primeA = mtp(
-            hidden: MLXArray.zeros([1, 16, hcHidden], dtype: dtype),
-            nextTokenIds: MLXArray.zeros([1, 16], dtype: .int32),
-            embedTokens: target.model.embedTokens, cache: rowACaches)
-        let primeB = mtp(
-            hidden: MLXArray.zeros([1, 18, hcHidden], dtype: dtype),
-            nextTokenIds: MLXArray.zeros([1, 18], dtype: .int32),
-            embedTokens: target.model.embedTokens, cache: rowBCaches)
-        warmed.append(primeA.mixed)
-        warmed.append(primeB.mixed)
-        let pairCaches: [CBv2LayerCache] = zip(rowACaches, rowBCaches).enumerated().map {
-            idx, pair in
-            let (a, b) = pair
-            CBv2Qwen4IndexerBind.harvest(a, into: a.rows[0])
-            CBv2Qwen4IndexerBind.harvest(b, into: b.rows[0])
-            return CBv2LayerCache(layerIndex: idx, kind: kind, rows: [a.rows[0], b.rows[0]])
-        }
-        for width in 1 ... 4 {
-            let out = mtp(
-                hidden: MLXArray.zeros([2, width, hcHidden], dtype: dtype),
-                nextTokenIds: MLXArray.zeros([2, width], dtype: .int32),
-                embedTokens: target.model.embedTokens, cache: pairCaches)
-            warmed.append(out.mixed)
+        // Cohort banks of B = 2 ... 4 rows (the default cap's drafting
+        // cohorts) at unequal offsets (16, 18, ...), widths 1 ... 4: the
+        // chained draft steps and the cohort prefold with its acceptance
+        // selection (`acceptedDrafts`, then each row's accepted column).
+        // Only where cohorts exist: without exact multirow
+        // (`DARKBLOOM_QWEN4_MULTIROW=0`) a multi-row bank traps in QSA.
+        let cohortRows =
+            (maximumSpeculativeBatch ?? 1) > 1 ? Qwen4ExpTextModel.preparedCohortRows : 1
+        for batch in stride(from: 2, through: cohortRows, by: 1) {
+            let rowCaches = (0 ..< batch).map { row -> [CBv2LayerCache] in
+                let caches = makeSingleRowCaches()
+                let prime = mtp(
+                    hidden: MLXArray.zeros([1, 16 + 2 * row, hcHidden], dtype: dtype),
+                    nextTokenIds: MLXArray.zeros([1, 16 + 2 * row], dtype: .int32),
+                    embedTokens: target.model.embedTokens, cache: caches)
+                warmed.append(prime.mixed)
+                return caches
+            }
+            let bank: [CBv2LayerCache] = mtp.layers.indices.map { index in
+                for caches in rowCaches {
+                    CBv2Qwen4IndexerBind.harvest(caches[index], into: caches[index].rows[0])
+                }
+                return CBv2LayerCache(
+                    layerIndex: index, kind: kind, rows: rowCaches.map { $0[index].rows[0] })
+            }
+            for width in 1 ... 4 {
+                let out = mtp(
+                    hidden: MLXArray.zeros([batch, width, hcHidden], dtype: dtype),
+                    nextTokenIds: MLXArray.zeros([batch, width], dtype: .int32),
+                    embedTokens: target.model.embedTokens, cache: bank)
+                let accepted = Self.acceptedDrafts(
+                    draftTokens: MLXArray.zeros([batch, width - 1], dtype: .int32),
+                    targetTokens: MLXArray.zeros([batch, width], dtype: .int32)
+                ).reshaped([batch, 1, 1])
+                warmed.append(takeAlong(out.residual, accepted, axis: 1))
+                warmed.append(takeAlong(out.mixed, accepted, axis: 1))
+            }
         }
         // Warm solo quantizedMM prefix tiers and full-head multirow draft logits
         // (hit when a row's maximumHostToken crosses 151,680).
@@ -488,14 +501,6 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         for rows in [1, 2, 4] {
             let full = batchedHeadLogits(MLXArray.zeros([rows, 1, h], dtype: dtype))
             warmed.append(argMax(full[0..., -1, 0...], axis: -1).asType(.int32))
-        }
-        // Warm cohort prefold GPU acceptance reduction (cumprod + takeAlong).
-        for width in 2 ... 4 {
-            let match = MLXArray.ones([2, width - 1], dtype: .int32)
-            let kept = cumprod(match, axis: 1).sum(axis: 1)
-            let gather = kept.reshaped([2, 1, 1])
-            let buf = MLXArray.zeros([2, width, h], dtype: dtype)
-            warmed.append(takeAlong(buf, gather, axis: 1))
         }
         if !warmed.isEmpty {
             CBv2DeferredHostFill.resolveBeforeEvaluation()
@@ -1090,12 +1095,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// Exact multirow cohorts of `cohortMaximumRows` or more decode rows run
     /// plain (depth zero): measured on sd2, a cohort round at c5/c8 costs
     /// about two plain steps, so drafting there runs slower than plain at any
-    /// acceptance. `qwen4_moe` caps at four rows: its c4 rounds lose to the
-    /// plain steps they displace at 69-77 % acceptance, while two and three
-    /// rows gain or break even. Policy only (tokens are the target's at any
-    /// depth). `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS=N` sets the cap for every
-    /// Qwen4 target (`5` restores the earlier A3B cap); `0` removes it
-    /// (cohorts draft at every size). Read once.
+    /// acceptance. Five for every Qwen4 target (one to four rows draft).
+    /// `qwen4_moe` capped at four until its cohorts folded their verify
+    /// windows ahead (`prefoldVerifyWindows`) and kept the exact tile past
+    /// eight verify rows. Policy only (tokens are the target's at any depth).
+    /// `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS=N` sets the cap for every Qwen4
+    /// target (`4` restores the earlier A3B cap, `2` drafts single rows
+    /// only); `0` removes it (cohorts draft at every size). Read once.
     public var cohortMaximumDraftRows: Int? {
         Self.cohortMaximumRows(
             modelType: target.configuration.modelType,
@@ -3008,14 +3014,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             _ = CBv2Qwen4IndexerBind.restore(layer, from: layer.rows[0])
             layer.setRows(layer.rows)
         }
-        let accepted: MLXArray
-        if width == 1 {
-            accepted = MLXArray.zeros([rows], dtype: .int32)
-        } else {
-            let matches = (draftTokens.asType(.int32) .== tokens[0..., 0 ..< (width - 1)])
-                .asType(.int32)
-            accepted = cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
-        }
+        let accepted = Self.acceptedDrafts(draftTokens: draftTokens, targetTokens: tokens)
         let gatherIndex = accepted.reshaped([rows, 1, 1])
         let pickedResidual = takeAlong(output.residual, gatherIndex, axis: 1)
         let pickedMixed = takeAlong(output.mixed, gatherIndex, axis: 1)
@@ -3031,6 +3030,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
             targets.append(contentsOf: state.qwen4Sidecars)
         }
         return targets
+    }
+
+    /// Each row's accepted drafts `[B]` (int32, on the device): the leading
+    /// drafts (`[B, W - 1]`) equal to the window's target tokens (`[B, W]`).
+    /// The cohort prefold and its load-time warm-up share it.
+    static func acceptedDrafts(draftTokens: MLXArray, targetTokens: MLXArray) -> MLXArray {
+        let rows = targetTokens.dim(0)
+        let width = targetTokens.dim(1)
+        guard width > 1 else { return MLXArray.zeros([rows], dtype: .int32) }
+        let matches = (draftTokens.asType(.int32) .== targetTokens[0..., 0 ..< (width - 1)])
+            .asType(.int32)
+        return cumprod(matches, axis: 1).sum(axis: 1).asType(.int32)
     }
 
     /// The first draft step of a round that follows a finalized prefold: the

@@ -15,6 +15,15 @@ extension EngineLoopV2 {
         !constrained || freeSpan
     }
 
+    /// Whether a round's verify window may be folded ahead: one row, or a
+    /// cohort whose rows each commit their own accepted prefix. The fold
+    /// picks each row's next proposal at that row's own acceptance; a common
+    /// committed width can keep fewer rows, which leaves the proposal off
+    /// its position (tokens unchanged, acceptance lost).
+    static func mtpPrefoldsWindow(rows: Int, perRowCommit: Bool) -> Bool {
+        rows == 1 || perRowCommit
+    }
+
     /// Execute a plan containing MTP work. Graph construction includes seed
     /// decodes, frozen-KV drafting, target-authoritative verification, ordinary
     /// decode neighbors, and per-request prefill chunks.
@@ -168,6 +177,8 @@ extension EngineLoopV2 {
             // span's targets are already masked.
             if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                Self.mtpPrefoldsWindow(
+                    rows: verify.rows.count, perRowCommit: stateful.commitsAcceptedPrefixPerRow),
                 verify.rows.allSatisfy({ row in
                     row.assistantState != nil
                         && Self.mtpPrefoldsRow(
