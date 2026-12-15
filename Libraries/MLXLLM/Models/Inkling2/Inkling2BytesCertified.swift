@@ -389,12 +389,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_proxy_tile",
         inputNames: ["codes", "scales", "bound", "x", "norm", "lower", "upper", "list", "count"],
         outputNames: ["lo", "hi"],
-        source: """
+        source: proxyTileSource,
+        header: Inkling2Kernels.header)
+
+    static var proxyTileSource: String {
+        return """
             const int R = int(x_shape[0]);
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
-            threadgroup float buf[SK * 8 * 64];
+            alignas(16) threadgroup float buf[SK * 8 * 64];
             threadgroup float* mine = buf + ks * 8 * 64;
             const uint total = LIST ? count[0] : uint(N);
             const uint tiles = (total + 7) / 8;
@@ -504,8 +508,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
-        header: Inkling2Kernels.header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// Exact logits of the listed rows: `rowProduct`'s MMA tile with rows read through the list
     /// (`ink2_mma_tile` with a per-row pointer), split-K partials added in index order, rounded
@@ -514,12 +519,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_exact",
         inputNames: ["x", "w", "list", "count"],
         outputNames: ["out"],
-        source: """
+        source: exactSource,
+        header: Inkling2Kernels.header)
+
+    static var exactSource: String {
+        return """
             const int R = int(x_shape[0]);
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
-            threadgroup float buf[SK * 8 * 64];
+            alignas(16) threadgroup float buf[SK * 8 * 64];
             threadgroup float* mine = buf + ks * 8 * 64;
             const uint total = count[0];
             const uint tiles = (total + 7) / 8;
@@ -591,8 +600,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
-        header: Inkling2Kernels.header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// Per row r over the listed rows: the non-finite flag (a NaN softcapped logit), and the token
     /// MLX's `argMax` gives: the first NaN if any, else the first index of the maximum. One
@@ -601,7 +611,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_select",
         inputNames: ["logits", "table", "list", "count"],
         outputNames: ["token", "flag"],
-        source: """
+        source: selectSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var selectSource: String {
+        return """
             const uint r = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup;
             const uint total = count[0];
@@ -619,9 +633,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     index = j;
                 }
             }
-            threadgroup float bests[THREADS];
-            threadgroup uint indices[THREADS];
-            threadgroup uint nans[THREADS];
+            alignas(16) threadgroup float bests[THREADS];
+            alignas(16) threadgroup uint indices[THREADS];
+            alignas(16) threadgroup uint nans[THREADS];
             bests[tid] = best;
             indices[tid] = index;
             nans[tid] = firstNaN;
@@ -645,7 +659,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 token[r] = int(bad ? nans[0] : indices[0]);
                 flag[r] = bad ? 1 : 0;
             }
-            """)
+            threadgroup_clear(tid, THREADS, bests, indices, nans);
+            """
+    }
 
     // MARK: Launches
 
@@ -892,7 +908,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_race_partial",
         inputNames: ["logits", "table", "mask", "noise", "divisor", "shi1", "shi2", "hi8"],
         outputNames: ["pb1", "pi1", "pb2", "pout", "pbad"],
-        source: """
+        source: racePartialSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var racePartialSource: String {
+        return """
             const uint tg = threadgroup_position_in_grid.x;
             const uint r = tg / uint(G);
             const uint g = tg % uint(G);
@@ -922,11 +942,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     out = max(out, h);
                 }
             }
-            threadgroup float tb1[256];
-            threadgroup uint ti1[256];
-            threadgroup float tb2[256];
-            threadgroup float tout[256];
-            threadgroup uint tbad[256];
+            alignas(16) threadgroup float tb1[256];
+            alignas(16) threadgroup uint ti1[256];
+            alignas(16) threadgroup float tb2[256];
+            alignas(16) threadgroup float tout[256];
+            alignas(16) threadgroup uint tbad[256];
             tb1[tid] = b1;
             ti1[tid] = i1;
             tb2[tid] = b2;
@@ -957,7 +977,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 pout[tg] = tout[0];
                 pbad[tg] = tbad[0];
             }
-            """)
+            threadgroup_clear(tid, 256u, tb1, ti1, tb2, tout, tbad);
+            """
+    }
 
     /// Race certification, second pass (one thread per row): merges the row's partials; the row
     /// is certified when no score or bound was NaN, the best score and the row's hidden norm are

@@ -19,9 +19,12 @@
 // registers. Both are bit-identical for every query, whatever the batch, the
 // number of query rows, or the chunking.
 
+import MLXLMCommon
+
 enum Inkling2PagedAttentionMetal {
 
     static let header = #"""
+        \#(ThreadgroupScratch.metalSource)
         #include <metal_stdlib>
         #include <metal_simdgroup>
         using namespace metal;
@@ -710,6 +713,13 @@ enum Inkling2PagedAttentionMetal {
             // This lane's row meets the partition: it publishes the state.
             const bool publish =
                 active && blk.qpos >= 0 && blk.lo <= (p + 1) * PTOK - 1 && blk.qpos >= p * PTOK;
+            // Every thread reaches this point. Element stores keep the
+            // threadgroupBytes model exact.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(scratch_all, NB * PSUB * 192, tid, 32 * NB * PSUB);
+            threadgroup_zero_span(stage_all, STAGE_T > XFER_T ? STAGE_T : XFER_T, tid, 32 * NB * PSUB);
+            threadgroup_zero_span(hold_all, PSUB == 1 ? NB * HOLD : 1, tid, 32 * NB * PSUB);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         """#
 
     static let splitEpilogue = #"""
@@ -763,7 +773,12 @@ enum Inkling2PagedAttentionMetal {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (arrival[0] != uint(maxparts - 1)) return;
+            const bool last = arrival[0] == uint(maxparts - 1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(arrival, 1u, tid, 32 * NB * PSUB);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // The whole threadgroup returns here, after its threadgroup memory is zeroed.
+            if (!last) return;
             // Every count is in: clear the counter for the plan's next launch.
             if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
             // The merge pass, per (query, head) pair of the group: partitions in
@@ -1196,6 +1211,10 @@ enum Inkling2PagedAttentionMetal {
                     for (int e = 0; e < 4; e++) orow[c * 16 + fc.x + e] = T(ink2::finish_value(o[c][r * 4 + e], f));
                 }
             }
+            // Each simdgroup used only its own slice of scratch_all, so it zeroes that
+            // slice. A simdgroup that returned early never used its slice.
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(scratch, 16 * 64, lane, 32);
         """#
 
     /// Sequential kernel (prefill chunks). One threadgroup per (row, kv head,
@@ -1350,5 +1369,13 @@ enum Inkling2PagedAttentionMetal {
                     orow[c * 8 + fc.x + 1] = T(ink2::finish_value(ro[c * 2 + 1], f));
                 }
             }
+            // Every thread reaches this point. Element stores keep the
+            // threadgroupBytes model exact.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(q_tg, NB * 8 * D, tid, 32 * NB);
+            threadgroup_zero_span(ks, D * KS, tid, 32 * NB);
+            threadgroup_zero_span(vs, S * RS, tid, 32 * NB);
+            threadgroup_zero_span(scratch_all, NB * 192, tid, 32 * NB);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         """#
 }

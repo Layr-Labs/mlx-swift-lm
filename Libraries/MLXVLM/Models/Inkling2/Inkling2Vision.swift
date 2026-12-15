@@ -119,9 +119,9 @@ final class Inkling2VisionLayerNorm: LayerNorm {
     // in float32 and a single rounding to T.
     private static let kernel = MLXFast.metalKernel(
         name: "inkling2_vision_layer_norm_f32", inputNames: ["x", "w", "b", "eps"],
-        outputNames: ["out"], source: source)
+        outputNames: ["out"], source: source, header: ThreadgroupScratch.metalSource)
 
-    private static let source = """
+    static let source = """
         constexpr uint R = 8;
         constexpr uint STEP = TG * R;
         constexpr uint CHUNKS = (uint(D) + STEP - 1) / STEP;
@@ -130,7 +130,7 @@ final class Inkling2VisionLayerNorm: LayerNorm {
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint group = simdgroup_index_in_threadgroup;
-        threadgroup float partial[GROUPS];
+        alignas(16) threadgroup float partial[GROUPS];
         const device T* src = x + size_t(row) * D;
         device T* dst = out + size_t(row) * D;
 
@@ -175,6 +175,7 @@ final class Inkling2VisionLayerNorm: LayerNorm {
             }
           }
         }
+        threadgroup_clear(tid, TG, partial);
         """
 }
 

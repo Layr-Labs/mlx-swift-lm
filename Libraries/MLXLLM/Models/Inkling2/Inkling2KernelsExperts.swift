@@ -2,6 +2,7 @@
 // expert's weights are read once per step for every row routed to it.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// One expert bank as stored: dense `[E, out, in]`, or the checkpoint's packed
 /// NVFP4 / MXFP8 bytes viewed as `uint32` with `uint8` block scales and, for
@@ -70,10 +71,10 @@ extension Inkling2Kernels {
     /// chunk's pairs in ascending pair order (deterministic).
     private static let expertPreamble = """
         constexpr int EPL = (E + 31) / 32;
-        threadgroup atomic_uint ink2_counts[E];
-        threadgroup int ink2_work[3];
-        threadgroup uint ink2_scan[32];
-        threadgroup ushort ink2_pairs[64];
+        alignas(16) threadgroup atomic_uint ink2_counts[E];
+        alignas(16) threadgroup int ink2_work[3];
+        alignas(16) threadgroup uint ink2_scan[32];
+        alignas(16) threadgroup ushort ink2_pairs[64];
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
@@ -120,6 +121,8 @@ extension Inkling2Kernels {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const int expert = ink2_work[0];
         if (expert < 0) {
+            // No work item: the whole threadgroup zeroes its arrays and returns.
+            threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
             return;
         }
         const int first = ink2_work[1] * 64;
@@ -149,12 +152,19 @@ extension Inkling2Kernels {
         threadgroup const ushort* ink2_list = ink2_pairs;
         """
 
+    /// The end of every kernel built on `expertPreamble`.
+    private static let expertPreambleClear = """
+
+        threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
+        """
+
     /// The work item of a planned launch (above `planThreshold` pairs): one
     /// (expert, first pair, count) row of `items`, pairs listed in `order`.
     private static let plannedPreamble = """
         const int item = int(threadgroup_position_in_grid.y);
         const int expert = items[item * 3];
         if (expert < 0) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             return;
         }
         const device int* ink2_list = order + items[item * 3 + 1];
@@ -171,6 +181,7 @@ extension Inkling2Kernels {
         const uint nt = threads_per_threadgroup.x;
         const int expert = items[int(threadgroup_position_in_grid.y) * 3];
         if (expert < 0) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             return;
         }
         const auto ink2_list = order + items[int(threadgroup_position_in_grid.y) * 3 + 1];
@@ -244,7 +255,7 @@ extension Inkling2Kernels {
     /// The MMA products of one work item and the epilogue: gate/up rounded to
     /// T as projection outputs, softcapped SwiGLU in FP32 rounded to T; or the
     /// down projection rounded to T.
-    private static func expertSource(up: Bool, planned: Bool) -> String {
+    static func expertSource(up: Bool, planned: Bool) -> String {
         let listType = planned ? "const device int*" : "threadgroup const ushort*"
         let tile = expertTileCall
         let epilogue = expertTileEpilogue(up: up)
@@ -253,8 +264,8 @@ extension Inkling2Kernels {
             const int ks = int(sg) % SK;
             const int ns = int(sg) / SK;
             const int tile = int(threadgroup_position_in_grid.x);
-            threadgroup float buf[SK * NSG * 64 * MAXRB];
-            threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
+            alignas(16) threadgroup float buf[SK * NSG * 64 * MAXRB];
+            alignas(16) threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
             if (FMT == 1 && TBLON) {
                 ink2_fill_e2m1_table(ink2_lut, thread_index_in_threadgroup, threads_per_threadgroup.x);
             }
@@ -279,7 +290,8 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int cols = rb * 8;
             \(epilogue)
-            """
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf, ink2_lut);
+            """ + (planned ? "" : expertPreambleClear)
     }
 
     private static let expertHeader = header
@@ -293,13 +305,17 @@ extension Inkling2Kernels {
         name: "inkling2_experts_plan",
         inputNames: ["idx"],
         outputNames: ["items", "order"],
-        source: """
+        source: planSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var planSource: String {
+        return """
             constexpr int S = (1024 / E) > 0 ? (1024 / E) : 1;
             constexpr int EPL = (E + 31) / 32;
-            threadgroup int ink2_slice[E * S];
-            threadgroup int ink2_total[E];
-            threadgroup int ink2_start[E];
-            threadgroup int ink2_item[E];
+            alignas(16) threadgroup int ink2_slice[E * S];
+            alignas(16) threadgroup int ink2_total[E];
+            alignas(16) threadgroup int ink2_start[E];
+            alignas(16) threadgroup int ink2_item[E];
             threadgroup int ink2_items;
             const int tid = int(thread_index_in_threadgroup);
             const int e = tid / S;
@@ -374,7 +390,12 @@ extension Inkling2Kernels {
                 items[row * 3 + 1] = 0;
                 items[row * 3 + 2] = 0;
             }
-            """)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(&ink2_items, 1u, uint(tid), threads_per_threadgroup.x);
+            threadgroup_clear(
+                uint(tid), threads_per_threadgroup.x, ink2_slice, ink2_total, ink2_start, ink2_item);
+            """
+    }
 
     /// Which one-row expert GEMVs run: 2 (default) shares each input load and
     /// decode between two weight rows per lane; 1 keeps one row per chain
@@ -1223,8 +1244,10 @@ extension Inkling2Kernels {
         name: "inkling2_experts_gate_up_group",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
-        source: expertPreamble + gateUpGroupBody,
+        source: gateUpGroupSource,
         header: expertsGemvHeader)
+
+    static let gateUpGroupSource = expertPreamble + gateUpGroupBody + expertPreambleClear
 
     /// The same grouped GEMV with its work item from the `plan` launch.
     private static let plannedGateUpGroupKernel = MLXFast.metalKernel(
@@ -1314,13 +1337,13 @@ extension Inkling2Kernels {
     /// tiles of eight outputs per threadgroup, one after the other, in the
     /// GEMV's grid. The tiles' bits are the GEMVs' (same chains per output).
     /// Threadgroups of eight simdgroups (SK 8).
-    private static func groupTileBranch(up: Bool) -> String {
+    private static func groupTileBranch(up: Bool, otherwise gemv: String) -> String {
         """
 
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
-        threadgroup float buf[SK * NSG * 64 * MAXRB];
-        threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
+        alignas(16) threadgroup float buf[SK * NSG * 64 * MAXRB];
+        alignas(16) threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
         if (pairs >= TILEAT) {
             if (FMT == 1 && TBLON) {
                 ink2_fill_e2m1_table(ink2_lut, tid, nt);
@@ -1354,7 +1377,9 @@ extension Inkling2Kernels {
                 \(expertTileEpilogue(up: up))
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            return;
+            threadgroup_clear(tid, nt, buf, ink2_lut);
+        } else {
+        \(gemv)
         }
         """
     }
@@ -1363,15 +1388,21 @@ extension Inkling2Kernels {
         name: "inkling2_experts_gate_up_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + groupTileBranch(up: true) + gateUpGroupBlocksBody,
+        source: gateUpGroupMixedSource,
         header: expertsGemvHeader)
+
+    static let gateUpGroupMixedSource =
+        plannedGroupPreamble + groupTileBranch(up: true, otherwise: gateUpGroupBlocksBody)
 
     private static let plannedDownGroupMixedKernel = MLXFast.metalKernel(
         name: "inkling2_experts_down_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + groupTileBranch(up: false) + downGroupBlocksBody,
+        source: downGroupMixedSource,
         header: expertsGemvHeader)
+
+    static let downGroupMixedSource =
+        plannedGroupPreamble + groupTileBranch(up: false, otherwise: downGroupBlocksBody)
 
     /// Down projection of 2 to MAXP rows: one output row per lane group.
     private static let downGroupBody = """
@@ -1398,8 +1429,10 @@ extension Inkling2Kernels {
         name: "inkling2_experts_down_group",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
-        source: expertPreamble + downGroupBody,
+        source: downGroupSource,
         header: expertsGemvHeader)
+
+    static let downGroupSource = expertPreamble + downGroupBody + expertPreambleClear
 
     /// The same grouped GEMV with its work item from the `plan` launch.
     private static let plannedDownGroupKernel = MLXFast.metalKernel(
@@ -1920,8 +1953,12 @@ extension Inkling2Kernels {
         name: "inkling2_router_gemv_select",
         inputNames: ["x", "w", "bias", "params"],
         outputNames: ["indices", "weights", "selection"],
-        source: """
-            threadgroup float lg[E];
+        source: routerSelectSource,
+        header: header)
+
+    static var routerSelectSource: String {
+        return """
+            alignas(16) threadgroup float lg[E];
             const int t = int(thread_index_in_threadgroup);
             const int sub = t % SK;
             const int o = t / SK;
@@ -1935,64 +1972,64 @@ extension Inkling2Kernels {
                 lg[o] = sum;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (t >= 32) {
-                return;
-            }
-            constexpr int EPL = (E + 31) / 32;
-            const int row = 0;
-            const int lane = t;
-            float score[EPL];
-            float sel[EPL];
-            for (int j = 0; j < EPL; j++) {
-                const int e = lane + 32 * j;
-                if (e < E) {
-                    const float x = lg[e];
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    score[j] = x < 0.0f ? y : 1.0f - y;
-                    sel[j] = score[j] + bias[e];
-                    selection[size_t(row) * E + e] = sel[j];
-                } else {
-                    score[j] = 0.0f;
-                    sel[j] = -INFINITY;
-                }
-            }
-            float picked[TOPK];
-            for (int k = 0; k < TOPK; k++) {
-                float best = -INFINITY;
-                int bestE = E;
+            if (t < 32) {
+                constexpr int EPL = (E + 31) / 32;
+                const int row = 0;
+                const int lane = t;
+                float score[EPL];
+                float sel[EPL];
                 for (int j = 0; j < EPL; j++) {
                     const int e = lane + 32 * j;
-                    if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
-                        best = sel[j];
-                        bestE = e;
-                    }
-                }
-                const float top = simd_max(best);
-                const int winner = simd_min(best == top ? bestE : E);
-                float s = 0.0f;
-                for (int j = 0; j < EPL; j++) {
-                    if (lane + 32 * j == winner) {
-                        s = score[j];
+                    if (e < E) {
+                        const float x = lg[e];
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                        score[j] = x < 0.0f ? y : 1.0f - y;
+                        sel[j] = score[j] + bias[e];
+                        selection[size_t(row) * E + e] = sel[j];
+                    } else {
+                        score[j] = 0.0f;
                         sel[j] = -INFINITY;
                     }
                 }
-                picked[k] = simd_sum(s);
+                float picked[TOPK];
+                for (int k = 0; k < TOPK; k++) {
+                    float best = -INFINITY;
+                    int bestE = E;
+                    for (int j = 0; j < EPL; j++) {
+                        const int e = lane + 32 * j;
+                        if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
+                            best = sel[j];
+                            bestE = e;
+                        }
+                    }
+                    const float top = simd_max(best);
+                    const int winner = simd_min(best == top ? bestE : E);
+                    float s = 0.0f;
+                    for (int j = 0; j < EPL; j++) {
+                        if (lane + 32 * j == winner) {
+                            s = score[j];
+                            sel[j] = -INFINITY;
+                        }
+                    }
+                    picked[k] = simd_sum(s);
+                    if (lane == 0) {
+                        indices[row * TOPK + k] = uint(winner);
+                    }
+                }
                 if (lane == 0) {
-                    indices[row * TOPK + k] = uint(winner);
+                    float total = 0.0f;
+                    for (int k = 0; k < TOPK; k++) {
+                        total += picked[k];
+                    }
+                    total += params[1];
+                    for (int k = 0; k < TOPK; k++) {
+                        weights[row * TOPK + k] = picked[k] / total * params[0];
+                    }
                 }
             }
-            if (lane == 0) {
-                float total = 0.0f;
-                for (int k = 0; k < TOPK; k++) {
-                    total += picked[k];
-                }
-                total += params[1];
-                for (int k = 0; k < TOPK; k++) {
-                    weights[row * TOPK + k] = picked[k] / total * params[0];
-                }
-            }
-            """,
-        header: header)
+            threadgroup_clear(uint(t), threads_per_threadgroup.x, lg);
+            """
+    }
 
     /// The select of `selectKernel` on simdgroup 0 for one row whose FP32
     /// logits are `lg[e]` (same code, same bits).
@@ -2066,17 +2103,22 @@ extension Inkling2Kernels {
         name: "inkling2_router_fused",
         inputNames: ["x", "w", "bias", "params", "counters"],
         outputNames: ["indices", "weights", "selection", "logits"],
-        source: """
+        source: routerFusedSource,
+        header: expertsGemvHeader,
+        mutableInputs: ["counters"])
+
+    static var routerFusedSource: String {
+        return """
             constexpr int G = E / OPG;
             constexpr int RQ = K * int(sizeof(WT)) / 16;
             constexpr int XQ = K * int(sizeof(T)) / 16;
-            threadgroup uint4 ink2_w[OPG * RQ];
-            threadgroup uint4 ink2_x[XQ];
+            alignas(16) threadgroup uint4 ink2_w[OPG * RQ];
+            alignas(16) threadgroup uint4 ink2_x[XQ];
             threadgroup uint ink2_arrival;
-            threadgroup float ink2_sel[RANK ? E : 1];
-            threadgroup float ink2_score[RANK ? E : 1];
-            threadgroup float ink2_pick[TOPK];
-            threadgroup uint ink2_top[TOPK];
+            alignas(16) threadgroup float ink2_sel[RANK ? E : 1];
+            alignas(16) threadgroup float ink2_score[RANK ? E : 1];
+            alignas(16) threadgroup float ink2_pick[TOPK];
+            alignas(16) threadgroup uint ink2_top[TOPK];
             const uint tid = thread_index_in_threadgroup;
             const uint grp = threadgroup_position_in_grid.x;
             const device uint4* wsrc = (const device uint4*)(w + size_t(grp) * OPG * K);
@@ -2148,16 +2190,15 @@ extension Inkling2Kernels {
                 atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (ink2_arrival != uint(G - 1)) {
-                return;
-            }
-            if (tid == 0) {
+            // Only the last threadgroup to arrive selects; every one reaches the clear.
+            const bool last = ink2_arrival == uint(G - 1);
+            if (last && tid == 0) {
                 // Every arrival is counted: zero for the next launch on this
                 // workspace (and the other slot, after a launch that never ended).
                 atomic_store_explicit(&both[0], 0u, memory_order_relaxed);
                 atomic_store_explicit(&both[1], 0u, memory_order_relaxed);
             }
-            if (RANK) {
+            if (RANK && last) {
                 // Rank select: thread e's rank among (selection desc, expert asc)
                 // is its pick position: selectKernel's picks, scores and weights
                 // (one thread adds the picked scores in pick order).
@@ -2196,18 +2237,18 @@ extension Inkling2Kernels {
                         weights[k] = ink2_pick[k] / total * params[0];
                     }
                 }
-                return;
-            }
-            if (tid >= 32) {
-                return;
             }
             #define SELECT_LOGIT(e) atomic_load_explicit(&lg[e], memory_order_relaxed)
+            if (!RANK && last && tid < 32)
             """ + selectBody + """
 
                 #undef SELECT_LOGIT
-                """,
-        header: expertsGemvHeader,
-        mutableInputs: ["counters"])
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_zero_span(&ink2_arrival, 1u, tid, uint(NT));
+                threadgroup_clear(
+                    tid, uint(NT), ink2_w, ink2_x, ink2_sel, ink2_score, ink2_pick, ink2_top);
+                """
+    }
 
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.

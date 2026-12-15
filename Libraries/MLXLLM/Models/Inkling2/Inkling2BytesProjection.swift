@@ -157,7 +157,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_rows_product",
         inputNames: ["x", "sm", "codes", "esc", "offs"],
         outputNames: ["out"],
-        source: """
+        source: productSource,
+        header: header)
+
+    static var productSource: String {
+        return """
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
@@ -168,7 +172,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             const int tile = int(threadgroup_position_in_grid.x) / groups;
             const int start = group * 64;
             const int count = min(64, rows - start);
-            threadgroup float buf[SK * NSG * 8 * 64];
+            alignas(16) threadgroup float buf[SK * NSG * 8 * 64];
             threadgroup float* mine = buf + (ks * NSG + ns) * 8 * 64;
             const int nb = min(tile * 8 * NSG + ns * 8, N - 8);
             const int rb = count <= 8 ? 1 : count <= 16 ? 2 : count <= 32 ? 4 : 8;
@@ -235,8 +239,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 }
                 out[size_t(start + c) * N + n] = static_cast<T>(value);
             }
-            """,
-        header: header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// `x . W^T` for `x` `[R, K]` bf16, 1 <= R <= 8, equal to `rowProduct(x, W)` bit for bit.
     public func product(_ x: MLXArray) -> MLXArray {

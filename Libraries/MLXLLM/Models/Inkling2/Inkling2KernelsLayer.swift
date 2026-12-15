@@ -201,7 +201,11 @@ extension Inkling2Kernels {
         name: "inkling2_segmented_product",
         inputNames: ["x0", "x1", "x2", "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"],
         outputNames: ["out"],
-        source: """
+        source: segmentedSource,
+        header: header)
+
+    static var segmentedSource: String {
+        return """
             const uint lane = thread_index_in_simdgroup;
             const int ks = int(simdgroup_index_in_threadgroup);
             const int rows = x0_shape[0];
@@ -229,7 +233,7 @@ extension Inkling2Kernels {
             const device T* xsel = sources[seg] == 0 ? x0 : sources[seg] == 1 ? x1 : x2;
             const int start = group * 64;
             const int count = min(64, rows - start);
-            threadgroup float buf[SK * 64 * MAXRB];
+            alignas(16) threadgroup float buf[SK * 64 * MAXRB];
             threadgroup float* mine = buf + ks * 64 * MAXRB;
             const ink2_rows_contiguous src{start};
             const device WT* row0 = wsel + size_t(nb) * K;
@@ -260,8 +264,9 @@ extension Inkling2Kernels {
                 }
                 out[size_t(start + c) * NTOT + col + n] = static_cast<OT>(v);
             }
-            """,
-        header: header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// One-row segmented products, one thread per output (`ink2_row_dot`):
     /// the same bits as `segmentedKernel`.
@@ -348,14 +353,8 @@ extension Inkling2Kernels {
     /// the chains read the same values; XPAD elements of padding after every
     /// 32 spread the lanes' reads over the banks); a threadgroup whose outputs
     /// read more than one gate plane computes them per lane on load.
-    private static let transformedGemvKernel = MLXFast.metalKernel(
-        name: "inkling2_segmented_xgemv",
-        inputNames: [
-            "vals", "parts", "nw0", "nw1", "nw2", "att", "prod", "w0", "w1", "w2", "w3", "w4",
-            "w5", "w6", "w7", "prm",
-        ],
-        outputNames: ["out"],
-        source: """
+    static var transformedGemvSource: String {
+        return """
             const int g0 = int(thread_position_in_grid.x);
             const int tid = int(thread_position_in_threadgroup.x);
             const int sub = g0 % SK;
@@ -403,7 +402,7 @@ extension Inkling2Kernels {
                 scale = metal::precise::rsqrt(t / float(K) + prm[0]);
             }
             constexpr int KP = K / 32 * (32 + XPAD);
-            threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
+            alignas(16) threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
             threadgroup T* xs = (threadgroup T*)xs4;
             float v;
             if (STAGE && (XMODE == 2 || tgPlane >= 0)) {
@@ -424,6 +423,8 @@ extension Inkling2Kernels {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 v = ink2_row_chain_x<WT, 0, K, SK, OPT>(
                     ink2_xl_staged<T, XPAD>{xs}, wsel + size_t(col) * K, nullptr, sub);
+                // tgPlane is the same for the whole threadgroup, so every thread is here.
+                threadgroup_clear(tid, TG, xs4);
             } else if (XMODE == 1) {
                 v = ink2_row_chain_x<WT, 0, K, SK, OPT>(
                     ink2_xl_tail<T, NWT>{vals + size_t(plane) * K, nw, scale},
@@ -439,7 +440,17 @@ extension Inkling2Kernels {
             if (valid && sub == 0) {
                 out[gid] = static_cast<OT>(total);
             }
-            """,
+            """
+    }
+
+    private static let transformedGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_segmented_xgemv",
+        inputNames: [
+            "vals", "parts", "nw0", "nw1", "nw2", "att", "prod", "w0", "w1", "w2", "w3", "w4",
+            "w5", "w6", "w7", "prm",
+        ],
+        outputNames: ["out"],
+        source: transformedGemvSource,
         header: rowHeader + stagedLoaderHeader + """
 
             template <typename T, typename NWT>
@@ -722,7 +733,7 @@ extension Inkling2Kernels {
         constexpr int NT = 1024;
         constexpr int NSGP = NT / 32;
         constexpr int EPT = (H + NT - 1) / NT;
-        threadgroup float red[NSGP * 32];
+        alignas(16) threadgroup float red[NSGP * 32];
         const int tid = int(thread_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
         const int sgi = int(simdgroup_index_in_threadgroup);
@@ -731,6 +742,12 @@ extension Inkling2Kernels {
         const float eps = prm[0];
         const float rinv = 1.0f / float(H);
         float st[S][EPT];
+        """
+
+    /// The end of a kernel built on `mixPartial` with no other threadgroup array.
+    private static let mixPartialClear = """
+
+        threadgroup_clear(uint(tid), uint(NT), red);
         """
 
     private static let mixPartialGiven = """
@@ -919,7 +936,11 @@ extension Inkling2Kernels {
         name: "inkling2_loop_messages",
         inputNames: ["p", "b0", "b1", "b2", "b3", "b4", "b5", "qall", "prm"],
         outputNames: ["out"],
-        source: mixPartial + mixPartialGiven + """
+        source: loopMessagesSource,
+        header: rowHeader)
+
+    static var loopMessagesSource: String {
+        return mixPartial + mixPartialGiven + """
             const int layer = int(threadgroup_position_in_grid.y);
             const device float* qy = qall + size_t(layer) * NQ * H;
             """ + mixBody + """
@@ -931,8 +952,8 @@ extension Inkling2Kernels {
                         }
                     }
                 }
-                """,
-        header: rowHeader)
+                """ + mixPartialClear
+    }
 
     /// Messages `[layers, B, L, 4, H]` (FP32) of all loop layers for one pass
     /// from the previous pass's block states and final partial; nil when the
@@ -977,13 +998,17 @@ extension Inkling2Kernels {
                 "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
             ] + (convolved ? ["lp"] : []),
             outputNames: outputs,
-            source: mixPartial + (convolved ? mixPartialConvolved : mixPartialGiven) + mixBody
-                + (gates ? mixGatePrep : mixNorms),
+            source: mixSource(convolved: convolved, gates: gates),
             header: rowHeader,
             // The post-attention mix reads its conv state (a column view of the
             // packed state) and the messages through strides; every other input
             // is a kernel output, the layer input or a stored parameter.
             ensureRowContiguous: !convolved)
+    }
+
+    static func mixSource(convolved: Bool, gates: Bool) -> String {
+        mixPartial + (convolved ? mixPartialConvolved : mixPartialGiven) + mixBody
+            + (gates ? mixGatePrep : mixNorms) + mixPartialClear
     }
 
     private static let mixKernels: [[MLXFast.MLXFastKernel]] = [
@@ -1007,6 +1032,19 @@ extension Inkling2Kernels {
     private static func mixDownKernel(convolved: Bool) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
+        return MLXFast.metalKernel(
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
+            inputNames: partialInputs + [
+                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
+                "dw0", "dw1", "dw2",
+            ] + (convolved ? ["lp"] : []),
+            outputNames: outputs,
+            source: mixDownSource(convolved: convolved),
+            header: rowHeader + stagedLoaderHeader,
+            ensureRowContiguous: !convolved)
+    }
+
+    static func mixDownSource(convolved: Bool) -> String {
         var head = replacingOnce(
             mixPartial, "const int r = int(threadgroup_position_in_grid.x);", "const int r = 0;")
         head = replacingOnce(
@@ -1020,7 +1058,7 @@ extension Inkling2Kernels {
             conv, "if (CAP || t == L - 1) {", "if (writer && (CAP || t == L - 1)) {")
         let body = """
             constexpr int KD = 2 * H;
-            threadgroup uint4 xs4[(KD * sizeof(PO) + 15) / 16];
+            alignas(16) threadgroup uint4 xs4[(KD * sizeof(PO) + 15) / 16];
             threadgroup PO* xs = (threadgroup PO*)xs4;
             const int tgi = int(threadgroup_position_in_grid.x);
             const int gsel = (tgi * OUTS) / RANK;
@@ -1071,17 +1109,9 @@ extension Inkling2Kernels {
                     dn[o] = static_cast<DOT>(total);
                 }
             }
+            threadgroup_clear(uint(tid), uint(NT), red, xs4);
             """
-        return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")",
-            inputNames: partialInputs + [
-                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-                "dw0", "dw1", "dw2",
-            ] + (convolved ? ["lp"] : []),
-            outputNames: outputs,
-            source: head + (convolved ? conv : mixPartialGiven) + mixBody + body,
-            header: rowHeader + stagedLoaderHeader,
-            ensureRowContiguous: !convolved)
+        return head + (convolved ? conv : mixPartialGiven) + mixBody + body
     }
 
     private static let mixDownKernels = [
@@ -1196,11 +1226,15 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_partial",
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2"],
         outputNames: ["vals", "parts"],
-        source: """
+        source: gateTailPartialSource,
+        header: rowHeader)
+
+    static var gateTailPartialSource: String {
+        return """
             constexpr int NT = 1024;
             constexpr int P = NT / TA;
             constexpr int EPT = (H + NT - 1) / NT;
-            threadgroup float dv[RANK];
+            alignas(16) threadgroup float dv[RANK];
             const int local = int(thread_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             const int part = int(threadgroup_position_in_grid.x) % P;
@@ -1252,8 +1286,9 @@ extension Inkling2Kernels {
             if (lane == 0) {
                 parts[(size_t(g) * rowsTotal + r) * 32 + tid / 32] = ss;
             }
-            """,
-        header: rowHeader)
+            threadgroup_clear(uint(local), uint(TA), dv);
+            """
+    }
 
     private static let gateTailScaleKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_scale",
