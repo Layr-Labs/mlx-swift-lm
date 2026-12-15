@@ -204,10 +204,15 @@ def:
             core (`PagedKernelSmokePlan`); owners that drive their own steps check, finish and discard
             them through `PagedKVBackend` as the engine does.
             A non-native checkpoint import grows its suffix backing as admission does (host-zeroed eligible segments when configured).
+            Each paged kernel zeroes its threadgroup arrays after their last use, between two
+            barriers, before the threadgroup exits, with the shared `threadgroup_clear` helper
+            (`ThreadgroupScratch.swift`, carried verbatim in `pagedattention.metal`;
+            `PagedScratchClearTests`).
             `docs/runtime-kv-quantization.md` defines the storage and completion contracts.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"
             - "changelog.d/paged-import-host-zeroed-growth.md"
+            - "changelog.d/paged-threadgroup-scratch-clear.md"
             - "docs/runtime-kv-quantization.md"
         - title: "Prefix checkpoints"
           description: |
