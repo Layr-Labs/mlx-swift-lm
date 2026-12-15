@@ -162,8 +162,20 @@ extension KernelTests {
             #expect(
                 Qwen4ExpTileQMV.geometry(rows: 1, inputDim: 2048, outputDim: 12_352, bits: 8) == nil
             )
+            for rows in 9 ... 16 {
+                #expect(
+                    Qwen4ExpTileQMV.geometry(rows: rows, inputDim: 2048, outputDim: 12_352, bits: 8)
+                        != nil)
+                #expect(
+                    Qwen4ExpTileQMV.geometry(rows: rows, inputDim: 4096, outputDim: 2048, bits: 8)
+                        != nil)
+                #expect(
+                    Qwen4ExpTileQMV.geometry(
+                        rows: rows, inputDim: 2048, outputDim: 248_320, bits: 6) != nil)
+            }
             #expect(
-                Qwen4ExpTileQMV.geometry(rows: 9, inputDim: 2048, outputDim: 12_352, bits: 8) == nil
+                Qwen4ExpTileQMV.geometry(rows: 17, inputDim: 2048, outputDim: 12_352, bits: 8)
+                    == nil
             )
 
             for (index, shape) in [(2048, 12_352), (4096, 2048)].enumerated() {
@@ -245,7 +257,7 @@ extension KernelTests {
         }
 
         /// The load-time pre-check: every table width of a bank gets a verdict
-        /// (in-projection and the 4096 -> 2048 projection: 7 kinds each); a
+        /// (in-projection: 8 kinds, 4096 -> 2048 projection: 6 kinds); a
         /// second pre-check checks nothing; a call then takes the tile with no
         /// first-use check, with the row-alone bits.
         @Test
@@ -258,8 +270,9 @@ extension KernelTests {
                 let first = Qwen4ExpAffineQMV.preCheckTiles(
                     weight: packed.weight, scales: packed.scales, biases: packed.biases, bits: 8,
                     groupSize: 64)
-                #expect(first.checked == 7 && first.failed == 0, "\(shape): \(first)")
-                for rows in 2 ... 8 {
+                let expectedChecked = shape.0 == 2048 ? 8 : 6
+                #expect(first.checked == expectedChecked && first.failed == 0, "\(shape): \(first)")
+                for rows in 2 ... 16 {
                     let geometry = try #require(
                         Qwen4ExpTileQMV.geometry(
                             rows: rows, inputDim: shape.0, outputDim: shape.1, bits: 8))
@@ -456,11 +469,17 @@ extension KernelTests {
                         rows: rows, inputDim: 2048, outputDims: [8192, 512, 512, 644], bits: 8,
                         groupSize: 64) == nil)
             }
-            for rows in [1, 9] {
+            for rows in [1, 17] {
                 #expect(
                     Qwen4ExpTileQMV.foldGeometry(
                         rows: rows, inputDim: 2048, outputDims: sizes, bits: 8, groupSize: 64)
                         == nil)
+            }
+            for rows in 9 ... 16 {
+                #expect(
+                    Qwen4ExpTileQMV.foldGeometry(
+                        rows: rows, inputDim: 2048, outputDims: sizes, bits: 8, groupSize: 64)
+                        != nil)
             }
             let banks = sizes.enumerated().map { (p, n) in
                 Support.packed([n, 2048], bits: 8, groupSize: 64, seed: UInt64(6_800 + p))
@@ -469,9 +488,8 @@ extension KernelTests {
             Qwen4ExpTileQMV.resetForTesting()
             defer { Qwen4ExpTileQMV.resetForTesting() }
             let pre = Qwen4ExpAffineQMV.preCheckFoldTiles(projections: projections)
-            #expect(
-                pre.checked == Qwen4ExpTileQMV.qsaFoldTiles.count && pre.failed == 0, "\(pre)")
-            let x = Support.input([8, 1, 2048], seed: 6_850)
+            #expect(pre.checked == 7 && pre.failed == 0, "\(pre)")
+            let x = Support.input([16, 1, 2048], seed: 6_850)
             func fold(_ input: MLXArray, tile: Bool?) throws -> [MLXArray] {
                 let ys = try #require(
                     Qwen4ExpAffineQMV.tryMulti(
@@ -479,8 +497,8 @@ extension KernelTests {
                 eval(ys)
                 return ys
             }
-            let ones = try (0 ..< 8).map { try fold(x[$0 ..< $0 + 1], tile: nil) }
-            for rows in 1 ... 8 {
+            let ones = try (0 ..< 16).map { try fold(x[$0 ..< $0 + 1], tile: nil) }
+            for rows in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16] {
                 let window = x[0 ..< rows].reshaped(1, rows, 2048)
                 let tiled = try fold(window, tile: true)
                 let grouped = try fold(window, tile: nil)

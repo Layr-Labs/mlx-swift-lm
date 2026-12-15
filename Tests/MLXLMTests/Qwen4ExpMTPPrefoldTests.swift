@@ -11,9 +11,11 @@ import Testing
 /// state first restores the ordinary state.
 @Suite("Qwen4 Lightning MTP prefold", .serialized)
 struct Qwen4ExpMTPPrefoldTests {
-    private func assistant() throws -> Qwen4ExpInlineMTPAssistant {
+    private func assistant(
+        modelType: String = "qwen4_exp_text", seed: UInt64 = 8423
+    ) throws -> Qwen4ExpInlineMTPAssistant {
         var c = Qwen4ExpTextConfiguration()
-        c.modelType = "qwen4_exp_text"
+        c.modelType = modelType
         c.hiddenSize = 32
         c.hiddenLayers = 1
         c.attentionHeads = 2
@@ -39,7 +41,7 @@ struct Qwen4ExpMTPPrefoldTests {
         c.mropeSection = [2, 1, 1]
         c.partialRotaryFactor = 0.25
         c.mtpNumHiddenLayers = 1
-        MLXRandom.seed(8423)
+        MLXRandom.seed(seed)
         let target = Qwen4ExpTextModel(c)
         let assistant = try Qwen4ExpInlineMTPAssistant(
             configuration: c, blockSize: 3, target: target,
@@ -209,5 +211,113 @@ struct Qwen4ExpMTPPrefoldTests {
         #expect(typedFolded.cacheOffset == typedReference.cacheOffset)
         #expect(typedFolded.backlogInputCount == typedReference.backlogInputCount)
         #expect(typedFolded.committedInputCount == typedReference.committedInputCount)
+    }
+
+    /// Multi-row cohort prefold (`prefoldVerifyWindows`) folds all rows in one
+    /// batched head call behind verification, lets each row finalize its own
+    /// accepted prefix independently, and lets `draftRowsStep` consume every
+    /// row's prefold at step 0 without serial backlog replay.
+    @Test func cohortPrefoldConsumesBatchedStepZeroAndMatchesPerRowHistory() throws {
+        let assistant = try assistant(modelType: "qwen4_moe_text", seed: 9021)
+        assistant.prefoldStorage.forTesting = true
+        defer { assistant.prefoldStorage.forTesting = nil }
+
+        let ref0 = assistant.makeRequestState()
+        let ref1 = assistant.makeRequestState()
+        let fold0 = assistant.makeRequestState()
+        let fold1 = assistant.makeRequestState()
+        defer {
+            for s in [ref0, ref1, fold0, fold1] { assistant.releaseRequestState(s) }
+        }
+        let tRef0 = try #require(ref0 as? Qwen4ExpInlineMTPAssistant.RequestState)
+        let tRef1 = try #require(ref1 as? Qwen4ExpInlineMTPAssistant.RequestState)
+        let tFold0 = try #require(fold0 as? Qwen4ExpInlineMTPAssistant.RequestState)
+        let tFold1 = try #require(fold1 as? Qwen4ExpInlineMTPAssistant.RequestState)
+
+        let d0 = round(assistant, ref0)
+        #expect(round(assistant, fold0) == d0)
+        let d1 = round(assistant, ref1)
+        #expect(round(assistant, fold1) == d1)
+
+        // Row 0 accepts 1 draft and corrects draft 1; row 1 accepts both drafts.
+        let win0 = hidden(3, 0.3)
+        let win1 = hidden(3, 0.5)
+        let windowHidden = concatenated([win0, win1], axis: 0)
+        let t0 = MLXArray([d0[0], (d0[1] + 1) % 128, 5]).reshaped([1, 3])
+        let t1 = MLXArray([d1[0], d1[1], 7]).reshaped([1, 3])
+        let targetTokens = concatenated([t0, t1], axis: 0)
+        let draftIDs = concatenated(
+            [MLXArray(d0).reshaped([1, 2]), MLXArray(d1).reshaped([1, 2])], axis: 0)
+
+        let targets = try #require(
+            assistant.prefoldVerifyWindows(
+                targetHidden: windowHidden, targetTokens: targetTokens, draftTokens: draftIDs,
+                requestStates: [fold0, fold1]))
+        eval(targets)
+
+        for state in [ref0, fold0] {
+            assistant.finalizeRound(
+                requestState: state, confirmedInputTokens: 2,
+                committedDraftTokens: draftIDs[0 ..< 1, 0 ..< 1],
+                committedTargetHidden: win0[0..., 0 ..< 1, 0...])
+        }
+        for state in [ref1, fold1] {
+            assistant.finalizeRound(
+                requestState: state, confirmedInputTokens: 3,
+                committedDraftTokens: draftIDs[1 ..< 2, 0 ..< 2],
+                committedTargetHidden: win1[0..., 0 ..< 2, 0...])
+        }
+        #expect(tFold0.prefold?.keptRows == 2)
+        #expect(tFold1.prefold?.keptRows == 3)
+        #expect(tFold0.backlogInputCount == 0 && tFold1.backlogInputCount == 0)
+        #expect(tRef0.backlogInputCount == 1 && tRef1.backlogInputCount == 2)
+
+        // Step 0 of the next round consumes both prefolds in one draftRowsStep call.
+        let carry0 = t0[0..., 1 ..< 2]
+        let carry1 = t1[0..., 2 ..< 3]
+        let carryH0 = win0[0..., 1 ..< 2, 0...]
+        let carryH1 = win1[0..., 2 ..< 3, 0...]
+        let batched = try #require(
+            assistant.draftRowsStep(
+                tokens: [carry0, carry1], hiddens: [carryH0, carryH1],
+                shortlists: [nil, nil], requestStates: [fold0, fold1]))
+        let r0 = assistant.draftStep(
+            tokens: carry0, hidden: carryH0, shortlist: nil, requestState: ref0)
+        let r1 = assistant.draftStep(
+            tokens: carry1, hidden: carryH1, shortlist: nil, requestState: ref1)
+        eval(
+            batched.tokens + batched.hiddens + [r0.tokens, r0.hidden, r1.tokens, r1.hidden]
+                + assistant.evaluationTargets(for: fold0)
+                + assistant.evaluationTargets(for: fold1)
+                + assistant.evaluationTargets(for: ref0)
+                + assistant.evaluationTargets(for: ref1))
+
+        #expect(tFold0.cacheOffset == tRef0.cacheOffset)
+        #expect(tFold1.cacheOffset == tRef1.cacheOffset)
+        #expect(
+            allClose(
+                batched.hiddens[0].asType(.float32), r0.hidden.asType(.float32),
+                rtol: 0.05, atol: 0.05
+            ).item(Bool.self))
+        #expect(
+            allClose(
+                batched.hiddens[1].asType(.float32), r1.hidden.asType(.float32),
+                rtol: 0.05, atol: 0.05
+            ).item(Bool.self))
+
+        // Step 1 chained cohort draft advances both rows cleanly.
+        let chained = try #require(
+            assistant.draftRowsStep(
+                tokens: batched.tokens.map { $0.reshaped([1, 1]) }, hiddens: batched.hiddens,
+                shortlists: [nil, nil], requestStates: [fold0, fold1]))
+        eval(chained.tokens + chained.hiddens)
+        #expect(tFold0.roundDraftSteps == 2 && tFold1.roundDraftSteps == 2)
+
+        // Discarding restores identical history on every row.
+        for s in [fold0, fold1, ref0, ref1] { assistant.discardRound(requestState: s) }
+        #expect(tFold0.cacheOffset == tRef0.cacheOffset)
+        #expect(tFold1.cacheOffset == tRef1.cacheOffset)
+        #expect(tFold0.backlogInputCount == tRef0.backlogInputCount)
+        #expect(tFold1.backlogInputCount == tRef1.backlogInputCount)
     }
 }

@@ -573,6 +573,15 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
     ) -> [MLXArray]?
+    /// Cohort counterpart of `prefoldVerifyWindow` for multi-row rounds
+    /// (`targetHidden` `[B, W, H]`, `targetTokens` `[B, W]`, `draftTokens`
+    /// `[B, W - 1]`, `requestStates` of count `B`). Runs one batched head fold
+    /// and selects each row's next round's first proposal on device behind
+    /// verification readback. Default nil.
+    func prefoldVerifyWindows(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestStates: [any CBv2MTPRequestState]
+    ) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
     /// Called after ordinary-decode history observed a row, when every array
@@ -617,6 +626,10 @@ extension CBv2MTPRequestStatefulDrafter {
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
         requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]? { nil }
+    public func prefoldVerifyWindows(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestStates: [any CBv2MTPRequestState]
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
     public func draftRowsStep(

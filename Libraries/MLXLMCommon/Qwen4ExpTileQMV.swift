@@ -57,8 +57,8 @@ public enum Qwen4ExpTileQMV {
         return modelType.hasPrefix("qwen4_moe")
     }
 
-    /// Widest call the tile takes.
-    public static let maxRows = 8
+    /// Widest call the tile takes (up to 4 rows x verify width 4 = 16 rows).
+    public static let maxRows = 16
 
     /// (output rows per SIMD group, window rows per threadgroup) of a call of
     /// `rows` vectors, or nil where the tile does not apply (the caller keeps
@@ -92,22 +92,27 @@ public enum Qwen4ExpTileQMV {
     /// tile on the same bank 18.1 / 18.7 / 21.5 / 25.6 / 28.4 / 32.7 / 36.1).
     static let inProjectionTiles: [Int: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)] = [
         2: (2, 2), 3: (2, 3), 4: (2, 4), 5: (2, 5), 6: (2, 6), 7: (2, 7), 8: (4, 4),
+        9: (2, 3), 10: (2, 5), 11: (2, 4), 12: (2, 6), 13: (2, 4), 14: (2, 7), 15: (2, 5),
+        16: (4, 4),
     ]
 
     /// GDN out-projection and QSA o-projection, 2,048 x 4,096 at 8 bits
     /// (qb-p3.json / qb-p4.json; oMLX's tuned exact tiles 10.3 -> 16.7 µs).
     static let outProjectionTiles: [Int: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)] = [
         2: (2, 2), 3: (2, 3), 4: (2, 4), 5: (2, 5), 6: (2, 3), 7: (2, 7), 8: (2, 4),
+        9: (2, 3), 10: (2, 5), 11: (2, 4), 12: (2, 4), 13: (2, 4), 14: (2, 7), 15: (2, 5),
+        16: (2, 4),
     ]
 
     /// The `qwen4_moe` target head, 248,320 x 2,048 at 6 bits (verify windows
     /// and batched rows). On a 413 MB bank every window chunk is its own pass
-    /// over the weights, so the whole call is one chunk (sd2 per launch,
-    /// dflash/sd2/results/qb-p5.json: 436 / 444 / 549 / 690 / 787 / 841 / 970
-    /// µs at 2 ... 8 rows; the multi-token kernel at two rows per SIMD group
-    /// 460 / 528 / 605 / 838 / 954 / 1067 / 1182).
+    /// over the weights, so every composite width up to 16 uses whole chunks
+    /// (`PARTIAL = 0`, zero predication/register spill): e.g. 9 -> 3x3 (4,3),
+    /// 12 -> 2x6 (2,6), 16 -> 2x8 (2,8). Prime widths 11/13 use (2,4) partial.
     static let headTiles: [Int: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)] = [
         2: (2, 2), 3: (2, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (2, 7), 8: (2, 8),
+        9: (4, 3), 10: (2, 5), 11: (2, 4), 12: (2, 6), 13: (2, 4), 14: (2, 7), 15: (2, 5),
+        16: (2, 8),
     ]
 
     /// Fully unrolled tiles keep every accumulator and window row's inputs in
@@ -134,13 +139,13 @@ public enum Qwen4ExpTileQMV {
     // never used in this process; its calls keep the earlier route.
     //
     // `preCheck` runs every kind of a bank's table at model load
-    // (`Qwen4ExpTextModel.prepare`, `qwen4_moe`: 21 kinds, 7 of them the
-    // head's), so serving never
+    // (`Qwen4ExpTextModel.prepare`, `qwen4_moe`: 30 kinds across GDN, o_proj,
+    // head, and QSA fold, 9 of them the head's), so serving never
     // syncs on a first call. The first-use check in `checkedApply` is only the
     // fallback for a kind that was not pre-checked; it evaluates, so a call
     // site inside an MLX `compile` trace must have been pre-checked (every
     // `qwen4_moe` site is, and the compiled decode traces never carry 2 ...
-    // 8 rows through these projections).
+    // `maxRows` rows through these projections).
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verdicts: [String: Bool] = [:]
@@ -158,13 +163,16 @@ public enum Qwen4ExpTileQMV {
     /// Tests only: make every self-check fail (the fallback path).
     @TaskLocal public static var failSelfCheckForTesting = false
 
-    /// A compiled tile and the width it runs: every template value and the
-    /// row count.
+    /// A compiled tile and the width it runs: every template value and whether
+    /// the last chunk is partial. Widths that compile the same `(R, TC, PARTIAL)`
+    /// pipeline share one verdict so load-time self-check covers 2 ... 16 with
+    /// minimal extra probes.
     static func kind(
         bits: Int, groupSize: Int, inputDim: Int, outputDim: Int, rows: Int,
         geometry: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int), dtype: DType
     ) -> String {
-        "b\(bits) g\(groupSize) k\(inputDim) n\(outputDim) rows\(rows)"
+        let widthTag = rows % geometry.rowsPerThreadgroup == 0 ? "full" : "partial"
+        return "b\(bits) g\(groupSize) k\(inputDim) n\(outputDim) \(widthTag)"
             + " r\(geometry.rowsPerSimdgroup) tc\(geometry.rowsPerThreadgroup) \(dtype)"
     }
 
@@ -491,6 +499,8 @@ extension Qwen4ExpTileQMV {
     /// or for two batched rows.
     static let qsaFoldTiles: [Int: (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)] = [
         3: (2, 3), 4: (2, 4), 5: (2, 5), 6: (2, 6), 7: (2, 7), 8: (4, 4),
+        9: (2, 3), 10: (2, 5), 11: (2, 4), 12: (2, 6), 13: (2, 4), 14: (2, 7), 15: (2, 5),
+        16: (4, 4),
     ]
 
     static func foldKind(
@@ -499,8 +509,9 @@ extension Qwen4ExpTileQMV {
     ) -> String {
         let first = projections[0]
         let sizes = projections.map { String($0.weight.dim(0)) }.joined(separator: "/")
+        let widthTag = rows % geometry.rowsPerThreadgroup == 0 ? "full" : "partial"
         return "fold b\(first.bits) g\(first.groupSize) k\(first.scales.dim(1) * first.groupSize)"
-            + " n\(sizes) rows\(rows) r\(geometry.rowsPerSimdgroup)"
+            + " n\(sizes) \(widthTag) r\(geometry.rowsPerSimdgroup)"
             + " tc\(geometry.rowsPerThreadgroup) \(first.scales.dtype)"
     }
 

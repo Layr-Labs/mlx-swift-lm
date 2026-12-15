@@ -166,19 +166,32 @@ extension EngineLoopV2 {
             // drafts need not be the target's) nor for a grammar-verified row
             // (its committed prefix is re-sampled under the grammar); a free
             // span's targets are already masked.
-            if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
-                Self.mtpPrefoldsRow(
-                    constrained: scheduler.record(for: verify.rows[0].id)?.request
-                        .tokenConstraint != nil,
-                    freeSpan: verify.rows[0].freeSpan != nil),
-                let state = verify.rows[0].assistantState,
-                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
+                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                verify.rows.allSatisfy({ row in
+                    row.assistantState != nil
+                        && Self.mtpPrefoldsRow(
+                            constrained: scheduler.record(for: row.id)?.request
+                                .tokenConstraint != nil,
+                            freeSpan: row.freeSpan != nil)
+                })
             {
                 let prefoldStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-                if let targets = stateful.prefoldVerifyWindow(
-                    targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                    draftTokens: verify.draftIDs, requestState: state)
-                {
+                let targets: [MLXArray]?
+                if verify.rows.count == 1, let state = verify.rows[0].assistantState {
+                    targets = stateful.prefoldVerifyWindow(
+                        targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                        draftTokens: verify.draftIDs, requestState: state)
+                } else {
+                    let states = verify.rows.compactMap(\.assistantState)
+                    targets =
+                        states.count == verify.rows.count
+                        ? stateful.prefoldVerifyWindows(
+                            targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                            draftTokens: verify.draftIDs, requestStates: states)
+                        : nil
+                }
+                if let targets {
                     // The round is already submitted: never unwind it from
                     // here. Unsubmitted, the fold runs with the next round.
                     if (try? requireNativeWork()) != nil {

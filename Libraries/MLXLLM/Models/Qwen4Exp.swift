@@ -2867,6 +2867,171 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+        prepareConcurrentMTPKernels()
+    }
+
+    static let prepareMTPKernelsEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Pre-compiles the bounded Metal kernels hit on solo and concurrent MTP
+    /// verify/draft paths so cold Metal pipeline caches (fresh signed binaries,
+    /// sandboxed runs) do not stall live generation for several seconds.
+    func prepareConcurrentMTPKernels() {
+        guard Self.prepareMTPKernelsEnabled,
+            configuration.modelType.hasPrefix("qwen4_moe"),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var warmed: [MLXArray] = []
+        let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
+
+        // 1. GDN fused window step (B=1 solo & B=2 multirow, S=1...4).
+        if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
+            let channels = (2 * gdn.numKHeads + gdn.numVHeads) * 128
+            let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+            let ssmOne = MLXArray.zeros([1, gdn.numVHeads, 128, 128], dtype: .float32)
+            let ssmTwo = [ssmOne, ssmOne]
+            Qwen4ExpGDNVecState.$scope.withValue(
+                Qwen4ExpGDNVecState.applies(modelType: configuration.modelType)
+            ) {
+                for steps in 1 ... 4 {
+                    let qkv1 = MLXArray.zeros([1, steps, channels], dtype: .bfloat16)
+                    let z1 = MLXArray.zeros([1, steps, gdn.numVHeads, 128], dtype: .bfloat16)
+                    let ab1 = MLXArray.zeros([1, steps, gdn.numVHeads], dtype: .bfloat16)
+                    let conv1 = MLXArray.zeros([1, 3, channels], dtype: .bfloat16)
+                    if let out = Qwen4ExpGDNFusedStep.apply(
+                        qkv: qkv1, z: z1, a: ab1, b: ab1, convState: conv1,
+                        convWeight: gdn.conv1d.weight, ssm: ssmOne, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads)
+                    {
+                        warmed.append(out.normed)
+                    }
+                    let qkv2 = MLXArray.zeros([2, steps, channels], dtype: .bfloat16)
+                    let z2 = MLXArray.zeros([2, steps, gdn.numVHeads, 128], dtype: .bfloat16)
+                    let ab2 = MLXArray.zeros([2, steps, gdn.numVHeads], dtype: .bfloat16)
+                    let conv2 = MLXArray.zeros([2, 3, channels], dtype: .bfloat16)
+                    if let out = Qwen4ExpGDNFusedStep.apply(
+                        qkv: qkv2, z: z2, a: ab2, b: ab2, convState: conv2,
+                        convWeight: gdn.conv1d.weight, ssmRows: ssmTwo, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads)
+                    {
+                        warmed.append(out.normed)
+                    }
+                }
+            }
+        }
+
+        // 2. PLE shard gather (window = 1...4) and n-gram ID kernel.
+        if let ple = model.layers.first(where: { $0.ple != nil })?.ple {
+            let hcHidden = configuration.hcCount * configuration.hiddenSize
+            for batch in [1, 2] {
+                for width in 1 ... 4 {
+                    let y = ple(
+                        MLXArray.zeros([batch, width, hcHidden], dtype: dtype),
+                        inputIds: MLXArray.zeros([batch, width], dtype: .int32))
+                    warmed.append(y)
+                }
+            }
+        }
+
+        // 3. Hyper-connection fused kernels (solo T=1 and grouped T>1, with & without residual).
+        if let layer = model.layers.first {
+            let h = configuration.hiddenSize
+            let hc = configuration.hcCount
+            let hcHidden = hc * h
+            for (b, t) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+                let hyper = MLXArray.zeros([b, t, hcHidden], dtype: dtype)
+                let (attnMixed, _, _) = layer.attnHyperConnection(hyper)
+                warmed.append(attnMixed)
+                let branch = MLXArray.zeros([b, t, h], dtype: dtype)
+                let injection = MLXArray.ones([b, t, hc], dtype: dtype)
+                if layer.mlpHyperConnection.canInjectThenProject(
+                    branch: branch, hyper: hyper, injection: injection)
+                {
+                    let (_, mlpMixed, _) = layer.mlpHyperConnection.injectThenProject(
+                        branch: branch, hyper: hyper, injection: injection)
+                    warmed.append(mlpMixed)
+                }
+            }
+        }
+
+        // 4. MoE routed decode/verify folds and router GEMV (R = 1, 2, 3, 4, 6, 8).
+        if let moe = model.layers.first?.mlp {
+            let h = configuration.hiddenSize
+            for batch in [1, 2] {
+                for width in 1 ... 4 {
+                    let x = MLXArray.zeros([batch, width, h], dtype: dtype)
+                    let y = SwitchGLUSortScope.$minimumAssignments.withValue(
+                        batch > 1 ? Int.max : nil
+                    ) {
+                        moe(x)
+                    }
+                    warmed.append(y)
+                }
+            }
+        }
+
+        // 5. Draft vocabulary prefix QMV (solo rows=1 & multi-token rows=2,4,8) & TopTwo.
+        if let head = lmHead as? QuantizedLinear, head.mode == .affine, head.bias == nil,
+            let biases = head.biases
+        {
+            let h = configuration.hiddenSize
+            for tier in Qwen4ExpInlineMTPAssistant.qwen4MoEDraftVocabularyTiers
+            where tier < head.weight.dim(0) {
+                let w = head.weight[0 ..< tier]
+                let s = head.scales[0 ..< tier]
+                let b = biases[0 ..< tier]
+                if let y1 = Qwen4ExpAffineQMV.tryMatmul(
+                    x: MLXArray.zeros([1, 1, h], dtype: dtype),
+                    weight: w, scales: s, biases: b,
+                    bits: head.bits, groupSize: head.groupSize,
+                    multiToken: false, tile: false)
+                {
+                    warmed.append(y1)
+                }
+                for rows in [2, 4, 8] {
+                    if let y = Qwen4ExpAffineQMV.tryMatmul(
+                        x: MLXArray.zeros([rows, 1, h], dtype: dtype),
+                        weight: w, scales: s, biases: b,
+                        bits: head.bits, groupSize: head.groupSize,
+                        multiToken: true,
+                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup,
+                        tile: false)
+                    {
+                        warmed.append(y)
+                    }
+                }
+            }
+            if let yFull = Qwen4ExpAffineQMV.tryMatmul(
+                x: MLXArray.zeros([1, 1, h], dtype: dtype),
+                weight: head.weight, scales: head.scales, biases: biases,
+                bits: head.bits, groupSize: head.groupSize,
+                multiToken: false, tile: false)
+            {
+                warmed.append(yFull)
+            }
+            for batch in [1, 2] {
+                let topTwo = cbv2MTPTopTwo(
+                    MLXArray.zeros([batch, 2, head.weight.dim(0)], dtype: dtype))
+                warmed.append(topTwo.ids)
+                warmed.append(topTwo.values)
+            }
+        }
+
+        if !warmed.isEmpty {
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            eval(warmed)
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            let message =
+                "[qwen4-mtp-prepare] pre-warmed \(warmed.count) bounded MTP/multirow pipelines,"
+                + " \(String(format: "%.0f", ms)) ms\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one
