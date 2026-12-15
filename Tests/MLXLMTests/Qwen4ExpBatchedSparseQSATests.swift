@@ -43,6 +43,29 @@ struct Qwen4ExpBatchedSparseQSATests {
                 rowOffsets: [2_046, 2_051, 2_052, 2_053, 4_441, 16_389, 65_536, 130_001]))
     }
 
+    /// Multi-column MTP verify windows (`B = 2, 4` x `L = 1, 2, 3, 4` and `L = 6`):
+    /// flattened `B * L` `attendRows` matches per-row `Qwen4ExpParallelQSA.attend`
+    /// bit for bit in bf16 and fp16.
+    @Test func batchedKernelsKeepMultiColumnVerifyBits() {
+        let offsetsByBatch: [Int: [Int]] = [
+            2: [2_051, 16_389],
+            4: [2_051, 4_442, 9_003, 33_000],
+        ]
+        for batch in [2, 4] {
+            let offsets = offsetsByBatch[batch]!
+            for width in [1, 2, 3, 4, 6] {
+                #expect(
+                    Batched.check(
+                        gqa: 8, dtype: .bfloat16, partitions: 32, rowOffsets: offsets, width: width),
+                    "bf16 B=\(batch) L=\(width)")
+            }
+        }
+        #expect(
+            Batched.check(
+                gqa: 8, dtype: .float16, partitions: 32, rowOffsets: [2_052, 16_389], width: 4),
+            "fp16 B=2 L=4")
+    }
+
     @Test func switchAndModelGate() {
         let key = Batched.environmentKey
         #expect(key == "DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH")
@@ -66,8 +89,15 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
     }
 
-    /// Another GPU checks nothing and defers nothing.
+    /// M5 Ultra (`applegpu_g17d`) and M5 Max (`applegpu_g17s`) are verified;
+    /// another GPU checks nothing and defers nothing.
     @Test func otherGPUsKeepThePerRowPath() {
+        for arch in ["applegpu_g17d", "applegpu_g17s"] {
+            #expect(Batched.verifiedArchitectures.contains(arch), "\(arch)")
+            Batched.$architectureOverride.withValue(arch) {
+                #expect(Batched.architectureVerified, "\(arch)")
+            }
+        }
         Batched.$architectureOverride.withValue("applegpu_g99x") {
             #expect(!Batched.architectureVerified)
             let result = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
@@ -259,5 +289,200 @@ struct Qwen4ExpBatchedSparseQSATests {
                 + "\(perRow.rows[0].selectedGatherPlanForTesting.segmentIDs?.count ?? 0), "
                 + "row 1 \(firstSegments[1]) -> "
                 + "\(perRow.rows[1].selectedGatherPlanForTesting.segmentIDs?.count ?? 0)")
+    }
+
+    /// Multi-column `PagedSelectedBlockBatch` gather (`B = 2, 4` x `L = 1, 2, 3, 4`):
+    /// each row's `L` queries land in `L` contiguous slots of the shared batch
+    /// destination with byte-identical keys and values to per-row gather.
+    @Test func batchGatherMultiColumnMatchesPerRowBytes() throws {
+        let batchLengths: [[Int]] = [
+            [4_441, 2_052],
+            [2_053, 4_100, 2_560, 3_333],
+        ]
+        for (caseIndex, lengths) in batchLengths.enumerated() {
+            let backend = try PagedKVBackend(
+                layerKinds: [Self.kind],
+                config: .init(
+                    capacityBytes: 128 << 20, dtype: .bfloat16, maxPrefillChunk: 4_500,
+                    nominalMaxSequenceLength: 4_500, segmentSizeBytes: 1 << 20))
+            var rows: [PagedSequenceKV] = []
+            var states: [[CBv2SequenceKV?]] = []
+            defer { states.forEach { backend.release($0) } }
+            for (index, length) in lengths.enumerated() {
+                let state = try backend.makeSequenceState(
+                    layerKinds: [Self.kind], promptLength: 0, maxLength: length)
+                states.append(state)
+                let row = try #require(state[0] as? PagedSequenceKV)
+                let (keys, values) = Self.randomKV(
+                    [2, length, 256], seed: 10_100 + UInt64(caseIndex * 10 + index) * 2)
+                row.write(keys: keys, values: values)
+                rows.append(row)
+            }
+            let slotsPerQuery = Qwen4ExpCompactQSA.slotsPerQuery
+            for width in [1, 2, 3, 4] {
+                let batch = PagedSelectedBlockBatch(capacity: lengths.count * width)
+                var alone: [(keys: MLXArray, values: MLXArray)] = []
+                for (index, row) in rows.enumerated() {
+                    let length = lengths[index]
+                    let offset = length - width
+                    let selected = Qwen4SelectedBlockGatherTests.selectedBlocks(
+                        offset: offset, width: width,
+                        seed: 10_500 + UInt64(caseIndex * 100 + width * 10 + index))
+                    alone.append(
+                        row.gatherSelectedBlocks(selected, queryOffset: offset, keyTokens: length))
+                    #expect(row.canGatherSelectedBlocks(queries: width, into: batch))
+                    let baseSlot = row.gatherSelectedBlocks(
+                        selected, queryOffset: offset, keyTokens: length, into: batch)
+                    #expect(baseSlot == index * width)
+                }
+                let gathered = try #require(batch.gathered())
+                #expect(gathered.keys.shape == [lengths.count * width, 2, slotsPerQuery, 256])
+                for index in rows.indices {
+                    for col in 0 ..< width {
+                        let slot = (index * width + col) ..< (index * width + col + 1)
+                        let colRange = (col * slotsPerQuery) ..< ((col + 1) * slotsPerQuery)
+                        #expect(
+                            Self.bytes(gathered.keys[slot])
+                                == Self.bytes(alone[index].keys[0..., 0..., colRange, 0...]),
+                            "B=\(lengths.count) L=\(width) row=\(index) col=\(col) keys")
+                        #expect(
+                            Self.bytes(gathered.values[slot])
+                                == Self.bytes(alone[index].values[0..., 0..., colRange, 0...]),
+                            "B=\(lengths.count) L=\(width) row=\(index) col=\(col) values")
+                    }
+                }
+            }
+        }
+    }
+
+    /// End-to-end `Collector` + `Qwen4ExpCompactQSA.attend` exactness for
+    /// `B = 2, 4` x `L = 1, 2, 3, 4` under both Stage A+B (`selects: true`)
+    /// and Stage A alone (`selects: false`), verified on M5 Max
+    /// (`applegpu_g17s`): every row's output bits and cache offsets match
+    /// per-row execution bit for bit.
+    @Test func collectorMultiColumnMatchesPerRowBitExact() throws {
+        try Batched.$architectureOverride.withValue("applegpu_g17s") {
+            let qsaCheck = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
+            let selCheck = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16])
+            #expect(qsaCheck.checked == 1 && qsaCheck.failed == 0)
+            #expect(selCheck.failed == 0)
+
+            let batchLengths: [[Int]] = [
+                [2_100, 3_205],
+                [2_055, 3_103, 2_560, 2_821],
+            ]
+            for (caseIndex, lengths) in batchLengths.enumerated() {
+                for width in [1, 2, 3, 4] {
+                    for selects in [true, false] {
+                        struct Pool {
+                            let backend: PagedKVBackend
+                            var states: [[CBv2SequenceKV?]] = []
+                            var rows: [PagedSequenceKV] = []
+                            var layers: [PagedLayerCache] = []
+                        }
+                        func makePool() throws -> Pool {
+                            var pool = Pool(
+                                backend: try PagedKVBackend(
+                                    layerKinds: [Self.kind],
+                                    config: .init(
+                                        capacityBytes: 128 << 20, dtype: .bfloat16,
+                                        maxPrefillChunk: 4_096, nominalMaxSequenceLength: 4_096,
+                                        segmentSizeBytes: 1 << 20)))
+                            for (index, length) in lengths.enumerated() {
+                                let state = try pool.backend.makeSequenceState(
+                                    layerKinds: [Self.kind], promptLength: 0, maxLength: 4_096)
+                                pool.states.append(state)
+                                let row = try #require(state[0] as? PagedSequenceKV)
+                                let (keys, values) = Self.randomKV(
+                                    [2, length, 256],
+                                    seed: 12_000 + UInt64(caseIndex * 20 + index) * 2)
+                                row.write(keys: keys, values: values)
+                                let layer = try #require(pool.backend.makeLayerCaches().first)
+                                layer.setRetainsChunkForBorrowers(false)
+                                layer.setRows([row])
+                                let totalIdx = length + width
+                                layer.qwen4IndexKeys = MLXRandom.normal(
+                                    [1, totalIdx, 128],
+                                    key: MLXRandom.key(13_000 + UInt64(caseIndex * 20 + index))
+                                ).asType(.bfloat16)
+                                layer.qwen4IndexTokenCount = totalIdx
+                                layer.qwen4IndexPositionIds = Qwen4ExpGatheredQSA.int32Range(
+                                    0, totalIdx
+                                ).reshaped([1, totalIdx])
+                                pool.rows.append(row)
+                                pool.layers.append(layer)
+                            }
+                            return pool
+                        }
+                        let perRow = try makePool()
+                        let batched = try makePool()
+                        defer {
+                            perRow.states.forEach { perRow.backend.release($0) }
+                            batched.states.forEach { batched.backend.release($0) }
+                        }
+                        let norm: (MLXArray) -> MLXArray = { $0 }
+                        let rope: (MLXArray, MLXArray) -> MLXArray = { states, _ in states }
+                        let collector = Batched.Collector(
+                            rows: lengths.count, width: width, selects: selects)
+                        var referenceRows: [MLXArray] = []
+                        var placeholders: [MLXArray] = []
+                        for (index, length) in lengths.enumerated() {
+                            let seed = UInt64(
+                                14_000 + caseIndex * 1_000 + width * 100 + index * 10)
+                            let queries = MLXRandom.normal(
+                                [1, 16, width, 256], key: MLXRandom.key(seed)
+                            ).asType(.bfloat16)
+                            let (keys, values) = Self.randomKV([1, 2, width, 256], seed: seed + 1)
+                            let indexQueries = MLXRandom.normal(
+                                [1, width, 4, 128], key: MLXRandom.key(seed + 3)
+                            ).asType(.bfloat16)
+                            let refOut = try #require(
+                                Qwen4ExpCompactQSA.attend(
+                                    queries: queries, keys: keys, values: values,
+                                    indexQueries: indexQueries, cache: perRow.layers[index],
+                                    offset: length, indexerHeadDim: 128,
+                                    indexKeyNorm: norm, applyIndexRope: rope,
+                                    decodeSelector: true, fusedGather: true,
+                                    decodeCore: false, decodeQK: false,
+                                    incrementalDecode: false, compactVerify: true))
+                            referenceRows.append(refOut.reshaped(1, width, -1))
+                            let ph = try Batched.$pending.withValue(
+                                Batched.Pending(collector: collector, row: index)
+                            ) {
+                                try #require(
+                                    Qwen4ExpCompactQSA.attend(
+                                        queries: queries, keys: keys, values: values,
+                                        indexQueries: indexQueries, cache: batched.layers[index],
+                                        offset: length, indexerHeadDim: 128,
+                                        indexKeyNorm: norm, applyIndexRope: rope,
+                                        decodeSelector: true, fusedGather: true,
+                                        decodeCore: false, decodeQK: false,
+                                        incrementalDecode: false, compactVerify: true)
+                                ).reshaped(1, width, -1)
+                            }
+                            placeholders.append(ph)
+                        }
+                        #expect(
+                            collector.entries.count == lengths.count,
+                            "B=\(lengths.count) L=\(width) selects=\(selects)")
+                        let (_, whole) = collector.resolve(rows: placeholders, dtype: .bfloat16)
+                        let batchedOut = try #require(whole)
+                        let expectedOut = concatenated(referenceRows, axis: 0)
+                        #expect(batchedOut.shape == [lengths.count, width, 16 * 256])
+                        #expect(
+                            Self.bytes(batchedOut) == Self.bytes(expectedOut),
+                            "B=\(lengths.count) L=\(width) selects=\(selects) bit-exact mismatch")
+                        for index in lengths.indices {
+                            #expect(
+                                batched.layers[index].hostPositionOffsets
+                                    == perRow.layers[index].hostPositionOffsets)
+                            #expect(
+                                batched.rows[index].absoluteOffset
+                                    == perRow.rows[index].absoluteOffset)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

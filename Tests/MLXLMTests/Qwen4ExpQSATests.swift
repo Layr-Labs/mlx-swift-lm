@@ -188,29 +188,28 @@ final class Qwen4ExpQSATests: XCTestCase {
         XCTAssertEqual(Qwen4ExpSteelIndexer.tile(queryTokens: 17).threads, 128)
     }
 
-    /// The rounding-change opt-ins: on only for an on value, and only in a
-    /// debug build or one compiled with -DDARKBLOOM_QWEN4_ALLOW_INEXACT.
-    func testInexactOptInsNeedADebugOrAllowBuild() {
-        #if DEBUG || DARKBLOOM_QWEN4_ALLOW_INEXACT
+    /// The M5 prefill NAX and pipelined GDN switches: default on in both Debug
+    /// and Release builds, with clean off-word kill switches.
+    func testPrefillNaxAndPipelinedGdnDefaultOnWithKillSwitches() {
         XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
-        #else
-        XCTAssertFalse(Qwen4ExpInexactOptIn.honoredInThisBuild)
-        #endif
         for flag in [
             Qwen4ExpQSANax.envFlag, Qwen4ExpQSAIndexerNax.envFlag, Qwen4ExpGDNPipelined.envFlag,
         ] {
-            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [:]), flag)
-            XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "0"]), flag)
-            XCTAssertEqual(
-                Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "1"]),
-                Qwen4ExpInexactOptIn.honoredInThisBuild, flag)
+            XCTAssertTrue(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [:]), flag)
+            XCTAssertTrue(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "1"]), flag)
+            XCTAssertTrue(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: "on"]), flag)
+            for off in ["0", "false", "no", "off", " OFF "] {
+                XCTAssertFalse(Qwen4ExpInexactOptIn.isEnabled(flag, environment: [flag: off]), flag)
+            }
         }
-        XCTAssertEqual(
-            Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: "on"]),
-            Qwen4ExpInexactOptIn.honoredInThisBuild)
-        XCTAssertEqual(
-            Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "1"]),
-            Qwen4ExpInexactOptIn.honoredInThisBuild)
+        XCTAssertTrue(Qwen4ExpQSANax.isEnabled(environment: [:]))
+        XCTAssertFalse(Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: "0"]))
+        XCTAssertTrue(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+        XCTAssertFalse(
+            Qwen4ExpQSAIndexerNax.isEnabled(environment: [Qwen4ExpQSAIndexerNax.envFlag: "off"]))
+        XCTAssertTrue(Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+        XCTAssertFalse(
+            Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "0"]))
     }
 
     /// The staged score kernel (the pooled-key tile once for the four heads,
@@ -240,11 +239,16 @@ final class Qwen4ExpQSATests: XCTestCase {
                     [1, blocks, 128], key: MLXRandom.key(UInt64(82 + blocks))) * 0.3)
                 .asType(.bfloat16)
             eval(queries, pooled)
-            let staged = try XCTUnwrap(
-                Qwen4ExpNativeIndexer.scores(
-                    queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            let staged = try Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpQSAIndexerNax.envFlag: "0"
+            ]) {
+                try XCTUnwrap(
+                    Qwen4ExpNativeIndexer.scores(
+                        queries: queries, pooledKeys: pooled, maskQOffset: offset))
+            }
             let canonical = try Qwen4ExpKernelSupport.withEnvironment([
-                Qwen4ExpNativeIndexer.stagedScoreEnvFlag: "0"
+                Qwen4ExpQSAIndexerNax.envFlag: "0",
+                Qwen4ExpNativeIndexer.stagedScoreEnvFlag: "0",
             ]) {
                 try XCTUnwrap(
                     Qwen4ExpNativeIndexer.scores(
@@ -304,49 +308,53 @@ final class Qwen4ExpQSATests: XCTestCase {
         }
     }
 
-    /// The opt-in tensor-unit indexer scores (prefill query tiles): off by
-    /// default; within fp32 rounding of the JIT kernel, with the same masked
-    /// blocks, and the same top-512 selection on a random problem.
+    /// Tensor-unit indexer scores (prefill query tiles >= 32 rows): on by
+    /// default on NAX GPUs, killable with DARKBLOOM_QWEN4_QSA_INDEXER_NAX=0;
+    /// within fp32 rounding of the JIT kernel, with the same masked blocks,
+    /// and the same top-512 selection on a random problem.
     func testNaxIndexerScoresAreWithinRoundingOfTheJITKernel() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         try XCTSkipUnless(
-            Qwen4ExpHCPrefillNax.available && Qwen4ExpInexactOptIn.honoredInThisBuild,
-            "needs Neural Accelerators and a build that honours the inexact opt-ins")
-        XCTAssertFalse(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+            Qwen4ExpHCPrefillNax.available,
+            "needs Neural Accelerators")
+        XCTAssertTrue(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+        XCTAssertFalse(
+            Qwen4ExpQSAIndexerNax.isEnabled(environment: [Qwen4ExpQSAIndexerNax.envFlag: "0"]))
         let queries = (MLXRandom.normal([1, 100, 4, 128], key: MLXRandom.key(71)) * 0.3)
             .asType(.bfloat16)
         let pooled = (MLXRandom.normal([1, 1003, 128], key: MLXRandom.key(72)) * 0.3)
             .asType(.bfloat16)
         eval(queries, pooled)
         let offset = 3900
-        let jit = try XCTUnwrap(
-            Qwen4ExpNativeIndexer.scores(
-                queries: queries, pooledKeys: pooled, maskQOffset: offset))
-        eval(jit)
-        try Qwen4ExpKernelSupport.withEnvironment([Qwen4ExpQSAIndexerNax.envFlag: "1"]) {
-            guard Qwen4ExpHCPrefillNax.available else { return }
-            let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
-            let nax = try XCTUnwrap(
+        let jit = try Qwen4ExpKernelSupport.withEnvironment([
+            Qwen4ExpQSAIndexerNax.envFlag: "0"
+        ]) {
+            try XCTUnwrap(
                 Qwen4ExpNativeIndexer.scores(
                     queries: queries, pooledKeys: pooled, maskQOffset: offset))
-            eval(nax)
-            XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
-            XCTAssertEqual(nax.shape, jit.shape)
-            let sentinel = -Float.greatestFiniteMagnitude
-            let masked = jit .== MLXArray(sentinel)
-            XCTAssertTrue(((nax .== MLXArray(sentinel)) .== masked).all().item(Bool.self))
-            let difference = MLX.where(masked, MLXArray(Float(0)), abs(nax - jit)).max()
-                .item(Float.self)
-            XCTAssertLessThanOrEqual(difference, 1e-4)
-            let jitTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(jit))
-            let naxTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(nax))
-            eval(jitTop, naxTop)
-            let agreement = (sorted(jitTop, axis: -1) .== sorted(naxTop, axis: -1)).asType(
-                .float32
-            ).mean().item(Float.self)
-            XCTAssertGreaterThanOrEqual(agreement, 0.99)
         }
+        eval(jit)
+        let before = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
+        let nax = try XCTUnwrap(
+            Qwen4ExpNativeIndexer.scores(
+                queries: queries, pooledKeys: pooled, maskQOffset: offset))
+        eval(nax)
+        XCTAssertEqual(Qwen4ExpQSAIndexerNaxInvocation.snapshot(), before + 1)
+        XCTAssertEqual(nax.shape, jit.shape)
+        let sentinel = -Float.greatestFiniteMagnitude
+        let masked = jit .== MLXArray(sentinel)
+        XCTAssertTrue(((nax .== MLXArray(sentinel)) .== masked).all().item(Bool.self))
+        let difference = MLX.where(masked, MLXArray(Float(0)), abs(nax - jit)).max()
+            .item(Float.self)
+        XCTAssertLessThanOrEqual(difference, 1e-4)
+        let jitTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(jit))
+        let naxTop = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(nax))
+        eval(jitTop, naxTop)
+        let agreement = (sorted(jitTop, axis: -1) .== sorted(naxTop, axis: -1)).asType(
+            .float32
+        ).mean().item(Float.self)
+        XCTAssertGreaterThanOrEqual(agreement, 0.99)
     }
 
     func testNativeIndexerGeometryIsFusionContract() {
@@ -1062,6 +1070,14 @@ final class Qwen4ExpQSATests: XCTestCase {
             Qwen4ExpPooledIndex.growthCapacity(current: 2048, needed: 4096, step: 2048), 4096)
         XCTAssertEqual(
             Qwen4ExpPooledIndex.growthCapacity(current: 4096, needed: 5000, step: 2048), 8192)
+        // Above 8,192 blocks (32K tokens), grow in bounded 4,096-block (16K-token)
+        // increments instead of doubling 32K -> 65K blocks.
+        XCTAssertEqual(
+            Qwen4ExpPooledIndex.growthCapacity(current: 8192, needed: 8193, step: 2048), 12288)
+        XCTAssertEqual(
+            Qwen4ExpPooledIndex.growthCapacity(current: 32768, needed: 32769, step: 2048), 36864)
+        XCTAssertEqual(
+            Qwen4ExpPooledIndex.growthCapacity(current: 49152, needed: 50000, step: 2048), 53248)
     }
 
     func testPooledIndexExtendMatchesFullRecompute() {
@@ -1194,10 +1210,15 @@ final class Qwen4ExpQSATests: XCTestCase {
         cache.qwen4PooledIndexBlocks = 2
 
         // Three rejected columns roll the committed frontier from 8 to 5.
+        // Capacity buffer stays intact; only the logical block frontier rewinds.
         Qwen4ExpPooledIndex.reconcileCommittedFrontier(
             cache: cache, committedTokens: 5, compressRatio: ratio)
         XCTAssertEqual(cache.qwen4PooledIndexBlocks, 1)
-        XCTAssertEqual(cache.qwen4PooledIndexKeys?.shape, [1, 1, 4])
+        XCTAssertEqual(cache.qwen4PooledIndexKeys?.shape, [1, 2, 4])
+        XCTAssertEqual(
+            Qwen4ExpPooledIndex.logicalKeys(
+                cache.qwen4PooledIndexKeys, blocks: cache.qwen4PooledIndexBlocks)?.shape,
+            [1, 1, 4])
 
         let replacement = MLXArray(
             (100 ..< 112).map { Float($0) }
@@ -1224,6 +1245,51 @@ final class Qwen4ExpQSATests: XCTestCase {
             applyIndexRope: rope)
         eval(expected, actual)
         XCTAssertTrue(all(equal(expected, actual)).item(Bool.self))
+
+        // Reconciling all the way to 0 clears the pooled buffer.
+        Qwen4ExpPooledIndex.reconcileCommittedFrontier(
+            cache: cache, committedTokens: 0, compressRatio: ratio)
+        XCTAssertEqual(cache.qwen4PooledIndexBlocks, 0)
+        XCTAssertNil(cache.qwen4PooledIndexKeys)
+    }
+
+    func testB1InnerStateIncludesQwen4IndexerSidecarsAndMirrorGrowthIsBounded() {
+        let row = CBv2FullSequenceKV(promptLength: 16, maxLength: 64, kvHeads: 1, headDim: 4)
+        let cache = CBv2LayerCache(
+            layerIndex: 0,
+            kind: CBv2LayerKind(attention: .full, headDim: 4, kvHeads: 1, queryHeads: 1),
+            rows: [row])
+        let baseCount = cache.innerState().count
+        cache.qwen4IndexKeys = MLXArray.zeros([1, 16, 4], dtype: .bfloat16)
+        cache.qwen4IndexPositionIds = MLXArray.zeros([1, 16], dtype: .int32)
+        cache.qwen4PooledIndexKeys = MLXArray.zeros([1, 4, 4], dtype: .bfloat16)
+        XCTAssertEqual(cache.innerState().count, baseCount + 3)
+
+        // Mirror capacity uses bounded 16,384-token increments above 32,768 tokens.
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 2048, maximum: 1 << 20), 16384)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 10000, maximum: 1 << 20), 20480)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 32768, maximum: 1 << 20), 32768)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 34816, maximum: 1 << 20), 49152)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 131072, maximum: 1 << 20), 131072)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 133120, maximum: 1 << 20), 147456)
+        XCTAssertEqual(PagedLayerCache.mirrorCapacity(needed: 200000, maximum: 262144), 212992)
+
+        // DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR=0 disables the decode selector
+        // and non-qwen4_moe targets stay gated off.
+        XCTAssertTrue(Qwen4ExpDecodeSelector.enabled(environment: [:]))
+        XCTAssertFalse(
+            Qwen4ExpDecodeSelector.enabled(
+                environment: [Qwen4ExpDecodeSelector.environmentKey: "0"]))
+        XCTAssertFalse(
+            Qwen4ExpDecodeSelector.applies(modelType: "qwen4_exp_text", enabled: true))
+        XCTAssertTrue(
+            Qwen4ExpDecodeSelector.applies(modelType: "qwen4_moe", enabled: true))
+        XCTAssertFalse(
+            Qwen4ExpDecodeSelector.applies(modelType: "qwen4_moe", enabled: false))
+        Qwen4ExpKernelSupport.withEnvironment([Qwen4ExpDecodeSelector.environmentKey: "0"]) {
+            XCTAssertFalse(
+                Qwen4ExpDecodeSelector.enabled(environment: Qwen4ExpEnvironment.snapshot))
+        }
     }
 
     func testIndexCapacityDefaultsOn() {

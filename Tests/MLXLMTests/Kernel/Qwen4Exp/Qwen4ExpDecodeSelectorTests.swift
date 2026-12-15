@@ -129,6 +129,131 @@ extension KernelTests {
             #expect(Qwen4ExpDecodeSelector.ascendingTopK(MLXArray.zeros([1, 1, 511])) == nil)
         }
 
+        /// Partition count schedule and 2-stage multi-TG Top-K bit-exactness
+        /// across the 8,192-block boundary through 200K–524K+ context (including
+        /// `[0.5, 16)` IEEE-754 exponent-clustered scores, heavy ties, all-equal
+        /// rows, signed zeros, and streaming past the 4,096-per-slice reg cache).
+        @Test
+        func twoStageTopKMatchesCanonicalThroughLongContext() throws {
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 512) == 1)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 8_192) == 1)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 8_193) == 5)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 16_384) == 8)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 32_768) == 16)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 50_000) == 25)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 65_536) == 32)
+            #expect(Qwen4ExpDecodeSelector.topKPartitions(blocks: 131_073) == 32)
+
+            let sentinel = -Float.greatestFiniteMagnitude
+            var mismatches = 0
+            for (n, blocks) in [8_192, 8_193, 32_768, 50_000, 131_104].enumerated() {
+                let rows = blocks > 65_536 ? 1 : 2
+                let seed = UInt64(7900 + 29 * n)
+                let random = MLXRandom.normal([1, rows, blocks], key: MLXRandom.key(seed))
+                // Clustered positive scores in [0.5, 16.0) where 8-bit top-byte radix collapses.
+                let clustered =
+                    MLXRandom.uniform(
+                        low: Float(0.5), high: Float(16.0), [1, rows, blocks],
+                        key: MLXRandom.key(seed + 1))
+                let ties =
+                    MLXRandom.randInt(
+                        0 ..< Int32(4), [1, rows, blocks], key: MLXRandom.key(seed + 2)
+                    ).asType(.float32)
+                let constant = MLXArray.ones([1, rows, blocks], dtype: .float32)
+                let pick = MLXRandom.randInt(
+                    0 ..< Int32(3), [1, rows, blocks], key: MLXRandom.key(seed + 3))
+                let zeros = MLX.where(
+                    pick .== Int32(0), MLXArray(Float(-0.0)),
+                    MLX.where(pick .== Int32(1), MLXArray(Float(0.0)), random))
+                let columns = Qwen4ExpGatheredQSA.int32Range(blocks).reshaped([1, 1, blocks])
+                let masked = MLX.where(
+                    columns .>= Int32(blocks - 137), MLXArray(sentinel), clustered)
+                for (label, scores) in [
+                    ("random", random), ("clustered", clustered), ("ties", ties),
+                    ("constant", constant), ("zeros", zeros), ("masked", masked),
+                ] {
+                    let s = scores.asType(.float32)
+                    eval(s)
+                    let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s))
+                    let canonical = try Qwen4ExpKernelSupport.withEnvironment([
+                        Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
+                    ]) { try #require(Qwen4ExpNativeIndexer.topKIndices(s)) }
+                    let expected = sorted(canonical, axis: -1).asType(.int32)
+                    eval(actual, expected)
+                    if !Support.isEqual(actual, expected) {
+                        mismatches += 1
+                        Issue.record("2-stage \(label) blocks=\(blocks) rows=\(rows) differs")
+                    }
+                    let flat = actual.asArray(Int32.self)
+                    for r in 0 ..< rows {
+                        let base = r * Qwen4ExpDecodeSelector.topK
+                        for i in 1 ..< Qwen4ExpDecodeSelector.topK {
+                            if flat[base + i - 1] >= flat[base + i] {
+                                mismatches += 1
+                                Issue.record(
+                                    "2-stage \(label) blocks=\(blocks) row=\(r) not strictly ascending"
+                                )
+                                break
+                            }
+                        }
+                    }
+                }
+                Memory.clearCache()
+            }
+            #expect(mismatches == 0)
+        }
+
+        /// Exact `N == 512` boundary and IEEE-754 non-finite (`+inf`, `-inf`,
+        /// `NaN`) bit-exactness across both 1-stage (`N <= 8,192`) and 2-stage
+        /// (`N > 8,192`) decode Top-K.
+        @Test
+        func exact512BoundaryAndNonFiniteScoresMatchCanonical() throws {
+            // Exact N == 512: every block 0 ..< 512 must be returned ascending
+            // regardless of ties, ±0.0, ±inf, or NaN.
+            var exact512 = [Float](repeating: 0.0, count: 512)
+            for i in 0 ..< 512 {
+                switch i % 6 {
+                case 0: exact512[i] = -0.0
+                case 1: exact512[i] = .infinity
+                case 2: exact512[i] = -.infinity
+                case 3: exact512[i] = .nan
+                case 4: exact512[i] = -Float.greatestFiniteMagnitude
+                default: exact512[i] = Float(i) * 0.25 - 40.0
+                }
+            }
+            let s512 = MLXArray(exact512, [1, 1, 512])
+            eval(s512)
+            let out512 = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s512))
+            eval(out512)
+            #expect(out512.asArray(Int32.self) == (0 ..< Int32(512)).map { $0 })
+
+            // Non-finite (+inf, -inf, NaN) mixed with finite values in both
+            // 1-stage (1,024 blocks) and 2-stage (9,000 blocks).
+            for blocks in [1_024, 9_000] {
+                var row = (0 ..< blocks).map { Float(($0 * 17) % 101) * 0.1 - 5.0 }
+                for i in stride(from: 0, to: blocks, by: 23) { row[i] = -.infinity }
+                for i in stride(from: 7, to: min(blocks, 7 + 200 * 19), by: 19) {
+                    row[i] = .infinity
+                }
+                for i in stride(from: 11, to: min(blocks, 11 + 150 * 29), by: 29) {
+                    row[i] = .nan
+                }
+                let s = MLXArray(row, [1, 1, blocks])
+                eval(s)
+                let actual = try #require(Qwen4ExpDecodeSelector.ascendingTopK(s))
+                let compact = try #require(Qwen4ExpNativeIndexer.topKIndices(s))
+                let canonical = try Qwen4ExpKernelSupport.withEnvironment([
+                    Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
+                ]) { try #require(Qwen4ExpNativeIndexer.topKIndices(s)) }
+                eval(actual, compact, canonical)
+                let expected = canonical.asArray(UInt32.self).map(Int32.init)
+                #expect(actual.asArray(Int32.self) == expected, "blocks=\(blocks) decode")
+                #expect(
+                    compact.asArray(UInt32.self) == canonical.asArray(UInt32.self),
+                    "blocks=\(blocks) prefill compact")
+            }
+        }
+
         /// The decode selector (one query row past the budget) returns the
         /// same blocks with the narrow selector on and off.
         @Test

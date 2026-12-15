@@ -14,8 +14,9 @@
 // an fp32 online softmax, and P @ V with the fp32 probabilities as fp16
 // hi and lo pieces (their sum is P within 2^-24). Only the fp32 summation
 // grouping differs from the Steel kernel, so an output can differ from it
-// in its last bfloat16 bit: a measured rounding change, opt-in with
-// DARKBLOOM_QWEN4_QSA_NAX=1 on GPUs with Neural Accelerators.
+// in its last bfloat16 bit. Enabled by default for prefill query tiles
+// (> 16 rows) on GPUs with Neural Accelerators; kill with
+// DARKBLOOM_QWEN4_QSA_NAX=0.
 
 import Foundation
 import MLX
@@ -33,6 +34,9 @@ enum Qwen4ExpQSANax {
     static let envFlag = "DARKBLOOM_QWEN4_QSA_NAX"
     static let headDim = 256
     static let topK = 512
+    /// Prefill tiles only; decode (1) and MTP verify windows (<= 16) stay on
+    /// the bit-exact kernels.
+    static let minimumQueries = 17
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
@@ -65,8 +69,15 @@ enum Qwen4ExpQSANax {
         else { return nil }
         let qL = queries.dim(2)
         let kL = keys.dim(2)
-        guard qL > 0, qOffset >= 0, qOffset + qL <= kL else { return nil }
-        let selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
+        guard qL >= minimumQueries, qOffset >= 0, qOffset + qL <= kL else { return nil }
+        let selected: MLXArray
+        if selectedBlocks.dtype == .int32 {
+            selected = selectedBlocks.reshaped([qL, topK]).contiguous()
+        } else if selectedBlocks.dtype == .uint32 {
+            selected = selectedBlocks.reshaped([qL, topK]).contiguous().view(dtype: .int32)
+        } else {
+            selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
+        }
         let params = MLXArray([Int32(clamping: qOffset), Int32(clamping: kL)])
         let output = kernel(
             [queries, keys, values, selected, params, MLXArray([scale])],

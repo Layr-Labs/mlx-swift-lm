@@ -462,8 +462,9 @@ package enum Qwen4ExpGDNPacked: Sendable {
 /// math is the recurrence's, but the two 128-wide dots sum in a different
 /// fp32 order (8-lane float2 partials and fused multiply-adds instead of the
 /// canonical 32-lane Kahan dot), so outputs and states differ from the
-/// canonical kernel in the last bits: a rounding change, opt-in with
-/// DARKBLOOM_QWEN4_GDN_PIPELINED=1.
+/// canonical kernel in the last bits. Enabled by default for unmasked Qwen4
+/// prefill (T >= 64); decode and MTP verification keep the bit-exact kernels.
+/// Kill with DARKBLOOM_QWEN4_GDN_PIPELINED=0.
 package enum Qwen4ExpGDNPipelined: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_PIPELINED"
     package static let valueBlock = 16

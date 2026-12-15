@@ -311,6 +311,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }()
     package static let mirrorMinimumTokens = 16384
     package static let mirrorGranuleTokens = 4096
+    /// Above this capacity, grow in bounded `mirrorLargeStepTokens` increments
+    /// rather than doubling (`2 * needed`), avoiding 128K -> 256K 2x cliffs.
+    package static let mirrorLargeThresholdTokens = 32768
+    package static let mirrorLargeStepTokens = 16384
     /// Tests only: (minimum, granule) in place of the two constants.
     @TaskLocal package static var mirrorGrowthOverride: (Int, Int)?
 
@@ -319,9 +323,19 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     ) -> Int {
         guard growth else { return maximum }
         let (minimum, granule) = mirrorGrowthOverride ?? (mirrorMinimumTokens, mirrorGranuleTokens)
-        let wanted = max(2 * needed, minimum)
-        let rounded = (wanted + granule - 1) / granule * granule
-        return min(maximum, max(needed, rounded))
+        let wanted: Int
+        if mirrorGrowthOverride == nil && needed > mirrorLargeThresholdTokens / 2 {
+            let step = mirrorLargeStepTokens
+            let stepped =
+                needed > Int.max - (step - 1)
+                ? maximum
+                : ((needed + step - 1) / step) * step
+            wanted = max(mirrorLargeThresholdTokens, stepped)
+        } else {
+            let doubled = max(2 * needed, minimum)
+            wanted = (doubled + granule - 1) / granule * granule
+        }
+        return min(maximum, max(needed, wanted))
     }
     /// Test/telemetry hooks: history gathers issued by prompt chunks, and
     /// chunks served from a mirror.
@@ -951,19 +965,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2))
     }
 
-    /// `qwen4CanGatherSelectedBlocks` for one decode token whose gather goes
-    /// into `batch` (`PagedSelectedBlockBatch`). Checked before any write.
+    /// `qwen4CanGatherSelectedBlocks` for 1...6 query columns (decode or MTP
+    /// verify) whose gather goes into `batch` (`PagedSelectedBlockBatch`).
+    /// Checked before any write.
     public func qwen4CanGatherSelectedBlocks(
         keys: MLXArray, values: MLXArray, into batch: PagedSelectedBlockBatch
     ) -> Bool {
-        qwen4CanGatherSelectedBlocks(keys: keys, values: values) && keys.dim(2) == 1
-            && pagedRows[0].canGatherSelectedBlocks(into: batch)
+        qwen4CanGatherSelectedBlocks(keys: keys, values: values)
+            && pagedRows[0].canGatherSelectedBlocks(queries: keys.dim(2), into: batch)
     }
 
-    /// `qwen4UpdateAndGatherSelectedBlocks` of one decode token (Qwen4 A3B
-    /// batched sparse rows): the same write and advance, then the same rows
-    /// gathered into the next slot of `batch` instead of arrays of its own.
-    /// Returns the slot.
+    /// `qwen4UpdateAndGatherSelectedBlocks` of 1...6 query columns (Qwen4 A3B
+    /// batched sparse decode or verify rows): the same write and advance, then
+    /// the same rows gathered into contiguous slots of `batch` instead of
+    /// arrays of its own. Returns the first slot.
     public func qwen4UpdateAndGatherSelectedBlocks(
         keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int,
         into batch: PagedSelectedBlockBatch
@@ -2451,6 +2466,15 @@ extension PagedLayerCache: KVCache {
         }
         if pagedRows.count > 1 {
             arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
+        } else {
+            let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
+                $0
+            }
+            if !local.isEmpty {
+                arrays.append(contentsOf: local)
+            } else {
+                arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(pagedRows[0]))
+            }
         }
         arrays.append(contentsOf: pagedRows.flatMap(\.nativeRecentEvaluationRoots))
         return arrays

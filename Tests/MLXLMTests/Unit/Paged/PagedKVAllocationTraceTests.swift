@@ -21,7 +21,7 @@ extension UnitTests {
     @Suite struct PagedKVAllocationTraceTests {
 
         /// Qwen 3.6 under GPQA at c = 4: 10 full-attention layers, 32 KiB
-        /// pages (1,024-page segments), short prompts, long reasoning
+        /// pages (8,192-page segments), short prompts, long reasoning
         /// outputs, `max_tokens` 131,072.
         @Test func reasoningRowsKeepTheFreshDispatchCount() throws {
             let summary = try Trace(
@@ -34,7 +34,7 @@ extension UnitTests {
         }
 
         /// The 9B under production-like load at c = 3: 8 full-attention
-        /// layers, 64 KiB pages (512-page segments), ~4K-token prompts,
+        /// layers, 64 KiB pages (4,096-page segments), ~4K-token prompts,
         /// ~350-token outputs, mixed `max_tokens`.
         @Test func productionRowsKeepTheFreshDispatchCount() throws {
             let summary = try Trace(
@@ -47,6 +47,34 @@ extension UnitTests {
                 }
             ).run()
             summary.expectBounded(layers: 8)
+        }
+
+        /// The 512 MiB segment target gives 8,192 usable 32 KiB pages per
+        /// segment (one 17-binding pass through 222.8K tokens across 10 QSA
+        /// layers) while decomposing small demands into the exact same
+        /// power-of-two size classes <= needed.
+        @Test func defaultSegmentTargetScalesToLongContextAndKeepsSmallClasses() throws {
+            #expect(PagedKVSegmentLayout.defaultTargetBytes == 512 << 20)
+            let pageBytes = 32 << 10
+            let layout = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: PagedKVSegmentLayout.defaultTargetBytes,
+                maximumBufferBytes: 1 << 40)
+            #expect(layout.maximumUsablePages == 8_192)
+            let fullPass = try layout.adding(usablePages: 17 * 8_192, excluding: [])
+            #expect(fullPass.segmentIDs.count == 17)
+            #expect(PagedSelectedGather.bindingBatches(segmentIDs: fullPass.segmentIDs).count == 1)
+
+            let smallTarget = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: 64 << 20, maximumBufferBytes: 1 << 40)
+            for needed in [1, 15, 16, 17, 64, 512, 1_024] {
+                let grown = try layout.adding(usablePages: needed, excluding: [])
+                let legacy = try smallTarget.adding(usablePages: needed, excluding: [])
+                let sizes = grown.segmentIDs.map { grown.layout.range($0).count - 1 }
+                let legacySizes = legacy.segmentIDs.map { legacy.layout.range($0).count - 1 }
+                #expect(sizes == legacySizes, "small demand \(needed)")
+                #expect(sizes.reduce(0, +) == needed)
+                #expect(sizes.allSatisfy { $0 > 0 && ($0 & ($0 - 1)) == 0 && $0 <= needed })
+            }
         }
     }
 }

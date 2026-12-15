@@ -585,14 +585,16 @@ extension KernelTests {
                 eval(y, state)
                 return (y, state)
             }
-            // The blocked kernel itself (the packed prompt kernel off).
+            // The blocked kernel itself (the pipelined and packed prompt kernels off).
             let reference = Qwen4ExpKernelSupport.withEnvironment([
-                Qwen4ExpGDNPacked.envFlag: "0"
+                Qwen4ExpGDNPipelined.envFlag: "0",
+                Qwen4ExpGDNPacked.envFlag: "0",
             ]) { run() }
             for (block, deferY) in [("8", "0"), ("16", "0"), ("32", "1"), ("8", "1")] {
                 let variant = Qwen4ExpKernelSupport.withEnvironment([
                     Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block,
                     Qwen4ExpGDNBlockedSeq.deferYEnvFlag: deferY,
+                    Qwen4ExpGDNPipelined.envFlag: "0",
                     Qwen4ExpGDNPacked.envFlag: "0",
                 ]) {
                     #expect(
@@ -708,19 +710,28 @@ extension KernelTests {
                 eval(y, state)
                 return (y, state)
             }
-            let viaPacked = run()
+            let viaPacked = Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpGDNPipelined.envFlag: "0"
+            ]) { run() }
             let viaBlocked = Qwen4ExpKernelSupport.withEnvironment([
-                Qwen4ExpGDNPacked.envFlag: "0"
+                Qwen4ExpGDNPipelined.envFlag: "0",
+                Qwen4ExpGDNPacked.envFlag: "0",
             ]) { run() }
             let bits = Qwen4ExpKernelSupport.bitPatterns
             #expect(bits(viaPacked.0) == bits(viaBlocked.0))
             #expect(bits(viaPacked.1) == bits(viaBlocked.1))
         }
 
-        /// The opt-in software-pipelined prefill kernel (rounding change): off
-        /// by default, within fp32 rounding of the canonical blocked kernel.
+        /// Software-pipelined prefill kernel: on by default for unmasked Qwen4
+        /// prefill (T >= 64), killable with DARKBLOOM_QWEN4_GDN_PIPELINED=0,
+        /// within fp32 rounding of the canonical blocked kernel.
         @Test func pipelinedPrefillIsWithinRoundingOfTheBlockedKernel() throws {
-            #expect(!Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            #expect(Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            #expect(
+                !Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "0"]))
+            #expect(
+                !Qwen4ExpGDNPipelined.isEnabled(
+                    environment: [Qwen4ExpGDNPipelined.envFlag: "off"]))
             let problem = GDNKernelProblem(
                 batch: 1, steps: 100, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
                 seed: 13)

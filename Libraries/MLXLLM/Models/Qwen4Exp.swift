@@ -1247,12 +1247,14 @@ final class Qwen4ExpAttention: Module {
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
             var bankAttended = false
-            // Decode rows past the budget defer their attention to one batched
-            // launch pair (`Qwen4ExpBatchedSparseQSA`, this call's collector).
+            // Decode and MTP verify rows (L = 1 ... 6) past the budget defer
+            // their attention to one batched launch pair
+            // (`Qwen4ExpBatchedSparseQSA`, this call's collector).
             let sparseRows =
-                batchedSparseRows && L == 1 && maximumBatchRows == Qwen4ExpMultirow.maximumRows
+                batchedSparseRows && (1 ... 6).contains(L)
+                    && maximumBatchRows == Qwen4ExpMultirow.maximumRows
                 ? Qwen4ExpBatchedSparseQSA.Collector(
-                    rows: B, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
+                    rows: B, width: L, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache,
                 views: scope.caches, positionIds: positionIds, indexProjection: indexProjection,
@@ -1824,7 +1826,8 @@ final class Qwen4ExpAttention: Module {
                     headDim: headDim,
                     indexerHeadDim: indexer.headDim,
                     compressRatio: indexer.compressRatio,
-                    tokenBudget: indexer.tokenBudget)
+                    tokenBudget: indexer.tokenBudget,
+                    decodeSelector: decodeSelector)
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
         }

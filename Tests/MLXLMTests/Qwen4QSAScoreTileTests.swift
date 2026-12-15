@@ -47,6 +47,22 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
         XCTAssertTrue(Qwen4ExpGatheredQSA.scoreTileEnabled(environment: [:]))
         XCTAssertFalse(Qwen4ExpGatheredQSA.scoreTileEnabled(environment: [flag: "off"]))
         XCTAssertEqual(Qwen4ExpGatheredQSA.scoreTileRows(blocks: 1 << 30), 1)
+
+        // Balanced splits past 128K avoid tiny tail tiles (e.g. 1984 + 64 -> 1024 + 1024).
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 2048), 2048)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 1984), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 1280), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 4096, maxTileRows: 1984), 1408)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 4096, maxTileRows: 1280), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 8192, maxTileRows: 1280), 1216)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 256, maxTileRows: 64), 64)
     }
 
     /// A3B geometry (16 query heads over 2 K/V heads of 256, four 128-wide
@@ -81,19 +97,23 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
         }
         Qwen4ExpQSAInvocation.reset()
         Qwen4ExpIndexerScoreInvocation.reset()
+        let beforeOneNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let one = attend()
         let oneTile = Qwen4ExpQSAInvocation.snapshot().native
         let oneScores = Qwen4ExpIndexerScoreInvocation.snapshot()
+        let oneNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot() - beforeOneNax
         Qwen4ExpQSAInvocation.reset()
         Qwen4ExpIndexerScoreInvocation.reset()
+        let beforeFourNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let budget = 64 * (keyTokens / 4) * MemoryLayout<Float>.size
         let four = Qwen4ExpGatheredQSA.$scoreTileBudgetOverride.withValue(budget) { attend() }
         let fourTiles = Qwen4ExpQSAInvocation.snapshot().native
         let fourScores = Qwen4ExpIndexerScoreInvocation.snapshot()
+        let fourNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot() - beforeFourNax
         XCTAssertEqual(oneTile, 1, "one native sparse tile")
         XCTAssertEqual(fourTiles, 4, "four native sparse tiles")
-        XCTAssertEqual(oneScores.jit + oneScores.steel, 1)
-        XCTAssertEqual(fourScores.jit + fourScores.steel, 4)
+        XCTAssertEqual(oneScores.jit + oneScores.steel + oneNax, 1)
+        XCTAssertEqual(fourScores.jit + fourScores.steel + fourNax, 4)
         XCTAssertEqual(
             Qwen4ExpKernelSupport.bitPatterns(four), Qwen4ExpKernelSupport.bitPatterns(one))
     }

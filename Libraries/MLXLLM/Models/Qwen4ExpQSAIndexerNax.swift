@@ -10,7 +10,8 @@
 // from memory once. The fp32 dot products accumulate in the tensor unit's
 // order instead of the 8x8 simdgroup MMA's, so a score can differ from the
 // JIT kernel's in its last bits and the top-512 selection can differ at a
-// near tie: a rounding change, opt-in with DARKBLOOM_QWEN4_QSA_INDEXER_NAX=1.
+// near tie. Enabled by default for prefill query tiles (>= 32 rows) on GPUs
+// with Neural Accelerators; kill with DARKBLOOM_QWEN4_QSA_INDEXER_NAX=0.
 
 import Foundation
 import MLX

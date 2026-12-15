@@ -8,37 +8,61 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
         XCTAssertTrue(Qwen4ExpParallelQSA.fullKVEnabled(environment: [:]))
         XCTAssertTrue(Qwen4ExpLayerSubmission.enabled(environment: [:]))
         XCTAssertTrue(Qwen4ExpParallelQSA.enabled(environment: [:]))
-        XCTAssertTrue(Qwen4ExpParallelQSA.enabled(environment: [Qwen4ExpParallelQSA.fullKVFlag: "1"]))
+        XCTAssertTrue(
+            Qwen4ExpParallelQSA.enabled(environment: [Qwen4ExpParallelQSA.fullKVFlag: "1"]))
         XCTAssertTrue(Qwen4ExpParallelQSA.enabled(environment: [Qwen4ExpParallelQSA.flag: "1"]))
         XCTAssertTrue(Qwen4ExpCompactQSA.enabled(environment: [:]))
         XCTAssertTrue(PagedSelectedGather.boundEnabled(environment: [:]))
         XCTAssertFalse(Qwen4ExpCompactQSA.enabled(environment: [Qwen4ExpCompactQSA.envFlag: "0"]))
-        XCTAssertFalse(PagedSelectedGather.boundEnabled(environment: [PagedSelectedGather.boundEnvFlag: "0"]))
+        XCTAssertFalse(
+            PagedSelectedGather.boundEnabled(environment: [PagedSelectedGather.boundEnvFlag: "0"]))
+
+        // M5 prefill NAX and pipelined GDN default on for prefill with clean off-word kill switches.
+        XCTAssertTrue(Qwen4ExpInexactOptIn.honoredInThisBuild)
+        XCTAssertTrue(Qwen4ExpQSAIndexerNax.isEnabled(environment: [:]))
+        XCTAssertTrue(Qwen4ExpQSANax.isEnabled(environment: [:]))
+        XCTAssertTrue(Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+        for off in ["0", "false", "no", "off"] {
+            XCTAssertFalse(
+                Qwen4ExpQSAIndexerNax.isEnabled(environment: [Qwen4ExpQSAIndexerNax.envFlag: off]))
+            XCTAssertFalse(Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: off]))
+            XCTAssertFalse(
+                Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: off]))
+        }
     }
 
     func testExplicitOptOutAndExistingStrictFlagParsingRemainAvailable() {
         for value in ["0", "false", "off", "no", "", "true", "yes", "invalid"] {
-            XCTAssertFalse(Qwen4ExpParallelQSA.fullKVEnabled(
-                environment: [Qwen4ExpParallelQSA.fullKVFlag: value]))
-            XCTAssertFalse(Qwen4ExpLayerSubmission.enabled(
-                environment: [Qwen4ExpLayerSubmission.flag: value]))
-            XCTAssertFalse(Qwen4ExpParallelQSA.enabled(
-                environment: [Qwen4ExpParallelQSA.flag: value]))
+            XCTAssertFalse(
+                Qwen4ExpParallelQSA.fullKVEnabled(
+                    environment: [Qwen4ExpParallelQSA.fullKVFlag: value]))
+            XCTAssertFalse(
+                Qwen4ExpLayerSubmission.enabled(
+                    environment: [Qwen4ExpLayerSubmission.flag: value]))
+            XCTAssertFalse(
+                Qwen4ExpParallelQSA.enabled(
+                    environment: [Qwen4ExpParallelQSA.flag: value]))
         }
-        XCTAssertTrue(Qwen4ExpParallelQSA.fullKVEnabled(
-            environment: [Qwen4ExpParallelQSA.fullKVFlag: "1"]))
-        XCTAssertTrue(Qwen4ExpLayerSubmission.enabled(
-            environment: [Qwen4ExpLayerSubmission.flag: "1"]))
-        XCTAssertFalse(Qwen4ExpParallelQSA.fullKVEnabled(environment: [
-            Qwen4ExpParallelQSA.flag: "1", Qwen4ExpParallelQSA.fullKVFlag: "0"]))
+        XCTAssertTrue(
+            Qwen4ExpParallelQSA.fullKVEnabled(
+                environment: [Qwen4ExpParallelQSA.fullKVFlag: "1"]))
+        XCTAssertTrue(
+            Qwen4ExpLayerSubmission.enabled(
+                environment: [Qwen4ExpLayerSubmission.flag: "1"]))
+        XCTAssertFalse(
+            Qwen4ExpParallelQSA.fullKVEnabled(environment: [
+                Qwen4ExpParallelQSA.flag: "1", Qwen4ExpParallelQSA.fullKVFlag: "0",
+            ]))
     }
 
     func testAbsentValuePartitionDefaultIs32ForBothNativeReadLayouts() {
         for fallback in [1, 2, 4] {
-            XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                requested: nil, fallback: fallback, compactKV: false, environment: [:]), 32)
-            XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                requested: nil, fallback: fallback, compactKV: true, environment: [:]), 32)
+            XCTAssertEqual(
+                Qwen4ExpParallelQSA.valuePartitions(
+                    requested: nil, fallback: fallback, compactKV: false, environment: [:]), 32)
+            XCTAssertEqual(
+                Qwen4ExpParallelQSA.valuePartitions(
+                    requested: nil, fallback: fallback, compactKV: true, environment: [:]), 32)
         }
     }
 
@@ -46,20 +70,24 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
         let flag = Qwen4ExpParallelQSA.valuePartitionsFlag
         for compactKV in [false, true] {
             for partitions in [1, 2, 4, 8, 16, 32] {
-                XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                    requested: nil, fallback: 2, compactKV: compactKV,
-                    environment: [flag: String(partitions)]), partitions)
-                XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                    requested: partitions, fallback: 2, compactKV: compactKV,
-                    environment: [flag: "16"]), partitions)
+                XCTAssertEqual(
+                    Qwen4ExpParallelQSA.valuePartitions(
+                        requested: nil, fallback: 2, compactKV: compactKV,
+                        environment: [flag: String(partitions)]), partitions)
+                XCTAssertEqual(
+                    Qwen4ExpParallelQSA.valuePartitions(
+                        requested: partitions, fallback: 2, compactKV: compactKV,
+                        environment: [flag: "16"]), partitions)
             }
             for invalid in ["", "0", "3", "64", "invalid"] {
-                XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                    requested: nil, fallback: 2, compactKV: compactKV,
-                    environment: [flag: invalid]), 2)
+                XCTAssertEqual(
+                    Qwen4ExpParallelQSA.valuePartitions(
+                        requested: nil, fallback: 2, compactKV: compactKV,
+                        environment: [flag: invalid]), 2)
             }
-            XCTAssertEqual(Qwen4ExpParallelQSA.valuePartitions(
-                requested: 3, fallback: 2, compactKV: compactKV, environment: [flag: "32"]), 2)
+            XCTAssertEqual(
+                Qwen4ExpParallelQSA.valuePartitions(
+                    requested: 3, fallback: 2, compactKV: compactKV, environment: [flag: "32"]), 2)
         }
     }
 }

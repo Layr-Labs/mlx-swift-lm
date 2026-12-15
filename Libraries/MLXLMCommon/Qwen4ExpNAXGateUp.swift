@@ -397,6 +397,8 @@ public enum Qwen4ExpNAXGateUp {
         .random("random T=300", tokens: 300, experts: 256),
         .random("skewed T=300 E=12", tokens: 300, experts: 12),
         .random("random T=2048", tokens: 2048, experts: 256),
+        .random("random T=4096", tokens: 4096, experts: 256),
+        .random("random T=8192", tokens: 8192, experts: 256),
         .segments(
             "tile edges",
             [
