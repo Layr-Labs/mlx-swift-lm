@@ -995,5 +995,90 @@ extension KernelTests {
             #expect(Inkling2MXPlane.cachedEntryCount(for: mxWeights) == 0)
             #expect(Inkling2Kernels.cachedHalfCopyCount(for: routerWeights) == 0)
         }
+
+        // MARK: - 8. Explicit `positionIds` Preservation in Fused Attention Prep (Full Attention)
+
+        @Test func fusedAttnPrepPreservesExplicitPositionIdsOnFullAttention() throws {
+            // Layer 0 is sliding (`local_layer_ids: [0]`), layer 1 is full attention with
+            // `log_scaling_n_floor = 128`, `log_scaling_alpha = 0.5`.
+            let model = try Self.makeProductionGeometryModel(
+                hiddenLayers: 2, coreStart: 1, coreEnd: 2, passes: 2, experts: 16, topK: 8,
+                seed: 951)
+            defer { model.invalidateDecodeProjections() }
+            try model.prepare()
+
+            let kinds = model.cbv2LayerKinds
+            let pool = try PagedKVBackend(
+                layerKinds: kinds,
+                config: PagedKVPoolConfig(
+                    capacityBytes: 96 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                    nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                    layerDTypes: Array(repeating: .bfloat16, count: kinds.count)))
+
+            let prompt = MLXArray([Int32(1), 5, 9, 13, 17, 21, 25, 29], [1, 8])
+
+            func runStep(
+                tokens: MLXArray, positionIds: MLXArray?, fusedPrep: Bool
+            ) throws -> MLXArray {
+                let rows = try pool.makeSequenceState(
+                    layerKinds: kinds, promptLength: 8, maxLength: 32
+                ).map { $0! }
+                let caches = pool.makeLayerCaches()
+                for (cache, row) in zip(caches, rows) { cache.setRows([row]) }
+                let recurrent = try CBv2RecurrentRequestState(spec: model.cbv2RecurrentStateSpec)
+                defer {
+                    pool.release(rows.map { Optional($0) })
+                    try? recurrent.release()
+                }
+
+                // Prefill 8 tokens (`absoluteOffset == 8`, below `log_scaling_n_floor = 128`).
+                let prefillEval = try recurrent.bind()
+                let prefillOut = model.cbv2RecurrentPrefill(
+                    prompt, inputEmbedding: nil, cache: caches.map { $0 as KVCache },
+                    recurrentState: [prefillEval], positionIds: nil,
+                    requirement: .evaluationOnly)
+                eval(try prefillEval.evaluate() + [prefillOut])
+                try prefillEval.commit()
+
+                // Decode / verify step with explicit `positionIds` (or `nil` for cache-offset control).
+                let stepEval = try recurrent.bind()
+                let logits = Inkling2PagedAttention.$fusedAttnPrepOverride.withValue(fusedPrep) {
+                    model.cbv2Forward(
+                        tokens, caches: caches.map { $0 as KVCache }, recurrentState: [stepEval],
+                        positionIds: positionIds)
+                }
+                eval(try stepEval.evaluate() + [logits])
+                try stepEval.commit()
+                return logits
+            }
+
+            // Test both single-token decode (L=1) and multi-token verify (L=2) where explicit
+            // positions (`512`, `[512, 513]`) exceed `log_scaling_n_floor = 128` (`tau ≈ 1.694`)
+            // while KV-cache offset `qstart = 8` gives `tau = 1.0`.
+            let cases: [(label: String, tokens: MLXArray, explicitPos: MLXArray)] = [
+                ("L=1 decode", MLXArray([Int32(42)], [1, 1]), MLXArray([Int32(512)], [1, 1])),
+                (
+                    "L=2 verify", MLXArray([Int32(42), 43], [1, 2]),
+                    MLXArray([Int32(512), 513], [1, 2])
+                ),
+            ]
+            for (label, tokens, explicitPos) in cases {
+                let fused = try runStep(tokens: tokens, positionIds: explicitPos, fusedPrep: true)
+                let unfused = try runStep(
+                    tokens: tokens, positionIds: explicitPos, fusedPrep: false)
+                let implicitControl = try runStep(
+                    tokens: tokens, positionIds: nil, fusedPrep: true)
+
+                #expect(Self.isAllFinite(fused))
+                #expect(
+                    Self.bitsEqual(fused, unfused),
+                    "\(label): fusedAttnPrep=true must match unfused attentionPrepKernel 0-ULP when explicit positionIds diverge from KV offsets (maxDiff=\(Self.maxAbsDiff(fused, unfused)))"
+                )
+                #expect(
+                    !Self.bitsEqual(fused, implicitControl),
+                    "\(label): test must be non-vacuous (explicit positionIds=512 must alter full-attention log scaling vs qstart=8)"
+                )
+            }
+        }
     }
 }

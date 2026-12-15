@@ -165,6 +165,9 @@ public enum Inkling2PagedAttention {
         public let vo: Int
         public let kdo: Int
         public let vdo: Int
+        /// Full-attention layer flag. Inside `fused8PrepBody`, full-attention log scaling derives
+        /// positions from `plan.rows[b].queryStart + t`; callers with explicit `positionIds` that
+        /// may diverge from cache offsets must fall back to unfused `attentionPrepKernel` + `attend`.
         public let isFull: Bool
         public let referenceRounding: Bool
         public let capture: Bool
