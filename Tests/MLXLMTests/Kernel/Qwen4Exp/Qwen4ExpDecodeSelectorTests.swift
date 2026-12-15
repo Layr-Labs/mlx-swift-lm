@@ -20,6 +20,73 @@ extension KernelTests {
     struct Qwen4ExpDecodeSelectorTests {
         typealias Support = Qwen4ExpKernelSupport
 
+        @Test func gridStrideScoresMatchJIT() throws {
+            for blocks in [16_384, 16_385, 131_072, 131_073, 131_104] {
+                for dtype in [DType.float16, .bfloat16] {
+                    let pooled = Support.input(
+                        [1, blocks, 128], dtype: dtype, seed: UInt64(blocks))
+                    for heads in [4, 6] {
+                        let bank = Support.input([1, 6, heads, 128], dtype: dtype, seed: 703)
+                        let queries = heads == 4 ? bank : bank[0..., 0..., 1 ..< 5, 0...]
+                        let offset = blocks * 4 - 6
+                        let wide = try #require(
+                            Qwen4ExpDecodeSelector.scores(
+                                queries: queries, pooledKeys: pooled, maskQOffset: offset, v2: true)
+                        )
+                        let jit = try #require(
+                            Qwen4ExpNativeIndexer.scores(
+                                queries: queries, pooledKeys: pooled, maskQOffset: offset))
+                        let equal = Support.bitPatterns(wide) == Support.bitPatterns(jit)
+                        #expect(equal, "blocks=\(blocks) dtype=\(dtype) heads=\(heads)")
+                    }
+                }
+            }
+        }
+
+        private static func hostTopK(_ row: [Float]) -> [Int32] {
+            let keys = row.map { value -> UInt32 in
+                let bits = value == 0 ? UInt32(0) : value.bitPattern
+                return bits >> 31 == 1 ? ~bits : bits | 0x8000_0000
+            }
+            let ranked = row.indices.sorted { a, b in
+                keys[a] == keys[b] ? a > b : keys[a] > keys[b]
+            }
+            return ranked.prefix(512).sorted().map(Int32.init)
+        }
+
+        @Test func topKMatchesHostOrderAcrossPartitionsAndRaggedRows() throws {
+            let specials: [Float] = [
+                Float(bitPattern: 0x7fc0_0001), Float(bitPattern: 0xffc0_0002),
+                .infinity, -.infinity, -0.0, 0, 1, 1, 1,
+            ]
+            for blocks in [513, 8_192, 8_193, 131_073] {
+                var ties = [Float](repeating: 1, count: blocks)
+                for i in stride(from: 0, to: blocks, by: 331) { ties[i] = 2 }
+                let rows = [
+                    ties, [Float](repeating: -.infinity, count: blocks),
+                    (0 ..< blocks).map { specials[$0 % specials.count] },
+                ]
+                let scores = MLXArray(rows.flatMap { $0 }, [1, rows.count, blocks])
+                let expected = rows.flatMap(Self.hostTopK)
+                for _ in 0 ..< 2 {
+                    let ids = try #require(Qwen4ExpDecodeSelector.ascendingTopK(scores, v2: true))
+                    #expect(ids.asArray(Int32.self) == expected, "blocks=\(blocks)")
+                }
+            }
+            let counts = [513, 8_193, 16_385]
+            let result = Qwen4ExpWideSelect.select(
+                indexQueries: counts.map { _ in MLXArray.zeros([1, 2, 4, 128], dtype: .bfloat16) },
+                pooled: counts.map { MLXArray.zeros([1, $0, 128], dtype: .bfloat16) },
+                maskQOffsets: counts.map { 4 * $0 - 2 })
+            for (row, count) in counts.enumerated() {
+                for col in 0 ..< 2 {
+                    let i = 2 * row + col
+                    let scores = result.scores[0, i, 0 ..< count].asArray(Float.self)
+                    #expect(result.selected[0, i].asArray(Int32.self) == Self.hostTopK(scores))
+                }
+            }
+        }
+
         @Test
         func appliesToQwen4MoETargetsUnlessSwitchedOff() {
             #expect(Qwen4ExpDecodeSelector.applies(modelType: "qwen4_moe", enabled: true))
@@ -264,15 +331,16 @@ extension KernelTests {
                     let keyTokens = 4 * blocks + tail
                     let queries = Support.input([1, 1, 4, 128], seed: seed)
                     let pooled = Support.input([1, blocks, 128], seed: seed + 5)
-                    func select(_ on: Bool) -> MLXArray {
+                    func select(_ on: Bool, v2: Bool = false) -> MLXArray {
                         Qwen4ExpGatheredQSA.decodeSelectedBlocks(
                             indexQueries: queries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                             indexerHeadDim: 128, maxBlocks: blocks, blockBudget: 512,
-                            decodeSelector: on)
+                            decodeSelector: on, selectorV2: v2)
                     }
                     let narrow = select(true)
                     let today = select(false)
                     #expect(narrow.dtype == today.dtype)
+                    #expect(Support.isEqual(select(true, v2: true), today))
                     #expect(
                         Support.isEqual(narrow, today), "blocks=\(blocks) tail=\(tail)")
                 }
@@ -291,15 +359,16 @@ extension KernelTests {
                     let seed = UInt64(7700 + 13 * width + keyTokens % 97)
                     let queries = Support.input([1, width, 4, 128], seed: seed)
                     let pooled = Support.input([1, blocks, 128], seed: seed + 3)
-                    func select(_ on: Bool) -> MLXArray {
+                    func select(_ on: Bool, v2: Bool = false) -> MLXArray {
                         Qwen4ExpGatheredQSA.verifySelectedBlocks(
                             indexQueries: queries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                             indexerHeadDim: 128, maxBlocks: blocks, blockBudget: 512, ratio: 4,
-                            decodeSelector: on)
+                            decodeSelector: on, selectorV2: v2)
                     }
                     let narrow = select(true)
                     let today = select(false)
                     #expect(narrow.dtype == .int32 && today.dtype == .int32)
+                    #expect(Support.isEqual(select(true, v2: true), today))
                     #expect(
                         Support.isEqual(narrow, today), "width=\(width) keyTokens=\(keyTokens)")
                 }

@@ -362,13 +362,21 @@ struct Qwen4ExpBatchedSparseQSATests {
     }
 
     /// End-to-end `Collector` + `Qwen4ExpCompactQSA.attend` exactness for
-    /// `B = 2, 4` x `L = 1, 2, 3, 4` under both Stage A+B (`selects: true`)
+    /// `B = 2, 4` x `L = 1...6` under both Stage A+B (`selects: true`)
     /// and Stage A alone (`selects: false`): output bits and cache offsets match
     /// per-row execution bit for bit.
     @Test func collectorMultiColumnMatchesPerRowBitExact() throws {
+        try checkCollector(mixed: false)
+    }
+
+    @Test func mixedCollectorScattersOnlyDeferredRows() throws {
+        try checkCollector(mixed: true)
+    }
+
+    private func checkCollector(mixed: Bool) throws {
         try Batched.$architectureOverride.withValue("applegpu_g17d") {
-            let qsaCheck = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
-            let selCheck = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16])
+            let qsaCheck = Batched.preCheck(gqa: 8, dtypes: [.bfloat16], verify: true)
+            let selCheck = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16], verify: true)
             #expect(qsaCheck.checked == 1 && qsaCheck.failed == 0)
             #expect(selCheck.failed == 0)
 
@@ -377,7 +385,7 @@ struct Qwen4ExpBatchedSparseQSATests {
                 [2_055, 3_103, 2_560, 2_821],
             ]
             for (caseIndex, lengths) in batchLengths.enumerated() {
-                for width in [1, 2, 3, 4] {
+                for width in 1 ... 6 {
                     for selects in [true, false] {
                         struct Pool {
                             let backend: PagedKVBackend
@@ -460,7 +468,8 @@ struct Qwen4ExpBatchedSparseQSATests {
                                         indexQueries: indexQueries, cache: batched.layers[index],
                                         offset: length, indexerHeadDim: 128,
                                         indexKeyNorm: norm, applyIndexRope: rope,
-                                        decodeSelector: true, fusedGather: true,
+                                        decodeSelector: true,
+                                        fusedGather: !mixed || index.isMultiple(of: 2),
                                         decodeCore: false, decodeQK: false,
                                         incrementalDecode: false, compactVerify: true)
                                 ).reshaped(1, width, -1)
@@ -468,10 +477,13 @@ struct Qwen4ExpBatchedSparseQSATests {
                             placeholders.append(ph)
                         }
                         #expect(
-                            collector.entries.count == lengths.count,
+                            collector.entries.map(\.row)
+                                == lengths.indices.filter { !mixed || $0.isMultiple(of: 2) },
                             "B=\(lengths.count) L=\(width) selects=\(selects)")
-                        let (_, whole) = collector.resolve(rows: placeholders, dtype: .bfloat16)
-                        let batchedOut = try #require(whole)
+                        let (resolved, whole) = collector.resolve(
+                            rows: placeholders, dtype: .bfloat16)
+                        #expect((whole == nil) == mixed)
+                        let batchedOut = whole ?? concatenated(resolved, axis: 0)
                         let expectedOut = concatenated(referenceRows, axis: 0)
                         #expect(batchedOut.shape == [lengths.count, width, 16 * 256])
                         #expect(
