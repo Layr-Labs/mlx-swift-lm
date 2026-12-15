@@ -855,7 +855,12 @@ public final class PagedKVPool {
         var retainable = max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes)
         var dropped = false
         for key in groupKeys {
-            let droppedBacking = group(key).trimSegments(retainingUpTo: &retainable) {
+            let droppedBacking = group(key).trimSegments(
+                retainingUpTo: &retainable,
+                isCached: { [unowned self] handle in
+                    pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
+                }
+            ) {
                 [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, willReuse: handle)
             }
@@ -1310,7 +1315,7 @@ extension PagedKVPool {
     /// `trimSegments` would retire. Metadata only.
     var issuedNativeReleasableBytes: Int {
         guard nativeModelBinding?.isGLM5Next == true else { return 0 }
-        return groups.values.reduce(0) { $0 + $1.trimmableSegmentBytes }
+        return groups.values.reduce(0) { $0 + $1.trimmableSegmentBytes() }
     }
 
     /// Returns an issued GLM pool's free segments to the allocator and refunds

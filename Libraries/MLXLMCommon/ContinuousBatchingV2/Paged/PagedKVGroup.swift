@@ -458,21 +458,26 @@ final class PagedKVGroup {
     /// before backing; generations survive retirement so reused page IDs cannot
     /// resurrect stale handles. Outstanding reservations retain enough free
     /// physical pages for every nonthrowing future write.
-    func trimSegments(willRetire: (PagedKVPageHandle) -> Void) {
+    func trimSegments(
+        isCached: (PagedKVPageHandle) -> Bool = { _ in false },
+        willRetire: (PagedKVPageHandle) -> Void
+    ) {
         var none = 0
-        trimSegments(retainingUpTo: &none, willRetire: willRetire)
+        trimSegments(retainingUpTo: &none, isCached: isCached, willRetire: willRetire)
     }
 
     /// The backing `trimSegments` would retire now, without retiring it.
-    var trimmableSegmentBytes: Int {
+    func trimmableSegmentBytes(isCached: (PagedKVPageHandle) -> Bool = { _ in false }) -> Int {
         guard segmentLayout != nil else { return 0 }
         var remaining = committedUsablePages
         var bytes = 0
         for index in segments.keys.sorted(by: >) {
             guard let segment = segments[index] else { continue }
             let usable = segment.pages.count - 1
+            let pages = segment.pages.dropFirst()
             guard remaining - usable >= pagesReserved,
-                segment.pages.dropFirst().allSatisfy({ refCounts[$0] == 0 })
+                pages.allSatisfy({ refCounts[$0] == 0 }),
+                !pages.contains(where: { isCached(currentHandle(Int32($0))) })
             else { continue }
             remaining -= usable
             bytes += segment.allocatedBytes
@@ -484,7 +489,9 @@ final class PagedKVGroup {
     /// dropping them. Returns true when any backing was dropped.
     @discardableResult
     func trimSegments(
-        retainingUpTo budget: inout Int, willRetire: (PagedKVPageHandle) -> Void
+        retainingUpTo budget: inout Int,
+        isCached: (PagedKVPageHandle) -> Bool = { _ in false },
+        willRetire: (PagedKVPageHandle) -> Void
     ) -> Bool {
         guard segmentLayout != nil else { return false }
         var remaining = committedUsablePages
@@ -494,7 +501,9 @@ final class PagedKVGroup {
             let usable = segment.pages.count - 1
             guard remaining - usable >= pagesReserved else { continue }
             let pages = segment.pages.dropFirst()
-            guard pages.allSatisfy({ refCounts[$0] == 0 }) else { continue }
+            guard pages.allSatisfy({ refCounts[$0] == 0 }),
+                !pages.contains(where: { isCached(currentHandle(Int32($0))) })
+            else { continue }
             for page in pages {
                 let id = Int32(page)
                 willRetire(currentHandle(id))
