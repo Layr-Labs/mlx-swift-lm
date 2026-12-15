@@ -16,6 +16,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// One Metal launch for a KDA step of 1...`maximumTokens` tokens, selected
@@ -617,124 +618,127 @@ enum GLM5NextLinearDecodeKernel {
             "params", "token_count", "beta_layout",
         ],
         outputNames: ["core", "state_out"],
-        source: """
-            #pragma clang fp reassociate(off)
-            #pragma clang fp contract(off)
-            constexpr uint W = H * D;
-            constexpr uint Threads = Rows * Lanes;
-            constexpr uint Splits = D / Rows;
-            constexpr uint KeysPerLane = D / Lanes;
-            threadgroup float qs[TB][D];
-            threadgroup float ks[TB][D];
-            threadgroup float decay[TB][D];
-            threadgroup float vs[TB][Rows];
-            threadgroup float beta_shared[TB];
-            threadgroup float norms[TB][2];
-            const uint n = threadgroup_position_in_grid.x;
-            const uint split = n % Splits;
-            const uint bh = n / Splits;
-            const uint b = bh / H;
-            const uint h = bh % H;
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint group = simdgroup_index_in_threadgroup;
-            const uint row = tid / Lanes;
-            const uint part = tid % Lanes;
-            const uint dv = split * Rows + row;
-            const float bound = params[0];
-            const float query_scale = params[1];
-            const uint total = uint(token_count);
-            const float rate = metal::precise::exp(static_cast<float>(a_log[h]));
-            const size_t state_base = size_t(bh) * D * D;
-            float s[KeysPerLane];
-            for (uint i = 0; i < KeysPerLane; ++i) {
-                s[i] = state_in[state_base + size_t(i * Lanes + part) * D + dv];
-            }
-            for (uint first = 0; first < total; first += TB) {
-                const uint count = metal::min(uint(TB), total - first);
-                for (uint e = tid; e < count * D; e += Threads) {
-                    const uint u = e / D;
-                    const uint c = e % D;
-                    const size_t token = size_t(b) * total + first + u;
-                    const size_t base = token * 3 * W + size_t(h) * D + c;
-                    qs[u][c] = static_cast<float>(activated[base]);
-                    ks[u][c] = static_cast<float>(activated[base + W]);
-                    const float gate_input = static_cast<float>(forget[token * W + size_t(h) * D + c])
-                        + static_cast<float>(dt_bias[h * D + c]);
-                    const float x = rate * gate_input;
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    const float log_decay = validity[token] ? bound * (x < 0.0f ? y : 1.0f - y) : 0.0f;
-                    decay[u][c] = metal::precise::exp(log_decay);
-                }
-                for (uint e = tid; e < count * Rows; e += Threads) {
-                    const uint u = e / Rows;
-                    const uint r = e % Rows;
-                    const size_t token = size_t(b) * total + first + u;
-                    vs[u][r] = static_cast<float>(
-                        activated[token * 3 * W + 2 * W + size_t(h) * D + split * Rows + r]);
-                }
-                if (tid < count) {
-                    const size_t token = size_t(b) * total + first + tid;
-                    const float x = static_cast<float>(
-                        beta_logits[token * size_t(beta_layout[0]) + size_t(beta_layout[1]) + h]);
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    const float rounded_beta = static_cast<float>(static_cast<T>(x < 0.0f ? y : 1.0f - y));
-                    beta_shared[tid] = validity[token] ? rounded_beta : 0.0f;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint pair = group; pair < 2 * count; pair += Threads / 32) {
-                    const uint u = pair / 2;
-                    threadgroup float* source = pair % 2 == 0 ? qs[u] : ks[u];
-                    float squares = 0.0f;
-                    for (uint i = lane; i < D; i += 32) {
-                        const float square = source[i] * source[i];
-                        squares += square;
-                    }
-                    squares = simd_sum(squares);
-                    if (lane == 0) { norms[u][pair % 2] = squares; }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint e = tid; e < count * D; e += Threads) {
-                    const uint u = e / D;
-                    const uint c = e % D;
-                    qs[u][c] = qs[u][c] / metal::precise::sqrt(norms[u][0] + 1e-6f) * query_scale;
-                    ks[u][c] = ks[u][c] / metal::precise::sqrt(norms[u][1] + 1e-6f);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint u = 0; u < count; ++u) {
-                    float memory = 0.0f;
-                    for (uint i = 0; i < KeysPerLane; ++i) {
-                        const uint k = i * Lanes + part;
-                        s[i] = s[i] * decay[u][k];
-                        const float product = s[i] * ks[u][k];
-                        memory += product;
-                    }
-                    for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
-                        memory += simd_shuffle_xor(memory, ushort(offset));
-                    }
-                    const float delta = (vs[u][row] - memory) * beta_shared[u];
-                    float out = 0.0f;
-                    for (uint i = 0; i < KeysPerLane; ++i) {
-                        const uint k = i * Lanes + part;
-                        const float update = ks[u][k] * delta;
-                        s[i] = s[i] + update;
-                        const float product = s[i] * qs[u][k];
-                        out += product;
-                    }
-                    for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
-                        out += simd_shuffle_xor(out, ushort(offset));
-                    }
-                    if (part == 0) {
-                        core[(size_t(b) * total + first + u) * W + size_t(h) * D + dv] = static_cast<T>(out);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            for (uint i = 0; i < KeysPerLane; ++i) {
-                state_out[state_base + size_t(i * Lanes + part) * D + dv] = s[i];
-            }
-            """,
+        source: longRecurrenceSource, header: ThreadgroupScratch.metalSource,
         ensureRowContiguous: true)
+
+    static let longRecurrenceSource = """
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        constexpr uint W = H * D;
+        constexpr uint Threads = Rows * Lanes;
+        constexpr uint Splits = D / Rows;
+        constexpr uint KeysPerLane = D / Lanes;
+        alignas(16) threadgroup float qs[TB][D];
+        alignas(16) threadgroup float ks[TB][D];
+        alignas(16) threadgroup float decay[TB][D];
+        alignas(16) threadgroup float vs[TB][Rows];
+        alignas(16) threadgroup float beta_shared[TB];
+        alignas(16) threadgroup float norms[TB][2];
+        const uint n = threadgroup_position_in_grid.x;
+        const uint split = n % Splits;
+        const uint bh = n / Splits;
+        const uint b = bh / H;
+        const uint h = bh % H;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint row = tid / Lanes;
+        const uint part = tid % Lanes;
+        const uint dv = split * Rows + row;
+        const float bound = params[0];
+        const float query_scale = params[1];
+        const uint total = uint(token_count);
+        const float rate = metal::precise::exp(static_cast<float>(a_log[h]));
+        const size_t state_base = size_t(bh) * D * D;
+        float s[KeysPerLane];
+        for (uint i = 0; i < KeysPerLane; ++i) {
+            s[i] = state_in[state_base + size_t(i * Lanes + part) * D + dv];
+        }
+        for (uint first = 0; first < total; first += TB) {
+            const uint count = metal::min(uint(TB), total - first);
+            for (uint e = tid; e < count * D; e += Threads) {
+                const uint u = e / D;
+                const uint c = e % D;
+                const size_t token = size_t(b) * total + first + u;
+                const size_t base = token * 3 * W + size_t(h) * D + c;
+                qs[u][c] = static_cast<float>(activated[base]);
+                ks[u][c] = static_cast<float>(activated[base + W]);
+                const float gate_input = static_cast<float>(forget[token * W + size_t(h) * D + c])
+                    + static_cast<float>(dt_bias[h * D + c]);
+                const float x = rate * gate_input;
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                const float log_decay = validity[token] ? bound * (x < 0.0f ? y : 1.0f - y) : 0.0f;
+                decay[u][c] = metal::precise::exp(log_decay);
+            }
+            for (uint e = tid; e < count * Rows; e += Threads) {
+                const uint u = e / Rows;
+                const uint r = e % Rows;
+                const size_t token = size_t(b) * total + first + u;
+                vs[u][r] = static_cast<float>(
+                    activated[token * 3 * W + 2 * W + size_t(h) * D + split * Rows + r]);
+            }
+            if (tid < count) {
+                const size_t token = size_t(b) * total + first + tid;
+                const float x = static_cast<float>(
+                    beta_logits[token * size_t(beta_layout[0]) + size_t(beta_layout[1]) + h]);
+                const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                const float rounded_beta = static_cast<float>(static_cast<T>(x < 0.0f ? y : 1.0f - y));
+                beta_shared[tid] = validity[token] ? rounded_beta : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint pair = group; pair < 2 * count; pair += Threads / 32) {
+                const uint u = pair / 2;
+                threadgroup float* source = pair % 2 == 0 ? qs[u] : ks[u];
+                float squares = 0.0f;
+                for (uint i = lane; i < D; i += 32) {
+                    const float square = source[i] * source[i];
+                    squares += square;
+                }
+                squares = simd_sum(squares);
+                if (lane == 0) { norms[u][pair % 2] = squares; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < count * D; e += Threads) {
+                const uint u = e / D;
+                const uint c = e % D;
+                qs[u][c] = qs[u][c] / metal::precise::sqrt(norms[u][0] + 1e-6f) * query_scale;
+                ks[u][c] = ks[u][c] / metal::precise::sqrt(norms[u][1] + 1e-6f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint u = 0; u < count; ++u) {
+                float memory = 0.0f;
+                for (uint i = 0; i < KeysPerLane; ++i) {
+                    const uint k = i * Lanes + part;
+                    s[i] = s[i] * decay[u][k];
+                    const float product = s[i] * ks[u][k];
+                    memory += product;
+                }
+                for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
+                    memory += simd_shuffle_xor(memory, ushort(offset));
+                }
+                const float delta = (vs[u][row] - memory) * beta_shared[u];
+                float out = 0.0f;
+                for (uint i = 0; i < KeysPerLane; ++i) {
+                    const uint k = i * Lanes + part;
+                    const float update = ks[u][k] * delta;
+                    s[i] = s[i] + update;
+                    const float product = s[i] * qs[u][k];
+                    out += product;
+                }
+                for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
+                    out += simd_shuffle_xor(out, ushort(offset));
+                }
+                if (part == 0) {
+                    core[(size_t(b) * total + first + u) * W + size_t(h) * D + dv] = static_cast<T>(out);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint i = 0; i < KeysPerLane; ++i) {
+            state_out[state_base + size_t(i * Lanes + part) * D + dv] = s[i];
+        }
+        threadgroup_clear(tid, Threads, qs, ks, decay, vs, beta_shared, norms);
+        """
 
     // One SIMD group per (token, head); the RMS sum is the single launch's
     // order (SIMD sums of 32-channel groups, added in order).
@@ -804,6 +808,20 @@ enum GLM5NextLinearDecodeKernel {
             lowRank
             ? ["forget_in", "gate_in", "fb_w", "fb_s", "fb_b", "gb_w", "gb_s", "gb_b"]
             : ["forget", "gate"]
+        return MLXFast.metalKernel(
+            name: "glm5_next_kda_step" + (lowRank ? "_low_rank" : "")
+                + (capture ? "_capture" : ""),
+            inputNames: ["query", "key", "value"] + gateNames + [
+                "beta_logits", "q_conv", "k_conv", "v_conv", "a_log", "dt_bias", "out_norm",
+                "conv_in", "state_in", "validity", "params", "token_count",
+            ],
+            outputNames: ["values", "conv_out", "state_out"]
+                + (capture ? ["state_capture", "conv_capture"] : []),
+            source: stepSource(lowRank: lowRank, capture: capture),
+            header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
+    }
+
+    static func stepSource(lowRank: Bool, capture: Bool) -> String {
         // Quad lanes keep their f_b/g_b row's packed words, scale and
         // offset in registers for every token block.
         let lowRankSetup =
@@ -885,233 +903,225 @@ enum GLM5NextLinearDecodeKernel {
                 state_capture[((size_t(b) * total + t) * H + h) * D * D + size_t(k) * D + dv] = s[i];
             }
             """ : ""
-        return MLXFast.metalKernel(
-            name: "glm5_next_kda_step" + (lowRank ? "_low_rank" : "")
-                + (capture ? "_capture" : ""),
-            inputNames: ["query", "key", "value"] + gateNames + [
-                "beta_logits", "q_conv", "k_conv", "v_conv", "a_log", "dt_bias", "out_norm",
-                "conv_in", "state_in", "validity", "params", "token_count",
-            ],
-            outputNames: ["values", "conv_out", "state_out"]
-                + (capture ? ["state_capture", "conv_capture"] : []),
-            source: """
-                #pragma clang fp reassociate(off)
-                #pragma clang fp contract(off)
-                constexpr uint W = H * D;
-                // Shuffle lanes: thread t owns value row t / Lanes and keys
-                // (t % Lanes) * KeysPerLane..., reduced by shuffles inside its
-                // aligned lane group. Otherwise key slices reduce through
-                // threadgroup memory (single-token, odd head widths).
-                constexpr uint Lanes = Threads / D;
-                constexpr bool ShuffleLanes =
-                    Threads % D == 0 && Lanes <= 32 && (Lanes & (Lanes - 1)) == 0;
-                constexpr uint KeysPerLane = ShuffleLanes ? D / Lanes : 1;
-                constexpr uint Slices = Threads / D;
-                constexpr uint KeysPerSlice = (D + Slices - 1) / Slices;
-                constexpr uint StateEntries = ShuffleLanes ? KeysPerLane : KeysPerSlice;
-                constexpr uint Groups = (D + 31) / 32;
-                threadgroup float qs[TK][D];
-                threadgroup float ks[TK][D];
-                threadgroup float vs[TK][D];
-                // forget_s holds the projected forget gate, then its decay
-                // in place (32 KiB of threadgroup memory at TK = 8).
-                threadgroup float forget_s[TK][D];
-                threadgroup float gate_s[TK][D];
-                threadgroup float outs[TK][D];
-                threadgroup float partial[ShuffleLanes ? 1 : Slices * D];
-                threadgroup float norms[TK][8];
-                threadgroup float beta_shared[TK];
-                const uint n = threadgroup_position_in_grid.x;
-                const uint b = n / H;
-                const uint h = n % H;
-                const uint tid = thread_position_in_threadgroup.x;
-                const uint lane = thread_index_in_simdgroup;
-                const uint group = simdgroup_index_in_threadgroup;
-                const float bound = params[0];
-                const float epsilon = params[1];
-                const float query_scale = params[2];
-                const float inverse_count = params[3];
-                const uint total = uint(token_count);
-                const float rate = metal::precise::exp(static_cast<float>(a_log[h]));
+        return """
+            #pragma clang fp reassociate(off)
+            #pragma clang fp contract(off)
+            constexpr uint W = H * D;
+            // Shuffle lanes: thread t owns value row t / Lanes and keys
+            // (t % Lanes) * KeysPerLane..., reduced by shuffles inside its
+            // aligned lane group. Otherwise key slices reduce through
+            // threadgroup memory (single-token, odd head widths).
+            constexpr uint Lanes = Threads / D;
+            constexpr bool ShuffleLanes =
+                Threads % D == 0 && Lanes <= 32 && (Lanes & (Lanes - 1)) == 0;
+            constexpr uint KeysPerLane = ShuffleLanes ? D / Lanes : 1;
+            constexpr uint Slices = Threads / D;
+            constexpr uint KeysPerSlice = (D + Slices - 1) / Slices;
+            constexpr uint StateEntries = ShuffleLanes ? KeysPerLane : KeysPerSlice;
+            constexpr uint Groups = (D + 31) / 32;
+            alignas(16) threadgroup float qs[TK][D];
+            alignas(16) threadgroup float ks[TK][D];
+            alignas(16) threadgroup float vs[TK][D];
+            // forget_s holds the projected forget gate, then its decay
+            // in place (32 KiB of threadgroup memory at TK = 8).
+            alignas(16) threadgroup float forget_s[TK][D];
+            alignas(16) threadgroup float gate_s[TK][D];
+            alignas(16) threadgroup float outs[TK][D];
+            alignas(16) threadgroup float partial[ShuffleLanes ? 1 : Slices * D];
+            alignas(16) threadgroup float norms[TK][8];
+            alignas(16) threadgroup float beta_shared[TK];
+            const uint n = threadgroup_position_in_grid.x;
+            const uint b = n / H;
+            const uint h = n % H;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint lane = thread_index_in_simdgroup;
+            const uint group = simdgroup_index_in_threadgroup;
+            const float bound = params[0];
+            const float epsilon = params[1];
+            const float query_scale = params[2];
+            const float inverse_count = params[3];
+            const uint total = uint(token_count);
+            const float rate = metal::precise::exp(static_cast<float>(a_log[h]));
 
-                // Per-thread carried state: the convolution window of one raw
-                // channel, and this thread's recurrent-state entries.
-                const bool convolves = tid < 3 * D;
-                const uint part = tid / D;
-                const uint d = tid % D;
-                const uint local = h * D + d;
-                const size_t channel = size_t(b) * 3 * W + part * W + local;
-                float taps[K];
-                float window[K];
+            // Per-thread carried state: the convolution window of one raw
+            // channel, and this thread's recurrent-state entries.
+            const bool convolves = tid < 3 * D;
+            const uint part = tid / D;
+            const uint d = tid % D;
+            const uint local = h * D + d;
+            const size_t channel = size_t(b) * 3 * W + part * W + local;
+            float taps[K];
+            float window[K];
+            if (convolves) {
+                for (uint j = 0; j < K; ++j) {
+                    taps[j] = part == 0 ? static_cast<float>(q_conv[local * K + j])
+                        : part == 1 ? static_cast<float>(k_conv[local * K + j])
+                        : static_cast<float>(v_conv[local * K + j]);
+                    window[j] = static_cast<float>(conv_in[channel * K + j]);
+                }
+            }
+            \(lowRankSetup)
+            const size_t state_base = size_t(n) * D * D;
+            const uint dv = ShuffleLanes ? tid / Lanes : tid % D;
+            const uint key_part = ShuffleLanes ? tid % Lanes : tid / D;
+            const bool owner = ShuffleLanes ? true : tid < Slices * D;
+            float s[StateEntries];
+            for (uint i = 0; i < StateEntries; ++i) {
+                const uint k = key_part * StateEntries + i;
+                s[i] = owner && k < D ? state_in[state_base + size_t(k) * D + dv] : 0.0f;
+            }
+
+            for (uint first = 0; first < total; first += TK) {
+                const uint count = metal::min(uint(TK), total - first);
                 if (convolves) {
-                    for (uint j = 0; j < K; ++j) {
-                        taps[j] = part == 0 ? static_cast<float>(q_conv[local * K + j])
-                            : part == 1 ? static_cast<float>(k_conv[local * K + j])
-                            : static_cast<float>(v_conv[local * K + j]);
-                        window[j] = static_cast<float>(conv_in[channel * K + j]);
-                    }
-                }
-                \(lowRankSetup)
-                const size_t state_base = size_t(n) * D * D;
-                const uint dv = ShuffleLanes ? tid / Lanes : tid % D;
-                const uint key_part = ShuffleLanes ? tid % Lanes : tid / D;
-                const bool owner = ShuffleLanes ? true : tid < Slices * D;
-                float s[StateEntries];
-                for (uint i = 0; i < StateEntries; ++i) {
-                    const uint k = key_part * StateEntries + i;
-                    s[i] = owner && k < D ? state_in[state_base + size_t(k) * D + dv] : 0.0f;
-                }
-
-                for (uint first = 0; first < total; first += TK) {
-                    const uint count = metal::min(uint(TK), total - first);
-                    if (convolves) {
-                        for (uint u = 0; u < count; ++u) {
-                            const uint t = first + u;
-                            const size_t index = (size_t(b) * total + t) * W + local;
-                            const T raw = part == 0 ? query[index] : part == 1 ? key[index] : value[index];
-                            // A valid token enters the window; tap 0 is the oldest.
-                            if (validity[b * total + t]) {
-                                for (uint j = 0; j + 1 < K; ++j) { window[j] = window[j + 1]; }
-                                window[K - 1] = static_cast<float>(raw);
-                            }
-                            float conv_total = 0.0f;
-                            for (uint j = 0; j < K; ++j) {
-                                const float product = window[j] * taps[j];
-                                conv_total += product;
-                            }
-                            const float sig = 1.0f / (1.0f + metal::precise::exp(metal::abs(conv_total)));
-                            const float activated = conv_total * (conv_total < 0.0f ? sig : 1.0f - sig);
-                            const float rounded = static_cast<float>(static_cast<T>(activated));
-                            if (part == 0) { qs[u][d] = rounded; } else if (part == 1) { ks[u][d] = rounded; } else { vs[u][d] = rounded; }
-                            \(captureConvolution)
-                        }
-                    }
-                    \(loadGates)
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint e = tid; e < count * D; e += Threads) {
-                        const uint u = e / D;
-                        const uint c = e % D;
-                        const float gate_input = forget_s[u][c] + static_cast<float>(dt_bias[h * D + c]);
-                        const float x = rate * gate_input;
-                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                        const float log_decay =
-                            validity[b * total + first + u] ? bound * (x < 0.0f ? y : 1.0f - y) : 0.0f;
-                        forget_s[u][c] = metal::precise::exp(log_decay);
-                    }
-                    if (tid < count) {
-                        const uint t = first + tid;
-                        const float x = static_cast<float>(beta_logits[(size_t(b) * total + t) * H + h]);
-                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                        const float rounded_beta = static_cast<float>(static_cast<T>(x < 0.0f ? y : 1.0f - y));
-                        beta_shared[tid] = validity[b * total + t] ? rounded_beta : 0.0f;
-                    }
-                    if (group < 2 * count) {
-                        const uint u = group / 2;
-                        threadgroup float* source = group % 2 == 0 ? qs[u] : ks[u];
-                        float squares = 0.0f;
-                        for (uint i = lane; i < D; i += 32) {
-                            const float square = source[i] * source[i];
-                            squares += square;
-                        }
-                        squares = simd_sum(squares);
-                        if (lane == 0) { norms[u][group % 2] = squares; }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    for (uint e = tid; e < count * D; e += Threads) {
-                        const uint u = e / D;
-                        const uint c = e % D;
-                        qs[u][c] = qs[u][c] / metal::precise::sqrt(norms[u][0] + 1e-6f) * query_scale;
-                        ks[u][c] = ks[u][c] / metal::precise::sqrt(norms[u][1] + 1e-6f);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint u = 0; u < count; ++u) {
                         const uint t = first + u;
-                        float memory = 0.0f;
-                        for (uint i = 0; i < StateEntries; ++i) {
-                            const uint k = key_part * StateEntries + i;
-                            if (owner && k < D) {
-                                s[i] = s[i] * forget_s[u][k];
-                                const float product = s[i] * ks[u][k];
-                                memory += product;
-                            }
+                        const size_t index = (size_t(b) * total + t) * W + local;
+                        const T raw = part == 0 ? query[index] : part == 1 ? key[index] : value[index];
+                        // A valid token enters the window; tap 0 is the oldest.
+                        if (validity[b * total + t]) {
+                            for (uint j = 0; j + 1 < K; ++j) { window[j] = window[j + 1]; }
+                            window[K - 1] = static_cast<float>(raw);
                         }
-                        float memory_total = 0.0f;
-                        if (ShuffleLanes) {
-                            memory_total = memory;
-                            for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
-                                memory_total += simd_shuffle_xor(memory_total, ushort(offset));
-                            }
-                        } else {
-                            if (owner) { partial[key_part * D + dv] = memory; }
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                            for (uint i = 0; i < Slices; ++i) { memory_total += partial[i * D + dv]; }
+                        float conv_total = 0.0f;
+                        for (uint j = 0; j < K; ++j) {
+                            const float product = window[j] * taps[j];
+                            conv_total += product;
                         }
-                        const float delta = (vs[u][dv] - memory_total) * beta_shared[u];
-                        float out = 0.0f;
-                        for (uint i = 0; i < StateEntries; ++i) {
-                            const uint k = key_part * StateEntries + i;
-                            if (owner && k < D) {
-                                const float update = ks[u][k] * delta;
-                                s[i] = s[i] + update;
-                                const float product = s[i] * qs[u][k];
-                                out += product;
-                            }
-                            \(captureState)
-                        }
-                        if (ShuffleLanes) {
-                            for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
-                                out += simd_shuffle_xor(out, ushort(offset));
-                            }
-                            if (key_part == 0) { outs[u][dv] = static_cast<float>(static_cast<T>(out)); }
-                        } else {
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                            if (owner) { partial[key_part * D + dv] = out; }
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                            if (tid < D) {
-                                float out_total = 0.0f;
-                                for (uint i = 0; i < Slices; ++i) { out_total += partial[i * D + tid]; }
-                                outs[u][tid] = static_cast<float>(static_cast<T>(out_total));
-                            }
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
+                        const float sig = 1.0f / (1.0f + metal::precise::exp(metal::abs(conv_total)));
+                        const float activated = conv_total * (conv_total < 0.0f ? sig : 1.0f - sig);
+                        const float rounded = static_cast<float>(static_cast<T>(activated));
+                        if (part == 0) { qs[u][d] = rounded; } else if (part == 1) { ks[u][d] = rounded; } else { vs[u][d] = rounded; }
+                        \(captureConvolution)
+                    }
+                }
+                \(loadGates)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint e = tid; e < count * D; e += Threads) {
+                    const uint u = e / D;
+                    const uint c = e % D;
+                    const float gate_input = forget_s[u][c] + static_cast<float>(dt_bias[h * D + c]);
+                    const float x = rate * gate_input;
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                    const float log_decay =
+                        validity[b * total + first + u] ? bound * (x < 0.0f ? y : 1.0f - y) : 0.0f;
+                    forget_s[u][c] = metal::precise::exp(log_decay);
+                }
+                if (tid < count) {
+                    const uint t = first + tid;
+                    const float x = static_cast<float>(beta_logits[(size_t(b) * total + t) * H + h]);
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                    const float rounded_beta = static_cast<float>(static_cast<T>(x < 0.0f ? y : 1.0f - y));
+                    beta_shared[tid] = validity[b * total + t] ? rounded_beta : 0.0f;
+                }
+                if (group < 2 * count) {
+                    const uint u = group / 2;
+                    threadgroup float* source = group % 2 == 0 ? qs[u] : ks[u];
+                    float squares = 0.0f;
+                    for (uint i = lane; i < D; i += 32) {
+                        const float square = source[i] * source[i];
+                        squares += square;
+                    }
+                    squares = simd_sum(squares);
+                    if (lane == 0) { norms[u][group % 2] = squares; }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint e = tid; e < count * D; e += Threads) {
+                    const uint u = e / D;
+                    const uint c = e % D;
+                    qs[u][c] = qs[u][c] / metal::precise::sqrt(norms[u][0] + 1e-6f) * query_scale;
+                    ks[u][c] = ks[u][c] / metal::precise::sqrt(norms[u][1] + 1e-6f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint u = 0; u < count; ++u) {
+                    const uint t = first + u;
+                    float memory = 0.0f;
+                    for (uint i = 0; i < StateEntries; ++i) {
+                        const uint k = key_part * StateEntries + i;
+                        if (owner && k < D) {
+                            s[i] = s[i] * forget_s[u][k];
+                            const float product = s[i] * ks[u][k];
+                            memory += product;
                         }
                     }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (tid < count * D) {
-                        const uint u = tid / D;
-                        const uint c = tid % D;
-                        const float core = outs[u][c];
-                        const float square = core * core;
-                        const float squares = simd_sum(square);
-                        if (lane == 0) { norms[u][2 + c / 32] = squares; }
+                    float memory_total = 0.0f;
+                    if (ShuffleLanes) {
+                        memory_total = memory;
+                        for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
+                            memory_total += simd_shuffle_xor(memory_total, ushort(offset));
+                        }
+                    } else {
+                        if (owner) { partial[key_part * D + dv] = memory; }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        for (uint i = 0; i < Slices; ++i) { memory_total += partial[i * D + dv]; }
                     }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    if (tid < count * D) {
-                        const uint u = tid / D;
-                        const uint c = tid % D;
-                        const uint t = first + u;
-                        float squares = 0.0f;
-                        for (uint i = 0; i < Groups; ++i) { squares += norms[u][2 + i]; }
-                        const float mean = squares * inverse_count;
-                        const float normalized = outs[u][c] * metal::precise::rsqrt(mean + epsilon);
-                        const float g = gate_s[u][c];
-                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
-                        const float gate_value = g < 0.0f ? y : 1.0f - y;
-                        const float weighted = normalized * static_cast<float>(out_norm[c]);
-                        const float gated = weighted * gate_value;
-                        values[(size_t(b) * total + t) * W + size_t(h) * D + c] =
-                            validity[b * total + t] ? static_cast<T>(gated) : static_cast<T>(0.0f);
+                    const float delta = (vs[u][dv] - memory_total) * beta_shared[u];
+                    float out = 0.0f;
+                    for (uint i = 0; i < StateEntries; ++i) {
+                        const uint k = key_part * StateEntries + i;
+                        if (owner && k < D) {
+                            const float update = ks[u][k] * delta;
+                            s[i] = s[i] + update;
+                            const float product = s[i] * qs[u][k];
+                            out += product;
+                        }
+                        \(captureState)
                     }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (ShuffleLanes) {
+                        for (uint offset = Lanes / 2; offset > 0; offset /= 2) {
+                            out += simd_shuffle_xor(out, ushort(offset));
+                        }
+                        if (key_part == 0) { outs[u][dv] = static_cast<float>(static_cast<T>(out)); }
+                    } else {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (owner) { partial[key_part * D + dv] = out; }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (tid < D) {
+                            float out_total = 0.0f;
+                            for (uint i = 0; i < Slices; ++i) { out_total += partial[i * D + tid]; }
+                            outs[u][tid] = static_cast<float>(static_cast<T>(out_total));
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
                 }
-                for (uint i = 0; i < StateEntries; ++i) {
-                    const uint k = key_part * StateEntries + i;
-                    if (owner && k < D) { state_out[state_base + size_t(k) * D + dv] = s[i]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < count * D) {
+                    const uint u = tid / D;
+                    const uint c = tid % D;
+                    const float core = outs[u][c];
+                    const float square = core * core;
+                    const float squares = simd_sum(square);
+                    if (lane == 0) { norms[u][2 + c / 32] = squares; }
                 }
-                if (convolves) {
-                    for (uint j = 0; j < K; ++j) { conv_out[channel * K + j] = static_cast<C>(window[j]); }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < count * D) {
+                    const uint u = tid / D;
+                    const uint c = tid % D;
+                    const uint t = first + u;
+                    float squares = 0.0f;
+                    for (uint i = 0; i < Groups; ++i) { squares += norms[u][2 + i]; }
+                    const float mean = squares * inverse_count;
+                    const float normalized = outs[u][c] * metal::precise::rsqrt(mean + epsilon);
+                    const float g = gate_s[u][c];
+                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
+                    const float gate_value = g < 0.0f ? y : 1.0f - y;
+                    const float weighted = normalized * static_cast<float>(out_norm[c]);
+                    const float gated = weighted * gate_value;
+                    values[(size_t(b) * total + t) * W + size_t(h) * D + c] =
+                        validity[b * total + t] ? static_cast<T>(gated) : static_cast<T>(0.0f);
                 }
-                """,
-            ensureRowContiguous: true)
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (uint i = 0; i < StateEntries; ++i) {
+                const uint k = key_part * StateEntries + i;
+                if (owner && k < D) { state_out[state_base + size_t(k) * D + dv] = s[i]; }
+            }
+            if (convolves) {
+                for (uint j = 0; j < K; ++j) { conv_out[channel * K + j] = static_cast<C>(window[j]); }
+            }
+            threadgroup_clear(
+                tid, Threads, qs, ks, vs, forget_s, gate_s, outs, partial, norms, beta_shared);
+            """
     }
     #endif
 }

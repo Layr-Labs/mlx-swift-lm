@@ -1,6 +1,7 @@
 // Copyright 2026 Eigen Labs. SPDX-License-Identifier: Apache-2.0
 
 import MLX
+import MLXLMCommon
 
 /// The indexer key LayerNorm (epsilon 1e-6) in one launch for
 /// `GLM5NextExecutionPolicy.Normalization.fusedKernel`: FP32 mean, centered
@@ -32,57 +33,59 @@ enum GLM5NextIndexNormKernel {
     private static let kernel = MLXFast.metalKernel(
         name: "glm5_next_index_layer_norm",
         inputNames: ["x", "weight", "bias"], outputNames: ["y"],
-        source: """
-            #pragma clang fp reassociate(off)
-            #pragma clang fp contract(off)
-            constexpr uint Groups = uint(Threads) / 32;
-            constexpr uint PerThread = (uint(Width) + uint(Threads) - 1) / uint(Threads);
-            threadgroup float totals[Groups];
-            const uint row = threadgroup_position_in_grid.y;
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint group = simdgroup_index_in_threadgroup;
-            const size_t offset = size_t(row) * Width;
-            float values[PerThread];
-            float sum = 0.0f;
-            for (uint i = 0; i < PerThread; ++i) {
-                const uint c = tid + i * Threads;
-                values[i] = c < uint(Width) ? static_cast<float>(x[offset + c]) : 0.0f;
-                sum += values[i];
+        source: source, header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
+
+    static let source = """
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        constexpr uint Groups = uint(Threads) / 32;
+        constexpr uint PerThread = (uint(Width) + uint(Threads) - 1) / uint(Threads);
+        alignas(16) threadgroup float totals[Groups];
+        const uint row = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const size_t offset = size_t(row) * Width;
+        float values[PerThread];
+        float sum = 0.0f;
+        for (uint i = 0; i < PerThread; ++i) {
+            const uint c = tid + i * Threads;
+            values[i] = c < uint(Width) ? static_cast<float>(x[offset + c]) : 0.0f;
+            sum += values[i];
+        }
+        sum = simd_sum(sum);
+        if (lane == 0) { totals[group] = sum; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = 0.0f;
+        for (uint i = 0; i < Groups; ++i) { total += totals[i]; }
+        const float mean = total * (1.0f / float(Width));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float squares = 0.0f;
+        for (uint i = 0; i < PerThread; ++i) {
+            const uint c = tid + i * Threads;
+            if (c < uint(Width)) {
+                values[i] = values[i] - mean;
+                const float square = values[i] * values[i];
+                squares += square;
             }
-            sum = simd_sum(sum);
-            if (lane == 0) { totals[group] = sum; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float total = 0.0f;
-            for (uint i = 0; i < Groups; ++i) { total += totals[i]; }
-            const float mean = total * (1.0f / float(Width));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float squares = 0.0f;
-            for (uint i = 0; i < PerThread; ++i) {
-                const uint c = tid + i * Threads;
-                if (c < uint(Width)) {
-                    values[i] = values[i] - mean;
-                    const float square = values[i] * values[i];
-                    squares += square;
-                }
+        }
+        squares = simd_sum(squares);
+        if (lane == 0) { totals[group] = squares; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float variance = 0.0f;
+        for (uint i = 0; i < Groups; ++i) { variance += totals[i]; }
+        variance = variance * (1.0f / float(Width));
+        const float inverse = metal::precise::rsqrt(variance + 1e-6f);
+        for (uint i = 0; i < PerThread; ++i) {
+            const uint c = tid + i * Threads;
+            if (c < uint(Width)) {
+                const float normalized = values[i] * inverse;
+                const float scaled = normalized * static_cast<float>(weight[c]);
+                const float shifted = scaled + static_cast<float>(bias[c]);
+                y[offset + c] = static_cast<T>(shifted);
             }
-            squares = simd_sum(squares);
-            if (lane == 0) { totals[group] = squares; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float variance = 0.0f;
-            for (uint i = 0; i < Groups; ++i) { variance += totals[i]; }
-            variance = variance * (1.0f / float(Width));
-            const float inverse = metal::precise::rsqrt(variance + 1e-6f);
-            for (uint i = 0; i < PerThread; ++i) {
-                const uint c = tid + i * Threads;
-                if (c < uint(Width)) {
-                    const float normalized = values[i] * inverse;
-                    const float scaled = normalized * static_cast<float>(weight[c]);
-                    const float shifted = scaled + static_cast<float>(bias[c]);
-                    y[offset + c] = static_cast<T>(shifted);
-                }
-            }
-            """,
-        ensureRowContiguous: true)
+        }
+        threadgroup_clear(tid, Threads, totals);
+        """
     #endif
 }

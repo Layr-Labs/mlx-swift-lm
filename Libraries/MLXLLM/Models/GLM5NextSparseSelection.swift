@@ -5,6 +5,7 @@
 
 import Cmlx
 import MLX
+import MLXLMCommon
 
 /// Membership semantics of the pinned PyTorch CPU oracle, not a faster top-k.
 /// ATen/native/TopKImpl.h at 5c4886908584029761b579af026dcfb627c84070 uses
@@ -365,7 +366,7 @@ enum GLM5NextSparseSelection {
     private static let parallelKernel = MLXFast.metalKernel(
         name: "glm5_next_parallel_sparse_selection",
         inputNames: ["scores", "complete"], outputNames: ["selection"],
-        source: parallelSource, header: parallelHeader)
+        source: parallelSource, header: ThreadgroupScratch.metalSource + parallelHeader)
 
     static let referenceSource = """
         const size_t row = thread_position_in_grid.y;
@@ -542,7 +543,7 @@ enum GLM5NextSparseSelection {
     /// Wraps the reference row body verbatim as the tie fallback. Keys map
     /// the reference order to unsigned integers: retained pools are >= 1,
     /// NaNs share the top key and -0 joins +0, like the score comparison.
-    private static let parallelHeader =
+    static let parallelHeader =
         referenceHeader + """
 
             template <typename S, typename C>
@@ -612,12 +613,12 @@ enum GLM5NextSparseSelection {
             }
             """
 
-    private static let parallelSource = """
+    static let parallelSource = """
         static_assert(Threads % 32 == 0 && Threads >= 256, "one scan thread per radix bin");
         constexpr uint warps = uint(Threads) / 32u;
-        threadgroup atomic_uint bins[256];
-        threadgroup uint partials[warps];
-        threadgroup uint chosen[3];
+        alignas(16) threadgroup atomic_uint bins[256];
+        alignas(16) threadgroup uint partials[warps];
+        alignas(16) threadgroup uint chosen[3];
         const int Rows = scores_shape[0];
         const int MaskRows = complete_shape[0];
         const int Pools = scores_shape[1];
@@ -678,6 +679,8 @@ enum GLM5NextSparseSelection {
                 glm5_sparse_reference_row(
                     scores, complete, selection, thread_position_in_grid,
                     Rows, MaskRows, Pools, Count, Scratch);
+            // needed and matching are uniform, so the whole threadgroup returns here.
+            threadgroup_clear(tid, Threads, bins, partials, chosen);
             return;
         }
 
@@ -703,6 +706,7 @@ enum GLM5NextSparseSelection {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (int i = count + int(tid); i < Selected; i += Threads) output[i] = Pools;
+        threadgroup_clear(tid, Threads, bins, partials, chosen);
         """
     #endif
 }
