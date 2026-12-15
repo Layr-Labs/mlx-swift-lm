@@ -162,6 +162,12 @@ enum MiMoV26DecodeKernels {
         threadgroup_clear(lid, threads_per_threadgroup.x, local_inv_mean, local_sums);
         """
 
+    private static let addKernel = MLXFast.metalKernel(
+        name: "mimo_v26_decode_add_rms",
+        inputNames: ["x", "y", "w", "eps_in"], outputNames: ["h_out", "n_out"],
+        source: addSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
+
     static let addSource = """
         constexpr int N_READS = 4;
         alignas(16) threadgroup float local_inv_mean[1];
@@ -187,10 +193,11 @@ enum MiMoV26DecodeKernels {
         }
         """ + rmsTail
 
-    private static let addKernel = MLXFast.metalKernel(
-        name: "mimo_v26_decode_add_rms",
-        inputNames: ["x", "y", "w", "eps_in"], outputNames: ["h_out", "n_out"],
-        source: addSource, header: ThreadgroupScratch.metalSource,
+    private static let combineKernel = MLXFast.metalKernel(
+        name: "mimo_v26_decode_combine_residual_rms",
+        inputNames: ["h", "y", "scores", "w", "eps_in"],
+        outputNames: ["h_out", "n_out"],
+        source: combineSource, header: ThreadgroupScratch.metalSource,
         ensureRowContiguous: true)
 
     static let combineSource = """
@@ -227,11 +234,4 @@ enum MiMoV26DecodeKernels {
             acc += thread_x[i] * thread_x[i];
         }
         """ + rmsTail
-
-    private static let combineKernel = MLXFast.metalKernel(
-        name: "mimo_v26_decode_combine_residual_rms",
-        inputNames: ["h", "y", "scores", "w", "eps_in"],
-        outputNames: ["h_out", "n_out"],
-        source: combineSource, header: ThreadgroupScratch.metalSource,
-        ensureRowContiguous: true)
 }

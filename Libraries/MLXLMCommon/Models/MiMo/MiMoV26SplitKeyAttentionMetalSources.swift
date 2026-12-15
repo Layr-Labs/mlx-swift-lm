@@ -152,6 +152,7 @@ enum MiMoV26SplitKeyAttentionMetalSources {
           for (int d = 0; d < V / 4; ++d) {
             partials[partial * V + valueLane * (V / 4) + d] = numerator[d];
           }
-          threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, ktile, vtile, scores);
+          threadgroup_clear(
+              thread_index_in_threadgroup, threads_per_threadgroup.x, ktile, vtile, scores);
         """#
 }

@@ -203,7 +203,9 @@ enum TurboQuantMetalKernels {
         if (d == 0) {
             norms_out[row] = corrected_norm;
         }
-        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, shared_norm, shared_unit, shared_packed);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x,
+            shared_norm, shared_unit, shared_packed);
         """
 
     /// Fused WHT encode kernel: norm + WHT rotation + quantize + pack (NO norm correction).
@@ -344,7 +346,9 @@ enum TurboQuantMetalKernels {
         if (d == 0) {
             norms_out[row] = norm_val;
         }
-        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, shared_norm, shared_buf, shared_packed);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x,
+            shared_norm, shared_buf, shared_packed);
         """
 
     /// Quantize, pack, and norm-correct pre-rotated calibrated vectors.
@@ -414,7 +418,8 @@ enum TurboQuantMetalKernels {
             float raw_norm = norms_in[row];
             norms_out[row] = (recon_norm > 1e-8f) ? (raw_norm / recon_norm) : raw_norm;
         }
-        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, shared_packed, shared_norm);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x, shared_packed, shared_norm);
         """
 
     /// TurboFlashAttention Pass 1: Per-block partial attention with online softmax.

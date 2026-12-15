@@ -61,6 +61,11 @@ enum MiMoV26DecodeRouter {
         return outputs[0]
     }
 
+    private static let kernel = MLXFast.metalKernel(
+        name: "mimo_v26_decode_router_gemv",
+        inputNames: ["vec", "mat"], outputNames: ["out"],
+        source: source, header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
+
     static let source = """
         constexpr int TM = 4;
         constexpr int TN = 4;
@@ -138,9 +143,4 @@ enum MiMoV26DecodeRouter {
             threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
             tgp_memory);
         """
-
-    private static let kernel = MLXFast.metalKernel(
-        name: "mimo_v26_decode_router_gemv",
-        inputNames: ["vec", "mat"], outputNames: ["out"],
-        source: source, header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
 }
