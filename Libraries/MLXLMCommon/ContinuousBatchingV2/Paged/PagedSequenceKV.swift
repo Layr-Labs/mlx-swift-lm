@@ -65,15 +65,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var tableVersion: Int = 0
     private var selectedGatherPlanVersion = -1
     private var selectedGatherPlan: PagedSelectedGather.Plan?
-    /// Per-segment reference counts for `table`, maintained in O(1) on append,
-    /// rollback, and COW page replacement so `selectedGatherPlan.segmentIDs`
-    /// never rescans all `L / pageSize` pages.
+    /// Expected O(1) per changed page. Rollback visits each removed page;
+    /// membership changes require sorting the remaining segment IDs.
     private var segmentRefCounts: [Int: Int] = [:]
     private var sortedSegmentIDs: [Int] = []
     private var sortedSegmentIDsDirty = false
     /// Cached device page-table buffer and its valid prefix length in `table`.
     /// Rollbacks shrink `table` without invalidating the prefix, avoiding an
-    /// O(L) host-to-device copy on speculative rewind.
+    /// full upload on rewind. Extension and COW still upload the whole table.
     private var devicePageTable: MLXArray?
     private var devicePageTableSyncedPrefix = 0
 

@@ -2,16 +2,15 @@
 
 - **Default-enable M5 prefill NAX & pipelined GDN (`qwen4_moe` prefill)**:
   `DARKBLOOM_QWEN4_QSA_NAX`, `DARKBLOOM_QWEN4_QSA_INDEXER_NAX`, and
-  `DARKBLOOM_QWEN4_GDN_PIPELINED` are now enabled by default for Qwen4 prefill
-  tiles in both Debug and Release builds on NAX / Apple Silicon GPUs, matching
-  production prefill throughput while keeping decode and MTP verification on
-  their bit-exact kernels. Each switch remains killable via `0`/`false`/`no`/`off`.
-- **Single-pass paged KV segments & O(1) page-table tracking**: Raised
-  `PagedKVSegmentLayout.defaultTargetBytes` to 512 MiB (8,192 usable 32 KiB
-  pages per segment, covering >222K tokens B=1 in a single gather pass), cached
-  slot metadata per `(kvHead, slot)` with vectorized `vec<T, 4>` copies in
-  `PagedSelectedBlockGather`, and replaced O(L/16) page-table scans/uploads
-  with incremental segment refcounts and reused device page-table buffers.
+  `DARKBLOOM_QWEN4_GDN_PIPELINED` default on only for A3B on M5-family GPUs.
+  Changed reduction order can affect selection, recurrent state and generated
+  tokens. Use `0`/`false`/`no`/`off` per switch to restore legacy arithmetic.
+- **Paged KV and selected gather**: Shared segments still target 64 MiB.
+  Identified long-context A3B pools can use 512 MiB on M5; set
+  `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64` to roll back. Selected gather caches
+  slot metadata and vectorizes copies. Segment refcounts cost expected O(1)
+  per changed page. Rewinds reuse the uploaded prefix; extension and COW
+  still upload the full page table.
 - **Wide decode scorer & multi-TG 11-bit coalesced radix Top-K**: Folded the
   4-SIMD-group (8.3 KB TG memory) scorer and 1,024-thread stride-1 coalesced
   3-pass 11-bit radix + 2-stage multi-TG parallel Top-K (`N > 8,192`, scaling

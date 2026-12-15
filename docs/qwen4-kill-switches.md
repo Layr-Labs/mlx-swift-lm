@@ -25,8 +25,13 @@ How the switches are read:
   provider's configuration reference.
 - Release builds honour every switch here except the ones marked
   **DEBUG-only**. `QSA_NAX`, `QSA_INDEXER_NAX` and `GDN_PIPELINED` are on by
-  default for Qwen4 prefill (decode and MTP verification keep their bit-exact
-  kernels) and can be disabled with `0`/`false`/`no`/`off`.
+  default only for A3B on M5-family GPUs. An on value cannot widen that scope.
+  Changed reductions can alter selected blocks, recurrent state and generated
+  tokens even though decode and verification use their original arithmetic.
+  Disable each with `0`/`false`/`no`/`off`.
+- Paged gather tracks segment counts in expected O(1) per changed page and
+  sorts IDs when membership changes. Rewind reuses a synchronized prefix;
+  extension and copy-on-write still upload the entire page table.
 
 Accepted values (the **Accepts** column):
 
@@ -135,9 +140,10 @@ it off restores those launches.
 | `DARKBLOOM_QWEN4_GDN_PREFILL_FOLD` | not in the SDK (dropped before merge) | no SDK code reads it; setting it changes nothing (the provider's forwarding pin lists it as inert) | — | Qwen4 |
 | `DARKBLOOM_QWEN4_QSA_ONE_WARP` | not in the SDK (dropped before merge) | no SDK code reads it; setting it changes nothing (the provider's forwarding pin lists it as inert) | — | Qwen4 (GQA 8) |
 | `DARKBLOOM_QWEN4_GDN_DEFER_Y` | **off** | `on`: each step's y reduction runs during the next step (the same bits) | `on` | opt-in |
-| `DARKBLOOM_QWEN4_QSA_NAX` | on (GPUs with Neural Accelerators, prefill tiles > 16 rows) | off: restores the legacy Steel sparse-attention prefill kernel (decode and MTP verification always keep bit-exact kernels) | `off` | Qwen4 |
-| `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` | on (GPUs with Neural Accelerators, prefill tiles ≥ 32 rows) | off: restores the legacy 8×8 MMA indexer score prefill kernel (decode and MTP verification always keep bit-exact kernels) | `off` | Qwen4 |
-| `DARKBLOOM_QWEN4_GDN_PIPELINED` | on (unmasked Qwen4 prefill, T ≥ 64) | off: restores the packed/blocked Kahan GDN prefill kernel (decode and MTP verification always keep bit-exact kernels) | `off` | Qwen4 |
+| `DARKBLOOM_QWEN4_QSA_NAX` | on (M5 NAX, >16 rows, two KV heads, compression 4) | off: legacy sparse attention | `off` | A3B |
+| `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` | on (M5 NAX, ≥32 rows) | off: legacy MMA indexer | `off` | A3B |
+| `DARKBLOOM_QWEN4_GDN_PIPELINED` | on (M5, unmasked T ≥64) | off: packed/blocked Kahan GDN | `off` | A3B |
+| `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB` | 512 only for unquantized M5 A3B pools passing `modelType` to `segmented`, nominal length ≥32,768 and grant ≥512 MiB; otherwise 64 | 64 restores smaller segments; 512 cannot bypass eligibility. Larger segments can retain more memory after turnover. | 64 or 512 | A3B |
 | `DARKBLOOM_QWEN4_PREFILL_PROFILE` | off | `1`: synchronized per-stage samples | `exact 1` | diagnostic |
 
 ## PLE, logits, server
@@ -273,7 +279,7 @@ value does.
 | `DARKBLOOM_QWEN4_QMV_FORCE_FAST` | `1`: keep the two-pack QMV layout on every shape. **Not exact**; DEBUG builds | `exact 1` |
 | `DARKBLOOM_QWEN4_EXACT_ROUTER` | `0`: verify windows route without the exact per-row router. **Not exact** | **`exact 0`** |
 | `DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS`, `DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS`, `DARKBLOOM_QWEN4_PAGED_SELECTED_GATHER_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_PAGED_SELECTED_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_PARALLEL_SCORES_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_STRIDED_KV_DIAGNOSTICS` | `1`: log a numeric witness of the path (no prompt, token or tensor content) | `exact 1` |
-| `DARKBLOOM_QWEN4_ALLOW_INEXACT` | not in the SDK (legacy Swift `-D` build flag; release builds now honour `QSA_NAX`, `QSA_INDEXER_NAX` and `GDN_PIPELINED` by default for prefill) | build flag |
+| `DARKBLOOM_QWEN4_ALLOW_INEXACT` | not in the SDK (legacy Swift `-D` build flag; see the M5 A3B prefill switches) | build flag |
 
 ## Shared with the Qwen 3.5/3.6 family
 
