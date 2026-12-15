@@ -9,6 +9,25 @@ import XCTest
 /// indexer scores stay within 256 MiB (`Qwen4ExpGatheredQSA.scoreTileRows`),
 /// with the same output bits as one tile.
 final class Qwen4QSAScoreTileTests: XCTestCase {
+    func testBalanceOnlyWhenBudgetReducesChunk() {
+        typealias QSA = Qwen4ExpGatheredQSA
+        for queries in [2_049, 2_064, 2_079] {
+            for (keys, enabled, env) in [
+                (65_536, true, [:]), (131_076, false, [:]),
+                (131_076, true, [QSA.scoreTileEnvFlag: "0"]),
+            ] {
+                XCTAssertEqual(
+                    QSA.queryChunk(
+                        keyTokens: keys, native: true, scoreTile: enabled, queryTokens: queries,
+                        environment: env), 2_048)
+            }
+        }
+        XCTAssertEqual(
+            QSA.queryChunk(
+                keyTokens: 131_076, native: true, scoreTile: true, queryTokens: 2_048,
+                environment: [:]), 1_024)
+    }
+
     func testTheTileShrinksPast128KKeysOnly() {
         let flag = Qwen4ExpGatheredQSA.scoreTileEnvFlag
         func native(_ keys: Int, _ environment: [String: String] = [:]) -> Int {

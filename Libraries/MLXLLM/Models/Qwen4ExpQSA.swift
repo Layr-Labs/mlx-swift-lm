@@ -183,6 +183,7 @@ enum Qwen4ExpGatheredQSA {
 
     static func queryChunk(
         keyTokens: Int, compressRatio: Int = 4, native: Bool = false, scoreTile: Bool = false,
+        queryTokens: Int? = nil,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Int {
         let portable: Int
@@ -198,11 +199,11 @@ enum Qwen4ExpGatheredQSA {
             ? max(portable, Qwen4ExpNativeSparseGQA.resolvedQueryTile(environment: environment))
             : portable
         guard scoreTile, scoreTileEnabled(environment: environment) else { return chunk }
-        return min(
-            chunk,
-            scoreTileRows(
-                blocks: keyTokens / max(1, compressRatio),
-                heads: native ? 1 : Qwen4ExpNativeIndexer.indexerHeads))
+        let cap = scoreTileRows(
+            blocks: keyTokens / max(1, compressRatio),
+            heads: native ? 1 : Qwen4ExpNativeIndexer.indexerHeads)
+        guard cap < chunk else { return chunk }
+        return queryTokens.map { balancedTileRows(queryTokens: $0, maxTileRows: cap) } ?? cap
     }
 
     /// Fusion `qwen4_qsa_indexer_scores` writes fp32 `[1, rows, blocks]` per
@@ -210,10 +211,8 @@ enum Qwen4ExpGatheredQSA {
     /// a row, 2 GiB per tile of 2,048 rows at 1M keys. The query tile shrinks
     /// past 128K keys so one tile's scores stay within `scoreTileBudgetBytes`
     /// (in rows of 64: 1,024 at 256K, 512 at 512K, 256 at 1M; unchanged at and
-    /// below 128K). Every stage between the tiles is per query row (each
-    /// score the same MMA chain over its own row and block, top-k a row at a
-    /// time with the same tie rule, sparse attention a row at a time), so the
-    /// output has the same bits for any tile. `qwen4_moe` (A3B) by default
+    /// below 128K). Balance only budget-limited tiles: changing a tail's
+    /// width can cross a NAX threshold. `qwen4_moe` (A3B) by default
     /// (`scoreTileApplies`); Flash-Next keeps its tile unless the switch is
     /// on. Kill: DARKBLOOM_QWEN4_QSA_SCORE_TILE=0 (the tile as before).
     static let scoreTileEnvFlag = "DARKBLOOM_QWEN4_QSA_SCORE_TILE"
@@ -364,10 +363,10 @@ enum Qwen4ExpGatheredQSA {
         let nativeEligible = Qwen4ExpNativeSparseGQA.canAttend(
             queries: queries, keys: keys, values: values,
             selectedWidth: min(maxBlocks, blockBudget))
-        let maxChunk = queryChunk(
-            keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible, scoreTile: scoreTile
-        )
-        let chunk = balancedTileRows(queryTokens: queryTokens, maxTileRows: maxChunk)
+        let chunk = queryChunk(
+            keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible,
+            scoreTile: scoreTile,
+            queryTokens: queryTokens)
         let pooled: MLXArray?
         if maxBlocks > 0 {
             if let pooledIndexKeys {
@@ -427,10 +426,13 @@ enum Qwen4ExpGatheredQSA {
                             to: [batch, chunkTokens, selectedWidth])
                         if maxBlocks > blockBudget {
                             let kth = maxBlocks - blockBudget
-                            let ranked = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget)
+                            let ranked =
+                                Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget)
                                 ?? argPartition(blockScores, kth: kth, axis: -1)[0..., 0..., kth...]
                             selected = MLX.where(
-                                (completeCounts .<= Int32(blockBudget)).reshaped([batch, chunkTokens, 1]),
+                                (completeCounts .<= Int32(blockBudget)).reshaped([
+                                    batch, chunkTokens, 1,
+                                ]),
                                 selected, ranked.asType(.int32))
                         }
                         return sorted(selected, axis: -1).asType(.int32)
@@ -606,7 +608,9 @@ enum Qwen4ExpGatheredQSA {
             return ascending
         }
 
-        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget, v2: selectorV2) {
+        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(
+            blockScores, k: blockBudget, v2: selectorV2)
+        {
             return (selectorV2 ? nativeTopK : sorted(nativeTopK, axis: -1)).asType(.int32)
         }
         let kth = maxBlocks - blockBudget
@@ -669,7 +673,9 @@ enum Qwen4ExpGatheredQSA {
                     (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows, ascending)
             }
-            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget, v2: selectorV2) {
+            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(
+                blockScores, k: blockBudget, v2: selectorV2)
+            {
                 let selected = MLX.where(
                     (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows,
