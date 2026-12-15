@@ -527,7 +527,7 @@ public enum AffineQuantizedVectors {
 
     private static let kernel = MLXFast.metalKernel(
         name: "affine_quantized_vectors", inputNames: ["w", "scales", "biases", "x", "count"],
-        outputNames: ["y"], source: source, header: header)
+        outputNames: ["y"], source: source, header: ThreadgroupScratch.metalSource + header)
 
     private static let header = """
         // Input scale of value j of a 16-bit half: the mask leaves value j at
@@ -594,10 +594,10 @@ public enum AffineQuantizedVectors {
 
     // Threadgroup arrays are declared at the kernel's outermost scope (Metal
     // allows them nowhere else); the arithmetic's block follows.
-    private static let source = """
+    static let source = """
         // Used by the shared-input schedule only.
-        threadgroup float xs_tg[ALG == 2 ? VT * (32 / BITS) * 32 * WPL : 1];
-        threadgroup float xsum_tg[ALG == 2 && !DQ ? VT * 32 * WPL : 1];
+        alignas(16) threadgroup float xs_tg[ALG == 2 ? VT * (32 / BITS) * 32 * WPL : 1];
+        alignas(16) threadgroup float xsum_tg[ALG == 2 && !DQ ? VT * 32 * WPL : 1];
         {
         #pragma clang fp contract(off)
         constexpr int WV = 32 / BITS;          // values per 32-bit word
@@ -786,6 +786,9 @@ public enum AffineQuantizedVectors {
               }
             }
           }
+        }
+        if (ALG == 2) {
+          threadgroup_clear(uint(sgi * 32 + lane), uint(NSG * 32), xs_tg, xsum_tg);
         }
         }
         """
