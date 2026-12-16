@@ -721,6 +721,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         let b = queries.dim(0)
         let l = queries.dim(2)
         precondition(b == pagedRows.count, "queries batch \(b) != rows \(pagedRows.count)")
+        // Stage native COW before selecting a serial, gathered or batched writer.
+        // Step-owned gathers use their own preplanned page reservations.
+        if mtpSerializesRectangularAttention, pool.groupKey(forLayer: layerIndex).quantization == nil,
+            !(pool.usesStepOwnedAttention && usesGatheredNativeDecode),
+            !stageRectangle(pagedRows, columns: l)
+        {
+            return faultOutput(queries)
+        }
         // Sinks apply only to layers that declare them (same gate as
         // CBv2AttentionV1) — a sink-free layer must ignore a passed array.
         let effectiveSinks = kind.hasSinks ? sinks : nil
@@ -773,7 +781,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 // the slabs are never versioned through MLX ops).
                 let targets: [(page: Int32, slot: Int)]
                 if mtpSerializesRectangularAttention {
-                    guard stageRectangle(pagedRows, columns: 1) else { return faultOutput(queries) }
                     targets = pagedRows.map { $0.commitDecodeWrite() }
                 } else {
                     targets = pagedRows.map { $0.prepareDecodeWrite() }
@@ -1693,9 +1700,6 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 sinks: sinks)
         {
             return output
-        }
-        if keys != nil, !stageRectangle(rows, columns: l) {
-            return faultOutput(queries)
         }
         outputs.reserveCapacity(l)
         for t in 0 ..< l {
