@@ -1221,6 +1221,9 @@ def:
         `BenchSegmentedDecode`; the Qwen 3.6 A3B campaign (immutable measured prompts, a context
         matrix, prefill/decode receipts), Qwen3-VL 30B-A3B and Gemma 4 / GPT-OSS composed reports,
         MTP throughput scripts, and the onboarding qualification tests for mutable Metal inputs.
+        Added an offline continuous prefill chunk/solo-stripe geometry search harness with
+        BenchCBv2 receipt calibration, a Gaussian-process surrogate, expected-improvement
+        proposals and a closed-loop campaign runner; GPU/M5 evidence remains unrun.
       globs:
         - "Sources/**"
         - "Plugins/**"
@@ -1233,6 +1236,10 @@ def:
         - "scripts/stamp-bench-revision.sh"
         - "scripts/build-qwen36-python-contexts.py"
         - "scripts/patch-qwen36-mtp.py"
+        - "scripts/prefill_geometry_search.py"
+        - "scripts/test_prefill_geometry_search.py"
+        - "docs/benchmarks/prefill-chunk-stripe-geometry-search-2026-12-16/**"
+        - "changelog.d/prefill-chunk-stripe-geometry-search.md"
         - "Makefile"
     - title: "Design plans and specs"
       description: Dated plans and design specs for the Qwen 3.6 A3B and Qwen3-VL ports and output parity.

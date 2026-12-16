@@ -1,0 +1,615 @@
+{
+  "baseCommit": "70a1522f847e706f9e9bb7052df9cfe4f2cb2d48",
+  "baseline": {
+    "geometry": {
+      "label": "chunk=512,stripe=off",
+      "prefillChunk": 512,
+      "soloChunk": 512,
+      "soloStripe": null
+    },
+    "observedMeanMs": 6614.226101366658,
+    "predictedMeanMs": 6513.8826429887695
+  },
+  "best": {
+    "geometry": {
+      "label": "chunk=11136,stripe=off",
+      "prefillChunk": 11136,
+      "soloChunk": 11136,
+      "soloStripe": null
+    },
+    "measuredSpeedupVsParent": null,
+    "memoryEligible": true,
+    "observedMeanMs": null,
+    "perPrompt": [
+      {
+        "meanLogMs": 7.435444866350989,
+        "meanMs": 1695.0116049189892,
+        "perTokenMs": 0.2069105963035877,
+        "promptTokens": 8192,
+        "sigmaLog": 0.022572002546292515
+      },
+      {
+        "meanLogMs": 9.182609433477538,
+        "meanMs": 9726.500342758616,
+        "perTokenMs": 0.2968292340929756,
+        "promptTokens": 32768,
+        "sigmaLog": 0.02257200254629313
+      }
+    ],
+    "predictedMeanMs": 4060.3609391560703,
+    "predictedPeakMemoryBytes": 34303457609.67061,
+    "predictedSigmaLog": 0.015960816065443674,
+    "speedupVsParent": 1.6042619709425767,
+    "supportDistanceLog2": 0.626416699194223
+  },
+  "caveats": [
+    "Offline surrogate, not a throughput measurement; hardware/GPU run is UNRUN until a T3-HW lane executes the emitted commands.",
+    "A stripe at or below prefillChunkSize is ignored by the parent scheduler and canonicalises to stripe=off.",
+    "Prompt partition changes can alter numerics on recurrent/fixed-grid models; no default, switch or serving profile is changed here."
+  ],
+  "continuousSearch": {
+    "continuousOptimum": {
+      "chunk": 11194.0,
+      "chunkLog2": 13.450438032395652,
+      "continuousPredictedMeanMs": 4060.108112401984,
+      "snappedGeometry": {
+        "label": "chunk=11136,stripe=off",
+        "prefillChunk": 11136,
+        "soloChunk": 11136,
+        "soloStripe": null
+      },
+      "snappedMatchesLatticeOptimum": true,
+      "snappedPredictedMeanMs": 4060.3609391560703,
+      "soloChunk": 11194.0,
+      "soloChunkLog2": 13.450438032395652
+    },
+    "feasibleCandidateCount": 3828,
+    "latticeSize": 32896,
+    "memoryExcludedCandidates": 29068
+  },
+  "evidence": {
+    "hardware": "UNRUN",
+    "note": "Surrogate predictions are estimates, never hardware measurements. Historical ledger rows are a prior on a different artifact/chip.",
+    "observationKinds": [
+      "historical_ledger"
+    ],
+    "pythonTests": "device-cpu-unittest",
+    "swiftTests": "UNRUN"
+  },
+  "gates": {
+    "defaultOff": true,
+    "hardwareStatus": "UNRUN",
+    "numericProofRequired": true,
+    "quality": [
+      "verify any changed partition grid/recurrent state against the legacy path before ON",
+      "geometry overrides drop reviewed provider serving profiles"
+    ],
+    "rollback": "Delete the offline harness/docs/changelog/fork.yaml entries; parent chunk=512 stripe=off remains byte-for-byte unchanged.",
+    "runtimeChanges": false,
+    "tokenParity": [
+      "parent vs candidate greedy and seeded sampled token equality where the partition is token-invariant",
+      "teacher-forced NLL/perplexity on >=32,768 real tokens at >=4 positions",
+      "max/p99 logit error and first greedy divergence vs parent"
+    ]
+  },
+  "generatedBy": "scripts/prefill_geometry_search.py",
+  "memoryBudgetGiB": 32.0,
+  "memoryModel": {
+    "formula": "peakBytes ~ intercept + slope * soloChunk * promptTokens",
+    "interceptBytes": 23511753740.594593,
+    "points": 3,
+    "rSquared": 0.9992798302093719,
+    "slopeBytesPerSoloChunkToken": 29.574054052298134
+  },
+  "objective": {
+    "metric": "weighted geometric mean of predicted prefill ms",
+    "promptTokens": [
+      8192,
+      32768
+    ],
+    "weights": [
+      0.5,
+      0.5
+    ]
+  },
+  "observations": {
+    "aggregatedCount": 12,
+    "count": 12,
+    "geometries": [
+      "chunk=512,stripe=off",
+      "chunk=1024,stripe=off",
+      "chunk=2048,stripe=off",
+      "chunk=4096,stripe=off",
+      "chunk=8192,stripe=off",
+      "chunk=16384,stripe=off"
+    ],
+    "promptTokens": [
+      8192,
+      32768
+    ],
+    "rows": [
+      {
+        "geometry": {
+          "label": "chunk=512,stripe=off",
+          "prefillChunk": 512,
+          "soloChunk": 512,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 2986.7,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=512,stripe=off",
+          "prefillChunk": 512,
+          "soloChunk": 512,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 14647.6,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=1024,stripe=off",
+          "prefillChunk": 1024,
+          "soloChunk": 1024,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 2207.0,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=1024,stripe=off",
+          "prefillChunk": 1024,
+          "soloChunk": 1024,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 11442.3,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=2048,stripe=off",
+          "prefillChunk": 2048,
+          "soloChunk": 2048,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 2061.0,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=2048,stripe=off",
+          "prefillChunk": 2048,
+          "soloChunk": 2048,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 10089.3,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=4096,stripe=off",
+          "prefillChunk": 4096,
+          "soloChunk": 4096,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 1734.9,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=4096,stripe=off",
+          "prefillChunk": 4096,
+          "soloChunk": 4096,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 9962.8,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=8192,stripe=off",
+          "prefillChunk": 8192,
+          "soloChunk": 8192,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": 25619479921,
+        "prefillMs": 1714.8,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=8192,stripe=off",
+          "prefillChunk": 8192,
+          "soloChunk": 8192,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": 31235149660,
+        "prefillMs": 9640.7,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=16384,stripe=off",
+          "prefillChunk": 16384,
+          "soloChunk": 16384,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": null,
+        "prefillMs": 1682.0,
+        "promptTokens": 8192,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      },
+      {
+        "geometry": {
+          "label": "chunk=16384,stripe=off",
+          "prefillChunk": 16384,
+          "soloChunk": 16384,
+          "soloStripe": null
+        },
+        "kind": "historical_ledger",
+        "peakMemoryBytes": 39481486868,
+        "prefillMs": 9752.3,
+        "promptTokens": 32768,
+        "source": "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+      }
+    ],
+    "sources": [
+      "benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md#historical-qwen36-a3b"
+    ]
+  },
+  "proposals": [
+    {
+      "expectedImprovementLogMs": 0.057128066367754866,
+      "expectedRelativeImprovementPct": 5.8791397281714675,
+      "geometry": {
+        "label": "chunk=384,stripe=11136",
+        "prefillChunk": 384,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "predictedMeanMs": 4520.813565251833,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.25558239701791763,
+      "supportDistanceLog2": 3.4351679794200196
+    },
+    {
+      "expectedImprovementLogMs": 0.05651700013712439,
+      "expectedRelativeImprovementPct": 5.814460325067516,
+      "geometry": {
+        "label": "chunk=640,stripe=11136",
+        "prefillChunk": 640,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "predictedMeanMs": 4394.619962453964,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.22717945403441825,
+      "supportDistanceLog2": 2.9637642015919496
+    },
+    {
+      "expectedImprovementLogMs": 0.05620481103699811,
+      "expectedRelativeImprovementPct": 5.7814313598280265,
+      "geometry": {
+        "label": "chunk=256,stripe=11136",
+        "prefillChunk": 256,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "predictedMeanMs": 4631.385583043141,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.2748960978430984,
+      "supportDistanceLog2": 3.868846459076608
+    },
+    {
+      "expectedImprovementLogMs": 0.05360292661752867,
+      "expectedRelativeImprovementPct": 5.506558051063215,
+      "geometry": {
+        "label": "chunk=1024,stripe=11136",
+        "prefillChunk": 1024,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "predictedMeanMs": 4296.286121137681,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.1971119974270786,
+      "supportDistanceLog2": 2.466188543524633
+    }
+  ],
+  "schema": "prefill-geometry-search/v1",
+  "searchDomain": {
+    "allow_stripe": true,
+    "chunk_max": 32768,
+    "chunk_min": 128,
+    "granularity": 128,
+    "stripe_max": 32768
+  },
+  "surrogate": {
+    "hyperparameters": {
+      "length_geom": 4.0,
+      "length_prompt": 4.0,
+      "noise_variance": 0.001,
+      "signal_variance": 0.25
+    },
+    "kernel": "ard-rbf",
+    "observations": 12,
+    "target": "log(prefillMs/promptTokens)"
+  },
+  "topCandidates": [
+    {
+      "geometry": {
+        "label": "chunk=11136,stripe=off",
+        "prefillChunk": 11136,
+        "soloChunk": 11136,
+        "soloStripe": null
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435444866350989,
+          "meanMs": 1695.0116049189892,
+          "perTokenMs": 0.2069105963035877,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022572002546292515
+        },
+        {
+          "meanLogMs": 9.182609433477538,
+          "meanMs": 9726.500342758616,
+          "perTokenMs": 0.2968292340929756,
+          "promptTokens": 32768,
+          "sigmaLog": 0.02257200254629313
+        }
+      ],
+      "predictedMeanMs": 4060.3609391560703,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.015960816065443674,
+      "speedupVsParent": 1.6042619709425767,
+      "supportDistanceLog2": 0.626416699194223
+    },
+    {
+      "geometry": {
+        "label": "chunk=11008,stripe=11136",
+        "prefillChunk": 11008,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435564207111552,
+          "meanMs": 1695.213900963926,
+          "perTokenMs": 0.20693529064501054,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022603893961722972
+        },
+        {
+          "meanLogMs": 9.182630886901343,
+          "meanMs": 9726.709011730938,
+          "perTokenMs": 0.29683560216464033,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022603893961723586
+        }
+      ],
+      "predictedMeanMs": 4060.646786820716,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.015983366701556184,
+      "speedupVsParent": 1.604149039539786,
+      "supportDistanceLog2": 0.6147361886337362
+    },
+    {
+      "geometry": {
+        "label": "chunk=11008,stripe=off",
+        "prefillChunk": 11008,
+        "soloChunk": 11008,
+        "soloStripe": null
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.43568262587949,
+          "meanMs": 1695.4146579919352,
+          "perTokenMs": 0.20695979711815632,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022540831774917242
+        },
+        {
+          "meanLogMs": 9.182651889300248,
+          "meanMs": 9726.913298098874,
+          "perTokenMs": 0.29684183648983387,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022540831774917242
+        }
+      ],
+      "predictedMeanMs": 4060.929866744012,
+      "predictedPeakMemoryBytes": 34179415036.462837,
+      "predictedSigmaLog": 0.01593877500162918,
+      "speedupVsParent": 1.604037217271988,
+      "supportDistanceLog2": 0.6028293972613474
+    },
+    {
+      "geometry": {
+        "label": "chunk=10880,stripe=11136",
+        "prefillChunk": 10880,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435689669587008,
+          "meanMs": 1695.4266000389655,
+          "perTokenMs": 0.20696125488756925,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022734523008869516
+        },
+        {
+          "meanLogMs": 9.182651415252334,
+          "meanMs": 9726.90868707701,
+          "perTokenMs": 0.2968416957726138,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022734523008869516
+        }
+      ],
+      "predictedMeanMs": 4060.943206229371,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.016075735386613228,
+      "speedupVsParent": 1.604031948291387,
+      "supportDistanceLog2": 0.6031582537828669
+    },
+    {
+      "geometry": {
+        "label": "chunk=10880,stripe=11008",
+        "prefillChunk": 10880,
+        "soloChunk": 11008,
+        "soloStripe": 11008
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435807155238812,
+          "meanMs": 1695.625800039498,
+          "perTokenMs": 0.20698557129388415,
+          "promptTokens": 8192,
+          "sigmaLog": 0.02257591100820419
+        },
+        {
+          "meanLogMs": 9.182671967507991,
+          "meanMs": 9727.108599045416,
+          "perTokenMs": 0.2968477966017277,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022575911008203574
+        }
+      ],
+      "predictedMeanMs": 4061.2234979532277,
+      "predictedPeakMemoryBytes": 34179415036.462837,
+      "predictedSigmaLog": 0.015963579765364992,
+      "speedupVsParent": 1.6039212435049761,
+      "supportDistanceLog2": 0.5910182566494407
+    },
+    {
+      "geometry": {
+        "label": "chunk=10752,stripe=11136",
+        "prefillChunk": 10752,
+        "soloChunk": 11136,
+        "soloStripe": 11136
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435821449969522,
+          "meanMs": 1695.6500387269373,
+          "perTokenMs": 0.20698853011803456,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022965615895068427
+        },
+        {
+          "meanLogMs": 9.182670988299337,
+          "meanMs": 9727.099074181164,
+          "perTokenMs": 0.296847505925939,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022965615895067824
+        }
+      ],
+      "predictedMeanMs": 4061.25053669877,
+      "predictedPeakMemoryBytes": 34303457609.67061,
+      "predictedSigmaLog": 0.016239142733528236,
+      "speedupVsParent": 1.6039105650161753,
+      "supportDistanceLog2": 0.5917025441304617
+    },
+    {
+      "geometry": {
+        "label": "chunk=10880,stripe=off",
+        "prefillChunk": 10880,
+        "soloChunk": 10880,
+        "soloStripe": null
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.435930740267783,
+          "meanMs": 1695.8353669525202,
+          "perTokenMs": 0.20701115319244645,
+          "promptTokens": 8192,
+          "sigmaLog": 0.02251358579046178
+        },
+        {
+          "meanLogMs": 9.182691596708638,
+          "meanMs": 9727.299536285791,
+          "perTokenMs": 0.29685362354387795,
+          "promptTokens": 32768,
+          "sigmaLog": 0.02251358579046116
+        }
+      ],
+      "predictedMeanMs": 4061.5143208628856,
+      "predictedPeakMemoryBytes": 34055372463.255066,
+      "predictedSigmaLog": 0.015919509181260404,
+      "speedupVsParent": 1.6038063954443642,
+      "supportDistanceLog2": 0.5789662141985567
+    },
+    {
+      "geometry": {
+        "label": "chunk=10752,stripe=11008",
+        "prefillChunk": 10752,
+        "soloChunk": 11008,
+        "soloStripe": 11008
+      },
+      "memoryEligible": true,
+      "perPrompt": [
+        {
+          "meanLogMs": 7.43593799127737,
+          "meanMs": 1695.8476635156057,
+          "perTokenMs": 0.20701265423774498,
+          "promptTokens": 8192,
+          "sigmaLog": 0.022712104876959963
+        },
+        {
+          "meanLogMs": 9.18269109155794,
+          "meanMs": 9727.294622534879,
+          "perTokenMs": 0.2968534735881007,
+          "promptTokens": 32768,
+          "sigmaLog": 0.022712104876959963
+        }
+      ],
+      "predictedMeanMs": 4061.5280200872335,
+      "predictedPeakMemoryBytes": 34179415036.462837,
+      "predictedSigmaLog": 0.01605988337351845,
+      "speedupVsParent": 1.6038009859276716,
+      "supportDistanceLog2": 0.5793225365174463
+    }
+  ]
+}
