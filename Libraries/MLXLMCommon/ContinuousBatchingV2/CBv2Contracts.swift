@@ -206,7 +206,9 @@ extension CBv2Request {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "on", "yes"].contains(raw ?? "")
     }
-    public static let requireTenantSaltDefaultEnabled = requireTenantSaltEnabled()
+    public static var requireTenantSaltDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.requireTenantSalt)
+    }
 
     /// Opt-in pre-image text prefix sharing across media identities in the
     /// resident hybrid bank.
@@ -218,7 +220,9 @@ extension CBv2Request {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "on", "yes"].contains(raw ?? "")
     }
-    public static let sharedMediaPrefixDefaultEnabled = sharedMediaPrefixEnabled()
+    public static var sharedMediaPrefixDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.sharedMediaPrefix)
+    }
 
     /// Shared prefix cache participation for this request. False for ZDR
     /// (`memoryOnly`) and cache-disabled requests, and optionally when a

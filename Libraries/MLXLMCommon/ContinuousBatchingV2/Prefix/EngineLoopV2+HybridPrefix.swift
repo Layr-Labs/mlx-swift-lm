@@ -45,17 +45,12 @@ extension EngineLoopV2 {
                 completeCheckpointCapture?.store.recordRecurrentCaptureDisarmed(
                     packedAt: range.lowerBound)
             }
-            let boundaryAligned: Bool =
-                if let grid = recurrentCheckpointChunkGrid {
-                    range.upperBound.isMultiple(of: grid)
-                } else {
-                    CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(
-                        range.upperBound, chunkSize: cap)
-                }
-            let promptEndSubBlock =
-                !capture && geometry.isArmed && !boundaryAligned
-                && CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled
-                && range.upperBound == rec.request.promptTokens.count
+            let promptEndSubBlock = CBv2RecurrentCheckpointGeometry.shouldCapturePromptEndSubBlock(
+                geometry: geometry, range: range, cap: cap,
+                promptLength: rec.request.promptTokens.count,
+                chunkGrid: recurrentCheckpointChunkGrid,
+                enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled,
+                boundaryCaptured: capture)
             guard capture || promptEndSubBlock,
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }

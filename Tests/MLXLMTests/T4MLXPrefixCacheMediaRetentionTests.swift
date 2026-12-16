@@ -87,7 +87,8 @@ final class T4MLXPrefixCacheMediaIdentityTests: XCTestCase {
             id: .init(11), promptTokens: tokens, maxTokens: 1, cacheSalt: "tenant",
             hybridPrefixIdentity: mediaB)
         stage(cache, id: requestA.id.raw, media: mediaA, targetOnly: true)
-        await publish(cache, id: requestA.id.raw, tokens: tokens, salt: requestA.checkpointCacheSalt)
+        await publish(
+            cache, id: requestA.id.raw, tokens: tokens, salt: requestA.checkpointCacheSalt)
 
         let repeatRequest = CBv2Request(
             id: .init(12), promptTokens: tokens, maxTokens: 1, cacheSalt: "tenant",

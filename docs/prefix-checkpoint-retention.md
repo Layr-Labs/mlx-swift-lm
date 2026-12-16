@@ -245,15 +245,24 @@ hash alignment on incrementally growing agentic prompts, sub-block continuity
 multiples reserve the final token for logits), token-value parity and scope /
 prompt-contract identity separation, repeated media-identity binding and
 digest distinctness, recency/pin eviction retention, and ZDR `memory_only`
-semantics: a request with `prefixCacheEnabled == false` never reads, pins,
-publishes or consumes a staged shared prefix entry on the snapshot, resident
-paged, hybrid RAM or complete-checkpoint tiers.
+semantics: a request with `prefixCacheEnabled == false` or `memoryOnly == true`
+never reads, pins, publishes or consumes a staged shared prefix entry on the
+snapshot, hybrid RAM, complete-checkpoint and DiffusionGemma resident paths,
+and `memoryOnly` disables the DiffusionGemma deferred restore budget and its
+paged resident probe. The full resident paged publication loop under
+`memoryOnly` is gated in the same `allowsSharedPrefixCache` checks but is not
+separately exercised end to end by the host tests.
 
 ## Opt-in media-aware block keys, pre-image sharing and sub-block prompt end
 
-All four switches below default OFF. With a switch off none of its new code
-runs and the parent path is byte-for-byte unchanged; rollback is unsetting the
-variable (or reverting the isolated hunks named here). No numeric kernel or
+The four switches below default OFF and are read once per process from the
+environment. Tests can inject enablement through `CBv2PrefixFeatureFlags`
+(`setTestingOverride` / `resetTestingOverrides`) without depending on
+process-wide environment state. When a switch is off its opt-in branches are
+not entered and the parent path for that feature is preserved; rollback is
+unsetting the variable (or reverting the isolated hunks named here). The
+default-on media-compatible endpoint selection described in the previous
+section always runs and is not one of these switches. No numeric kernel or
 manifest format changes; token parity is preserved.
 
 - `DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS=1` (BlockHasher.swift, PagedPrefixBlockIndex,
@@ -266,9 +275,13 @@ manifest format changes; token parity is preserved.
   `darkbloom.prefix-block-chain.v2.media`, adding one length-prefixed 36-byte
   extra key (`identityDigest` 32 bytes, then `u32be(firstMediaToken)`) after
   `u32be(blockIndex)` and before the block tokens. Every later block inherits
-  the binding through `parent32`. Media requests qualify only when they bind a
-  `CBv2HybridPrefixIdentity` digest and use causal spans without out-of-band
-  position/deepstack inputs; unbound or bidirectional media stays cold.
+  the binding through `parent32`. This v2 byte layout is an SDK proposal for a
+  future cross-repo media-key contract, not an agreed or golden-vector-locked
+  format yet; coordinator/platform and provider media-key paths must adopt and
+  verify identical vectors before the flag is enabled jointly with them. Media
+  requests qualify only when they bind a `CBv2HybridPrefixIdentity` digest and
+  use causal spans without out-of-band position/deepstack inputs; unbound or
+  bidirectional media stays cold.
 - `DARKBLOOM_PREFIX_SHARED_MEDIA_PREFIX=1` (HybridPrefixCache.lookup/publish,
   EngineV2+HybridPrefix, EngineLoopV2+HybridPrefix). The resident recurrent
   bank indexes checkpoints at or before a bound media request's first media
@@ -280,14 +293,19 @@ manifest format changes; token parity is preserved.
   HybridPrefixCache.capture). The resident bank also captures a recurrent
   checkpoint at an unaligned prompt end, so the next growing agentic turn
   reuses the full previous prompt instead of the last 256-token boundary.
-  Durable complete checkpoints still require aligned boundaries.
+  Models with `alignsRecurrentCheckpointsToPrefillChunks` / a recurrent
+  `chunkGrid` are refused: their prefill output depends on the partition and
+  the short final partial range is not a restore boundary. Durable complete
+  checkpoints still require aligned boundaries.
 - `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` and `CBv2Request.memoryOnly`.
   `memoryOnly` (default false, additive initializer parameter) forbids every
   shared prefix cache read/write even when `prefixCacheEnabled` is true.
   `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` additionally refuses shared caching
-  for nil/empty tenant salts. Default off keeps legacy nil-salt local callers
-  byte-identical. Provider bridges must map `memory_only` to `memoryOnly` (or
-  `prefixCacheEnabled=false`) and a non-empty tenant `cacheSalt`.
+  for nil/empty tenant salts, including in the engine snapshot path and the
+  DiffusionGemma resident cache/restore budget. Default off keeps legacy
+  nil-salt local callers byte-identical. Provider bridges must map
+  `memory_only` to `memoryOnly` (or `prefixCacheEnabled=false`) and a non-empty
+  tenant `cacheSalt`.
 
 The exact-256-token last-token boundary (provider/coordinator planner drops
 `(tokens-1)/256` blocks and an exact 256-token prompt plans zero boundaries)

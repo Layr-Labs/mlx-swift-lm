@@ -1737,7 +1737,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         try contract.validateCompletePrefix(store: store, codec: capture.codec)
         if let request {
             guard request.multimodal == nil, request.positionState == nil,
-                request.maxTokens > 0, request.promptTokens.count > 1, request.allowsSharedPrefixCache,
+                request.maxTokens > 0, request.promptTokens.count > 1,
+                request.allowsSharedPrefixCache,
                 request.prefixCacheReceiptID != nil
             else {
                 throw CBv2NativeShutdownError.unsupportedConsumer
@@ -5794,7 +5795,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 let text = isStopToken ? "" : (detokenizer?.push([token]) ?? "")
                 if let tracking = nativeShutdownState {
-                    guard tracking.beginCommit() else { return }  // fault retains the actual host owner/loan
+                    // Fault retains the actual host owner/loan.
+                    guard tracking.beginCommit() else { return }
                     nativeCommitHeld = true
                     if let hostLoan { tracking.endLoan(hostLoan) }
                 }
@@ -6411,15 +6413,15 @@ public final class EngineLoopV2: @unchecked Sendable {
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
                         },
-                        sharedMediaPrefix: intent.sharedMediaPrefix
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                        sharedMediaPrefix: intent.sharedMediaPrefix,
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
+                        })
                 }
                 return true
             }

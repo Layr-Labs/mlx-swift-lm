@@ -267,7 +267,9 @@ extension CBv2CompleteCheckpointCapture {
             hintTokens: hintTokens, resumedAt: resumedAt)
         events.record(.staged, position: position)
         if !retiring.isEmpty {
-            queue.async { retiring.forEach { $0.finishEvaluationAndClose() } }
+            queue.async {
+                for item in retiring { item.finishEvaluationAndClose() }
+            }
         }
     }
 
@@ -610,7 +612,7 @@ extension EngineLoopV2 {
                 if let work {
                     work.requiredCompletionFailed()
                 } else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                 }
                 return false
             }
@@ -628,7 +630,7 @@ extension EngineLoopV2 {
                     capture.codec.contiguousLayout != nil || capture.codec.isNativePagedHistorical,
                     candidates.count == 1, let candidate = candidates.first
                 else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                     return nil
                 }
                 if step.discard.contains(id) || scheduler.record(for: id)?.preemptionCount != 0 {
