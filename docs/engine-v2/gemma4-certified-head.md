@@ -73,9 +73,12 @@ runs unchanged:
   the result at 7 when `allowed >= 8`, `columns % 64 == 0`, `vocabulary % 64 == 0`
   and `2048 <= vocabulary <= 8192`. At `M == 8`, an aligned output width of
   2048...8192 rows is eligible for MLX's NAX split-K quantized matmul route, so
-  the cap keeps the exact stage on the full head's vector-kernel path. The
-  offer's hidden shape, dtype, row count, vocabulary and hidden width must match
-  (`Gemma4CertifiedHeadGate.supportsGeometry`), and
+  the cap keeps the exact stage on the full head's vector-kernel path.
+  `qmvVectorLimit` honors `MLX_METAL_GPU_ARCH` like MLX's device selector, and
+  `safeBatchRows` returns 1 when the default device is not the GPU.
+  `supportsGeometry` skips the GPU geometry query while `_MULTI_ROW` is off.
+  The offer's hidden shape, dtype, row count, vocabulary and hidden width must
+  match (`Gemma4CertifiedHeadGate.supportsGeometry`), and
   `Gemma4BatchDecodeProjection.active` must be false
   (`Gemma4TextModel.certifiedLogits`);
 - the step is entirely in the decode phase (`request.decodePhase`): the engine
@@ -212,7 +215,11 @@ rows.
    full head uses MLX's `qmv_wide` (affine, generation >= 15) or row-parallel
    `qmv_fast`, and the exact stage uses the same `M = R` dispatch. The
    `safeBatchRows` chip/geometry check keeps `M` below MLX's qmv batch limit so
-   the full head does not switch to matrix-multiply kernels. Each candidate
+   the full head does not switch to matrix-multiply kernels. Before the exact
+   stage runs, `select` also checks the padded exact width: `M` must stay below
+   `get_qmv_batch_limit(columns, paddedCount)` and `get_qmv_batch_limit(columns,
+   vocabularySize)`, and the padded width must not be a multiple of 64
+   (`paddedCount % 64 != 0`), otherwise the step is uncertified. Each candidate
    logit is mapped through the exact softcap table; candidate bounds are
    gathered alongside for containment.
 7. **Certification decision (host).** Every value, bound, score and noise is

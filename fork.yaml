@@ -652,6 +652,8 @@ def:
             - "changelog.d/gemma4-lattice-decode.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
+            - "changelog.d/gemma4-certified-head-v2.md"
+            - "changelog.d/gemma4-certified-lm-head.md"
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
