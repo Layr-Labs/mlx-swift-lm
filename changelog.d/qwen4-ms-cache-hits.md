@@ -1,20 +1,20 @@
 ### Millisecond warm cache hits for Qwen4-35B-A3B and CBv2 prefix caches
 
-- **Company-invariant demanded checkpoint cuts & O(1) `manifestFits`**:
+- **Company-invariant demanded checkpoint cuts & bounded `manifestFits`**:
   `SchedulerV2` permits demanded prompt-end and fork-target checkpoint cuts on
   company-invariant grids (`disarmsSoloStripe == true`, e.g. `qwen4_moe`) with
   256-aligned minimum gain, eliminating missed checkpoints on `< 4,096`-token
   prompts and bounding off-grid suffix re-prefill. `CompleteCheckpointCapture`
-  short-circuits `manifestFits` with an overflow-checked O(1) / zero-allocation
-  upper bound before invoking full JSON/base64 encoding.
+  checks a conservative bound before full JSON/base64 encoding. Packed and
+  tight unpacked bounds scan the prefix; only loose unpacked bounds avoid it.
 - **L1 RAM ahead of L2 SSD, zero-copy aux staging & retained paged segments**:
   `EngineV2` resolves `hybridPrefixCache` (RAM L1) ahead of
   `completePrefixCache` (SSD L2) whenever L1 matches at least as deeply,
   captures/publishes to both tiers with a retirement barrier, and uses
   leaf-first LRU eviction in `HybridPrefixCache`. `CompleteCheckpointTransfer`
   uses `cbv2ZeroFilledPages` when `hostZeroedSegments` is enabled, and
-  `PagedKVPool`/`PagedKVGroup` preserve cached prefix segments across idle
-  turns within the retained-segment budget.
+  indexed pools can opt into preserving idle cached segments within the
+  retained-segment budget (`DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX=1`).
 - **Bounded Qwen4 MTP tail checkpoints (`qwen4-hc-residual-tail-v2`) & live
   backlog trim**: `Qwen4ExpInlineMTPAssistant` lowers `qwen4MoEPrimeTokens`
   from 4,096 to 512 (keeping `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` override),

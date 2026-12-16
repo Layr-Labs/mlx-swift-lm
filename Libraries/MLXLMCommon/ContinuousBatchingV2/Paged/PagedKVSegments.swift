@@ -279,7 +279,8 @@ final class PagedKVSegment {
             // evaluate or fence, so growth never waits behind queued GPU work
             // or for the MLX eval lock that the pool's evaluator takes.
             if hostZeroed,
-                let array = MLXArray.cbv2ZeroFilledPages(shape, dtype: storageType, auxiliary: false)
+                let array = MLXArray.cbv2ZeroFilledPages(
+                    shape, dtype: storageType, auxiliary: false)
             {
                 CBv2NativePagedOperation.constructing?.retain(array)
                 try fault.check()

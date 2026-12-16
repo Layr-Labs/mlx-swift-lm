@@ -64,6 +64,12 @@ model arithmetic, relax scope checks or change the persisted format.
 | `DARKBLOOM_CBV2_MANIFEST_BOUNDS` | on for complete stores; conservative size bounds with exact encoding on uncertainty | encode every candidate to measure it |
 | `DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX` | off; exact `1` opts indexed segmented pools into keeping idle cached pages committed within the existing shared budget and grant | invalidate idle cached pages; ordinary free backing can still park |
 
+Only the loose unpacked manifest bound is constant in token count. Packed and tight
+unpacked bounds scan all prefix tokens. Leaf-first insertion compares each same-scope
+entry once (worst case entries × prefix length); victim selection scans entries once
+per eviction. Removal walks the radix index to update ancestors. Shrinking a full bank
+can still take quadratic total victim-selection work under the lock.
+
 ## Idle segment sizing
 
 With retention enabled, providers call `PagedKVPoolConfig.retentionAllowance(admittedGrantBytes:segmentBytes:modelType:)`

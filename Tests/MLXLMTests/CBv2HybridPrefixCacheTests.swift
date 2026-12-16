@@ -101,8 +101,7 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
             kv: {
                 XCTFail("unreserved gather")
                 return nil
-            }
-        ) { done.fulfill() }
+            }, completion: { done.fulfill() })
         await fulfillment(of: [done], timeout: 5)
         XCTAssertEqual(cache.stats.retainedBytes, 0)
         XCTAssertEqual(cache.stats.capacityRefusals, 1)
@@ -384,6 +383,27 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         cache.endAdoption(pin: pin.pin)
         XCTAssertEqual(cache.stats.retainedBytes, 0)
         XCTAssertEqual(cache.resizeReservation(to: 0), 0)
+    }
+
+    func testLeafFirstTracksLateAncestorOfPinnedChild() async throws {
+        let cache = cache(bytes: 8192, entries: 3)
+        let tokens = Array(0 ..< 10)
+        stage(cache, id: 1, position: 8)
+        await publish(cache, id: 1, tokens: tokens, salt: nil)
+        let child = try XCTUnwrap(cache.lookup(tokens: tokens, cacheSalt: nil, maximumChunkSize: 4))
+        stage(cache, id: 2, position: 4)
+        await publish(cache, id: 2, tokens: tokens, salt: nil)
+        for id: UInt64 in [3, 4] {
+            stage(cache, id: id, position: 4)
+            await publish(cache, id: id, tokens: tokens, salt: String(id))
+        }
+        XCTAssertNil(cache.candidate(tokens: tokens, cacheSalt: "3", maximumChunkSize: 4))
+        XCTAssertEqual(
+            cache.candidate(tokens: Array(tokens.prefix(6)), cacheSalt: nil, maximumChunkSize: 4)?
+                .matchedTokens, 4)
+        cache.endAdoption(pin: child.pin)
+        cache.close()
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
     }
 
     func testLeafFirstEvictionPreservesSharedRootAheadOfNewerLongerSuffix() async throws {

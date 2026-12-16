@@ -912,7 +912,8 @@ public final class PagedKVPool {
                 grantHeadroom)
         }
         // Forced retirement must not turn cached backing into parked backing.
-        var retainable = allowCachedPrefixRetention
+        var retainable =
+            allowCachedPrefixRetention
             ? max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes) : 0
         var totalKeptCachedBytes = 0
         var dropped = false

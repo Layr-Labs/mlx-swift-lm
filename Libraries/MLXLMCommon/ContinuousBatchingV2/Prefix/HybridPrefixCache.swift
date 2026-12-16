@@ -19,6 +19,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         let kvBytes: Int
         var lastUse: UInt64
         var pins = 0
+        var descendants = 0
 
         init(
             id: UInt64, scope: Scope, tokens: [Int],
@@ -393,6 +394,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                             tokens: Array(tokens.prefix(publication.checkpoints.last!.position)),
                             checkpoints: publication.checkpoints,
                             kv: publication.kv, kvBytes: publication.kvBytes, lastUse: clock)
+                        if leafFirst { recordDescendantsLocked(entry) }
                         entries[entry.id] = entry
                         counters.residentBytes += entry.kvBytes
                         for checkpoint in entry.checkpoints {
@@ -533,25 +535,24 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return true
     }
 
-    /// Leaf-first, LRU-within-tier eviction: evict unpinned entries that have
-    /// no resident longer descendant in the same scope before shared ancestors,
-    /// so long one-off turns peel inward instead of evicting hot shared roots.
+    /// Compare each pair once on insertion, including pinned descendants and
+    /// ancestors published after their children. O(entries × prefix length).
+    private func recordDescendantsLocked(_ entry: Entry) {
+        for other in entries.values where other.scope == entry.scope {
+            let a = entry.tokens.count
+            let b = other.tokens.count
+            guard a != b else { continue }
+            let (short, long) = a < b ? (entry, other) : (other, entry)
+            if long.tokens.starts(with: short.tokens) { short.descendants += 1 }
+        }
+    }
+
+    /// One linear scan per victim, without token comparisons or scratch arrays.
     private func evictionCandidateLocked() -> Entry? {
-        let candidates = entries.values.filter { $0.pins == 0 }
-        guard !candidates.isEmpty else { return nil }
-        guard candidates.count > 1 else { return candidates[0] }
-        guard leafFirst else { return candidates.min { $0.lastUse < $1.lastUse } }
-        let allEntries = Array(entries.values)
         var best: Entry?
         var bestIsLeaf = false
-        for entry in candidates {
-            let length = entry.tokens.count
-            let isLeaf = !allEntries.contains { other in
-                other.id != entry.id && other.scope == entry.scope
-                    && other.tokens.count > length
-                    && (length == 0 || other.tokens[length - 1] == entry.tokens[length - 1])
-                    && other.tokens.starts(with: entry.tokens)
-            }
+        for entry in entries.values where entry.pins == 0 {
+            let isLeaf = entry.descendants == 0
             if best == nil || (isLeaf != bestIsLeaf ? isLeaf : entry.lastUse < best!.lastUse) {
                 best = entry
                 bestIsLeaf = isLeaf
@@ -563,6 +564,19 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     private func removeLocked(_ entry: Entry) {
         guard entries.removeValue(forKey: entry.id) != nil else { return }
         if var index = indexes[entry.scope] {
+            if leafFirst {
+                // Only an entry's final endpoint defines an ancestor, not its shorter checkpoints.
+                for match in index.matches(tokens: entry.tokens[...])
+                where match.position < entry.tokens.count {
+                    for endpoint in match.values {
+                        if let ancestor = entries[endpoint.entry],
+                            ancestor.tokens.count == match.position
+                        {
+                            ancestor.descendants -= 1
+                        }
+                    }
+                }
+            }
             for (offset, checkpoint) in entry.checkpoints.enumerated() {
                 index.remove(
                     tokens: entry.tokens.prefix(checkpoint.position),
