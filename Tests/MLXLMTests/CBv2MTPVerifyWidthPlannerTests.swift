@@ -38,13 +38,13 @@ struct CBv2MTPVerifyWidthPlannerTests {
     }
 
     @Test func switchParserIsDefaultOffAndAcceptsOnlyOnWords() {
-        #expect(!CBv2MTPRoundDriver.verifyWidthPlannerEnabled(environment: nil))
-        #expect(!CBv2MTPRoundDriver.verifyWidthPlannerEnabled(environment: ""))
+        #expect(!CBv2MTPRoundDriver.verifyWidthPlannerSwitch(nil))
+        #expect(!CBv2MTPRoundDriver.verifyWidthPlannerSwitch(""))
         for value in ["0", "false", "no", "off", "OFF", "2", "trueish", "on "] {
-            #expect(!CBv2MTPRoundDriver.verifyWidthPlannerEnabled(environment: value))
+            #expect(!CBv2MTPRoundDriver.verifyWidthPlannerSwitch(value))
         }
         for value in ["1", "true", "TRUE", "yes", "Yes", "on", "ON"] {
-            #expect(CBv2MTPRoundDriver.verifyWidthPlannerEnabled(environment: value))
+            #expect(CBv2MTPRoundDriver.verifyWidthPlannerSwitch(value))
         }
     }
 

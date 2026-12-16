@@ -348,11 +348,11 @@ final class CBv2MTPRoundDriver {
     /// `DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER=1/true/yes/on` turns the
     /// verify-width depth planner on. Off by default; any other value keeps
     /// the parent marginal policy path byte for byte. Read once.
-    static let envVerifyWidthPlanner: Bool = verifyWidthPlannerEnabled(
-        environment: ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER"])
-    static func verifyWidthPlannerEnabled(environment: String?) -> Bool {
-        guard let environment else { return false }
-        return ["1", "true", "yes", "on"].contains(environment.lowercased())
+    static let envVerifyWidthPlanner: Bool = verifyWidthPlannerSwitch(
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER"])
+    static func verifyWidthPlannerSwitch(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return ["1", "true", "yes", "on"].contains(raw.lowercased())
     }
     var verifyWidthPlannerEnabled = CBv2MTPRoundDriver.envVerifyWidthPlanner
     private var verifyWidthController: CBv2MTPVerifyWidthController?
@@ -1639,8 +1639,8 @@ final class CBv2MTPRoundDriver {
         plansSinceChainedSample[bucket] = 0
         if verifyWidthPlannerEnabled, let planner = activeVerifyWidthController() {
             let width =
-                measurement.flatMap { $0.plannedVerifyWidth > 0 ? $0.plannedVerifyWidth : nil }
-                ?? sampledRows.count
+                measurement.plannedVerifyWidth > 0
+                ? measurement.plannedVerifyWidth : sampledRows.count
             planner.observeChainedPlain(verifyWidth: width, wallTimeNanos: elapsed)
         }
     }
