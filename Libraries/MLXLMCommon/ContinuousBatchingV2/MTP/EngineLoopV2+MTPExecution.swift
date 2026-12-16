@@ -548,6 +548,7 @@ extension EngineLoopV2 {
                 if let slice = evaluation.layerSlice, let pending = slice.pending {
                     slice.inputs = inputs
                     rec.prefillSlice = slice
+                    rec.timing.prefillLayerSuspensions &+= 1
                     rec.numComputedTokens = row.start
                     // Submit with this turn's decode. Its readback is the fence;
                     // don't also synchronously eval the suspended prompt.
