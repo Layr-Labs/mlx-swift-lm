@@ -88,6 +88,17 @@ enum Qwen4ExpQSAIndexerNax {
                 const ushort lane = ushort(thread_index_in_simdgroup);
                 const int c_row = int(threadgroup_position_in_grid.x) * 64;
                 const int c_col = int(threadgroup_position_in_grid.y) * 64;
+                const int mask_off = int(mask_q_offset[0]);
+                const int row_end = c_row + 64 < M ? c_row + 64 : M;
+                if (c_col >= (mask_off + row_end) / 4) {
+                    const int col_end = c_col + 64 < N ? c_col + 64 : N;
+                    for (int r = c_row + int(t); r < row_end; r += 128) {
+                        for (int col = c_col; col < col_end; ++col) {
+                            scores[(size_t)r * (size_t)N + (size_t)col] = kSentinel;
+                        }
+                    }
+                    return;
+                }
                 for (int i = int(t); i < 64 * (D / 8); i += 128) {
                     const int r = i / (D / 8);
                     const int c8 = (i % (D / 8)) * 8;
@@ -129,7 +140,6 @@ enum Qwen4ExpQSAIndexerNax {
                         }
                     }
                 }
-                const int mask_off = int(mask_q_offset[0]);
                 for (short mm = 0; mm < 2; ++mm) {
                     for (short r = 0; r < 2; ++r) {
                         const int row = c_row + tm + mm * 16 + fc.y + r * 8;
