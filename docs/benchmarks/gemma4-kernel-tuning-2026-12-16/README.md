@@ -71,7 +71,8 @@ All line numbers were checked in the O1-KER worktree on 2026-12-16; Wave-1
   `Readiness` self-check that the kernels wrote the unfused ops' bytes. O1-KER
   hardening added the default-stream guard, `Readiness.hasResult` and the
   load-time `warmUp(width:dtype:)` hook, now called from `Gemma4TextModel.prepare()`
-  only when `DARKBLOOM_GEMMA4_FUSED_NORMS=1`, plus default-stream guards on the
+  only when fused norms are enabled (`DARKBLOOM_GEMMA4_FUSED_NORMS=1` or the
+  test/bench `enabledOverride` scope), plus default-stream guards on the
   attention prologue rotation cache and fused routing; no numeric behavior change.
 - Diagnostic sub-switches accepted when fused norms are enabled:
   `DARKBLOOM_GEMMA4_FUSED_EXPERT_SUM=0`,
@@ -185,10 +186,11 @@ approval.
 Driver: `scripts/benchmark-gemma4-kernel-tuning.sh`. It never loads, downloads
 or uploads weights, never stops services, runs strictly serial legs wrapped in
 `taskpolicy -b nice -n 19`, and requires an external fresh-process eval hook
-(`--eval-cmd`) using the same JSON contract as the sibling group-32 script
-(`route_events` plus `workloads` with `ttft_ms`, `prompt_tokens`,
-`cached_tokens`, `completion_tokens`, `decode_tok_s`, `output_sha256`). Missing
-or failed hook output aborts; the driver never invents numbers.
+(`--eval-cmd`) using the sibling group-32 JSON contract extended with
+`feature_events` (`route_events`, `workloads` with `ttft_ms`, `prompt_tokens`,
+`cached_tokens`, `completion_tokens`, `decode_tok_s`, `output_sha256`, and
+observed runtime feature-engagement counts). Missing or failed hook output
+aborts; the driver never invents numbers.
 
 Host preconditions: Apple M5 (M5 Ultra preferred, M5 Max supported; non-M5
 refused for real runs and for `--dry-run` unless `--force-non-m5` is passed
@@ -242,11 +244,16 @@ Acceptance criteria (checked by the driver; exit 0 only if all pass):
    stock/candidate TTFT ratio ≥ 0.99 per context
    (`--max-prefill-regression-pct 1.0`). Optional gain checks apply only when
    `--min-decode-gain-pct` / `--min-prefill-gain-pct` > 0.
-4. **Group32 route/rollback**: stock `route_events == 0`, candidate
+4. **A/B feature evidence**: every A/B family must report observed
+   `feature_events` for its tested gate: reference legs (A1/A4) `== 0` and
+   candidate legs (B2/B3) `> 0` for `mtp_command_buffers` (mtp-cb),
+   `fused_norms` (fused-norms) or `compiled_feedforward` (compiled-ff); a hook
+   that does not show the candidate feature engaged fails qualification.
+5. **Group32 route/rollback**: stock `route_events == 0`, candidate
    `route_events > 0`, rollback outputs match stock and rollback
    `route_events == 0` (do not use `--skip-route-event-check` for
    qualification).
-5. **Label and decision**: summary records `evidence_class` (`lab` for
+6. **Label and decision**: summary records `evidence_class` (`lab` for
    synthetic/engine harness, `production` for HTTP serving path) and
    `self_test`/`measurement_status`; never pool lab and production or across
    chips/weights. `cb-ops` ranking is advisory; the default remains 100 until

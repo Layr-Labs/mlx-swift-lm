@@ -443,9 +443,9 @@ DECODE = "decode_8192_256"
 WORKLOADS_FULL = PREFILL + [DECODE]
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 AB_META = {
-    "mtp-cb": ("DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS", 1),
-    "fused-norms": ("DARKBLOOM_GEMMA4_FUSED_NORMS", 0),
-    "compiled-ff": ("DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD", 0),
+    "mtp-cb": ("DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS", 1, "mtp_command_buffers"),
+    "fused-norms": ("DARKBLOOM_GEMMA4_FUSED_NORMS", 0, "fused_norms"),
+    "compiled-ff": ("DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD", 1, "compiled_feedforward"),
 }
 
 
@@ -474,6 +474,16 @@ def validate_result(result, workloads, label, errors):
     ok = True
     if not is_int(result.get("route_events")) or result.get("route_events", -1) < 0:
         errors.append(f"{label}: route_events must be a non-negative integer")
+        ok = False
+    feature_events = result.get("feature_events")
+    if feature_events is not None and (
+        not isinstance(feature_events, dict)
+        or not all(
+            isinstance(key, str) and is_int(count) and count >= 0
+            for key, count in feature_events.items()
+        )
+    ):
+        errors.append(f"{label}: feature_events must map feature names to non-negative integers")
         ok = False
     items = result.get("workloads")
     if not isinstance(items, dict):
@@ -732,7 +742,7 @@ for family in family_names:
     }
 
     if family in AB_META:
-        envkey, default_state = AB_META[family]
+        envkey, default_state, feature_key = AB_META[family]
         workload_names = [DECODE]
         leg_arms = [("A1", "reference"), ("B2", "candidate"), ("B3", "candidate"), ("A4", "reference")]
         leg_data = {}
@@ -774,6 +784,29 @@ for family in family_names:
         )
         family_summary["prefill"] = prefill_pair_metrics(
             leg_items, workload_names, ["A1", "A4"], ["B2", "B3"], checks
+        )
+        feature_events = {
+            leg: leg_data[leg].get("feature_events", {}) for leg, _ in leg_arms
+        }
+        def feature_count(leg):
+            events = feature_events[leg]
+            return events.get(feature_key) if isinstance(events, dict) else None
+        reference_counts = [feature_count(leg) for leg in ("A1", "A4")]
+        candidate_counts = [feature_count(leg) for leg in ("B2", "B3")]
+        evidence_ok = all(
+            is_int(count) and count == 0 for count in reference_counts
+        ) and all(is_int(count) and count > 0 for count in candidate_counts)
+        evidence_detail = (
+            f"feature={feature_key} reference={reference_counts} candidate={candidate_counts}"
+        )
+        add_check(
+            checks,
+            "feature_evidence",
+            evidence_ok,
+            evidence_detail
+            if evidence_ok
+            else evidence_detail
+            + f"; expected reference {feature_key} == 0 and candidate {feature_key} > 0",
         )
         qualified = all_checks_pass(checks)
         family_summary["qualified"] = qualified
@@ -1201,6 +1234,7 @@ External eval-hook contract (same as scripts/benchmark-gemma4-row-mapped-nax-gro
   The hook must write one JSON object to \$BENCH_JSON_OUT:
     {
       "route_events": <non-negative integer>,
+      "feature_events": {"mtp_command_buffers": <int >= 0>, "fused_norms": <int >= 0>, "compiled_feedforward": <int >= 0>},
       "workloads": {
         "decode_8192_256": {"ttft_ms": <number>, "prompt_tokens": <int >= 8192>, "cached_tokens": <int > 0>, "completion_tokens": <int > 1>, "decode_tok_s": <number>, "output_sha256": "<64 lowercase hex>"},
         "prefill_4096":  {"ttft_ms": <number>, "prompt_tokens": <int >= 4096>, "cached_tokens": 0, "output_sha256": "<64 lowercase hex>"}
@@ -1210,10 +1244,13 @@ External eval-hook contract (same as scripts/benchmark-gemma4-row-mapped-nax-gro
   Required keys are exactly the names in \$BENCH_WORKLOADS; extra keys are ignored.
   output_sha256 must hash the complete emitted token/output sequence with the same method
   in every arm and leg. route_events counts route evidence observed in that leg (for group32
-  stock must be 0, candidate > 0, rollback 0). For mtp-cb the hook must run with MTP enabled
-  (BENCH_MTP_ENABLED=1). For fused-norms and compiled-ff the hook should run decode rows
-  including the provider-like M5 Ultra posture; FusedNorms only engages on GPU family 17
-  (M5), width 1...4096, default GPU stream, and after the Readiness self-check.
+  stock must be 0, candidate > 0, rollback 0). feature_events must be observed runtime
+  feature-engagement counts (not echoed env): for the family under test the reference legs
+  must report 0 and the candidate legs > 0 for its key (mtp-cb: mtp_command_buffers;
+  fused-norms: fused_norms; compiled-ff: compiled_feedforward). For mtp-cb the hook must run
+  with MTP enabled (BENCH_MTP_ENABLED=1). For fused-norms and compiled-ff the hook should run
+  decode rows including the provider-like M5 Ultra posture; FusedNorms only engages on GPU
+  family 17 (M5), width 1...4096, default GPU stream, and after the Readiness self-check.
   The hook must report real measured values; this driver never fills in numbers.
 
 Acceptance rules (current):
@@ -1225,6 +1262,8 @@ Acceptance rules (current):
     prefill median paired reference/candidate TTFT ratio >= 1 - ${MAX_PREFILL_REGRESSION_PCT}% per context.
   - group32: stock route_events == 0, candidate route_events > 0, rollback outputs match
     stock and rollback route_events == 0.
+  - A/B families: reference feature_events key == 0 and candidate feature_events key > 0;
+    missing or zero candidate feature evidence fails qualification.
   - cb-ops: baseline(100) spread <= ${MAX_DRIFT_PCT}%; each candidate paired against 100.
     Selection is advisory only; default stays 100 unless the lead decides on M5 evidence.
   - Optional gain checks only when --min-decode-gain-pct / --min-prefill-gain-pct > 0.
@@ -1396,8 +1435,19 @@ if family == "group32" and arm == "candidate":
 if mode == "route_missing" and family == "group32" and is_candidate:
     route_events = 0
 
+feature_events = {}
+if family == "mtp-cb":
+    feature_events["mtp_command_buffers"] = 4 if is_candidate else 0
+elif family == "fused-norms":
+    feature_events["fused_norms"] = 5 if is_candidate else 0
+elif family == "compiled-ff":
+    feature_events["compiled_feedforward"] = 6 if is_candidate else 0
+if mode == "feature_missing" and family == "compiled-ff" and is_candidate:
+    feature_events["compiled_feedforward"] = 0
+
 result = {
     "route_events": route_events,
+    "feature_events": feature_events,
     "workloads": workloads,
     "observed_env": {
         "family": family,
@@ -1498,6 +1548,12 @@ if summary["families"]["group32"]["rollback"]["route_events"] != 0:
     raise SystemExit("self-test rollback route_events not 0")
 if summary["families"]["cb-ops"]["best_admissible_value"] not in (0, 50, 200, 400, 1000):
     raise SystemExit("self-test cb-ops best admissible value missing")
+if "default_state=1" not in summary["families"]["compiled-ff"]["gate_env"]["note"]:
+    raise SystemExit("self-test compiled-ff default_state note is not 1")
+for family in ("mtp-cb", "fused-norms", "compiled-ff"):
+    check = summary["families"][family]["checks"].get("feature_evidence")
+    if not check or not check.get("passed"):
+        raise SystemExit(f"self-test {family} feature_evidence check missing or failed")
 PY
 
     local negative_mode negative_family expected_token
@@ -1506,7 +1562,8 @@ PY
         "decode_regression:fused-norms:decode_regression" \
         "route_missing:group32:route_events" \
         "rollback_mismatch:group32:rollback_exact_outputs" \
-        "missing_workload:compiled-ff:schema"; do
+        "missing_workload:compiled-ff:schema" \
+        "feature_missing:compiled-ff:feature_evidence"; do
         IFS=':' read -r negative_mode negative_family expected_token <<<"$spec"
         status=0
         EVAL_CMD="MOCK_MODE='$negative_mode' python3 '$tmp/mock_hook.py'"
