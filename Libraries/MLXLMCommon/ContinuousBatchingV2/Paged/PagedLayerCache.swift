@@ -948,6 +948,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         keys: MLXArray, values: MLXArray, tokenIndices: MLXArray
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(qwen4CanGatherSelectedKV(keys: keys, values: values))
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
         // Decode or a verify window, written past the prompt mirror: drop its
         // row's mirror. Another row's charged mirror kept across decode calls
         // stays (`dropPrefillMirrorsForDecodeCall`).
@@ -967,6 +968,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values))
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
+        // Decode or a verify window, written past the prompt mirror: drop its
+        // row's mirror. Another row's charged mirror kept across decode calls
+        // stays (`dropPrefillMirrorsForDecodeCall`).
+        dropPrefillMirrorsForDecodeCall()
         let row = pagedRows[0]
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: keys.dim(2))
@@ -993,6 +999,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         into batch: PagedSelectedBlockBatch
     ) -> Int {
         precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values, into: batch))
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
+        // Decode or a verify window, written past the prompt mirror: drop its
+        // row's mirror. Another row's charged mirror kept across decode calls
+        // stays (`dropPrefillMirrorsForDecodeCall`).
+        dropPrefillMirrorsForDecodeCall()
         let row = pagedRows[0]
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: keys.dim(2))

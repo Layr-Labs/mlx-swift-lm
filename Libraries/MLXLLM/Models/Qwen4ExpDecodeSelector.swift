@@ -30,6 +30,29 @@ import MLXLMCommon
 enum Qwen4ExpDecodeSelector {
     static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR"
     static let versionKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_V2"
+    /// Exact-`1` opt-in (default off): forward the resolved selector flags into
+    /// verify and crossover/canonical-column selection. Off keeps the parent
+    /// call sites' `false, false` exactly.
+    static let forwardingKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD"
+
+    static func forwardingEnabled(environment: [String: String]) -> Bool {
+        environment[forwardingKey] == "1"
+    }
+
+    static let forwardingEnabledInProcess = forwardingEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var forwardingOverride: Bool?
+    static var isForwardingEnabled: Bool { forwardingOverride ?? forwardingEnabledInProcess }
+
+    /// The flags the verify / crossover / canonical-column call sites forward:
+    /// the parent arm (`forwarding` off) always takes `(false, false)`.
+    static func forwardedFlags(
+        decodeSelector: Bool, selectorV2: Bool, forwarding: Bool? = nil
+    ) -> (decodeSelector: Bool, selectorV2: Bool) {
+        guard forwarding ?? isForwardingEnabled else { return (false, false) }
+        return (decodeSelector, selectorV2)
+    }
 
     static func usesV2(
         modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,

@@ -718,7 +718,8 @@ enum Qwen4ExpGatheredQSA {
         indexerHeadDim: Int,
         compressRatio: Int,
         tokenBudget: Int,
-        decodeSelector: Bool = false
+        decodeSelector: Bool = false,
+        selectorV2: Bool = false
     ) -> MLXArray {
         precondition(
             queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(1) == queryHeads
@@ -747,7 +748,7 @@ enum Qwen4ExpGatheredQSA {
         let selectedBlocks = decodeSelectedBlocks(
             indexQueries: indexQueries, pooledIndexKeys: pooledIndexKeys, keyTokens: keyTokens,
             indexerHeadDim: indexerHeadDim, maxBlocks: maxBlocks, blockBudget: blockBudget,
-            decodeSelector: decodeSelector, selectorV2: decodeSelector)
+            decodeSelector: decodeSelector, selectorV2: selectorV2)
         // Fusion #3244 native sparse-GQA for L=1: same selector, full KV, no
         // host gather+SDPA. Geometry miss falls through to the gathered path
         // (tiny decode tests, kill-switch). Prefill already uses this kernel.
@@ -1030,7 +1031,9 @@ enum Qwen4ExpGatheredQSA {
         indexerHeadDim: Int,
         compressRatio: Int,
         tokenBudget: Int,
-        minKeyTokens: Int
+        minKeyTokens: Int,
+        decodeSelector: Bool = false,
+        selectorV2: Bool = false
     ) -> MLXArray {
         let queryTokens = queries.dim(2)
         let keyTokens = keys.dim(2)
@@ -1075,7 +1078,7 @@ enum Qwen4ExpGatheredQSA {
         var selectedBlockRows = verifySelectedBlocks(
             indexQueries: indexQueries, pooledIndexKeys: pooledIndexKeys, keyTokens: keyTokens,
             indexerHeadDim: indexerHeadDim, maxBlocks: maxBlocks, blockBudget: blockBudget,
-            ratio: ratio)
+            ratio: ratio, decodeSelector: decodeSelector, selectorV2: selectorV2)
         // MTP verify is S=2..15. Union+masked SDPA is lossless but walks a
         // rectangular gather; native sparse-GQA is the same kernel prefill
         // already uses for qL>1. Tiny-geometry tests fall through.
