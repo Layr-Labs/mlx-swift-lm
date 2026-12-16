@@ -151,9 +151,12 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     /// `DARKBLOOM_GEMMA4_PARALLEL_ARGMAX`: take the draft chain's greedy
     /// argmax through `CBv2ParallelArgMax.pick` (MLX's comparator, many
     /// threadgroups per row) when enabled; the same tokens, or MLX's argMax.
-    static func greedyNext(_ logits: MLXArray) -> MLXArray {
-        if Gemma4ParallelArgMax.enabled, let picked = CBv2ParallelArgMax.pick(logits) {
-            return picked.tokens
+    static func greedyNext(
+        _ logits: MLXArray,
+        parallelPick: (MLXArray) -> MLXArray? = { CBv2ParallelArgMax.pick($0)?.tokens }
+    ) -> MLXArray {
+        if Gemma4ParallelArgMax.enabled, let tokens = parallelPick(logits) {
+            return tokens
         }
         return logits.argMax(axis: -1).asType(.int32)
     }

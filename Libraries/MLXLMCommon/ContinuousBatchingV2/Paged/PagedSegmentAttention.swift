@@ -136,7 +136,7 @@ enum PagedSegmentAttention {
         group: PagedKVGroup, rows: [PagedSegmentDispatchPlan.Row],
         sinks: MLXArray?, params: MLXArray, softcap: Bool, source: String,
         dispatchCache: PagedSegmentDispatchCache? = nil,
-        zeroFilledScratch: Bool = false,
+        zeroFilledScratch: Bool = true,
         seqinfoCache: PagedSegmentSeqinfoCache? = nil
     ) -> MLXArray {
         var q = queries.ndim == 4 ? queries.squeezed(axis: 2) : queries
@@ -345,7 +345,8 @@ enum PagedMTPBatchedColumns {
         let result = PagedSegmentAttention.decode(
             queries: batch, newKeys: nil, newValues: nil,
             group: group, rows: descriptors, sinks: sinks, params: params, softcap: softcap,
-            source: source, dispatchCache: dispatchCache)
+            source: source, dispatchCache: dispatchCache,
+            zeroFilledScratch: PagedKVScratchOptIn.usesZeroFilledScratch(reference: false))
         let output = result.reshaped(1, count, heads, width).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
     }

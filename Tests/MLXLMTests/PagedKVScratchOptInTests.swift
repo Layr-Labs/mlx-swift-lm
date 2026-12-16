@@ -13,6 +13,10 @@ struct PagedKVScratchOptInTests {
         CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2)
     }
 
+    private func slidingKind() -> CBv2LayerKind {
+        CBv2LayerKind(attention: .slidingWindow(256), headDim: 64, kvHeads: 1, queryHeads: 2)
+    }
+
     @Test func switchIsOffUnlessGivenAnOnWord() {
         let key = PagedKVScratchOptIn.environmentKey
         #expect(key == "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE")
@@ -45,7 +49,7 @@ struct PagedKVScratchOptInTests {
     }
 
     private struct RunResult {
-        let output: Data
+        let outputs: [Data]
         let keys: [Data]
         let values: [Data]
         let buckets: Int
@@ -53,21 +57,20 @@ struct PagedKVScratchOptInTests {
     }
 
     private func run(
-        reference: Bool, optIn: Bool
+        reference: Bool, optIn: Bool, kinds requestedKinds: [CBv2LayerKind]? = nil,
+        lengths requestedLengths: [Int]? = nil, dtype: DType = .bfloat16
     ) throws -> RunResult {
-        let dtype = DType.bfloat16
-        let kinds = [kind()]
-        let pageBytes = 2 * 16 * 64 * dtype.size
-        let segmentCount = 2 * (1024 / 16)
-        let capacity =
-            try segmentCount * Memory.allocationFootprintUpperBound(byteCount: 2 * pageBytes)
+        let kinds = requestedKinds ?? [kind()]
+        let lengths = requestedLengths ?? [513, 530]
+        let maxKVHeads = kinds.map(\.kvHeads).max() ?? 1
+        let maxHeadDim = kinds.map { max($0.headDim, $0.valueHeadDim) }.max() ?? 64
+        let pageBytes = 2 * 16 * maxKVHeads * maxHeadDim * dtype.size
         let backend = try PagedKVBackend(
             layerKinds: kinds,
             config: .init(
-                capacityBytes: capacity, dtype: dtype, maxPrefillChunk: 128,
+                capacityBytes: 64 << 20, dtype: dtype, maxPrefillChunk: 128,
                 nominalMaxSequenceLength: 1024, maxBufferLength: 16 << 20,
                 segmentSizeBytes: 2 * pageBytes))
-        let lengths = [513, 530]
         var states: [[CBv2SequenceKV?]] = []
         defer {
             for state in states { backend.release(state) }
@@ -76,43 +79,84 @@ struct PagedKVScratchOptInTests {
             let state = try backend.makeSequenceState(
                 layerKinds: kinds, promptLength: 0, maxLength: 1024)
             states.append(state)
-            let row = try #require(state[0] as? PagedSequenceKV)
-            row.write(
-                keys: MLXRandom.normal([1, length, 64], key: MLXRandom.key(UInt64(100 + index)))
-                    .asType(dtype),
-                values: MLXRandom.normal([1, length, 64], key: MLXRandom.key(UInt64(200 + index)))
-                    .asType(dtype))
+            for (layerIndex, item) in state.enumerated() {
+                guard let row = item as? PagedSequenceKV else { continue }
+                let seed = UInt64(100 + index * 10 + layerIndex)
+                let key = MLXRandom.normal(
+                    [kinds[layerIndex].kvHeads, length, maxHeadDim], key: MLXRandom.key(seed)
+                ).asType(dtype)
+                let value = MLXRandom.normal(
+                    [kinds[layerIndex].kvHeads, length, maxHeadDim], key: MLXRandom.key(seed + 5_000)
+                ).asType(dtype)
+                for start in stride(from: 0, to: length, by: 128) {
+                    let count = min(128, length - start)
+                    row.write(
+                        keys: key[0..., start ..< (start + count), 0...],
+                        values: value[0..., start ..< (start + count), 0...])
+                }
+            }
         }
-        let rows = try states.map { state in
-            try #require(state[0] as? PagedSequenceKV)
+        let rowsByLayer: [[PagedSequenceKV]] = try (0 ..< kinds.count).map { layerIndex in
+            try states.map { state in
+                try #require(state[layerIndex] as? PagedSequenceKV)
+            }
         }
-        eval(backend.pool.group(rows[0].groupKey).writeFence)
-        let layer = try #require(backend.makeLayerCaches()[0] as? PagedLayerCache)
-        layer.segmentDecodeReference = reference
-        layer.setRows(rows)
-        let q = MLXRandom.normal([2, 2, 1, 64], key: MLXRandom.key(301)).asType(dtype)
-        let stepKey = MLXRandom.normal([2, 1, 1, 64], key: MLXRandom.key(302)).asType(dtype)
-        let stepValue = MLXRandom.normal([2, 1, 1, 64], key: MLXRandom.key(303)).asType(dtype)
-        let output = PagedKVScratchOptIn.$overrideForTesting.withValue(optIn) {
-            layer.updateAndAttend(
-                queries: q, keys: stepKey, values: stepValue, scale: 0.125, sinks: nil)
+        for row in rowsByLayer.flatMap({ $0 }) {
+            eval(backend.pool.group(row.groupKey).writeFence)
         }
-        let buckets = layer.segmentDispatchCache.prepared?.plan.buckets.count ?? 0
-        let zeroFilledScratch = PagedKVScratchOptIn.$overrideForTesting.withValue(optIn) {
-            layer.segmentDecodeZeroFillsScratch
+        let layers = try backend.makeLayerCaches().map {
+            try #require($0 as? PagedLayerCache)
         }
-        let snapshots = rows.map { $0.snapshot() }
-        eval(
-            output, snapshots[0].keys, snapshots[0].values,
-            snapshots[1].keys, snapshots[1].values)
+        let heads = kinds[0].queryHeads
+        let kvHeads = kinds[0].kvHeads
+        let headDim = kinds[0].headDim
+        let queryCount = lengths.count
+        let q = MLXRandom.normal([queryCount, heads, 1, headDim], key: MLXRandom.key(301))
+            .asType(dtype)
+        let stepKey = MLXRandom.normal([queryCount, kvHeads, 1, headDim], key: MLXRandom.key(302))
+            .asType(dtype)
+        let stepValue = MLXRandom.normal(
+            [queryCount, kvHeads, 1, headDim], key: MLXRandom.key(303)
+        ).asType(dtype)
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity(layers.count)
+        var bucketCounts: [Int] = []
+        var zeroFilledFlags: [Bool] = []
+        for (layerIndex, layer) in layers.enumerated() {
+            layer.segmentDecodeReference = reference
+            layer.setRows(rowsByLayer[layerIndex])
+            let output = PagedKVScratchOptIn.$overrideForTesting.withValue(optIn) {
+                layer.updateAndAttend(
+                    queries: q, keys: stepKey, values: stepValue, scale: 0.125, sinks: nil)
+            }
+            outputs.append(output)
+            bucketCounts.append(layer.segmentDispatchCache.prepared?.plan.buckets.count ?? 0)
+            zeroFilledFlags.append(
+                PagedKVScratchOptIn.$overrideForTesting.withValue(optIn) {
+                    layer.segmentDecodeZeroFillsScratch
+                })
+        }
+        let allRows = rowsByLayer.flatMap { $0 }
+        let snapshots = allRows.map { $0.snapshot() }
+        for output in outputs { eval(output) }
+        for snapshot in snapshots { eval(snapshot.keys, snapshot.values) }
         let result = RunResult(
-            output: output.asData(access: .copy).data,
+            outputs: outputs.map { $0.asData(access: .copy).data },
             keys: snapshots.map { $0.keys.asData(access: .copy).data },
             values: snapshots.map { $0.values.asData(access: .copy).data },
-            buckets: buckets,
-            zeroFilledScratch: zeroFilledScratch)
-        layer.setRows([])
+            buckets: bucketCounts.max() ?? 0,
+            zeroFilledScratch: zeroFilledFlags.allSatisfy { $0 })
+        for layer in layers { layer.setRows([]) }
         return result
+    }
+
+    private func expectEqual(
+        _ other: RunResult, _ parent: RunResult,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        #expect(other.outputs == parent.outputs, sourceLocation: sourceLocation)
+        #expect(other.keys == parent.keys, sourceLocation: sourceLocation)
+        #expect(other.values == parent.values, sourceLocation: sourceLocation)
     }
 
     @Test func optInMatchesZeroFilledReferenceAndRollbackUsesParentPath() throws {
@@ -127,9 +171,32 @@ struct PagedKVScratchOptInTests {
         #expect(reference.zeroFilledScratch)
         #expect(referenceEnabled.zeroFilledScratch)
         for other in [enabled, reference, referenceEnabled] {
-            #expect(other.output == parent.output)
-            #expect(other.keys == parent.keys)
-            #expect(other.values == parent.values)
+            expectEqual(other, parent)
+        }
+    }
+
+    @Test func mixedLayersRowsAndDtypesMatchZeroFilledReference() throws {
+        for dtype in [DType.bfloat16, .float32] {
+            let types = [kind(), slidingKind()]
+            let lengths = [511, 513, 600]
+            let parent = try run(
+                reference: false, optIn: false, kinds: types, lengths: lengths, dtype: dtype)
+            let enabled = try run(
+                reference: false, optIn: true, kinds: types, lengths: lengths, dtype: dtype)
+            let reference = try run(
+                reference: true, optIn: false, kinds: types, lengths: lengths, dtype: dtype)
+            let referenceEnabled = try run(
+                reference: true, optIn: true, kinds: types, lengths: lengths, dtype: dtype)
+            #expect(parent.outputs.count == types.count)
+            #expect(parent.buckets > 1)
+            #expect(enabled.buckets == parent.buckets)
+            #expect(parent.zeroFilledScratch)
+            #expect(!enabled.zeroFilledScratch)
+            #expect(reference.zeroFilledScratch)
+            #expect(referenceEnabled.zeroFilledScratch)
+            for other in [enabled, reference, referenceEnabled] {
+                expectEqual(other, parent)
+            }
         }
     }
 }

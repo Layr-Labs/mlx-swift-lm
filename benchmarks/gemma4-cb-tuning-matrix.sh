@@ -31,12 +31,18 @@
 #   idle_wake_ext   idle wake + LONG_BACKOFF=1 + COALESCE=1
 #   hotpath         DARKBLOOM_CBV2_STEP_HOTPATH=1
 #   paged_scratch   DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE=1
-#   mtp_row_widths  DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS=1 (accepted; BenchCBv2
-#                   perf mode installs no MTP drafter, so this arm is a no-op
-#                   in this harness and is recorded as such)
-#   mtp_columns_as_rows  DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS=1 (same: needs MTP)
-#   all             every T3-CB/O1-CB switch = 1
+#   mtp_row_widths  DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS=1 (accepted; needs an MTP
+#                   drafter: use benchmarks/gemma4-mtp-bench.sh, not this matrix;
+#                   omitted from `all` until M5-qualified)
+#   mtp_columns_as_rows  DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS=1 (needs an MTP
+#                   drafter; also available in benchmarks/gemma4-mtp-bench.sh)
+#   all             every qualified T3-CB/O1-CB switch = 1 (omits MTP_ROW_WIDTHS)
 # Default arms: off,batch_decode,parallel_argmax,idle_wake,hotpath,paged_scratch,all.
+# This matrix runs BenchCBv2 decode workloads (no Gemma MTP drafter installed);
+# MTP arms are refused here and the companion MTP path is
+# benchmarks/gemma4-mtp-bench.sh. The process environment is launched with
+# env -i (PATH/HOME/TMPDIR only) plus the declared per-arm switches; ambient
+# DARKBLOOM_* or MLX_* variables are refused and recorded in pins.
 #
 # Needs a local Gemma 4 checkpoint and python3; not run in CI.
 
@@ -76,7 +82,9 @@ Environment:
   GEMMA4_MODEL              alternative to --model.
   MLX_REPO                  alternative to --repo.
   Full process environment is never copied into outputs; only the switches
-  listed in the manifests are recorded.
+  listed in the manifests are recorded. The benchmark process runs with
+  env -i (PATH/HOME/TMPDIR) plus declared switches; ambient DARKBLOOM_* or
+  MLX_* variables are refused. MTP arms require benchmarks/gemma4-mtp-bench.sh.
 USAGE
 }
 
@@ -140,7 +148,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$LIST_ARMS" -eq 1 ]]; then
-    echo "off batch_decode parallel_argmax idle_wake idle_wake_ext hotpath paged_scratch mtp_row_widths mtp_columns_as_rows all"
+    echo "off batch_decode parallel_argmax idle_wake idle_wake_ext hotpath paged_scratch all"
     exit 0
 fi
 
@@ -171,7 +179,25 @@ IFS=',' read -r -a ARMS <<< "$ARMS_RAW"
 [[ ${#ARMS[@]} -gt 0 ]] || die "--arms must list at least one arm"
 for arm in "${ARMS[@]}"; do
     valid_arm "$arm" || die "unknown arm '$arm' (see --list-arms)"
+    case "$arm" in
+        mtp_row_widths|mtp_columns_as_rows)
+            die "arm '$arm' needs a Gemma 4 MTP drafter; use benchmarks/gemma4-mtp-bench.sh (this matrix runs BenchCBv2 without an MTP drafter)" ;;
+    esac
 done
+AMBIENT_SWITCH_KEYS=()
+while IFS='=' read -r env_key _; do
+    case "$env_key" in
+        DARKBLOOM_*|MLX_*)
+            case "$env_key" in
+                MLX_ENABLE_TF32|MLX_REPO) ;;
+                *) AMBIENT_SWITCH_KEYS+=("$env_key") ;;
+            esac
+            ;;
+    esac
+done < <(env)
+if [[ ${#AMBIENT_SWITCH_KEYS[@]} -gt 0 ]]; then
+    die "ambient switch variables are refused (pass deliberate ones with --extra-env or unset them): ${AMBIENT_SWITCH_KEYS[*]}"
+fi
 IFS=',' read -r -a BATCH_ARRAY <<< "$BATCHES"
 [[ ${#BATCH_ARRAY[@]} -gt 0 ]] || die "--batches must list at least one batch size"
 for batch in "${BATCH_ARRAY[@]}"; do
@@ -368,6 +394,10 @@ HOST_LOAD_START="$(sysctl -n vm.loadavg 2>/dev/null || uptime)"
     echo "swift=$(swift --version 2>&1 | sed -n '1p' || echo unknown)"
     echo "host_loadavg_at_start=$HOST_LOAD_START"
     echo "allow_contended=$ALLOW_CONTENDED allow_non_m5=$ALLOW_NON_M5"
+    echo "env_cleared=1"
+    echo "env_allowlist=PATH,HOME,TMPDIR"
+    echo "ambient_switch_keys=none"
+    echo "env_extra_count=${#EXTRA_ENV[@]}"
     echo "repo=$REPO_ROOT"
     echo "git_head=$GIT_HEAD"
     echo "git_branch=$GIT_BRANCH"
@@ -684,7 +714,6 @@ build_arm_env() {
         mtp_columns_as_rows) ARM_ENV+=("DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS=1") ;;
         all)
             ARM_ENV+=("DARKBLOOM_GEMMA4_CBV2_BATCH_DECODE_SCOPE=1")
-            ARM_ENV+=("DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS=1")
             ARM_ENV+=("DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS=1")
             ARM_ENV+=("DARKBLOOM_GEMMA4_PARALLEL_ARGMAX=1")
             ARM_ENV+=("DARKBLOOM_GEMMA4_IDLE_WAKE=1")
@@ -699,6 +728,13 @@ build_arm_env() {
         for extra in "${EXTRA_ENV[@]}"; do ARM_ENV+=("$extra"); done
     fi
 }
+
+{
+    for arm in "${ARMS[@]}"; do
+        build_arm_env "$arm"
+        printf 'arm_env[%s]=%s\n' "$arm" "${ARM_ENV[*]:-none}"
+    done
+} >> "$PINS_FILE"
 
 run_arm() {
     local arm="$1" repeat="$2"
@@ -738,7 +774,8 @@ run_arm() {
         --steps "$STEPS" --prompt-lengths "$PROMPT_LENGTH" --kv-gb "$KV_GB"
         --prefill-chunk "$PREFILL_CHUNK" --out "$report" --label "$run_label")
     echo "== running arm=$arm repeat=$repeat/${REPEATS} deployment=$DEPLOYMENT =="
-    if ! env "${cmd_env[@]}" "$BENCH_BIN" "${args[@]}" 2>&1 | tee "$log"; then
+    if ! env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
+        "${cmd_env[@]}" "$BENCH_BIN" "${args[@]}" 2>&1 | tee "$log"; then
         echo "error: BenchCBv2 failed (arm=$arm repeat=$repeat); see $log" >&2
         exit 6
     fi

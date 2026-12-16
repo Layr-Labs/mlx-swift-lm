@@ -10,16 +10,21 @@
   greedy draft-chain argmax through `CBv2ParallelArgMax.pick` (MLX's ArgMax
   comparator, the same tokens). Unset keeps MLX's single-threadgroup `argMax`.
 - `DARKBLOOM_CBV2_STEP_HOTPATH=1` now also reuses the padded float32 zero sink
-  array the segmented merge passes when a layer has no sinks (one allocation
-  instead of one per layer and step); unset keeps fresh zeros.
+  array the segmented merge, multi-query verify and quantized attention pass
+  when a layer has no sinks (one allocation instead of one per layer and step);
+  unset keeps fresh zeros.
 - `DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE=1` lets the switched `PagedLayerCache`
-  segmented decode and rectangular target-verification sites allocate the merge
-  scratch as uninitialized kernel outputs instead of zero-filling `partials`
-  and `meta` per layer and step. The merge reads only partitions written by the
-  part kernel; paravirtual GPUs and the reference hook keep the parent zero
-  fill. The existing multi-query batched-column helper call is unchanged. Unset
-  keeps the parent path byte-for-byte.
+  segmented decode and rectangular target-verification sites and the
+  `PagedMTPBatchedColumns` decode helper allocate the merge scratch as
+  uninitialized kernel outputs instead of zero-filling `partials` and `meta`
+  per layer and step. The merge reads only partitions written by the part
+  kernel; off keeps zero fill at every site (including the batched-column
+  fallback); paravirtual GPUs and the reference hook keep zero fill even when
+  the word is on. Unset keeps the parent zero-filled path.
 - Hotpath metadata readers fall back to parent derivation if a pool was built
-  with the switch off, and paged caches retain their sinks source array so heap
-  address reuse cannot serve stale sinks. `benchmarks/gemma4-cb-tuning-matrix.sh`
-  runs the B=1..8 switch matrix with one-GPU-job locking and pins.
+  with the switch off or the cache is absent, and paged caches retain their
+  sinks source array with identity comparison so heap address reuse cannot
+  serve stale sinks. `benchmarks/gemma4-cb-tuning-matrix.sh` runs the B=1..8
+  switch matrix with a clean env allowlist, one-GPU-job locking and pins
+  (MTP_ROW_WIDTHS omitted from `all` until qualified);
+  `benchmarks/gemma4-mtp-bench.sh` is the companion MTP smoke/benchmark path.

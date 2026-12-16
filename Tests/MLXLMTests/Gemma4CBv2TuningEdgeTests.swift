@@ -209,6 +209,8 @@ struct Gemma4CBv2TuningEdgeTests {
                 "DARKBLOOM_GEMMA4_PARALLEL_ARGMAX",
                 "DARKBLOOM_GEMMA4_IDLE_WAKE",
                 "DARKBLOOM_CBV2_STEP_HOTPATH",
+                "DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS",
+                "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE",
             ] where other != key {
                 #expect(!parse([other: "1"]), "\(key) leaked from \(other)")
             }
@@ -222,11 +224,16 @@ struct Gemma4CBv2TuningEdgeTests {
         #expect(Gemma4IdleWake.environmentKey == "DARKBLOOM_GEMMA4_IDLE_WAKE")
         #expect(Gemma4IdleWake.longBackoffKey == "DARKBLOOM_GEMMA4_IDLE_WAKE_LONG_BACKOFF")
         #expect(Gemma4IdleWake.coalesceKey == "DARKBLOOM_GEMMA4_IDLE_WAKE_COALESCE")
+        #expect(Gemma4MTPColumnsAsRows.environmentKey == "DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS")
+        #expect(PagedKVScratchOptIn.environmentKey == "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE")
 
         check(Gemma4BatchDecodeFrame.environmentKey, Gemma4BatchDecodeFrame.enabled(environment:))
         check(Gemma4ParallelArgMax.environmentKey, Gemma4ParallelArgMax.enabled(environment:))
         check(Gemma4MTPRowWidths.environmentKey, Gemma4MTPRowWidths.enabled(environment:))
         check(CBv2StepHotpath.environmentKey, CBv2StepHotpath.enabled(environment:))
+        check(
+            Gemma4MTPColumnsAsRows.environmentKey, Gemma4MTPColumnsAsRows.enabled(environment:))
+        check(PagedKVScratchOptIn.environmentKey, PagedKVScratchOptIn.enabled(environment:))
 
         for word in onWords {
             #expect(Gemma4IdleWake.isOn(word), "\(word)")
@@ -382,6 +389,8 @@ struct Gemma4CBv2TuningEdgeTests {
         let baseArgMax = Gemma4ParallelArgMax.enabled
         let baseRowWidths = Gemma4MTPRowWidths.enabled
         let baseHotpath = CBv2StepHotpath.enabled
+        let baseColumnsAsRows = Gemma4MTPColumnsAsRows.enabled
+        let baseScratchReuse = PagedKVScratchOptIn.enabled
         let baseIdle = Gemma4IdleWake.enabled
         let baseLong = Gemma4IdleWake.longBackoffEnabled
         let baseCoalesce = Gemma4IdleWake.coalesceEnabled
@@ -393,6 +402,8 @@ struct Gemma4CBv2TuningEdgeTests {
         #expect(baseArgMax == Gemma4ParallelArgMax.enabledInProcess)
         #expect(baseRowWidths == Gemma4MTPRowWidths.enabledInProcess)
         #expect(baseHotpath == CBv2StepHotpath.enabledInProcess)
+        #expect(baseColumnsAsRows == Gemma4MTPColumnsAsRows.enabledInProcess)
+        #expect(baseScratchReuse == PagedKVScratchOptIn.enabledInProcess)
         #expect(baseIdle == Gemma4IdleWake.applies(modelType: "gemma4_text"))
         #expect(baseLong == (baseIdle && envLong))
         #expect(baseCoalesce == (baseIdle && envCoalesce))
@@ -436,6 +447,32 @@ struct Gemma4CBv2TuningEdgeTests {
             #expect(CBv2StepHotpath.enabled)
         }
         #expect(CBv2StepHotpath.enabled == baseHotpath)
+
+        Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(true) {
+            #expect(Gemma4MTPColumnsAsRows.enabled)
+            Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(false) {
+                #expect(!Gemma4MTPColumnsAsRows.enabled)
+            }
+            #expect(Gemma4MTPColumnsAsRows.enabled)
+            Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(nil) {
+                #expect(Gemma4MTPColumnsAsRows.enabled == baseColumnsAsRows)
+            }
+            #expect(Gemma4MTPColumnsAsRows.enabled)
+        }
+        #expect(Gemma4MTPColumnsAsRows.enabled == baseColumnsAsRows)
+
+        PagedKVScratchOptIn.$overrideForTesting.withValue(true) {
+            #expect(PagedKVScratchOptIn.enabled)
+            PagedKVScratchOptIn.$overrideForTesting.withValue(false) {
+                #expect(!PagedKVScratchOptIn.enabled)
+            }
+            #expect(PagedKVScratchOptIn.enabled)
+            PagedKVScratchOptIn.$overrideForTesting.withValue(nil) {
+                #expect(PagedKVScratchOptIn.enabled == baseScratchReuse)
+            }
+            #expect(PagedKVScratchOptIn.enabled)
+        }
+        #expect(PagedKVScratchOptIn.enabled == baseScratchReuse)
 
         Gemma4IdleWake.$overrideForTesting.withValue(false) {
             Gemma4IdleWake.$longBackoffOverrideForTesting.withValue(true) {

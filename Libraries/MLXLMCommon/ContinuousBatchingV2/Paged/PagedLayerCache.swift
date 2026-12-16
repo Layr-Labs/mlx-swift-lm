@@ -144,7 +144,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     // same parameter array every step, so key the cache on object identity;
     // retaining the source prevents an address reuse from serving stale bytes.
     private var cachedSinks: MLXArray?
-    private var cachedSinksSource: MLXArray?
+    private(set) var cachedSinksSource: MLXArray?
 
     /// WS-3.4 (`CBv2MTPRectangularSerializing`): while set, a rectangular
     /// `[B, *, L > 1, *]` call is attended one query column at a time, so
@@ -1763,7 +1763,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     /// Sinks prepared for the merge kernel: fp32, padded to >= 8 elements
     /// so the generated signature keeps the `device` address space.
-    private func preparedSinks(_ sinks: MLXArray?) -> MLXArray? {
+    func preparedSinks(_ sinks: MLXArray?) -> MLXArray? {
         guard let sinks else { return nil }
         if let cached = cachedSinks, cachedSinksSource === sinks {
             return cached
