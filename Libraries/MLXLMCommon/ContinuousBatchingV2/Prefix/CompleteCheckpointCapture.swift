@@ -215,7 +215,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         prefix: CBv2CheckpointManifestPrefix? = nil,
         terminalGenerated: Bool = false
     ) -> [MLXArray] {
-        guard codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
+        guard !terminalGenerated || codec.historicalPrefillPolicy == .ordinary,
+            codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
             !codec.historicalRecurrent, !isClosed,
             position > 1, chunkSize > 1,
             CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(position, chunkSize: chunkSize),

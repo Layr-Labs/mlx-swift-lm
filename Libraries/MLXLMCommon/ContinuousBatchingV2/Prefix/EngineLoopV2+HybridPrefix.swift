@@ -27,6 +27,7 @@ extension EngineLoopV2 {
                 rec.preemptionCount == 0,
                 let cap = step.recurrentCheckpointChunkSizes[id]
             else { continue }
+            var geometry = recurrentCheckpointGeometry[id] ?? .init()
             if let completeCheckpointCapture, completeCheckpointCapture.terminalGeneratedEnabled,
                 step.mtpRound == nil, completeCheckpointCapture.codec.assistant == nil,
                 completeCheckpointCapture.codec.contiguousLayout == nil,
@@ -36,12 +37,9 @@ extension EngineLoopV2 {
                 completeCheckpointCapture.codec.glm5NextLayout == nil,
                 rec.request.multimodal == nil,
                 rec.request.hybridPrefixIdentity == nil,
-                range.lowerBound >= rec.request.promptTokens.count,
-                range.count == 1,
-                range.upperBound > rec.request.promptTokens.count,
-                range.upperBound
-                    .isMultiple(
-                        of: CBv2RecurrentCheckpointGeometry.recurrentCheckpointStrideTokens),
+                geometry.permitsGeneratedBoundary(
+                    range: range, promptLength: rec.request.promptTokens.count,
+                    chunkGrid: recurrentCheckpointChunkGrid),
                 rec.tokens.count == range.upperBound,
                 !step.packedPrefixRows.contains(id),
                 rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
@@ -66,7 +64,6 @@ extension EngineLoopV2 {
                 }
                 continue
             }
-            var geometry = recurrentCheckpointGeometry[id] ?? .init()
             let wasArmed = geometry.isArmed
             // The cap is provenance for the manifest; the boundary rule is
             // position alignment alone, whatever chunk produced the range,
