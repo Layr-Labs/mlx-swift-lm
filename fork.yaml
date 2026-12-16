@@ -174,6 +174,30 @@ def:
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
             - "changelog.d/cbv2-step-hotpath.md"
+        - title: "Prefill-row invariance (opt-in, dense Qwen 3.5)"
+          description: |
+            `CBv2PrefillRowInvariance` gates, per model family, whether the engine builds each
+            `.prefill` forward in MLX's prefill-row scope (`GPU.withPrefillRowInvariance`,
+            Layr-Labs/mlx-swift#78 on Layr-Labs/mlx#71). In the scope quantized products of a
+            prompt chunk split K as the engine's longest chunk does (at least 4,096 rows),
+            head-dim 256 attention on NAX fuses from 16 queries (the library's mirror
+            `CBv2AttentionV1.mlxFusesCausalAttention` follows the scope). Paged prompt attention
+            already blocks queries in 128s from the chunk start, so a prompt then has the same
+            bits however it is cut on multiples of 128, and a prefix restored at such a position
+            continues a cold run bit for bit without a canonical prefill grid. Qualified: dense
+            `Qwen35Model` (Qwen 3.5 9B, Qwen 3.8 27B); MoE, Prism Hadamard, Gemma 4 and Qwen 4
+            return no family. Default off for every family (`defaultOn` is empty);
+            `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE=1` turns qualified families on. The key prefix
+            enters the provider's complete-checkpoint `numericsFingerprint` filter. Decode rows,
+            mixed decode and prompt steps, MTP verification and drafts stay outside the scope;
+            MTP prompt (`prefill`) forwards are inside it. Batch-invariant kernels (Thinking
+            Machines, 2025) applied to chunked prefill.
+          globs:
+            - "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2PrefillRowInvariance.swift"
+            - "Libraries/MLXLLM/Models/Qwen35PrefillRowInvariance.swift"
+            - "Tests/MLXLMTests/CBv2PrefillRowInvarianceTests.swift"
+            - "docs/engine-v2/prefill-row-invariance.md"
+            - "changelog.d/prefill-row-invariance.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
@@ -1254,7 +1278,8 @@ def:
       description: |
         `Package.swift` points MLX at the Layr-Labs `mlx-swift` fork and adds the server, bench and
         test targets. Its native pin includes the current-pass barrier before fast Metal fence
-        waits; this ordering correction does not qualify an installed distributed model.
+        waits; this ordering correction does not qualify an installed distributed model. The pin
+        also carries the per-thread prefill-row scope (Layr-Labs/mlx-swift#78, Layr-Labs/mlx#71).
         `patches/` carries the loader patches applied to that dependency; `.gitignore`
         keeps reference implementations out of the tree and `.gitattributes` protects the immutable
         benchmark prompt whose byte content is committed alongside its token IDs and receipts.

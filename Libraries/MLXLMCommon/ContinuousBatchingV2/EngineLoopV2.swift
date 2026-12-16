@@ -1071,6 +1071,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
     let cacheProvider: CBv2LayerCacheProvider
     let model: CBv2SteppableModel
+    /// Reference rows of the prefill-row scope for `.prefill` forwards; 0 when off.
+    let prefillRowInvarianceRows: Int
     /// `CBv2IdleWakeModel` (Qwen4, `DARKBLOOM_QWEN4_IDLE_WAKE`): enqueue kicks an
     /// idle loop and the idle recheck backs off. False for every model that does
     /// not opt in, which then runs today's statements.
@@ -1500,6 +1502,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.rectangularDenseBudget = rectangularDenseBudget
         self.nativeQuiescentCleanup = nativeQuiescentCleanup
         self.model = model
+        self.prefillRowInvarianceRows = CBv2PrefillRowInvariance.engineRows(
+            model: model, config: scheduler.config)
         self.layerKinds = layerKinds
         self.backend = backend
         self.cacheProvider = cacheProvider
@@ -3615,8 +3619,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         let value = MiMoV26RectangularDenseAdmission.withBudget(denseBudget) {
             MiMoV26BlockBatchAttention.withBudget(phase == .prefill ? blockBatchBudget : nil) {
                 MiMoV26NAXKeyRangeNative.withContext(rangeContext) {
-                    CBv2ForwardShapeObservation.dispatch(
-                        step: buildingForwardShapes, phase: phase, body)
+                    withPrefillRowInvariance(phase: phase) {
+                        CBv2ForwardShapeObservation.dispatch(
+                            step: buildingForwardShapes, phase: phase, body)
+                    }
                 }
             }
         }
