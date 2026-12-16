@@ -31,13 +31,16 @@ extension UnitTests {
         }
 
         @Test func glm5NextCommandBufferSwitchesDefaultToTheParentLimits() {
-            #expect(GLM5NextDecodeCommandBuffers.decodeOperationsKey == "DARKBLOOM_GLM5NEXT_DECODE_CB_OPS")
+            #expect(
+                GLM5NextDecodeCommandBuffers.decodeOperationsKey
+                    == "DARKBLOOM_GLM5NEXT_DECODE_CB_OPS")
             #expect(
                 GLM5NextDecodeCommandBuffers.speculativeOperationsKey
                     == "DARKBLOOM_GLM5NEXT_MTP_CB_OPS")
             #expect(GLM5NextDecodeCommandBuffers.parentOperations == 100)
             #expect(GLM5NextDecodeCommandBuffers.resolvedDecodeOperations(environment: [:]) == 100)
-            #expect(GLM5NextDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:]) == 100)
+            #expect(
+                GLM5NextDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:]) == 100)
             #expect(
                 GLM5NextDecodeCommandBuffers.resolvedDecodeOperations(environment: [
                     GLM5NextDecodeCommandBuffers.decodeOperationsKey: "400"
@@ -64,9 +67,11 @@ extension UnitTests {
                 MuseGlimmerDecodeCommandBuffers.speculativeOperationsKey
                     == "DARKBLOOM_MUSE_GLIMMER_MTP_CB_OPS")
             #expect(MuseGlimmerDecodeCommandBuffers.parentOperations == 100)
-            #expect(MuseGlimmerDecodeCommandBuffers.resolvedDecodeOperations(environment: [:]) == 100)
             #expect(
-                MuseGlimmerDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:]) == nil)
+                MuseGlimmerDecodeCommandBuffers.resolvedDecodeOperations(environment: [:]) == 100)
+            #expect(
+                MuseGlimmerDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:])
+                    == nil)
             #expect(
                 MuseGlimmerDecodeCommandBuffers.resolvedDecodeOperations(environment: [
                     MuseGlimmerDecodeCommandBuffers.decodeOperationsKey: "400"
@@ -82,12 +87,15 @@ extension UnitTests {
         }
 
         @Test func mimoCommandBufferSwitchesAreOffUntilSet() {
-            #expect(MiMoV26DecodeCommandBuffers.decodeOperationsKey == "DARKBLOOM_MIMO_V26_DECODE_CB_OPS")
+            #expect(
+                MiMoV26DecodeCommandBuffers.decodeOperationsKey
+                    == "DARKBLOOM_MIMO_V26_DECODE_CB_OPS")
             #expect(
                 MiMoV26DecodeCommandBuffers.speculativeOperationsKey
                     == "DARKBLOOM_MIMO_V26_MTP_CB_OPS")
             #expect(MiMoV26DecodeCommandBuffers.resolvedDecodeOperations(environment: [:]) == nil)
-            #expect(MiMoV26DecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:]) == nil)
+            #expect(
+                MiMoV26DecodeCommandBuffers.resolvedSpeculativeOperations(environment: [:]) == nil)
             #expect(
                 MiMoV26DecodeCommandBuffers.resolvedDecodeOperations(environment: [
                     MiMoV26DecodeCommandBuffers.decodeOperationsKey: "400"
@@ -126,7 +134,8 @@ extension UnitTests {
 
         @Test func deepseekSinkFlagCacheKeyIsDefaultOff() {
             #expect(
-                DeepseekV4Tuning.attentionSinkFlagCacheKey == "DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE")
+                DeepseekV4Tuning.attentionSinkFlagCacheKey
+                    == "DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE")
         }
     }
 }
