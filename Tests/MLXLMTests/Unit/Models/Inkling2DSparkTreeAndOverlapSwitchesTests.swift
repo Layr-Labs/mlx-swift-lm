@@ -456,5 +456,57 @@ extension UnitTests {
             #expect(!prefix.isEmpty)
             #expect(prefix.allSatisfy { $0 < 128 })
         }
+
+        @Test func fastAdaptiveObserveLeavesUnobservedPositionsUnchanged() {
+            let priorStrength = 2.0
+            var state = CBv2MTPFastAdaptiveRequestState()
+
+            // Repeated full-acceptance depth-2 rounds must update observed positions 0 and 1
+            // without fabricating successes for unobserved position 2 (draft position k + 1)
+            // or deeper positions.
+            for _ in 0 ..< 20 {
+                state.observe(drafted: 2, accepted: 2, endedByTruncation: false)
+            }
+
+            #expect(
+                state.probability(at: 0, priorStrength: priorStrength)
+                    > CBv2MTPFastAdaptiveRequestState.priorMeans[0])
+            #expect(
+                state.probability(at: 1, priorStrength: priorStrength)
+                    > CBv2MTPFastAdaptiveRequestState.priorMeans[1])
+            for pos in 2 ..< CBv2MTPFastAdaptiveRequestState.maximumDepth {
+                #expect(
+                    state.probability(at: pos, priorStrength: priorStrength)
+                        == CBv2MTPFastAdaptiveRequestState.priorMeans[pos],
+                    "Unobserved draft position \(pos + 1) must stay at its prior")
+            }
+
+            // High observed prefix acceptance still lets selectDepth advance naturally from
+            // depth 2 to depth 3 via higher reach, without over-inflating position 3.
+            let selected = state.selectDepthSingleRow(
+                offeredDepth: 4, minDepth: 2, remainingTokens: 64, verificationLimit: 4,
+                priorStrength: priorStrength)
+            #expect(selected == 3)
+
+            // Truncation at a < k does not record a rejection at position a or touch tail positions.
+            var truncated = CBv2MTPFastAdaptiveRequestState()
+            truncated.observe(drafted: 3, accepted: 1, endedByTruncation: true)
+            #expect(
+                truncated.probability(at: 0, priorStrength: priorStrength)
+                    > CBv2MTPFastAdaptiveRequestState.priorMeans[0])
+            #expect(
+                truncated.probability(at: 1, priorStrength: priorStrength)
+                    == CBv2MTPFastAdaptiveRequestState.priorMeans[1])
+            #expect(
+                truncated.probability(at: 2, priorStrength: priorStrength)
+                    == CBv2MTPFastAdaptiveRequestState.priorMeans[2])
+
+            // An observed rejection at position a < k reduces position a below its prior.
+            var rejected = CBv2MTPFastAdaptiveRequestState()
+            rejected.observe(drafted: 3, accepted: 1, endedByTruncation: false)
+            #expect(
+                rejected.probability(at: 1, priorStrength: priorStrength)
+                    < CBv2MTPFastAdaptiveRequestState.priorMeans[1])
+        }
     }
 }

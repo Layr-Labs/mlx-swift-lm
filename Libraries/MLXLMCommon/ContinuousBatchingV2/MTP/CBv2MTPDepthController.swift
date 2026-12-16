@@ -1271,19 +1271,14 @@ struct CBv2MTPFastAdaptiveRequestState: Equatable {
             beta[position] = Self.decay * beta[position]
         }
 
-        if !endedByTruncation {
-            if a < k {
-                alpha[a] = Self.decay * alpha[a]
-                beta[a] = Self.decay * beta[a] + 1.0
-                if a + 1 < Self.maximumDepth {
-                    for tail in (a + 1) ..< Self.maximumDepth {
-                        alpha[tail] *= Self.decay
-                        beta[tail] *= Self.decay
-                    }
+        if !endedByTruncation, a < k {
+            alpha[a] = Self.decay * alpha[a]
+            beta[a] = Self.decay * beta[a] + 1.0
+            if a + 1 < Self.maximumDepth {
+                for tail in (a + 1) ..< Self.maximumDepth {
+                    alpha[tail] *= Self.decay
+                    beta[tail] *= Self.decay
                 }
-            } else if a == k, k < Self.maximumDepth {
-                alpha[k] = Self.decay * alpha[k] + 1.0
-                beta[k] = Self.decay * beta[k]
             }
         }
     }
