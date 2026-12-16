@@ -1388,6 +1388,34 @@ def:
       globs:
         - "Tests/MLXLMTests/Kernel/**"
 
+    - title: "Packed quantized weight store"
+      description: |
+        Opt-in `DARKBLOOM_PACKED_WEIGHTS=1` weight source for exactly
+        `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `gemma4`
+        and `gemma4_text` (`gemma4_unified` excluded) in
+        `Libraries/MLXLMCommon/PackedWeightStore.swift` and
+        `Libraries/MLXLMCommon/PackedWeightMLX.swift`, with a gated branch in
+        `Libraries/MLXLMCommon/Load.swift`. `.wpack` v1 stores each post-sanitize,
+        post-dtype-conversion parameter tensor page-aligned (hot tensors first,
+        routed-expert banks and row lookup tables after) and maps it read-only
+        from one validated descriptor; page-multiple tensors become zero-copy
+        `MLXArray`s over the mapping, lazy ranges get `MADV_RANDOM`, and the hot
+        region gets one `MADV_WILLNEED` hint. Packs carry config digest and
+        safetensors header/size identities (not payload bytes); model type,
+        config, shard-header/size, inventory, bf16-setting, resident-PLE-shard,
+        missing/corrupt pack and I/O failures decline before mapping to the
+        stock loader. Eligibility declines are silent; a failure that surfaces
+        later in sanitization or strict parameter update is not retried on the
+        stock loader, so the weight-digest gate is required.
+        `Sources/PackWeights` is the offline converter and summary inspector.
+        `docs/packed-weights.md` holds the format, evidence, quality gate,
+        M5/BIG-05 qualification plan, risks and rollback.
+      globs:
+        - "Sources/PackWeights/**"
+        - "Tests/MLXLMTests/Integration/PackedWeights/**"
+        - "docs/packed-weights.md"
+        - "changelog.d/packed-weight-store.md"
+
 # ignored globally, does not count towards line count
 ignore:
   - "fork.yaml"

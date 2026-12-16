@@ -558,31 +558,65 @@ public func loadWeights(
     let filterOwner = model as? any CheckpointWeightLoadFiltering
     let checkpointFilter = filterOwner?.checkpointWeightLoadFilter
 
-    // Hand the kernel a head start on every file. F_RDADVISE is Darwin's
-    // async-prefetch primitive. It issues a non-blocking advisory read into
-    // the unified buffer cache, so the SSD can stream pages before the
-    // concurrent loader asks for them. The cost is one open/fcntl/close per file.
-    //
-    // Do NOT advise whole files for an externally-backed model. Qwen4's PLE
-    // tensors share safetensor files with compute weights; whole-file advice
-    // would explicitly pull the 30 GiB SSD table into the unified buffer
-    // cache even though the key filter below never evaluates those arrays.
-    if filterOwner?.skipWholeShardPrefetch != true {
-        prefetchShards(weightURLs)
-        mark("rdadvise")
-    } else {
-        mark("rdadvise skipped (checkpoint filter)")
+    let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
+    var packedCheckpoint: ModelCheckpoint?
+    let packedEnvironment = ProcessInfo.processInfo.environment
+    if !(model is any PrismHadamardLoading),
+        PackedWeightFormat.isEnabled(environment: packedEnvironment),
+        let packedModelType = PackedSourceIdentity.modelType(inDirectory: modelDirectory)
+    {
+        let decision = PackedWeightEligibility.decide(
+            environment: packedEnvironment, modelDirectory: modelDirectory,
+            configModelType: packedModelType, hasExcludedComponents: !excludedComponents.isEmpty,
+            usesDefaultComponentLoading: componentLoading == .onFirstUse)
+        if case .usePack(let packURL) = decision {
+            let modelParameters = model.parameters().flattened()
+            let requiredParameterKeys = Set(modelParameters.map(\.0))
+            let requiresNgramShards =
+                packedModelType.hasPrefix("qwen4")
+                && modelParameters.contains {
+                    $0.0.contains(".ngram_embedding.shards.")
+                }
+            packedCheckpoint = try PackedWeightLoader.loadCheckpoint(
+                packURL: packURL, modelDirectory: modelDirectory, modelType: packedModelType,
+                urls: weightURLs, requiredParameterKeys: requiredParameterKeys,
+                requiresNgramShards: requiresNgramShards, environment: packedEnvironment,
+                isRead: { name in
+                    exclusions.mapName(name) != nil && checkpointFilter?(name) != false
+                })
+        }
     }
 
-    // The model's checkpoint filter applies before any array is evaluated:
-    // excluded tensors are never read.
-    let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    var checkpoint = try loadModelCheckpoint(
-        urls: weightURLs,
-        isRead: { name in
-            exclusions.mapName(name) != nil && checkpointFilter?(name) != false
-        })
-    mark("read shards (parallel)")
+    var checkpoint: ModelCheckpoint
+    if let packedCheckpoint {
+        checkpoint = packedCheckpoint
+        mark("packed weights (mmap)")
+    } else {
+        // Hand the kernel a head start on every file. F_RDADVISE is Darwin's
+        // async-prefetch primitive. It issues a non-blocking advisory read into
+        // the unified buffer cache, so the SSD can stream pages before the
+        // concurrent loader asks for them. The cost is one open/fcntl/close per file.
+        //
+        // Do NOT advise whole files for an externally-backed model. Qwen4's PLE
+        // tensors share safetensor files with compute weights; whole-file advice
+        // would explicitly pull the 30 GiB SSD table into the unified buffer
+        // cache even though the key filter below never evaluates those arrays.
+        if filterOwner?.skipWholeShardPrefetch != true {
+            prefetchShards(weightURLs)
+            mark("rdadvise")
+        } else {
+            mark("rdadvise skipped (checkpoint filter)")
+        }
+
+        // The model's checkpoint filter applies before any array is evaluated:
+        // excluded tensors are never read.
+        checkpoint = try loadModelCheckpoint(
+            urls: weightURLs,
+            isRead: { name in
+                exclusions.mapName(name) != nil && checkpointFilter?(name) != false
+            })
+        mark("read shards (parallel)")
+    }
 
     let prism = try (model as? any PrismHadamardLoading).map {
         try PrismHadamardCheckpoint(
