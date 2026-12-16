@@ -61,15 +61,24 @@ extension EngineLoopV2 {
         parseSpeculativeCommandBufferOps(
             ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_CB_OPS"])
 
+    /// Bounded default megabyte ceiling for speculative command buffers when
+    /// `DARKBLOOM_INKLING2_MTP_CB_OPS` overrides op count without specifying
+    /// `DARKBLOOM_INKLING2_MTP_CB_MB` (1,024 MiB instead of 1 TiB).
+    static let defaultSpeculativeCommandBufferMegabytes = 1024
+
     /// Optional megabyte ceiling override for speculative command buffers
-    /// (`DARKBLOOM_INKLING2_MTP_CB_MB`, default `1 << 20`).
-    private static let speculativeCommandBufferMegabytes: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_CB_MB"],
+    /// (`DARKBLOOM_INKLING2_MTP_CB_MB`, default `1024` MiB).
+    static func parseSpeculativeCommandBufferMegabytes(_ raw: String?) -> Int {
+        guard let raw,
             let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             value > 0
-        else { return 1 << 20 }
+        else { return defaultSpeculativeCommandBufferMegabytes }
         return value
-    }()
+    }
+
+    private static let speculativeCommandBufferMegabytes: Int =
+        parseSpeculativeCommandBufferMegabytes(
+            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_CB_MB"])
 
     private static func resolvedSpeculativeCommandBufferLimits(
         provider: CBv2DecodeCommandBufferLimitsProviding

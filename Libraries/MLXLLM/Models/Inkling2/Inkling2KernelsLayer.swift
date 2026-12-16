@@ -4819,7 +4819,7 @@ extension Inkling2Kernels {
         """
 
     private static let tokensParamsOne = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE", default: true)
+        "DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE", default: false)
 
     /// Token-count params `[rows, sibling flag, 0...]` for a sibling verify window (3 or 4 rows).
     private static func tokensParamsSibKernel(rows: Int) -> MLXFast.MLXFastKernel.Launch {

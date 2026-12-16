@@ -36,51 +36,26 @@ public struct Inkling2DSparkShortlist {
 
     static func parseEnabled(_ raw: String?) -> Bool {
         Inkling2Env.bool(
-            "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: true,
+            "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: false,
             environment: raw.map { ["DARKBLOOM_INKLING2_DSPARK_SHORTLIST": $0] } ?? [:])
     }
 
-    /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` drafts from the full vocabulary.
+    /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=1` restricts drafting to the shortlist (default OFF).
     private static let envEnabled: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: true)
+        "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: false)
 
-    private static let overrideLock = NSLock()
-    private nonisolated(unsafe) static var _enabledOverrideForTesting: Bool? = nil
-
-    /// Test-only scoped override for `DARKBLOOM_INKLING2_DSPARK_SHORTLIST` (propagates across GCD queues).
-    static func withEnabledOverrideForTesting<T>(_ value: Bool?, _ body: () throws -> T) rethrows
-        -> T
-    {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try body()
-    }
-
-    static func withEnabledOverrideForTesting<T>(
-        _ value: Bool?, _ body: () async throws -> T
-    ) async rethrows -> T {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try await body()
-    }
+    /// Test-only scoped override for `DARKBLOOM_INKLING2_DSPARK_SHORTLIST`.
+    @TaskLocal static var enabledOverride: Bool? = nil
 
     static var enabled: Bool {
-        overrideLock.withLock { _enabledOverrideForTesting } ?? envEnabled
+        enabledOverride ?? envEnabled
     }
 
     /// Listed ids below `limit`, ascending; empty when the bitmap does not decode.
     static func listedTokens(below limit: Int) -> [UInt32] {
         guard let bitmap = Data(base64Encoded: bitmapBase64) else { return [] }
         var ids: [UInt32] = []
-        ids.reserveCapacity(bitmap.count)
+        ids.reserveCapacity(min(limit, bitmap.count * 8))
         var base = 0
         for byte in bitmap {
             if byte != 0 {
@@ -98,20 +73,30 @@ public struct Inkling2DSparkShortlist {
 
     /// Nil unless the folded head matches the vocabulary the list was made for.
     init?(head: Inkling2DSparkFoldedHead, vocabularySize: Int) {
-        guard vocabularySize == Self.vocabularySize, head.foldBias.dim(0) >= vocabularySize
+        let groupSize = 64
+        guard vocabularySize == Self.vocabularySize,
+            head.foldBias.ndim == 1, head.foldBias.dim(0) >= vocabularySize
         else { return nil }
         let ids = Self.listedTokens(below: vocabularySize)
         guard !ids.isEmpty else { return nil }
         let rows = MLXArray(ids, [ids.count])
         let gatheredBias = take(head.foldBias, rows, axis: 0)
         if let wq = head.foldWeightQ, let scales = head.foldScalesQ, let biases = head.foldBiasesQ,
-            wq.dim(0) >= vocabularySize
+            wq.ndim == 2, scales.ndim == 2, biases.ndim == 2,
+            wq.dim(0) >= vocabularySize, scales.dim(0) >= vocabularySize,
+            biases.dim(0) >= vocabularySize,
+            head.foldBits > 0, 32 % head.foldBits == 0 || head.foldBits == 6 || head.foldBits == 5,
+            scales.dim(1) == biases.dim(1), scales.dim(1) > 0,
+            wq.dim(1) * 32 == scales.dim(1) * groupSize * head.foldBits
         {
             self.foldWeight = take(wq, rows, axis: 0)
             self.foldScales = take(scales, rows, axis: 0)
             self.foldBiases = take(biases, rows, axis: 0)
             self.bits = head.foldBits
-        } else if head.foldWeight.dtype == .bfloat16, head.foldWeight.dim(0) >= vocabularySize {
+        } else if head.foldWeight.ndim == 2, head.foldWeight.dtype == .bfloat16,
+            head.foldWeight.dim(0) >= vocabularySize,
+            head.foldWeight.dim(1) > 0, head.foldWeight.dim(1) % groupSize == 0
+        {
             self.foldWeight = take(head.foldWeight, rows, axis: 0)
             self.foldScales = gatheredBias
             self.foldBiases = gatheredBias
@@ -123,7 +108,7 @@ public struct Inkling2DSparkShortlist {
         self.tokens = rows.asType(.int32)
         self.count = ids.count
         self.foldBias = gatheredBias
-        self.groupSize = 64
+        self.groupSize = groupSize
         eval(self.rows, self.tokens, foldBias, foldWeight, foldScales, foldBiases)
     }
 

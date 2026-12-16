@@ -6,11 +6,8 @@ import Foundation
 import MLX
 
 extension EngineLoopV2 {
-    static let deferRecurrentDropEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let deferRecurrentDropEnabled: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP", default: false)
 
     /// Runs before ordinary token finalization and any deferred request frees.
     /// Sample-token readback alone need not fence independent assistant roots
@@ -123,20 +120,18 @@ extension EngineLoopV2 {
         mtp.drafter is any CBv2MTPBatchedBlockDrafter && backend is PagedKVBackend
     }
 
-    /// `DARKBLOOM_INKLING2_MTP_PREBUILD=0` disables deferring non-blocking
-    /// depth-controller accounting on the fast single-stream round.
+    /// `DARKBLOOM_INKLING2_MTP_PREBUILD=1` defers non-blocking depth-controller
+    /// accounting on the fast single-stream round (default OFF).
     static let mtpPrebuildEnabled: Bool = {
         guard mtpEarlyEmitEnabled else { return false }
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_PREBUILD"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        return CBv2MTPEnv.bool("DARKBLOOM_INKLING2_MTP_PREBUILD", default: false)
     }()
-    static let mtpPostVerifySpeculationEnabled: Bool = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_POST_VERIFY_SPEC"]
-        else { return true }
-        return !["0", "false", "no", "off"].contains(
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    }()
+    private static let mtpPostVerifySpeculationFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_CBV2_MTP_POST_VERIFY_SPEC", default: false)
+    @TaskLocal static var mtpPostVerifySpeculationOverride: Bool? = nil
+    static var mtpPostVerifySpeculationEnabled: Bool {
+        mtpPostVerifySpeculationOverride ?? mtpPostVerifySpeculationFromEnvironment
+    }
 
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
@@ -680,20 +675,12 @@ extension EngineLoopV2 {
                     let naturalAccepted = accepted
                     let emittedTokens = kept
 
-                    let commitRound = { [self] in
+                    let emitCommittedTokens = { [self] in
                         mtp.recordRound(
                             drafted: k, accepted: observedAccepted, emitted: confirmed,
                             audit: CBv2MTPRoundAuditRecord(
                                 requestID: id.raw, drafted: k,
                                 accepted: naturalAccepted, committed: confirmed))
-                        if !copiedRound {
-                            mtp.observeRequestAcceptance(
-                                id: id,
-                                draftedDepth: k,
-                                acceptedDepth: observedAccepted,
-                                rejectionObserved: rejectionObserved,
-                                endedByTruncation: acceptanceTruncated)
-                        }
                         streamRef?.reserveEmission()
                         enqueueDetokenization(owner: detokRef) {
                             let text =
@@ -701,6 +688,16 @@ extension EngineLoopV2 {
                             streamRef?.emit(
                                 .delta(text: text, tokens: emittedTokens, logprobs: nil),
                                 consumingReservation: true)
+                        }
+                    }
+                    let recordStepAccounting = { [self] in
+                        if !copiedRound {
+                            mtp.observeRequestAcceptance(
+                                id: id,
+                                draftedDepth: k,
+                                acceptedDepth: observedAccepted,
+                                rejectionObserved: rejectionObserved,
+                                endedByTruncation: acceptanceTruncated)
                         }
                         let claimedSeedCost = mtp.claimPendingSeedCost(
                             decodeRowBucket: decodeRowBucket,
@@ -718,10 +715,9 @@ extension EngineLoopV2 {
                             finalizedPlainRowCount: 0,
                             hasChainedSuccessor: false)
                         if let stepMeasurement {
-                            let elapsed = completedAtNanos &- wallStarted
                             mtp.recordStepCost(
                                 stepMeasurement,
-                                wallTimeNanos: elapsed,
+                                wallTimeNanos: completedAtNanos &- wallStarted,
                                 finalizedPlainWork: false,
                                 finalizedSeedIDs: [],
                                 finalizedVerification: true,
@@ -731,106 +727,45 @@ extension EngineLoopV2 {
                                 committedTokenCount: confirmed)
                         }
                     }
+                    let completePostFinalize = { [self] in
+                        forwardShapes?.complete(
+                            wallNanos: readbackDone >= wallStarted
+                                ? readbackDone - wallStarted : nil)
+                        releaseMTPHistoryEvents(historyArrays)
+                        refreshProgressLease(
+                            id: id,
+                            promptTokens: promptTokens,
+                            computedTokens: confirmedComputed,
+                            generatedTokens: confirmedGenerated,
+                            now: config.clock.now())
+                    }
+                    let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
                     if Self.mtpPrebuildEnabled && !mtp.usesMarginalPolicy {
-                        mtp.recordRound(
-                            drafted: k, accepted: observedAccepted, emitted: confirmed,
-                            audit: CBv2MTPRoundAuditRecord(
-                                requestID: id.raw, drafted: k,
-                                accepted: naturalAccepted, committed: confirmed))
-                        streamRef?.reserveEmission()
-                        enqueueDetokenization(owner: detokRef) {
-                            let text =
-                                emittedTokens.isEmpty ? "" : (detokRef?.push(emittedTokens) ?? "")
-                            streamRef?.emit(
-                                .delta(text: text, tokens: emittedTokens, logprobs: nil),
-                                consumingReservation: true)
-                        }
-                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
-                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                        emitCommittedTokens()
+                        pendingMTPPostFinalize = { [deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
-                            if !copiedRound {
-                                mtp.observeRequestAcceptance(
-                                    id: id,
-                                    draftedDepth: k,
-                                    acceptedDepth: observedAccepted,
-                                    rejectionObserved: rejectionObserved,
-                                    endedByTruncation: acceptanceTruncated)
-                            }
-                            let claimedSeedCost = mtp.claimPendingSeedCost(
-                                decodeRowBucket: decodeRowBucket,
-                                finalizedVerifyIDs: [id],
-                                measurement: stepMeasurement)
-                            mtp.recordStepAcceptance(
-                                drafted: k, accepted: observedAccepted,
-                                observedDrafts: observedDrafts,
-                                decodeRowBucket: decodeRowBucket,
-                                measurement: stepMeasurement)
-                            mtp.recordCommittedDecodeBaseline(
-                                measurement: stepMeasurement,
-                                completedAtNanos: readbackDone,
-                                sampledRows: sampledRows,
-                                finalizedPlainRowCount: 0,
-                                hasChainedSuccessor: false)
-                            if let stepMeasurement {
-                                mtp.recordStepCost(
-                                    stepMeasurement,
-                                    wallTimeNanos: completedAtNanos &- wallStarted,
-                                    finalizedPlainWork: false,
-                                    finalizedSeedIDs: [],
-                                    finalizedVerification: true,
-                                    claimedSeedCostNanos: claimedSeedCost,
-                                    completedAtNanos: completedAtNanos,
-                                    committedRows: [id],
-                                    committedTokenCount: confirmed)
-                            }
-                            forwardShapes?.complete(
-                                wallNanos: readbackDone >= wallStarted
-                                    ? readbackDone - wallStarted : nil)
-                            releaseMTPHistoryEvents(historyArrays)
-                            refreshProgressLease(
-                                id: id,
-                                promptTokens: promptTokens,
-                                computedTokens: confirmedComputed,
-                                generatedTokens: confirmedGenerated,
-                                now: config.clock.now())
+                            recordStepAccounting()
+                            completePostFinalize()
                         }
                         deferredPostFinalize = true
                         return true
                     }
                     if Self.mtpEarlyEmitEnabled {
-                        commitRound()
-                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
-                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                        emitCommittedTokens()
+                        recordStepAccounting()
+                        pendingMTPPostFinalize = { [deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
-                            forwardShapes?.complete(
-                                wallNanos: readbackDone >= wallStarted
-                                    ? readbackDone - wallStarted : nil)
-                            releaseMTPHistoryEvents(historyArrays)
-                            refreshProgressLease(
-                                id: id,
-                                promptTokens: promptTokens,
-                                computedTokens: confirmedComputed,
-                                generatedTokens: confirmedGenerated,
-                                now: config.clock.now())
+                            completePostFinalize()
                         }
                     } else {
-                        let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
-                        pendingMTPPostFinalize = { [self, deferredRecurrentDrops, deferredStep] in
+                        pendingMTPPostFinalize = { [deferredRecurrentDrops, deferredStep] in
                             _ = deferredRecurrentDrops
                             _ = deferredStep
-                            commitRound()
-                            forwardShapes?.complete(
-                                wallNanos: readbackDone >= wallStarted
-                                    ? readbackDone - wallStarted : nil)
-                            releaseMTPHistoryEvents(historyArrays)
-                            refreshProgressLease(
-                                id: id,
-                                promptTokens: promptTokens,
-                                computedTokens: confirmedComputed,
-                                generatedTokens: confirmedGenerated,
-                                now: config.clock.now())
+                            emitCommittedTokens()
+                            recordStepAccounting()
+                            completePostFinalize()
                         }
                     }
                     deferredPostFinalize = true
@@ -1580,6 +1515,23 @@ extension EngineLoopV2 {
         return false
     }
 
+    func mtpAllowsDeviceOutcomeSpeculation(_ verify: CBv2MTPRoundInFlight.Verify) -> Bool {
+        guard verify.rows.count == 1,
+            verify.k > 0,
+            !verify.hasAcceptMask,
+            verify.shortlistIDs == nil,
+            verify.constraintLogits == nil,
+            verify.rows[0].freeSpan == nil,
+            let rec = scheduler.record(for: verify.rows[0].id),
+            rec.request.tokenConstraint == nil,
+            rec.request.reasoningBudget == nil,
+            rec.request.stopStrings.isEmpty,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            rec.request.maxTokens - rec.generatedTokenCount > verify.k + 1
+        else { return false }
+        return true
+    }
+
     func mtpSpeculateDeviceOutcomeAfterVerify(
         _ verify: CBv2MTPRoundInFlight.Verify, driver mtp: CBv2MTPRoundDriver,
         earlyContext: MLXArray?
@@ -1589,12 +1541,7 @@ extension EngineLoopV2 {
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled)
                 || Self.mtpLookupSpecEnabled,
             nativeShutdownState == nil,
-            verify.rows.count == 1,
-            verify.k > 0,
-            !verify.hasAcceptMask,
-            verify.shortlistIDs == nil,
-            verify.constraintLogits == nil,
-            verify.rows[0].freeSpan == nil,
+            mtpAllowsDeviceOutcomeSpeculation(verify),
             let speculator = mtp.drafter as? any CBv2MTPDeviceOutcomeSpeculating,
             let state = verify.rows[0].assistantState
         else { return }

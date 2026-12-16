@@ -45,9 +45,9 @@ extension Inkling2Model {
         return concatenated(rows, axis: -1)
     }
 
-    /// Set `DARKBLOOM_INKLING2_FEATURES_ONE_COPY=0` to restore the four concatenation copies.
+    /// Set `DARKBLOOM_INKLING2_FEATURES_ONE_COPY=1` to fuse the four concatenation copies (default OFF).
     static let featuresOneCopyEnabled = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_FEATURES_ONE_COPY", default: true)
+        "DARKBLOOM_INKLING2_FEATURES_ONE_COPY", default: false)
 
     private static let featuresOneCopyKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_features_one_copy",

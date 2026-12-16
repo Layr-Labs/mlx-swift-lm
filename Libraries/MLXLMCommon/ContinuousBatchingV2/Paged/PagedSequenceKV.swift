@@ -506,8 +506,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         let srcPos = absoluteOffset - 1
         let dstPos = absoluteOffset - 1 - span
         precondition(
-            span >= 1 && dstPos >= baseOffset,
-            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), span \(span))")
+            span >= 1 && dstPos >= baseOffset && dstPos >= oldestValidPosition,
+            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), span \(span), oldestValid \(oldestValidPosition))"
+        )
         let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
         let s = pool.config.pageSize
         let dstLogical = dstPos / s
@@ -519,15 +520,16 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         rollback(span)
     }
 
-    /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default on; 0 = off): promote every
+    /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default OFF; 1 = opt-in): promote every
     /// eligible row of one storage group with one gather and one write over
     /// all rows' slots (the same transfer kernels and bytes as the per-row
     /// path), instead of one gather and one write per row.
-    public static let siblingPromotionBatched: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    private static let siblingPromotionBatchedFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH", default: false)
+    @TaskLocal public static var siblingPromotionBatchedOverride: Bool? = nil
+    public static var siblingPromotionBatched: Bool {
+        siblingPromotionBatchedOverride ?? siblingPromotionBatchedFromEnvironment
+    }
 
     /// `promoteSiblingBranch(span:)` for a set of rows. Rows that share a segmented,
     /// unquantized, symmetric group are copied together: all source slots are

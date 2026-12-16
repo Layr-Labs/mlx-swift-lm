@@ -1245,7 +1245,6 @@ public struct CBv2MTPRoundAuditLog: Sendable {
 
     public mutating func append(_ record: CBv2MTPRoundAuditRecord) {
         if storage.count < capacity {
-            if storage.isEmpty { storage.reserveCapacity(capacity) }
             storage.append(record)
             return
         }

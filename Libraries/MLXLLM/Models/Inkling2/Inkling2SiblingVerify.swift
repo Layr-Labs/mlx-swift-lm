@@ -27,38 +27,13 @@ public enum Inkling2SiblingVerify {
     }
 
     private static let envEnabled: Bool = parseBoolEnv(
-        "DARKBLOOM_INKLING2_SIBLING_VERIFY", default: true)
+        "DARKBLOOM_INKLING2_SIBLING_VERIFY", default: false)
 
-    private static let overrideLock = NSLock()
-    private nonisolated(unsafe) static var _enabledOverrideForTesting: Bool? = nil
-
-    /// Test-only scoped override for `DARKBLOOM_INKLING2_SIBLING_VERIFY` (propagates across GCD queues).
-    static func withEnabledOverrideForTesting<T>(_ value: Bool?, _ body: () throws -> T) rethrows
-        -> T
-    {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try body()
-    }
-
-    static func withEnabledOverrideForTesting<T>(
-        _ value: Bool?, _ body: () async throws -> T
-    ) async rethrows -> T {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try await body()
-    }
+    /// Test-only scoped override for `DARKBLOOM_INKLING2_SIBLING_VERIFY`.
+    @TaskLocal public static var enabledOverride: Bool? = nil
 
     public static var enabled: Bool {
-        overrideLock.withLock { _enabledOverrideForTesting } ?? envEnabled
+        enabledOverride ?? envEnabled
     }
 
     /// Minimum `p(d0_top2)` required to fork slot 2 to `d0_top2` when `p2 > p1 * p_step1`.

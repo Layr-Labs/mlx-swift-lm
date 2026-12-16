@@ -39,98 +39,74 @@ public enum CBv2MTPSiblingVerifyFlag {
     @TaskLocal public static var current: Value? = nil
 }
 
-/// Master rollback switch for Inkling 2 post-verify overlap (`DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`
-/// disables deferred post-finalize bookkeeping, early context projection, device-outcome speculation,
-/// prebuild, deferred recurrent drop, and prelaunch).
+/// Shared canonical environment parser for ContinuousBatchingV2 MTP switches
+/// (trimmed, lowercased; explicit opt-in/opt-out words).
+enum CBv2MTPEnv {
+    static func bool(
+        _ key: String, default fallback: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard let raw = environment[key] else { return fallback }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return fallback }
+        if ["1", "true", "on", "yes"].contains(trimmed) { return true }
+        if ["0", "false", "off", "no"].contains(trimmed) { return false }
+        return fallback
+    }
+
+    static func int(
+        _ key: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int? {
+        guard let raw = environment[key] else { return nil }
+        return Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func double(
+        _ key: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Double? {
+        guard let raw = environment[key] else { return nil }
+        guard let v = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite
+        else { return nil }
+        return v
+    }
+}
+
+/// Master opt-in switch for Inkling 2 post-verify overlap (`DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=1`
+/// enables deferred post-finalize bookkeeping, early context projection, and device-outcome
+/// speculation; defaults OFF for SDK safety).
 public enum CBv2MTPPostVerifyOverlap {
     static let envKey = "DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP"
 
     static func parseEnabled(_ raw: String?) -> Bool {
-        guard let raw else { return true }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return true }
-        return !["0", "false", "off", "no"].contains(trimmed)
+        CBv2MTPEnv.bool(envKey, default: false, environment: raw.map { [envKey: $0] } ?? [:])
     }
 
-    private static let enabledFromEnvironment: Bool = parseEnabled(
-        ProcessInfo.processInfo.environment[envKey])
+    private static let enabledFromEnvironment: Bool = CBv2MTPEnv.bool(envKey, default: false)
 
-    private static let overrideLock = NSLock()
-    private nonisolated(unsafe) static var _enabledOverrideForTesting: Bool? = nil
-
-    static func withEnabledOverrideForTesting<T>(_ value: Bool?, _ body: () throws -> T) rethrows
-        -> T
-    {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try body()
-    }
-
-    static func withEnabledOverrideForTesting<T>(
-        _ value: Bool?, _ body: () async throws -> T
-    ) async rethrows -> T {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try await body()
-    }
+    @TaskLocal public static var enabledOverride: Bool? = nil
 
     public static var enabled: Bool {
-        overrideLock.withLock { _enabledOverrideForTesting } ?? enabledFromEnvironment
+        enabledOverride ?? enabledFromEnvironment
     }
 }
 
-/// Rollback switch for intra-request prompt suffix lookup (`DARKBLOOM_INKLING2_PROMPT_SAM=0`
-/// disables suffix lookup entirely).
+/// Opt-in switch for intra-request prompt suffix lookup (`DARKBLOOM_INKLING2_PROMPT_SAM=1`
+/// enables bounded per-request suffix lookup; defaults OFF for SDK safety).
 public enum CBv2PromptSAM {
     static let envKey = "DARKBLOOM_INKLING2_PROMPT_SAM"
 
     static func parseEnabled(_ raw: String?) -> Bool {
-        guard let raw else { return true }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return true }
-        return !["0", "false", "off", "no"].contains(trimmed)
+        CBv2MTPEnv.bool(envKey, default: false, environment: raw.map { [envKey: $0] } ?? [:])
     }
 
-    private static let enabledFromEnvironment: Bool = parseEnabled(
-        ProcessInfo.processInfo.environment[envKey])
+    private static let enabledFromEnvironment: Bool = CBv2MTPEnv.bool(envKey, default: false)
 
-    private static let overrideLock = NSLock()
-    private nonisolated(unsafe) static var _enabledOverrideForTesting: Bool? = nil
-
-    static func withEnabledOverrideForTesting<T>(_ value: Bool?, _ body: () throws -> T) rethrows
-        -> T
-    {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try body()
-    }
-
-    static func withEnabledOverrideForTesting<T>(
-        _ value: Bool?, _ body: () async throws -> T
-    ) async rethrows -> T {
-        let prev = overrideLock.withLock {
-            let old = _enabledOverrideForTesting
-            _enabledOverrideForTesting = value
-            return old
-        }
-        defer { overrideLock.withLock { _enabledOverrideForTesting = prev } }
-        return try await body()
-    }
+    @TaskLocal public static var enabledOverride: Bool? = nil
 
     public static var enabled: Bool {
-        overrideLock.withLock { _enabledOverrideForTesting } ?? enabledFromEnvironment
+        enabledOverride ?? enabledFromEnvironment
     }
 }
 

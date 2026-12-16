@@ -158,7 +158,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     relativeWidth: inputs.relativeProjection.dim(0), window: pages.window),
                 // Bound (unlimited outside row-limited rounds) for every batch-1 window, so
                 // one pipeline serves both.
-                liveRows: b == 1 && l > 1 ? Inkling2RowSkip.rows : nil,
+                liveRows: b == 1 && l > 1 ? Inkling2RowSkip.current : nil,
                 outputGate: tailOnly ? nil : inputs.outputGate)
             inputs.outputGateApplied?.value = result.outputGateApplied
             return (result.output, result.writeFence)

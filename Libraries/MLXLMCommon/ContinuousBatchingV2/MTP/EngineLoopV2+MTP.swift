@@ -151,9 +151,8 @@ extension EngineLoopV2 {
             if CBv2MTPPostVerifyOverlap.enabled,
                 let verify = graph.verify, verify.k == 2 || verify.k == 3, !verify.skippedDrafter,
                 Self.mtpPostVerifySpeculationEnabled, nativeShutdownState == nil,
-                verify.rows.count == 1, !verify.hasAcceptMask,
-                verify.shortlistIDs == nil, verify.constraintLogits == nil,
-                verify.rows[0].freeSpan == nil, let state = verify.rows[0].assistantState,
+                mtpAllowsDeviceOutcomeSpeculation(verify),
+                let state = verify.rows[0].assistantState,
                 let projector = mtp.drafter as? any CBv2MTPEarlyProjecting,
                 let projected = projector.projectVerifyFeatures(
                     verify.lastHidden, depth: verify.k, requestState: state)

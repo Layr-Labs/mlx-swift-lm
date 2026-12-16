@@ -85,49 +85,23 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     static let naxRc1Cap: Int = parseNaxRc1Cap()
 
-    /// NAX draft-token seeding (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX`: 0 = off, 1 = seed only, 2 = seed + L2R abort; default 2).
+    /// NAX draft-token seeding (`DARKBLOOM_INKLING2_DRAFT_SEED_NAX`: 0 = off, 1 = seed only, 2 = seed + L2R abort; default 0 = off).
     static let draftSeedNaxMode: Int = {
-        guard let s = Inkling2Env.lowercased("DARKBLOOM_INKLING2_DRAFT_SEED_NAX") else { return 2 }
+        guard let s = Inkling2Env.lowercased("DARKBLOOM_INKLING2_DRAFT_SEED_NAX") else { return 0 }
         if ["0", "false", "off", "no"].contains(s) { return 0 }
         if s == "1" { return 1 }
         if s == "2" { return 2 }
-        return 2
+        return 0
     }()
 
-    /// Master rollback switch for DSpark shortlist Q3 / 2.25-bpw VQ + 1TPR fold kernels
-    /// (`DARKBLOOM_INKLING2_DSPARK_VQ=0`, default ON).
+    /// Master opt-in switch for DSpark shortlist Q3 / 2.25-bpw VQ + 1TPR fold kernels
+    /// (`DARKBLOOM_INKLING2_DSPARK_VQ=1`, default OFF for SDK safety).
     static let dsparkVQEnabledFromEnvironment: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_DSPARK_VQ", default: true)
-    private static let dsparkVQOverrideLock = NSLock()
-    private nonisolated(unsafe) static var _dsparkVQOverrideForTesting: Bool? = nil
-
-    static func withDsparkVQOverrideForTesting<T>(_ value: Bool?, _ body: () throws -> T) rethrows
-        -> T
-    {
-        let prev = dsparkVQOverrideLock.withLock {
-            let old = _dsparkVQOverrideForTesting
-            _dsparkVQOverrideForTesting = value
-            return old
-        }
-        defer { dsparkVQOverrideLock.withLock { _dsparkVQOverrideForTesting = prev } }
-        return try body()
-    }
-
-    static func withDsparkVQOverrideForTesting<T>(
-        _ value: Bool?, _ body: () async throws -> T
-    ) async rethrows -> T {
-        let prev = dsparkVQOverrideLock.withLock {
-            let old = _dsparkVQOverrideForTesting
-            _dsparkVQOverrideForTesting = value
-            return old
-        }
-        defer { dsparkVQOverrideLock.withLock { _dsparkVQOverrideForTesting = prev } }
-        return try await body()
-    }
+        "DARKBLOOM_INKLING2_DSPARK_VQ", default: false)
+    @TaskLocal static var dsparkVQOverride: Bool? = nil
 
     static var dsparkVQActive: Bool {
-        dsparkVQOverrideLock.withLock { _dsparkVQOverrideForTesting }
-            ?? dsparkVQEnabledFromEnvironment
+        dsparkVQOverride ?? dsparkVQEnabledFromEnvironment
     }
 
     @TaskLocal static var currentLiveRows: CBv2MTPVerificationRowLimit.Value? = nil
@@ -135,23 +109,31 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private final class NonNAXKernelSourceRegistry: @unchecked Sendable {
         private let lock = NSLock()
         private var sources: [String: String] = [:]
+        private var owners: [String: String] = [:]
 
-        func register(_ name: String, source: String) {
-            lock.withLock { sources[name] = source }
+        func register(_ name: String, source: String, owner: String) {
+            lock.withLock {
+                sources[name] = source
+                owners[name] = owner
+            }
         }
 
         func source(for name: String) -> String? {
             lock.withLock { sources[name] }
         }
 
-        var registeredNames: Set<String> {
-            lock.withLock { Set(sources.keys) }
+        func registeredNames(owner: String) -> Set<String> {
+            lock.withLock { Set(owners.compactMap { $0.value == owner ? $0.key : nil }) }
         }
     }
 
     private static let nonNAXKernelRegistry = NonNAXKernelSourceRegistry()
 
-    private static func nonNAXMetalKernel(
+    static func nonNAXKernelSource(named name: String) -> String? {
+        nonNAXKernelRegistry.source(for: name)
+    }
+
+    internal static func nonNAXMetalKernel(
         name: String,
         inputNames: [String],
         outputNames: [String],
@@ -159,9 +141,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         header: String = "",
         ensureRowContiguous: Bool = true,
         atomicOutputs: Bool = false,
-        mutableInputs: [String] = []
+        mutableInputs: [String] = [],
+        owner: String? = nil
     ) -> MLXFast.MLXFastKernel {
-        nonNAXKernelRegistry.register(name, source: source)
+        let resolvedOwner =
+            owner ?? (name.hasPrefix("inkling2_dspark_") ? "certified_dspark" : "certified")
+        nonNAXKernelRegistry.register(name, source: source, owner: resolvedOwner)
         return MLXFast.metalKernel(
             name: name,
             inputNames: inputNames,
@@ -180,7 +165,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static func threadgroupBytes(inKernelSource source: String, constants: [String: Int]) -> Int {
         let typeSizes: [String: Int] = [
             "uchar": 1, "char": 1,
-            "ushort": 2, "short": 2, "half": 2, "bfloat": 2,
+            "ushort": 2, "short": 2, "half": 2, "bfloat": 2, "bfloat16_t": 2,
             "float": 4, "uint": 4, "int": 4, "atomic_uint": 4,
             "ulong": 8, "long": 8, "half4": 8, "float2": 8, "uint2": 8,
             "float4": 16, "uint4": 16,
@@ -210,11 +195,62 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 trimmed = String(trimmed.dropFirst().dropLast())
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if let qIdx = trimmed.firstIndex(of: "?"), let cIdx = trimmed.firstIndex(of: ":") {
-                let cond = evalExpr(String(trimmed[..<qIdx]))
-                let tBranch = evalExpr(String(trimmed[trimmed.index(after: qIdx) ..< cIdx]))
-                let fBranch = evalExpr(String(trimmed[trimmed.index(after: cIdx)...]))
-                return cond != 0 ? tBranch : fBranch
+            // Top-level ternary `cond ? t : f` (respecting nested parentheses & ternaries).
+            do {
+                var depth = 0
+                var qIdx: String.Index? = nil
+                var qNested = 0
+                var cIdx: String.Index? = nil
+                for idx in trimmed.indices {
+                    let ch = trimmed[idx]
+                    if ch == "(" {
+                        depth += 1
+                    } else if ch == ")" {
+                        depth -= 1
+                    } else if depth == 0 {
+                        if ch == "?" {
+                            if qIdx == nil { qIdx = idx } else { qNested += 1 }
+                        } else if ch == ":", qIdx != nil {
+                            if qNested == 0 {
+                                cIdx = idx
+                                break
+                            }
+                            qNested -= 1
+                        }
+                    }
+                }
+                if let qIdx, let cIdx {
+                    let cond = evalExpr(String(trimmed[..<qIdx]))
+                    let tBranch = evalExpr(String(trimmed[trimmed.index(after: qIdx) ..< cIdx]))
+                    let fBranch = evalExpr(String(trimmed[trimmed.index(after: cIdx)...]))
+                    return cond != 0 ? tBranch : fBranch
+                }
+            }
+            // Top-level comparisons (<=, >=, ==, !=, <, >).
+            for op in ["<=", ">=", "==", "!=", "<", ">"] {
+                var depth = 0
+                var idx = trimmed.startIndex
+                while idx < trimmed.endIndex {
+                    let ch = trimmed[idx]
+                    if ch == "(" {
+                        depth += 1
+                    } else if ch == ")" {
+                        depth -= 1
+                    } else if depth == 0, trimmed[idx...].hasPrefix(op) {
+                        let lhs = evalExpr(String(trimmed[..<idx]))
+                        let rhsStart = trimmed.index(idx, offsetBy: op.count)
+                        let rhs = evalExpr(String(trimmed[rhsStart...]))
+                        switch op {
+                        case "<=": return lhs <= rhs ? 1 : 0
+                        case ">=": return lhs >= rhs ? 1 : 0
+                        case "==": return lhs == rhs ? 1 : 0
+                        case "!=": return lhs != rhs ? 1 : 0
+                        case "<": return lhs < rhs ? 1 : 0
+                        default: return lhs > rhs ? 1 : 0
+                        }
+                    }
+                    idx = trimmed.index(after: idx)
+                }
             }
             // Split on top-level + / - first, then * / /.
             var depth = 0
@@ -288,6 +324,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// - `exactKernel` / `exactSelect` / `exactTau` / `exactTauFast` / `adaptiveExactSelect`: `RB <= 8`, `SK <= 8`
     /// Used by unit tests to enforce the `<= 24,576 B` (`24 KB`) M1–M4 ceiling directly against the
     /// live MSL `threadgroup` declarations.
+    static func nonNAXRegisteredKernelNames(owner: String) -> Set<String> {
+        nonNAXKernelRegistry.registeredNames(owner: owner)
+    }
+
     static func nonNAXKernelThreadgroupBytes() -> [String: Int] {
         // Ensure every non-NAX kernel static is initialized and registered with its live MSL source.
         _ = (
@@ -327,7 +367,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ("inkling2_certified_race_final", [:]),
             ("inkling2_certified_mask", [:]),
         ]
-        let registered = nonNAXKernelRegistry.registeredNames
+        let registered = nonNAXRegisteredKernelNames(owner: "certified")
         let audited = Set(specs.map(\.name))
         precondition(
             audited == registered,
@@ -361,6 +401,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ("inkling2_dspark_base_q3_gemv", [:]),
             ("inkling2_dspark_base", [:]),
         ]
+        let registered = nonNAXRegisteredKernelNames(owner: "certified_dspark")
+        let audited = Set(specs.map(\.name))
+        precondition(
+            audited == registered,
+            "dsparkNonNAXKernelThreadgroupBytes spec mismatch: missing=\(registered.subtracting(audited)) extra=\(audited.subtracting(registered))"
+        )
         var result: [String: Int] = [:]
         for spec in specs {
             guard let source = nonNAXKernelRegistry.source(for: spec.name) else {
@@ -415,8 +461,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     private static var dsparkShortlistVQEnabled: Bool { dsparkVQActive }
     private static let dsparkQ4EnabledFromEnvironment: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_CERTIFIED_DSPARK_Q4", default: true)
-    private static var dsparkQ4Enabled: Bool { dsparkVQActive && dsparkQ4EnabledFromEnvironment }
+        "DARKBLOOM_INKLING2_CERTIFIED_DSPARK_Q4", default: false)
+    @TaskLocal static var dsparkQ4Override: Bool? = nil
+    private static var dsparkQ4Enabled: Bool {
+        dsparkVQActive && (dsparkQ4Override ?? dsparkQ4EnabledFromEnvironment)
+    }
     private static let dsparkShortlistBits: Int = parseIntSwitch(
         "DARKBLOOM_INKLING2_CERTIFIED_DSPARK_BITS", default: 3, valid: { $0 == 3 || $0 == 4 })
 
@@ -2713,9 +2762,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static func parseCertifiedBM(
         environment: [String: String] = Inkling2Env.current
     ) -> Int {
-        Inkling2Env.int(
-            "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8,
-            valid: { $0 == 4 || $0 == 8 }, environment: environment)
+        let parsed = Inkling2Env.int(
+            "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8, environment: environment)
+        return (parsed == 4 || parsed == 8) ? parsed : 8
     }
 
     private static let certifiedBM: Int = parseCertifiedBM()
@@ -4619,7 +4668,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let prep = Self.launchCache.launch(
             LaunchKey(
                 kind: 20, a: r, b: columns, c: rows,
-                d: (sk << 4) | (prepTGs << 8) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0)
+                d: (prepTGs << 10) | (sk << 4) | (allowL2RAbort ? 8 : 0) | (hasLR ? 4 : 0)
                     | (hasDraft ? 2 : 0) | dSmall)
         ) {
             Self.prepH256SeedNaxKernel.prepare(
@@ -5564,15 +5613,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private func shortlistQ4(for list: MLXArray) -> (
         codes: MLXArray, scales: MLXArray, rowScale: MLXArray
     ) {
-        shortlistQ4Lock.withLock {
-            if let c = cachedShortlistQ4, c.list === list {
-                return (c.codes4, c.scales4, c.rowScale4)
+        if let cached = shortlistQ4Lock.withLock({
+            cachedShortlistQ4.flatMap {
+                $0.list === list ? ($0.codes4, $0.scales4, $0.rowScale4) : nil
             }
-            let idx = list.asType(.int32)
-            let c4 = take(codes4, idx, axis: 0)
-            let s4 = take(scales4, idx, axis: 0)
-            let rs4 = take(rowScale4, idx, axis: 0)
-            eval(c4, s4, rs4)
+        }) {
+            return cached
+        }
+        let idx = list.asType(.int32)
+        let c4 = take(codes4, idx, axis: 0)
+        let s4 = take(scales4, idx, axis: 0)
+        let rs4 = take(rowScale4, idx, axis: 0)
+        eval(c4, s4, rs4)
+        return shortlistQ4Lock.withLock {
+            if let existing = cachedShortlistQ4, existing.list === list {
+                return (existing.codes4, existing.scales4, existing.rowScale4)
+            }
             cachedShortlistQ4 = ShortlistQ4(list: list, codes4: c4, scales4: s4, rowScale4: rs4)
             return (c4, s4, rs4)
         }
@@ -5582,37 +5638,50 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// FWHT-256 antipodal 4D-VQ (`2.25 bpw`, `-15.2 MB/round` vs Q3) when enabled and `naxWBar`
     /// is available, otherwise stock 3-bit LM8-g32-s4.
     private func shortlistQ3(for list: MLXArray) -> ShortlistQ3 {
-        shortlistQ4Lock.withLock {
-            if let c = cachedShortlistQ3, c.list === list { return c }
-            let n = list.dim(0)
-            let blks = (n + 3) / 4
-            let ni = columns / 256
-            if Self.dsparkShortlistVQEnabled, columns <= 4096, let wBar = naxWBar {
-                let out = Self.packShortlistVQKernel(
-                    [weight, list, wBar],
-                    template: [("K", columns), ("N", n)],
-                    grid: (blks * 128, 1, 1), threadGroup: (128, 1, 1),
-                    outputShapes: [[blks, ni * 64], [blks, ni * 8], [blks, 4]],
-                    outputDTypes: [.uint32, .uint32, .float32])
-                eval(out[0], out[1], out[2])
-                let built = ShortlistQ3(
-                    list: list, codes3: out[0], scales3: out[1], rowScale3: out[2], isVQ225: true)
-                cachedShortlistQ3 = built
-                return built
-            }
-            let tgs = (blks + 3) / 4
-            let out = Self.packShortlistQ3Kernel(
-                [weight, list],
+        if let cached = shortlistQ4Lock.withLock({
+            cachedShortlistQ3.flatMap { $0.list === list ? $0 : nil }
+        }) {
+            return cached
+        }
+        let n = list.dim(0)
+        let blks = (n + 3) / 4
+        let ni = columns / 256
+        let built: ShortlistQ3
+        if Self.dsparkShortlistVQEnabled, columns <= 4096, let wBar = naxWBar {
+            let out = Self.packShortlistVQKernel(
+                [weight, list, wBar],
                 template: [("K", columns), ("N", n)],
-                grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
-                outputShapes: [[blks, ni * 96], [blks, ni * 4], [blks, 4]],
+                grid: (blks * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[blks, ni * 64], [blks, ni * 8], [blks, 4]],
                 outputDTypes: [.uint32, .uint32, .float32])
             eval(out[0], out[1], out[2])
-            let built = ShortlistQ3(
+            built = ShortlistQ3(
+                list: list, codes3: out[0], scales3: out[1], rowScale3: out[2], isVQ225: true)
+        } else {
+            let tgs = (blks + 3) / 4
+            let out = packShortlistVQEnabledFallback(
+                list: list, blks: blks, ni: ni, tgs: tgs, n: n)
+            built = ShortlistQ3(
                 list: list, codes3: out[0], scales3: out[1], rowScale3: out[2], isVQ225: false)
+        }
+        return shortlistQ4Lock.withLock {
+            if let existing = cachedShortlistQ3, existing.list === list { return existing }
             cachedShortlistQ3 = built
             return built
         }
+    }
+
+    private func packShortlistVQEnabledFallback(
+        list: MLXArray, blks: Int, ni: Int, tgs: Int, n: Int
+    ) -> [MLXArray] {
+        let out = Self.packShortlistQ3Kernel(
+            [weight, list],
+            template: [("K", columns), ("N", n)],
+            grid: (tgs * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[blks, ni * 96], [blks, ni * 4], [blks, 4]],
+            outputDTypes: [.uint32, .uint32, .float32])
+        eval(out[0], out[1], out[2])
+        return out
     }
 
     func prepareDSparkShortlistQ3(bits: Int, list: MLXArray) -> ShortlistQ3? {
@@ -5631,7 +5700,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let n = list.dim(0)
         let blks = (n + 3) / 4
         let ni = columns / 256
-        let wBar = naxWBar ?? weight.asType(.float32).mean(axis: 0)
+        let wBar: MLXArray
+        if let existing = naxWBar {
+            wBar = existing
+        } else {
+            // Chunked FP32 row mean avoids materializing a full `[rows, columns]` FP32 copy.
+            let chunkRows = 4096
+            var acc = MLXArray.zeros([columns], dtype: .float32)
+            for start in stride(from: 0, to: rows, by: chunkRows) {
+                let end = min(start + chunkRows, rows)
+                acc = acc + weight[start ..< end].asType(.float32).sum(axis: 0)
+            }
+            wBar = acc / Float(rows)
+        }
         let packed = Self.packShortlistVQKernel(
             [weight, list, wBar],
             template: [("K", columns), ("N", n)],
@@ -5764,7 +5845,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         let (codes, scales, rsc, effectiveBits, listed, listInput):
             (MLXArray, MLXArray, MLXArray, Int, Bool, MLXArray)
         let empty = Self.emptyU32
-        if bits == 8 || !Self.dsparkVQActive {
+        if bits == 8 || !Self.dsparkVQActive || ((bits == 5 || bits == 6) && list == nil) {
             (codes, scales, rsc, effectiveBits, listed, listInput) = (
                 codes8, scales8, rowScale4, 8, list != nil, list ?? empty
             )

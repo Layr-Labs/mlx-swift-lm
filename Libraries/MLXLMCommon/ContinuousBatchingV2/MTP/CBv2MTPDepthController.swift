@@ -1193,9 +1193,7 @@ enum CBv2MTPFastAdaptiveConfig {
     /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
     static let envAdaptiveDepth: Bool? = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_DEPTH"]
-        else {
-            return nil
-        }
+        else { return nil }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ["1", "true", "yes", "on"].contains(normalized) { return true }
         if ["0", "false", "no", "off"].contains(normalized) { return false }
@@ -1210,28 +1208,29 @@ enum CBv2MTPFastAdaptiveConfig {
     /// Lower bound on selected draft depth when output budget allows
     /// (`DARKBLOOM_INKLING2_ADAPTIVE_MIN_DEPTH`, default `2`, clamped to `1...maximumDepth`).
     static let minDepth: Int = {
-        guard
-            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_MIN_DEPTH"],
-            let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        else { return 2 }
+        guard let value = CBv2MTPEnv.int("DARKBLOOM_INKLING2_ADAPTIVE_MIN_DEPTH") else { return 2 }
         return min(max(value, 1), maximumDepth)
     }()
 
     /// Prior pseudocount strength for the per-position Beta-EWMA estimator
     /// (`DARKBLOOM_INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `2.0`).
     static let priorStrength: Double = {
-        guard
-            let raw = ProcessInfo.processInfo.environment[
-                "DARKBLOOM_INKLING2_ADAPTIVE_PRIOR_STRENGTH"],
-            let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            value.isFinite, value > 0
+        guard let value = CBv2MTPEnv.double("DARKBLOOM_INKLING2_ADAPTIVE_PRIOR_STRENGTH"),
+            value > 0
         else { return 2.0 }
         return value
     }()
 
     /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
     /// (index `k - 1`), overridable via `DARKBLOOM_INKLING2_ADAPTIVE_COST_CURVE`.
-    static let defaultCostCurve: [Double] = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
+    static let defaultCostCurve: [Double] = {
+        let curve = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
+        precondition(
+            curve.count == maximumDepth,
+            "CBv2MTPFastAdaptiveConfig.defaultCostCurve must have maximumDepth (\(maximumDepth)) entries"
+        )
+        return curve
+    }()
 
     static let costCurve: [Double] = {
         guard

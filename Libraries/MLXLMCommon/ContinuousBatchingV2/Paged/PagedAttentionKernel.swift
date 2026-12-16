@@ -229,15 +229,7 @@ public enum PagedAttentionKernel {
     /// PTOK to `partitionTokens` — the pre-WS-6.4 behaviour, and the kill
     /// switch. Values above `partitionTargetLimit` are CLAMPED, not
     /// rejected.
-    private static let partitionTargetOverrideLock = NSLock()
-    private nonisolated(unsafe) static var _partitionTargetOverrideForTesting: Int? = nil
-
-    internal static var partitionTargetOverrideForTesting: Int? {
-        get { partitionTargetOverrideLock.withLock { _partitionTargetOverrideForTesting } }
-        set {
-            partitionTargetOverrideLock.withLock { _partitionTargetOverrideForTesting = newValue }
-        }
-    }
+    @TaskLocal internal static var partitionTargetOverrideForTesting: Int? = nil
 
     private static let partitionTargetThreadgroupsFromEnvironment: Int = partitionTarget(
         environment: ProcessInfo.processInfo.environment)

@@ -1,24 +1,40 @@
 ### Inkling 2 Mini: DSpark tree drafting, sibling verification, shortlist/VQ kernels, PromptSAM, and post-verify async overlap
 
-- Ports PR 4 from the frozen challenge winner (`ff3ebdaa`, stacked on `#599` @
-  `02a56e6f`, keeping PR 5 prewarm / parity bench cleanly separate and touching
-  zero `Package.*`, `mlx-swift`, or sibling-model files):
+- Ports PR 4 from the frozen challenge winner (`ff3ebdaa`, rebased cleanly onto
+  hardened `#599` @ `4c211883`, keeping PR 5 prewarm / parity bench cleanly
+  separate and touching zero `Package.*`, `mlx-swift`, `PagedSegmentTransfers`,
+  or sibling-model files):
+  - **Default-OFF SDK safety policy (matching PRs 1–3):**
+    - Every new PR 4 compute, quantization, unbudgeted memory, speculation,
+      overlap, and dynamic-tree switch defaults **OFF** in the SDK (`0 B`
+      additional default GPU residency; zero silent numerics, residency, or
+      command-buffer submission changes out of the box). Downstream
+      `d-inference` explicitly opts in per RAM tier.
+    - All test overrides use Swift `@TaskLocal` (zero process-global mutable
+      override statics; zero hot-path `NSLock` on `PagedAttentionKernel`).
   - **DSpark shortlist, Q3/2.25-bpw VQ base logits, and 1TPR SWAR folded head
     (`Inkling2DSparkShortlist.swift`, `Inkling2BytesCertified.swift`,
     `Inkling2DSpark.swift`, `Inkling2DSparkCBv2.swift`)**:
     - Ships the 60,274-token (`200,058`-vocab bitmap) `Inkling2DSparkShortlist`
-      (`DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` restores full-vocabulary
-      drafting).
+      (opt-in `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=1`, default OFF).
     - Adds `packShortlistQ3Kernel` / `dsparkShortlistQ3Kernel` (3-bit LM8-g32-s4
       non-NAX) and `packShortlistVQKernel` / `dsparkShortlistVQKernel` (M5 NAX
       `2.25 bpw` FWHT-256 antipodal 4D-VQ when `naxWBar != nil`), plus
       `packFold1TPRKernel` / `foldArgmax1TPRKernel` (1-thread-per-row SWAR
       SymQ2/SymQ4 folded head) and `<= 24,576 B` non-NAX threadgroup memory
-      ceilings across every Metal kernel.
-    - Guarded vector alignment for unaligned shortlist widths (`N % 4 != 0`)
-      and master rollback switch `DARKBLOOM_INKLING2_DSPARK_VQ=0` (evicting
-      caches via `Inkling2CertifiedHead.invalidateShortlistCaches()` /
-      `Inkling2Model.invalidateDecodeProjections()` / `deinit`).
+      ceilings audited directly from live registered MSL across every PR 4
+      kernel.
+    - Guarded vector alignment for unaligned shortlist widths (`N % 4 != 0`),
+      Metal `static_assert` invariants (`!(SILU_MUL && SK > 1)`, `NSG == 1`,
+      `R == 256`, `HALF / 32 <= 4`, `M <= 8`), templated `VOCAB_LIMIT`,
+      ceiling bit-packed strides, and full derived-weight eviction on
+      `Inkling2DSparkModel.update(parameters:)` / `invalidateDerivedWeights()`
+      / `Inkling2CertifiedHead.invalidateShortlistCaches()` / `deinit`.
+    - Opt-in switches (all default OFF / 16-bit):
+      `DARKBLOOM_INKLING2_DSPARK_VQ=1`, `DARKBLOOM_INKLING2_CERTIFIED_DSPARK_Q4=1`,
+      `DARKBLOOM_INKLING2_DSPARK_BITS`, `DARKBLOOM_INKLING2_DSPARK_FUSED_KERNELS=1`,
+      `DARKBLOOM_INKLING2_DSPARK_APPROX_BASE`, `DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV=1`,
+      `DARKBLOOM_INKLING2_DSPARK_NAX_MLP=1`, `DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT=1`.
   - **Dynamic sibling tree drafting & verification (`Inkling2SiblingVerify.swift`,
     `Inkling2DSpark.swift`, `Inkling2DSparkDrafter.swift`,
     `Inkling2PagedAttentionCore.swift`,
@@ -32,23 +48,25 @@
     - Supports `W=3` root-fork (`[carry, d1_top1, d1_top2]`) and `W=4`
       root-fork (`[carry, d1_top1, d2_top1, d1_top2]`) / depth-1 fork
       (`[carry, d1_top1, d2_top1, d2_top2]`) with bit-exact paged KV branch
-      promotion (`promoteSiblingBranch`) and conv write-fence synchronization
+      promotion (`promoteSiblingBranch`, checking `dstPos >= oldestValidPosition`
+      on sliding-window ring wrap) and conv write-fence synchronization
       (`syncWriteFences`).
-    - Rollback switch: `DARKBLOOM_INKLING2_SIBLING_VERIFY=0` (default ON;
-      disables both `k3Enabled` and `k3Depth1Enabled`).
+    - Opt-in switches (default OFF): `DARKBLOOM_INKLING2_SIBLING_VERIFY=1`
+      (gates both `k3Enabled` and `k3Depth1Enabled`),
+      `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH=1`.
   - **Dynamic verification row-skipping (`Inkling2RowSkip.swift`,
     `CBv2MTPVerificationRowLimit.swift`, `Inkling2CBv2.swift`,
     `Inkling2KernelsExperts.swift`, `Inkling2KernelsLayer.swift`,
     `Inkling2Model.swift`, `CBv2CertifiedTokens.swift`, `EngineLoopV2+MTP*.swift`)**:
     - Skips unused verify-window rows when a round's device-resolved row count
-      is shorter than the compiled window (`DARKBLOOM_INKLING2_ROW_SKIP=0`
-      disables).
+      is shorter than the compiled window (opt-in `DARKBLOOM_INKLING2_ROW_SKIP=1`,
+      default OFF).
   - **Per-request prompt suffix n-gram drafting (`CBv2PromptSAM.swift`,
     `CBv2MTPRoundDriver.swift`, `EngineLoopV2+MTP*.swift`)**:
     - Bounded per-request 4-gram/8-gram suffix index (`maxPromptTokens =
       32,768`, `maxActiveRequests = 32`, strict per-request isolation, evicted
       on completion/cancellation/eviction and driver `reset()`).
-    - Rollback switch: `DARKBLOOM_INKLING2_PROMPT_SAM=0` (default ON).
+    - Opt-in switch (default OFF): `DARKBLOOM_INKLING2_PROMPT_SAM=1`.
   - **Post-verify device-outcome speculation overlap & prefill CB limits
     (`MTPContractsV2.swift`, `CBv2MTPRoundDriver.swift`,
     `CBv2MTPDepthController.swift`, `CBv2DecodeCommandBuffers.swift`,
@@ -57,44 +75,38 @@
     - Uses `CBv2MTPDeviceOutcomeSpeculating` / `CBv2MTPEarlyProjecting`
       (`mtpSpeculateDeviceOutcomeAfterVerify(_:driver:earlyContext:)`) with zero
       symbol collision against `#580`'s `CBv2MTPPostVerifySpeculating` /
-      `mtpSpeculateAfterVerify`.
+      `mtpSpeculateAfterVerify`, invalidating `verify.targetTokens` on
+      `deferredNonFinite != nil` and guarding early-context speculation on
+      greedy / no-constraint / no-stopStrings / remaining-budget headroom.
     - Overlaps single-slot DSpark speculation and `pendingMTPPostFinalize` with
-      the target's verify command buffer (`DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`
-      disables).
+      the target's verify command buffer (opt-in switches, all default OFF:
+      `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=1`,
+      `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC=1`,
+      `DARKBLOOM_CBV2_MTP_PRELAUNCH=1`,
+      `DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP=1`,
+      `DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT=1`).
     - Adds `CBv2DecodeCommandBuffers.prefillCommandBufferLimits` (`nil` by
-      default for all models, delegating to PR 1's canonical
-      `Inkling2PrefillSwitches` for `DARKBLOOM_INKLING2_PREFILL_CB_OPS`: unset
-      or `<= 0` keeps MLX defaults, positive `N` sets
-      `(operations: N, megabytes: 1 << 20)`).
-    - Migrates every `Libraries/MLXLLM/Models/Inkling2/` env switch onto
-      `Inkling2Env` (zero raw `ProcessInfo.processInfo.environment` reads
-      outside `Inkling2Env.swift`) with a single canonical `DARKBLOOM_*` name
-      per switch, and defaults untested M5 NAX DSpark MLP
-      (`DARKBLOOM_INKLING2_DSPARK_NAX_MLP`) and direct-KV SDPA
-      (`DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT`) paths OFF (opt-in `=1`).
+      default; long-prefill preserves baseline `(operations: 0, megabytes: 0)`
+      unless opted in via `DARKBLOOM_INKLING2_PREFILL_CB_OPS`), and bounds
+      `DARKBLOOM_INKLING2_MTP_CB_MB` default to `1024 MiB` (replacing `1 TiB`).
+    - Consolidates all env parsing onto `Inkling2Env` (0 raw
+      `ProcessInfo.processInfo.environment` reads outside `Inkling2Env.swift`
+      in `Libraries/MLXLLM/Models/Inkling2/`) and `CBv2MTPEnv`.
 - **Resident GPU memory note (production Inkling 2 Mini geometry: `V = 200,058`,
   `M = 60,274`, `K = 2,304`, `R = 256`):**
-  - Target-only (no DSpark drafter loaded): **`0 B`** additional GPU residency.
-  - `Inkling2DSparkShortlist` (`rows`, `tokens`, `foldBias`, Q4 `foldWeight` /
-    `foldScales` / `foldBiases`): **`9,282,196 B` (`8.85 MiB`)**.
-  - `Inkling2DSparkFoldedHead` `shortlistFoldW` + `shortlistFoldScales` (SymQ2
-    default, `blks = 1,884`): **`4,340,736 B` (`4.14 MiB`)**.
-  - `Inkling2CertifiedHead.ShortlistQ3` (`blks = 15,069`, `ni = 9`, built lazily
-    when `DARKBLOOM_INKLING2_DSPARK_VQ != 0`):
-    - Default (non-NAX 3-bit LM8-g32-s4, because PR 3 defaults
-      `DARKBLOOM_INKLING2_CERTIFIED_NAX` OFF): **`54,489,504 B`
-      (`51.97 MiB`)** -> combined shortlist + 1TPR fold total
-      **`68,112,436 B` (`64.96 MiB`)**.
-    - Opt-in M5 NAX (`DARKBLOOM_INKLING2_CERTIFIED_NAX=1` on M5, `2.25 bpw`
-      VQ225): **`39,299,952 B` (`37.48 MiB`)** -> combined shortlist + 1TPR
-      fold total **`52,922,884 B` (`50.47 MiB`)**.
-  - `DARKBLOOM_INKLING2_DSPARK_VQ=0` drops `shortlistFold` + `ShortlistQ3` to
-    `9,282,196 B` (`8.85 MiB`); `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` drops
-    all shortlist residency to **`0 B`**.
-  - DSpark Layer-0 seed tables (`seedTable` / `rowExactSeedTable`, `~1.92 GiB`)
-    remain **`0 B` by default** (gated by PR 3's default-OFF
-    `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1` + `>= 96 GiB` host RAM).
-  - `CBv2PromptSAM` is CPU-only (`0 B` GPU) and bounded to 32 active requests
-    x 32,768 tokens.
-- Tests: `Inkling2DSparkTreeAndOverlapSwitchesTests`,
-  `Inkling2DSparkTreeAndOverlapPR4Tests`.
+  - Default SDK configuration (all PR 4 opt-in switches OFF): **`0 B`**
+    additional GPU residency.
+  - When explicitly opted in (`DSPARK_SHORTLIST=1`, `DSPARK_VQ=1`,
+    `DSPARK_BITS=4`, `DSPARK_FUSED_KERNELS=1`):
+    - `Inkling2DSparkShortlist` (`rows`, `tokens`, `foldBias`, Q4 `foldWeight` /
+      `foldScales` / `foldBiases`): **`9,282,196 B` (`8.85 MiB`)**.
+    - `Inkling2DSparkFoldedHead` `shortlistFoldW` + `shortlistFoldScales` (SymQ2
+      1TPR): **`5,786,304 B` (`5.52 MiB`)** (SymQ4 1TPR: **`9,643,840 B` /
+      `9.20 MiB`**).
+    - `Inkling2CertifiedHead` shortlist Q3 cache (M1–M4 non-NAX, 3-bit
+      LM8-g32-s4): **`65,095,920 B` (`62.08 MiB`)** (M5 NAX `2.25 bpw`
+      FWHT-256 4D-VQ: **`43,397,280 B` / `41.39 MiB`**).
+    - Evicted on `Inkling2DSparkModel.update(parameters:)` /
+      `invalidateDerivedWeights()`,
+      `Inkling2CertifiedHead.invalidateShortlistCaches()`,
+      `Inkling2Model.invalidateDecodeProjections()`, and `deinit`.

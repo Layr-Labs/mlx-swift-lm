@@ -77,12 +77,10 @@ struct CBv2MTPCarry {
 
 /// Next round's `draftBlock` launched at the top of `finalizeMTPRound`.
 struct CBv2MTPPrelaunchedDraft {
-    static let enabled: Bool = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_PRELAUNCH"]
-        else { return true }
-        return !["0", "false", "no", "off"].contains(
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    }()
+    private static let enabledFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_CBV2_MTP_PRELAUNCH", default: false)
+    @TaskLocal static var enabledOverride: Bool? = nil
+    static var enabled: Bool { enabledOverride ?? enabledFromEnvironment }
 
     let rowIDs: [CBv2RequestID]
     let seedTokens: [Int32]
@@ -1411,6 +1409,9 @@ final class CBv2MTPRoundDriver {
     ) {
         guard let draft = prelaunchedDraft else { return }
         prelaunchedDraft = nil
+        // Drain any async-submitted prelaunch GPU work before rolling back
+        // mutable assistant request state so in-flight kernels never race with
+        // state mutation or reuse.
         if !draft.evalTargets.isEmpty { eval(draft.evalTargets) }
         guard let stateful = drafter as? any CBv2MTPRequestStatefulDrafter else { return }
         let detachedByID: [CBv2RequestID: any CBv2MTPRequestState] =

@@ -1267,15 +1267,24 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// same `engineStep()` (immediately after early draft submission, or before
     /// any idle/error/drain/step return).
     var pendingMTPPostFinalize: (() -> Void)?
+    /// Test-only `@TaskLocal` scope captured at `EngineLoopV2.init` and re-entered
+    /// on `engineQueue` during `engineStep()` so concurrent async Swift Testing
+    /// suites can override SDK switches without process-global mutable statics.
+    @TaskLocal public static var stepTaskLocalScopeForTesting: (@Sendable (() -> Void) -> Void)? =
+        nil
+
+    private let capturedStepTaskLocalScope: (@Sendable (() -> Void) -> Void)?
+
     /// Per-plan cached `mtpStorageEligible` result (set at the start of
     /// `beginMTPPlan` and read by `mtpPlanSpeculation` in the same plan) to
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
 
-    func flushPendingMTPPostFinalize() {
+    func flushPendingMTPPostFinalize(clearOnly: Bool = false) {
         guard let work = pendingMTPPostFinalize else { return }
         pendingMTPPostFinalize = nil
+        guard !clearOnly, nativeShutdownState?.mayExecute != false else { return }
         work()
     }
 
@@ -1545,6 +1554,62 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.mtp = mtp
         self.config = config
         self.gauges = gauges
+        let customScope = Self.stepTaskLocalScopeForTesting
+        let overlapOverride = CBv2MTPPostVerifyOverlap.enabledOverride
+        let samOverride = CBv2PromptSAM.enabledOverride
+        let partitionOverride = PagedAttentionKernel.partitionTargetOverrideForTesting
+        let sibPromoteOverride = PagedSequenceKV.siblingPromotionBatchedOverride
+        let prelaunchOverride = CBv2MTPPrelaunchedDraft.enabledOverride
+        let promptLookupOverride = Self.mtpPromptLookupOverride
+        let samLookupOverride = Self.mtpSAMLookupOverride
+        let lookupAgreeOverride = Self.mtpLookupAgreeOverride
+        let postVerifySpecOverride = Self.mtpPostVerifySpeculationOverride
+        if customScope != nil || overlapOverride != nil || samOverride != nil
+            || partitionOverride != nil || sibPromoteOverride != nil || prelaunchOverride != nil
+            || promptLookupOverride != nil || samLookupOverride != nil
+            || lookupAgreeOverride != nil || postVerifySpecOverride != nil
+        {
+            self.capturedStepTaskLocalScope = { body in
+                CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlapOverride) {
+                    CBv2PromptSAM.$enabledOverride.withValue(samOverride) {
+                        PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
+                            partitionOverride
+                        ) {
+                            PagedSequenceKV.$siblingPromotionBatchedOverride.withValue(
+                                sibPromoteOverride
+                            ) {
+                                CBv2MTPPrelaunchedDraft.$enabledOverride.withValue(
+                                    prelaunchOverride
+                                ) {
+                                    EngineLoopV2.$mtpPromptLookupOverride.withValue(
+                                        promptLookupOverride
+                                    ) {
+                                        EngineLoopV2.$mtpSAMLookupOverride.withValue(
+                                            samLookupOverride
+                                        ) {
+                                            EngineLoopV2.$mtpLookupAgreeOverride.withValue(
+                                                lookupAgreeOverride
+                                            ) {
+                                                EngineLoopV2.$mtpPostVerifySpeculationOverride
+                                                    .withValue(postVerifySpecOverride) {
+                                                        if let customScope {
+                                                            customScope(body)
+                                                        } else {
+                                                            body()
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.capturedStepTaskLocalScope = nil
+        }
         engineQueue.setSpecific(key: nativePrefixQueueKey, value: 1)
         // MTP: the scheduler consults the loop for 1+k decode assignments.
         // `unowned` is safe (and cycle-free): the loop owns the scheduler
@@ -3220,6 +3285,14 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
+        if let scope = capturedStepTaskLocalScope {
+            scope { self.engineStepBody() }
+        } else {
+            engineStepBody()
+        }
+    }
+
+    private func engineStepBody() {
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
@@ -3265,7 +3338,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         guard acquireNativeCommit() else { return }
         defer {
-            flushPendingMTPPostFinalize()
+            flushPendingMTPPostFinalize(clearOnly: !nativeCommitHeld)
             releaseNativeCommit()
         }
         processCancellations(now: stepNow)
@@ -4055,7 +4128,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         var seen = Set<ObjectIdentifier>()
         seen.reserveCapacity(8)
         if let bank = cacheProvider as? CBv2LayerCacheBank,
-            let kvs = bank.kvCaches, kvs.count == caches.count
+            let kvs = bank.kvCaches, kvs.count == caches.count,
+            zip(kvs, caches).allSatisfy({ $0 as AnyObject === $1 as AnyObject })
         {
             for kv in kvs {
                 let inner = kv.innerState()
@@ -4086,9 +4160,9 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// stochastic sampling). Models that do not accept or cannot certify
     /// simply leave the request unfulfilled and return normal logits.
     func prefillCertifiedTokenRequest(
-        for rec: CBv2ScheduledRequest, otherLogitReaders: Bool
+        for rec: CBv2ScheduledRequest
     ) -> CBv2CertifiedTokenRequest? {
-        guard CBv2CertifiedTokenRequest.enabled, !otherLogitReaders,
+        guard CBv2CertifiedTokenRequest.enabled,
             logitDiagnostic == nil, prefillFrontierCapture() == nil,
             rec.request.tokenConstraint == nil,
             rec.request.reasoningBudget == nil,
@@ -5208,7 +5282,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 launchNanos: wallStartedNanos)
             let certified: CBv2CertifiedTokenRequest? =
                 row.samples && !visionChunk
-                ? prefillCertifiedTokenRequest(for: rec, otherLogitReaders: false)
+                ? prefillCertifiedTokenRequest(for: rec)
                 : nil
             if visionChunk, let multimodal {
                 // Vision chunk (contains image spans): the NEW pinned path —

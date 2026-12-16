@@ -893,17 +893,23 @@ def:
             `invalidateDecodeProjections()` / `deinit`). The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
-            own durable prefix-checkpoint layout, plus a 60,274-token vocabulary shortlist
-            (`Inkling2DSparkShortlist`, `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0`), Q3/2.25-bpw VQ shortlist
-            base-logit and 1-thread-per-row SWAR folded-head kernels (`DARKBLOOM_INKLING2_DSPARK_VQ=0`),
+            own durable prefix-checkpoint layout, plus opt-in (all default OFF in the SDK so `d-inference`
+            opts in per RAM tier without silent numerics/residency/CB-submission changes): a 60,274-token
+            vocabulary shortlist (`Inkling2DSparkShortlist`, `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=1`),
+            Q3/2.25-bpw VQ shortlist base-logit and 1-thread-per-row SWAR folded-head kernels
+            (`DARKBLOOM_INKLING2_DSPARK_VQ=1`, `DARKBLOOM_INKLING2_DSPARK_BITS`,
+            `DARKBLOOM_INKLING2_DSPARK_FUSED_KERNELS=1`, `DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV=1`),
             device-side sibling tree drafting & verification (`W=3` root-fork and `W=4` root/depth-1 fork
-            via `CBv2MTPDynamicTreeVerifying`, `Inkling2SiblingVerify`, `DARKBLOOM_INKLING2_SIBLING_VERIFY=0`),
-            dynamic verification row-skipping (`Inkling2RowSkip`, `DARKBLOOM_INKLING2_ROW_SKIP=0`),
-            per-request prompt n-gram suffix lookup (`CBv2PromptSAM`, `DARKBLOOM_INKLING2_PROMPT_SAM=0`,
-            bounded to `32,768` tokens/request and `32` active requests), and single-slot post-verify
-            device-outcome speculation overlap (`CBv2MTPDeviceOutcomeSpeculating`,
-            `CBv2MTPPostVerifyOverlap`, `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`) with
-            `CBv2DecodeCommandBuffers.prefillCommandBufferLimits` (`nil` by default for sibling models).
+            via `CBv2MTPDynamicTreeVerifying`, `Inkling2SiblingVerify`, `DARKBLOOM_INKLING2_SIBLING_VERIFY=1`,
+            `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH=1`), dynamic verification row-skipping (`Inkling2RowSkip`,
+            `DARKBLOOM_INKLING2_ROW_SKIP=1`), per-request prompt n-gram suffix lookup (`CBv2PromptSAM`,
+            `DARKBLOOM_INKLING2_PROMPT_SAM=1`, bounded to `32,768` tokens/request and `32` active requests),
+            and single-slot post-verify device-outcome speculation overlap (`CBv2MTPDeviceOutcomeSpeculating`,
+            `CBv2MTPPostVerifyOverlap`, `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=1`,
+            `DARKBLOOM_CBV2_MTP_PRELAUNCH=1`, `DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP=1`,
+            `DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT=1`) with
+            `CBv2DecodeCommandBuffers.prefillCommandBufferLimits` (`nil` by default; long-prefill keeps
+            baseline `(operations: 0, megabytes: 0)` unless opted in via `DARKBLOOM_INKLING2_PREFILL_CB_OPS`).
             Its private paged pool is granted the segmented pool's own
             charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). Rows that cannot speculate
             record the drafter's prompt history (`checkpointsNonSpeculatingRows`), so they save the same

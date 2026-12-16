@@ -1103,9 +1103,12 @@ public final class PagedKVPool {
     /// would break this and must not be introduced without making the
     /// queue per-row.
     func drainDeferredFrees() {
-        guard hasDeferredFrees else { return }
+        guard
+            hasDeferredFrees
+                || groups.values.contains(where: { !$0.deferredFrees.isEmpty })
+        else { return }
         hasDeferredFrees = false
-        for g in groups.values {
+        for g in groups.values where !g.deferredFrees.isEmpty {
             g.drainDeferredFrees { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
             }

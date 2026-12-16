@@ -71,12 +71,8 @@ private let cbv2MTPRowLimitedDraftsKernel = MLXFast.metalKernel(
         out[i] = int(i) + 1 >= limit ? -2 : drafts[i];
         """)
 
-private let cbv2MTPSkipDoubleSubmitEnabled: Bool = {
-    guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT"]
-    else { return true }
-    return !["0", "false", "no", "off"].contains(
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-}()
+private let cbv2MTPSkipDoubleSubmitEnabled: Bool = CBv2MTPEnv.bool(
+    "DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT", default: false)
 
 /// One reserved cell. Only the final slice advances the prompt frontier.
 package final class CBv2PrefillLayerSlice {
@@ -568,10 +564,8 @@ extension EngineLoopV2 {
             }
             let certified: CBv2CertifiedTokenRequest? =
                 row.samples && !visionChunk && rec.prefillSlice == nil
-                ? prefillCertifiedTokenRequest(
-                    for: rec,
-                    otherLogitReaders: prefillCarryMargins
-                        && !mtp.requiresTargetOnlyMedia(rec.request))
+                    && !(prefillCarryMargins && !mtp.requiresTargetOnlyMedia(rec.request))
+                ? prefillCertifiedTokenRequest(for: rec)
                 : nil
             if visionChunk, let multimodal {
                 let forward = try multimodalChunkForward(
@@ -870,101 +864,69 @@ extension EngineLoopV2 {
                 ? rec.request.promptTokens : nil)
     }
 
-    /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=0` disables n-gram prompt-lookup drafting (default on).
-    static let mtpPromptLookupEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PROMPT_LOOKUP"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    /// `DARKBLOOM_INKLING2_PROMPT_LOOKUP=1` enables n-gram prompt-lookup drafting (default OFF).
+    private static let mtpPromptLookupFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_PROMPT_LOOKUP", default: false)
+    @TaskLocal static var mtpPromptLookupOverride: Bool? = nil
+    static var mtpPromptLookupEnabled: Bool {
+        mtpPromptLookupOverride ?? mtpPromptLookupFromEnvironment
+    }
     /// Emit a fast-path round's committed tokens at finalize instead of after the
-    /// next round is built (`DARKBLOOM_INKLING2_EARLY_EMIT`, default on).
-    static let mtpEarlyEmitEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EARLY_EMIT"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    /// next round is built (`DARKBLOOM_INKLING2_EARLY_EMIT`, default OFF).
+    static let mtpEarlyEmitEnabled: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_EARLY_EMIT", default: false)
     /// Emit a terminal round's tokens and audit record before KV rollback/cleanup
-    /// on the general finalize path (`DARKBLOOM_INKLING2_FINAL_EMIT_FIRST`, default on).
-    static let mtpFinalEmitFirstEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FINAL_EMIT_FIRST"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    /// on the general finalize path (`DARKBLOOM_INKLING2_FINAL_EMIT_FIRST`, default OFF).
+    static let mtpFinalEmitFirstEnabled: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_FINAL_EMIT_FIRST", default: false)
 
-    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 2; 0 = off) also launches the drafter's post-verify
-    /// speculation behind a prompt-lookup verify.
+    /// `DARKBLOOM_INKLING2_PL_SPEC` (default 0 = OFF; 1/2 = opt-in) launches the drafter's
+    /// post-verify speculation behind a prompt-lookup verify.
     static let mtpLookupSpecMode: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SPEC"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.flatMap(Int.init).map { (0 ... 2).contains($0) ? $0 : 0 } ?? 2
+        guard let v = CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_SPEC"), (0 ... 2).contains(v) else {
+            return 0
+        }
+        return v
     }()
     static var mtpLookupSpecEnabled: Bool { mtpLookupSpecMode > 0 }
 
-    /// `DARKBLOOM_INKLING2_PL_SKIP_DSPARK=0` keeps running DSpark on lookup hits (default on).
-    static let mtpLookupSkipDSparkEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_SKIP_DSPARK"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    static let mtpLookupMatch: Int? =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_LOOKUP_N"].flatMap(Int.init)
+    /// `DARKBLOOM_INKLING2_PL_SKIP_DSPARK=1` skips running DSpark on lookup hits (default OFF).
+    static let mtpLookupSkipDSparkEnabled: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_PL_SKIP_DSPARK", default: false)
     static let mtpLookupMinN: Int = {
-        if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"].flatMap(
-            Int.init)
-        {
+        if let v = CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_MIN_N") {
             return max(0, v)
-        }
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_N"] == nil,
-            let legacy = mtpLookupMatch
-        {
-            return max(0, legacy)
         }
         return 4
     }()
     static let mtpLookupMaxN: Int = {
         guard mtpLookupMinN > 0 else { return 0 }
-        if let v = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_N"].flatMap(
-            Int.init)
-        {
+        if let v = CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_MAX_N") {
             return max(mtpLookupMinN, v)
-        }
-        if ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MIN_N"] == nil,
-            let legacy = mtpLookupMatch
-        {
-            return max(mtpLookupMinN, legacy)
         }
         return max(mtpLookupMinN, 16)
     }()
     static let mtpLookupExtendK: Int = {
-        let raw =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_K"].flatMap(Int.init)
-            ?? ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_MAX_K"].flatMap(Int.init)
-            ?? 3
+        let raw = CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_EXTEND_K") ?? 3
         guard raw > 0 else { return 0 }
         return min(raw, min(7, CBv2PagedSpeculation.maxSpeculativeSpan - 1))
     }()
-    static let mtpLookupExtendMinN: Int = {
-        let v =
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_EXTEND_MIN_N"].flatMap(
-                Int.init) ?? 8
-        return max(3, v)
-    }()
+    static let mtpLookupExtendMinN: Int = max(
+        3, CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_EXTEND_MIN_N") ?? 8)
     static let mtpLookupAgreeModeEnv: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            (0 ... 2).contains(v)
-        else { return 0 }
+        guard let v = CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_AGREE"), (0 ... 2).contains(v) else {
+            return 0
+        }
         return v
     }()
     @TaskLocal public static var mtpLookupAgreeOverride: Int? = nil
     public static var mtpLookupAgreeActive: Int { mtpLookupAgreeOverride ?? mtpLookupAgreeModeEnv }
     static let mtpLookupAgreeMinN: Int = max(
-        4,
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PL_AGREE_MIN_N"].flatMap(Int.init)
-            ?? 5)
-    static let mtpSAMLookupEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SAM_LOOKUP"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+        4, CBv2MTPEnv.int("DARKBLOOM_INKLING2_PL_AGREE_MIN_N") ?? 5)
+    private static let mtpSAMLookupFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_SAM_LOOKUP", default: false)
+    @TaskLocal static var mtpSAMLookupOverride: Bool? = nil
+    static var mtpSAMLookupEnabled: Bool { mtpSAMLookupOverride ?? mtpSAMLookupFromEnvironment }
     nonisolated(unsafe) static let mtpLookupRowLimit = MLXArray([Int32(1 << 20)])
 
     /// O(1) recency-indexed intra-request suffix lookup (`CBv2PromptSuffixStore`, up to 16-gram
@@ -1135,24 +1097,20 @@ extension EngineLoopV2 {
         var rowMetadata: [CBv2MTPRoundInFlight.VerifyRow] = []
         rowMetadata.reserveCapacity(batch)
         var assistantOwnersTransferred = false
-        var bypassedAssistant = false
+        var stagedDraftStates: [any CBv2MTPRequestState] = []
         var consumedPrelaunched: CBv2MTPPrelaunchedDraft?
         defer {
             if !assistantOwnersTransferred {
-                if let prelaunched = consumedPrelaunched {
-                    if !prelaunched.evalTargets.isEmpty { eval(prelaunched.evalTargets) }
-                    if let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter {
-                        for row in rowMetadata {
-                            if let st = row.assistantState {
-                                stateful.discardRound(requestState: st)
-                            }
-                        }
-                    }
-                } else if bypassedAssistant,
+                if let prelaunched = consumedPrelaunched, !prelaunched.evalTargets.isEmpty {
+                    eval(prelaunched.evalTargets)
+                }
+                if !stagedDraftStates.isEmpty,
                     let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
                 {
-                    for row in rowMetadata {
-                        if let st = row.assistantState { stateful.discardRound(requestState: st) }
+                    var discarded = Set<ObjectIdentifier>()
+                    for st in stagedDraftStates
+                    where discarded.insert(ObjectIdentifier(st as AnyObject)).inserted {
+                        stateful.discardRound(requestState: st)
                     }
                 }
                 // Draft column zero may already be evaluating. Restore its
@@ -1284,7 +1242,7 @@ extension EngineLoopV2 {
                 if bypassing.stageExternalDraftRound(
                     seedHidden: carryHiddens[0], depth: k, requestState: states[0])
                 {
-                    bypassedAssistant = true
+                    stagedDraftStates.append(states[0])
                     lookupHit = true
                     skippedDrafter = true
                     blockDraftIDs = MLXArray(proposal.map(Int32.init), [1, k])
@@ -1297,6 +1255,7 @@ extension EngineLoopV2 {
                     rowIDs: rowIDs, seedTokens: seedTokens, k: k, detachedStates: detached)
                 {
                     consumedPrelaunched = prelaunched
+                    stagedDraftStates.append(contentsOf: states)
                     blockDraftIDs = prelaunched.draftIDs
                     blockDraftColumns = prelaunched.draftColumns
                     assistantEvalTargets.append(contentsOf: prelaunched.evalTargets)
@@ -1597,10 +1556,19 @@ extension EngineLoopV2 {
             acceptancePacket = concatenated(packetParts, axis: 0)
         }
         assistantOwnersTransferred = true
-        let targetTokens2D =
-            target.scores.ndim == 1
-            ? target.scores.reshaped([batch, 1 + k])
-            : target.scores
+        let targetTokens2D: MLXArray
+        if target.nonFinite != nil {
+            let draftCount = batch * k
+            let scoreCount = batch * (1 + k)
+            targetTokens2D = acceptancePacket[draftCount ..< (draftCount + scoreCount)].reshaped([
+                batch, 1 + k,
+            ])
+        } else {
+            targetTokens2D =
+                target.scores.ndim == 1
+                ? target.scores.reshaped([batch, 1 + k])
+                : target.scores
+        }
         var result = CBv2MTPRoundInFlight.Verify(
             k: k,
             rows: rowMetadata,

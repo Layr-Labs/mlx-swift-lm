@@ -118,7 +118,7 @@ extension KernelTests {
             let paged = try PagedKVBackend(
                 layerKinds: kinds,
                 config: .init(
-                    capacityBytes: 128 << 20, dtype: dtype, maxPrefillChunk: 32,
+                    capacityBytes: 16 << 20, dtype: dtype, maxPrefillChunk: 32,
                     nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20, layerDTypes: types))
             let storage = paged.makeLayerCaches()
             let caches = model.newCacheV2 { index, _ in storage[index] }
@@ -132,6 +132,62 @@ extension KernelTests {
                 mtpDrafter: drafter,
                 mtpConfig: drafter == nil
                     ? .init() : Inkling2DSparkDrafter.defaultMTPConfig(adaptive: false))
+        }
+
+        /// Propagates Inkling2 `@TaskLocal` switch overrides onto `EngineLoopV2.engineQueue`
+        /// without any process-global mutable static state.
+        private static func withInkling2TaskLocals<T>(
+            siblingVerify: Bool? = nil,
+            rowSkip: Bool? = nil,
+            shortlist: Bool? = nil,
+            dsparkVQ: Bool? = nil,
+            dsparkQ4: Bool? = nil,
+            overlap: Bool? = nil,
+            promptSAM: Bool? = nil,
+            partitionTarget: Int? = nil,
+            _ body: () async throws -> T
+        ) async rethrows -> T {
+            let scope: @Sendable (() -> Void) -> Void = { step in
+                Inkling2SiblingVerify.$enabledOverride.withValue(siblingVerify) {
+                    Inkling2RowSkip.$enabledOverride.withValue(rowSkip) {
+                        Inkling2DSparkShortlist.$enabledOverride.withValue(shortlist) {
+                            Inkling2CertifiedHead.$dsparkVQOverride.withValue(dsparkVQ) {
+                                Inkling2CertifiedHead.$dsparkQ4Override.withValue(dsparkQ4) {
+                                    step()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return try await CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlap) {
+                try await CBv2PromptSAM.$enabledOverride.withValue(promptSAM) {
+                    try await PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
+                        partitionTarget
+                    ) {
+                        try await Inkling2SiblingVerify.$enabledOverride.withValue(siblingVerify) {
+                            try await Inkling2RowSkip.$enabledOverride.withValue(rowSkip) {
+                                try await Inkling2DSparkShortlist.$enabledOverride.withValue(
+                                    shortlist
+                                ) {
+                                    try await Inkling2CertifiedHead.$dsparkVQOverride.withValue(
+                                        dsparkVQ
+                                    ) {
+                                        try await Inkling2CertifiedHead.$dsparkQ4Override.withValue(
+                                            dsparkQ4
+                                        ) {
+                                            try await EngineLoopV2.$stepTaskLocalScopeForTesting
+                                                .withValue(scope) {
+                                                    try await body()
+                                                }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         private static func runRequests(
@@ -170,79 +226,88 @@ extension KernelTests {
             eval(weight)
             let head = try Inkling2CertifiedHead(weight: weight) { $0 }
 
-            for n in [258, 514, 1026] {
-                let ids = (0 ..< n).map { UInt32($0) }
-                let list = MLXArray(ids, [n])
-                let gatheredW = take(weight, list, axis: 0)
-                eval(list, gatheredW)
+            try Inkling2CertifiedHead.$dsparkVQOverride.withValue(true) {
+                try Inkling2CertifiedHead.$dsparkQ4Override.withValue(true) {
+                    for n in [258, 514, 1026] {
+                        let ids = (0 ..< n).map { UInt32($0) }
+                        let list = MLXArray(ids, [n])
+                        let gatheredW = take(weight, list, axis: 0)
+                        eval(list, gatheredW)
 
-                for r in [1, 2, 3, 4] {
-                    let x = MLXRandom.normal([r, k], key: MLXRandom.key(UInt64(900 + n + r)))
-                        .asType(.bfloat16)
+                        for r in [1, 2, 3, 4] {
+                            let x = MLXRandom.normal(
+                                [r, k], key: MLXRandom.key(UInt64(900 + n + r))
+                            )
+                            .asType(.bfloat16)
+                            let ref = matmul(x, gatheredW.transposed()).asType(.float32)
+                            eval(x, ref)
+
+                            // Exercise 2.25 bpw FWHT-256 4D-VQ kernel directly (even on M1-M4).
+                            let vqOut = head.dsparkShortlistVQLogitsForTesting(x, list: list)
+                            eval(vqOut)
+                            #expect(vqOut.shape == [r, n])
+                            #expect(vqOut.dtype == .bfloat16)
+                            #expect(isFinite(vqOut).all().item(Bool.self))
+                            let vqCos = Self.cosineSimilarity(vqOut, ref)
+                            #expect(
+                                vqCos > 0.90,
+                                "VQ225 unaligned N=\(n) R=\(r) cosine \(vqCos) unexpectedly low")
+
+                            // Exercise 3-bit LM8-g32-s4 packed shortlist kernel directly at unaligned N.
+                            let q3 = try #require(
+                                head.prepareDSparkShortlistQ3(bits: 3, list: list))
+                            let q3Out = head.dsparkShortlistQ3Logits(x, weights: q3)
+                            eval(q3Out)
+                            #expect(q3Out.shape == [r, n])
+                            #expect(q3Out.dtype == .bfloat16)
+                            #expect(isFinite(q3Out).all().item(Bool.self))
+                            let q3Cos = Self.cosineSimilarity(q3Out, ref)
+                            #expect(
+                                q3Cos > 0.96,
+                                "Q3 unaligned N=\(n) R=\(r) cosine \(q3Cos) unexpectedly low")
+                        }
+                    }
+
+                    // Exercise prepareDSparkShortlistQ3 + dsparkBaseLogits + resident bytes + eviction.
+                    let list = MLXArray((0 ..< 514).map { UInt32($0) }, [514])
+                    let x = MLXRandom.normal([3, k], key: MLXRandom.key(555)).asType(.bfloat16)
+                    let gatheredW = take(weight, list, axis: 0)
                     let ref = matmul(x, gatheredW.transposed()).asType(.float32)
-                    eval(x, ref)
+                    eval(list, x, ref)
 
-                    // Exercise 2.25 bpw FWHT-256 4D-VQ kernel directly (even on M1-M4).
-                    let vqOut = head.dsparkShortlistVQLogitsForTesting(x, list: list)
-                    eval(vqOut)
-                    #expect(vqOut.shape == [r, n])
-                    #expect(vqOut.dtype == .bfloat16)
-                    #expect(isFinite(vqOut).all().item(Bool.self))
-                    let vqCos = Self.cosineSimilarity(vqOut, ref)
-                    #expect(
-                        vqCos > 0.90,
-                        "VQ225 unaligned N=\(n) R=\(r) cosine \(vqCos) unexpectedly low")
+                    head.invalidateShortlistCaches()
+                    #expect(head.shortlistResidentBytes == 0)
 
-                    // Exercise 3-bit LM8-g32-s4 packed shortlist kernel directly at unaligned N.
-                    let q3 = try #require(head.prepareDSparkShortlistQ3(bits: 3, list: list))
-                    let q3Out = head.dsparkShortlistQ3Logits(x, weights: q3)
-                    eval(q3Out)
-                    #expect(q3Out.shape == [r, n])
-                    #expect(q3Out.dtype == .bfloat16)
-                    #expect(isFinite(q3Out).all().item(Bool.self))
-                    let q3Cos = Self.cosineSimilarity(q3Out, ref)
+                    let q3Resolved = try #require(head.dsparkBaseLogits(x, bits: 6, rows: list))
+                    eval(q3Resolved)
+                    #expect(q3Resolved.shape == [3, 514])
+                    #expect(isFinite(q3Resolved).all().item(Bool.self))
+                    let q3Cos = Self.cosineSimilarity(q3Resolved, ref)
                     #expect(
-                        q3Cos > 0.96,
-                        "Q3 unaligned N=\(n) R=\(r) cosine \(q3Cos) unexpectedly low")
+                        q3Cos > 0.96, "dsparkBaseLogits Q3/int6 N=514 R=3 cosine \(q3Cos) too low")
+                    _ = try #require(head.prepareDSparkShortlistQ3(bits: 6, list: list))
+                    #expect(head.shortlistResidentBytes > 0)
+
+                    head.invalidateShortlistCaches()
+                    #expect(head.shortlistResidentBytes == 0)
                 }
             }
 
-            // Exercise prepareDSparkShortlistQ3 + dsparkShortlistQ3Logits + resident bytes + eviction
-            // when VQ/Q3 is enabled, and verify DARKBLOOM_INKLING2_DSPARK_VQ=0 returns nil and
-            // allocates zero shortlist cache bytes.
+            // Default-OFF / DARKBLOOM_INKLING2_DSPARK_VQ=0 MUST bypass Q3/VQ allocation
+            // and fall back cleanly to accurate int8 with 0 shortlist cache residency.
             let list = MLXArray((0 ..< 514).map { UInt32($0) }, [514])
             let x = MLXRandom.normal([3, k], key: MLXRandom.key(555)).asType(.bfloat16)
             let gatheredW = take(weight, list, axis: 0)
             let ref = matmul(x, gatheredW.transposed()).asType(.float32)
             eval(list, x, ref)
-
-            head.invalidateShortlistCaches()
-            #expect(head.shortlistResidentBytes == 0)
-
-            let q3Out = head.dsparkBaseLogits(x, bits: 6, rows: list)
-            let q3Resolved = try #require(q3Out)
-            eval(q3Resolved)
-            #expect(q3Resolved.shape == [3, 514])
-            #expect(isFinite(q3Resolved).all().item(Bool.self))
-            let q3Cos = Self.cosineSimilarity(q3Resolved, ref)
-            #expect(q3Cos > 0.96, "dsparkBaseLogits Q3/int6 N=514 R=3 cosine \(q3Cos) too low")
-            if head.prepareDSparkShortlistQ3(bits: 6, list: list) != nil {
-                #expect(head.shortlistResidentBytes > 0)
-            }
-
-            head.invalidateShortlistCaches()
-            #expect(head.shortlistResidentBytes == 0)
-
-            // Master rollback switch DARKBLOOM_INKLING2_DSPARK_VQ=0 MUST bypass Q3/VQ allocation
-            // and fall back cleanly to exact int6/BF16 with 0 shortlist cache residency.
-            try Inkling2CertifiedHead.withDsparkVQOverrideForTesting(false) {
+            try Inkling2CertifiedHead.$dsparkVQOverride.withValue(false) {
                 #expect(head.prepareDSparkShortlistQ3(bits: 6, list: list) == nil)
                 let fallback = try #require(head.dsparkBaseLogits(x, bits: 6, rows: list))
                 eval(fallback)
                 #expect(fallback.shape == [3, 514])
                 #expect(isFinite(fallback).all().item(Bool.self))
                 let fbCos = Self.cosineSimilarity(fallback, ref)
-                #expect(fbCos > 0.99, "DSPARK_VQ=0 fallback cosine \(fbCos) must match int6/BF16")
+                #expect(fbCos > 0.99, "DSPARK_VQ=0 fallback cosine \(fbCos) must match int8/BF16")
                 #expect(head.shortlistResidentBytes == 0)
             }
         }
@@ -255,28 +320,40 @@ extension KernelTests {
         /// layers for `span = 1` (W=3 root-fork & W=4 depth-1 fork) and `span = 2` (W=4 root-fork),
         /// and leaves the paged cache safe for immediate attention and prefix-cache reads.
         @Test(arguments: [
-            // W=3 root-fork: [carry, d0_top1, d0_top2] -> promote slot 2 to 1
-            (window: 3, span: 1),
+            // W=3 root-fork: [carry, d0_top1, d0_top2] -> promote slot 2 to 1 (per-row + batched)
+            (window: 3, span: 1, batched: false),
+            (window: 3, span: 1, batched: true),
             // W=4 root-fork: [carry, d0_top1, d1, d0_top2] -> promote slot 3 to 1
-            (window: 4, span: 2),
+            (window: 4, span: 2, batched: true),
             // W=4 depth-1 fork: [carry, d0, d1_top1, d1_top2] -> promote slot 3 to 2
-            (window: 4, span: 1),
+            (window: 4, span: 1, batched: true),
         ])
-        func pagedSiblingBranchPromotionAndWriteFenceSyncBitExact(window: Int, span: Int) throws {
+        func pagedSiblingBranchPromotionAndWriteFenceSyncBitExact(
+            window: Int, span: Int, batched: Bool
+        ) throws {
+            let slidingWindow = 32
             let kinds: [CBv2LayerKind] = [
                 CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 2, queryHeads: 2),
                 CBv2LayerKind(
-                    attention: .slidingWindow(32), headDim: 64, kvHeads: 2, queryHeads: 2),
+                    attention: .slidingWindow(slidingWindow), headDim: 64, kvHeads: 2, queryHeads: 2
+                ),
             ]
+            // prefixLen = 36 > slidingWindow (32) triggers ring wrap and eviction.
+            let prefixChunk1 = 20
+            let prefixChunk2 = 16
+            let prefixLen = prefixChunk1 + prefixChunk2
+            let totalWritten = prefixLen + window
+            #expect(totalWritten > slidingWindow)
+
             let backend = try PagedKVBackend(
                 layerKinds: kinds,
                 config: .init(
-                    capacityBytes: 32 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                    capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
                     nominalMaxSequenceLength: 128, segmentSizeBytes: 1 << 20))
             let rows = try backend.makeSequenceState(
-                layerKinds: kinds, promptLength: 18, maxLength: 128)
+                layerKinds: kinds, promptLength: prefixLen, maxLength: 128)
             let refRows = try backend.makeSequenceState(
-                layerKinds: kinds, promptLength: 18, maxLength: 128)
+                layerKinds: kinds, promptLength: prefixLen, maxLength: 128)
             defer {
                 backend.release(rows)
                 backend.release(refRows)
@@ -285,14 +362,18 @@ extension KernelTests {
             let seqRefRows = refRows.compactMap { $0 }
 
             let caches = backend.makeLayerCaches()
-            let prefixLen = 18  // crosses 16-token page boundary!
-            let totalWritten = prefixLen + window
 
-            let qPrefix = MLXRandom.normal([1, 2, prefixLen, 64], key: MLXRandom.key(11))
+            let qPrefix1 = MLXRandom.normal([1, 2, prefixChunk1, 64], key: MLXRandom.key(11))
                 .asType(.bfloat16)
-            let kPrefix = MLXRandom.normal([1, 2, prefixLen, 64], key: MLXRandom.key(12))
+            let kPrefix1 = MLXRandom.normal([1, 2, prefixChunk1, 64], key: MLXRandom.key(12))
                 .asType(.bfloat16)
-            let vPrefix = MLXRandom.normal([1, 2, prefixLen, 64], key: MLXRandom.key(13))
+            let vPrefix1 = MLXRandom.normal([1, 2, prefixChunk1, 64], key: MLXRandom.key(13))
+                .asType(.bfloat16)
+            let qPrefix2 = MLXRandom.normal([1, 2, prefixChunk2, 64], key: MLXRandom.key(14))
+                .asType(.bfloat16)
+            let kPrefix2 = MLXRandom.normal([1, 2, prefixChunk2, 64], key: MLXRandom.key(15))
+                .asType(.bfloat16)
+            let vPrefix2 = MLXRandom.normal([1, 2, prefixChunk2, 64], key: MLXRandom.key(16))
                 .asType(.bfloat16)
 
             let qWin = MLXRandom.normal([1, 2, window, 64], key: MLXRandom.key(21))
@@ -301,18 +382,24 @@ extension KernelTests {
                 .asType(.bfloat16)
             let vWin = MLXRandom.normal([1, 2, window, 64], key: MLXRandom.key(23))
                 .asType(.bfloat16)
-            eval(qPrefix, kPrefix, vPrefix, qWin, kWin, vWin)
+            eval(qPrefix1, kPrefix1, vPrefix1, qPrefix2, kPrefix2, vPrefix2, qWin, kWin, vWin)
 
-            // Populate both rows with identical prefix.
+            // Populate both rows with identical wrapped prefix across two prefill chunks.
             for (layerIdx, cache) in caches.enumerated() {
-                cache.setRows([seqRows[layerIdx]])
-                _ = cache.updateAndAttend(
-                    queries: qPrefix, keys: kPrefix, values: vPrefix, scale: 0.125, sinks: nil)
-                cache.setRows([seqRefRows[layerIdx]])
-                _ = cache.updateAndAttend(
-                    queries: qPrefix, keys: kPrefix, values: vPrefix, scale: 0.125, sinks: nil)
+                for (qC, kC, vC) in [
+                    (qPrefix1, kPrefix1, vPrefix1), (qPrefix2, kPrefix2, vPrefix2),
+                ] {
+                    cache.setRows([seqRows[layerIdx]])
+                    _ = cache.updateAndAttend(
+                        queries: qC, keys: kC, values: vC, scale: 0.125, sinks: nil)
+                    cache.setRows([seqRefRows[layerIdx]])
+                    _ = cache.updateAndAttend(
+                        queries: qC, keys: kC, values: vC, scale: 0.125, sinks: nil)
+                }
             }
             #expect(seqRows[0].snapshot().offset == prefixLen)
+            #expect(seqRows[1].snapshot().offset == prefixLen)
+            #expect(seqRows[1].snapshot().keys.dim(2) == slidingWindow)
 
             // Write full verification window into `seqRows`, and only the promoted logical prefix into `seqRefRows`.
             // Logical surviving tokens in window: indices `0 ..< (window - 1 - span)` plus `window - 1` (sibling).
@@ -334,8 +421,10 @@ extension KernelTests {
             #expect(seqRows[0].snapshot().offset == totalWritten)
 
             // Promote sibling branch + flush write fences (exact sequence used before prefix publish).
-            PagedSequenceKV.promoteSiblingBranch(rows: seqRows, span: span)
-            PagedSequenceKV.synchronizeWriteFences(rows: seqRows)
+            PagedSequenceKV.$siblingPromotionBatchedOverride.withValue(batched) {
+                PagedSequenceKV.promoteSiblingBranch(rows: seqRows, span: span)
+                PagedSequenceKV.synchronizeWriteFences(rows: seqRows)
+            }
             for layerIdx in 0 ..< seqRows.count {
                 #expect(seqRows[layerIdx].snapshot().offset == totalWritten - span)
                 #expect(
@@ -626,30 +715,30 @@ extension KernelTests {
             let adapter = CBv2SteppableLanguageModelAdapter(model)
 
             // Valid W=3 and W=4 return true when enabled & unpartitioned.
-            let prevPartition = PagedAttentionKernel.partitionTargetOverrideForTesting
-            defer { PagedAttentionKernel.partitionTargetOverrideForTesting = prevPartition }
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 0
-            Inkling2SiblingVerify.withEnabledOverrideForTesting(true) {
-                #expect(!model.supportsDynamicTreeVerify(rows: 1))
-                #expect(!model.supportsDynamicTreeVerify(rows: 2))
-                #expect(model.supportsDynamicTreeVerify(rows: 3))
-                #expect(model.supportsDynamicTreeVerify(rows: 4))
-                #expect(!model.supportsDynamicTreeVerify(rows: 5))
-                #expect(adapter.supportsDynamicTreeVerify(rows: 3))
-                #expect(adapter.supportsDynamicTreeVerify(rows: 4))
-                #expect(!adapter.supportsDynamicTreeVerify(rows: 2))
-            }
-            // Rollback switch DARKBLOOM_INKLING2_SIBLING_VERIFY=0 fails closed.
-            Inkling2SiblingVerify.withEnabledOverrideForTesting(false) {
-                #expect(!model.supportsDynamicTreeVerify(rows: 3))
-                #expect(!model.supportsDynamicTreeVerify(rows: 4))
-                #expect(!adapter.supportsDynamicTreeVerify(rows: 3))
+            PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(0) {
+                Inkling2SiblingVerify.$enabledOverride.withValue(true) {
+                    #expect(!model.supportsDynamicTreeVerify(rows: 1))
+                    #expect(!model.supportsDynamicTreeVerify(rows: 2))
+                    #expect(model.supportsDynamicTreeVerify(rows: 3))
+                    #expect(model.supportsDynamicTreeVerify(rows: 4))
+                    #expect(!model.supportsDynamicTreeVerify(rows: 5))
+                    #expect(adapter.supportsDynamicTreeVerify(rows: 3))
+                    #expect(adapter.supportsDynamicTreeVerify(rows: 4))
+                    #expect(!adapter.supportsDynamicTreeVerify(rows: 2))
+                }
+                // Default-OFF / DARKBLOOM_INKLING2_SIBLING_VERIFY=0 fails closed.
+                Inkling2SiblingVerify.$enabledOverride.withValue(false) {
+                    #expect(!model.supportsDynamicTreeVerify(rows: 3))
+                    #expect(!model.supportsDynamicTreeVerify(rows: 4))
+                    #expect(!adapter.supportsDynamicTreeVerify(rows: 3))
+                }
             }
             // Split-K paged partition active -> MUST fail closed.
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 1
-            Inkling2SiblingVerify.withEnabledOverrideForTesting(true) {
-                #expect(!model.supportsDynamicTreeVerify(rows: 3))
-                #expect(!model.supportsDynamicTreeVerify(rows: 4))
+            PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(1) {
+                Inkling2SiblingVerify.$enabledOverride.withValue(true) {
+                    #expect(!model.supportsDynamicTreeVerify(rows: 3))
+                    #expect(!model.supportsDynamicTreeVerify(rows: 4))
+                }
             }
         }
 
@@ -706,12 +795,12 @@ extension KernelTests {
                 return (result.tokens, mtp?.acceptedTokens ?? 0, mtp?.rounds ?? 0)
             }
 
-            let prevPartition = PagedAttentionKernel.partitionTargetOverrideForTesting
-            defer { PagedAttentionKernel.partitionTargetOverrideForTesting = prevPartition }
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 0
-
-            let baseline = try await runCase(withDrafter: false)
-            let forked = try await Inkling2SiblingVerify.withEnabledOverrideForTesting(true) {
+            let baseline = try await Self.withInkling2TaskLocals(partitionTarget: 0) {
+                try await runCase(withDrafter: false)
+            }
+            let forked = try await Self.withInkling2TaskLocals(
+                siblingVerify: true, partitionTarget: 0
+            ) {
                 try await runCase(withDrafter: true)
             }
             #expect(
@@ -720,9 +809,11 @@ extension KernelTests {
             )
             #expect(forked.rounds > 0)
 
-            // Rollback switch DARKBLOOM_INKLING2_SIBLING_VERIFY=0 suppresses sibling promotion
+            // Default-OFF / DARKBLOOM_INKLING2_SIBLING_VERIFY=0 suppresses sibling promotion
             // cleanly while preserving exact token parity.
-            let rolledBack = try await Inkling2SiblingVerify.withEnabledOverrideForTesting(false) {
+            let rolledBack = try await Self.withInkling2TaskLocals(
+                siblingVerify: false, partitionTarget: 0
+            ) {
                 try await runCase(withDrafter: true)
             }
             #expect(rolledBack.tokens == baseline.tokens)
@@ -761,7 +852,7 @@ extension KernelTests {
                 tokens: tokens)
 
             // Overlap ON at B=1, B=2, B=4 matches drafter-off baseline bit-exact.
-            let onB1 = try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(true) {
+            let onB1 = try await Self.withInkling2TaskLocals(overlap: true) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -770,7 +861,7 @@ extension KernelTests {
             }
             #expect(onB1 == baseB1, "B=1 overlap ON must equal drafter-off baseline")
 
-            let onB2 = try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(true) {
+            let onB2 = try await Self.withInkling2TaskLocals(overlap: true) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -779,7 +870,7 @@ extension KernelTests {
             }
             #expect(onB2 == baseB2, "B=2 overlap ON must equal drafter-off baseline")
 
-            let onB4 = try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(true) {
+            let onB4 = try await Self.withInkling2TaskLocals(overlap: true) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -789,8 +880,7 @@ extension KernelTests {
             #expect(onB4 == baseB4, "B=4 overlap ON must equal drafter-off baseline")
 
             // Rollback matrix: every PR 4 rollback switch OFF preserves exact baseline output.
-            let offOverlap = try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(false)
-            {
+            let offOverlap = try await Self.withInkling2TaskLocals(overlap: false) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -799,26 +889,16 @@ extension KernelTests {
             }
             #expect(offOverlap == baseB2, "POST_VERIFY_OVERLAP=0 must equal baseline")
 
-            let offAll = try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(false) {
-                try await Inkling2SiblingVerify.withEnabledOverrideForTesting(false) {
-                    try await Inkling2RowSkip.withEnabledOverrideForTesting(false) {
-                        try await CBv2PromptSAM.withEnabledOverrideForTesting(false) {
-                            try await Inkling2DSparkShortlist.withEnabledOverrideForTesting(false) {
-                                try await Inkling2CertifiedHead.withDsparkVQOverrideForTesting(
-                                    false
-                                ) {
-                                    try await Self.runRequests(
-                                        try Self.makeEngine(
-                                            target,
-                                            drafter: try Self.makeSyntheticDSparkDrafter(
-                                                target: target),
-                                            rows: 1),
-                                        prompts: promptsB1, tokens: tokens)
-                                }
-                            }
-                        }
-                    }
-                }
+            let offAll = try await Self.withInkling2TaskLocals(
+                siblingVerify: false, rowSkip: false, shortlist: false, dsparkVQ: false,
+                overlap: false, promptSAM: false
+            ) {
+                try await Self.runRequests(
+                    try Self.makeEngine(
+                        target,
+                        drafter: try Self.makeSyntheticDSparkDrafter(target: target),
+                        rows: 1),
+                    prompts: promptsB1, tokens: tokens)
             }
             #expect(offAll == baseB1, "All PR 4 switches OFF must equal baseline")
         }
@@ -908,7 +988,7 @@ extension KernelTests {
             let prompt = [1, 4, 7, 11, 15, 2]
             let maxTokens = 10
 
-            func run(withDrafter: Bool) async throws -> ([Int], Int) {
+            func run(withDrafter: Bool) async throws -> ([Int], Int, Int) {
                 let target = SiblingTreeTestTarget()
                 let spy: SiblingStatefulSpyDrafter? =
                     withDrafter ? SiblingStatefulSpyDrafter(target: target, maxDraftSteps: 2) : nil
@@ -938,15 +1018,19 @@ extension KernelTests {
                         maxTokens: maxTokens, prefixCacheEnabled: false))
                 let result = try await cbv2CollectFinished(
                     stream, timeoutSeconds: 60, expectedTokens: maxTokens)
-                return (result.tokens, spy?.roundUsesCopiedDraftsCalls ?? 0)
+                return (
+                    result.tokens, spy?.roundUsesCopiedDraftsCalls ?? 0,
+                    engine.mtpMetricsSnapshot()?.rounds ?? 0
+                )
             }
 
-            let (baseline, _) = try await run(withDrafter: false)
-            let (siblingTokens, copiedChecks) =
-                try await CBv2MTPPostVerifyOverlap.withEnabledOverrideForTesting(true) {
+            let (baseline, _, _) = try await run(withDrafter: false)
+            let (siblingTokens, copiedChecks, mtpRounds) =
+                try await Self.withInkling2TaskLocals(overlap: true) {
                     try await run(withDrafter: true)
                 }
             #expect(siblingTokens == baseline)
+            #expect(mtpRounds > 0, "MTP rounds must execute to validate standard finalize")
             #expect(
                 copiedChecks > 0,
                 "Sibling CBv2MTPRequestStatefulDrafter must run standard finalize (roundUsesCopiedDrafts called)"
@@ -1138,7 +1222,9 @@ extension KernelTests {
             func run(
                 sampling: CBv2SamplingParams, constraint: (any CBv2TokenConstraint)? = nil,
                 withDrafter: Bool
-            ) async throws -> (tokens: [Int], siblingBindings: Int, rowLimitBindings: Int) {
+            ) async throws -> (
+                tokens: [Int], siblingBindings: Int, rowLimitBindings: Int, draftedTokens: Int
+            ) {
                 let target = FailClosedSpyTarget()
                 let drafter: (any CBv2MTPDrafter)? =
                     withDrafter ? FailClosedGuardDrafter(target: target) : nil
@@ -1174,62 +1260,66 @@ extension KernelTests {
                 let result = try await cbv2CollectFinished(
                     stream, timeoutSeconds: 60, expectedTokens: maxTokens)
                 return (
-                    result.tokens, target.observedSiblingBindings, target.observedRowLimitBindings
+                    tokens: result.tokens,
+                    siblingBindings: target.observedSiblingBindings,
+                    rowLimitBindings: target.observedRowLimitBindings,
+                    draftedTokens: engine.mtpMetricsSnapshot()?.draftedTokens ?? 0
                 )
             }
 
-            let prevPartition = PagedAttentionKernel.partitionTargetOverrideForTesting
-            defer { PagedAttentionKernel.partitionTargetOverrideForTesting = prevPartition }
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 0
+            try await Self.withInkling2TaskLocals(
+                siblingVerify: true, rowSkip: true, partitionTarget: 0
+            ) {
+                // Positive control: clean greedy request DOES bind both siblingFlag & rowLimit.
+                let cleanGreedy = try await run(
+                    sampling: .init(temperature: 0), withDrafter: true)
+                #expect(cleanGreedy.siblingBindings > 0)
+                #expect(cleanGreedy.rowLimitBindings > 0)
+                #expect(cleanGreedy.draftedTokens > 0)
 
-            try await Inkling2SiblingVerify.withEnabledOverrideForTesting(true) {
-                try await Inkling2RowSkip.withEnabledOverrideForTesting(true) {
-                    // Positive control: clean greedy request DOES bind both siblingFlag & rowLimit.
-                    let cleanGreedy = try await run(
-                        sampling: .init(temperature: 0), withDrafter: true)
-                    #expect(cleanGreedy.siblingBindings > 0)
-                    #expect(cleanGreedy.rowLimitBindings > 0)
+                // 1. Greedy + penalties (P1-2 & P1-3).
+                let penaltySampling = CBv2SamplingParams(
+                    temperature: 0, repetitionPenalty: 1.35, presencePenalty: 0.5)
+                let penaltyBase = try await run(sampling: penaltySampling, withDrafter: false)
+                let penaltyMTP = try await run(sampling: penaltySampling, withDrafter: true)
+                #expect(penaltyMTP.tokens == penaltyBase.tokens)
+                #expect(penaltyMTP.draftedTokens > 0)
+                #expect(penaltyMTP.siblingBindings == 0)
+                #expect(penaltyMTP.rowLimitBindings == 0)
 
-                    // 1. Greedy + penalties (P1-2 & P1-3).
-                    let penaltySampling = CBv2SamplingParams(
-                        temperature: 0, repetitionPenalty: 1.35, presencePenalty: 0.5)
-                    let penaltyBase = try await run(sampling: penaltySampling, withDrafter: false)
-                    let penaltyMTP = try await run(sampling: penaltySampling, withDrafter: true)
-                    #expect(penaltyMTP.tokens == penaltyBase.tokens)
-                    #expect(penaltyMTP.siblingBindings == 0)
-                    #expect(penaltyMTP.rowLimitBindings == 0)
+                // 2. Non-greedy temperature with coupledProposals: false (P1-3).
+                let stochasticSampling = CBv2SamplingParams(temperature: 0.8, seed: 42)
+                let stochasticBase = try await run(
+                    sampling: stochasticSampling, withDrafter: false)
+                let stochasticMTP = try await run(
+                    sampling: stochasticSampling, withDrafter: true)
+                #expect(stochasticMTP.tokens == stochasticBase.tokens)
+                #expect(stochasticMTP.draftedTokens > 0)
+                #expect(stochasticMTP.siblingBindings == 0)
+                #expect(stochasticMTP.rowLimitBindings == 0)
 
-                    // 2. Non-greedy temperature with coupledProposals: false (P1-3).
-                    let stochasticSampling = CBv2SamplingParams(temperature: 0.8, seed: 42)
-                    let stochasticBase = try await run(
-                        sampling: stochasticSampling, withDrafter: false)
-                    let stochasticMTP = try await run(
-                        sampling: stochasticSampling, withDrafter: true)
-                    #expect(stochasticMTP.tokens == stochasticBase.tokens)
-                    #expect(stochasticMTP.siblingBindings == 0)
-                    #expect(stochasticMTP.rowLimitBindings == 0)
+                // 3. Greedy + logitBias (P1-2 & P1-3).
+                let biasSampling = CBv2SamplingParams(temperature: 0, logitBias: [5: 4.0])
+                let biasBase = try await run(sampling: biasSampling, withDrafter: false)
+                let biasMTP = try await run(sampling: biasSampling, withDrafter: true)
+                #expect(biasMTP.tokens == biasBase.tokens)
+                #expect(biasMTP.draftedTokens > 0)
+                #expect(biasMTP.siblingBindings == 0)
+                #expect(biasMTP.rowLimitBindings == 0)
 
-                    // 3. Greedy + logitBias (P1-2 & P1-3).
-                    let biasSampling = CBv2SamplingParams(temperature: 0, logitBias: [5: 4.0])
-                    let biasBase = try await run(sampling: biasSampling, withDrafter: false)
-                    let biasMTP = try await run(sampling: biasSampling, withDrafter: true)
-                    #expect(biasMTP.tokens == biasBase.tokens)
-                    #expect(biasMTP.siblingBindings == 0)
-                    #expect(biasMTP.rowLimitBindings == 0)
-
-                    // 4. Greedy + tokenConstraint (P1-2 & P1-3).
-                    let constraintBase = try await run(
-                        sampling: .init(temperature: 0),
-                        constraint: EvenTokensConstraint(maxTokens: maxTokens),
-                        withDrafter: false)
-                    let constraintMTP = try await run(
-                        sampling: .init(temperature: 0),
-                        constraint: EvenTokensConstraint(maxTokens: maxTokens),
-                        withDrafter: true)
-                    #expect(constraintMTP.tokens == constraintBase.tokens)
-                    #expect(constraintMTP.siblingBindings == 0)
-                    #expect(constraintMTP.rowLimitBindings == 0)
-                }
+                // 4. Greedy + tokenConstraint (P1-2 & P1-3).
+                let constraintBase = try await run(
+                    sampling: .init(temperature: 0),
+                    constraint: EvenTokensConstraint(maxTokens: maxTokens),
+                    withDrafter: false)
+                let constraintMTP = try await run(
+                    sampling: .init(temperature: 0),
+                    constraint: EvenTokensConstraint(maxTokens: maxTokens),
+                    withDrafter: true)
+                #expect(constraintMTP.tokens == constraintBase.tokens)
+                #expect(constraintMTP.draftedTokens > 0)
+                #expect(constraintMTP.siblingBindings == 0)
+                #expect(constraintMTP.rowLimitBindings == 0)
             }
         }
 
@@ -1473,16 +1563,14 @@ extension KernelTests {
             let maxTokens = 12
             let vocab = target.configuration.text.vocabularySize
 
-            let prevPartition = PagedAttentionKernel.partitionTargetOverrideForTesting
-            defer { PagedAttentionKernel.partitionTargetOverrideForTesting = prevPartition }
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 0
-
-            let baseline = try await Self.runRequests(
-                try Self.makeEngine(target, drafter: nil, rows: 1),
-                prompts: [prompt], tokens: maxTokens)[0]
+            let baseline = try await Self.withInkling2TaskLocals(partitionTarget: 0) {
+                try await Self.runRequests(
+                    try Self.makeEngine(target, drafter: nil, rows: 1),
+                    prompts: [prompt], tokens: maxTokens)[0]
+            }
 
             func runForced(enabled: Bool) async throws -> (tokens: [Int], accepted: Int) {
-                try await Inkling2SiblingVerify.withEnabledOverrideForTesting(enabled) {
+                try await Self.withInkling2TaskLocals(siblingVerify: enabled, partitionTarget: 0) {
                     let adapter = CBv2SteppableLanguageModelAdapter(target)
                     let drafter = ForcedInkling2SiblingDrafter(
                         target: target, baseline: baseline, vocab: vocab,
@@ -1492,7 +1580,7 @@ extension KernelTests {
                     let paged = try PagedKVBackend(
                         layerKinds: kinds,
                         config: .init(
-                            capacityBytes: 128 << 20, dtype: .bfloat16, maxPrefillChunk: 64,
+                            capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 64,
                             nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
                             layerDTypes: types))
                     let storage = paged.makeLayerCaches()
@@ -1539,10 +1627,6 @@ extension KernelTests {
                 CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)
             ]
             let prompt = [1, 4, 7, 11, 15, 2, 6, 10, 14, 18, 22, 26, 3, 8, 12, 16]
-
-            let prevPartition = PagedAttentionKernel.partitionTargetOverrideForTesting
-            defer { PagedAttentionKernel.partitionTargetOverrideForTesting = prevPartition }
-            PagedAttentionKernel.partitionTargetOverrideForTesting = 0
 
             func runPair(
                 depth: Int, forkMode: Int32, firstMaxTokens: Int, stopTokens: Set<Int>,
@@ -1591,7 +1675,7 @@ extension KernelTests {
                 return (r1.tokens, r2.tokens)
             }
 
-            try await Inkling2SiblingVerify.withEnabledOverrideForTesting(true) {
+            try await Self.withInkling2TaskLocals(siblingVerify: true, partitionTarget: 0) {
                 // Case A: `maxTokens = 2` truncates right on `siblingAt = 1` (W=3 root-fork).
                 let (baseA1, baseA2) = try await runPair(
                     depth: 2, forkMode: 1, firstMaxTokens: 2, stopTokens: [], withDrafter: false)
@@ -1601,7 +1685,7 @@ extension KernelTests {
                 #expect(forkA2 == baseA2)
 
                 // Case B: `stopTokens` lands right on the sibling token (W=4 depth-1 fork).
-                let siblingStopToken = baseA2[2]
+                let siblingStopToken = try #require(baseA2.count > 2 ? baseA2[2] : nil)
                 let (baseB1, baseB2) = try await runPair(
                     depth: 3, forkMode: 2, firstMaxTokens: 10, stopTokens: [siblingStopToken],
                     withDrafter: false)
@@ -1659,6 +1743,64 @@ extension KernelTests {
             eval(selLive2.tokens)
             let gotLive2 = selLive2.tokens.asArray(Int32.self)
             #expect(Array(gotLive2.prefix(2)) == Array(expected.prefix(2)))
+        }
+
+        /// P1-4: `Inkling2DSparkModel.update(parameters:)` must invalidate cached derived
+        /// quantized weights (`derivedLayers`, `rnnStateQ8`, `rnnContextQ8`, `kvCtxAll*`,
+        /// `fuseAlphaRows`, `launchCache`) so re-evaluating after weight mutation serves
+        /// updated outputs rather than stale derived tensors.
+        @Test func dsparkUpdateParametersInvalidatesDerivedQuantizedWeightsOnGPU() throws {
+            let configuration = Inkling2DSparkConfiguration(
+                hiddenSize: 256, numHiddenLayers: 2, numAttentionHeads: 4, numKeyValueHeads: 2,
+                headDim: 64, intermediateSize: 256, localLayerIds: [0], slidingWindowSize: 16,
+                blockSize: 8, markovRank: 32, targetLayerIds: [1, 4], vocabularySize: 60,
+                paddedVocabularySize: 64, finalLogitSoftcapping: 30, targetLayerVisits: 4)
+            try configuration.validate()
+            let model = Inkling2DSparkModel(configuration)
+            SyntheticModel.randomize(model, seed: 303)
+            _ = model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+            eval(model)
+
+            try Inkling2DSparkModel.$dsparkBitsOverride.withValue(4) {
+                try Inkling2DSparkModel.$fusedKernelsOverride.withValue(true) {
+                    try Inkling2DSparkModel.$contextQ8Override.withValue(true) {
+                        try Inkling2DSparkModel.$gruQ8Override.withValue(true) {
+                            model.prepareDerivedWeights()
+                            #expect(model.fuseAlpha != nil)
+
+                            let features = MLXRandom.normal(
+                                [2, configuration.featureCount * 256], key: MLXRandom.key(81)
+                            ).asType(.bfloat16)
+                            let before = model.mixFeatures(
+                                features, row: 0, weight: model.layers[0].featureNorm.weight)
+                            eval(before)
+
+                            let flippedFuse = (-model.fuseWeight).asType(.bfloat16)
+                            eval(flippedFuse)
+                            _ = try model.update(
+                                parameters: ModuleParameters.unflattened([
+                                    ("fuse_weight", flippedFuse)
+                                ]),
+                                verify: .none)
+                            #expect(model.fuseAlpha == nil)
+
+                            model.prepareDerivedWeights()
+                            let after = model.mixFeatures(
+                                features, row: 0, weight: model.layers[0].featureNorm.weight)
+                            eval(after)
+                            let diff = abs(before.asType(.float32) - after.asType(.float32))
+                                .max()
+                                .item(Float.self)
+                            #expect(
+                                diff > 1e-3,
+                                "Updated fuse_weight must not be served from stale derived fuseAlpha"
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -62,27 +62,25 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     }
 
     /// Zero-copy contiguous KV buffers for non-checkpointed requests (`DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV`,
-    /// default ON). Replaces `PagedState` snapshot + concatenation with in-place buffer updates and
+    /// default OFF). Opt-in replaces `PagedState` snapshot + concatenation with in-place buffer updates and
     /// fused FlashDecoding SDPA.
-    static let contiguousKVEnabled = environmentSwitchDefaultOn(
+    static let contiguousKVFromEnvironment = environmentSwitch(
         "DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV")
+    @TaskLocal static var contiguousKVOverride: Bool? = nil
+    static var contiguousKVEnabled: Bool { contiguousKVOverride ?? contiguousKVFromEnvironment }
+
     /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
-    /// (`DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
-    static let prefillFlushEnabled = environmentSwitchDefaultOn(
-        "DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH")
+    /// (`DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH`, default OFF).
+    static let prefillFlushEnabled = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH")
     /// Warm the drafter's per-layer context-K/V path for fewer than 32 rows at load
-    /// (`DARKBLOOM_INKLING2_WARM_CTXKV`, default ON): `mix_features`, the context-K/V projection
-    /// (sym-Q6 `NSG 1` / `SK 4`, or its Q8 form) and `ctx_kv_norm_rope`, which a decode window would
-    /// otherwise compile in its first rounds. The outputs are discarded; no state changes.
-    static let warmContextKVEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_WARM_CTXKV")
+    /// (`DARKBLOOM_INKLING2_WARM_CTXKV`, default OFF).
+    static let warmContextKVEnabled = environmentSwitch("DARKBLOOM_INKLING2_WARM_CTXKV")
     /// Maximum sequence bound eligible for `ContiguousState`; longer sequences use `PagedState`.
     static let contiguousKVMaxTokens = 32_768
 
     /// Submit `batch == 1` contiguous context KV updates + anchor embedding immediately
-    /// after `prepareRoundContext` (`DARKBLOOM_INKLING2_DSPARK_EARLY_CTX`, default ON) so
-    /// the GPU wakes and runs context KV while the host builds the block forward and Markov chain.
-    static let earlyContextSubmitEnabled = environmentSwitchDefaultOn(
-        "DARKBLOOM_INKLING2_DSPARK_EARLY_CTX")
+    /// after `prepareRoundContext` (`DARKBLOOM_INKLING2_DSPARK_EARLY_CTX`, default OFF).
+    static let earlyContextSubmitEnabled = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_EARLY_CTX")
 
     /// Submit the round's context writes, block forward and base-logit bounds
     /// before building the Markov chain, so the GPU starts them while the host
@@ -478,7 +476,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         let maximumSequenceLength: Int
         private var released = false
 
-        init(configuration c: Inkling2DSparkConfiguration, maximumSequenceLength: Int) throws {
+        init(
+            configuration c: Inkling2DSparkConfiguration, dtype: DType = .bfloat16,
+            maximumSequenceLength: Int
+        ) throws {
             self.maximumSequenceLength = maximumSequenceLength
             let kinds = (0 ..< c.numHiddenLayers).map { index in
                 CBv2LayerKind(
@@ -488,7 +489,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     queryHeads: c.numAttentionHeads, modelLayerIndex: index)
             }
             let pageTokens = CBv2PagedDefaults.pageSize
-            let pageBytes = 2 * c.numKeyValueHeads * c.headDim * pageTokens * 2
+            let pageBytes = 2 * c.numKeyValueHeads * c.headDim * pageTokens * max(1, dtype.size)
             let fullPages = (maximumSequenceLength + pageTokens - 1) / pageTokens
             let ringPages =
                 (c.slidingWindowSize + CBv2PagedSpeculation.maxSpeculativeSpan
@@ -499,11 +500,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             }
             let segmentBytes = 4 * 1024 * 1024
             var config = PagedKVPoolConfig(
-                capacityBytes: pageBytes * pages + segmentBytes, dtype: .bfloat16,
+                capacityBytes: pageBytes * pages + segmentBytes, dtype: dtype,
                 maxPrefillChunk: Inkling2DSparkDrafter.contextChunk,
                 nominalMaxSequenceLength: maximumSequenceLength,
                 segmentSizeBytes: segmentBytes,
-                layerDTypes: kinds.map { _ in .bfloat16 })
+                layerDTypes: kinds.map { _ in dtype })
             // The pool charges its grant whole segments (one poison page
             // each, power-of-two sizes, allocation footprint), more than the
             // pages alone past about 41K tokens: grant the row what it charges.
@@ -566,6 +567,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let c = configuration
             let n = newK.dim(2)
             guard n > 0 else { return }
+            precondition(
+                written + n <= maximumSequenceLength,
+                "ContiguousState.appendLayer exceeded maximumSequenceLength (\(written) + \(n) > \(maximumSequenceLength))"
+            )
             if keys.isEmpty {
                 let aligned = ((n + 128 + 255) / 256) * 256
                 let cap = max(n, min(maximumSequenceLength, max(1024, aligned)))
@@ -776,7 +781,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         s.configuredBound = bound
         if s.restored != nil || !Self.contiguousKVEnabled || bound > Self.contiguousKVMaxTokens {
-            s.paged = try PagedState(configuration: configuration, maximumSequenceLength: bound)
+            s.paged = try PagedState(
+                configuration: configuration, dtype: model.dtype, maximumSequenceLength: bound)
         }
     }
 
@@ -793,7 +799,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 configuration: configuration, dtype: model.dtype, maximumSequenceLength: bound)
         } else {
             do {
-                s.paged = try PagedState(configuration: configuration, maximumSequenceLength: bound)
+                s.paged = try PagedState(
+                    configuration: configuration, dtype: model.dtype, maximumSequenceLength: bound)
             } catch {
                 preconditionFailure("Inkling2 DSpark PagedState allocation failed: \(error)")
             }
@@ -1056,6 +1063,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             s.stagedInputCount == 0,
             !s.seedWritten, s.restored == nil, s.pendingRows == accepted
         {
+            let chainedStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
             var matched = false
             if let contiguous = s.contiguous, contiguous.written == spec.startWritten,
                 let nextKeys = spec.nextContiguousKeys, let nextValues = spec.nextContiguousValues
@@ -1083,7 +1091,10 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
                 s.frontier = nil
                 s.pending.removeAll(keepingCapacity: true)
-                CBv2StepProfiler.record("v2.mtp.draft.chained", seconds: 0)
+                if CBv2StepProfiler.enabled {
+                    CBv2StepProfiler.record(
+                        "v2.mtp.draft.chained", seconds: CFAbsoluteTimeGetCurrent() - chainedStart)
+                }
                 let drafted = spec.blockDepth == depth ? spec.ids : spec.ids[0..., 0 ..< depth]
                 s.stagedInputCount = depth
                 if spec.blockDepth == 3, depth == 2, !spec.afterLookup, let limit = spec.rowCount {
@@ -1436,16 +1447,19 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
 /// per-layer `[startSlot, ctxLen]` `meta` with zero mask / zero concat), falling back to
 /// `PagedState` when `contiguous` is inactive.
 extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
-    /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset = on; "0"/"off"/"false"/"no" = off.
-    /// Also gated by master rollback switch `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`.
+    /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: default OFF; "1"/"on"/"true"/"yes" = opt-in.
+    /// Also gated by master opt-in switch `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=1`.
     private static let postVerifySpecEnvEnabled: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC", default: true)
+        "DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC", default: false)
+    @TaskLocal static var postVerifySpecOverride: Bool? = nil
 
     static var postVerifySpeculationEnabled: Bool {
-        CBv2MTPPostVerifyOverlap.enabled && postVerifySpecEnvEnabled
+        CBv2MTPPostVerifyOverlap.enabled && (postVerifySpecOverride ?? postVerifySpecEnvEnabled)
     }
 
-    static let earlyContextEnabled = environmentSwitchDefaultOn("DARKBLOOM_INKLING2_EARLY_CTX")
+    static let earlyContextFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_EARLY_CTX")
+    @TaskLocal static var earlyContextOverride: Bool? = nil
+    static var earlyContextEnabled: Bool { earlyContextOverride ?? earlyContextFromEnvironment }
 
     public func projectVerifyFeatures(
         _ hidden: MLXArray, depth k: Int, requestState: any CBv2MTPRequestState
@@ -1656,7 +1670,9 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
         let (accepted, seedToken, anchor) = fallbackPreamble()
         guard let paged = s.paged else { return [] }
         let start = paged.written
-        guard start + n <= c.slidingWindowSize else { return [] }
+        if (0 ..< c.numHiddenLayers).contains(where: { c.isLocal(layer: $0) }) {
+            guard start + n <= c.slidingWindowSize else { return [] }
+        }
         var projectedKV: [(keys: MLXArray, values: MLXArray)] = []
         projectedKV.reserveCapacity(c.numHiddenLayers)
         var contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = []
@@ -1716,17 +1732,6 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             let written = start + accepted + 1
             let endSlot = written - contiguous.basePositions[layer]
             return min(endSlot, c.isLocal(layer: layer) ? c.slidingWindowSize : written)
-        }
-        for layer in 0 ..< c.numHiddenLayers {
-            let first = model.contiguousSplitK(
-                layer: layer, ctxLen: recordedLength(layer, accepted: 0), activeDepth: depth)
-            for accepted in 1 ... k
-            where model.contiguousSplitK(
-                layer: layer, ctxLen: recordedLength(layer, accepted: accepted),
-                activeDepth: depth) != first
-            {
-                return []
-            }
         }
         let acc = cumprod(equal(drafts, targets[0..., 0 ..< k]).asType(.int32), axis: 1).sum()
             .asType(.int32)
@@ -1874,10 +1879,6 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
         s.speculation = nil
         s.rowCount = nil
         s.siblingFlag = nil
-        s.promptOnly = false
-        s.prefixMayInstall = false
-        if !s.observedTokens.isEmpty { s.observedTokens.removeAll(keepingCapacity: true) }
-        s.frontier = nil
         if s.seedWritten {
             s.seedWritten = false
             s.stagedSeedPending = false

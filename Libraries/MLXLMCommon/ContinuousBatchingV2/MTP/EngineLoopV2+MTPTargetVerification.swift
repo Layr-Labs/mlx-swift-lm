@@ -6,11 +6,8 @@ import Foundation
 import MLX
 import MLXFast
 
-private let cbv2MTPJoinTokensEnabled: Bool = {
-    let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MTP_JOIN_TOKENS"]?
-        .lowercased()
-    return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-}()
+private let cbv2MTPJoinTokensEnabled: Bool = CBv2MTPEnv.bool(
+    "DARKBLOOM_INKLING2_MTP_JOIN_TOKENS", default: false)
 
 /// Fuses `[seed (1,1), drafts (1,k)]` int32 concat into a single tiny kernel.
 let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
