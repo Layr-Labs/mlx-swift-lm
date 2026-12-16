@@ -78,7 +78,10 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
     /// for the speculative states and budgets those preview walks reach
     /// (some of which are later discarded on a draft mismatch or failure).
     /// `nextState` is still called only for host-confirmed tokens, in order.
-    /// Default false: the engine keeps the serial per-column walk.
+    /// If an admitted draft token has a nil preview transition while a later
+    /// column still needs the state, the engine falls back to the serial
+    /// walk (fail closed). Default false: the engine keeps the serial
+    /// per-column walk.
     var allowsSpeculativeGrammarPreview: Bool { get }
 
     /// Pure preview of `nextState(state:tokenID:)` for

@@ -259,7 +259,9 @@ final class CBv2TokenConstraintSampler {
     /// `previewNextState` along the draft token at that column; `nextState` is
     /// never called here, so discarded drafts intern nothing. nil when the
     /// configured rows are missing, failed, or their constraints did not opt
-    /// in.
+    /// in, or when a draft token admitted by a row's mask has no preview
+    /// transition while a later column still needs the state: that fails
+    /// closed to the serial walk instead of leaving later columns unmasked.
     func previewGrammarColumns(
         descriptions: [CBv2SamplerRow], drafts: [Int], depth: Int, columns: Int, vocab: Int
     ) -> [CBv2ConstrainedColumnPreview]? {
@@ -284,14 +286,17 @@ final class CBv2TokenConstraintSampler {
             rowMasks.reserveCapacity(descriptions.count)
             var failures = [String?](repeating: nil, count: descriptions.count)
             var anyMasked = false
+            var draftAdmitted = [Bool](repeating: false, count: descriptions.count)
             for index in descriptions.indices {
                 let constraint = constraints[index]
                 guard let state = states[index] else {
                     rowMasks.append(open(vocab: vocab))
                     continue
                 }
+                let draft = column < depth ? drafts[index * depth + column] : 0
                 if constraint.leavesUnmasked(state: state) {
                     rowMasks.append(open(vocab: vocab))
+                    draftAdmitted[index] = true
                     continue
                 }
                 anyMasked = true
@@ -309,6 +314,7 @@ final class CBv2TokenConstraintSampler {
                 #if DEBUG
                 maskBuildsByRow[descriptions[index].id, default: 0] += 1
                 #endif
+                draftAdmitted[index] = allowed.contains(draft)
                 failures[index] = failure
                 if failure != nil { states[index] = nil }
             }
@@ -319,8 +325,10 @@ final class CBv2TokenConstraintSampler {
             guard column < depth else { continue }
             for index in descriptions.indices {
                 guard let state = states[index] else { continue }
-                states[index] = constraints[index].previewNextState(
-                    state: state, tokenID: drafts[index * depth + column])
+                let draft = drafts[index * depth + column]
+                let next = constraints[index].previewNextState(state: state, tokenID: draft)
+                if next == nil, column + 1 < columns, draftAdmitted[index] { return nil }
+                states[index] = next
             }
         }
         return previews

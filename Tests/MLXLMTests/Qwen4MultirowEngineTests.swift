@@ -396,6 +396,9 @@ struct Qwen4MultirowEngineTests {
                 target: target, rows: 3, mtp: true, grammar: true, grammarMTP: false,
                 batchedGrammarVerification: batched)
             together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            try await Task.sleep(nanoseconds: 50_000_000)
+            together.loopForTesting.setIdleKickWindowForTesting(
+                quietNanos: 50_000_000, capNanos: 500_000_000)
             let streams = try rowsToServe.map {
                 (id: $0.id, stream: try together.submit($0))
             }
@@ -412,6 +415,11 @@ struct Qwen4MultirowEngineTests {
                 #expect(actual[request.id] == expected[request.id], "\(request.id) \(batched)")
             }
             let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(metrics.rounds == 0)
+            #expect(metrics.proposedTokens == 0)
+            #expect(metrics.rectangularVerificationRounds == 0)
+            #expect(metrics.serialVerificationRounds == 0)
+            #expect(metrics.selectedDepth == 0)
             #expect(metrics.controllerFallbacks["grammar_cohort"] == nil)
             #expect(grammar.previewCount == before)
             await together.shutdown()

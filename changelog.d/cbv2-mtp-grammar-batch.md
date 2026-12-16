@@ -18,10 +18,13 @@
   the serial walk, so grammar state, failures, tokens and KV/assistant state are
   unchanged. Existing `nextState` implementations are never called on rejected
   drafts.
-- Any constraint without preview support, a non-finite verify window, or an
-  unqualified sampler falls back to the serial per-column walk. Default-off
-  behavior is byte-for-byte the parent path. No speed claim is made without M3
-  and M5 ABBA receipts.
+- Any constraint without preview support, an admitted draft with a nil preview
+  transition (including a constraint that advertises preview but leaves
+  `previewNextState` unimplemented), a non-finite verify window, or an
+  unqualified sampler falls back to the serial per-column walk (fail closed;
+  later columns are never opened unmasked). Default-off behavior is
+  byte-for-byte the parent path. No speed claim is made without M3 and M5 ABBA
+  receipts.
 - Scope caveat: this branch is SDK infrastructure only. No in-repo production
   constraint implements the preview opt-in yet (production constraints live in
   the provider), and the provider LaunchAgent does not forward

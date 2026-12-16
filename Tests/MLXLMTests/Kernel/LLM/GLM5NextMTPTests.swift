@@ -1529,16 +1529,18 @@ extension KernelTests {
                     throw GrammarColumnFailure()
                 }
             }
+            let constraint = SequenceConstraint(forced)
             let stream = try h.engine.submit(
                 .init(
                     id: .init(2011), promptTokens: prompt,
                     sampling: .init(temperature: 0), maxTokens: forced.count,
-                    tokenConstraint: SequenceConstraint(forced)))
+                    tokenConstraint: constraint))
             var tokens: [Int] = []
             for await event in stream {
                 if case .delta(_, let values, _) = event { tokens += values }
             }
             #expect(injected)
+            #expect((constraint.previewCount > 0) == batchedGrammarVerification)
             #expect(tokens.count < forced.count && tokens == Array(forced.prefix(tokens.count)))
             guard case .incomplete(let fault)? = tracking.outcome else {
                 Issue.record("a fault mid-walk was not reported")
