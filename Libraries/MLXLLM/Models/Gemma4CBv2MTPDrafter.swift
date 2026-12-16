@@ -28,6 +28,21 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+enum Gemma4Wave4 {
+    static let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
+    static let idleWakeAndSampling = setting != "0"
+
+    static func rectangular(_ config: Gemma4TextConfiguration, setting: String?, gpu: String)
+        -> Bool
+    {
+        setting == "1" && gpu == "Apple M5 Ultra" && config.modelType == "gemma4_text"
+            && gemma4SupportsProductionExpertTopology(config)
+            && config.numAttentionHeads == 16 && config.numKeyValueHeads == 8
+            && config.numGlobalKeyValueHeads == 2 && config.headDim == 256
+            && config.globalHeadDim == 512
+    }
+}
+
 /// CBv2 engine drafter for Gemma 4 MTP. Construct once per (drafter, target)
 /// pair; `init` binds the drafter to the target so compatibility validation
 /// errors surface at construction, not mid-round.
@@ -53,6 +68,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
+    private let rectangularVerify: Bool
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
@@ -60,6 +76,9 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
+        rectangularVerify = Gemma4Wave4.rectangular(
+            target.mtpConfiguration,
+            setting: Gemma4Wave4.setting, gpu: Qwen4ExpInexactOptIn.gpuName)
     }
 
     // MARK: - CBv2MTPDrafter
@@ -80,9 +99,9 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     /// across the verify columns); sliding-window layers fall through to
     /// `attendColumnsAsDecodeRows` (one segmented decode dispatch for all
     /// `B * L` columns instead of `L` serial dispatches).
-    public var prefersBatchedRectangularAttention: Bool { true }
+    public var prefersBatchedRectangularAttention: Bool { rectangularVerify }
 
-    public var batchesVerifyColumnsAsDecodeRows: Bool { true }
+    public var batchesVerifyColumnsAsDecodeRows: Bool { rectangularVerify }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")

@@ -685,6 +685,21 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return faultOutput(queries) }
+        // Validate every owner before any column can advance, including serial fallback.
+        if mtpSerializesRectangularAttention, queries.ndim == 4 {
+            let columns = queries.dim(2)
+            guard columns > 0,
+                pagedRows.allSatisfy({ row in
+                    !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+                        && row.absoluteOffset <= row.maxLength - columns
+                })
+            else {
+                pool.writeValidation.refuse(
+                    "invalid rectangular KV write range or released row",
+                    expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+                return faultOutput(queries)
+            }
+        }
         CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
@@ -1624,18 +1639,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 outputs.reserveCapacity(rows.count)
                 for index in rows.indices {
                     mtpBatchedAttentionCalls += 1
-                    let before = PagedMultiQueryAttention.dispatches
-                    outputs.append(
-                        PagedMTPBatchedColumns.attend(
-                            queries: perRow[index].queries, keys: perRow[index].keys,
-                            values: perRow[index].values,
-                            row: rows[index], group: groups[index],
-                            sinks: preparedSinks(sinks),
-                            params: params(scale: scale),
-                            softcap: attentionSoftcap != nil, source: pool.kernelSource,
-                            dispatchCache: segmentDispatchCache))
+                    let result = PagedMTPBatchedColumns.attend(
+                        queries: perRow[index].queries, keys: perRow[index].keys,
+                        values: perRow[index].values,
+                        row: rows[index], group: groups[index],
+                        sinks: preparedSinks(sinks),
+                        params: params(scale: scale),
+                        softcap: attentionSoftcap != nil, source: pool.kernelSource,
+                        dispatchCache: segmentDispatchCache)
                     if pool.writeValidation.isFaulted { return faultOutput(queries) }
-                    if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
+                    outputs.append(result.output)
+                    if result.multiQuery { mtpMultiQueryCalls += 1 }
                 }
                 return concatenated(outputs, axis: 0)
             }
@@ -1651,16 +1665,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 PagedMTPBatchedColumns.eligible(queries: queries, row: rows[0], group: group)
             {
                 mtpBatchedAttentionCalls += 1
-                let before = PagedMultiQueryAttention.dispatches
-                let output = PagedMTPBatchedColumns.attend(
+                let result = PagedMTPBatchedColumns.attend(
                     queries: queries, keys: keys, values: values,
                     row: rows[0], group: group, sinks: preparedSinks(sinks),
                     params: params(scale: scale),
                     softcap: attentionSoftcap != nil, source: pool.kernelSource,
                     dispatchCache: segmentDispatchCache)
                 guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
-                if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
-                return output
+                if result.multiQuery { mtpMultiQueryCalls += 1 }
+                return result.output
             }
         }
         if mtpBatchesRectangularColumnsAsRows, tableProvider == nil, let keys, let values,

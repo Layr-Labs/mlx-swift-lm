@@ -410,6 +410,18 @@ struct Gemma4SharedTowerContractTests {
             """
     }
 
+    @Test func vlmForwardsGemmaWakeAndSamplingPolicy() throws {
+        let config = try JSONDecoder().decode(
+            MLXVLM.Gemma4Configuration.self,
+            from: Data(vlmJSON(textQuantization: nil, rootQuantization: nil).utf8))
+        let model = MLXVLM.Gemma4(config)
+        let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] != "0"
+        #expect(model.cbv2WakesIdleEngine == enabled)
+        #expect(model.cbv2IdleWakeLongBackoff == enabled)
+        #expect(!model.cbv2IdleWakeCoalesce)
+        #expect(model.cbv2Capabilities.parallelArgMaxSampling == enabled)
+    }
+
     @Test("nested text_config quantization survives decode-encode-decode")
     func nestedQuantizationRoundTrip() throws {
         let decoder = JSONDecoder()

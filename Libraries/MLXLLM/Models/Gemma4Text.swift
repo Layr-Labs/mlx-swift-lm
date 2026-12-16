@@ -2927,13 +2927,13 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
-        capabilities.parallelArgMaxSampling = true
+        capabilities.parallelArgMaxSampling = Gemma4Wave4.idleWakeAndSampling
         return capabilities
     }
 }
 
 extension Gemma4TextModel: CBv2IdleWakeModel {
-    public var cbv2WakesIdleEngine: Bool { true }
-    public var cbv2IdleWakeLongBackoff: Bool { true }
+    public var cbv2WakesIdleEngine: Bool { Gemma4Wave4.idleWakeAndSampling }
+    public var cbv2IdleWakeLongBackoff: Bool { Gemma4Wave4.idleWakeAndSampling }
     public var cbv2IdleWakeCoalesce: Bool { false }
 }

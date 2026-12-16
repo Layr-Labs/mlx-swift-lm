@@ -72,6 +72,20 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         ]
     }
 
+    @Test func rectangularVerifyRequiresExplicit26BOnM5Ultra() throws {
+        var c = try config()
+        c.numAttentionHeads = 16
+        c.numKeyValueHeads = 8
+        c.numGlobalKeyValueHeads = 2
+        let gpu = "Apple M5 Ultra"
+        for value in [nil, "0", "1", "invalid"] {
+            #expect(Gemma4Wave4.rectangular(c, setting: value, gpu: gpu) == (value == "1"))
+        }
+        #expect(!Gemma4Wave4.rectangular(c, setting: "1", gpu: "Apple M5 Max"))
+        c.hiddenSize = 2048
+        #expect(!Gemma4Wave4.rectangular(c, setting: "1", gpu: gpu))
+    }
+
     @Test func exactFourBitGroup64ProductionCheckpointIsEligibleForBoth() throws {
         let c = try config()
 
