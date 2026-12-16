@@ -616,14 +616,6 @@ private let qwen4GatherQmmValueWrapper = """
     """
 
 private func qwen4GatherQMMHeader() -> String? {
-    let gemm = Qwen4ExpMetalHeaders.gemm
-    let quantizedUtils = Qwen4ExpMetalHeaders.quantizedUtils
-    var quantized = Qwen4ExpMetalHeaders.quantized
-    if let kernel = quantized.range(
-        of: "\ntemplate <typename T, int group_size, int bits, int D, bool batched>\n[[kernel]]")
-        ?? quantized.range(of: "\n[[kernel]]")
-    {
-        quantized = String(quantized[..<kernel.lowerBound])
-    }
-    return gemm + "\n" + quantizedUtils + "\n" + quantized + qwen4GatherQmmValueWrapper
+    Qwen4ExpMetalHeaders.gemm + "\n" + Qwen4ExpMetalHeaders.quantizedUtils + "\n"
+        + Qwen4ExpMetalHeaders.quantizedHelpers + qwen4GatherQmmValueWrapper
 }
