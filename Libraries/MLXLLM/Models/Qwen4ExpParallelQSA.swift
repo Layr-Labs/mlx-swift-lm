@@ -121,7 +121,7 @@ enum Qwen4ExpParallelQSA {
             pipelinedScores && compactKV
             ? Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
                 [inputs[0], inputs[1], inputs[3], inputs[4]],
-                template: [("T", dtype), ("BK", 64), ("DC", 64)],
+                template: [("T", dtype), ("BK", 64), ("DC", 32)],
                 grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
                 threadGroup: (simdWidth, warps, 1),
                 outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
