@@ -1190,6 +1190,66 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         await engine.shutdown()
     }
 
+    /// With `DARKBLOOM_PREFIX_CHECKPOINT_GENERATED` on, decode crossings of
+    /// 256-token boundaries stage terminal checkpoints beside prompt retention,
+    /// and a natural finish publishes the full confirmed token vector including
+    /// the last sampled token: the terminal position is below `tokens.count`,
+    /// so export accepts it and the provider's block chain includes its block.
+    func testTerminalGeneratedCheckpointPublishesFullConfirmedVectorAndKeepsPromptRetention()
+        async throws
+    {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        engine.loopForTesting.onEngineQueueSync {
+            engine.completeCheckpointCapture?.terminalGeneratedEnabledOverride = true
+        }
+        let prompt = Array(repeating: 1, count: 255)
+        let request = CBv2Request(
+            id: .init(51), promptTokens: prompt, maxTokens: 258, cacheSalt: "tenant",
+            prefixCacheReceiptID: .init(1051))
+        let result = await cbv2SchedCollect(try engine.submit(request))
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 258)
+        XCTAssertEqual(
+            store.saved.map(\.manifest.position), [512, 256, chunk],
+            "deepest terminal first, then the previous terminal and prompt retention")
+        let deepest = try XCTUnwrap(store.saved.first { $0.manifest.position == 512 })
+        XCTAssertEqual(deepest.manifest.prefixTokens.count, 512)
+        XCTAssertEqual(
+            deepest.manifest.prefixTokens, prompt + Array(result.tokens.prefix(257)),
+            "the terminal manifest stores only the fed prefix")
+        let promptCheckpoint = try XCTUnwrap(store.saved.first { $0.manifest.position == chunk })
+        XCTAssertTrue(promptCheckpoint.manifest.prefixTokens.elementsEqual(prompt.prefix(chunk)))
+        XCTAssertEqual(store.donationErrors, [])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
+    /// With the switch off the decode boundary past the prompt stages nothing
+    /// and only the prompt checkpoint publishes.
+    func testTerminalGeneratedCheckpointStaysOffWithTheSwitchOff() async throws {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        engine.loopForTesting.onEngineQueueSync {
+            engine.completeCheckpointCapture?.terminalGeneratedEnabledOverride = false
+        }
+        let prompt = Array(repeating: 1, count: 255)
+        let request = CBv2Request(
+            id: .init(52), promptTokens: prompt, maxTokens: 2, cacheSalt: "tenant",
+            prefixCacheReceiptID: .init(1052))
+        let result = await cbv2SchedCollect(try engine.submit(request))
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(store.saved.map(\.manifest.position), [chunk])
+        XCTAssertFalse(store.saved.contains { $0.manifest.position > prompt.count })
+        XCTAssertEqual(store.donationErrors, [])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
     func testShutdownDrainsBlockedExportAndLateCancellationPreservesGenerationFence() async throws {
         let gate = CheckpointPublicationGate()
         let store = CompleteCheckpointFixtureStore(gate: gate)

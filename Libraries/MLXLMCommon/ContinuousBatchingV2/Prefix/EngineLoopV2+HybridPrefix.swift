@@ -27,6 +27,45 @@ extension EngineLoopV2 {
                 rec.preemptionCount == 0,
                 let cap = step.recurrentCheckpointChunkSizes[id]
             else { continue }
+            if let completeCheckpointCapture, completeCheckpointCapture.terminalGeneratedEnabled,
+                step.mtpRound == nil, completeCheckpointCapture.codec.assistant == nil,
+                completeCheckpointCapture.codec.contiguousLayout == nil,
+                !completeCheckpointCapture.codec.isNativePagedHistorical,
+                !completeCheckpointCapture.codec.isNativePagedGLM5Next,
+                !completeCheckpointCapture.codec.historicalRecurrent,
+                completeCheckpointCapture.codec.glm5NextLayout == nil,
+                rec.request.multimodal == nil,
+                rec.request.hybridPrefixIdentity == nil,
+                range.lowerBound >= rec.request.promptTokens.count,
+                range.count == 1,
+                range.upperBound > rec.request.promptTokens.count,
+                range.upperBound
+                    .isMultiple(
+                        of: CBv2RecurrentCheckpointGeometry.recurrentCheckpointStrideTokens),
+                rec.tokens.count == range.upperBound,
+                !step.packedPrefixRows.contains(id),
+                rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
+            {
+                if let layers = recurrentStates[id]?.confirmedStateSnapshot() {
+                    roots.append(
+                        contentsOf: completeCheckpointCapture.capture(
+                            requestID: id, position: range.upperBound,
+                            chunkSize: cap > 1
+                                ? cap
+                                : CBv2RecurrentCheckpointGeometry.recurrentCheckpointStrideTokens,
+                            layers: layers, assistantState: nil,
+                            rowStates: kvStates[id] ?? [],
+                            mediaIdentity: rec.request.hybridPrefixIdentity,
+                            mediaTargetOnly: rec.request.usesTargetOnlyMediaCheckpoint,
+                            hintTokens: rec.request.prefixCheckpointTargetTokens,
+                            resumedAt: rec.prefixReusePlan?.matchedBoundary ?? 0,
+                            prefix: .init(
+                                tokens: rec.tokens,
+                                cacheSalt: rec.request.checkpointCacheSalt),
+                            terminalGenerated: true))
+                }
+                continue
+            }
             var geometry = recurrentCheckpointGeometry[id] ?? .init()
             let wasArmed = geometry.isArmed
             // The cap is provenance for the manifest; the boundary rule is
@@ -230,8 +269,16 @@ extension EngineLoopV2 {
             && rec.request.permitsHybridCheckpoint(
                 layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
         guard hasComplete || allowsHybrid else { return nil }
+        var tokens = rec.request.promptTokens
+        if normalFinish, hasComplete, let capture = completeCheckpointCapture,
+            capture.terminalGeneratedEnabled, capture.hasTerminalCheckpoint(requestID: rec.id),
+            rec.tokens.count > tokens.count, rec.tokens.starts(with: tokens)
+        {
+            // The provider needs the last sampled token after the deepest block.
+            tokens = rec.tokens
+        }
         var intent = CBv2DonationIntent(
-            requestID: rec.id, tokens: rec.request.promptTokens,
+            requestID: rec.id, tokens: tokens,
             cacheSalt: rec.request.checkpointCacheSalt,
             receiptID: rec.request.prefixCacheReceiptID)
         intent.allowsCompletePublication = hasComplete && normalFinish
