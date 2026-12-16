@@ -36,6 +36,7 @@ extension PagedKVBackend {
         quantization: PagedKVQuantizationConfig? = nil,
         nativeLayerIndices: Set<Int> = [],
         residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
+        sharedRadixPrefixCache: CBv2PagedSharedRadixConfig? = nil,
         modelType: String? = nil
     ) throws -> PagedKVBackend {
         try PagedKVBackend(
@@ -53,7 +54,8 @@ extension PagedKVBackend {
                 quantization: quantization,
                 nativeLayerIndices: nativeLayerIndices),
             slabCommitment: .atFirstAdmission,
-            residentPrefixCache: residentPrefixCache)
+            residentPrefixCache: residentPrefixCache,
+            sharedRadixPrefixCache: sharedRadixPrefixCache)
     }
 
     /// The storage keys `segmented` derives for these layers, in storage order,

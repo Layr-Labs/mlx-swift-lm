@@ -32,6 +32,15 @@ public struct CBv2PagedPrefixCacheStats: Sendable, Equatable {
     public var blockCount: Int
     public var bytesIndexed: Int
     public var invalidations: Int
+    /// Cache-owned bytes pinned by live shared-radix nodes. Zero for the
+    /// parent non-owning index, whose cached pages have no owner.
+    public var ownedCacheBytes: Int = 0
+    /// Shared-radix eviction and refusal counters (zero on the parent index).
+    public var evictions: Int = 0
+    public var evictedBytes: Int = 0
+    public var deduplicatedBlocks: Int = 0
+    public var refusedBlocks: Int = 0
+    public var pinnedEvictionSkips: Int = 0
 }
 
 struct CBv2PagedPrefixProbe: Sendable {

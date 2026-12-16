@@ -8,15 +8,24 @@ import Foundation
 
 extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
     func preparePrefixProbe(tokens: [Int], cacheSalt: String?) -> CBv2PagedPrefixProbe? {
-        residentPrefixIndex?.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
+        if let sharedRadixIndex {
+            return sharedRadixIndex.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
+        }
+        return residentPrefixIndex?.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
     }
 
     func longestResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch? {
-        residentPrefixIndex?.longestResidentPrefix(for: probe)
+        if let sharedRadixIndex {
+            return sharedRadixIndex.longestResidentPrefix(for: probe)
+        }
+        return residentPrefixIndex?.longestResidentPrefix(for: probe)
     }
 
     func peekResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch? {
-        residentPrefixIndex?.peekResidentPrefix(for: probe)
+        if let sharedRadixIndex {
+            return sharedRadixIndex.peekResidentPrefix(for: probe)
+        }
+        return residentPrefixIndex?.peekResidentPrefix(for: probe)
     }
 
     func makeSequenceState(
@@ -25,6 +34,10 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
         layerKinds: [CBv2LayerKind],
         maxLength: Int
     ) throws -> [CBv2SequenceKV?] {
+        if sharedRadixIndex != nil {
+            return try makeSharedRadixSequenceState(
+                sharing: match, plan: plan, layerKinds: layerKinds, maxLength: maxLength)
+        }
         guard let residentPrefixIndex, let shared = residentPrefixIndex.resolve(match) else {
             throw CBv2KVError.backendIneligible(reason: "resident prefix pages became stale")
         }
@@ -151,11 +164,15 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
     func publishResidentPrefixBlocks(
         state: [CBv2SequenceKV?], chainHashes: [Data], blockIndices: Range<Int>
     ) -> Int {
-        residentPrefixIndex?.publish(
+        if let sharedRadixIndex {
+            return sharedRadixIndex.publish(
+                state: state, chainHashes: chainHashes, blockIndices: blockIndices)
+        }
+        return residentPrefixIndex?.publish(
             state: state, chainHashes: chainHashes, blockIndices: blockIndices) ?? 0
     }
 
     public var residentPrefixCacheStats: CBv2PagedPrefixCacheStats? {
-        residentPrefixIndex?.stats
+        sharedRadixIndex?.stats ?? residentPrefixIndex?.stats
     }
 }
