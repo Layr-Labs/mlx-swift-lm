@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import simd
 
 /// Import payload scratch is at most 44 KiB: two 16 KiB batches (including CoW),
 /// a 2 KiB partial row, two 2 KiB native rows (including CoW), and 2 KiB each for
@@ -231,6 +232,202 @@ final class CBv2PreparedNativeCheckpointRowEncoder {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
         }
         encoded.withUnsafeBytes { destination.copyMemory(from: $0) }
+    }
+
+    /// Vectorized equivalent of `encode(_:into:)` for
+    /// `DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE`. Every reachable input produces
+    /// the same bytes and refusals as the parent.
+    func encodeFast(
+        _ native: UnsafeRawBufferPointer, into destination: UnsafeMutableRawBufferPointer
+    ) throws {
+        guard native.count == role.nativeRowBytes, destination.count == role.packedRowBytes
+        else { throw CBv2CompleteCheckpointError.invalidSegment }
+        try scratch.withUnsafeMutableBufferPointer { row in
+            loadFastRow(native, into: row)
+            guard row.allSatisfy(\.isFinite) else {
+                throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+            }
+            if rotation != 0 {
+                rotate(row)
+                guard row.allSatisfy(\.isFinite) else {
+                    throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+                }
+            }
+            quantizeFast(row)
+        }
+        do {
+            _ = try encoded.withUnsafeBytes { try decoder.decode($0) }
+        } catch {
+            throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
+        encoded.withUnsafeBytes { destination.copyMemory(from: $0) }
+    }
+
+    private func loadFastRow(
+        _ native: UnsafeRawBufferPointer, into row: UnsafeMutableBufferPointer<Float>
+    ) {
+        let width = row.count
+        #if _endian(little)
+        var index = 0
+        let raw = UnsafeRawPointer(native.baseAddress!)
+        let destination = UnsafeMutableRawBufferPointer(row)
+        switch role.key.dtype {
+        case .float16:
+            while index + 8 <= width {
+                let halves = raw.advanced(by: index * 2).loadUnaligned(as: SIMD8<Float16>.self)
+                CBv2PreparedNativeCheckpointRowDecoder.storeVector(
+                    SIMD8<Float>(halves), to: destination, at: index * 4)
+                index += 8
+            }
+        case .bfloat16:
+            while index + 8 <= width {
+                let words = raw.advanced(by: index * 2).loadUnaligned(as: SIMD8<UInt16>.self)
+                var wide = SIMD8<UInt32>()
+                for lane in 0 ..< 8 { wide[lane] = UInt32(words[lane]) << 16 }
+                CBv2PreparedNativeCheckpointRowDecoder.storeVector(
+                    unsafeBitCast(wide, to: SIMD8<Float>.self), to: destination, at: index * 4)
+                index += 8
+            }
+        default:
+            while index + 8 <= width {
+                let words = raw.advanced(by: index * 4).loadUnaligned(as: SIMD8<UInt32>.self)
+                CBv2PreparedNativeCheckpointRowDecoder.storeVector(
+                    unsafeBitCast(words, to: SIMD8<Float>.self), to: destination, at: index * 4)
+                index += 8
+            }
+        }
+        #else
+        var index = 0
+        #endif
+        while index < width {
+            switch role.key.dtype {
+            case .float16:
+                row[index] = Float(
+                    Float16(
+                        bitPattern: native.loadUnaligned(
+                            fromByteOffset: index * 2, as: UInt16.self
+                        ).littleEndian))
+            case .bfloat16:
+                row[index] = Float(
+                    bitPattern: UInt32(
+                        native.loadUnaligned(
+                            fromByteOffset: index * 2, as: UInt16.self
+                        ).littleEndian) << 16)
+            default:
+                row[index] = Float(
+                    bitPattern: native.loadUnaligned(
+                        fromByteOffset: index * 4, as: UInt32.self
+                    ).littleEndian)
+            }
+            index += 1
+        }
+    }
+
+    private func fastGroupBounds(
+        _ row: UnsafeMutableBufferPointer<Float>, start: Int
+    ) -> (Float, Float) {
+        guard groupSize % 8 == 0 else {
+            var lo = row[start]
+            var hi = row[start]
+            for index in start + 1 ..< start + groupSize {
+                if row[index] < lo { lo = row[index] }
+                if hi < row[index] { hi = row[index] }
+            }
+            return (lo, hi)
+        }
+        let raw = UnsafeRawPointer(row.baseAddress! + start)
+        var lows = raw.loadUnaligned(as: SIMD8<Float>.self)
+        var highs = lows
+        var index = start + 8
+        while index + 8 <= start + groupSize {
+            let values = raw.advanced(by: (index - start) * 4).loadUnaligned(as: SIMD8<Float>.self)
+            lows = simd_min(lows, values)
+            highs = simd_max(highs, values)
+            index += 8
+        }
+        var lo = lows[0]
+        var hi = highs[0]
+        for lane in 1 ..< 8 {
+            if lows[lane] < lo { lo = lows[lane] }
+            if hi < highs[lane] { hi = highs[lane] }
+        }
+        // The parent keeps the first element's sign when the extreme is zero.
+        if lo == 0 || hi == 0 {
+            for value in row[start ..< start + groupSize] where value == 0 {
+                if lo == 0 { lo = value }
+                if hi == 0 { hi = value }
+                break
+            }
+        }
+        return (lo, hi)
+    }
+
+    private func quantizeFast(_ row: UnsafeMutableBufferPointer<Float>) {
+        let width = role.width
+        let groups = width / groupSize
+        let dataBytes = width * bits / 8
+        let levels = Float((1 << bits) - 1)
+        let zero = SIMD8<Float>()
+        let ceiling = SIMD8<Float>(repeating: levels)
+        encoded.withUnsafeMutableBufferPointer { bytes in
+            bytes.update(repeating: 0)
+            let base = bytes.baseAddress!
+            @inline(__always) func store(_ parameter: Float, at offset: Int) {
+                UnsafeMutableRawPointer(base + offset).storeBytes(
+                    of: parameter.bitPattern.littleEndian, as: UInt32.self)
+            }
+            for group in 0 ..< groups {
+                let start = group * groupSize
+                let (lo, hi) = fastGroupBounds(row, start: start)
+                let scale = hi / levels - lo / levels
+                store(scale, at: dataBytes + group * 4)
+                store(lo, at: dataBytes + (groups + group) * 4)
+                guard scale != 0 else { continue }
+                let offset = lo / scale
+                let scaleVector = SIMD8<Float>(repeating: scale)
+                let offsetVector = SIMD8<Float>(repeating: offset)
+                var index = start
+                if bits == 4 {
+                    while index + 8 <= start + groupSize {
+                        let values = UnsafeRawPointer(row.baseAddress! + index)
+                            .loadUnaligned(as: SIMD8<Float>.self)
+                        let rounded = (values / scaleVector - offsetVector)
+                            .rounded(.toNearestOrAwayFromZero)
+                        let clamped = simd_min(simd_max(rounded, zero), ceiling)
+                        let packed =
+                            UInt32(clamped[0]) | UInt32(clamped[1]) << 4
+                            | UInt32(clamped[2]) << 8 | UInt32(clamped[3]) << 12
+                            | UInt32(clamped[4]) << 16 | UInt32(clamped[5]) << 20
+                            | UInt32(clamped[6]) << 24 | UInt32(clamped[7]) << 28
+                        UnsafeMutableRawPointer(base + index / 2).storeBytes(
+                            of: packed.littleEndian, as: UInt32.self)
+                        index += 8
+                    }
+                    while index < start + groupSize {
+                        let low = (row[index] / scale - offset).rounded()
+                        let high = (row[index + 1] / scale - offset).rounded()
+                        base[index / 2] =
+                            UInt8(max(0, min(levels, low))) | UInt8(max(0, min(levels, high))) << 4
+                        index += 2
+                    }
+                } else {
+                    while index + 8 <= start + groupSize {
+                        let values = UnsafeRawPointer(row.baseAddress! + index)
+                            .loadUnaligned(as: SIMD8<Float>.self)
+                        let rounded = (values / scaleVector - offsetVector)
+                            .rounded(.toNearestOrAwayFromZero)
+                        let clamped = simd_min(simd_max(rounded, zero), ceiling)
+                        for lane in 0 ..< 8 { base[index + lane] = UInt8(clamped[lane]) }
+                        index += 8
+                    }
+                    while index < start + groupSize {
+                        base[index] = UInt8(
+                            max(0, min(levels, (row[index] / scale - offset).rounded())))
+                        index += 1
+                    }
+                }
+            }
+        }
     }
 
     /// Eight lanes at a time, every element takes the scalar butterflies'

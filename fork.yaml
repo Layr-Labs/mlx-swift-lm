@@ -240,7 +240,9 @@ def:
             at most half the active ones; `DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE=0` keeps one), writing
             paged native rows straight to their page addresses and other rows through the same ordered
             sink calls, with the same bytes. Provider-staged segments wrap zero-fill-on-demand pages
-            when the live pool does (`hostZeroedSegments`).
+            when the live pool does (`hostZeroedSegments`). Quantized checkpoint export can opt into
+            a vectorized row encoder with the parent bytes and refusals
+            (`DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE`, default off).
             Manifests of prefixes longer than 65,536 tokens store their tokens bit-packed, and capture
             keeps a boundary only when its manifest, encoded as the store encodes it, fits the store's
             `maximumManifestBytes`, so a refused deep boundary never displaces a writable one.
@@ -250,8 +252,11 @@ def:
             - "changelog.d/checkpoint-row-decode-test-coverage.md"
             - "changelog.d/cbv2-long-prefix-checkpoint-manifests.md"
             - "changelog.d/gemma-historical-prefill-grid.md"
+            - "changelog.d/checkpoint-row-encode-fast-path.md"
             - "Tests/MLXLMTests/CompleteCheckpointLongPrefixTests.swift"
+            - "Tests/MLXLMTests/Unit/Cache/CheckpointRowEncodeFastPathTests.swift"
             - "docs/prefix-checkpoint-retention.md"
+            - "docs/checkpoint-row-encode-fast-path.md"
             - "Libraries/MLXLMCommon/README.md"
         - title: "MTP speculative decoding (engine side)"
           description: |
