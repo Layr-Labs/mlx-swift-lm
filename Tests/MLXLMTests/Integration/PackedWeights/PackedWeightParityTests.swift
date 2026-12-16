@@ -12,6 +12,7 @@ private final class PackedTestWeight: Module {
 
     init(shape: [Int], dtype: DType) {
         _weight.wrappedValue = MLXArray.zeros(shape, dtype: dtype)
+        super.init()
     }
 }
 
@@ -20,6 +21,7 @@ private final class PackedTestSwitchMLP: Module {
 
     init() {
         _gateUpProj.wrappedValue = PackedTestWeight(shape: [2, 64, 128], dtype: .bfloat16)
+        super.init()
     }
 }
 
@@ -28,6 +30,7 @@ private final class PackedTestMLP: Module {
 
     init() {
         _switchMLP.wrappedValue = PackedTestSwitchMLP()
+        super.init()
     }
 }
 
@@ -38,6 +41,7 @@ private final class PackedTestLayer: Module {
     init() {
         _mlp.wrappedValue = PackedTestMLP()
         _proj.wrappedValue = Linear(16, 16, bias: false)
+        super.init()
     }
 }
 
@@ -48,6 +52,7 @@ private final class PackedTestInner: Module {
     init() {
         _embedTokens.wrappedValue = Embedding(embeddingCount: 32, dimensions: 16)
         _layers.wrappedValue = [PackedTestLayer()]
+        super.init()
     }
 }
 
@@ -58,6 +63,7 @@ private final class PackedTestModel: Module, BaseLanguageModel {
     init() {
         _model.wrappedValue = PackedTestInner()
         _lmHead.wrappedValue = Linear(16, 32, bias: false)
+        super.init()
     }
 
     func callAsFunction(_ tokens: MLXArray) -> MLXArray {
