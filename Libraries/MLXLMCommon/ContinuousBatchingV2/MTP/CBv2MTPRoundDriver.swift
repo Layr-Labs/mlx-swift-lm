@@ -345,6 +345,46 @@ final class CBv2MTPRoundDriver {
     /// Tests may set it before the driver measures its first step.
     var coldRefreshEnabled = CBv2MTPRoundDriver.envColdRefresh
 
+    /// `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1/true/yes/on`: submit every draft
+    /// step of a stateless drafter as soon as its graph is built, not only
+    /// step zero, so the GPU drafts step k while the host builds step k + 1
+    /// and the target verification window. The graphs and tokens are
+    /// unchanged. Off by default; read once.
+    static let envEarlyDraftSteps: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_EARLY_DRAFTS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw.lowercased())
+    }()
+    /// Tests may set it before executing MTP rounds.
+    var earlyDraftStepsEnabled = CBv2MTPRoundDriver.envEarlyDraftSteps
+
+    /// Whether a stateless drafter's draft step at `draftIndex` is submitted
+    /// early. Step zero follows the drafter's opt-in (the parent path);
+    /// deeper steps only with `earlyDraftStepsEnabled`.
+    func submitsStatelessDraftStepEarly(
+        _ draftIndex: Int, supportsEarlyDraftSubmission: Bool
+    ) -> Bool {
+        supportsEarlyDraftSubmission && (draftIndex == 0 || earlyDraftStepsEnabled)
+    }
+
+    /// `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1/true/yes/on`: key depth
+    /// controller costs, conditional acceptance, committed baselines and
+    /// marginal raw cost estimates by the exact planned decode rows instead
+    /// of the power-of-two bucket. Three- and four-row plans share a bucket
+    /// by default; the opt-in keeps each verify width's cost curve separate.
+    /// Every depth still verifies target-authoritatively, so tokens are
+    /// unchanged. Off by default; read once.
+    static let envExactWidthLearning: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment[
+                "DARKBLOOM_CBV2_MTP_WIDTH_LEARNING"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw.lowercased())
+    }()
+
     /// `DARKBLOOM_CBV2_MTP_COST_TRACE=1/true/yes/on` writes one stderr line per
     /// isolated raw cost sample (diagnostics). Read once.
     static let envCostTrace: Bool = {
@@ -437,7 +477,7 @@ final class CBv2MTPRoundDriver {
     private init(
         config: CBv2MTPConfig, drafter: any CBv2MTPDrafter,
         model: any CBv2MTPSteppableModel, captureLayers: CBv2MTPCaptureLayers?,
-        supportsOrdinaryDecodeChaining: Bool
+        supportsOrdinaryDecodeChaining: Bool, exactWidthDepthLearning: Bool
     ) {
         var config = config.requiring(drafter.requiredVerificationMode)
         if let maximum = drafter.maximumDraftTokens {
@@ -504,7 +544,8 @@ final class CBv2MTPRoundDriver {
                 drafter: drafter, rows: self.config.maxSpeculativeBatch),
             useCommittedDecodeBaseline: supportsOrdinaryDecodeChaining
                 && drafter.supportsTargetPrefixAcceptance
-                && !(drafter is any CBv2MTPRequestStatefulDrafter))
+                && !(drafter is any CBv2MTPRequestStatefulDrafter),
+            exactWidthKeys: exactWidthDepthLearning)
         self.metrics.verificationMode = self.config.verificationMode
         self.metrics.acceptance = self.config.acceptance
         self.metrics.maxAutomaticRectangularTokens = self.config.maxAutomaticRectangularTokens
@@ -517,7 +558,8 @@ final class CBv2MTPRoundDriver {
         model: CBv2SteppableModel, drafter: (any CBv2MTPDrafter)?,
         config: CBv2MTPConfig,
         supportsRectangularCacheBank: Bool = true,
-        supportsOrdinaryDecodeChaining: Bool = true
+        supportsOrdinaryDecodeChaining: Bool = true,
+        exactWidthDepthLearning: Bool? = nil
     ) -> CBv2MTPRoundDriver? {
         guard config.effectiveEnabled, let drafter else { return nil }
         guard !drafter.requiresExactAcceptance || config.acceptance == .exact else { return nil }
@@ -548,7 +590,8 @@ final class CBv2MTPRoundDriver {
         }
         let driver = CBv2MTPRoundDriver(
             config: config, drafter: drafter, model: mtpModel, captureLayers: captureLayers,
-            supportsOrdinaryDecodeChaining: supportsOrdinaryDecodeChaining)
+            supportsOrdinaryDecodeChaining: supportsOrdinaryDecodeChaining,
+            exactWidthDepthLearning: exactWidthDepthLearning ?? Self.envExactWidthLearning)
         if driver.usesMarginalPolicy {
             guard mtpModel is any CBv2MTPPolicyTopTwoProviding else { return nil }
             if let availability =
@@ -580,7 +623,7 @@ final class CBv2MTPRoundDriver {
             if !canSpeculate || changedCohort {
                 committedGoodputClock.reset()
                 depthController.cancelCommittedWindow(
-                    decodeRowBucket: CBv2MTPDepthController.decodeRowBucket(goodputPlanRows.count))
+                    decodeRowBucket: depthController.rowKey(goodputPlanRows.count))
             }
             goodputPlanRows = rowIDs
             workloadInvalidated = false
@@ -1482,7 +1525,7 @@ final class CBv2MTPRoundDriver {
                 $0.costEligible && $0.chained && !$0.seedOnly
                     && $0.actualDepth == 0 && $0.decision.depth == 0
                     && $0.decision.decodeRowBucket
-                        == CBv2MTPDepthController.decodeRowBucket(sampledRows.count)
+                        == depthController.rowKey(sampledRows.count)
             } == true && hasChainedSuccessor && sampledRows.count == finalizedPlainRowCount
         guard
             let elapsed = committedDecodeClock.observe(
@@ -1542,7 +1585,7 @@ final class CBv2MTPRoundDriver {
                 $0.costEligible && $0.chained && !$0.seedOnly
                     && $0.actualDepth == 0 && $0.decision.depth == 0
                     && $0.decision.decodeRowBucket
-                        == CBv2MTPDepthController.decodeRowBucket(sampledRows.count)
+                        == depthController.rowKey(sampledRows.count)
             } == true && hasChainedSuccessor && sampledRows.count == finalizedPlainRowCount
         guard
             let elapsed = committedDecodeClock.observe(
@@ -1644,6 +1687,7 @@ final class CBv2MTPRoundDriver {
             let sample = committedGoodputClock.observe(
                 measurement: measurement, completedAtNanos: completedAtNanos,
                 isolatedWallTimeNanos: wallTimeNanos, rowIDs: committedRows,
+                rowKey: depthController.rowKey(committedRows.count),
                 committedTokens: committedTokenCount)
             if measurement.actualDepth > 0, !measurement.seedOnly,
                 finalizedVerification

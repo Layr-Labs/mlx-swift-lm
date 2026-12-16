@@ -1226,6 +1226,78 @@ struct CBv2MTPDepthControllerTests {
             finalizedVerification: finalizedVerification,
             claimedSeedCostNanos: claimedSeedCostNanos)
     }
+
+    /// `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING`: exact planned decode rows key
+    /// controller state, so widths 3 and 4 (one power-of-two bucket) keep
+    /// separate cost and acceptance curves.
+    @Test func exactWidthLearningKeepsWidthsInOneBucketSeparate() {
+        let controller = CBv2MTPDepthController(
+            maxDepth: 1, fixedDepth: nil, exactWidthKeys: true)
+        #expect(controller.rowKey(0) == 0)
+        #expect(controller.rowKey(3) == 3)
+        #expect(controller.rowKey(4) == 4)
+        controller.observeCost(
+            decodeRowBucket: controller.rowKey(3), depth: 0, wallTimeNanos: 10_000_000)
+        controller.observeCost(
+            decodeRowBucket: controller.rowKey(3), depth: 1, wallTimeNanos: 12_000_000)
+        controller.observeCost(
+            decodeRowBucket: controller.rowKey(4), depth: 0, wallTimeNanos: 10_000_000)
+        controller.observeCost(
+            decodeRowBucket: controller.rowKey(4), depth: 1, wallTimeNanos: 60_000_000)
+        for _ in 0 ..< 20 {
+            controller.observeAcceptance(decodeRowBucket: 3, drafted: 1, accepted: 1)
+            controller.observeAcceptance(decodeRowBucket: 4, drafted: 1, accepted: 1)
+        }
+        let three = controller.select(plannedDecodeRows: 3, canSpeculate: true)
+        #expect(three.depth == 1 && three.decodeRowBucket == 3)
+        let four = controller.select(plannedDecodeRows: 4, canSpeculate: true)
+        #expect(four.depth == 0 && four.decodeRowBucket == 4)
+        // Default off: both widths share bucket 4 exactly as before.
+        let bucket = CBv2MTPDepthController(maxDepth: 1, fixedDepth: nil)
+        #expect(bucket.rowKey(3) == 4 && bucket.rowKey(4) == 4)
+    }
+
+    @Test func driverExactWidthLearningKeysPlansByDecodeRows() throws {
+        let model = MTPControllerTestModel()
+        let config = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 1, maxSpeculativeBatch: 4,
+            fixedDraftTokens: nil)
+        let exact = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model,
+                drafter: MTPControllerTestDrafter(target: model),
+                config: config, exactWidthDepthLearning: true))
+        #expect(
+            exact.previewDecision(plannedDecodeRows: 3, canSpeculate: true).decodeRowBucket == 3)
+        #expect(
+            exact.previewDecision(plannedDecodeRows: 4, canSpeculate: true).decodeRowBucket == 4)
+        let bucket = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model,
+                drafter: MTPControllerTestDrafter(target: model),
+                config: config, exactWidthDepthLearning: false))
+        #expect(
+            bucket.previewDecision(plannedDecodeRows: 3, canSpeculate: true).decodeRowBucket == 4)
+        #expect(
+            bucket.previewDecision(plannedDecodeRows: 4, canSpeculate: true).decodeRowBucket == 4)
+    }
+
+    /// `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS`: only stateless drafters that opt
+    /// into early submission get deeper steps submitted; step zero is
+    /// unchanged and the switch off leaves every deeper step on the parent
+    /// path.
+    @Test func statelessDraftStepSubmissionHonorsEveryStepSwitch() throws {
+        let driver = try makeDriver(maxDepth: 2)
+        driver.earlyDraftStepsEnabled = false
+        #expect(driver.submitsStatelessDraftStepEarly(0, supportsEarlyDraftSubmission: true))
+        #expect(!driver.submitsStatelessDraftStepEarly(1, supportsEarlyDraftSubmission: true))
+        #expect(!driver.submitsStatelessDraftStepEarly(0, supportsEarlyDraftSubmission: false))
+        driver.earlyDraftStepsEnabled = true
+        #expect(driver.submitsStatelessDraftStepEarly(0, supportsEarlyDraftSubmission: true))
+        #expect(driver.submitsStatelessDraftStepEarly(1, supportsEarlyDraftSubmission: true))
+        #expect(driver.submitsStatelessDraftStepEarly(7, supportsEarlyDraftSubmission: true))
+        #expect(!driver.submitsStatelessDraftStepEarly(3, supportsEarlyDraftSubmission: false))
+    }
 }
 
 private final class MTPControllerTestPrepared: CBv2MTPPreparedCapture {}
