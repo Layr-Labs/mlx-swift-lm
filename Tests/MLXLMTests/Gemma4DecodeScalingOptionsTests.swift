@@ -46,29 +46,19 @@ struct Gemma4DecodeScalingOptionsTests {
         mtpRowWidths: Bool? = false,
         _ body: () throws -> Void
     ) rethrows {
-        let previous = (
-            Gemma4BatchDecodeFrame.overrideForTesting,
-            Gemma4ParallelArgMax.overrideForTesting,
-            Gemma4IdleWake.overrideForTesting,
-            Gemma4IdleWake.longBackoffOverrideForTesting,
-            Gemma4IdleWake.coalesceOverrideForTesting,
-            Gemma4MTPRowWidths.overrideForTesting
-        )
-        Gemma4BatchDecodeFrame.overrideForTesting = batchDecodeFrame
-        Gemma4ParallelArgMax.overrideForTesting = parallelArgMax
-        Gemma4IdleWake.overrideForTesting = idleWake
-        Gemma4IdleWake.longBackoffOverrideForTesting = longBackoff
-        Gemma4IdleWake.coalesceOverrideForTesting = coalesce
-        Gemma4MTPRowWidths.overrideForTesting = mtpRowWidths
-        defer {
-            Gemma4BatchDecodeFrame.overrideForTesting = previous.0
-            Gemma4ParallelArgMax.overrideForTesting = previous.1
-            Gemma4IdleWake.overrideForTesting = previous.2
-            Gemma4IdleWake.longBackoffOverrideForTesting = previous.3
-            Gemma4IdleWake.coalesceOverrideForTesting = previous.4
-            Gemma4MTPRowWidths.overrideForTesting = previous.5
+        try Gemma4BatchDecodeFrame.$overrideForTesting.withValue(batchDecodeFrame) {
+            try Gemma4ParallelArgMax.$overrideForTesting.withValue(parallelArgMax) {
+                try Gemma4IdleWake.$overrideForTesting.withValue(idleWake) {
+                    try Gemma4IdleWake.$longBackoffOverrideForTesting.withValue(longBackoff) {
+                        try Gemma4IdleWake.$coalesceOverrideForTesting.withValue(coalesce) {
+                            try Gemma4MTPRowWidths.$overrideForTesting.withValue(mtpRowWidths) {
+                                try body()
+                            }
+                        }
+                    }
+                }
+            }
         }
-        try body()
     }
 
     @Test func switchesAreOffUnlessGivenAnOnWord() {
@@ -199,6 +189,86 @@ struct Gemma4DecodeScalingOptionsTests {
                 #expect(active)
                 #expect(argMax(logits, axis: -1).asArray(Int32.self) == parentTokens)
             }
+        }
+    }
+
+    private func gemma4Wrapper() throws -> Gemma4Model {
+        let json = """
+            {
+                "model_type": "gemma4",
+                "vocab_size": 64,
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": 32,
+                    "num_hidden_layers": 4,
+                    "intermediate_size": 64,
+                    "num_attention_heads": 2,
+                    "head_dim": 64,
+                    "global_head_dim": 64,
+                    "num_key_value_heads": 1,
+                    "num_kv_shared_layers": 2,
+                    "layer_types": ["sliding_attention", "full_attention",
+                                    "sliding_attention", "full_attention"],
+                    "sliding_window": 16,
+                    "final_logit_softcapping": 30.0,
+                    "hidden_size_per_layer_input": 0,
+                    "use_double_wide_mlp": false,
+                    "tie_word_embeddings": true,
+                    "vocab_size": 64,
+                    "vocab_size_per_layer_input": 64,
+                    "rms_norm_eps": 1e-6
+                }
+            }
+            """
+        return Gemma4Model(
+            try JSONDecoder.json5().decode(Gemma4Configuration.self, from: Data(json.utf8)))
+    }
+
+    @Test func wrapperForwardsGemma4Conformances() throws {
+        let wrapper = try gemma4Wrapper()
+        let text = wrapper.textModel
+        let tokens = MLXArray.zeros([4, 1], dtype: .int32)
+        let single = MLXArray.zeros([1, 1], dtype: .int32)
+        try withOverrides(
+            batchDecodeFrame: false, parallelArgMax: false, idleWake: false,
+            longBackoff: false, coalesce: false, mtpRowWidths: false
+        ) {
+            let adapter = CBv2SteppableLanguageModelAdapter(wrapper)
+            #expect(adapter.cbv2Capabilities == CBv2ModelCapabilities.attentionOnly)
+            #expect(!adapter.cbv2WakesIdleEngine)
+            #expect(!adapter.cbv2IdleWakeLongBackoff)
+            #expect(!adapter.cbv2IdleWakeCoalesce)
+            var active: Bool?
+            wrapper.cbv2BatchDecodeFrame(tokens: tokens) {
+                active = Gemma4BatchDecodeProjection.active
+                return 0
+            }
+            #expect(active == false)
+        }
+        try withOverrides(
+            batchDecodeFrame: true, parallelArgMax: true, idleWake: true,
+            longBackoff: true, coalesce: true, mtpRowWidths: true
+        ) {
+            let adapter = CBv2SteppableLanguageModelAdapter(wrapper)
+            var expected = CBv2ModelCapabilities.attentionOnly
+            expected.parallelArgMaxSampling = true
+            #expect(adapter.cbv2Capabilities == expected)
+            #expect(adapter.cbv2Capabilities == text.cbv2Capabilities)
+            #expect(adapter.cbv2WakesIdleEngine == text.cbv2WakesIdleEngine)
+            #expect(adapter.cbv2IdleWakeLongBackoff == text.cbv2IdleWakeLongBackoff)
+            #expect(adapter.cbv2IdleWakeCoalesce == text.cbv2IdleWakeCoalesce)
+            var active: Bool?
+            wrapper.cbv2BatchDecodeFrame(tokens: tokens) {
+                active = Gemma4BatchDecodeProjection.active
+                return 0
+            }
+            #expect(active == true)
+            var singleActive: Bool?
+            wrapper.cbv2BatchDecodeFrame(tokens: single) {
+                singleActive = Gemma4BatchDecodeProjection.active
+                return 0
+            }
+            #expect(singleActive == false)
         }
     }
 

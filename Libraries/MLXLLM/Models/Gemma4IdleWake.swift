@@ -46,11 +46,10 @@ enum Gemma4IdleWake {
             && isOn(environment[coalesceKey])
     }
 
-    /// Tests only: replaces the environment's choices. Set them only while no
-    /// engine runs, and do not run tests reading the environment in parallel.
-    nonisolated(unsafe) static var overrideForTesting: Bool?
-    nonisolated(unsafe) static var longBackoffOverrideForTesting: Bool?
-    nonisolated(unsafe) static var coalesceOverrideForTesting: Bool?
+    /// Tests only: task-scoped replacements for the environment's choices.
+    @TaskLocal static var overrideForTesting: Bool?
+    @TaskLocal static var longBackoffOverrideForTesting: Bool?
+    @TaskLocal static var coalesceOverrideForTesting: Bool?
 
     static var enabled: Bool { overrideForTesting ?? applies(modelType: "gemma4_text") }
     static var longBackoffEnabled: Bool {
@@ -63,6 +62,12 @@ enum Gemma4IdleWake {
         return coalesceOverrideForTesting
             ?? isOn(ProcessInfo.processInfo.environment[coalesceKey])
     }
+}
+
+extension Gemma4Model: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { textModel.cbv2WakesIdleEngine }
+    public var cbv2IdleWakeLongBackoff: Bool { textModel.cbv2IdleWakeLongBackoff }
+    public var cbv2IdleWakeCoalesce: Bool { textModel.cbv2IdleWakeCoalesce }
 }
 
 extension Gemma4TextModel: CBv2IdleWakeModel {

@@ -10,10 +10,9 @@ import Testing
 @Suite("CBv2 step hotpath cache", .serialized)
 struct CBv2StepHotpathTests {
     private func withHotpath<T>(_ enabled: Bool, _ body: () throws -> T) rethrows -> T {
-        let previous = CBv2StepHotpath.overrideForTesting
-        CBv2StepHotpath.overrideForTesting = enabled
-        defer { CBv2StepHotpath.overrideForTesting = previous }
-        return try body()
+        try CBv2StepHotpath.$overrideForTesting.withValue(enabled) {
+            try body()
+        }
     }
 
     @Test func switchIsOffUnlessGivenAnOnWord() {
