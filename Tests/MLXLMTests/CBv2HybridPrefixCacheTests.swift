@@ -425,6 +425,54 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         XCTAssertEqual(cache.stats.retainedBytes, 0)
     }
 
+    func testDelayedL1OnlyPublicationFencesAdmissionAndIDReuse() async throws {
+        let chunk = max(32, CBv2AttentionV1.queryBlockSize)
+        let kinds = [
+            CBv2LayerKind(
+                attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
+        ]
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 64 << 20, kvDType: .float32))
+        let engine = EngineV2(
+            model: CompleteCheckpointFixtureModel(), layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
+                prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0),
+            hybridPrefixCache: .init(
+                maximumBytes: 8 << 20, maximumEntries: 8, maximumCheckpointsPerRequest: 2,
+                modelID: "tiny-qwen", promptContractID: "same-template", buildID: "same-build"))
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        engine.setResidentPrefixPublicationHandler { _, _ in
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 10)
+        }
+        var request = CBv2Request(
+            id: .init(500), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 2,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1500))
+        request.terminalPrecedesCheckpointPublication = true
+        let submitted = try engine.submitWithRetirement(request)
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 3)
+        XCTAssertEqual(result.finishReason, .length)
+        let blocked = await cbv2SchedWait { entered.wait(timeout: .now()) == .success }
+        XCTAssertTrue(blocked)
+        let admission = engine.admissionForTesting
+        XCTAssertGreaterThan(admission.bytesReserved, 0)
+        XCTAssertThrowsError(try admission.reserveTransient(bytes: admission.bytesCapacity))
+        XCTAssertThrowsError(try engine.submit(request))
+        resume.signal()
+        await submitted.retirement.wait()
+        XCTAssertEqual(admission.bytesReserved, 0)
+        XCTAssertEqual(backend.bytesReserved, 0)
+        let reused = await cbv2SchedCollect(
+            try engine.submit(.init(id: request.id, promptTokens: [2, 3], maxTokens: 1)))
+        XCTAssertEqual(reused.finishReason, .length)
+        await engine.shutdown()
+    }
+
     func testEnginePrefersL1HybridRAMOverEqualL2SSDAndFallsBackWhenL2IsDeeper() async throws {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [
