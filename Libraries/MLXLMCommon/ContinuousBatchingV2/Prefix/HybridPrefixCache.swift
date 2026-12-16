@@ -313,6 +313,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     func publish(
         requestID: CBv2RequestID, tokens: [Int], cacheSalt: String?,
         receiptID: CBv2RequestID? = nil, backingBytes: Int,
+        requiresGather: Bool = false,
         kv: () -> [(keys: MLXArray, values: MLXArray, offset: Int)?]?,
         completion: @escaping @Sendable () -> Void
     ) {
@@ -334,15 +335,17 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             checkpointOwnership.transfer(checkpoint, from: .staged, to: .publishing)
         }
         let eligible = !closed && highest > 0 && highest <= tokens.count && backingBytes > 0
-        let accepted = eligible && reserveLocked(backingBytes, recordRefusal: false)
+        let accepted = eligible && reserveLocked(backingBytes, recordRefusal: requiresGather)
+        // Only already-owned snapshots can be compacted without a full KV reservation.
+        let mayCompact = eligible && !accepted && !requiresGather
         if accepted { counters.publishingBytes += backingBytes }
         let publication = CBv2HybridPrefixPublication(
             checkpoints: checkpoints, kv: [],
-            kvBytes: accepted ? backingBytes : 0, mayCompact: eligible && !accepted)
+            kvBytes: accepted ? backingBytes : 0, mayCompact: mayCompact)
         checkpoints.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        if eligible {
+        if accepted || mayCompact {
             if let rows = kv() {
                 publication.kv = rows
             } else {

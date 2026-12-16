@@ -91,6 +91,24 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         XCTAssertEqual(cache.stats.retainedBytes, 0)
     }
 
+    func testOversizedPagedDonorNeverGathersWithoutReservation() async {
+        let cache = cache(bytes: 128)
+        stage(cache, id: 1, position: 4)
+        let done = expectation(description: "refusal drains staged roots")
+        cache.publish(
+            requestID: .init(1), tokens: Array(0 ..< 12), cacheSalt: nil,
+            backingBytes: 256, requiresGather: true,
+            kv: {
+                XCTFail("unreserved gather")
+                return nil
+            }
+        ) { done.fulfill() }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
+        XCTAssertEqual(cache.stats.capacityRefusals, 1)
+        XCTAssertEqual(cache.stats.entries, 0)
+    }
+
     func testOversizedDonorCompactsBothExactEndpointsWithoutChangingKVBits() async throws {
         let cache = cache(bytes: 192)
         stage(cache, id: 1, position: 4)

@@ -6396,6 +6396,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                         requestID: intent.requestID, tokens: intent.tokens,
                         cacheSalt: intent.cacheSalt, receiptID: intent.receiptID,
                         backingBytes: donor.bytes,
+                        requiresGather: donor.rows.contains { $0 is PagedSequenceKV },
                         kv: {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
