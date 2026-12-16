@@ -1388,6 +1388,28 @@ def:
       globs:
         - "Tests/MLXLMTests/Kernel/**"
 
+    - title: "Packed quantized weight store"
+      description: |
+        Opt-in `DARKBLOOM_PACKED_WEIGHTS=1` weight source for Qwen4 and Gemma4 in
+        `Libraries/MLXLMCommon/PackedWeightStore.swift` and
+        `Libraries/MLXLMCommon/PackedWeightMLX.swift`, with a gated branch in
+        `Libraries/MLXLMCommon/Load.swift`. `.wpack` v1 stores each post-sanitize,
+        post-dtype-conversion parameter tensor page-aligned (hot tensors first,
+        routed-expert banks and row lookup tables after) and maps it read-only;
+        page-multiple tensors become zero-copy `MLXArray`s over the mapping,
+        lazy ranges get `MADV_RANDOM`, and the hot region gets one
+        `MADV_WILLNEED` hint. Packs carry config and safetensors-header
+        identities; every mismatch, unqualified model type, missing or corrupt
+        pack declines to the stock loader. `Sources/PackWeights` is the offline
+        converter and summary inspector. `docs/packed-weights.md` holds the
+        format, evidence, quality gate, M5/BIG-05 qualification plan, risks and
+        rollback.
+      globs:
+        - "Sources/PackWeights/**"
+        - "Tests/MLXLMTests/Integration/PackedWeights/**"
+        - "docs/packed-weights.md"
+        - "changelog.d/packed-weight-store.md"
+
 # ignored globally, does not count towards line count
 ignore:
   - "fork.yaml"
