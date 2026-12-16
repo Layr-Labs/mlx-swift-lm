@@ -9,6 +9,11 @@ extension UnitTests {
     /// bookkeeping. Off keeps the historical break; on only continues when the
     /// waiting admission pass cannot assign a row, and the plan is unchanged.
     struct CBv2DeferredWaiterChainTests {
+        struct ChainPlanStep: Equatable {
+            let id: UInt64
+            let tokens: Int
+        }
+
         static func scheduler(
             chainPast: Bool, decodeSteps: Int = 0, mixedCap: Int? = nil,
             maxPrefillRows: Int? = nil, budget: Int = 64, chunk: Int = 16,
@@ -52,9 +57,9 @@ extension UnitTests {
 
         static func runBoth(
             _ off: SchedulerV2, _ on: SchedulerV2
-        ) -> (off: [[(UInt64, Int)]], on: [[(UInt64, Int)]], divergentChain: Int) {
-            var offTrace: [[(UInt64, Int)]] = []
-            var onTrace: [[(UInt64, Int)]] = []
+        ) -> (off: [[ChainPlanStep]], on: [[ChainPlanStep]], divergentChain: Int) {
+            var offTrace: [[ChainPlanStep]] = []
+            var onTrace: [[ChainPlanStep]] = []
             var divergentChain = 0
             for _ in 0 ..< 200 {
                 if !off.hasWork, !on.hasWork { break }
@@ -68,8 +73,10 @@ extension UnitTests {
                 #expect(offPlan.assignments.map(\.id) == onPlan.assignments.map(\.id))
                 #expect(offPlan.assignments.map(\.numTokens) == onPlan.assignments.map(\.numTokens))
                 #expect(offPlan.preemptions == onPlan.preemptions)
-                offTrace.append(offPlan.assignments.map { ($0.id.raw, $0.numTokens) })
-                onTrace.append(onPlan.assignments.map { ($0.id.raw, $0.numTokens) })
+                offTrace.append(
+                    offPlan.assignments.map { ChainPlanStep(id: $0.id.raw, tokens: $0.numTokens) })
+                onTrace.append(
+                    onPlan.assignments.map { ChainPlanStep(id: $0.id.raw, tokens: $0.numTokens) })
                 Self.confirm(off, offPlan)
                 Self.confirm(on, onPlan)
                 for scheduler in [off, on] {
