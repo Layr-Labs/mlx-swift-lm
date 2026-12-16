@@ -409,10 +409,21 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     /// acceptance selection, plus prefix/full draft head logits) so cold
     /// Metal pipeline caches do not stall solo or concurrent rounds.
     func prepareMTPModuleKernels() {
+        if Qwen4MetalKernelCache.enabled(modelType: target.configuration.modelType) {
+            MetalKernelWarmupRegistry.shared.runOnce(
+                plan: "qwen4-mtp-module:\(target.configuration.modelType)",
+                cacheSummary: { MetalKernelRuntime.shared.summaryLine() },
+                work: { self.prepareMTPModuleKernelsBody() })
+            return
+        }
+        _ = prepareMTPModuleKernelsBody()
+    }
+
+    func prepareMTPModuleKernelsBody() -> Int {
         guard Qwen4ExpTextModel.prepareMTPKernelsEnabled,
             target.configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu
-        else { return }
+        else { return 0 }
         let start = DispatchTime.now().uptimeNanoseconds
         let dtype = Qwen4ExpActivation.hiddenDType(from: target.model.embedTokens)
         let h = target.configuration.hiddenSize
@@ -511,6 +522,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 + " \(String(format: "%.0f", ms)) ms\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
+        return warmed.count
     }
 
     private static func qwen4TextTarget(

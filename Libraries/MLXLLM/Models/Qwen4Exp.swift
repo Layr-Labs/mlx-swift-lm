@@ -2916,10 +2916,21 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
     /// verify/draft paths so cold Metal pipeline caches (fresh signed binaries,
     /// sandboxed runs) do not stall live generation for several seconds.
     func prepareConcurrentMTPKernels() {
+        if Qwen4MetalKernelCache.enabled(modelType: configuration.modelType) {
+            MetalKernelWarmupRegistry.shared.runOnce(
+                plan: "qwen4-mtp-prepare:\(configuration.modelType)",
+                cacheSummary: { MetalKernelRuntime.shared.summaryLine() },
+                work: { self.prepareConcurrentMTPKernelsBody() })
+            return
+        }
+        _ = prepareConcurrentMTPKernelsBody()
+    }
+
+    func prepareConcurrentMTPKernelsBody() -> Int {
         guard Self.prepareMTPKernelsEnabled,
             configuration.modelType.hasPrefix("qwen4_moe"),
             Device.defaultDevice().deviceType == .gpu
-        else { return }
+        else { return 0 }
         let start = DispatchTime.now().uptimeNanoseconds
         var warmed: [MLXArray] = []
         let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
@@ -3072,6 +3083,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 + " \(String(format: "%.0f", ms)) ms\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
+        return warmed.count
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one

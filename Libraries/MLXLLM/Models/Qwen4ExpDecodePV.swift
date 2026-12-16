@@ -69,6 +69,12 @@ enum Qwen4ExpDecodePV {
         enabled && modelType.hasPrefix("qwen4_moe")
     }
 
+    /// `DARKBLOOM_QWEN4_METAL_KERNEL_CACHE`: use the shared Metal kernel and
+    /// launch cache. Default off; only `qwen4_moe` pipelines reach these
+    /// kernels. Read once.
+    static let metalKernelCacheEnabled: Bool =
+        Qwen4MetalKernelCache.requestedOnQualifiedGPUInProcess
+
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var kernels: [Int: MLXFast.MLXFastKernel] = [:]
     nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
@@ -85,6 +91,35 @@ enum Qwen4ExpDecodePV {
                 ensureRowContiguous: true)
             scoreKernels[gqa] = kernel
             return kernel
+        }
+    }
+
+    private static func scoresIdentity(gqa: Int) -> MetalKernelIdentity {
+        MetalKernelIdentity(
+            name: "qwen4_parallel_qk_scores_pipelined_gqa\(gqa)",
+            inputNames: ["queries", "keys", "selected", "q_offset"],
+            outputNames: ["output"],
+            source: scoresSource(gqa: gqa),
+            header: qwen4SparseGQASteelHeader,
+            ensureRowContiguous: true,
+            deviceKey: Qwen4ExpInexactOptIn.gpuName)
+    }
+
+    private static let scoreIdentities: [Int: MetalKernelIdentity] = [
+        8: scoresIdentity(gqa: 8),
+        12: scoresIdentity(gqa: 12),
+    ]
+
+    static func cachedScoresKernel(gqa: Int) -> MetalKernelRuntime.Handle {
+        let identity = scoreIdentities[gqa] ?? scoresIdentity(gqa: gqa)
+        return MetalKernelRuntime.shared.kernel(identity: identity) {
+            MLXFast.metalKernel(
+                name: "qwen4_parallel_qk_scores_pipelined_gqa\(gqa)",
+                inputNames: ["queries", "keys", "selected", "q_offset"],
+                outputNames: ["output"],
+                source: scoresSource(gqa: gqa),
+                header: qwen4SparseGQASteelHeader,
+                ensureRowContiguous: true)
         }
     }
 
@@ -281,6 +316,35 @@ enum Qwen4ExpDecodePV {
                 ensureRowContiguous: true)
             kernels[gqa] = kernel
             return kernel
+        }
+    }
+
+    private static func valuesIdentity(gqa: Int) -> MetalKernelIdentity {
+        MetalKernelIdentity(
+            name: "qwen4_ordered_pv_pipelined_gqa\(gqa)",
+            inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+            outputNames: ["output"],
+            source: valuesSource(gqa: gqa),
+            header: qwen4SparseGQASteelHeader,
+            ensureRowContiguous: true,
+            deviceKey: Qwen4ExpInexactOptIn.gpuName)
+    }
+
+    private static let valueIdentities: [Int: MetalKernelIdentity] = [
+        8: valuesIdentity(gqa: 8),
+        12: valuesIdentity(gqa: 12),
+    ]
+
+    static func cachedValuesKernel(gqa: Int) -> MetalKernelRuntime.Handle {
+        let identity = valueIdentities[gqa] ?? valuesIdentity(gqa: gqa)
+        return MetalKernelRuntime.shared.kernel(identity: identity) {
+            MLXFast.metalKernel(
+                name: "qwen4_ordered_pv_pipelined_gqa\(gqa)",
+                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+                outputNames: ["output"],
+                source: valuesSource(gqa: gqa),
+                header: qwen4SparseGQASteelHeader,
+                ensureRowContiguous: true)
         }
     }
 

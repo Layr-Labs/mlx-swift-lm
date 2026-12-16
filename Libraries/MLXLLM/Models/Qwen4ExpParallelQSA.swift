@@ -117,19 +117,41 @@ enum Qwen4ExpParallelQSA {
             ("COMPACT_KV", compactKV), ("STRIDED_KV", false),
         ]
         // `Qwen4ExpDecodePV.scoresSource`: the same scores, pipelined.
-        let bank =
-            pipelinedScores && compactKV
-            ? Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
-                [inputs[0], inputs[1], inputs[3], inputs[4]],
-                template: [("T", dtype), ("BK", 64), ("DC", 64)],
-                grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
-                threadGroup: (simdWidth, warps, 1),
-                outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
-            : scores(
-                inputs, template: common + [("DC", 64), ("OPARTS", 1)],
-                grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
-                threadGroup: (simdWidth, warps, 1),
-                outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]
+        let bank: MLXArray
+        if pipelinedScores && compactKV {
+            let scoreInputs = [inputs[0], inputs[1], inputs[3], inputs[4]]
+            let scoreTemplate: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("BK", 64), ("DC", 64),
+            ]
+            let scoreGrid = (queryTokens * simdWidth, kvHeads * warps, keyTiles)
+            let scoreThreadGroup = (simdWidth, warps, 1)
+            let scoreOutputShapes = [[queryTokens, 2, 16, keyTiles * 64]]
+            let scoreOutputDTypes: [DType] = [.float32]
+            if Qwen4ExpDecodePV.metalKernelCacheEnabled {
+                bank =
+                    MetalKernelRuntime.shared.apply(
+                        Qwen4ExpDecodePV.cachedScoresKernel(gqa: gqa),
+                        inputs: scoreInputs, template: scoreTemplate,
+                        grid: scoreGrid, threadGroup: scoreThreadGroup,
+                        outputShapes: scoreOutputShapes,
+                        outputDTypes: scoreOutputDTypes)[0]
+            } else {
+                bank =
+                    Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
+                        scoreInputs, template: scoreTemplate,
+                        grid: scoreGrid, threadGroup: scoreThreadGroup,
+                        outputShapes: scoreOutputShapes,
+                        outputDTypes: scoreOutputDTypes)[0]
+            }
+        } else {
+            bank =
+                scores(
+                    inputs, template: common + [("DC", 64), ("OPARTS", 1)],
+                    grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
+                    threadGroup: (simdWidth, warps, 1),
+                    outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[
+                    0]
+        }
         // Each partition owns disjoint output columns. Key-tile traversal,
         // softmax and every column's MMA sequence remain unchanged.
         if pipelinedValues,
@@ -137,12 +159,31 @@ enum Qwen4ExpParallelQSA {
                 valueTile: valueTile, partitions: partitions, compactKV: compactKV)
         {
             // `Qwen4ExpDecodePV`: the same values kernel, software-pipelined.
-            let output = Qwen4ExpDecodePV.valuesKernel(gqa: gqa)(
-                [inputs[0], inputs[2], inputs[3], inputs[4], bank],
-                template: [("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions)],
-                grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
-                threadGroup: (simdWidth, warps, 1),
-                outputShapes: [outputShape], outputDTypes: [dtype])[0]
+            let valueInputs = [inputs[0], inputs[2], inputs[3], inputs[4], bank]
+            let valueTemplate: [(String, any KernelTemplateArg)] = [
+                ("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions),
+            ]
+            let valueGrid = (queryTokens * simdWidth, kvHeads * warps, partitions)
+            let valueThreadGroup = (simdWidth, warps, 1)
+            let valueOutputShapes = [outputShape]
+            let valueOutputDTypes: [DType] = [dtype]
+            let output: MLXArray
+            if Qwen4ExpDecodePV.metalKernelCacheEnabled {
+                output =
+                    MetalKernelRuntime.shared.apply(
+                        Qwen4ExpDecodePV.cachedValuesKernel(gqa: gqa),
+                        inputs: valueInputs, template: valueTemplate,
+                        grid: valueGrid, threadGroup: valueThreadGroup,
+                        outputShapes: valueOutputShapes,
+                        outputDTypes: valueOutputDTypes)[0]
+            } else {
+                output =
+                    Qwen4ExpDecodePV.valuesKernel(gqa: gqa)(
+                        valueInputs, template: valueTemplate,
+                        grid: valueGrid, threadGroup: valueThreadGroup,
+                        outputShapes: valueOutputShapes,
+                        outputDTypes: valueOutputDTypes)[0]
+            }
             Qwen4ExpParallelQSAInvocation.record(width: queryTokens, partitions: partitions)
             return output
         }
