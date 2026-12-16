@@ -423,11 +423,10 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
 
     // MARK: - Live MTP decode rows (T2-B3-2)
 
-    /// A claim step beside a live MTP decode row is priced by the per-row
-    /// 1+min(upper bound, depth ceiling) width instead of refusing every
-    /// deadline-admitted request while any decode row is live.
+    /// Admission prices the full verify cohort on each remaining prompt turn.
     func testClaimProjectionStaysBoundedWithSpeculationPlanner() throws {
-        let s = scheduler(claim: true, budget: Self.grid + 3)
+        let slots = 6
+        let s = scheduler(claim: true, budget: Self.grid + 3, slots: slots)
         _ = try decodingRow(s, token: 3)
         let long = try enqueue(s, length: 1_000, token: 5)
         let first = s.plan()
@@ -442,11 +441,10 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         guard case .bounded(let work, _) = projection else {
             return XCTFail("Expected a bounded claim projection, got \(projection)")
         }
-        XCTAssertGreaterThanOrEqual(work.scheduledSteps, 2)
-        XCTAssertEqual(work.prefillTokens, Self.grid + 100)
-        XCTAssertEqual(
-            work.decodeTokens, 8,
-            "the live decode row is charged its 1+3 width on both projected steps")
+        let turns = 3 + 1  // Three remaining long cells and the short claim.
+        XCTAssertEqual(work.scheduledSteps, turns)
+        XCTAssertEqual(work.prefillTokens, 1_000 - Self.grid + 100)
+        XCTAssertEqual(work.decodeTokens, turns * (slots - 1) * (1 + 3))
     }
 
     // MARK: - Warm prefix-reuse rows (T2-B3-3)
@@ -483,8 +481,8 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         guard case .bounded(let work, _) = projection else {
             return XCTFail("Expected a bounded warm-prefix projection, got \(projection)")
         }
-        XCTAssertEqual(work.prefillTokens, 232 + Self.grid)
-        // The long prompt's remaining cells then the claimed warm remainder.
+        XCTAssertEqual(work.prefillTokens, 1_000 - Self.grid + 232)
+        // Live scheduling runs just one long cell before the warm claim.
         let second = s.plan()
         XCTAssertEqual(tokens(second, long.id), Self.grid)
         CBv2SchedSim.confirm(s, plan: second)
