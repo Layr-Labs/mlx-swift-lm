@@ -319,12 +319,12 @@ extension EngineLoopV2 {
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "historical")
             guard capture.codec.historicalPrefillPolicy != .recompute else { continue }
-            guard let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+            guard let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                 rec.request.multimodal == nil, rec.request.positionState == nil,
                 rec.preemptionCount == 0,
                 let state = kvStates[id]
             else {
-                if let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+                if let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                     range.lowerBound < rec.request.promptTokens.count
                 {
                     capture.events.record(.requestIneligible, position: range.upperBound)

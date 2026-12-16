@@ -68,6 +68,9 @@ struct CBv2RecurrentCheckpoint {
     var qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:]
     var mediaIdentity: CBv2HybridPrefixIdentity? = nil
     var mediaTargetOnly = false
+    /// First media token of the donor when captured under the opt-in
+    /// pre-image sharing flag; checkpoints at or before it are media-free.
+    var mediaFirstTokenOffset: Int? = nil
     var quantizedRecent: [Int: CBv2QuantizedCheckpointRecent] = [:]
 
     var evaluationRoots: [MLXArray] {
@@ -76,6 +79,12 @@ struct CBv2RecurrentCheckpoint {
             + qwen4.values.flatMap { $0.arrays }
             + quantizedRecent.values.flatMap(\.evaluationRoots)
     }
+}
+
+/// Tenant scope and limit for opt-in pre-image prefix sharing.
+struct CBv2HybridSharedMediaPrefix: Sendable, Equatable {
+    let cacheSalt: String?
+    let through: Int
 }
 
 struct CBv2HybridPrefixHit {

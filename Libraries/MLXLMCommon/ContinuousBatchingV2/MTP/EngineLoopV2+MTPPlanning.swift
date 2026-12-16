@@ -597,7 +597,7 @@ extension EngineLoopV2 {
             hybridPrefixCache != nil || completeCheckpointCapture?.codec.assistant != nil,
             (mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter)?.checkpointsNonSpeculatingRows
                 == true,
-            rec.request.prefixCacheEnabled, !rec.request.hasOutOfBandCheckpointInput,
+            rec.request.allowsSharedPrefixCache, !rec.request.hasOutOfBandCheckpointInput,
             rec.preemptionCount == 0
         else { return false }
         // The final prompt token alone is a decode row whose state is released.

@@ -19,6 +19,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         let kvBytes: Int
         var lastUse: UInt64
         var pins = 0
+        var extraScopes: [Scope] = []
 
         init(
             id: UInt64, scope: Scope, tokens: [Int],
@@ -35,6 +36,19 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             self.lastUse = lastUse
         }
     }
+
+    /// Opt-in: the resident bank also captures a recurrent checkpoint at the
+    /// unaligned prompt end, so the next growing turn reuses the full prompt.
+    public static let promptEndSubBlockEnvironmentKey =
+        "DARKBLOOM_PREFIX_RECURRENT_PROMPT_END"
+    public static func promptEndSubBlockEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let raw = environment[promptEndSubBlockEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }
+    public static let promptEndSubBlockDefaultEnabled = promptEndSubBlockEnabled()
 
     public let config: CBv2HybridPrefixCacheConfig
     private let lock = NSLock()
@@ -98,10 +112,13 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         assistant: (any CBv2MTPPrefixCheckpoint)? = nil,
         qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:],
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
-        mediaSideStateRequired: Bool = true
+        mediaSideStateRequired: Bool = true, mediaFirstTokenOffset: Int? = nil,
+        allowsSubBlockBoundary: Bool = false
     ) -> [MLXArray] {
         guard position > 0, chunkSize > 1,
-            CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(position, chunkSize: chunkSize)
+            allowsSubBlockBoundary
+                || CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(
+                    position, chunkSize: chunkSize)
         else { return [] }
         guard assistant == nil || assistant?.targetInputCount == position else { return [] }
         // Bound, target-only media; QSA side state unless the model's only
@@ -169,7 +186,8 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         let checkpoint = CBv2RecurrentCheckpoint(
             position: position, chunkSize: chunkSize, layers: captured, byteCount: bytes,
             assistant: assistant, qwen4: CBv2HybridQwen4State.compact(qwen4),
-            mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+            mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly,
+            mediaFirstTokenOffset: mediaFirstTokenOffset)
         staged[requestID, default: []].append(checkpoint)
         checkpointOwnership.retain(checkpoint, as: .staged)
         return checkpoint.evaluationRoots
@@ -179,40 +197,85 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     /// a branch split without a checkpoint supplies no state. Always leaves a
     /// live prompt token for logits and preserves the donor's chunk geometry.
     func lookup(
-        tokens: [Int], cacheSalt: String?, maximumChunkSize: Int
+        tokens: [Int], cacheSalt: String?, maximumChunkSize: Int,
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
+        matchMedia: Bool = false, sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil,
+        mediaFirstTokenOffset: Int? = nil
     ) -> CBv2HybridPrefixHit? {
         guard tokens.count > 1 else { return nil }
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return nil }
         let scope = Scope(salt: cacheSalt)
-        let candidates = indexes[scope]?.matches(tokens: tokens.dropLast()) ?? []
-        for match in candidates.reversed() {
+        let query = tokens.dropLast()
+        var candidates: [(position: Int, endpoint: Endpoint, shared: Bool)] = []
+        for match in indexes[scope]?.matches(tokens: query) ?? [] {
             for endpoint in match.values {
-                guard let entry = entries[endpoint.entry],
-                    endpoint.checkpoint < entry.checkpoints.count
-                else { continue }
-                let checkpoint = entry.checkpoints[endpoint.checkpoint]
-                guard checkpoint.chunkSize <= maximumChunkSize else { continue }
-                let prefix = entry.kv.map {
-                    row -> (keys: MLXArray, values: MLXArray, offset: Int)? in
-                    guard let row else { return nil }
-                    return (
-                        row.keys[.ellipsis, 0 ..< checkpoint.position, 0...],
-                        row.values[.ellipsis, 0 ..< checkpoint.position, 0...],
-                        checkpoint.position
-                    )
-                }
-                nextID += 1
-                clock += 1
-                entry.lastUse = clock
-                entry.pins += 1
-                pins[nextID] = entry.id
-                counters.lookupMatches += 1
-                return CBv2HybridPrefixHit(
-                    pin: nextID, checkpoint: checkpoint,
-                    kvPrefix: prefix, kvBackingBytes: entry.kvBytes)
+                candidates.append((match.position, endpoint, false))
             }
+        }
+        if let shared = sharedMediaPrefix, shared.through > 0 {
+            let sharedScope = Scope(salt: shared.cacheSalt)
+            if sharedScope != scope, let matches = indexes[sharedScope]?.matches(tokens: query) {
+                for match in matches {
+                    guard match.position <= shared.through else { continue }
+                    for endpoint in match.values {
+                        candidates.append((match.position, endpoint, true))
+                    }
+                }
+            }
+        }
+        candidates.sort { $0.position > $1.position }
+        for candidate in candidates {
+            let endpoint = candidate.endpoint
+            guard let entry = entries[endpoint.entry],
+                endpoint.checkpoint < entry.checkpoints.count
+            else { continue }
+            let checkpoint = entry.checkpoints[endpoint.checkpoint]
+            guard checkpoint.chunkSize <= maximumChunkSize else { continue }
+            if matchMedia {
+                if candidate.shared {
+                    guard let shared = sharedMediaPrefix,
+                        checkpoint.mediaIdentity != nil, checkpoint.mediaTargetOnly,
+                        checkpoint.mediaTargetOnly == mediaTargetOnly,
+                        let first = checkpoint.mediaFirstTokenOffset,
+                        checkpoint.position <= first,
+                        checkpoint.position <= shared.through,
+                        let requestFirst = mediaFirstTokenOffset,
+                        checkpoint.position <= requestFirst
+                    else { continue }
+                } else if checkpoint.mediaIdentity != mediaIdentity
+                    || checkpoint.mediaTargetOnly != mediaTargetOnly
+                {
+                    guard let shared = sharedMediaPrefix,
+                        mediaTargetOnly, checkpoint.mediaTargetOnly,
+                        checkpoint.mediaIdentity != nil,
+                        let first = checkpoint.mediaFirstTokenOffset,
+                        checkpoint.position <= first,
+                        checkpoint.position <= shared.through,
+                        let requestFirst = mediaFirstTokenOffset,
+                        checkpoint.position <= requestFirst
+                    else { continue }
+                }
+            }
+            let prefix = entry.kv.map {
+                row -> (keys: MLXArray, values: MLXArray, offset: Int)? in
+                guard let row else { return nil }
+                return (
+                    row.keys[.ellipsis, 0 ..< checkpoint.position, 0...],
+                    row.values[.ellipsis, 0 ..< checkpoint.position, 0...],
+                    checkpoint.position
+                )
+            }
+            nextID += 1
+            clock += 1
+            entry.lastUse = clock
+            entry.pins += 1
+            pins[nextID] = entry.id
+            counters.lookupMatches += 1
+            return CBv2HybridPrefixHit(
+                pin: nextID, checkpoint: checkpoint,
+                kvPrefix: prefix, kvBackingBytes: entry.kvBytes)
         }
         counters.misses += 1
         return nil
@@ -294,11 +357,13 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         receiptID: CBv2RequestID? = nil,
         kv: [(keys: MLXArray, values: MLXArray, offset: Int)?],
         backingBytes: Int,
+        sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil,
         completion: @escaping @Sendable () -> Void
     ) {
         publish(
             requestID: requestID, tokens: tokens, cacheSalt: cacheSalt, receiptID: receiptID,
-            backingBytes: backingBytes, kv: { kv }, completion: completion)
+            backingBytes: backingBytes, kv: { kv },
+            sharedMediaPrefix: sharedMediaPrefix, completion: completion)
     }
 
     /// Called after engine asyncEval detached every captured root. KV belongs
@@ -314,6 +379,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         requestID: CBv2RequestID, tokens: [Int], cacheSalt: String?,
         receiptID: CBv2RequestID? = nil, backingBytes: Int,
         kv: () -> [(keys: MLXArray, values: MLXArray, offset: Int)?]?,
+        sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil,
         completion: @escaping @Sendable () -> Void
     ) {
         lock.lock()
@@ -403,6 +469,30 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                                 value: Endpoint(entry: entry.id, checkpoint: offset))
                         }
                         indexes[entry.scope] = index
+                        if let shared = sharedMediaPrefix, shared.through > 0 {
+                            let sharedScope = Scope(salt: shared.cacheSalt)
+                            if sharedScope != entry.scope {
+                                var sharedIndex =
+                                    indexes[sharedScope] ?? CBv2TokenRadixIndex<Endpoint>()
+                                var inserted = false
+                                for (offset, checkpoint) in entry.checkpoints.enumerated()
+                                where checkpoint.mediaIdentity != nil
+                                    && checkpoint.mediaTargetOnly
+                                    && (checkpoint.mediaFirstTokenOffset.map {
+                                        checkpoint.position <= $0 && checkpoint.position <= shared.through
+                                    } ?? false)
+                                {
+                                    sharedIndex.insert(
+                                        tokens: entry.tokens.prefix(checkpoint.position),
+                                        value: Endpoint(entry: entry.id, checkpoint: offset))
+                                    inserted = true
+                                }
+                                if inserted {
+                                    indexes[sharedScope] = sharedIndex
+                                    entry.extraScopes.append(sharedScope)
+                                }
+                            }
+                        }
                         publishedPositions = entry.checkpoints.map(\.position)
                     } else {
                         counters.capacityRefusals += 1
@@ -564,6 +654,15 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                     value: Endpoint(entry: entry.id, checkpoint: offset))
             }
             indexes[entry.scope] = index.isEmpty ? nil : index
+        }
+        for scope in entry.extraScopes {
+            guard var index = indexes[scope] else { continue }
+            for (offset, checkpoint) in entry.checkpoints.enumerated() {
+                index.remove(
+                    tokens: entry.tokens.prefix(checkpoint.position),
+                    value: Endpoint(entry: entry.id, checkpoint: offset))
+            }
+            indexes[scope] = index.isEmpty ? nil : index
         }
         counters.residentBytes -= entry.kvBytes
         for checkpoint in entry.checkpoints {
