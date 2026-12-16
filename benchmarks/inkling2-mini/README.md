@@ -14,6 +14,7 @@ Verify the binary, active rollback switches, and default serving chunk grid (`20
 
 ```bash
 .build/release/Inkling2ParityBench describe
+.build/release/Inkling2ParityBench --self-test
 ```
 
 ## Run on Real Weights
@@ -44,14 +45,16 @@ DARKBLOOM_INKLING2_SIBLING_VERIFY=0 BENCH_LABEL=ks-sibling0 \
 DARKBLOOM_CBV2_PAGED_PTOK_TARGET=64 BENCH_LABEL=ks-ptok64 \
   .build/release/Inkling2ParityBench diag-parity
 
-# Disable RAM-gated Layer-0 precompute
-DARKBLOOM_INKLING2_L0_PRECOMPUTE=0 BENCH_LABEL=ks-l0off \
+# Opt in to RAM-gated Layer-0 precompute (default OFF; opt-in for bare-metal M5)
+DARKBLOOM_INKLING2_L0_PRECOMPUTE=1 BENCH_LABEL=ks-l0on \
   .build/release/Inkling2ParityBench diag-parity
 
-# Disable compile-only prewarm hooks
+# Disable compile-only PR 5 prewarm hooks
 DARKBLOOM_PREWARM_ALL=0 BENCH_LABEL=ks-prewarm0 \
   .build/release/Inkling2ParityBench diag-parity
 ```
+
+Note: `parity-suite` and `diag-parity` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, or unstaged prefix cache). PR 1–4 opt-in M5 NAX and resident-memory features (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_NAX_MLP`, `DSPARK_SDPA_DIRECT`) default OFF and require explicit env opt-in on bare-metal M5 runs.
 
 ### 3. Single-Stream & Concurrency Sweeps (`c=1/2/4/8`)
 
