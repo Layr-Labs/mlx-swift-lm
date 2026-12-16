@@ -1066,6 +1066,25 @@ extension SchedulerV2 {
             }
 
             var gridUsed = false
+            var draftSlots = 0
+            var extraPrefill = 0
+            // Keep charging the ceiling, but also check what could fit if
+            // each decoder spent one token. Never call the live planner here.
+            func possibleGridWidth(_ row: CBv2ProjectionRow, grid: Int) -> Int {
+                guard draftSlots > 0 else { return 0 }
+                var used = gridUsed
+                return Self.fixedGridCount(
+                    start: row.computedTokens, end: row.promptTokens,
+                    proposed: min(
+                        budget + draftSlots - extraPrefill, chunkCap(for: row.id),
+                        prefillHeadroom() - extraPrefill),
+                    grid: grid, assigned: &used)
+            }
+            func possibleSlice(_ row: CBv2ProjectionRow, width: Int) -> Bool {
+                guard width > 1 else { return false }
+                guard let rec = record(for: row.id) else { return true }
+                return canSlicePrefill(rec, start: row.computedTokens, width: width, sharing: true)
+            }
             var claimedID: CBv2RequestID?
             // The first grid row may exceed residual budget. Later rows
             // must fit a boundary or the entire prompt tail.
@@ -1135,7 +1154,7 @@ extension SchedulerV2 {
                 : runningIDs.filter { rows[$0]?.remainingKnownTokens == 1 }
                     + runningIDs.filter { rows[$0]?.remainingKnownTokens != 1 }
             for runningID in visitOrder {
-                if budget <= 0 && (claimGrid == nil || gridUsed) { break }
+                if budget + draftSlots <= 0 && (claimGrid == nil || gridUsed) { break }
                 if runningID == claimedID { continue }
                 guard var row = rows[runningID],
                     !row.isPaused,
@@ -1166,6 +1185,9 @@ extension SchedulerV2 {
                     }
                     let proposed = min(
                         remaining, chunkCap(for: runningID), budget, prefillHeadroom())
+                    if possibleSlice(row, width: possibleGridWidth(row, grid: grid)) {
+                        return .unbounded(reason: .unsupportedScheduler)
+                    }
                     count = gridCount(row, proposed: proposed, grid: grid)
                 } else if isPrefill {
                     count = min(remaining, chunkCap(for: runningID), budget)
@@ -1199,6 +1221,7 @@ extension SchedulerV2 {
                             return .unbounded(reason: .projectionArithmetic)
                         }
                         count = speculativeWidth <= budget ? speculativeWidth : 1
+                        if mixedPrefillLayers > 0, claimGrid != nil { draftSlots += count - 1 }
                     } else {
                         count = 1
                     }
@@ -1249,8 +1272,10 @@ extension SchedulerV2 {
             // projection because the engine processes cancellation before its
             // next plan. Paused waiters are skipped but retain queue position.
             var waitingIndex = 0
-            while budget > 0 || (claimGrid != nil && !gridUsed),
-                runningIDs.count < config.maxConcurrentRequests,
+            var extraWaiters = 0
+            var previewOnly = false
+            while budget + draftSlots > extraPrefill || (claimGrid != nil && !gridUsed),
+                runningIDs.count + extraWaiters < config.maxConcurrentRequests,
                 waitingIndex < waitingIDs.count
             {
                 let waitingID = waitingIDs[waitingIndex]
@@ -1292,7 +1317,27 @@ extension SchedulerV2 {
                     else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
-                    count = gridCount(row, proposed: count, grid: grid)
+                    let possible = possibleGridWidth(row, grid: grid)
+                    if !partialCapFull || row.remainingKnownTokens - possible <= 1,
+                        possibleSlice(row, width: possible)
+                    {
+                        return .unbounded(reason: .unsupportedScheduler)
+                    }
+                    if !previewOnly {
+                        count = gridCount(row, proposed: count, grid: grid)
+                        previewOnly = count == 0 && possible > 0
+                    }
+                    if previewOnly {
+                        guard possible > 0 else { break }
+                        // Only the narrower decode reaches this waiter. Follow
+                        // its FCFS successors without reserving or advancing it.
+                        if !partialCapFull || row.remainingKnownTokens - possible <= 1 {
+                            extraPrefill += possible
+                            extraWaiters += 1
+                        }
+                        waitingIndex += 1
+                        continue
+                    }
                 } else {
                     count = prefixClamp(row: &row, proposed: count)
                 }

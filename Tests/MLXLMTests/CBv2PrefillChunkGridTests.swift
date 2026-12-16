@@ -134,6 +134,57 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
+    func testSmallerDraftDepthCanExposeASecondMixedCell() throws {
+        for grid in [2_048, 4_096] {
+            for warm in [false, true] {
+                for depth in [0, 1] {
+                    for layers in [0, 2] {
+                        try checkSecondWaiter(grid: grid, warm: warm, depth: depth, layers: layers)
+                    }
+                    try checkSecondWaiter(
+                        grid: grid, warm: warm, depth: depth, layers: 2, short: true)
+                }
+            }
+        }
+    }
+
+    private func checkSecondWaiter(
+        grid: Int, warm: Bool, depth: Int, layers: Int, short: Bool = false
+    ) throws {
+        let width = short ? (warm ? 127 : 320) : grid - 65 - depth
+        let s = scheduler(
+            alignment: nil, budget: width + 65 + depth, chunk: grid, partialPrefills: 1)
+        s.fixedPrefillChunkGrid = grid
+        s.disarmsSoloStripe = true
+        s.projectsCheckpointGrid = true
+        s.mixedPrefillLayers = layers
+        _ = try decodingRow(s, maxTokens: 2)
+        s.speculationPlanner = { _ in depth }
+        s.speculationDraftTokenUpperBound = 2
+        try enqueue(s, length: 64, maxTokens: 1)
+        let start = warm ? grid : 0
+        let target = try enqueue(s, length: start + width)
+        let row = try XCTUnwrap(s.record(for: target.id))
+        if warm {
+            let capability = CBv2PrefixReuseCapability.derive(
+                layerKinds: CBv2SchedFixtures.tinyLayerKinds(), backend: .pagedFP16)
+            row.prefixReusePlan = try XCTUnwrap(
+                capability.plan(
+                    matchedBoundary: grid, maximumSequenceLength: start + width + 8,
+                    additionalStagedBackingBytes: 128, reserveFullSequenceTokens: true))
+            row.numComputedTokens = grid
+        }
+        let forecast = s.firstTokenWorkProjection(
+            for: target.id, unmaterializedPrefixAdoption: warm)
+        XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1 + depth, 64, width])
+        if layers > 0 && !short {
+            XCTAssertTrue(s.canSlicePrefill(row, start: start, width: width, sharing: true))
+            XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+        } else if case .unbounded = forecast {
+            XCTFail("the second waiter cannot suspend")
+        }
+    }
+
     func testWarmPreviewChargesOnlyTheSuffixAndRejectsOnlyPossibleSlices() throws {
         for grid in [2_048, 4_096] {
             for authenticated in [false, true] {
