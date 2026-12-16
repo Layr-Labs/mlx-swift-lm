@@ -1221,6 +1221,9 @@ def:
         `BenchSegmentedDecode`; the Qwen 3.6 A3B campaign (immutable measured prompts, a context
         matrix, prefill/decode receipts), Qwen3-VL 30B-A3B and Gemma 4 / GPT-OSS composed reports,
         MTP throughput scripts, and the onboarding qualification tests for mutable Metal inputs.
+        The Qwen4 BIG-02 throughput ABBA/parity protocol (`docs/qwen4/throughput-abba-protocol.md`)
+        is paired with an offline planner/validator/evaluator (`scripts/qwen4_abba.py`) and CPU-only
+        fixture tests (`scripts/test_qwen4_abba.py`); hardware runs remain unrun.
       globs:
         - "Sources/**"
         - "Plugins/**"
@@ -1233,6 +1236,9 @@ def:
         - "scripts/stamp-bench-revision.sh"
         - "scripts/build-qwen36-python-contexts.py"
         - "scripts/patch-qwen36-mtp.py"
+        - "scripts/qwen4_abba.py"
+        - "scripts/test_qwen4_abba.py"
+        - "changelog.d/qwen4-*.md"
         - "Makefile"
     - title: "Design plans and specs"
       description: Dated plans and design specs for the Qwen 3.6 A3B and Qwen3-VL ports and output parity.
