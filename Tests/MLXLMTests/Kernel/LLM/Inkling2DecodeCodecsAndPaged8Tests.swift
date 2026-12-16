@@ -1008,9 +1008,14 @@ extension KernelTests {
                 .asType(.float32)
             let valStatic = (MLXRandom.normal([kvWidth, 4], key: MLXRandom.key(675)) * 0.25)
                 .asType(.float32)
+            // Matches `Inkling2Kernels.layerConstants.params(_:)` / `.tokenCount(_:)`
+            // (8-element Float32 buffers; `attentionPrepKernel` reads `lp[1]` for L == 3 || 4).
             let prepParams = MLXArray([
-                Float(4.0), Float(2.0), Float(1e-6), Float(128.0), Float(0.5),
+                Float(4.0), Float(2.0), Float(1e-6), Float(128.0), Float(0.5), 0, 0, 0,
             ])
+            func tokenCountParams(_ l: Int) -> MLXArray {
+                MLXArray([Float(l), 0, 0, 0, 0, 0, 0, 0])
+            }
             eval(proj, qScale, rScale, keyStatic, valStatic, prepParams)
 
             let longSeq = Inkling2PagedAttentionTests.makeSequence(
@@ -1100,7 +1105,7 @@ extension KernelTests {
                     // Unfused reference: `attentionPrepKernel` + `Inkling2PagedAttention.attend`.
                     let positions = MLXArray(
                         (0 ..< l).map { Int32(spec.qstart + $0) }, [1, l])
-                    let tokensParams = MLXArray([Int32(l)])
+                    let tokensParams = tokenCountParams(l)
                     let keyPrev = convPrev[0..., 0..., ..<kvWidth].contiguous()
                     let valPrev = convPrev[0..., 0..., kvWidth...].contiguous()
                     let prepared = Inkling2Kernels.attentionPrepKernel(
@@ -1271,7 +1276,7 @@ extension KernelTests {
                     inputs: Inkling2AttentionInputs, convState: MLXArray
                 ) {
                     let pos = MLXArray([Int32(8)], [1, 1])
-                    let tokensParams = MLXArray([Int32(1)])
+                    let tokensParams = tokenCountParams(1)
                     let keyPrev = conv1[0..., 0..., ..<kvWidth].contiguous()
                     let valPrev = conv1[0..., 0..., kvWidth...].contiguous()
                     let prepared = Inkling2Kernels.attentionPrepKernel(
