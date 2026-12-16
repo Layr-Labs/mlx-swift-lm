@@ -1,0 +1,180 @@
+// Copyright © 2026 Eigen Labs / Darkbloom.
+
+import Foundation
+import MLX
+import MLXNN
+
+extension PackedDType {
+    package init?(_ dtype: DType) {
+        switch dtype {
+        case .bool: self = .bool
+        case .uint8: self = .uint8
+        case .int8: self = .int8
+        case .uint16: self = .uint16
+        case .int16: self = .int16
+        case .uint32: self = .uint32
+        case .int32: self = .int32
+        case .uint64: self = .uint64
+        case .int64: self = .int64
+        case .float16: self = .float16
+        case .bfloat16: self = .bfloat16
+        case .float32: self = .float32
+        case .float64: self = .float64
+        case .complex64: self = .complex64
+        }
+    }
+
+    package var mlxDType: DType {
+        switch self {
+        case .bool: return .bool
+        case .uint8: return .uint8
+        case .int8: return .int8
+        case .uint16: return .uint16
+        case .int16: return .int16
+        case .uint32: return .uint32
+        case .int32: return .int32
+        case .uint64: return .uint64
+        case .int64: return .int64
+        case .float16: return .float16
+        case .bfloat16: return .bfloat16
+        case .float32: return .float32
+        case .float64: return .float64
+        case .complex64: return .complex64
+        }
+    }
+}
+
+package enum PackedWeightLoader {
+    /// Load the final parameter tensors of a `.wpack` file as MLX arrays.
+    ///
+    /// Large page-multiple tensors are wrapped over the read-only mapping,
+    /// which MLX's Metal allocator backs with a no-copy buffer; other tensors
+    /// are copied into MLX-owned memory. The mapping lives as long as any
+    /// wrapped array. Any mismatch or read failure declines the pack so the
+    /// caller keeps the stock safetensors loader.
+    package static func loadCheckpoint(
+        packURL: URL, modelDirectory: URL, modelType: String, urls: [URL],
+        requiresNgramShards: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRead: (String) throws -> Bool,
+        log: (String) -> Void = { message in
+            FileHandle.standardError.write(Data("\(message)\n".utf8))
+        }
+    ) throws -> ModelCheckpoint? {
+        do {
+            let file = try PackedWeightFile(url: packURL)
+            let sourceFiles = try PackedSourceIdentity.sourceFiles(urls: urls)
+            try PackedWeightValidator.validateIdentity(
+                header: file.header, modelType: modelType,
+                configDigest: PackedSourceIdentity.configDigest(modelDirectory: modelDirectory),
+                sourceFiles: sourceFiles)
+            if file.header.postBF16Conversion,
+                environment["DARKBLOOM_BF16_WEIGHTS"] == "0"
+            {
+                throw PackedWeightFormatError.identityMismatch(
+                    "pack was written after bf16 conversion but DARKBLOOM_BF16_WEIGHTS=0")
+            }
+            if requiresNgramShards,
+                !file.header.tensors.contains(where: {
+                    $0.name.contains(".ngram_embedding.shards.")
+                })
+            {
+                throw PackedWeightFormatError.identityMismatch(
+                    "model needs resident n-gram PLE shards but the pack has none")
+            }
+            let mapping = try file.map()
+            var weights = [String: MLXArray]()
+            weights.reserveCapacity(file.header.tensors.count)
+            for entry in file.header.tensors {
+                guard try isRead(entry.name) else { continue }
+                let pointer = mapping.pointer(for: entry, in: file)
+                let dtype = entry.dtype.mlxDType
+                if entry.isZeroCopyEligible {
+                    weights[entry.name] = MLXArray(
+                        rawPointer: pointer, entry.shape, dtype: dtype
+                    ) { [mapping] in
+                        _ = mapping
+                    }
+                } else {
+                    let data = try file.readData(for: entry)
+                    weights[entry.name] = MLXArray(data, entry.shape, dtype: dtype)
+                }
+            }
+            return ModelCheckpoint(weights: weights, metadata: file.header.metadata)
+        } catch {
+            log(
+                "[packed-weights] declined \(packURL.lastPathComponent): \(error); using stock loader"
+            )
+            return nil
+        }
+    }
+}
+
+package enum PackedWeightConverter {
+    /// Write the final parameters of an already loaded model to a `.wpack`.
+    ///
+    /// The model must have been loaded with the stock loader (so its sanitizer,
+    /// dtype conversion and quantization topology are the baseline ones). The
+    /// pack records those exact tensors, the source checkpoint headers and
+    /// `config.json` digest so the loader refuses a pack built from another
+    /// checkpoint.
+    package static func write(
+        model: Module, modelDirectory: URL, metadata: [String: String]? = nil,
+        weightFileSelection: WeightFileSelection = .automatic,
+        additionalFiles: [String] = [], postBF16Conversion: Bool? = nil, to outputURL: URL
+    ) throws -> PackedHeader {
+        let urls = try safetensorWeightURLs(
+            in: modelDirectory, selection: weightFileSelection,
+            additionalFiles: additionalFiles)
+        return try write(
+            model: model, modelDirectory: modelDirectory, urls: urls, metadata: metadata,
+            postBF16Conversion: postBF16Conversion, to: outputURL)
+    }
+
+    package static func write(
+        model: Module, modelDirectory: URL, urls: [URL], metadata: [String: String]? = nil,
+        postBF16Conversion: Bool? = nil, to outputURL: URL
+    ) throws -> PackedHeader {
+        guard let modelType = PackedSourceIdentity.modelType(inDirectory: modelDirectory) else {
+            throw PackedWeightFormatError.identityMismatch(
+                "model directory has no config.json model_type")
+        }
+        guard PackedWeightFormat.qualifies(modelType: modelType) else {
+            throw PackedWeightFormatError.unqualifiedModelType(modelType)
+        }
+        let parameters = model.parameters().flattened().sorted { $0.0 < $1.0 }
+        guard !parameters.isEmpty else {
+            throw PackedWeightFormatError.emptyTensorInventory
+        }
+        var payloads = [PackedTensorPayload]()
+        payloads.reserveCapacity(parameters.count)
+        for (name, array) in parameters {
+            guard let dtype = PackedDType(array.dtype) else {
+                throw PackedWeightFormatError.malformedHeader("unsupported dtype for '\(name)'")
+            }
+            let shape = array.shape
+            let byteCount = array.nbytes
+            payloads.append(
+                PackedTensorPayload(
+                    name: name, dtype: dtype, shape: shape, byteCount: byteCount
+                ) { handle in
+                    array.eval()
+                    let contiguous = array.asData(access: .noCopyIfContiguous)
+                    guard contiguous.data.count == byteCount else {
+                        throw PackedWeightFormatError.payloadMismatch(name)
+                    }
+                    try handle.write(contentsOf: contiguous.data)
+                })
+        }
+        let sourceFiles = try PackedSourceIdentity.sourceFiles(urls: urls)
+        let resolvedMetadata = metadata ?? PackedSourceIdentity.firstMetadata(urls: urls)
+        let resolvedPostBF16 =
+            postBF16Conversion
+            ?? ((ProcessInfo.processInfo.environment["DARKBLOOM_BF16_WEIGHTS"] ?? "1") == "1")
+        return try PackedWeightWriter.write(
+            to: outputURL, modelType: modelType, metadata: resolvedMetadata,
+            configDigest: PackedSourceIdentity.configDigest(modelDirectory: modelDirectory),
+            sourceFiles: sourceFiles, postBF16Conversion: resolvedPostBF16,
+            payloads: payloads)
+    }
+}
