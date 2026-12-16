@@ -337,6 +337,7 @@ launches back. **Accepts** codes as above.
 
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
+| `DARKBLOOM_QWEN3VL_FUSED_SDPA_72` | off | `on` | Opt in to direct fused SDPA at head dim 72 for Qwen3VL-family vision towers; unset or off keeps the parent zero-pad-to-80 path |
 | `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR` | on (A3B) | `off` | Off disables selector prechecks, batched selection and V2. Use native index scores, parent radix top-k, sort and cast. |
 | `DARKBLOOM_QWEN4_QSA_SELECTOR_V2` | on only for A3B on M5 Ultra with decode selector enabled | `off` | Off restores parent compact narrow scoring and 256-thread ascending top-k, gathered native selection, and legacy native top-k plus sort for prefill and fallback. On enables wide singleton scoring, parallel radix selection, ascending native IDs and gathered decode selection. |
 | `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH` | off | `on` | Opt in to batched sparse verify for widths 2–6 only with V2 and sparse row batching on M5 Ultra. Unset or `0` restores decode-only batching; `SPARSE_ROWS_BATCH=0` restores per-row execution at every width. |
