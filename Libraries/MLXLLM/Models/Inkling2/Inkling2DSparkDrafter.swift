@@ -40,8 +40,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     /// Opt-in switches: "1", "true", "on" or "yes" turn one on; unset is off.
     static func environmentSwitch(_ name: String) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
+        Inkling2Env.bool(name, default: false)
     }
 
     /// Submit the round's context writes, block forward and base-logit bounds

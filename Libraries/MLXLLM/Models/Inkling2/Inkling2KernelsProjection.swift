@@ -115,7 +115,7 @@ extension Inkling2Kernels {
 
     /// One-row products with at least this many outputs take `gemvKernel`
     /// (exact operands only); `DARKBLOOM_INKLING2_GEMV=0` keeps the tiles.
-    static let gemvEnabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV"] != "0"
+    static let gemvEnabled = Inkling2Env.bool("DARKBLOOM_INKLING2_GEMV", default: true)
     /// Where the one-row GEMVs run: `DARKBLOOM_INKLING2_GEMV_SITES`, comma list
     /// of router, seg, rows, split, up, down (default seg, split, up, down;
     /// with eight-way split-K the segmented and expert GEMVs use eight lanes
@@ -124,8 +124,8 @@ extension Inkling2Kernels {
     /// to the router tile plus the selection kernel, 0.5-0.7 ms per step on
     /// the M3 Ultra).
     static let gemvSites: Set<String> = Set(
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV_SITES"]
-            ?? "seg,split,up,down").split(separator: ",").map(String.init))
+        Inkling2Env.string("DARKBLOOM_INKLING2_GEMV_SITES", default: "seg,split,up,down")
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
     static func gemvSite(_ name: String) -> Bool { gemvEnabled && gemvSites.contains(name) }
     static let gemvMinimumOutputs = 512
 

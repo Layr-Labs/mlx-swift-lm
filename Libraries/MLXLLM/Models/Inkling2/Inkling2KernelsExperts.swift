@@ -58,12 +58,12 @@ extension Inkling2Kernels {
     /// NVFP4 decode through a threadgroup byte table (default) or bit
     /// placement; both give the same exact weights (tests compare them).
     /// `DARKBLOOM_INKLING2_NVFP4_TABLE=0` uses the bit placement.
-    nonisolated(unsafe) static var nvfp4Table =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_NVFP4_TABLE"] != "0"
+    nonisolated(unsafe) static var nvfp4Table = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_NVFP4_TABLE", default: true)
     /// Steps with more (row, slot) pairs than this use the `plan` launch
     /// (`DARKBLOOM_INKLING2_PLAN_THRESHOLD` overrides; same bits either way).
-    static let planThreshold =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_PLAN_THRESHOLD"] ?? "") ?? 64
+    static let planThreshold = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_PLAN_THRESHOLD", default: 64)
 
     /// Every threadgroup counts the (row, slot) pairs per expert, takes the
     /// `y`-th work item in ascending (expert, chunk) order and gathers that
@@ -379,22 +379,22 @@ extension Inkling2Kernels {
     /// Which one-row expert GEMVs run: 2 (default) shares each input load and
     /// decode between two weight rows per lane; 1 keeps one row per chain
     /// call. Same bits either way. `DARKBLOOM_INKLING2_EXPERT_GEMV`.
-    nonisolated(unsafe) static var expertGemvVersion =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GEMV"] ?? "") ?? 2
+    nonisolated(unsafe) static var expertGemvVersion = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_EXPERT_GEMV", default: 2)
     /// Gate/up rows per lane of the version-2 GEMV: 2 (gate and up in one lane)
     /// or 1 (adjacent lane groups); same bits. `DARKBLOOM_INKLING2_EXPERT_UP_ROWS`.
-    nonisolated(unsafe) static var expertUpRowsPerLane =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_UP_ROWS"] ?? "") ?? 2
+    nonisolated(unsafe) static var expertUpRowsPerLane = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_EXPERT_UP_ROWS", default: 2)
     /// Steps of 2 to 8 rows run the grouped GEMVs (each selected expert's
     /// weights read once for all its pairs; the one-row bits) instead of the
     /// tiles. `DARKBLOOM_INKLING2_EXPERT_GROUP=0` keeps the tiles.
-    nonisolated(unsafe) static var expertGroupGemv =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP"] != "0"
+    nonisolated(unsafe) static var expertGroupGemv = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP", default: true)
     static let expertGroupMaxRows = 8
     /// Down-projection rows per lane of the version-2 GEMV (1 or 2; same bits).
     /// `DARKBLOOM_INKLING2_EXPERT_DOWN_ROWS`.
-    nonisolated(unsafe) static var expertDownRowsPerLane =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_DOWN_ROWS"] ?? "") ?? 1
+    nonisolated(unsafe) static var expertDownRowsPerLane = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_EXPERT_DOWN_ROWS", default: 1)
 
     /// NVFP4 banks of the version-2 one-row GEMVs and of the grouped GEMVs
     /// decode each k-slot pair from its raw byte right before its two FMAs,
@@ -402,14 +402,14 @@ extension Inkling2Kernels {
     /// widened inputs per row: the same products in the same order (tests
     /// compare both forms). `DARKBLOOM_INKLING2_EXPERT_INORDER=0` decodes each
     /// superblock first.
-    nonisolated(unsafe) static var expertInOrderDecode =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_INORDER"] != "0"
+    nonisolated(unsafe) static var expertInOrderDecode = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_EXPERT_INORDER", default: true)
     /// Grouped GEMVs of 2 to 8 rows take their work items from one `plan`
     /// launch instead of gathering the pairs in every threadgroup (same
     /// chains, same bits). `DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN=0` keeps the
     /// gathering in each threadgroup.
-    nonisolated(unsafe) static var expertGroupPlanned =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN"] != "0"
+    nonisolated(unsafe) static var expertGroupPlanned = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_PLAN", default: true)
     /// Gate/up rows per lane of the grouped GEMVs: 1 (gate and up rows in
     /// adjacent lane groups) or 2 (both rows in one lane); same bits. The
     /// one-row GEMV keeps its own choice (`expertUpRowsPerLane`).
@@ -428,9 +428,8 @@ extension Inkling2Kernels {
     /// grouped GEMVs stop at 8 rows and the tiles take the rest): per block
     /// the lane reads its rows once more and runs the block's chains in the
     /// block form. `DARKBLOOM_INKLING2_EXPERT_GROUP_BLOCK`.
-    nonisolated(unsafe) static var expertGroupBlock =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_BLOCK"] ?? "")
-        ?? 4
+    nonisolated(unsafe) static var expertGroupBlock = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_BLOCK", default: 4)
     /// How a block of the blocked grouped GEMVs runs NVFP4 weights: 1, every
     /// pair decoding its own weights in order (nothing decoded or widened
     /// kept in the lane); 2, each weight pair decoded once and the block's
@@ -439,9 +438,8 @@ extension Inkling2Kernels {
     /// block's chains one after the other); 4 (default), a block of one pair
     /// the same way and a block of several pairs sharing each decoded weight
     /// pair with the inputs read from memory. `DARKBLOOM_INKLING2_EXPERT_GROUP_FORM`.
-    nonisolated(unsafe) static var expertGroupBlockForm =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_EXPERT_GROUP_FORM"] ?? "")
-        ?? 4
+    nonisolated(unsafe) static var expertGroupBlockForm = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_EXPERT_GROUP_FORM", default: 4)
     /// Work items of this many pairs or more of the blocked grouped GEMVs run
     /// as MMA tiles inside the same launch (0: none): a tile costs the same
     /// for one to eight pairs, a GEMV grows with each pair.
@@ -472,9 +470,9 @@ extension Inkling2Kernels {
     /// does not parse or is outside its `expertGroupKnobRanges` range.
     static func expertGroupKnob(
         _ name: String, default fallback: Int,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Int {
-        guard let value = environment[name].flatMap({ Int($0) }),
+        guard let value = Inkling2Env.int(name, environment: environment),
             expertGroupKnobRanges[name]?.contains(value) ?? false
         else { return fallback }
         return value
@@ -2211,17 +2209,17 @@ extension Inkling2Kernels {
 
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.
-    nonisolated(unsafe) static var fusedRouter =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_ROUTER"] != "0"
+    nonisolated(unsafe) static var fusedRouter = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_ROUTER", default: true)
     /// Router outputs per threadgroup of the fused router (2 or 4; same bits).
     /// `DARKBLOOM_INKLING2_ROUTER_OPG`.
-    nonisolated(unsafe) static var fusedRouterOutputsPerGroup =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_OPG"] ?? "") ?? 2
+    nonisolated(unsafe) static var fusedRouterOutputsPerGroup = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_ROUTER_OPG", default: 2)
     /// The fused router's select: 1 a rank select over the threadgroup, 0 the
     /// select kernel's simdgroup rounds; same results.
     /// `DARKBLOOM_INKLING2_ROUTER_RANK`.
-    nonisolated(unsafe) static var fusedRouterRank =
-        Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_RANK"] ?? "") ?? 1
+    nonisolated(unsafe) static var fusedRouterRank = Inkling2Env.int(
+        "DARKBLOOM_INKLING2_ROUTER_RANK", default: 1)
 
     /// Arrival counters of the fused router, one workspace per (router module,
     /// MLX stream), passed as a mutable input: MLX orders the launches that

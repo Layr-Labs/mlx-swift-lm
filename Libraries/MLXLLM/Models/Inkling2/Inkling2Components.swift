@@ -200,7 +200,14 @@ final class Inkling2MessageGate: Module {
         _fused.weight = fused
     }
 
-    func invalidateFusedGates() { _fused.weight = nil }
+    func invalidateFusedGates() {
+        if let weight = _fused.weight {
+            Inkling2ExactFP32.invalidate(weights: [weight])
+        }
+        _fused.weight = nil
+    }
+
+    var fusedWeight: MLXArray? { _fused.weight }
 
     override func update(
         parameters: ModuleParameters, verify: VerifyUpdate, path: [String] = [],
@@ -322,7 +329,8 @@ final class Inkling2MessageAttentionResidual: Module {
     /// prefill mix kernel computes each query independently), without the
     /// `[..., loop layers, 4, hidden]` tensor.
     func callAsFunction(layer: Int, blocks: [MLXArray], partial: MLXArray) -> MLXArray {
-        inkling2AttentionResidual(queries: query[layer], blocks: blocks, partial: partial)
+        inkling2AttentionResidual(
+            queries: query[layer ..< layer + 1].squeezed(axis: 0), blocks: blocks, partial: partial)
     }
 
     /// Messages of every loop layer at once: `[..., loop layers, 4, hidden]` FP32.

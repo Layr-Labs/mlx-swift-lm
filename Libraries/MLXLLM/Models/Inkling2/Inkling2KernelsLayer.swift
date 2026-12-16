@@ -15,7 +15,7 @@ extension Inkling2Kernels {
     /// Threads per threadgroup of the split gate tail (1024 / TA groups per row;
     /// `DARKBLOOM_INKLING2_TAIL_TA`: 32, 64, 128 or 256; default 128).
     static let gateTailThreads: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TAIL_TA"] ?? "") ?? 128
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_TAIL_TA", default: 128)
         return [32, 64, 128, 256].contains(v) ? v : 128
     }()
 
@@ -153,8 +153,8 @@ extension Inkling2Kernels {
             """)
 
     /// `DARKBLOOM_INKLING2_STATE_GATHER=0` keeps the concatenation (A/B runs).
-    static let rowStateGatherEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_STATE_GATHER"] != "0"
+    static let rowStateGatherEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_STATE_GATHER", default: true)
 
     /// `[concatenated(conv, axis: 0), concatenated(ssm, axis: 0)]` in one launch
     /// for 2 ... 8 rows of `[1, ...]` states (one shape and dtype per kind, whole
@@ -493,35 +493,34 @@ extension Inkling2Kernels {
     /// (`DARKBLOOM_INKLING2_SMALL_TG`: 32, 64, 128 or 256; default 32).
     static let smallGemvThreads = 8192
     static let smallGemvThreadgroup: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SMALL_TG"] ?? "") ?? 32
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_SMALL_TG", default: 32)
         return [32, 64, 128, 256].contains(v) ? v : 32
     }()
 
     /// Threads per threadgroup of the post-MLP kernel (one thread per element;
     /// `DARKBLOOM_INKLING2_POST_TG`: 64, 128 or 256; default 256).
     static let postMLPThreadgroup: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_POST_TG"] ?? "") ?? 256
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_POST_TG", default: 256)
         return [64, 128, 256].contains(v) ? v : 256
     }()
 
     /// `DARKBLOOM_INKLING2_ROUTER_XLOAD=1`: one-row router logits after a
     /// message gate take the gate tail's output on load (off by default
     /// until measured).
-    static let routerTailOnLoad =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ROUTER_XLOAD"] == "1"
+    static let routerTailOnLoad = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_ROUTER_XLOAD", default: false)
 
     /// Threadgroup size of small transformed GEMVs (`DARKBLOOM_INKLING2_SMALL_XTG`:
     /// 64, 128 or 256; default 256).
     static let smallTransformedThreadgroup: Int = {
-        let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_SMALL_XTG"] ?? "") ?? 256
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_SMALL_XTG", default: 256)
         return [64, 128, 256].contains(v) ? v : 256
     }()
     /// Threadgroup size of transformed GEMVs with fewer than
     /// `transformedMinimumGroups` 256-thread groups (`DARKBLOOM_INKLING2_XTG`:
     /// 64, 128 or 256; default 256 until measured; each group stages K values).
     static let transformedThreadgroup: Int = {
-        let v = Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XTG"] ?? "") ?? 256
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_XTG", default: 256)
         return [64, 128, 256].contains(v) ? v : 256
     }()
     static let transformedMinimumGroups = 160
@@ -529,11 +528,10 @@ extension Inkling2Kernels {
     /// Padding (elements after every 32) of the staged inputs of
     /// `transformedGemvKernel`: `DARKBLOOM_INKLING2_XPAD` (0 or 8, default 8).
     static let stagedInputPadding: Int =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XPAD"] == "0" ? 0 : 8
+        Inkling2Env.int("DARKBLOOM_INKLING2_XPAD") == 0 ? 0 : 8
     /// `DARKBLOOM_INKLING2_XSTAGE=0` computes the inputs per lane on load
     /// instead (the same values).
-    static let stagedInputs: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_XSTAGE"] != "0"
+    static let stagedInputs: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_XSTAGE", default: true)
 
     enum TransformedInput {
         /// Gate-tail values `[nn, 1, H]`, totals `[nn, 1, 32]`, norm weights, eps.
@@ -1093,12 +1091,10 @@ extension Inkling2Kernels {
     /// rank when it does not divide it);
     /// `DARKBLOOM_INKLING2_MIXDOWN=0` keeps the separate launches.
     static let mixDownOutputs: Int = {
-        let v =
-            Int(ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN_OUTS"] ?? "") ?? 16
+        let v = Inkling2Env.int("DARKBLOOM_INKLING2_MIXDOWN_OUTS", default: 16)
         return [8, 16, 32].contains(v) ? v : 16
     }()
-    static let mixDownEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_MIXDOWN"] != "0"
+    static let mixDownEnabled = Inkling2Env.bool("DARKBLOOM_INKLING2_MIXDOWN", default: true)
 
     /// One row: the gated row mix and its message-gate down projections in one
     /// launch. Returns `[hg, down]` (+ residual and conv states when
@@ -1579,20 +1575,14 @@ extension Inkling2Kernels {
 extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_FUSED_LAYER=0` keeps the module graph for the layer
     /// application (the projection and expert kernels still apply).
-    public static let fusedLayerEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_LAYER"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    public static let fusedLayerEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_LAYER", default: true)
 
     /// Round to the model dtype at the module graph's (and the reference's)
     /// rounding points: the default. `DARKBLOOM_INKLING2_REFERENCE_ROUNDING=0`
     /// keeps FP32 intermediates between interface tensors instead.
-    static let referenceRounding: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_REFERENCE_ROUNDING"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let referenceRounding: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_REFERENCE_ROUNDING", default: true)
 
     /// Overrides `fusedLayerEnabled` for the current task (tests and benchmarks).
     @TaskLocal public static var fusedLayerOverride: Bool? = nil

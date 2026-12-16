@@ -860,8 +860,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Tests only: every temperature-only row takes the full-vocabulary fallback
     /// (`DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK=1`).
-    static let forceRaceFallback: Bool =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK"] == "1"
+    static let forceRaceFallback: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK", default: false)
 
     /// Score bounds `F / T - ln(noise)` from F bounds, widened for the float error of this
     /// arithmetic and of the engine's own `F / T` (an upper bound of -inf stays -inf).
@@ -1314,26 +1314,20 @@ final class Inkling2CertifiedHeadCell: @unchecked Sendable {
 
 extension Inkling2Model: CBv2CertifiedTokenModel {
     /// `DARKBLOOM_INKLING2_CERTIFIED=0` keeps every step on the full product.
-    static let certifiedEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let certifiedEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CERTIFIED", default: true)
 
     /// Largest decode batch that takes the certified path (`DARKBLOOM_INKLING2_CERTIFIED_ROWS`).
     /// M5 Max (2026-11-21, idle GPU, decode kernels on): greedy steps save 1.19 / 0.91 / 0.83 /
     /// 0.69 / 0.57 / 0.45 / 0.36 / 0.29 ms at 1-8 rows and cost 0.62 ms at 16.
-    static let certifiedRowLimit: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_ROWS"]
-        return raw.flatMap(Int.init).map { max(0, min($0, 64)) } ?? 8
-    }()
+    static let certifiedRowLimit: Int =
+        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_ROWS").map { max(0, min($0, 64)) } ?? 8
 
     /// Largest step with temperature-only rows that takes the certified path
     /// (`DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS`). Same M5 Max run, fused race kernels: 0.84 / 0.67 /
     /// 0.72 / 0.65 / 0.66 / 0.63 / 0.63 / 0.62 ms saved at 1-8 rows, about break-even at 16.
-    static let certifiedRaceRowLimit: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS"]
-        return raw.flatMap(Int.init).map { max(0, min($0, 64)) } ?? 8
-    }()
+    static let certifiedRaceRowLimit: Int =
+        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS").map { max(0, min($0, 64)) } ?? 8
 
     public var cbv2SupportsCertifiedTokens: Bool { Self.certifiedEnabled }
 

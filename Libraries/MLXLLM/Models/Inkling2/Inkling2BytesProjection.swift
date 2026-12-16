@@ -263,11 +263,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 /// `DARKBLOOM_INKLING2_CODED_PROJECTIONS=1` turns them on (off by default until measured).
 public enum Inkling2BytesProjection {
     public static let maxRows = 4
-    public static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_CODED_PROJECTIONS"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    public static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CODED_PROJECTIONS", default: false)
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool { override ?? enabled }
 
