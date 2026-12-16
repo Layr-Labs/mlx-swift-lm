@@ -68,6 +68,9 @@ struct CBv2RecurrentCheckpoint {
     var qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:]
     var mediaIdentity: CBv2HybridPrefixIdentity? = nil
     var mediaTargetOnly = false
+    /// First media token of the donor when captured under the opt-in
+    /// pre-image sharing flag; checkpoints at or before it are media-free.
+    var mediaFirstTokenOffset: Int? = nil
     var quantizedRecent: [Int: CBv2QuantizedCheckpointRecent] = [:]
 
     var evaluationRoots: [MLXArray] {
@@ -76,6 +79,12 @@ struct CBv2RecurrentCheckpoint {
             + qwen4.values.flatMap { $0.arrays }
             + quantizedRecent.values.flatMap(\.evaluationRoots)
     }
+}
+
+/// Tenant scope and limit for opt-in pre-image prefix sharing.
+struct CBv2HybridSharedMediaPrefix: Sendable, Equatable {
+    let cacheSalt: String?
+    let through: Int
 }
 
 struct CBv2HybridPrefixHit {
@@ -207,6 +216,22 @@ struct CBv2RecurrentCheckpointGeometry {
         if chunkSize > 1, position % chunkSize == 0 { return true }
         let block = CBv2AttentionV1.queryBlockSize
         return stride > 0 && position % stride == 0 && (block <= 0 || position % block == 0)
+    }
+
+    /// Opt-in prompt-end sub-block capture is sound only for a model whose
+    /// prefill output is partition-independent (`chunkGrid == nil`). A grid
+    /// model's shorter final partial range is deliberately accepted by
+    /// `record` but is not a restore boundary: restoring a state computed
+    /// under that partial chunk would continue from a different partition.
+    static func shouldCapturePromptEndSubBlock(
+        geometry: CBv2RecurrentCheckpointGeometry, range: Range<Int>, cap: Int,
+        promptLength: Int, chunkGrid: Int?, enabled: Bool, boundaryCaptured: Bool
+    ) -> Bool {
+        guard enabled, !boundaryCaptured, chunkGrid == nil, geometry.isArmed,
+            !range.isEmpty, range.upperBound == promptLength,
+            !isRecurrentBoundary(range.upperBound, chunkSize: cap)
+        else { return false }
+        return true
     }
 
     private mutating func disarm(_ reason: DisarmReason) -> Bool {

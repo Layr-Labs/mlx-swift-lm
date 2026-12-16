@@ -267,7 +267,9 @@ extension CBv2CompleteCheckpointCapture {
             hintTokens: hintTokens, resumedAt: resumedAt)
         events.record(.staged, position: position)
         if !retiring.isEmpty {
-            queue.async { retiring.forEach { $0.finishEvaluationAndClose() } }
+            queue.async {
+                for item in retiring { item.finishEvaluationAndClose() }
+            }
         }
     }
 
@@ -319,12 +321,12 @@ extension EngineLoopV2 {
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "historical")
             guard capture.codec.historicalPrefillPolicy != .recompute else { continue }
-            guard let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+            guard let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                 rec.request.multimodal == nil, rec.request.positionState == nil,
                 rec.preemptionCount == 0,
                 let state = kvStates[id]
             else {
-                if let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+                if let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                     range.lowerBound < rec.request.promptTokens.count
                 {
                     capture.events.record(.requestIneligible, position: range.upperBound)
@@ -610,7 +612,7 @@ extension EngineLoopV2 {
                 if let work {
                     work.requiredCompletionFailed()
                 } else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                 }
                 return false
             }
@@ -628,7 +630,7 @@ extension EngineLoopV2 {
                     capture.codec.contiguousLayout != nil || capture.codec.isNativePagedHistorical,
                     candidates.count == 1, let candidate = candidates.first
                 else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                     return nil
                 }
                 if step.discard.contains(id) || scheduler.record(for: id)?.preemptionCount != 0 {

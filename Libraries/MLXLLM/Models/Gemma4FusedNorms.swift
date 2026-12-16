@@ -22,6 +22,8 @@ enum Gemma4FusedNorms {
     /// A test or bench's own choice (nil: the environment's).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+    /// Tests only: observes a model prepare() call before the gate check.
+    @TaskLocal static var prepareObserverForTesting: (@Sendable () -> Void)?
 
     /// GPU families where the kernels were checked against MLX's norm on
     /// real weights (M5). Others keep the unfused ops.
@@ -32,15 +34,30 @@ enum Gemma4FusedNorms {
 
     private static let logger = Logger(subsystem: "darkbloom", category: "Gemma4FusedNorms")
 
-    /// Whether the kernels cover rows of `width` in `dtype` (MLX's looped norm,
-    /// above 4096, is not copied): a verified family, a measured mean form,
-    /// and the kernels' own check against the unfused ops (`Readiness`).
+    /// Whether the kernels may run for rows of `width` in `dtype`: the gate,
+    /// width 1...4096 (MLX's looped norm above 4096 is not copied), GPU, a
+    /// verified family, a measured mean form, and the default GPU stream
+    /// (custom streams keep the unfused ops).
+    private static func eligible(width: Int, dtype: DType) -> Bool {
+        isEnabled && (1 ... 4096).contains(width)
+            && Device.defaultDevice().deviceType == .gpu
+            && MLXProcessStreams.isOnDefaultGPUStream
+            && verifiedFamilies.contains(AffineQuantizedVectors.family())
+            && RMSNormMeanForm.measured(width: width, dtype: dtype) != nil
+    }
+
+    /// Whether the kernels cover rows of `width` in `dtype`: `eligible` and
+    /// the kernels' own check against the unfused ops (`Readiness`).
     static func supports(width: Int, dtype: DType) -> Bool {
-        guard isEnabled, (1 ... 4096).contains(width),
-            Device.defaultDevice().deviceType == .gpu,
-            verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            RMSNormMeanForm.measured(width: width, dtype: dtype) != nil
-        else { return false }
+        guard eligible(width: width, dtype: dtype) else { return false }
+        return Readiness.shared.ready(width: width, dtype: dtype)
+    }
+
+    /// Load-time calibration for rows of `width` in `dtype`: runs
+    /// `Readiness`'s kernel check before the first request. Returns false
+    /// without computing unless `eligible`, otherwise its result.
+    static func warmUp(width: Int, dtype: DType) -> Bool {
+        guard eligible(width: width, dtype: dtype) else { return false }
         return Readiness.shared.ready(width: width, dtype: dtype)
     }
 
@@ -79,6 +96,12 @@ enum Gemma4FusedNorms {
                 results[key] = failure == nil
                 return failure == nil
             }
+        }
+
+        /// Whether `ready` has stored a result for `(width, dtype)`; does not
+        /// compute.
+        func hasResult(width: Int, dtype: DType) -> Bool {
+            lock.withLock { results[Key(width: width, dtype: dtype)] != nil }
         }
 
         /// Nil when all six kernels write the unfused ops' bytes on the rows
@@ -313,8 +336,10 @@ enum Gemma4FusedNorms {
         func rotation(headDim: Int, base: Float?, frequencies: MLXArray?, dtype: DType)
             -> Rotation?
         {
-            // The kernels run only on the GPU (a test may make the CPU the default).
+            // The kernels run only on the GPU (a test may make the CPU the default)
+            // and on the process default GPU stream; custom streams keep the unfused ops.
             guard Device.defaultDevice().deviceType == .gpu,
+                MLXProcessStreams.isOnDefaultGPUStream,
                 verifiedFamilies.contains(AffineQuantizedVectors.family())
             else { return nil }
             if let known = lock.withLock({ rotations[dtype] }) { return known }
@@ -460,6 +485,7 @@ enum Gemma4FusedNorms {
     static func routing(experts: Int, topK: Int, dtype: DType) -> Routing? {
         guard isRoutingEnabled, (1 ... 1024).contains(experts),
             (1 ... min(128, experts)).contains(topK),
+            MLXProcessStreams.isOnDefaultGPUStream,
             let form = SoftmaxForm.measured(axis: topK, dtype: dtype)
         else { return nil }
         return Routing(form: form, dtype: dtype)

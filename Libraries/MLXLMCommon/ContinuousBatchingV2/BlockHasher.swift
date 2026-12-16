@@ -26,6 +26,26 @@ public struct CBv2BlockHasher: Sendable, Equatable {
     public static let version = "darkbloom-block-chain-v1"
     public static let domain = Data("darkbloom.prefix-block-chain.v1".utf8)
 
+    /// Media-aware blocks carry this version/domain; blocks strictly before
+    /// the first media token keep the v1 hash byte for byte.
+    public static let mediaVersion = "darkbloom-block-chain-v2-media"
+    public static let mediaDomain = Data("darkbloom.prefix-block-chain.v2.media".utf8)
+    public static let mediaBlockKeysEnvironmentKey = "DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS"
+
+    /// Opt-in: false restores the token-only v1 policy where media requests
+    /// never look up or publish shared prefix blocks.
+    public static func mediaBlockKeysEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let raw = environment[mediaBlockKeysEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }
+
+    public static var mediaBlockKeysDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.mediaBlockKeys)
+    }
+
     /// Tokens per block. 256 matches the legacy checkpoint tier and the
     /// coarsest common divisor of the fleet's checkpoint ladders.
     public static let defaultBlockSize = 256
@@ -58,21 +78,55 @@ public struct CBv2BlockHasher: Sendable, Equatable {
         blockTokens: some Collection<Int>,
         blockIndex: Int
     ) -> Data {
+        blockHash(
+            parent: parent, blockTokens: blockTokens, blockIndex: blockIndex,
+            extraKey: nil, domain: Self.domain)
+    }
+
+    /// One block of a media-aware chain. A block ending at or before
+    /// `mediaKey.firstMediaToken` hashes exactly as v1; a block overlapping
+    /// or following the first media token folds the 36-byte extra key
+    /// (identity digest 32 bytes, then u32be first media token).
+    public func mediaBlockHash(
+        parent: Data?,
+        blockTokens: some Collection<Int>,
+        blockIndex: Int,
+        mediaKey: CBv2PrefixMediaKey
+    ) -> Data {
+        let end = (blockIndex + 1) * blockSize
+        if end <= mediaKey.firstMediaToken {
+            return blockHash(
+                parent: parent, blockTokens: blockTokens, blockIndex: blockIndex)
+        }
+        return blockHash(
+            parent: parent, blockTokens: blockTokens, blockIndex: blockIndex,
+            extraKey: mediaKey.extraKeyBytes, domain: Self.mediaDomain)
+    }
+
+    private func blockHash(
+        parent: Data?,
+        blockTokens: some Collection<Int>,
+        blockIndex: Int,
+        extraKey: Data?,
+        domain: Data
+    ) -> Data {
         precondition(blockIndex >= 0 && blockIndex <= Int(UInt32.max))
         precondition(blockTokens.count == blockSize, "blockTokens must contain one full block")
         let contractID = Data(promptContractID.utf8)
         let scope = Data(scopeID.utf8)
         precondition(contractID.count <= Int(UInt32.max))
         precondition(scope.count <= Int(UInt32.max))
+        let extraBytes = extraKey?.count ?? 0
         var input = Data()
         input.reserveCapacity(
-            Self.domain.count
+            domain.count
                 + MemoryLayout<UInt32>.size + contractID.count
                 + MemoryLayout<UInt32>.size + scope.count
                 + SHA256.Digest.byteCount
                 + MemoryLayout<UInt32>.size
+                + (extraKey == nil ? 0 : MemoryLayout<UInt32>.size + extraBytes)
                 + blockTokens.count * MemoryLayout<UInt32>.size)
-        input.append(Self.domain)
+        input.append(domain)
         appendLengthPrefixed(contractID, to: &input)
         appendLengthPrefixed(scope, to: &input)
         if let parent {
@@ -82,6 +136,9 @@ public struct CBv2BlockHasher: Sendable, Equatable {
             input.append(Data(repeating: 0, count: 32))
         }
         appendUInt32(UInt32(blockIndex), to: &input)
+        if let extraKey {
+            appendLengthPrefixed(extraKey, to: &input)
+        }
         for token in blockTokens {
             precondition(token >= 0 && UInt64(token) <= UInt64(UInt32.max))
             appendUInt32(UInt32(token), to: &input)
@@ -128,6 +185,32 @@ public struct CBv2BlockHasher: Sendable, Equatable {
         return hashes
     }
 
+    /// Media-aware chain hashes. Blocks before the first media token equal
+    /// `chainHashes` byte for byte, so a shared text prefix stays reusable
+    /// across different media; blocks overlapping or after it bind the media
+    /// identity and every later block inherits it through `parent`.
+    public func mediaChainHashes(
+        tokens: [Int], mediaKey: CBv2PrefixMediaKey, maxBlocks: Int? = nil
+    ) -> [Data] {
+        var count = fullBlockCount(tokenCount: tokens.count)
+        if let maxBlocks { count = min(count, max(0, maxBlocks)) }
+        guard count > 0 else { return [] }
+
+        var hashes: [Data] = []
+        hashes.reserveCapacity(count)
+        var parent: Data? = nil
+        for i in 0 ..< count {
+            let start = i * blockSize
+            let hash = mediaBlockHash(
+                parent: parent,
+                blockTokens: tokens[start ..< start + blockSize],
+                blockIndex: i, mediaKey: mediaKey)
+            hashes.append(hash)
+            parent = hash
+        }
+        return hashes
+    }
+
     private func appendLengthPrefixed(_ value: Data, to output: inout Data) {
         precondition(value.count <= Int(UInt32.max))
         appendUInt32(UInt32(value.count), to: &output)
@@ -137,5 +220,26 @@ public struct CBv2BlockHasher: Sendable, Equatable {
     private func appendUInt32(_ value: UInt32, to output: inout Data) {
         var bigEndian = value.bigEndian
         withUnsafeBytes(of: &bigEndian) { output.append(contentsOf: $0) }
+    }
+}
+
+/// Media identity folded into a media-aware block chain: the provider's
+/// 32-byte identity digest (evaluated embeddings, spans, attention and
+/// positions) and the first prompt token covered by a media span.
+public struct CBv2PrefixMediaKey: Sendable, Equatable, Hashable {
+    public let identityDigest: Data
+    public let firstMediaToken: Int
+
+    public init?(identityDigest: Data, firstMediaToken: Int) {
+        guard identityDigest.count == 32, firstMediaToken >= 0 else { return nil }
+        self.identityDigest = identityDigest
+        self.firstMediaToken = firstMediaToken
+    }
+
+    var extraKeyBytes: Data {
+        var data = identityDigest
+        var little = UInt32(clamping: firstMediaToken).bigEndian
+        withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+        return data
     }
 }

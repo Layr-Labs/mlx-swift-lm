@@ -71,9 +71,10 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
     @TaskLocal static var sortedOverrideForTesting: Bool?
 
     /// Whether `[rows, width]` decode or verification input may take the trace.
-    /// Up to 7 rows below 64 assignments keep the unsorted expert path. Up to 16
-    /// tokens at 64 or more assignments sort them inside the trace exactly as
-    /// the eager graph does (16 covers c = 8 verification and c = 16 decode).
+    /// Width is 1...3: up to 7 rows below 64 assignments keep the unsorted
+    /// expert path. Width 1 or 2 at 64 or more assignments sorts inside the
+    /// trace exactly as the eager graph does while `rows * width <= 16` (with
+    /// top-8, 8 to 16 decode rows or 4 to 8 two-token verification rows).
     /// A scoped batch-decode or prompt projection keeps those sorted sizes eager.
     /// Width 3 (two-draft MTP verification) takes the trace only below 64
     /// assignments, outside those scopes.

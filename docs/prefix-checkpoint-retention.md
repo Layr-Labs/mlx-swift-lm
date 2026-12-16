@@ -218,3 +218,98 @@ Source: [retention](../Libraries/MLXLMCommon/ContinuousBatchingV2/Prefix/Checkpo
 [native/historical capture](../Libraries/MLXLMCommon/ContinuousBatchingV2/Prefix/EngineLoopV2+HistoricalCheckpoint.swift),
 [range policy](../Libraries/MLXLMCommon/ContinuousBatchingV2/Prefix/DemandedShortCheckpointRange.swift)
 and [actual-range continuation](../Libraries/MLXLMCommon/ContinuousBatchingV2/Prefix/DemandedCheckpointContinuation.swift).
+
+## Prefix-cache hit selection, media identities and parity witnesses
+
+The resident RAM bank (`CBv2HybridPrefixCache.lookup`) now applies the same
+`mediaIdentity` / `mediaTargetOnly` filter as `candidate()` before pinning an
+endpoint. A compatible checkpoint at the same or a shallower radix match is
+therefore selected instead of returning a mismatched first endpoint that the
+engine would reject with `skippedPolicy`. This is a correctness fix in endpoint
+selection: it changes no KV values, token sequence, manifest or durable file
+format, and compatible single-endpoint lookups are unchanged. Rollback is exact:
+revert the `matchMedia` filter in `HybridPrefixCache.swift` and the arguments in
+`EngineV2+HybridPrefix.swift` (and delete `T4MLXHybridPrefixLookupMediaTests`).
+
+No new runtime flag is introduced. Existing prefix-cache gates keep their
+defaults: `CBv2SchedulerConfig.enablePrefixCache` remains `false`, so with
+prefix caching off (or with `request.prefixCacheEnabled == false`) none of the
+lookup, probe, adoption, publication, donation or complete-checkpoint paths run.
+Wall-clock TTL and its `sliding`/`fixed` modes remain provider-owned
+(`SSDPrefixCachePolicy` and `MemoryOnlyCheckpointPool`); the SDK owns monotonic
+LRU recency, in-use pinning and byte-budget eviction.
+
+`Tests/MLXLMTests/T4MLX*.swift` add host/engine witnesses for block-boundary
+hash alignment on incrementally growing agentic prompts, sub-block continuity
+(partial tails are never indexed until a whole block completes; exact block
+multiples reserve the final token for logits), token-value parity and scope /
+prompt-contract identity separation, repeated media-identity binding and
+digest distinctness, recency/pin eviction retention, and ZDR `memory_only`
+semantics: a request with `prefixCacheEnabled == false` or `memoryOnly == true`
+never reads, pins, publishes or consumes a staged shared prefix entry on the
+snapshot, hybrid RAM, complete-checkpoint and DiffusionGemma resident paths,
+and `memoryOnly` disables the DiffusionGemma deferred restore budget and its
+paged resident probe. The full resident paged publication loop under
+`memoryOnly` is gated in the same `allowsSharedPrefixCache` checks but is not
+separately exercised end to end by the host tests.
+
+## Opt-in media-aware block keys, pre-image sharing and sub-block prompt end
+
+The four switches below default OFF and are read once per process from the
+environment. Tests can inject enablement through `CBv2PrefixFeatureFlags`
+(`setTestingOverride` / `resetTestingOverrides`) without depending on
+process-wide environment state. When a switch is off its opt-in branches are
+not entered and the parent path for that feature is preserved; rollback is
+unsetting the variable (or reverting the isolated hunks named here). The
+default-on media-compatible endpoint selection described in the previous
+section always runs and is not one of these switches. No numeric kernel or
+manifest format changes; token parity is preserved.
+
+- `DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS=1` (BlockHasher.swift, PagedPrefixBlockIndex,
+  EngineV2.makeResidentPrefixProbe, EngineLoopV2+PagedPrefix). Enables the
+  media-aware block chain for the resident paged prefix index. Blocks strictly
+  before the first media token keep the v1 hash byte-for-byte
+  (`darkbloom-block-chain-v1`, domain `darkbloom.prefix-block-chain.v1`); a
+  block overlapping or after the first media token hashes under
+  `darkbloom-block-chain-v2-media` with domain
+  `darkbloom.prefix-block-chain.v2.media`, adding one length-prefixed 36-byte
+  extra key (`identityDigest` 32 bytes, then `u32be(firstMediaToken)`) after
+  `u32be(blockIndex)` and before the block tokens. Every later block inherits
+  the binding through `parent32`. This v2 byte layout is an SDK proposal for a
+  future cross-repo media-key contract, not an agreed or golden-vector-locked
+  format yet; coordinator/platform and provider media-key paths must adopt and
+  verify identical vectors before the flag is enabled jointly with them. Media
+  requests qualify only when they bind a `CBv2HybridPrefixIdentity` digest and
+  use causal spans without out-of-band position/deepstack inputs; unbound or
+  bidirectional media stays cold.
+- `DARKBLOOM_PREFIX_SHARED_MEDIA_PREFIX=1` (HybridPrefixCache.lookup/publish,
+  EngineV2+HybridPrefix, EngineLoopV2+HybridPrefix). The resident recurrent
+  bank indexes checkpoints at or before a bound media request's first media
+  token under its original tenant salt as well as its media-bound scope, and
+  lets another media identity (same tenant, same target-only class) restore a
+  checkpoint strictly before either request's first media token. Text requests
+  never see these endpoints; eviction/close removes both indexes.
+- `DARKBLOOM_PREFIX_RECURRENT_PROMPT_END=1` (EngineLoopV2+HybridPrefix,
+  HybridPrefixCache.capture). The resident bank also captures a recurrent
+  checkpoint at an unaligned prompt end, so the next growing agentic turn
+  reuses the full previous prompt instead of the last 256-token boundary.
+  Models with `alignsRecurrentCheckpointsToPrefillChunks` / a recurrent
+  `chunkGrid` are refused: their prefill output depends on the partition and
+  the short final partial range is not a restore boundary. Durable complete
+  checkpoints still require aligned boundaries.
+- `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` and `CBv2Request.memoryOnly`.
+  `memoryOnly` (default false, additive initializer parameter) forbids every
+  shared prefix cache read/write even when `prefixCacheEnabled` is true.
+  `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` additionally refuses shared caching
+  for nil/empty tenant salts, including in the engine snapshot path and the
+  DiffusionGemma resident cache/restore budget. Default off keeps legacy
+  nil-salt local callers byte-identical. Provider bridges must map
+  `memory_only` to `memoryOnly` (or `prefixCacheEnabled=false`) and a non-empty
+  tenant `cacheSalt`.
+
+The exact-256-token last-token boundary (provider/coordinator planner drops
+`(tokens-1)/256` blocks and an exact 256-token prompt plans zero boundaries)
+is unchanged in the SDK: `CBv2BlockHasher.maxLookupBlocks` still keeps one
+live token. Changing the planned/advertised boundary set requires coordinated
+sidecar/provider rollout (Track 4 platform/provider) and is recorded in the
+T4-MLX recon report rather than flipped here.

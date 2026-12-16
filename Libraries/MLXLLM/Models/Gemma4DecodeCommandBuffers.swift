@@ -36,15 +36,27 @@ enum Gemma4DecodeCommandBuffers {
         return value > 0 ? value : nil
     }
 
+    /// Limits for a raw `DARKBLOOM_GEMMA4_CB_OPS` value: nil when
+    /// `operations(raw)` is nil, else that many operations per command buffer
+    /// and the 1 TiB input bound (never triggers). Pure, so tests can check it
+    /// without the environment read.
+    static func limit(operations raw: String?) -> GPU.CommandBufferLimits? {
+        guard let value = operations(raw) else { return nil }
+        return GPU.CommandBufferLimits(operations: value, megabytes: 1 << 20)
+    }
+
+    private static let defaultLimit = GPU.CommandBufferLimits(
+        operations: defaultOperations, megabytes: 1 << 20)
+
     /// `operations` per command buffer; the input bound (1 TiB) never
     /// triggers. With `configuredOperations` nil the steps keep MLX's
     /// defaults (`configuredLimits` is nil) and this keeps the default count.
-    static let limits = GPU.CommandBufferLimits(
-        operations: configuredOperations ?? defaultOperations, megabytes: 1 << 20)
+    static let limits =
+        limit(operations: String(configuredOperations ?? defaultOperations)) ?? defaultLimit
 
     /// The limits steps take: nil when `DARKBLOOM_GEMMA4_CB_OPS` is 0 or less.
     static let configuredLimits: GPU.CommandBufferLimits? =
-        configuredOperations == nil ? nil : limits
+        configuredOperations.flatMap { limit(operations: String($0)) }
 
     /// MTP rounds take `configuredLimits` unless
     /// `DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS` is set to something other than

@@ -42,14 +42,20 @@ public enum CBv2ParallelArgMax {
         let rows = logits.dim(0)
         let vocab = logits.dim(1)
         let parts = (vocab + chunk - 1) / chunk
+        let vocabDims =
+            CBv2StepHotpath.enabled
+            ? CBv2StepHotpath.scalarDims.array(Int32(vocab)) : MLXArray([Int32(vocab)])
+        let partsDims =
+            CBv2StepHotpath.enabled
+            ? CBv2StepHotpath.scalarDims.array(Int32(parts)) : MLXArray([Int32(parts)])
         let partial = partialKernel(
-            [logits, MLXArray([Int32(vocab)])],
+            [logits, vocabDims],
             template: [("T", logits.dtype), ("TPB", threads), ("CHUNK", chunk)],
             grid: (threads, parts, rows), threadGroup: (threads, 1, 1),
             outputShapes: [[rows, parts], [rows, parts], [rows, parts]],
             outputDTypes: [.uint32, .float32, .int32])
         let final = finalKernel(
-            [partial[0], partial[1], partial[2], MLXArray([Int32(parts)])],
+            [partial[0], partial[1], partial[2], partsDims],
             grid: (32, 1, rows), threadGroup: (32, 1, 1),
             outputShapes: [[rows], [rows]], outputDTypes: [.int32, .int32])
         return (final[0], final[1])

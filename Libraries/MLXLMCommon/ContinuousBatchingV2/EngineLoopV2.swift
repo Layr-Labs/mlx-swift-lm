@@ -785,6 +785,7 @@ struct CBv2DonationIntent {
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true
     var allowsHybridPublication = false
+    var sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil
     var retiredReservation: CBv2CheckpointReservation? = nil
 }
 
@@ -1736,7 +1737,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         try contract.validateCompletePrefix(store: store, codec: capture.codec)
         if let request {
             guard request.multimodal == nil, request.positionState == nil,
-                request.maxTokens > 0, request.promptTokens.count > 1, request.prefixCacheEnabled,
+                request.maxTokens > 0, request.promptTokens.count > 1,
+                request.allowsSharedPrefixCache,
                 request.prefixCacheReceiptID != nil
             else {
                 throw CBv2NativeShutdownError.unsupportedConsumer
@@ -2499,7 +2501,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                     residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                         hasher: residentPrefixProbe.hasher,
                         chainHashes: residentPrefixProbe.chainHashes,
-                        publishedBlockCount: 0)
+                        publishedBlockCount: 0,
+                        mediaKey: residentPrefixProbe.mediaKey)
                 }
                 let residentMatch = residentPrefixProbe.flatMap {
                     residentPrefixBackend?.longestResidentPrefix(for: $0)
@@ -2830,7 +2833,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                             residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                                 hasher: residentPrefixProbe.hasher,
                                 chainHashes: residentPrefixProbe.chainHashes,
-                                publishedBlockCount: 0)
+                                publishedBlockCount: 0,
+                                mediaKey: residentPrefixProbe.mediaKey)
                         }
                         let adopted: Bool
                         if useResident, let residentMatch {
@@ -5784,7 +5788,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 let text = isStopToken ? "" : (detokenizer?.push([token]) ?? "")
                 if let tracking = nativeShutdownState {
-                    guard tracking.beginCommit() else { return }  // fault retains the actual host owner/loan
+                    // Fault retains the actual host owner/loan.
+                    guard tracking.beginCommit() else { return }
                     nativeCommitHeld = true
                     if let hostLoan { tracking.endLoan(hostLoan) }
                 }
@@ -6296,7 +6301,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         for rec: CBv2ScheduledRequest, reason: CBv2FinishReason, state: [CBv2SequenceKV?]
     ) -> CBv2DonationIntent? {
         guard prefixCache != nil else { return nil }
-        guard rec.request.prefixCacheEnabled else { return nil }
+        guard rec.request.allowsSharedPrefixCache else { return nil }
         guard cbv2LayerKindsAllowPrefixReuse(layerKinds) else { return nil }
         // Vision requests NEVER donate (v1 policy, enforced in BOTH
         // directions — lookup is skipped in `EngineV2.makePrefixLookup`): the
@@ -6400,15 +6405,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
-                        }
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                        },
+                        sharedMediaPrefix: intent.sharedMediaPrefix,
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
+                        })
                 }
                 return true
             }
@@ -7511,6 +7517,28 @@ extension EngineLoopV2 {
     static let idleWakeLongBackoffAfterNanos: UInt64 = 1_000_000_000
     static let idleWakeLongBackoffSeconds: TimeInterval = 0.2
 
+    /// The delay before the next idle recheck for `idleForNanos` of true idle:
+    /// the configured interval before 100 ms, 25 ms from 100 ms, and 200 ms
+    /// from 1 s when `longBackoff` is on, never past a due residency heartbeat.
+    /// With work waiting (nothing fits) or while draining it keeps
+    /// `idleRecheckInterval`.
+    static func idleRecheckDelay(
+        idleForNanos: UInt64, hasWork: Bool, draining: Bool, longBackoff: Bool,
+        heartbeatDueNanos: UInt64?, nowNanos: UInt64, idleRecheckInterval: TimeInterval
+    ) -> TimeInterval {
+        let backOff =
+            !draining && !hasWork && idleForNanos >= Self.idleWakeBackoffAfterNanos
+        var stage =
+            longBackoff && idleForNanos >= Self.idleWakeLongBackoffAfterNanos
+            ? Self.idleWakeLongBackoffSeconds : Self.idleWakeBackoffSeconds
+        // Wake for the residency heartbeat when it is due (it fires from the
+        // idle branch); a due time already past (it cannot fire) bounds nothing.
+        if backOff, let due = heartbeatDueNanos, due > nowNanos {
+            stage = min(stage, TimeInterval(due - nowNanos) / 1e9)
+        }
+        return backOff ? max(idleRecheckInterval, stage) : idleRecheckInterval
+    }
+
     /// `scheduleIdleRecheck` under `idleWake`: the same recheck, marked live by a
     /// generation so an enqueue kick can supersede it, and backed off while the
     /// loop has been truly idle for 100 ms. With work waiting (nothing fits) or
@@ -7522,22 +7550,13 @@ extension EngineLoopV2 {
             idleWakeSinceNanos = now
         }
         let idleFor = now &- idleWakeSinceNanos
-        let backOff =
-            !draining && !scheduler.hasWork
-            && idleFor >= Self.idleWakeBackoffAfterNanos
-        var stage =
-            idleWakeLongBackoff && idleFor >= Self.idleWakeLongBackoffAfterNanos
-            ? Self.idleWakeLongBackoffSeconds : Self.idleWakeBackoffSeconds
-        // Wake for the residency heartbeat when it is due (it fires from the
-        // idle branch); a due time already past (it cannot fire) bounds nothing.
-        if backOff, idleHeartbeatNanos > 0 {
-            let due = idleHeartbeatLastNanos &+ idleHeartbeatNanos
-            if due > now { stage = min(stage, TimeInterval(due - now) / 1e9) }
-        }
-        let delay =
-            backOff
-            ? max(config.idleRecheckInterval, stage)
-            : config.idleRecheckInterval
+        let heartbeatDue =
+            idleHeartbeatNanos > 0
+            ? idleHeartbeatLastNanos &+ idleHeartbeatNanos : nil
+        let delay = Self.idleRecheckDelay(
+            idleForNanos: idleFor, hasWork: scheduler.hasWork, draining: draining,
+            longBackoff: idleWakeLongBackoff, heartbeatDueNanos: heartbeatDue,
+            nowNanos: now, idleRecheckInterval: config.idleRecheckInterval)
         idleRecheckGeneration &+= 1
         let generation = idleRecheckGeneration
         idleRecheckPending = true

@@ -53,6 +53,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
+    private let rowWidthOverride: Bool?
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
@@ -60,6 +61,18 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
+        self.rowWidthOverride = nil
+    }
+
+    /// Tests inject the row-width choice instead of a process-wide override.
+    init(
+        drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
+        commitsAcceptedPrefixPerRow: Bool?
+    ) throws {
+        try drafter.bind(target: target)
+        self.drafter = drafter
+        self.target = target
+        self.rowWidthOverride = commitsAcceptedPrefixPerRow
     }
 
     // MARK: - CBv2MTPDrafter
@@ -75,6 +88,12 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     public var supportsTargetPrefixAcceptance: Bool { true }
 
     public var supportsEarlyDraftSubmission: Bool { true }
+
+    /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: a multi-row round commits each
+    /// row's own accepted prefix instead of the common minimum width.
+    public var commitsAcceptedPrefixPerRow: Bool {
+        rowWidthOverride ?? Gemma4MTPRowWidths.enabled
+    }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")

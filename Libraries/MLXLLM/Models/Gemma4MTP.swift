@@ -585,6 +585,42 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
         return putAlong(out, scatterIdx, values: selectedLogits, axis: -1)
     }
 
+    /// Sparse logits gathering through the tied embedding module rather than
+    /// its `.weight`. A quantized drafter's `embed_tokens` is a
+    /// `QuantizedEmbedding` whose `.weight` is packed `[vocab, hidden*bits/32]`;
+    /// the module's forward gathers and dequantizes rows for both embedding
+    /// kinds. Mirrors `MLXVLM.Gemma4AssistantMaskedEmbedder`.
+    public func callAsFunction(
+        hiddenStates: MLXArray, tiedEmbedding: Embedding
+    ) -> MLXArray {
+        let B = hiddenStates.dim(0)
+        let L = hiddenStates.dim(1)
+        let n = topK * vocabSizePerCentroid
+
+        let centroidLogits = centroids(hiddenStates)  // [B, L, numCentroids]
+        let topKIndices = argPartition(-centroidLogits, kth: topK - 1, axis: -1)[
+            .ellipsis, ..<topK
+        ]  // [B, L, topK]
+
+        let ordering = tokenOrdering.reshaped([numCentroids, vocabSizePerCentroid])
+        let selectedCanonical = ordering[topKIndices]  // [B, L, topK, vsc]
+
+        let selectedEmb = tiedEmbedding(selectedCanonical.reshaped([-1]))
+            .reshaped([B, L, n, hiddenSize])  // [B, L, N, H]
+        let selectedLogits = matmul(
+            hiddenStates.expandedDimensions(axis: -2),
+            selectedEmb.swappedAxes(-1, -2)
+        ).squeezed(axis: -2)  // [B, L, N]
+
+        let sentinelValue = selectedLogits.min() - 1.0
+        let out = MLX.full(
+            [B, L, vocabSize],
+            values: sentinelValue,
+            dtype: hiddenStates.dtype)
+        let scatterIdx = selectedCanonical.reshaped([B, L, n])
+        return putAlong(out, scatterIdx, values: selectedLogits, axis: -1)
+    }
+
     // MARK: - Test support
 
     /// Set centroids weight + tokenOrdering for unit tests.
@@ -1159,7 +1195,7 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         if let maskedEmbedder {
             return maskedEmbedder(
                 hiddenStates: hidden,
-                lmHeadWeight: model.embedTokens.weight
+                tiedEmbedding: model.embedTokens
             )
         }
         if let lmHead {
