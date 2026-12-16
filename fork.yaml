@@ -664,6 +664,10 @@ def:
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4CheckpointRowMapProductionTests.swift"
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4RowMapCheckpointStateTests.swift"
             - "docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/**"
+            - "changelog.d/gemma4-multirow-qmv.md"
+            - "scripts/gemma4_multirow_qmv_lab.py"
+            - "Tests/MLXLMTests/Kernel/Models/Gemma4MultiRowQMVTests.swift"
+            - "docs/benchmarks/gemma4-multirow-qmv-2026-12-16/**"
         - title: "AfMoE sliding-window mask"
           description: |
             Without a cache, the sliding-window layers of AfMoE get a causal mask with the window.

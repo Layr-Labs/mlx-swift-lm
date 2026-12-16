@@ -85,6 +85,7 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_CB_OPS` | 400 dispatches per command buffer | `0` or less: MLX's defaults | integer | Qwen4 |
 | `DARKBLOOM_QWEN4_MTP_ROUND_LOG` | off | `1`: one stderr line per round with its token ids. **DEBUG-only**: a release build refuses it with one stderr line | `exact 1` | diagnostic |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE` (`_WARMUP` 8, `_INTERVAL` 16) | off | `1`: draft-step timing; `stages`: also synchronized per-stage samples | `1` / `stages` | diagnostic |
+| `DARKBLOOM_GEMMA4_MULTIROW_QMV` | off | `1`: Gemma 4 explicit decode/prefill projections with at least 65,536 outputs (the tied LM head), M ≥ 2 rows, affine 4/8-bit group-64/group-32 weights and 256-aligned widths (4-bit not 512-aligned) read each weight block once per threadgroup tile for two (4-bit) or four (8-bit) rows; each row keeps the parent `qmv` bits. Smaller outputs, other shapes/dtypes, custom streams, CPU and unverified kernels keep the parent route. First use per `(bits, group, dtype)` compares probe bytes with the parent `quantizedMM`; fallback logs once. M5 parity/ABBA unrun; provider forwarding is a separate d-inference follow-up | `exact 1` | Gemma 4 LM head / explicit decode and prefill projection frames |
 
 ## Decode and verify kernels
 

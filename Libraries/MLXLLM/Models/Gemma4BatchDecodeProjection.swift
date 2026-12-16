@@ -37,7 +37,16 @@ enum Gemma4BatchDecodeProjection {
         // contract. Preserve their actual forward method instead of reading
         // base-class arrays and bypassing the override.
         guard type(of: linear) == QuantizedLinear.self,
-            let packed = linear as? QuantizedLinear,
+            let packed = linear as? QuantizedLinear
+        else { return perRow(input, linear.callAsFunction) }
+        if Gemma4MultiRowQMV.isEnabled, packed.mode == .affine, packed.globalScale == nil,
+            let result = Gemma4MultiRowQMV.project(
+                input, weight: packed.weight, scales: packed.scales,
+                biases: packed.biases, groupSize: packed.groupSize, bits: packed.bits)
+        {
+            return packed.bias.map { result + $0 } ?? result
+        }
+        guard
             supports(
                 packed.mode, bits: packed.bits,
                 groupSize: packed.groupSize, input: input, scales: packed.scales)
@@ -52,7 +61,16 @@ enum Gemma4BatchDecodeProjection {
     static func embedding(_ embedding: Embedding, _ input: MLXArray) -> MLXArray {
         guard applies(input) else { return embedding.asLinear(input) }
         guard type(of: embedding) == QuantizedEmbedding.self,
-            let packed = embedding as? QuantizedEmbedding,
+            let packed = embedding as? QuantizedEmbedding
+        else { return perRow(input, embedding.asLinear) }
+        if Gemma4MultiRowQMV.isEnabled, packed.mode == .affine, packed.globalScale == nil,
+            let result = Gemma4MultiRowQMV.project(
+                input, weight: packed.weight, scales: packed.scales,
+                biases: packed.biases, groupSize: packed.groupSize, bits: packed.bits)
+        {
+            return result
+        }
+        guard
             supports(
                 packed.mode, bits: packed.bits, groupSize: packed.groupSize,
                 input: input, scales: packed.scales)
@@ -84,10 +102,17 @@ enum Gemma4BatchDecodeProjection {
         _ input: MLXArray, weight: MLXArray, scales: MLXArray,
         biases: MLXArray?, groupSize: Int, bits: Int
     ) -> MLXArray {
+        if Gemma4MultiRowQMV.isEnabled,
+            let result = Gemma4MultiRowQMV.project(
+                input, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
+        {
+            return result
+        }
         // A leading broadcast dimension keeps native matmul M=1, B=rows.
         // 2D weights would flatten B into M and select qmv_wide/QMM. These are
         // views, not duplicated weights. Native affine promotion is unchanged.
-        quantizedMM(
+        return quantizedMM(
             input, weight.expandedDimensions(axis: 0),
             scales: scales.expandedDimensions(axis: 0),
             biases: biases.map { $0.expandedDimensions(axis: 0) },
