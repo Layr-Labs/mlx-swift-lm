@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+import MLX
 import MLXLMCommon
 @testable import MLXLLM
 import Testing
@@ -15,14 +16,15 @@ struct Gemma4AssistantConfigurationTests {
         vocab: String = "64",
         layers: String = "2",
         fullPartialRotaryFactor: String = "1.0",
-        quantization: String = ""
+        quantization: String = "",
+        ordered: Bool = false
     ) -> Data {
         Data(
             """
             {
                 "model_type": "\(modelType)",
                 "backbone_hidden_size": \(backbone),
-                "use_ordered_embeddings": false,
+                "use_ordered_embeddings": \(ordered),
                 "num_centroids": 8,
                 "centroid_intermediate_top_k": 2,
                 "text_config": {
@@ -102,6 +104,28 @@ struct Gemma4AssistantConfigurationTests {
         #expect(config.textConfig.numKvSharedLayers == 4)
         #expect(config.textConfig.attentionKeqV == true)
         #expect(config.textConfig.numGlobalKeyValueHeads == 2)
+    }
+
+    @Test func loadsFromBytesAndRefusesOrderingOutsideVocabulary() throws {
+        let configuration = tinyConfig(ordered: true)
+        let document = try Gemma4AssistantConfigurationDocument.decode(configuration)
+        var arrays = Dictionary(
+            uniqueKeysWithValues: try Gemma4AssistantDraftModel(config: document.config)
+                .parameters().flattened())
+        func load(_ ordering: [Int32]) throws -> Gemma4AssistantDraftModel {
+            arrays["masked_embedding.token_ordering"] = MLXArray(ordering)
+            return try Gemma4AssistantDraftModel.load(
+                configuration: configuration, safetensors: [try saveToData(arrays: arrays)])
+        }
+        let reversed = try load((0 ..< 64).reversed().map(Int32.init))
+        #expect(reversed.maskedEmbedder?.tokenOrdering.asArray(Int32.self).first == 63)
+        var outside = Array(Int32(0) ..< 64)
+        outside[5] = 64
+        #expect(
+            throws: Gemma4MTPError.invalidConfiguration(
+                field: "masked_embedding.token_ordering",
+                reason: "is not a permutation of the 64 token ids")
+        ) { try load(outside) }
     }
 
     @Test func validatesOfficialLikeFixturesAndCaptureGeometry() throws {
