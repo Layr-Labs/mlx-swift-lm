@@ -345,6 +345,41 @@ final class CBv2MTPRoundDriver {
     /// Tests may set it before the driver measures its first step.
     var coldRefreshEnabled = CBv2MTPRoundDriver.envColdRefresh
 
+    /// `DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER=1/true/yes/on` turns the
+    /// verify-width depth planner on. Off by default; any other value keeps
+    /// the parent marginal policy path byte for byte. Read once.
+    static let envVerifyWidthPlanner: Bool = verifyWidthPlannerEnabled(
+        environment: ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER"])
+    static func verifyWidthPlannerEnabled(environment: String?) -> Bool {
+        guard let environment else { return false }
+        return ["1", "true", "yes", "on"].contains(environment.lowercased())
+    }
+    var verifyWidthPlannerEnabled = CBv2MTPRoundDriver.envVerifyWidthPlanner
+    private var verifyWidthController: CBv2MTPVerifyWidthController?
+
+    /// Test hook: resets the planner ledger when the switch changes.
+    var verifyWidthPlannerForTesting: Bool {
+        get { verifyWidthPlannerEnabled }
+        set {
+            verifyWidthPlannerEnabled = newValue
+            verifyWidthController = nil
+        }
+    }
+    var verifyWidthControllerForTesting: CBv2MTPVerifyWidthController? {
+        verifyWidthController
+    }
+    func verifyWidthSamplesForTesting(verifyWidth: Int) -> Int {
+        verifyWidthController?.sampleCount(verifyWidth: verifyWidth) ?? 0
+    }
+
+    private func activeVerifyWidthController() -> CBv2MTPVerifyWidthController? {
+        guard verifyWidthPlannerEnabled else { return nil }
+        if let existing = verifyWidthController { return existing }
+        let controller = CBv2MTPVerifyWidthController()
+        verifyWidthController = controller
+        return controller
+    }
+
     /// `DARKBLOOM_CBV2_MTP_COST_TRACE=1/true/yes/on` writes one stderr line per
     /// isolated raw cost sample (diagnostics). Read once.
     static let envCostTrace: Bool = {
@@ -1176,6 +1211,50 @@ final class CBv2MTPRoundDriver {
             cap: min(cappedOffer, min(shortest - 1, verificationLimit)))
     }
 
+    /// Drafters whose rows commit their own accepted prefix keep the batch
+    /// depth policy when `DARKBLOOM_CBV2_MTP_BATCH_DEPTH` is on; every other
+    /// plan commits one common width.
+    var verifyWidthPlanCommitsPerRow: Bool {
+        drafter.commitsAcceptedPrefixPerRow && batchDepthEnabled
+    }
+
+    /// Plan-level verify-width depth selection for the enabled planner. Only
+    /// called from planning when `verifyWidthPlannerEnabled` is true; the
+    /// switch-off path in `marginalDepth`/`batchMarginalDepth` is untouched.
+    func verifyWidthMarginalDepth(
+        rows: [(id: CBv2RequestID, remainingTokens: Int)],
+        fixedTokenRows: Int,
+        offeredDepth: Int,
+        verificationLimit: Int,
+        commitsPerRow: Bool? = nil
+    ) -> Int {
+        guard verifyWidthPlannerEnabled, usesRequestStatefulDrafter,
+            config.fixedDraftTokens == nil,
+            let controller = activeVerifyWidthController()
+        else { return 0 }
+        let cappedOffer = min(offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
+        if rows.count == 1, let row = rows.first,
+            let copied = copiedDraftDepth(
+                for: row.id,
+                limit: min(cappedOffer, min(row.remainingTokens - 1, verificationLimit)))
+        {
+            return copied
+        }
+        let acceptanceRows = rows.map { row in
+            CBv2MTPMarginalDepthPolicy.BatchRow(
+                remainingTokens: row.remainingTokens,
+                acceptanceProbabilities: (requestAcceptance[row.id]
+                    ?? CBv2MTPRequestAcceptanceState()).probabilities,
+                previousTargetTopTwoMargin: carries[row.id]?.previousTopTwoMargin)
+        }
+        return controller.selectDepth(
+            offeredDepth: cappedOffer,
+            verificationLimit: verificationLimit,
+            rows: acceptanceRows,
+            fixedTokenRows: fixedTokenRows,
+            commitsPerRow: commitsPerRow ?? verifyWidthPlanCommitsPerRow)
+    }
+
     /// One target-only decode step finalized for a row that can draft: its
     /// acceptance estimate relaxes toward the prior
     /// (`CBv2MTPRequestAcceptanceState.relaxTowardPrior`), so a row whose early
@@ -1341,6 +1420,7 @@ final class CBv2MTPRoundDriver {
     /// and cumulative metrics are untouched. Idle engine only (engine queue).
     func resetCostLearning() {
         rawCostEstimators.removeAll(keepingCapacity: false)
+        verifyWidthController?.reset()
         depthController.resetLearning()
     }
 
@@ -1350,6 +1430,7 @@ final class CBv2MTPRoundDriver {
         invalidateWorkload()
         carries.removeAll(keepingCapacity: false)
         rawCostEstimators.removeAll(keepingCapacity: false)
+        verifyWidthController?.reset()
         for id in Array(assistantStates.keys) { releaseAssistantState(id) }
         roundMarks.removeAll(keepingCapacity: false)
         seedMarks.removeAll(keepingCapacity: false)
@@ -1556,6 +1637,12 @@ final class CBv2MTPRoundDriver {
         estimator.observeChainedBaseline(nanos: Double(elapsed))
         rawCostEstimators[bucket] = estimator
         plansSinceChainedSample[bucket] = 0
+        if verifyWidthPlannerEnabled, let planner = activeVerifyWidthController() {
+            let width =
+                measurement.flatMap { $0.plannedVerifyWidth > 0 ? $0.plannedVerifyWidth : nil }
+                ?? sampledRows.count
+            planner.observeChainedPlain(verifyWidth: width, wallTimeNanos: elapsed)
+        }
     }
 
     /// `DARKBLOOM_CBV2_MTP_CHAINED_PROBE=0/false/no/off` turns the cohort
@@ -1699,6 +1786,14 @@ final class CBv2MTPRoundDriver {
                 rawWallTimeNanos: Double(wallTimeNanos),
                 chained: false)
             rawCostEstimators[decision.decodeRowBucket] = estimator
+            if verifyWidthPlannerEnabled, let planner = activeVerifyWidthController(),
+                measurement.plannedVerifyWidth > 0
+            {
+                planner.observeStepCost(
+                    verifyWidth: measurement.plannedVerifyWidth,
+                    depth: measurement.actualDepth,
+                    wallTimeNanos: wallTimeNanos)
+            }
             if outlier, steadyRawCostRecorded { recordControllerFallback("cold_refresh") }
             if Self.envCostTrace {
                 Self.traceCost(

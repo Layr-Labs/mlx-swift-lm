@@ -399,7 +399,15 @@ extension EngineLoopV2 {
             let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
             let offered = depth
             let marginalDepth: Int
-            if eligibleRows.count > 1, mtp.usesBatchDepth {
+            if mtp.verifyWidthPlannerEnabled {
+                marginalDepth = mtp.verifyWidthMarginalDepth(
+                    rows: eligibleRows.map {
+                        (id: $0.id, remainingTokens: $0.request.maxTokens - $0.generatedTokenCount)
+                    },
+                    fixedTokenRows: rows.count - eligibleRows.count,
+                    offeredDepth: offered,
+                    verificationLimit: verificationLimit)
+            } else if eligibleRows.count > 1, mtp.usesBatchDepth {
                 marginalDepth = mtp.batchMarginalDepth(
                     rows: eligibleRows.map {
                         (id: $0.id, remainingTokens: $0.request.maxTokens - $0.generatedTokenCount)

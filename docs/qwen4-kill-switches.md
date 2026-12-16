@@ -200,6 +200,7 @@ value does.
 | `DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE` | on | off: a cohort's plain step is priced by the isolated probe, not its chained commit cadence | `off` |
 | `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS` | 5 on A3B (`qwen4_moe`) and Flash-Next | `n` > 0: cohorts of `n` or more rows decode plain (`4` restores the earlier c4-off cap; `2` keeps MTP solo-only); `0`: cohorts draft at every size | integer |
 | `DARKBLOOM_CBV2_MTP_COLD_REFRESH` | on | off: the cold-outlier cost refresh is off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); tokens unaffected | `off` (every CBv2 drafter) |
+| `DARKBLOOM_CBV2_MTP_VERIFY_WIDTH_PLANNER` | off | an `on` word (`1`/`true`/`yes`/`on`): the stateful marginal depth policy selects each plan from exact physical verify-width costs (`draftRows * (depth + 1) + fixedRows`) instead of the per-row cost curve; unset or any other value keeps the parent path byte for byte. Policy only: tokens are the target's at any depth | only on |
 
 ### Earlier kernels (Flash-Next stack, also the A3B path)
 

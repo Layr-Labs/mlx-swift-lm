@@ -35,13 +35,17 @@ struct CBv2MTPStepMeasurement {
     let seedOnly: Bool
     /// Captured at launch so finalizing an older chained step cannot train a reused ID.
     var workloadGeneration: UInt64? = nil
+    /// Physical target decode columns of the plan (`draftRows * (depth + 1) +
+    /// fixedRows`), only filled when the verify-width planner is enabled.
+    var plannedVerifyWidth: Int = 0
 
     func excludingAssistantPrefill(_ includesPrefill: Bool) -> Self {
         .init(
             decision: decision, actualDepth: actualDepth,
             costEligible: costEligible && !includesPrefill,
             chained: chained, seedOnly: seedOnly,
-            workloadGeneration: workloadGeneration)
+            workloadGeneration: workloadGeneration,
+            plannedVerifyWidth: plannedVerifyWidth)
     }
 }
 
