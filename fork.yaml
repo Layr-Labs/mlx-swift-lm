@@ -906,6 +906,8 @@ def:
             - "changelog.d/qwen4-concurrent-mtp.md"
             - "changelog.d/qwen4-a3b-reserved-token-mask.md"
             - "changelog.d/qwen4-qsa-sparse-split-vstage.md"
+            - "changelog.d/qwen4-long-context-scaling.md"
+            - "changelog.d/qwen4-ms-cache-hits.md"
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
             - "changelog.d/qwen4-video-caps.md"
