@@ -5,8 +5,9 @@ import os
 
 /// Default native layer scheduling, adapted from the oMLX
 /// Qwen4 decoder loop's early layer submission. No model arithmetic changes.
-/// The initial proof scope is singleton text decode/verify on native paged KV;
-/// unknown caches, media/position payloads and wider prefill retain old scheduling.
+/// The proof scope is singleton text decode/verify on native paged KV; unknown
+/// caches, media payloads, positions that require a host readback and wider
+/// prefill retain old scheduling.
 enum Qwen4ExpLayerSubmission {
     static let flag = "DARKBLOOM_QWEN4_LAYER_ASYNC"
 
@@ -37,12 +38,14 @@ enum Qwen4ExpLayerSubmission {
     /// enqueue points move.
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
+        positionsAreCanonicalText: Bool = false,
         caches: [any CBv2AttendingLayerCache], maximumRows: Int = 1,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Plan? {
         let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
         guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
-            (1 ... 6).contains(sequenceWidth), !hasEmbeddings, !hasPositions, !caches.isEmpty
+            (1 ... 6).contains(sequenceWidth), !hasEmbeddings,
+            !hasPositions || (batchSize == 1 && positionsAreCanonicalText), !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
         guard native.count == caches.count,

@@ -124,6 +124,13 @@ public enum Qwen4ExpTextPositions {
         return nil
     }
 
+    /// Positions `canonicalText` accepts without a host readback: absent or
+    /// already the canonical `[1, length]` text row.
+    public static func isReadbackFreeText(_ positionIds: MLXArray?, length: Int) -> Bool {
+        guard let positionIds else { return true }
+        return positionIds.ndim == 2 && positionIds.shape == [1, length]
+    }
+
     public static func isBatchOneText(_ positionIds: MLXArray?, length: Int) -> Bool {
         positionIds == nil || canonicalText(positionIds, length: length) != nil
     }
