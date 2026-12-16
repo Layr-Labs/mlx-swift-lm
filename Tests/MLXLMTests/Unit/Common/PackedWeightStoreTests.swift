@@ -101,6 +101,27 @@ extension UnitTests {
             }
         }
 
+        @Test func readerAndMappingKeepValidatedDescriptorAfterPathRemoval() throws {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let url = directory.appendingPathComponent("model.wpack")
+            let header = try writeSample(to: url)
+            let file = try PackedWeightFile(url: url)
+            try FileManager.default.removeItem(at: url)
+            for entry in header.tensors {
+                let expected = bytes(entry.shape.reduce(1, *) * entry.dtype.byteWidth)
+                #expect(try file.readData(for: entry) == expected, "\(entry.name)")
+            }
+            let mapping = try file.map(applyResidencyAdvice: false)
+            let bank = try #require(
+                header.tensors.first {
+                    $0.name == "model.layers.0.mlp.switch_mlp.gate_up_proj.weight"
+                })
+            let pointer = mapping.pointer(for: bank, in: file)
+            let mapped = Data(bytes: pointer, count: bank.byteCount)
+            #expect(mapped == bytes(65_536))
+        }
+
         // MARK: Validation and fallback
 
         @Test func readerRejectsCorruptHeadersAndTruncatedFiles() throws {
@@ -235,6 +256,30 @@ extension UnitTests {
                     header: header, modelType: "qwen4_moe_text", configDigest: "other",
                     sourceFiles: header.sourceFiles)
             }
+            let noConfig = PackedHeader(
+                modelType: "qwen4_moe_text", configDigest: nil, sourceFiles: header.sourceFiles,
+                tensors: header.tensors)
+            #expect(throws: PackedWeightFormatError.identityMismatch("config.json digest missing"))
+            {
+                try PackedWeightValidator.validateIdentity(
+                    header: noConfig, modelType: "qwen4_moe_text", configDigest: "cfg",
+                    sourceFiles: header.sourceFiles)
+            }
+            #expect(throws: PackedWeightFormatError.identityMismatch("config.json digest missing"))
+            {
+                try PackedWeightValidator.validateIdentity(
+                    header: header, modelType: "qwen4_moe_text", configDigest: nil,
+                    sourceFiles: header.sourceFiles)
+            }
+            let noShards = PackedHeader(
+                modelType: "qwen4_moe_text", configDigest: "cfg", sourceFiles: [],
+                tensors: header.tensors)
+            #expect(throws: PackedWeightFormatError.identityMismatch("pack lists no source shards"))
+            {
+                try PackedWeightValidator.validateIdentity(
+                    header: noShards, modelType: "qwen4_moe_text", configDigest: "cfg",
+                    sourceFiles: header.sourceFiles)
+            }
             #expect(
                 throws: PackedWeightFormatError.identityMismatch(
                     "safetensors inventory or headers changed")
@@ -245,6 +290,61 @@ extension UnitTests {
                         PackedSourceFile(
                             name: "model.safetensors", byteCount: 10, headerDigest: "h2")
                     ])
+            }
+        }
+
+        @Test func inventoryRequiresEveryModelParameterAndAllowsQuantCompanions() {
+            let required: Set<String> = [
+                "model.norm.weight",
+                "model.layers.0.mlp.switch_mlp.gate_up_proj.weight",
+            ]
+            #expect(throws: Never.self) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: Array(required), requiredParameterKeys: required)
+            }
+            #expect(throws: Never.self) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: [
+                        "model.norm.weight",
+                        "model.layers.0.mlp.switch_mlp.gate_up_proj.weight",
+                        "model.layers.0.mlp.switch_mlp.gate_up_proj.scales",
+                        "model.layers.0.mlp.switch_mlp.gate_up_proj.biases",
+                    ],
+                    requiredParameterKeys: required)
+            }
+            #expect(
+                throws: PackedWeightFormatError.inventoryMismatch(
+                    missing: ["model.norm.weight"], unexpected: [])
+            ) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: ["model.layers.0.mlp.switch_mlp.gate_up_proj.weight"],
+                    requiredParameterKeys: required)
+            }
+            #expect(
+                throws: PackedWeightFormatError.inventoryMismatch(
+                    missing: [], unexpected: ["model.extra.weight"])
+            ) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: Array(required) + ["model.extra.weight"],
+                    requiredParameterKeys: required)
+            }
+            #expect(
+                throws: PackedWeightFormatError.inventoryMismatch(
+                    missing: [], unexpected: ["model.extra.scales"])
+            ) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: Array(required) + ["model.extra.scales"],
+                    requiredParameterKeys: required)
+            }
+            #expect(
+                throws: PackedWeightFormatError.inventoryMismatch(
+                    missing: ["model.norm.weight"], unexpected: ["model.extra.weight"])
+            ) {
+                try PackedWeightValidator.validateInventory(
+                    packNames: [
+                        "model.layers.0.mlp.switch_mlp.gate_up_proj.weight", "model.extra.weight",
+                    ],
+                    requiredParameterKeys: required)
             }
         }
 
@@ -396,6 +496,20 @@ extension UnitTests {
                 #expect(
                     PackedWeightFormat.isEnabled(environment: [
                         PackedWeightFormat.environmentKey: value
+                    ]))
+            }
+        }
+
+        @Test func bf16ConversionGateMatchesStockOnlyOneSemantics() {
+            #expect(PackedWeightFormat.bf16ConversionEnabled(environment: [:]))
+            #expect(
+                PackedWeightFormat.bf16ConversionEnabled(environment: [
+                    "DARKBLOOM_BF16_WEIGHTS": "1"
+                ]))
+            for value in ["0", "false", "off", "", "01", "true", " 1 "] {
+                #expect(
+                    !PackedWeightFormat.bf16ConversionEnabled(environment: [
+                        "DARKBLOOM_BF16_WEIGHTS": value
                     ]))
             }
         }

@@ -11,11 +11,15 @@ every tensor byte, dtype and shape is the one the stock loader installs, so
 there is no arithmetic change, no token divergence and no cache identity change.
 
 Scope gate: only `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`,
-`gemma4` and `gemma4_text` model directories use a pack. Every other model type,
+`gemma4` and `gemma4_text` model directories use a pack; `gemma4_unified` is a
+different model type and is not qualified. Every other model type,
 excluded-component load (anything other than on-first-use), absent pack, pack
-version/page-size mismatch, config or safetensors-header mismatch, or pack I/O
-failure declines the pack and falls back to the stock loader. A decline logs one
-line on standard error when a candidate pack exists and is invalid.
+version/page-size mismatch, config/safetensors-header/inventory mismatch, or
+pack I/O failure declines the pack and falls back to the stock loader.
+Eligibility declines (switch off, unqualified type, excluded components,
+non-default component loading, absent pack) do not log. A candidate pack that
+fails validation, identity, inventory or I/O logs one line on standard error
+and falls back to the stock loader.
 
 ## Baseline and target (code-derived)
 
@@ -84,10 +88,14 @@ Residency plan (`PackedWeightLayoutPlanner`, model-specific):
 
 ## Loader mapping
 
-`PackedWeightLoader` validates the header and file bounds, compares the pack's
-model type, config digest and source-shard identities with the directory, and
-maps the file `PROT_READ | MAP_SHARED`. It then builds the `ModelCheckpoint`
-directly from the mapped pages:
+`PackedWeightLoader` opens the pack once (`O_RDONLY`; header read, mapping and
+copied tensor reads use that validated descriptor), validates the header and
+file bounds, compares the pack's model type, config digest and source-shard
+identities with the directory, checks the selected tensor inventory against the
+model's parameter keys, and maps the file `PROT_READ | MAP_SHARED`. The
+identity compares shard headers/sizes and `config.json`, not source payload
+bytes (see Risks). It then builds the `ModelCheckpoint` directly from the mapped
+pages:
 
 - Tensors whose byte count is a multiple of the pack page size keep a
   zero-copy `MLXArray` over the mapping (`MLXArray(rawPointer:...)`), which
@@ -102,10 +110,14 @@ directly from the mapped pages:
   `madvise(MADV_WILLNEED)` hint to the contiguous hot region. These are hints
   only; no page-table warm-up or self-check runs.
 - Before mapping, the loader declines a pack written after bf16 conversion
-  when `DARKBLOOM_BF16_WEIGHTS=0`, and declines a pack with no resident
-  n-gram shards when the constructed model needs them (a memory-PLE Qwen4
-  loading an SSD-PLE pack). A non-bf16 pack loaded with bf16 conversion on
-  goes through the stock conversion step, which copies into bf16 arrays.
+  unless `DARKBLOOM_BF16_WEIGHTS` is unset or exactly `1` (the stock
+  conversion's only enabling values), declines a pack with no resident n-gram
+  shards when the constructed model needs them (a memory-PLE Qwen4 loading an
+  SSD-PLE pack), and declines a pack whose selected tensors miss a model
+  parameter key or add an unexpected key (a quantization companion
+  `<path>.scales`/`<path>.biases` is accepted only beside a model `<path>.weight`).
+  A pack written without bf16 conversion still goes through the stock
+  conversion step when that step is enabled at load.
 - Sanitization, quantization wiring and strict parameter update are the stock
   `loadWeights` steps. The pack stores post-sanitize, post-dtype-conversion
   module parameters (fused gate/up banks, renamed modules, bf16 scales), so
@@ -143,16 +155,20 @@ serving do not require it.
 
 - Unit tests (`Tests/MLXLMTests/Unit/Common/PackedWeightStoreTests.swift`,
   Swift logic only): format round-trip, hot-before-lazy ordering, page
-  alignment, every validation/identity rejection, residency plan for Qwen4 and
-  Gemma4, eligibility/fallback matrix and switch parsing.
+  alignment, validation/identity rejection including missing config digest or
+  empty shard inventory, model-inventory guard (missing keys, unexpected keys,
+  quantization companions), bf16 conversion gate, single-descriptor reads and
+  mapping after path removal, residency plan for Qwen4 and Gemma4,
+  eligibility/fallback matrix and switch parsing.
 - Integration parity test
   (`Tests/MLXLMTests/Integration/PackedWeights/PackedWeightParityTests.swift`):
   loads a tiny model with the stock loader, converts it to a pack, zeroes the
   safetensors payload while keeping its header and size (so source identity
   still matches), and asserts the packed load reproduces every parameter byte
   and the forward output bit for bit while the stock load sees the zeroed
-  payload. It also checks a corrupt pack declines to the stock loader. This
-  test needs MLX arrays and the Metal library; run it on the M3/M5 lane.
+  payload. It also checks bf16-gate and resident-PLE declines, a corrupt pack
+  and an incomplete pack inventory decline to the stock loader. This test needs
+  MLX arrays and the Metal library; run it on the M3/M5 lane.
 - Standalone host harness (scratch, not committed): 144 MiB synthetic pack
   (16 MiB hot, 128 MiB lazy). Format checks pass; open + map 0.3-1.4 ms;
   touching the hot tensor and then one lazy tensor faulted 1024 pages per
@@ -204,15 +220,20 @@ the load path:
 - Source identity hashes safetensors headers, sizes and `config.json`, not the
   tensor payloads (same trust model as the stock loader, which does not hash
   payloads either). A checkpoint whose bytes change without changing headers or
-  size would not be detected.
+  size is not detected, and a foreign or stale pack with the same config and
+  shard headers/sizes can pass identity and serve its own bytes. The pack
+  header does not checksum payloads; run `BenchLoad --checksum` (and the
+  payload-replaced parity test path) on the exact served checkpoint and pack.
 - Pack identity does not encode the model wrapper class or the environment
   quantization override table; the pack stores the final parameter keys and
   dtypes of the model that converted it. Converting and serving through the
   same factory entry and config, and running the weight-digest gate, is
   required. The loader declines mismatches it can see (model type, config,
-  shard headers/sizes, bf16 setting, missing Qwen4 PLE shards) and falls back
-  before mapping; a wrapper mismatch that only surfaces in strict parameter
-  update is not retried on the stock loader.
+  shard headers/sizes, bf16 setting, missing Qwen4 PLE shards, missing or
+  unexpected parameter inventory) and falls back before mapping. A mismatch
+  that still surfaces later in sanitization, shape/dtype checks or strict
+  parameter update is not retried on the stock loader, so the weight-digest
+  gate remains mandatory.
 - Model sanitizers run on the pack's final, already-sanitized keys. For the six
   qualified types their re-keying/fusion rules are idempotent on final module
   names (Qwen4 wrapper preserves `language_model.model.*`, its fusion helper
@@ -233,7 +254,11 @@ the load path:
   copied at load instead of wrapped.
 - `model.wpack` file I/O and mapping failures decline to stock; if a model
   directory contains a stale pack for an updated checkpoint, identity checks
-  decline it.
+  decline it. The pack file must be installed atomically (the writer uses a
+  temp file and rename) and must not be truncated in place while mapped: the
+  single descriptor keeps validation, mapping and copies on one inode, so a
+  concurrent path replace does not change the validated inode, but an in-place
+  truncate can still fault a mapped page.
 - Provider forwarding: the SDK switch is an environment variable. A provider
   service must forward it through its LaunchAgent allowlist at a reviewed value
   before production use; that wiring is a separate provider-repo change.

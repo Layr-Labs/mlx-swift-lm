@@ -50,10 +50,11 @@ package enum PackedWeightLoader {
     /// Large page-multiple tensors are wrapped over the read-only mapping,
     /// which MLX's Metal allocator backs with a no-copy buffer; other tensors
     /// are copied into MLX-owned memory. The mapping lives as long as any
-    /// wrapped array. Any mismatch or read failure declines the pack so the
-    /// caller keeps the stock safetensors loader.
+    /// wrapped array. Identity, pipeline, inventory and read failures decline
+    /// the pack so the caller keeps the stock safetensors loader.
     package static func loadCheckpoint(
         packURL: URL, modelDirectory: URL, modelType: String, urls: [URL],
+        requiredParameterKeys: Set<String>,
         requiresNgramShards: Bool = false,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isRead: (String) throws -> Bool,
@@ -69,10 +70,11 @@ package enum PackedWeightLoader {
                 configDigest: PackedSourceIdentity.configDigest(modelDirectory: modelDirectory),
                 sourceFiles: sourceFiles)
             if file.header.postBF16Conversion,
-                environment["DARKBLOOM_BF16_WEIGHTS"] == "0"
+                !PackedWeightFormat.bf16ConversionEnabled(environment: environment)
             {
                 throw PackedWeightFormatError.identityMismatch(
-                    "pack was written after bf16 conversion but DARKBLOOM_BF16_WEIGHTS=0")
+                    "pack was written after bf16 conversion but DARKBLOOM_BF16_WEIGHTS is not \"1\""
+                )
             }
             if requiresNgramShards,
                 !file.header.tensors.contains(where: {
@@ -82,11 +84,20 @@ package enum PackedWeightLoader {
                 throw PackedWeightFormatError.identityMismatch(
                     "model needs resident n-gram PLE shards but the pack has none")
             }
+            var selectedEntries = [PackedTensorEntry]()
+            selectedEntries.reserveCapacity(file.header.tensors.count)
+            for entry in file.header.tensors where try isRead(entry.name) {
+                selectedEntries.append(entry)
+            }
+            if !requiredParameterKeys.isEmpty {
+                try PackedWeightValidator.validateInventory(
+                    packNames: selectedEntries.map(\.name),
+                    requiredParameterKeys: requiredParameterKeys)
+            }
             let mapping = try file.map()
             var weights = [String: MLXArray]()
-            weights.reserveCapacity(file.header.tensors.count)
-            for entry in file.header.tensors {
-                guard try isRead(entry.name) else { continue }
+            weights.reserveCapacity(selectedEntries.count)
+            for entry in selectedEntries {
                 let pointer = mapping.pointer(for: entry, in: file)
                 let dtype = entry.dtype.mlxDType
                 if entry.isZeroCopyEligible {
@@ -115,9 +126,11 @@ package enum PackedWeightConverter {
     ///
     /// The model must have been loaded with the stock loader (so its sanitizer,
     /// dtype conversion and quantization topology are the baseline ones). The
-    /// pack records those exact tensors, the source checkpoint headers and
-    /// `config.json` digest so the loader refuses a pack built from another
-    /// checkpoint.
+    /// pack records those exact tensors, the source checkpoint headers/sizes
+    /// and the `config.json` digest. It does not hash source payload bytes, so
+    /// the loader refuses packs whose model type, config, shard headers/sizes
+    /// or model inventory differ, not a foreign pack with an identical header
+    /// layout; run the weight-digest gate against the served checkpoint.
     package static func write(
         model: Module, modelDirectory: URL, metadata: [String: String]? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
@@ -170,7 +183,8 @@ package enum PackedWeightConverter {
         let resolvedMetadata = metadata ?? PackedSourceIdentity.firstMetadata(urls: urls)
         let resolvedPostBF16 =
             postBF16Conversion
-            ?? ((ProcessInfo.processInfo.environment["DARKBLOOM_BF16_WEIGHTS"] ?? "1") == "1")
+            ?? PackedWeightFormat.bf16ConversionEnabled(
+                environment: ProcessInfo.processInfo.environment)
         return try PackedWeightWriter.write(
             to: outputURL, modelType: modelType, metadata: resolvedMetadata,
             configDigest: PackedSourceIdentity.configDigest(modelDirectory: modelDirectory),

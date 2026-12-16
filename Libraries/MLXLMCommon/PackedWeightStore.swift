@@ -48,6 +48,12 @@ package enum PackedWeightFormat {
     /// on the calling task (nil: read the environment).
     @TaskLocal package static var enabledOverride: Bool?
 
+    /// Matches the stock loader's fp16-to-bf16 gate: unset means on, and only
+    /// the exact string `1` enables conversion.
+    package static func bf16ConversionEnabled(environment: [String: String]) -> Bool {
+        (environment["DARKBLOOM_BF16_WEIGHTS"] ?? "1") == "1"
+    }
+
     package static func isEnabled(environment: [String: String]) -> Bool {
         if let enabledOverride { return enabledOverride }
         guard
@@ -245,6 +251,7 @@ package enum PackedWeightFormatError: Error, Equatable, LocalizedError {
     case outOfBoundsTensor(String)
     case overlappingTensors
     case identityMismatch(String)
+    case inventoryMismatch(missing: [String], unexpected: [String])
     case payloadMismatch(String)
     case io(String)
 
@@ -265,6 +272,10 @@ package enum PackedWeightFormatError: Error, Equatable, LocalizedError {
         case .outOfBoundsTensor(let name): return "pack tensor '\(name)' is outside the file"
         case .overlappingTensors: return "pack tensor payloads overlap"
         case .identityMismatch(let reason): return "pack does not match checkpoint: \(reason)"
+        case .inventoryMismatch(let missing, let unexpected):
+            let sample = (missing + unexpected).prefix(5).joined(separator: ", ")
+            return
+                "pack inventory differs from model (missing \(missing.count), unexpected \(unexpected.count)): \(sample)"
         case .payloadMismatch(let name): return "pack writer wrote the wrong bytes for '\(name)'"
         case .io(let reason): return "pack I/O error: \(reason)"
         }
@@ -273,6 +284,8 @@ package enum PackedWeightFormatError: Error, Equatable, LocalizedError {
 
 // MARK: - Source identity
 
+/// Identity of the checkpoint a pack was built from: `config.json` digest and
+/// source safetensors shard headers/sizes. Source payload bytes are not hashed.
 package enum PackedSourceIdentity {
     package static func hexDigest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -482,18 +495,49 @@ package enum PackedWeightValidator {
             throw PackedWeightFormatError.identityMismatch(
                 "pack model type '\(header.modelType)' != '\(modelType)'")
         }
-        if let packedConfig = header.configDigest, let currentConfig = configDigest,
-            packedConfig != currentConfig
-        {
+        guard let packedConfig = header.configDigest, let currentConfig = configDigest else {
+            throw PackedWeightFormatError.identityMismatch("config.json digest missing")
+        }
+        guard packedConfig == currentConfig else {
             throw PackedWeightFormatError.identityMismatch("config.json changed")
         }
-        if !header.sourceFiles.isEmpty {
-            let packed = header.sourceFiles.sorted { $0.name < $1.name }
-            let current = sourceFiles.sorted { $0.name < $1.name }
-            guard packed == current else {
-                throw PackedWeightFormatError.identityMismatch(
-                    "safetensors inventory or headers changed")
+        guard !header.sourceFiles.isEmpty else {
+            throw PackedWeightFormatError.identityMismatch("pack lists no source shards")
+        }
+        let packed = header.sourceFiles.sorted { $0.name < $1.name }
+        let current = sourceFiles.sorted { $0.name < $1.name }
+        guard packed == current else {
+            throw PackedWeightFormatError.identityMismatch(
+                "safetensors inventory or headers changed")
+        }
+    }
+
+    /// Every model parameter key must be present in the selected pack tensors.
+    /// Extra pack keys are accepted only as quantization companions
+    /// (`<path>.scales` / `<path>.biases`) of a model `<path>.weight` parameter.
+    package static func validateInventory(
+        packNames: [String], requiredParameterKeys: Set<String>
+    ) throws {
+        let names = Set(packNames)
+        let missing = requiredParameterKeys.subtracting(names).sorted()
+        var unexpected = [String]()
+        for name in names where !requiredParameterKeys.contains(name) {
+            let companionBase: String?
+            if name.hasSuffix(".scales") {
+                companionBase = String(name.dropLast(".scales".count)) + ".weight"
+            } else if name.hasSuffix(".biases") {
+                companionBase = String(name.dropLast(".biases".count)) + ".weight"
+            } else {
+                companionBase = nil
             }
+            guard let companionBase, requiredParameterKeys.contains(companionBase) else {
+                unexpected.append(name)
+                continue
+            }
+        }
+        guard missing.isEmpty, unexpected.isEmpty else {
+            throw PackedWeightFormatError.inventoryMismatch(
+                missing: missing, unexpected: unexpected.sorted())
         }
     }
 }
@@ -678,57 +722,101 @@ package final class PackedWeightFile {
     package let header: PackedHeader
     package let dataStart: Int
     package let fileSize: Int
+    private let descriptor: Int32
+
+    package var fileDescriptor: Int32 { descriptor }
 
     package init(url: URL) throws {
-        self.url = url
-        let attributes: [FileAttributeKey: Any]
-        do { attributes = try FileManager.default.attributesOfItem(atPath: url.path) } catch {
-            throw PackedWeightFormatError.io("stat \(url.lastPathComponent): \(error)")
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw PackedWeightFormatError.io(
+                "open \(url.lastPathComponent): \(String(cString: strerror(errno)))")
         }
-        let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
-        guard size >= PackedWeightFormat.prefixBytes else {
-            throw PackedWeightFormatError.truncatedHeader
+        do {
+            var fileStat = stat()
+            guard fstat(fd, &fileStat) == 0 else {
+                throw PackedWeightFormatError.io(
+                    "stat \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            let size = Int(fileStat.st_size)
+            guard size >= PackedWeightFormat.prefixBytes else {
+                throw PackedWeightFormatError.truncatedHeader
+            }
+            guard
+                let prefix = try Self.readExact(
+                    descriptor: fd, offset: 0, count: PackedWeightFormat.prefixBytes)
+            else { throw PackedWeightFormatError.truncatedHeader }
+            let prefixBytes = [UInt8](prefix)
+            guard Array(prefixBytes[0 ..< 8]) == PackedWeightFormat.magic else {
+                throw PackedWeightFormatError.invalidMagic
+            }
+            let (version, headerLength): (UInt32, UInt64) = prefix.withUnsafeBytes { bytes in
+                let version = bytes.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
+                let length = bytes.loadUnaligned(fromByteOffset: 12, as: UInt64.self).littleEndian
+                return (version, length)
+            }
+            guard version == PackedWeightFormat.formatVersion else {
+                throw PackedWeightFormatError.unsupportedVersion(Int(version))
+            }
+            guard headerLength > 0, headerLength <= UInt64(PackedWeightFormat.maximumHeaderBytes)
+            else {
+                throw PackedWeightFormatError.headerTooLarge(
+                    Int(min(headerLength, UInt64(Int.max))))
+            }
+            guard PackedWeightFormat.prefixBytes + Int(headerLength) <= size else {
+                throw PackedWeightFormatError.truncatedHeader
+            }
+            guard
+                let headerData = try Self.readExact(
+                    descriptor: fd, offset: PackedWeightFormat.prefixBytes, count: Int(headerLength)
+                )
+            else { throw PackedWeightFormatError.truncatedHeader }
+            let decoded: PackedHeader
+            do { decoded = try JSONDecoder().decode(PackedHeader.self, from: headerData) } catch {
+                throw PackedWeightFormatError.malformedHeader("\(error)")
+            }
+            let start = PackedWeightFormat.align(
+                PackedWeightFormat.prefixBytes + Int(headerLength), to: PackedWeightFormat.pageSize)
+            try PackedWeightValidator.validate(header: decoded, fileSize: size, dataStart: start)
+            self.url = url
+            self.header = decoded
+            self.dataStart = start
+            self.fileSize = size
+            self.descriptor = fd
+        } catch {
+            close(fd)
+            throw error
         }
-        let handle: FileHandle
-        do { handle = try FileHandle(forReadingFrom: url) } catch {
-            throw PackedWeightFormatError.io("open \(url.lastPathComponent): \(error)")
+    }
+
+    deinit {
+        close(descriptor)
+    }
+
+    /// Read exactly `count` bytes at `offset` from the validated descriptor.
+    /// `pread` does not move the descriptor offset and is safe for concurrent
+    /// tensor copies. A short or failed read returns nil; callers map that to
+    /// a truncated/out-of-bounds error.
+    private static func readExact(descriptor: Int32, offset: Int, count: Int) throws -> Data? {
+        guard count >= 0 else { return nil }
+        if count == 0 { return Data() }
+        var data = Data(count: count)
+        var total = 0
+        let ok: Bool = data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            while total < count {
+                let read = pread(
+                    descriptor, base.advanced(by: total), count - total, off_t(offset + total))
+                if read < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if read == 0 { return false }
+                total += Int(read)
+            }
+            return true
         }
-        defer { try? handle.close() }
-        guard let prefix = try handle.read(upToCount: PackedWeightFormat.prefixBytes),
-            prefix.count == PackedWeightFormat.prefixBytes
-        else { throw PackedWeightFormatError.truncatedHeader }
-        let prefixBytes = [UInt8](prefix)
-        guard Array(prefixBytes[0 ..< 8]) == PackedWeightFormat.magic else {
-            throw PackedWeightFormatError.invalidMagic
-        }
-        let (version, headerLength): (UInt32, UInt64) = prefix.withUnsafeBytes { bytes in
-            let version = bytes.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
-            let length = bytes.loadUnaligned(fromByteOffset: 12, as: UInt64.self).littleEndian
-            return (version, length)
-        }
-        guard version == PackedWeightFormat.formatVersion else {
-            throw PackedWeightFormatError.unsupportedVersion(Int(version))
-        }
-        guard headerLength > 0, headerLength <= UInt64(PackedWeightFormat.maximumHeaderBytes)
-        else {
-            throw PackedWeightFormatError.headerTooLarge(Int(min(headerLength, UInt64(Int.max))))
-        }
-        guard PackedWeightFormat.prefixBytes + Int(headerLength) <= size else {
-            throw PackedWeightFormatError.truncatedHeader
-        }
-        guard let headerData = try handle.read(upToCount: Int(headerLength)),
-            headerData.count == Int(headerLength)
-        else { throw PackedWeightFormatError.truncatedHeader }
-        let decoded: PackedHeader
-        do { decoded = try JSONDecoder().decode(PackedHeader.self, from: headerData) } catch {
-            throw PackedWeightFormatError.malformedHeader("\(error)")
-        }
-        let start = PackedWeightFormat.align(
-            PackedWeightFormat.prefixBytes + Int(headerLength), to: PackedWeightFormat.pageSize)
-        try PackedWeightValidator.validate(header: decoded, fileSize: size, dataStart: start)
-        self.header = decoded
-        self.dataStart = start
-        self.fileSize = size
+        return ok ? data : nil
     }
 
     package func entry(named name: String) -> PackedTensorEntry? {
@@ -740,22 +828,11 @@ package final class PackedWeightFile {
     }
 
     package func readData(for entry: PackedTensorEntry) throws -> Data {
-        let handle: FileHandle
-        do { handle = try FileHandle(forReadingFrom: url) } catch {
-            throw PackedWeightFormatError.io("open \(url.lastPathComponent): \(error)")
-        }
-        defer { try? handle.close() }
-        do {
-            try handle.seek(toOffset: UInt64(fileOffset(for: entry)))
-            guard let data = try handle.read(upToCount: entry.byteCount),
-                data.count == entry.byteCount
-            else { throw PackedWeightFormatError.outOfBoundsTensor(entry.name) }
-            return data
-        } catch let error as PackedWeightFormatError {
-            throw error
-        } catch {
-            throw PackedWeightFormatError.io("read \(entry.name): \(error)")
-        }
+        guard
+            let data = try Self.readExact(
+                descriptor: descriptor, offset: fileOffset(for: entry), count: entry.byteCount)
+        else { throw PackedWeightFormatError.outOfBoundsTensor(entry.name) }
+        return data
     }
 
     package func map(applyResidencyAdvice: Bool = true) throws -> PackedWeightMapping {
@@ -776,13 +853,7 @@ package final class PackedWeightMapping: @unchecked Sendable {
     private let pageSize: Int
 
     package init(file: PackedWeightFile, applyResidencyAdvice: Bool = true) throws {
-        let descriptor = open(file.url.path, O_RDONLY)
-        guard descriptor >= 0 else {
-            throw PackedWeightFormatError.io(
-                "open \(file.url.lastPathComponent): \(String(cString: strerror(errno)))")
-        }
-        let mapped = mmap(nil, file.fileSize, PROT_READ, MAP_SHARED, descriptor, 0)
-        close(descriptor)
+        let mapped = mmap(nil, file.fileSize, PROT_READ, MAP_SHARED, file.fileDescriptor, 0)
         guard mapped != MAP_FAILED, let pointer = mapped else {
             throw PackedWeightFormatError.io(
                 "mmap \(file.url.lastPathComponent): \(String(cString: strerror(errno)))")

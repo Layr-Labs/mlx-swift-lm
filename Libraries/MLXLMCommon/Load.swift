@@ -570,15 +570,17 @@ public func loadWeights(
             configModelType: packedModelType, hasExcludedComponents: !excludedComponents.isEmpty,
             usesDefaultComponentLoading: componentLoading == .onFirstUse)
         if case .usePack(let packURL) = decision {
+            let modelParameters = model.parameters().flattened()
+            let requiredParameterKeys = Set(modelParameters.map(\.0))
             let requiresNgramShards =
                 packedModelType.hasPrefix("qwen4")
-                && model.parameters().flattened().contains {
+                && modelParameters.contains {
                     $0.0.contains(".ngram_embedding.shards.")
                 }
             packedCheckpoint = try PackedWeightLoader.loadCheckpoint(
                 packURL: packURL, modelDirectory: modelDirectory, modelType: packedModelType,
-                urls: weightURLs, requiresNgramShards: requiresNgramShards,
-                environment: packedEnvironment,
+                urls: weightURLs, requiredParameterKeys: requiredParameterKeys,
+                requiresNgramShards: requiresNgramShards, environment: packedEnvironment,
                 isRead: { name in
                     exclusions.mapName(name) != nil && checkpointFilter?(name) != false
                 })

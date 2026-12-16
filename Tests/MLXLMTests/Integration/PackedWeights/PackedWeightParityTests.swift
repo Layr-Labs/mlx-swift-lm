@@ -155,16 +155,27 @@ struct PackedWeightParityTests {
         #expect(!proj.isZeroCopyEligible)
 
         // Pipeline mismatches decline before mapping: a bf16-converted pack
-        // with bf16 conversion off, or a resident-PLE model with no shards.
-        let bf16Off = try PackedWeightLoader.loadCheckpoint(
+        // when the stock conversion gate is not exactly "1", or a resident-PLE
+        // model with no shards.
+        let requiredKeys = Set(baselineParameters.keys)
+        for value in ["0", "false", "off", "", "no", "2"] {
+            let bf16Off = try PackedWeightLoader.loadCheckpoint(
+                packURL: packURL, modelDirectory: directory, modelType: "qwen4_moe_text",
+                urls: [shardURL], requiredParameterKeys: requiredKeys,
+                environment: ["DARKBLOOM_BF16_WEIGHTS": value],
+                isRead: { _ in true }, log: { _ in })
+            #expect(bf16Off == nil, "bf16 value \(value)")
+        }
+        let bf16On = try PackedWeightLoader.loadCheckpoint(
             packURL: packURL, modelDirectory: directory, modelType: "qwen4_moe_text",
-            urls: [shardURL], environment: ["DARKBLOOM_BF16_WEIGHTS": "0"],
+            urls: [shardURL], requiredParameterKeys: requiredKeys,
+            environment: ["DARKBLOOM_BF16_WEIGHTS": "1"],
             isRead: { _ in true }, log: { _ in })
-        #expect(bf16Off == nil)
+        #expect(bf16On != nil)
         let needsShards = try PackedWeightLoader.loadCheckpoint(
             packURL: packURL, modelDirectory: directory, modelType: "qwen4_moe_text",
-            urls: [shardURL], requiresNgramShards: true,
-            environment: [:], isRead: { _ in true }, log: { _ in })
+            urls: [shardURL], requiredParameterKeys: requiredKeys,
+            requiresNgramShards: true, environment: [:], isRead: { _ in true }, log: { _ in })
         #expect(needsShards == nil)
 
         // Same header and size, different payload: only the pack still holds
@@ -197,5 +208,60 @@ struct PackedWeightParityTests {
             try loadWeights(modelDirectory: directory, model: fallback)
         }
         #expect(parameters(fallback) == stockParameters)
+    }
+
+    @Test func incompletePackInventoryDeclinesToStockLoader() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"model_type":"qwen4_moe_text"}"#.utf8).write(
+            to: directory.appendingPathComponent("config.json"))
+        let checkpoint: [String: MLXArray] = [
+            "model.embed_tokens.weight": array(
+                32 * 16, shape: [32, 16], dtype: .bfloat16, seed: 1),
+            "model.layers.0.proj.weight": array(
+                16 * 16, shape: [16, 16], dtype: .bfloat16, seed: 2),
+            "model.layers.0.mlp.switch_mlp.gate_up_proj.weight": array(
+                2 * 64 * 128, shape: [2, 64, 128], dtype: .bfloat16, seed: 3),
+            "lm_head.weight": array(32 * 16, shape: [32, 16], dtype: .bfloat16, seed: 4),
+        ]
+        let shardURL = directory.appendingPathComponent("model.safetensors")
+        try save(arrays: checkpoint, url: shardURL)
+        let baseline = PackedTestModel()
+        try PackedWeightFormat.$enabledOverride.withValue(false) {
+            try loadWeights(modelDirectory: directory, model: baseline)
+        }
+        let parameters = baseline.parameters().flattened().sorted { $0.0 < $1.0 }
+        let urls = try safetensorWeightURLs(
+            in: directory, selection: .automatic, additionalFiles: [])
+        let payloads =
+            try parameters
+            .filter { $0.0 != "model.layers.0.proj.weight" }
+            .map { name, array -> PackedTensorPayload in
+                guard let dtype = PackedDType(array.dtype) else {
+                    throw PackedWeightFormatError.malformedHeader(name)
+                }
+                return PackedTensorPayload(
+                    name: name, dtype: dtype, shape: array.shape,
+                    data: array.asData(access: .copy).data)
+            }
+        let packURL = directory.appendingPathComponent(PackedWeightFormat.defaultFileName)
+        _ = try PackedWeightWriter.write(
+            to: packURL, modelType: "qwen4_moe_text",
+            configDigest: PackedSourceIdentity.configDigest(modelDirectory: directory),
+            sourceFiles: PackedSourceIdentity.sourceFiles(urls: urls),
+            postBF16Conversion: true, payloads: payloads)
+
+        // If the missing tensor were not declined before parameter update, the
+        // strict update would throw after this zeroed stock checkpoint load.
+        try zeroPayload(at: shardURL)
+        let model = PackedTestModel()
+        try PackedWeightFormat.$enabledOverride.withValue(true) {
+            try loadWeights(modelDirectory: directory, model: model)
+        }
+        let loaded = self.parameters(model)
+        #expect(loaded.count == parameters.count)
+        for (name, value) in loaded {
+            #expect(value == Data(count: value.count), "\(name)")
+        }
     }
 }
