@@ -2160,7 +2160,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 // One gather seeds the history this row already holds.
                 prefillHistoryGathers += 1
                 let (historyKeys, historyValues) = row.gatherRange(
-                    start: start, count: queryStart - start)
+                    start: start, count: queryStart - start,
+                    views: qwen4PrefillGatherViews)
                 made.keys[0..., 0..., 0 ..< (queryStart - start), 0...] = historyKeys
                 made.values[0..., 0..., 0 ..< (queryStart - start), 0...] = historyValues
                 made.count = queryStart - start

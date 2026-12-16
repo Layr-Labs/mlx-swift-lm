@@ -325,6 +325,10 @@ public final class Qwen4Exp:
     }
 }
 
+extension Qwen4Exp: CBv2CheckpointStorageModel {
+    package var checkpointStorageModelType: String? { languageModel.checkpointStorageModelType }
+}
+
 extension Qwen4Exp: QuantizationPathAliasing {
     public func quantizationPathAliases(for path: String) -> [String] {
         qwen35GateUpQuantizationAliases(for: path)

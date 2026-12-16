@@ -50,6 +50,10 @@ extension EngineLoopV2 {
                     packedAt: range.lowerBound)
             }
             guard capture,
+                CBv2PrefixCheckpointStride.current.admits(
+                    boundary: range.upperBound, chunk: recurrentCheckpointChunkGrid ?? cap,
+                    promptLength: rec.request.promptTokens.count,
+                    forkTarget: rec.request.prefixCheckpointTargetTokens),
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
             if let completeCheckpointCapture, !completeCheckpointCapture.codec.historicalRecurrent,
