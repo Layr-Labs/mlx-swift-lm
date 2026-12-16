@@ -32,6 +32,7 @@ enum Gemma4RowMappedNAX {
         ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedSwitchLinear.self)
             && !bank.training && bank.bias == nil
             && bank.mode == .affine && bank.bits == 4 && bank.groupSize == 64
+            && bank.globalScales == nil
             && bank.weight.shape == [128, 704, 352] && bank.weight.dtype == .uint32
             && bank.scales.shape == [128, 704, 44] && bank.scales.dtype == .bfloat16
             && bank.biases?.shape == [128, 704, 44] && bank.biases?.dtype == .bfloat16
@@ -41,6 +42,7 @@ enum Gemma4RowMappedNAX {
         ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedSwitchLinear.self)
             && !bank.training && bank.bias == nil
             && bank.mode == .affine && bank.bits == 4 && bank.groupSize == 32
+            && bank.globalScales == nil
             && bank.weight.shape == [128, 704, 352] && bank.weight.dtype == .uint32
             && bank.scales.shape == [128, 704, 88] && bank.scales.dtype == .bfloat16
             && bank.biases?.shape == [128, 704, 88] && bank.biases?.dtype == .bfloat16
@@ -51,7 +53,7 @@ enum Gemma4RowMappedNAX {
     ) -> Bool {
         guard let bank = projection as? QuantizedSwitchLinear,
             ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedSwitchLinear.self),
-            !bank.training, bank.bias == nil,
+            !bank.training, bank.bias == nil, bank.globalScales == nil,
             bank.mode == .affine, bank.bits == 4,
             bank.weight.shape == [128, 2816, 88], bank.weight.dtype == .uint32,
             bank.scales.dtype == .bfloat16,
