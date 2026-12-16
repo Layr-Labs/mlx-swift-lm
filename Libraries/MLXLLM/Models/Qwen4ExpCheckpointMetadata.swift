@@ -1,6 +1,14 @@
 import MLX
 import MLXLMCommon
 
+extension Qwen4ExpTextModel: CBv2CheckpointStorageModel {
+    package var checkpointStorageModelType: String? { configuration.modelType }
+}
+
+extension Qwen4ExpModel: CBv2CheckpointStorageModel {
+    package var checkpointStorageModelType: String? { languageModel.checkpointStorageModelType }
+}
+
 extension Qwen4ExpTextModel: CBv2CompleteCheckpointKVTypeProviding, CBv2Qwen4CheckpointGeometryProviding {
     public var cbv2CompleteCheckpointKVDTypes: [DType]? { checkpointMetadata()?.kv }
     public var cbv2Qwen4CheckpointGeometries: [CBv2Qwen4CheckpointGeometry]? { checkpointMetadata()?.qsa }
@@ -39,8 +47,11 @@ extension Qwen4ExpTextModel: CBv2CompleteCheckpointKVTypeProviding, CBv2Qwen4Che
                     })
                 try error.check()
                 kv.append(stored.keys.dtype)
-                qsa.append(try .init(layer: index, headDim: attention.indexer.headDim,
-                    compressRatio: count, keyDType: logical.dtype, pooledDType: pooled.dtype))
+                var geometry = try CBv2Qwen4CheckpointGeometry(
+                    layer: index, headDim: attention.indexer.headDim,
+                    compressRatio: count, keyDType: logical.dtype, pooledDType: pooled.dtype)
+                geometry.storageModelType = checkpointStorageModelType
+                qsa.append(geometry)
             }
             return (kv, qsa)
         }

@@ -54,14 +54,17 @@ end-to-end check.
 
 ## CBv2 storage rollbacks
 
-These controls operate on already configured caches. They do not enable a cache, change
-model arithmetic, relax scope checks or change the persisted format.
+These controls operate on already configured caches. For the first three, exact `1` opts
+in on any family, exact `0` rolls back, and other values use the default. Only loaded
+`qwen4_moe` and `qwen4_moe_text` models on Apple M5, Pro, Max or Ultra default on.
+Unknown models, standalone banks and other devices default off. The loaded model supplies
+the family, never a provider cache ID or an imported manifest.
 
 | switch | default | exact `=0` rollback |
 |---|---|---|
-| `DARKBLOOM_CBV2_AUX_VM_PAGES` | on for host-zeroed paged imports; aligned anonymous pages receive the same authenticated bytes | copied host zeros for auxiliary arrays; segment fills retain their separate policy |
-| `DARKBLOOM_CBV2_LEAF_FIRST` | on for hybrid banks; changes only which unpinned entries survive | ordinary unpinned LRU |
-| `DARKBLOOM_CBV2_MANIFEST_BOUNDS` | on for complete stores; conservative size bounds with exact encoding on uncertainty | encode every candidate to measure it |
+| `DARKBLOOM_CBV2_AUX_VM_PAGES` | A3B/M5 host-zeroed paged imports with loaded QSA geometry; still requires aligned allocations | copied host zeros for auxiliary arrays; segment fills retain their separate policy |
+| `DARKBLOOM_CBV2_LEAF_FIRST` | A3B/M5 hybrid banks; changes which unpinned entries survive | ordinary unpinned LRU |
+| `DARKBLOOM_CBV2_MANIFEST_BOUNDS` | A3B/M5 complete stores with loaded QSA geometry; exact encoding on uncertainty | encode every candidate to measure it |
 | `DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX` | off; exact `1` opts indexed segmented pools into keeping idle cached pages committed within the existing shared budget and grant | invalidate idle cached pages; ordinary free backing can still park |
 
 Only the loose unpacked manifest bound is constant in token count. Packed and tight

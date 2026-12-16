@@ -1,6 +1,37 @@
 import Foundation
 import MLX
 
+/// Never infer the loaded family from provider cache IDs or imported manifests.
+package protocol CBv2CheckpointStorageModel: AnyObject {
+    var checkpointStorageModelType: String? { get }
+}
+
+struct CBv2CheckpointStoragePolicy {
+    let auxiliaryPages: Bool
+    let leafFirst: Bool
+    let manifestBounds: Bool
+
+    init(
+        modelType: String?, gpu: @autoclosure () -> String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        let qualified =
+            modelType.map {
+                Qwen4ExpInexactOptIn.qualified(modelType: $0, gpu: gpu())
+            } ?? false
+        func enabled(_ key: String) -> Bool {
+            switch environment[key] {
+            case "0": return false
+            case "1": return true
+            default: return qualified
+            }
+        }
+        auxiliaryPages = enabled("DARKBLOOM_CBV2_AUX_VM_PAGES")
+        leafFirst = enabled("DARKBLOOM_CBV2_LEAF_FIRST")
+        manifestBounds = enabled("DARKBLOOM_CBV2_MANIFEST_BOUNDS")
+    }
+}
+
 /// A bounded L1 for exact recurrent checkpoints plus their full-attention KV.
 /// Staged, publishing and pinned entries share one hard budget. No disk state
 /// or cross-model cache object is accepted; each instance belongs to one engine.
@@ -38,7 +69,8 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     }
 
     public let config: CBv2HybridPrefixCacheConfig
-    private let leafFirst = Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_LEAF_FIRST"] != "0"
+    // Configured before engine publication; standalone banks have no model identity.
+    var leafFirst = CBv2CheckpointStoragePolicy(modelType: nil).leafFirst
     private let lock = NSLock()
     private let publicationQueue = DispatchQueue(label: "com.eigen.cbv2.hybrid-prefix")
     private var indexes: [Scope: CBv2TokenRadixIndex<Endpoint>] = [:]

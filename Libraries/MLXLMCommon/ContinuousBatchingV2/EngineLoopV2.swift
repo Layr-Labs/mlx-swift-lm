@@ -1509,6 +1509,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.prefixCache = prefixCache
         self.residentPrefixBackend = residentPrefixBackend
         self.hybridPrefixCache = hybridPrefixCache
+        if let hybridPrefixCache {
+            let type = (model as? any CBv2CheckpointStorageModel)?.checkpointStorageModelType
+            hybridPrefixCache.leafFirst = CBv2CheckpointStoragePolicy(modelType: type).leafFirst
+        }
         self.completeCheckpointCapture = completeCheckpointCapture
         self.recurrentCheckpointChunkGrid = recurrentCheckpointChunkGrid
         self.causalMediaCheckpoints = causalMediaCheckpoints

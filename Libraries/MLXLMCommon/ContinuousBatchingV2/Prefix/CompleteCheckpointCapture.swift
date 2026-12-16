@@ -72,7 +72,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     /// Test seam: counts how many times `manifestFits` fell through to exact
     /// `storageEncoding()` instead of deciding via a conservative bound.
     var manifestFitsExactEncodeCountForTesting = 0
-    var useManifestBounds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_MANIFEST_BOUNDS"] != "0"
+    var useManifestBounds: Bool
     // Deterministic native construction/evaluation fault seam, engine-queue
     // only. Production always uses the ordinary private historical owner.
     var makeHistoricalWindow: (PagedSequenceKV, Int, AdmissionV2) throws -> CBv2HistoricalWindow = {
@@ -118,6 +118,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     init(codec: CBv2CompleteCheckpointCodec, store: any CBv2CompletePrefixCache) {
         self.codec = codec
         self.store = store
+        useManifestBounds = CBv2CheckpointStoragePolicy(
+            modelType: codec.qwen4Geometries.first?.storageModelType).manifestBounds
     }
 
     func setPublicationHandler(_ handler: (@Sendable (CBv2RequestID, [Int]) -> Void)?) {

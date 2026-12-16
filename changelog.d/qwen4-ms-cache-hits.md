@@ -5,14 +5,15 @@
   company-invariant grids (`disarmsSoloStripe == true`, e.g. `qwen4_moe`) with
   256-aligned minimum gain, eliminating missed checkpoints on `< 4,096`-token
   prompts and bounding off-grid suffix re-prefill. `CompleteCheckpointCapture`
-  checks a conservative bound before full JSON/base64 encoding. Packed and
+  checks a conservative bound on qualified A3B/M5 before full JSON/base64 encoding. Packed and
   tight unpacked bounds scan the prefix; only loose unpacked bounds avoid it.
 - **L1 RAM ahead of L2 SSD, zero-copy aux staging & retained paged segments**:
   `EngineV2` resolves `hybridPrefixCache` (RAM L1) ahead of
   `completePrefixCache` (SSD L2) whenever L1 matches at least as deeply,
   captures/publishes to both tiers with a retirement barrier, and uses
-  leaf-first LRU eviction in `HybridPrefixCache`. `CompleteCheckpointTransfer`
-  uses `cbv2ZeroFilledPages` when `hostZeroedSegments` is enabled, and
+  leaf-first LRU eviction in `HybridPrefixCache` by default on A3B/M5. On
+  that same profile `CompleteCheckpointTransfer` uses `cbv2ZeroFilledPages`
+  for aligned auxiliary tensors when `hostZeroedSegments` is enabled, and
   indexed pools can opt into preserving idle cached segments within the
   retained-segment budget (`DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX=1`).
 - **Bounded Qwen4 MTP tail checkpoints (`qwen4-hc-residual-tail-v2`) & live

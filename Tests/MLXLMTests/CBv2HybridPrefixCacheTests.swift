@@ -387,6 +387,7 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
 
     func testLeafFirstTracksLateAncestorOfPinnedChild() async throws {
         let cache = cache(bytes: 8192, entries: 3)
+        cache.leafFirst = true
         let tokens = Array(0 ..< 10)
         stage(cache, id: 1, position: 8)
         await publish(cache, id: 1, tokens: tokens, salt: nil)
@@ -412,6 +413,7 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         // Leaf-first eviction must evict the newer leaf [0..<8] and preserve the
         // shared root [0..<4] despite root having an older `lastUse`.
         let cache = cache(bytes: 8192, checkpoints: 2, entries: 2)
+        cache.leafFirst = true
         stage(cache, id: 1, position: 4)
         await publish(cache, id: 1, tokens: Array(0 ..< 6), salt: "tenant")
 

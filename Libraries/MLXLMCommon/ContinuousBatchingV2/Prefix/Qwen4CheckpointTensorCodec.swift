@@ -10,6 +10,8 @@ public protocol CBv2Qwen4CheckpointGeometryProviding: AnyObject {
 /// constructing the complete codec. Position axes retain their actual type;
 /// the enclosing request identity must also bind text versus multimodal state.
 public struct CBv2Qwen4CheckpointGeometry: Sendable, Equatable {
+    /// Local load-time policy input; never read from or written to a checkpoint.
+    package var storageModelType: String?
     public let layer: Int
     public let headDim: Int
     public let compressRatio: Int

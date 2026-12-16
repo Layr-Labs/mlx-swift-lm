@@ -7,6 +7,36 @@ import Testing
 
 @Suite("CBv2 paged segment retention", .serialized)
 struct CBv2PagedSegmentRetentionTests {
+    @Test func storageDefaultsRequireLoadedA3BOnM5AndRespectIndividualOverrides() {
+        let keys = [
+            "DARKBLOOM_CBV2_AUX_VM_PAGES", "DARKBLOOM_CBV2_LEAF_FIRST",
+            "DARKBLOOM_CBV2_MANIFEST_BOUNDS",
+        ]
+        for model: String? in [
+            nil, "gemma4", "qwen3_6", "inkling", "qwen4_exp", "qwen4_moe",
+            "qwen4_moe_text",
+        ] {
+            for gpu in ["Apple M4 Max", "Apple M5", "Apple M5 Ultra", "Apple M5 Unknown"] {
+                let qualified =
+                    (model == "qwen4_moe" || model == "qwen4_moe_text")
+                    && (gpu == "Apple M5" || gpu == "Apple M5 Ultra")
+                for (index, key) in keys.enumerated() {
+                    for value: String? in [nil, "0", "1", "invalid"] {
+                        var environment: [String: String] = [:]
+                        environment[key] = value
+                        let policy = CBv2CheckpointStoragePolicy(
+                            modelType: model, gpu: gpu, environment: environment)
+                        var expected = Array(repeating: qualified, count: 3)
+                        if value == "0" || value == "1" { expected[index] = value == "1" }
+                        #expect(
+                            [policy.auxiliaryPages, policy.leafFirst, policy.manifestBounds]
+                                == expected)
+                    }
+                }
+            }
+        }
+    }
+
     @Test func retentionSizingRespectsQualificationAndPeerHeadroom() {
         func mib(
             _ grant: Int, target: Int = 512, model: String = "qwen4_moe",

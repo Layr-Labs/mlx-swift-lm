@@ -1246,9 +1246,11 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
             assistant: nil, admission: admission)
 
         func makeCapture(maxBytes: Int) -> CBv2CompleteCheckpointCapture {
-            CBv2CompleteCheckpointCapture(
+            let capture = CBv2CompleteCheckpointCapture(
                 codec: codec,
                 store: CompleteCheckpointFixtureStore(maximumManifestBytes: maxBytes))
+            capture.useManifestBounds = true
+            return capture
         }
 
         func exactEncodedBytes(
