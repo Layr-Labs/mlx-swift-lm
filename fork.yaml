@@ -173,6 +173,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-step-hotpath.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
@@ -657,6 +658,7 @@ def:
             - "changelog.d/gemma4-width3-feedforward.md"
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
+            - "changelog.d/gemma4-cbv2-decode-scaling.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
             - "Tests/MLXLMTests/Integration/Gemma/**"
             - "docs/benchmarks/gemma4-lossless-dispatch-2026-10-25/README.md"
@@ -1237,6 +1239,7 @@ def:
         - "benchmarks/**"
         - "script/**"
         - "scripts/benchmark-mtp.sh"
+        - "scripts/bench-gemma4-concurrent.sh"
         - "scripts/build-qwen36-a3b-bench.sh"
         - "scripts/stamp-bench-revision.sh"
         - "scripts/build-qwen36-python-contexts.py"

@@ -195,4 +195,42 @@ struct Gemma4PagedMTPCommandBufferTests {
         }
         #expect(outputs[true] == outputs[false])
     }
+
+    /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: two concurrent rows of different
+    /// prompt lengths run rectangular verify rounds together. Each row commits
+    /// its own accepted prefix instead of the common minimum width, and the
+    /// tokens match the common-width run.
+    @Test func perRowWidthsKeepCommonWidthTokensAndReportSplits() async throws {
+        MLXRandom.seed(0x6E46)
+        let target = Gemma4TextModel(try targetConfig())
+        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        eval(target, drafter)
+        defer { Gemma4MTPRowWidths.overrideForTesting = nil }
+        let prompts = [
+            makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize),
+            makePromptTokens(length: 40, seed: 62, vocabSize: vocabSize),
+        ]
+        var outputs: [Bool: [[Int]]] = [:]
+        var splits: [Bool: Int] = [:]
+        for perRow in [false, true] {
+            Gemma4MTPRowWidths.overrideForTesting = perRow
+            let engine = try makeEngine(
+                target: target, drafter: drafter, verification: .rectangular)
+            let first = try engine.submit(greedy(id: 1, prompt: prompts[0], maxTokens: 48))
+            let second = try engine.submit(greedy(id: 2, prompt: prompts[1], maxTokens: 48))
+            async let firstOut = cbv2SchedCollect(first)
+            async let secondOut = cbv2SchedCollect(second)
+            let (a, b) = await (firstOut, secondOut)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(a.tokens.count == 48)
+            #expect(b.tokens.count == 48)
+            #expect(metrics.rounds >= 1, "no MTP round ran")
+            splits[perRow] = metrics.rowWidthSplitSteps
+            outputs[perRow] = [a.tokens, b.tokens]
+        }
+        #expect(splits[false] == 0)
+        #expect((splits[true] ?? 0) > 0, "no multi-row round split widths")
+        #expect(outputs[true] == outputs[false])
+    }
 }

@@ -39,6 +39,11 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),
             "CBv2 recurrent model requires explicit request-owned recurrent state")
+        if let framed = model as? any CBv2BatchDecodeFrameModel {
+            return framed.cbv2BatchDecodeFrame(tokens: tokens) {
+                model(tokens, cache: asKVCaches(caches))
+            }
+        }
         return model(tokens, cache: asKVCaches(caches))
     }
 
