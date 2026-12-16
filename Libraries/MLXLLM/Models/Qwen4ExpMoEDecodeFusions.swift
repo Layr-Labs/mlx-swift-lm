@@ -37,6 +37,117 @@ enum Qwen4ExpMoEDecodeFolds {
     /// (`col_reduce_small` over the 8 slots) at every such width
     /// (`testQwen4CombineMatchesWeightedSumAtVerifyWidths`).
     static let maxRows = 7
+
+    /// `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS=1` (exact `1`): Flash-Next
+    /// (`qwen4_exp*`, hidden 2560, routed/shared intermediate 640, E512, top-K
+    /// 10) routed and shared MoE folds for `flatIndices.size < 64` (rows 1...6
+    /// where the parent uses `weightedExpertSum`). Default off; any other value
+    /// keeps the parent launches byte for byte. The top-10 weighted sum follows
+    /// MLX `col_reduce_small`'s lane order for 10 slots.
+    static let flashNextFlag = "DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS"
+
+    static func flashNextEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        environment[flashNextFlag] == "1"
+    }
+
+    static let flashNextEnabledByEnvironment = flashNextEnabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var flashNextOverride: Bool?
+    static var isFlashNextEnabled: Bool { flashNextOverride ?? flashNextEnabledByEnvironment }
+
+    /// Flash-Next geometry qualification: `qwen4_exp*` geometry (hidden 2560,
+    /// routed intermediate 640, shared intermediate 640, E512, top-K 10) on
+    /// family 17. `family` is resolved lazily inside this function (the
+    /// hardware lookup is skipped when the opt-in is off, because
+    /// `flashNextQualified` short-circuits before calling it).
+    static func flashNextGeometryQualified(
+        modelType: String?, hidden: Int, intermediate: Int, experts: Int, topK: Int,
+        sharedIntermediate: Int = 640,
+        family: Int? = nil
+    ) -> Bool {
+        let resolvedFamily: Int
+        if let override = flashNextFamilyOverride {
+            resolvedFamily = override
+        } else if let family {
+            resolvedFamily = family
+        } else if let probe = familyLookupProbe {
+            resolvedFamily = probe()
+        } else {
+            resolvedFamily = AffineQuantizedVectors.family()
+        }
+        return resolvedFamily == 17
+            && modelType?.hasPrefix("qwen4_exp") == true
+            && hidden == 2_560 && intermediate == 640 && sharedIntermediate == 640
+            && experts == 512 && topK == 10
+    }
+
+    /// Flash-Next MoE fold qualification: the geometry above with the opt-in on.
+    static func flashNextQualified(
+        modelType: String?, hidden: Int, intermediate: Int, experts: Int, topK: Int,
+        sharedIntermediate: Int = 640,
+        family: Int? = nil
+    ) -> Bool {
+        isFlashNextEnabled
+            && flashNextGeometryQualified(
+                modelType: modelType, hidden: hidden, intermediate: intermediate,
+                experts: experts, topK: topK, sharedIntermediate: sharedIntermediate,
+                family: family)
+    }
+
+    /// Tests only (nil: the GPU family's).
+    @TaskLocal static var flashNextFamilyOverride: Int?
+    /// Tests only: observes/drives the hardware-family lookup and proves it is
+    /// skipped when the opt-in is off.
+    @TaskLocal static var familyLookupProbe: (@Sendable () -> Int)?
+    /// Tests only: injects qualification for a block-level wiring test without
+    /// materializing a 512-expert checkpoint.
+    @TaskLocal static var flashNextQualificationOverride: Bool?
+
+    private static let flashNextLock = NSLock()
+    nonisolated(unsafe) private static var flashNextFrontCalls = 0
+    nonisolated(unsafe) private static var flashNextTailCalls = 0
+    nonisolated(unsafe) private static var flashNextCombineCalls = 0
+
+    static func resetFlashNextInvocations() {
+        flashNextLock.lock()
+        flashNextFrontCalls = 0
+        flashNextTailCalls = 0
+        flashNextCombineCalls = 0
+        flashNextLock.unlock()
+    }
+
+    static var flashNextInvocationCount: Int {
+        flashNextLock.lock()
+        defer { flashNextLock.unlock() }
+        return flashNextFrontCalls + flashNextTailCalls + flashNextCombineCalls
+    }
+
+    static func flashNextInvocationCounts() -> (front: Int, tail: Int, combine: Int) {
+        flashNextLock.lock()
+        defer { flashNextLock.unlock() }
+        return (flashNextFrontCalls, flashNextTailCalls, flashNextCombineCalls)
+    }
+
+    private static func recordFlashNextFront() {
+        flashNextLock.lock()
+        flashNextFrontCalls += 1
+        flashNextLock.unlock()
+    }
+
+    private static func recordFlashNextTail() {
+        flashNextLock.lock()
+        flashNextTailCalls += 1
+        flashNextLock.unlock()
+    }
+
+    private static func recordFlashNextCombine() {
+        flashNextLock.lock()
+        flashNextCombineCalls += 1
+        flashNextLock.unlock()
+    }
+
     /// Exact multirow calls (`[B, T, H]`, B > 1: decode rows or MTP cohort
     /// verify windows): every fold launch runs each token row on its own
     /// grid slice with the one-token arithmetic, so up to sixteen token rows
@@ -144,24 +255,35 @@ enum Qwen4ExpMoEDecodeFolds {
     /// (`tryMoEFront`), or nil.
     static func moeFront(
         _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
-        switchMLP: SwitchGLU, flatIndices: MLXArray, multirow: Bool = false
+        switchMLP: SwitchGLU, flatIndices: MLXArray, multirow: Bool = false,
+        allowFlashNext: Bool = false
     ) -> (
         swiglu: MLXArray, gateLogit: MLXArray, routed: MLXArray,
         down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int)
     )? {
         guard isEnabled, frontEnabled, routedOverride ?? routedEnabled, x.ndim >= 2,
-            flatIndices.ndim == 2, flatIndices.dtype == .uint32
+            flatIndices.ndim == 2
         else { return nil }
+        let indices: MLXArray
+        if flatIndices.dtype == .uint32 {
+            indices = flatIndices
+        } else if allowFlashNext, flatIndices.dtype == .int32 {
+            indices = flatIndices.asType(.uint32)
+        } else {
+            return nil
+        }
         let rows = x.size / x.dim(-1)
         guard flatIndices.dim(0) == rows,
+            !allowFlashNext || flatIndices.dim(1) == 8 || flatIndices.dim(1) == 10,
             let g = qmvPacking(gate, rows: rows), let u = qmvPacking(up, rows: rows),
             let l = qmvPacking(sharedGate, rows: rows),
-            let banks = switchMLP.qwen4DecodeBanks(flatIndices),
+            let banks = switchMLP.qwen4DecodeBanks(indices),
             let front = Qwen4ExpAffineQMV.tryMoEFront(
                 x: x, gate: g, up: u, gateLogit: l, routedGateUp: banks.gateUp,
-                indices: flatIndices, topK: flatIndices.dim(1),
+                indices: indices, topK: indices.dim(1),
                 rowsAdjacent: moeRowsAdjacent(multirow: multirow))
         else { return nil }
+        if allowFlashNext { recordFlashNextFront() }
         return (front.swiglu, front.gateLogit, front.routed, banks.down)
     }
 
@@ -225,20 +347,32 @@ enum Qwen4ExpMoEDecodeFolds {
         swiglu: MLXArray, sharedDown: Linear, routed: MLXArray,
         down: (weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int),
         flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int],
-        multirow: Bool = false
+        multirow: Bool = false,
+        allowFlashNext: Bool = false
     ) -> MLXArray? {
-        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
-            flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
+        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2
         else { return nil }
-        let rows = flatIndices.dim(0)
+        let indices: MLXArray
+        if flatIndices.dtype == .uint32 {
+            indices = flatIndices
+        } else if allowFlashNext, flatIndices.dtype == .int32 {
+            indices = flatIndices.asType(.uint32)
+        } else {
+            return nil
+        }
+        let topK = indices.dim(1)
+        guard topK == 8 || (allowFlashNext && topK == 10) else { return nil }
+        let rows = indices.dim(0)
         let limit = rowLimit(multirow: multirow)
         guard (1 ... limit).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed,
-                indices: flatIndices, routed: down, scores: weights, gate: gateLogit,
-                rows: rows, topK: 8, maxRows: limit,
-                rowsAdjacent: moeRowsAdjacent(multirow: multirow))
+                indices: indices, routed: down, scores: weights, gate: gateLogit,
+                rows: rows, topK: topK, maxRows: limit,
+                rowsAdjacent: moeRowsAdjacent(multirow: multirow),
+                allowFlashNextGeometry: allowFlashNext)
         else { return nil }
+        if allowFlashNext, topK == 10 { recordFlashNextTail() }
         return y.reshaped(outputShape)
     }
 
@@ -247,19 +381,30 @@ enum Qwen4ExpMoEDecodeFolds {
     /// token rows; nil otherwise.
     static func tail(
         swiglu: MLXArray, sharedDown: Linear, switchMLP: SwitchGLU, flatX: MLXArray,
-        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int]
+        flatIndices: MLXArray, weights: MLXArray, gateLogit: MLXArray, outputShape: [Int],
+        allowFlashNext: Bool = false
     ) -> MLXArray? {
-        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2,
-            flatIndices.dim(1) == 8, flatIndices.dtype == .uint32
+        guard isEnabled, tailEnabled, combineEnabled, flatIndices.ndim == 2
         else { return nil }
-        let rows = flatIndices.dim(0)
+        let indices: MLXArray
+        if flatIndices.dtype == .uint32 {
+            indices = flatIndices
+        } else if allowFlashNext, flatIndices.dtype == .int32 {
+            indices = flatIndices.asType(.uint32)
+        } else {
+            return nil
+        }
+        let topK = indices.dim(1)
+        guard topK == 8 || (allowFlashNext && topK == 10) else { return nil }
+        let rows = indices.dim(0)
         guard (1 ... maxRows).contains(rows), let shared = qmvPacking(sharedDown, rows: rows),
-            let routed = switchMLP.qwen4UnsortedActivatedRows(flatX, flatIndices),
+            let routed = switchMLP.qwen4UnsortedActivatedRows(flatX, indices),
             let y = Qwen4ExpAffineQMV.tryMoETail(
                 sharedX: swiglu, shared: shared, routedX: routed.activated,
-                indices: flatIndices, routed: routed.down, scores: weights, gate: gateLogit,
-                rows: rows, topK: 8)
+                indices: indices, routed: routed.down, scores: weights, gate: gateLogit,
+                rows: rows, topK: topK, allowFlashNextGeometry: allowFlashNext)
         else { return nil }
+        if allowFlashNext, topK == 10 { recordFlashNextTail() }
         return y.reshaped(outputShape)
     }
 
@@ -283,7 +428,8 @@ enum Qwen4ExpMoEDecodeFolds {
 
     /// `(silu(x Wg^T) * x Wu^T, x Wsg^T)` in one launch, or nil.
     static func sharedExpertFront(
-        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear
+        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        allowFlashNext: Bool = false
     ) -> (swiglu: MLXArray, gateLogit: MLXArray)? {
         guard isEnabled, frontEnabled, x.ndim >= 2 else { return nil }
         let rows = x.size / x.dim(-1)
@@ -293,6 +439,7 @@ enum Qwen4ExpMoEDecodeFolds {
                 x: x, gate: g, up: u, gateLogit: l),
             let logit = front.gateLogit
         else { return nil }
+        if allowFlashNext { recordFlashNextFront() }
         return (front.swiglu, logit)
     }
 
@@ -300,14 +447,28 @@ enum Qwen4ExpMoEDecodeFolds {
     /// in one launch for `routed [rows, 8, 2048]`, rows 1 or 2; nil otherwise.
     static func combine(
         routed: MLXArray, scores: MLXArray, sharedGate: MLXArray, shared: MLXArray,
-        outputShape: [Int]
+        outputShape: [Int], allowFlashNext: Bool = false
     ) -> MLXArray? {
-        guard isEnabled, combineEnabled, routed.ndim == 3, routed.dim(1) == 8,
-            routed.dim(2) == 2_048,
+        guard isEnabled, combineEnabled, routed.ndim == 3,
             routed.dtype == .bfloat16, scores.dtype == .bfloat16,
             sharedGate.dtype == .bfloat16, shared.dtype == .bfloat16
         else { return nil }
         let rows = routed.dim(0)
+        if allowFlashNext, routed.dim(1) == 10, routed.dim(2) == 2_560 {
+            guard (1 ... maxRows).contains(rows), scores.size == rows * 10,
+                sharedGate.size == rows, shared.size == rows * 2_560
+            else { return nil }
+            let output = flashNextCombineKernel(
+                [routed, scores, sharedGate, shared],
+                grid: (rows * 2_560, 1, 1),
+                threadGroup: (rows == 1 ? 128 : 64, 1, 1),
+                outputShapes: [[rows, 2_560]],
+                outputDTypes: [.bfloat16])[0]
+            recordFlashNextCombine()
+            return output.reshaped(outputShape)
+        }
+        guard routed.dim(1) == 8, routed.dim(2) == 2_048
+        else { return nil }
         guard (1 ... maxRows).contains(rows), scores.size == rows * 8, sharedGate.size == rows,
             shared.size == rows * 2_048
         else { return nil }
@@ -319,6 +480,57 @@ enum Qwen4ExpMoEDecodeFolds {
             outputDTypes: [.bfloat16])[0]
         return output.reshaped(outputShape)
     }
+
+    /// Top-10 weighted sum in MLX's `col_reduce_small` lane order for
+    /// `reduction_size == 10`, `threadgroup_y == 8`: lane 0 sums slots 0 and 8,
+    /// lane 1 sums slots 1 and 9, lane 0 then folds lane 1 and slots 2...7.
+    /// The A3B top-8 kernel keeps its sequential slot order (which matches the
+    /// same reduction for 8 slots).
+    private static let flashNextCombineKernel = MLXFast.metalKernel(
+        name: "qwen4_moe_flashnext_combine_shared_bf16_exact",
+        inputNames: ["routed", "scores", "gate", "shared"],
+        outputNames: ["combined"],
+        source: """
+            constexpr int TOPK = 10;
+            constexpr int HIDDEN = 2560;
+            uint output_index = thread_position_in_grid.x;
+            uint row = output_index / HIDDEN;
+            uint column = output_index - row * HIDDEN;
+            bfloat products[TOPK];
+            _Pragma("unroll")
+            for (int expert = 0; expert < TOPK; ++expert) {
+                uint routed_index = (row * TOPK + uint(expert)) * HIDDEN + column;
+                uint score_index = row * TOPK + uint(expert);
+                products[expert] = bfloat(
+                    float(routed[routed_index]) * float(scores[score_index]));
+            }
+            bfloat t0 = bfloat(0.0f);
+            t0 = bfloat(float(products[0]) + float(t0));
+            t0 = bfloat(float(products[8]) + float(t0));
+            bfloat t1 = bfloat(0.0f);
+            t1 = bfloat(float(products[1]) + float(t1));
+            t1 = bfloat(float(products[9]) + float(t1));
+            bfloat accumulator = bfloat(float(t1) + float(t0));
+            _Pragma("unroll")
+            for (int expert = 2; expert < 8; ++expert) {
+                const bfloat slot = bfloat(float(products[expert]) + 0.0f);
+                accumulator = bfloat(float(slot) + float(accumulator));
+            }
+            const bfloat g = gate[row];
+            const bfloat s = Qwen4CombineSigmoid()(g);
+            const bfloat weighted = s * shared[output_index];
+            combined[output_index] = accumulator + weighted;
+            """,
+        header: """
+            struct Qwen4CombineSigmoid {
+              template <typename U>
+              U operator()(U x) thread {
+                auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+                return (x < 0) ? y : 1 - y;
+              }
+            };
+            """,
+        ensureRowContiguous: true)
 
     private static let combineKernel = MLXFast.metalKernel(
         name: "qwen4_a3b_combine_shared_bf16_exact",

@@ -1028,6 +1028,10 @@ final class Qwen4ExpAttention: Module {
     /// `Qwen4ExpDecodeSelector` (`qwen4_moe`).
     let decodeSelector: Bool
     let selectorV2: Bool
+    /// Resolved selector flags for the verify / crossover / canonical-column
+    /// call sites: `false, false` unless `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD=1`.
+    let forwardedDecodeSelector: Bool
+    let forwardedSelectorV2: Bool
     /// Sparse windows copy their selected K/V rows with one slot-computing
     /// gather (`Qwen4ExpCompactQSA.fusedGatherEnvFlag`, `qwen4_moe`).
     let fusedGather: Bool
@@ -1080,6 +1084,10 @@ final class Qwen4ExpAttention: Module {
         self.selectorV2 =
             args.indexerCompressRatio == Qwen4ExpNativeIndexer.maskRatio
             && Qwen4ExpDecodeSelector.usesV2(modelType: args.modelType)
+        let forwarded = Qwen4ExpDecodeSelector.forwardedFlags(
+            decodeSelector: decodeSelector, selectorV2: selectorV2)
+        self.forwardedDecodeSelector = forwarded.decodeSelector
+        self.forwardedSelectorV2 = forwarded.selectorV2
         self.fusedGather = Qwen4ExpCompactQSA.fusedGatherApplies(modelType: args.modelType)
         self.decodeCore = Qwen4ExpDecodePV.applies(modelType: args.modelType)
         self.decodeQK = Qwen4ExpDecodePV.qkApplies(modelType: args.modelType)
@@ -1639,7 +1647,9 @@ final class Qwen4ExpAttention: Module {
                 applyIndexRope: { states, positions in
                     self.applyIndexRope(states, positions: positions)
                 },
-                incrementalDecode: pooledIncrementalDecode)
+                incrementalDecode: pooledIncrementalDecode,
+                decodeSelector: forwardedDecodeSelector,
+                selectorV2: forwardedSelectorV2)
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
         if longContextText, let gatheredCache,
@@ -1667,7 +1677,9 @@ final class Qwen4ExpAttention: Module {
                 applyIndexRope: { states, positions in
                     self.applyIndexRope(states, positions: positions)
                 },
-                incrementalDecode: pooledIncrementalDecode)
+                incrementalDecode: pooledIncrementalDecode,
+                decodeSelector: forwardedDecodeSelector,
+                selectorV2: forwardedSelectorV2)
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
         if Qwen4ExpCompactQSA.enabled(), indexerReady, let indexQueries,
@@ -1723,7 +1735,9 @@ final class Qwen4ExpAttention: Module {
                 indexerHeadDim: indexer.headDim,
                 compressRatio: indexer.compressRatio,
                 tokenBudget: indexer.tokenBudget,
-                minKeyTokens: Qwen4ExpGatheredQSA.verifyMinKeyTokens())
+                minKeyTokens: Qwen4ExpGatheredQSA.verifyMinKeyTokens(),
+                decodeSelector: forwardedDecodeSelector,
+                selectorV2: forwardedSelectorV2)
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
         if longContextText {
@@ -1843,7 +1857,7 @@ final class Qwen4ExpAttention: Module {
                     indexerHeadDim: indexer.headDim,
                     compressRatio: indexer.compressRatio,
                     tokenBudget: indexer.tokenBudget,
-                    decodeSelector: selectorV2)
+                    decodeSelector: selectorV2, selectorV2: selectorV2)
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
@@ -2176,7 +2190,8 @@ final class Qwen4ExpDecoderLayer: Module {
         _mlp.wrappedValue = Qwen35SparseMoeBlock(
             bridge,
             fuseGateUp: fuseGateUp,
-            weightedReductionProfile: .qwen4ProductionSwiGLU)
+            weightedReductionProfile: .qwen4ProductionSwiGLU,
+            qwen4ModelType: args.modelType)
         if hasPLE, let pleIndex = args.pleLayerIds.firstIndex(of: layerIdx + 1) {
             _ple.wrappedValue = Qwen4ExpPLELayer(
                 args, layerIndex: layerIdx, pleIndex: pleIndex, mmap: mmapPLE)

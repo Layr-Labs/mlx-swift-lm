@@ -14,7 +14,9 @@ extension Qwen4ExpGatheredQSA {
         compressRatio: Int, tokenBudget: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
-        incrementalDecode: Bool = false
+        incrementalDecode: Bool = false,
+        decodeSelector: Bool = false,
+        selectorV2: Bool = false
     ) -> MLXArray {
         let length = queries.dim(2)
         let offset = keys.dim(2) - length
@@ -39,7 +41,8 @@ extension Qwen4ExpGatheredQSA {
                     indexQueries: indexQueries[0..., range, 0..., 0...],
                     pooledIndexKeys: pooled, queryHeads: queryHeads, kvHeads: kvHeads,
                     headDim: headDim, indexerHeadDim: indexerHeadDim,
-                    compressRatio: compressRatio, tokenBudget: tokenBudget))
+                    compressRatio: compressRatio, tokenBudget: tokenBudget,
+                    decodeSelector: decodeSelector, selectorV2: selectorV2))
         }
         return concatenated(columns, axis: 1)
     }
