@@ -220,6 +220,24 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
     }
 
+    func testSingleRemainingOutputCannotBuyDrafts() throws {
+        for grid in [2048, 4096] {
+            for hold in [0, 2] {
+                for accept in [false, true] {
+                    for depth in 0 ... 3 {
+                        try simulate(
+                            grid: grid, batch: 1, hold: hold, accept: accept, limit: 3,
+                            depth: depth, length: grid + 64, trailing: grid - 65
+                        ) { live, forecast, _, _ in
+                            XCTAssertEqual(live, 2 * grid)
+                            XCTAssertEqual(forecast, live)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testSurvivorsWidenDuringHoldsAndWholeFallback() throws {
         for grid in [2048, 4096] {
             for layers in [0, 2] {

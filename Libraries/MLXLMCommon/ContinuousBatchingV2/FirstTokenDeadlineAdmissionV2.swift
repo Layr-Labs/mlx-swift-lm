@@ -1473,11 +1473,12 @@ extension SchedulerV2 {
                         else {
                             return .unbounded(reason: .projectionArithmetic)
                         }
-                        // Only eligible rows share the production output clamp.
-                        // Bound each separately: a short row can be ineligible
-                        // or already retired while its peers still speculate.
-                        let width = min(
-                            speculativeWidth, max(1, row.maxTokens - row.generatedTokens))
+                        // Custom planners without the MTP gates can offer the full width.
+                        // A short ineligible row cannot constrain eligible peers.
+                        let width =
+                            speculationDepthCeiling == nil
+                            ? speculativeWidth
+                            : min(speculativeWidth, max(1, row.maxTokens - row.generatedTokens))
                         count = width <= budget ? width : 1
                     } else {
                         count = 1
