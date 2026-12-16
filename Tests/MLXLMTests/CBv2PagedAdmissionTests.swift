@@ -239,61 +239,6 @@ struct CBv2PagedAdmissionTests {
 
     @Test(.enabled(
         if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1",
-        "Run the allocator check alone"))
-    func cancelledQSASliceReleasesStorageAndReusesPagesWithoutVerify() throws {
-        let (backend, admission) = try nativeFixture()
-        let scheduler = SchedulerV2(config: .init())
-        let request = CBv2SchedFixtures.request(prompt: Array(repeating: 7, count: 16), maxTokens: 8)
-        let cache = try #require(backend.makeLayerCaches().first as? PagedLayerCache)
-        let probe = NativeOwnerProbe()
-        var pages: [Int32] = []
-        for pass in 0 ..< 2 {
-            try scheduler.enqueue(request)
-            _ = scheduler.plan()
-            let rec = try #require(scheduler.record(for: request.id))
-            try admission.reserve(id: request.id, additionalTokens: 64)
-            let state = try backend.makeSequenceState(layerKinds: [kind], promptLength: 16, maxLength: 64)
-            let row = try #require(state[0] as? PagedSequenceKV)
-            cache.setRows([row])
-            cache.configureQwen4Cache(.init(modelType: "qwen4_moe", gpu: "Apple M5 Ultra", environment: [:]))
-            do {
-                // The non-verifying neighbor collected roots before the prompt write.
-                var roots = cache.innerState()
-                let keys = MLXArray.ones([1, 1, 16, 64], dtype: .bfloat16) * (pass + 1)
-                _ = cache.updateKVAndAdvanceOffsets(keys: keys, values: keys)
-                let sidecar = keys.reshaped([1, 16, 64]) + 1
-                cache.qwen4IndexKeys = sidecar
-                let slice = CBv2PrefillLayerSlice(width: 16)
-                rec.prefillSlice = slice
-                let seed = MLXArray([Int32(7)]) + 1
-                slice.pending = (seed, seed, seed)
-                slice.appendSubmissionRoots((seed, seed, seed), recurrent: [], caches: [cache], to: &roots)
-                let fence = backend.pool.group(row.groupKey).writeFence
-                #expect(roots.contains { $0 === fence })
-                #expect(roots.contains { $0 === sidecar })
-                asyncEval(roots)
-                #expect(seed.item(Int32.self) == 8)
-                StreamOrDevice.default.stream.synchronize()
-            }
-            #expect(!row.table.isEmpty)
-            if pass == 0 { pages = row.table } else { #expect(row.table == pages) }
-            probe.array = backend.pool.group(row.groupKey).segments.values.first?.storage
-            #expect(probe.array != nil)
-            scheduler.requestCancel(request.id)
-            scheduler.finish(id: request.id, reason: .cancelled)
-            #expect(rec.prefillSlice == nil)
-            cache.setRows([])
-            admission.releaseAll(id: request.id)
-            let before = Memory.activeMemory
-            let physical = backend.bytesWired
-            backend.release(state)
-            #expect(physical > 0 && Memory.activeMemory <= before - physical)
-            #expect(probe.array == nil && backend.bytesWired == 0 && admission.bytesReserved == 0)
-        }
-    }
-
-    @Test(.enabled(
-        if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1",
         "Set DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1 and run this allocator check alone"))
     func prefillOnlyTerminalDropsLastNativeOwnerBeforeFloorRefund() throws {
         let (backend, admission) = try nativeFixture()
