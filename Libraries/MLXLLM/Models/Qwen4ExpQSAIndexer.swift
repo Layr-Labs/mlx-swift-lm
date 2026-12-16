@@ -194,21 +194,36 @@ enum Qwen4ExpNativeIndexer: Sendable {
     }
 
     /// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
+    /// `DARKBLOOM_QWEN4_QSA_TOPK_WIDE_COMPACT=1` sends legacy-order rows of at
+    /// most 8,192 blocks to `Qwen4ExpTopKWideCompact.kernel` (same bits/order).
     static func topKIndices(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
-        guard topKEnabled(), !isTopKDisabled else { return nil }
+        let environment = Qwen4ExpEnvironment.snapshot
+        guard topKEnabled(environment: environment), !isTopKDisabled else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
         else { return nil }
         let rows = scores.dim(1)
         let cols = scores.dim(2)
         guard rows >= 1, cols >= topK else { return nil }
-        let kernel =
-            v2
-            ? (compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel)
-            : (compactTopKEnabled() ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel)
+        let compact = compactTopKEnabled(environment: environment)
+        let kernel: MLXFast.MLXFastKernel
+        let threads: Int
+        if Qwen4ExpTopKWideCompact.applies(
+            columns: cols, v2: v2, compact: compact, environment: environment)
+        {
+            Qwen4ExpTopKWideCompactInvocation.record()
+            kernel = Qwen4ExpTopKWideCompact.kernel
+            threads = Qwen4ExpTopKWideCompact.threads
+        } else if v2 {
+            kernel = compact ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
+            threads = topKThreads
+        } else {
+            kernel = compact ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel
+            threads = topKThreads
+        }
         let output = kernel(
             [scores],
-            grid: (topKThreads * rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
+            grid: (threads * rows, 1, 1),
+            threadGroup: (threads, 1, 1),
             outputShapes: [[1, rows, topK]],
             outputDTypes: [.uint32])[0]
         if !isTopKProven {
