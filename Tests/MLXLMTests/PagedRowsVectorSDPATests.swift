@@ -59,6 +59,7 @@ struct PagedRowsVectorSDPATests {
         let cases: [[Int]] = [
             [1, 2], [31, 32, 33], [63, 64, 65, 96], [300, 61, 7, 1023],
             [100, 200, 300, 400, 500, 600, 700, 800], [1023, 1023], [5, 512, 1000, 17, 250],
+            [1024, 10, 20], [1024, 1024, 5, 6],
         ]
         for (index, counts) in cases.enumerated() {
             try Self.check(
@@ -85,6 +86,8 @@ struct PagedRowsVectorSDPATests {
     }
 
     @Test func rowsPastTheOnePassKernelAreRefused() {
+        // One short row beside a long one cannot fill a vector launch, and a
+        // batch of only long rows keeps the caller's per-row calls.
         let queries = MLXArray.zeros([2, 16, 1, 256], dtype: .bfloat16)
         let keys = MLXArray.zeros([1, 2, 2_100, 256], dtype: .bfloat16)
         #expect(
