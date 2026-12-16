@@ -56,15 +56,19 @@ extension PagedKVBackend {
         quantization: PagedKVQuantizationConfig? = nil,
         nativeLayerIndices: Set<Int> = [],
         residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
-        modelType: String? = nil
+        modelType: String? = nil,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        gpuName: String? = nil
     ) throws -> PagedKVBackend {
         let effectiveModelType = quantization == nil ? modelType : nil
+        let resolvedGPU = gpuName ?? Qwen4ExpInexactOptIn.gpuName
         let target = segmentTarget(
             modelType: effectiveModelType, maxLength: nominalMaxSequenceLength,
-            grant: admittedGrantBytes)
+            grant: admittedGrantBytes, gpu: resolvedGPU, environment: environment)
         let tailPolicy = segmentTailPolicy(
             modelType: effectiveModelType, maxLength: nominalMaxSequenceLength,
-            grant: admittedGrantBytes, segmentSizeBytes: target)
+            grant: admittedGrantBytes, segmentSizeBytes: target, gpu: resolvedGPU,
+            environment: environment)
         return try PagedKVBackend(
             layerKinds: layerKinds,
             config: PagedKVPoolConfig(

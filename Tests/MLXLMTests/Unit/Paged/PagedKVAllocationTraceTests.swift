@@ -237,25 +237,78 @@ extension UnitTests {
 
             var growing = bounded
             let cycle = [maximum + 1, 2 * maximum + 17, 16, maximum + quantum, 1, 3 * maximum + 1]
-            var highWater = 0
+            var warmedPageCount: Int?
             for _ in 0 ..< 8 {
                 for demand in cycle {
+                    let before = growing
                     let planned = try growing.adding(usablePages: demand, excluding: [])
                     let usable = planned.segmentIDs.reduce(0) {
                         $0 + planned.layout.range($1).count - 1
                     }
                     #expect(usable >= demand && usable < demand + quantum)
+                    if warmedPageCount != nil {
+                        #expect(planned.layout.pageCount == before.pageCount)
+                        #expect(
+                            planned.segmentIDs.allSatisfy { $0 < before.segmentCount },
+                            "demand \(demand) reused a retired class")
+                    }
                     growing = planned.layout
-                    highWater = max(highWater, growing.pageCount)
-                    #expect(growing.pageCount == highWater)
+                }
+                if let warmed = warmedPageCount {
+                    #expect(growing.pageCount == warmed)
+                } else {
+                    warmedPageCount = growing.pageCount
                 }
             }
+            let expectedWarmPages =
+                3 * (maximum + 1) + (quantum + 1) + (2 * quantum + 1) + (1 + 1)
+            #expect(warmedPageCount == expectedWarmPages)
+            #expect(growing.segmentCount == 6)
             var config = PagedKVPoolConfig(
                 capacityBytes: 1 << 20, maxBufferLength: 1 << 20,
                 segmentSizeBytes: 1 << 20)
             #expect(config.segmentTailPolicy == .powerOfTwo)
             config.segmentTailPolicy = .boundedQuantum
             #expect(config.segmentTailPolicy == .boundedQuantum)
+        }
+
+        @Test func checkpointImportRejectsMismatchedTailPolicyAndAcceptsMatchingEmptyStaging()
+            throws
+        {
+            let key = PagedKVGroupKey(kvHeads: 2, headDim: 64, dtype: .float16)
+            let pageSize = 16
+            let pageBytes = try key.bytesPerToken() * pageSize
+            let target = 1_025 * pageBytes
+            let legacy = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30)
+            let bounded = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30,
+                tailPolicy: .boundedQuantum)
+            let legacyGroup = PagedKVGroup(
+                key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
+                segmentLayout: legacy)
+            let boundedGroup = PagedKVGroup(
+                key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
+                segmentLayout: bounded)
+            let legacySource = CBv2PagedCheckpointStorage.Group(
+                layout: legacy, segments: [:], pages: [])
+            let boundedSource = CBv2PagedCheckpointStorage.Group(
+                layout: bounded, segments: [:], pages: [])
+            #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
+                _ = try legacyGroup.planImport(boundedSource, additionalReservedPages: 0)
+            }
+            #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
+                _ = try boundedGroup.planImport(legacySource, additionalReservedPages: 0)
+            }
+            let legacyPlan = try legacyGroup.planImport(
+                legacySource, additionalReservedPages: 0)
+            #expect(legacyPlan.importedIDs.isEmpty)
+            #expect(legacyPlan.layout.segmentTailPolicy == .powerOfTwo)
+            let boundedPlan = try boundedGroup.planImport(
+                boundedSource, additionalReservedPages: 0)
+            #expect(boundedPlan.importedIDs.isEmpty)
+            #expect(boundedPlan.layout.segmentTailPolicy == .boundedQuantum)
+            #expect(boundedPlan.layout.tailQuantumPages == 16)
         }
     }
 }
