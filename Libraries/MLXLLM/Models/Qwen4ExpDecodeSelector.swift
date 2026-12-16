@@ -35,9 +35,9 @@ enum Qwen4ExpDecodeSelector {
         modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
-        gpu == "Apple M5 Ultra" && Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
-            && enabled(environment: environment)
-            && Qwen4ExpInexactOptIn.isEnabled(versionKey, environment: environment)
+        enabled(environment: environment)
+            && Qwen4CachePolicy.sparseEnabled(
+                versionKey, modelType: modelType, gpu: gpu, environment: environment)
     }
     /// Widest query window the score strip holds (one 8-row MMA fragment).
     static let maxQueries = 8

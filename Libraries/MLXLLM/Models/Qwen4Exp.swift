@@ -1144,15 +1144,23 @@ final class Qwen4ExpAttention: Module {
         self.prefillGatherViews = Qwen4ExpPrefillMirror.gatherViewsApplies(
             modelType: args.modelType)
         self.compactVerify = Qwen4ExpCompactQSA.compactVerifyApplies(modelType: args.modelType)
+        let gpu = Qwen4ExpInexactOptIn.gpuName
+        func maxAllows(_ flag: String) -> Bool {
+            gpu != "Apple M5 Max"
+                || Qwen4CachePolicy.sparseEnabled(
+                    flag, modelType: args.modelType, gpu: gpu, environment: Qwen4ExpEnvironment.snapshot)
+        }
         self.batchedSparseRows =
-            exactMultirow && Qwen4ExpBatchedSparseQSA.applies(modelType: args.modelType)
+            exactMultirow && maxAllows(Qwen4ExpBatchedSparseQSA.environmentKey)
+            && Qwen4ExpBatchedSparseQSA.applies(modelType: args.modelType)
         self.batchedSparseSelect =
             decodeSelector && batchedSparseRows
+            && maxAllows(Qwen4ExpBatchedSparseSelect.environmentKey)
             && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
         self.batchedSparseVerify =
             selectorV2 && cachePolicy.gather && Qwen4ExpBatchedSparseQSA.verifyEnabled()
         self.wideSparseSelect =
-            selectorV2 && batchedSparseSelect
+            selectorV2 && batchedSparseSelect && gpu == "Apple M5 Ultra"
             && Qwen4ExpWideSelect.applies(modelType: args.modelType)
         self.denseDecodeRead = Qwen4ExpDenseDecodeRead.applies(modelType: args.modelType)
         self.denseRowsRead = Qwen4ExpDenseRowsRead.applies(modelType: args.modelType)

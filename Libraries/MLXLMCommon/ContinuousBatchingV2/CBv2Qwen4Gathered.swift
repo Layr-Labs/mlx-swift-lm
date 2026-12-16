@@ -17,19 +17,32 @@ package struct Qwen4CachePolicy: Sendable {
     package let mirror: Bool
     package let index: Bool
 
+    /// Ultra keeps its SDK defaults. Max requires an explicit provider opt-in.
+    package static func sparseEnabled(
+        _ flag: String, modelType: String, gpu: String, environment: [String: String]
+    ) -> Bool {
+        guard Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu) else { return false }
+        switch gpu {
+        case "Apple M5 Ultra":
+            return Qwen4ExpInexactOptIn.isEnabled(flag, environment: environment)
+        case "Apple M5 Max":
+            let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["1", "true", "yes", "on"].contains(raw ?? "")
+        default:
+            return false
+        }
+    }
+
     package init(
         modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) {
-        let qualified =
-            gpu == "Apple M5 Ultra"
-            && Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
         func enabled(_ flag: String) -> Bool {
-            qualified && Qwen4ExpInexactOptIn.isEnabled(flag, environment: environment)
+            Self.sparseEnabled(flag, modelType: modelType, gpu: gpu, environment: environment)
         }
         gather = enabled(Self.gatherFlag)
         mirror = enabled(Self.mirrorFlag)
-        index = enabled(Self.indexFlag)
+        index = gpu == "Apple M5 Ultra" && enabled(Self.indexFlag)
     }
 
     package func bind(_ cache: any CBv2AttendingLayerCache) {

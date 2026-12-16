@@ -454,8 +454,14 @@ enum Qwen4ExpBatchedSparseQSA {
 
     // MARK: Self-check
 
-    /// Only M5 Ultra is qualified. Other GPUs keep the per-row path.
-    static let verifiedArchitectures: Set<String> = ["applegpu_g17d"]
+    /// Check the chip name too: an architecture alone cannot qualify a Pro.
+    private static let verifiedChips = [
+        "applegpu_g17d": "Apple M5 Ultra", "applegpu_g17s": "Apple M5 Max",
+    ]
+    static let verifiedArchitectures = Set(verifiedChips.keys)
+    static func verified(architecture: String, gpu: String) -> Bool {
+        verifiedChips[architecture] == gpu
+    }
     /// Tests only (nil: the running GPU).
     @TaskLocal static var architectureOverride: String?
     static var architectureVerified: Bool {
@@ -463,8 +469,8 @@ enum Qwen4ExpBatchedSparseQSA {
             ?? runningArchitectureVerified
     }
     /// The running GPU's verdict, read once (every deferral asks).
-    private static let runningArchitectureVerified =
-        verifiedArchitectures.contains(GPU.deviceInfo().architecture)
+    private static let runningArchitectureVerified = verified(
+        architecture: GPU.deviceInfo().architecture, gpu: Qwen4ExpInexactOptIn.gpuName)
 
     struct Kind: Hashable, Sendable {
         let gqa: Int

@@ -100,16 +100,27 @@ struct Qwen4ExpBatchedSparseQSATests {
     }
 
     @Test func otherGPUsKeepThePerRowPath() {
-        #expect(Batched.verifiedArchitectures == ["applegpu_g17d"])
-        Batched.$architectureOverride.withValue("applegpu_g17s") {
-            #expect(!Batched.architectureVerified)
+        #expect(Batched.verifiedArchitectures == ["applegpu_g17d", "applegpu_g17s"])
+        for (architecture, gpu) in [
+            ("applegpu_g17d", "Apple M5 Ultra"), ("applegpu_g17s", "Apple M5 Max"),
+        ] {
+            #expect(Batched.verified(architecture: architecture, gpu: gpu))
+            #expect(!Batched.verified(architecture: architecture, gpu: "Apple M5 Pro"))
+            #expect(!Batched.verified(architecture: architecture, gpu: "Apple M4 Max"))
+            #expect(!Batched.verified(architecture: architecture, gpu: ""))
+            #expect(!Batched.verified(architecture: "applegpu_g99x", gpu: gpu))
+            Batched.$architectureOverride.withValue(architecture) {
+                #expect(Batched.architectureVerified)
+            }
         }
         Batched.$architectureOverride.withValue("applegpu_g99x") {
             #expect(!Batched.architectureVerified)
             let result = Batched.preCheck(gqa: 8, dtypes: [.bfloat16])
             #expect(result.checked == 0 && result.failed == 0)
         }
-        // No pending collector: no deferral either.
+    }
+
+    @Test func noCollectorKeepsThePerRowPath() {
         let backend = try? PagedKVBackend(
             layerKinds: [Self.kind],
             config: .init(capacityBytes: 8 << 20, dtype: .bfloat16, segmentSizeBytes: 1 << 20))

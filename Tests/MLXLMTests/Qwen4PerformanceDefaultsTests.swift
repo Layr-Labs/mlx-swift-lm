@@ -18,11 +18,17 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
             for flag in flags {
                 XCTAssertEqual(settings(model, ultra, [flag: "0"]), flags.map { $0 != flag })
             }
-            for gpu in ["Apple M5 Max", "Apple M4", ""] {
+            let max = "Apple M5 Max"
+            XCTAssertEqual(settings(model, max, [:]), [false, false, false])
+            XCTAssertEqual(settings(model, max, forced), [true, true, false])
+            XCTAssertEqual(settings(model, max, [Policy.gatherFlag: "1"]), [true, false, false])
+            XCTAssertEqual(settings(model, max, [Policy.mirrorFlag: "1"]), [false, true, false])
+            for gpu in ["Apple M5 Pro", "Apple M5", "Apple M4", ""] {
                 XCTAssertEqual(settings(model, gpu, forced), [false, false, false])
             }
         }
         XCTAssertEqual(settings("qwen4_exp", ultra, forced), [false, false, false])
+        XCTAssertEqual(settings("qwen4_exp", "Apple M5 Max", forced), [false, false, false])
         XCTAssertEqual(
             PagedLayerCache.mirrorCapacity(needed: 16_385, maximum: 131_072, growth: true), 36_864)
         XCTAssertEqual(
@@ -30,7 +36,7 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
                 needed: 16_385, maximum: 131_072, growth: true, bounded: true), 32_768)
     }
 
-    func testSelectorV2RequiresUltraAndBothSwitches() {
+    func testSelectorV2RequiresQualifiedChipAndBothSwitches() {
         typealias Selector = Qwen4ExpDecodeSelector
         let ultra = "Apple M5 Ultra"
         for model in ["qwen4_moe", "qwen4_moe_text"] {
@@ -39,13 +45,37 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
                 XCTAssertFalse(
                     Selector.usesV2(modelType: model, gpu: ultra, environment: [key: "0"]))
             }
-            for gpu in ["Apple M5 Max", "Apple M4 Ultra", ""] {
+            let max = "Apple M5 Max"
+            XCTAssertFalse(Selector.usesV2(modelType: model, gpu: max, environment: [:]))
+            XCTAssertTrue(Selector.usesV2(
+                modelType: model, gpu: max, environment: [Selector.versionKey: "1"]))
+            XCTAssertFalse(Selector.usesV2(
+                modelType: model, gpu: max,
+                environment: [Selector.versionKey: "1", Selector.environmentKey: "0"]))
+            for gpu in ["Apple M5 Pro", "Apple M5", "Apple M4 Ultra", ""] {
                 XCTAssertFalse(
                     Selector.usesV2(
                         modelType: model, gpu: gpu, environment: [Selector.versionKey: "1"]))
             }
         }
         XCTAssertFalse(Selector.usesV2(modelType: "qwen4_exp", gpu: ultra, environment: [:]))
+    }
+
+    func testMaxSparseRowSwitchesRequireProviderOptIn() {
+        for flag in [Qwen4ExpBatchedSparseQSA.environmentKey, Qwen4ExpBatchedSparseSelect.environmentKey] {
+            func enabled(_ gpu: String, _ value: String?) -> Bool {
+                Qwen4CachePolicy.sparseEnabled(
+                    flag, modelType: "qwen4_moe", gpu: gpu, environment: value.map { [flag: $0] } ?? [:])
+            }
+            XCTAssertTrue(enabled("Apple M5 Ultra", nil))
+            XCTAssertTrue(enabled("Apple M5 Max", "1"))
+            for value in [nil, "0", "off", "", "unknown"] as [String?] {
+                XCTAssertFalse(enabled("Apple M5 Max", value))
+            }
+            for gpu in ["Apple M5 Pro", "Apple M4 Max", ""] {
+                XCTAssertFalse(enabled(gpu, "1"))
+            }
+        }
     }
 
     func testNaxAttentionRequiresFixedGeometry() {
