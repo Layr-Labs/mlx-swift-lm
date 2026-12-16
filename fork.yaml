@@ -647,9 +647,13 @@ def:
             measured how MLX's prebuilt rope and softmax round; outputs keep their bits. The approximate-GELU
             products run as one kernel (`ExactGeGLU`, checked against `compiledGeGLU` on every bf16/f16 gate
             value), and the feed-forward tail forms the experts' weighted sum as `weightedExpertSum` does.
+            The Gemma 4 vision tower's 2D position embedding can gather table rows instead of
+            multiplying a one-hot position matrix (`DARKBLOOM_GEMMA4_VISION_POS_GATHER=1`, default
+            off; unset keeps the one-hot matmul).
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
             - "changelog.d/gemma4-lattice-decode.md"
+            - "changelog.d/gemma4-vision-position-embedding-gather.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
             - "changelog.d/exact-fused-norms.md"

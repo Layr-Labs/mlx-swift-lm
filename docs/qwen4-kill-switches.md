@@ -254,6 +254,7 @@ value does.
 | `DARKBLOOM_QWEN4_QSA_LAYER_SYNC` | off | an `on` word: `eval` every gathered layer and clear the cache past 32K keys (the early SIGKILL workaround) | `on` |
 | `DARKBLOOM_QWEN4_QSA_DECODE_GATHER` | off | an `on` word: singleton decode gathers selected tokens into SDPA. **DEBUG-only** (failed exact parity) | `on` |
 | `DARKBLOOM_QWEN4_QSA_DECODE_OUTPUT_PARTITIONS`, `DARKBLOOM_QWEN4_QSA_VERIFY_OUTPUT_PARTITIONS` | 1 | `2` or `4` output partitions for singleton decode / verify (lab arms) | `1`, `2`, `4` |
+| `DARKBLOOM_GEMMA4_VISION_POS_GATHER` | off | an `on` word: the Gemma 4 (`gemma4`) vision tower gathers each patch's 2D position embedding rows directly from `position_embedding_table` (`take` along the table axis) instead of multiplying a one-hot `[B, n, 2, positionEmbeddingSize]` matrix by the table and summing the two axes. For a 280-soft-token image that one-hot is about 206 MB of float32 and its matmul about 79 GFLOP; the gather reads the same rows in the table dtype and produces the same sums (the one-hot entries are exact 0/1 and each coordinate selects one row; out-of-range or negative coordinates and `padPos` rows are zero as before). Gemma 4 `gemma4` vision contract only (`Gemma4` image/video paths and `perImageVisionFeatures`/`perVideoFrameVisionFeatures`); `gemma4_unified` and DiffusionGemma keep their paths, and unset or any other word keeps the parent one-hot matmul byte for byte | `on` |
 
 ### Tuning numbers
 
