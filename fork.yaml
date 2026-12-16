@@ -205,10 +205,18 @@ def:
             core (`PagedKernelSmokePlan`); owners that drive their own steps check, finish and discard
             them through `PagedKVBackend` as the engine does.
             A non-native checkpoint import grows its suffix backing as admission does (host-zeroed eligible segments when configured).
+            Opt-in `DARKBLOOM_QWEN4_PAGED_SEGMENT_TAIL=1` (default off, exact `1` only;
+            qualified unquantized M5 A3B pools with the 512 MiB target) uses full segments
+            plus one bounded-quantum tail padded to `maximumUsablePages / 64` usable pages
+            for demands past one full segment, keeping the minimum segment count and gather
+            binding passes; padded ranges are charged and checkpoint import rejects the
+            other layout, while the parent power-of-two layout is unchanged when off.
             `docs/runtime-kv-quantization.md` defines the storage and completion contracts.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"
             - "changelog.d/paged-import-host-zeroed-growth.md"
+            - "changelog.d/qwen4-paged-segment-bounded-tail.md"
+            - "Tests/MLXLMTests/Unit/Paged/PagedKVAllocationTraceTests.swift"
             - "docs/runtime-kv-quantization.md"
         - title: "Prefix checkpoints"
           description: |
