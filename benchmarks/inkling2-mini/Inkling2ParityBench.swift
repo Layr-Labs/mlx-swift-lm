@@ -574,6 +574,31 @@ func runSingleRequest(
         footprintBytes: footprint)
 }
 
+struct ConcurrentReqStat: Sendable, Equatable {
+    let index: Int
+    let tokens: [Int]
+    let firstStamp: Double
+    let lastStamp: Double
+}
+
+func orderConcurrentReqStats(_ stats: [ConcurrentReqStat]) -> [ConcurrentReqStat] {
+    stats.sorted { $0.index < $1.index }
+}
+
+struct ConcurrentBatchResult {
+    let wallSeconds: Double
+    let decodeWallSeconds: Double
+    let totalTokens: Int
+    let totalDecodeTokens: Int
+    let perReqTokens: [[Int]]
+    let perReqTokS: [Double]
+    let ttfts: [Double]
+    let mtpMetrics: CBv2MTPMetrics?
+    let peakMemBytes: Int
+    let activeMemBytes: Int
+    let footprintBytes: Int
+}
+
 func runConcurrentBatch(
     model: Inkling2VLM,
     drafter: Inkling2DSparkDrafter?,
@@ -582,18 +607,7 @@ func runConcurrentBatch(
     fixedDraftTokens: Int? = nil,
     chunk: Int = 2048,
     capacityBytes: Int = 8 << 30
-) async throws -> (
-    wallSeconds: Double,
-    decodeWallSeconds: Double,
-    totalTokens: Int,
-    totalDecodeTokens: Int,
-    perReqTokS: [Double],
-    ttfts: [Double],
-    mtpMetrics: CBv2MTPMetrics?,
-    peakMemBytes: Int,
-    activeMemBytes: Int,
-    footprintBytes: Int
-) {
+) async throws -> ConcurrentBatchResult {
     let c = prompts.count
     let engine = try makeInklingEngine(
         model: model,
@@ -622,16 +636,10 @@ func runConcurrentBatch(
         throw error
     }
 
-    struct ReqStat: Sendable {
-        let count: Int
-        let firstStamp: Double
-        let lastStamp: Double
-    }
-
     let roleLabel = drafter == nil ? "target" : "dspark"
-    let stats: [ReqStat]
+    let rawStats: [ConcurrentReqStat]
     do {
-        stats = try await withThrowingTaskGroup(of: ReqStat.self) { group in
+        rawStats = try await withThrowingTaskGroup(of: ConcurrentReqStat.self) { group in
             for (idx, stream) in streams.enumerated() {
                 group.addTask {
                     let collected = try await collectVerifiedEventStream(
@@ -640,11 +648,11 @@ func runConcurrentBatch(
                         context: "concurrent_batch(\(roleLabel),c=\(c),req=\(idx + 1))")
                     let first = collected.stamps.first ?? 0.0
                     let last = collected.stamps.last ?? first
-                    return ReqStat(
-                        count: collected.tokens.count, firstStamp: first, lastStamp: last)
+                    return ConcurrentReqStat(
+                        index: idx, tokens: collected.tokens, firstStamp: first, lastStamp: last)
                 }
             }
-            var out: [ReqStat] = []
+            var out: [ConcurrentReqStat] = []
             for try await s in group { out.append(s) }
             return out
         }
@@ -652,14 +660,16 @@ func runConcurrentBatch(
         await engine.shutdown()
         throw error
     }
+    let stats = orderConcurrentReqStats(rawStats)
     let wall = elapsedSeconds(since: start)
     let minFirst = stats.map(\.firstStamp).min() ?? 0
     let maxLast = stats.map(\.lastStamp).max() ?? wall
     let decodeWall = max(maxLast - minFirst, 0.0)
-    let totalTokens = stats.reduce(0) { $0 + $1.count }
-    let totalDecodeTokens = stats.reduce(0) { $0 + max($1.count - 1, 0) }
+    let perReqTokens = stats.map(\.tokens)
+    let totalTokens = stats.reduce(0) { $0 + $1.tokens.count }
+    let totalDecodeTokens = stats.reduce(0) { $0 + max($1.tokens.count - 1, 0) }
     let perReqTokS = stats.map { s -> Double in
-        safeRate(count: max(s.count - 1, 0), seconds: s.lastStamp - s.firstStamp)
+        safeRate(count: max(s.tokens.count - 1, 0), seconds: s.lastStamp - s.firstStamp)
     }
     let ttfts = stats.map(\.firstStamp)
     let metrics = engine.mtpMetricsSnapshot()
@@ -667,10 +677,18 @@ func runConcurrentBatch(
     let active = Memory.activeMemory
     let footprint = physFootprintBytes()
     await engine.shutdown()
-    return (
-        wall, decodeWall, totalTokens, totalDecodeTokens, perReqTokS, ttfts, metrics, peak, active,
-        footprint
-    )
+    return ConcurrentBatchResult(
+        wallSeconds: wall,
+        decodeWallSeconds: decodeWall,
+        totalTokens: totalTokens,
+        totalDecodeTokens: totalDecodeTokens,
+        perReqTokens: perReqTokens,
+        perReqTokS: perReqTokS,
+        ttfts: ttfts,
+        mtpMetrics: metrics,
+        peakMemBytes: peak,
+        activeMemBytes: active,
+        footprintBytes: footprint)
 }
 
 func renderTextPrompt(_ text: String, tokenizer: any MLXLMCommon.Tokenizer) throws -> [Int] {
@@ -831,10 +849,55 @@ struct Inkling2ParityBench {
         }
     }
 
+    struct ConcurrencyParityOutcome: Equatable {
+        let concurrency: Int
+        let requestCountMatched: Bool
+        let exactParity: Bool
+        let matchedRequests: Int
+        let perRequestExact: [Bool]
+        let firstDiffIndices: [Int]
+        let targetSHA256s: [String]
+        let dsparkSHA256s: [String]
+        let speculationActive: Bool
+    }
+
+    static func evaluateConcurrencyParity(
+        concurrency: Int,
+        targetTokens: [[Int]],
+        dsparkTokens: [[Int]],
+        metrics: CBv2MTPMetrics?
+    ) -> ConcurrencyParityOutcome {
+        let countMatched = targetTokens.count == concurrency && dsparkTokens.count == concurrency
+        let pairCount = min(targetTokens.count, dsparkTokens.count)
+        var perReqExact: [Bool] = []
+        var firstDiffs: [Int] = []
+        perReqExact.reserveCapacity(pairCount)
+        firstDiffs.reserveCapacity(pairCount)
+        for idx in 0 ..< pairCount {
+            let eq = dsparkTokens[idx] == targetTokens[idx]
+            perReqExact.append(eq)
+            firstDiffs.append(firstDiffIndex(dsparkTokens[idx], targetTokens[idx]))
+        }
+        let matchedCount = perReqExact.filter { $0 }.count
+        let allExact = countMatched && matchedCount == concurrency
+        let act = SpeculationActivity(metrics)
+        return ConcurrencyParityOutcome(
+            concurrency: concurrency,
+            requestCountMatched: countMatched,
+            exactParity: allExact,
+            matchedRequests: matchedCount,
+            perRequestExact: perReqExact,
+            firstDiffIndices: firstDiffs,
+            targetSHA256s: targetTokens.map(tokenSHA256),
+            dsparkSHA256s: dsparkTokens.map(tokenSHA256),
+            speculationActive: act.active)
+    }
+
     struct ParityFailureTracker: Equatable {
         private(set) var failures: [String] = []
 
         var passed: Bool { failures.isEmpty }
+        var exitCode: Int32 { passed ? 0 : 1 }
 
         mutating func record(_ name: String, passed ok: Bool) {
             if !ok {
@@ -854,6 +917,19 @@ struct Inkling2ParityBench {
             record(
                 "\(caseName):speculation_inactive(drafted=\(m.draftedTokens),rounds=\(m.rounds))",
                 passed: m.draftedTokens > 0 && m.rounds > 0)
+        }
+
+        mutating func recordConcurrencyParity(
+            _ outcome: ConcurrencyParityOutcome, metrics: CBv2MTPMetrics?
+        ) {
+            let prefix = "concurrency/c=\(outcome.concurrency)"
+            record(
+                "\(prefix):request_count_mismatch(expected=\(outcome.concurrency),target=\(outcome.targetSHA256s.count),dspark=\(outcome.dsparkSHA256s.count))",
+                passed: outcome.requestCountMatched)
+            for (idx, exact) in outcome.perRequestExact.enumerated() {
+                record("\(prefix)/req=\(idx):exact_parity=false", passed: exact)
+            }
+            recordSpeculationActive(caseName: prefix, metrics: metrics)
         }
 
         mutating func recordLogprobsParity(
@@ -1147,7 +1223,103 @@ struct Inkling2ParityBench {
             failures.append("wrong error type for missing .finished event: \(error)")
         }
 
-        // 6. Env snapshot captures INKLING2_* and INK2_*.
+        // 6. Concurrency c>1 deterministic request ordering, per-request token parity,
+        // and failure/inactive-speculation exit-code logic.
+        let unorderedStats = [
+            ConcurrentReqStat(index: 2, tokens: [30, 31], firstStamp: 0.3, lastStamp: 0.6),
+            ConcurrentReqStat(index: 0, tokens: [10, 11], firstStamp: 0.1, lastStamp: 0.4),
+            ConcurrentReqStat(index: 3, tokens: [40, 41], firstStamp: 0.4, lastStamp: 0.7),
+            ConcurrentReqStat(index: 1, tokens: [20, 21], firstStamp: 0.2, lastStamp: 0.5),
+        ]
+        let orderedStats = orderConcurrentReqStats(unorderedStats)
+        check(
+            orderedStats.map(\.index) == [0, 1, 2, 3],
+            "orderConcurrentReqStats must restore request submission order")
+        check(
+            orderedStats.map(\.tokens) == [[10, 11], [20, 21], [30, 31], [40, 41]],
+            "orderConcurrentReqStats must keep per-request tokens paired with request index")
+
+        var activeMetrics = CBv2MTPMetrics()
+        activeMetrics.rounds = 4
+        activeMetrics.draftedTokens = 16
+        activeMetrics.acceptedTokens = 12
+
+        let c4Target = [[10, 11, 12], [20, 21, 22], [30, 31, 32], [40, 41, 42]]
+        let c4MatchOutcome = evaluateConcurrencyParity(
+            concurrency: 4,
+            targetTokens: c4Target,
+            dsparkTokens: c4Target,
+            metrics: activeMetrics)
+        var c4PassTracker = ParityFailureTracker()
+        c4PassTracker.recordConcurrencyParity(c4MatchOutcome, metrics: activeMetrics)
+        check(
+            c4MatchOutcome.exactParity && c4MatchOutcome.matchedRequests == 4
+                && c4MatchOutcome.speculationActive
+                && c4MatchOutcome.firstDiffIndices == [-1, -1, -1, -1],
+            "matching c=4 batch with active speculation must report exact parity")
+        check(
+            c4PassTracker.passed && c4PassTracker.exitCode == 0,
+            "matching c=4 batch with active speculation must exit 0")
+
+        let c4MismatchTokens = [[10, 11, 12], [20, 21, 22], [30, 99, 32], [40, 41, 42]]
+        let c4MismatchOutcome = evaluateConcurrencyParity(
+            concurrency: 4,
+            targetTokens: c4Target,
+            dsparkTokens: c4MismatchTokens,
+            metrics: activeMetrics)
+        var c4MismatchTracker = ParityFailureTracker()
+        c4MismatchTracker.recordConcurrencyParity(c4MismatchOutcome, metrics: activeMetrics)
+        check(
+            !c4MismatchOutcome.exactParity && c4MismatchOutcome.matchedRequests == 3
+                && c4MismatchOutcome.perRequestExact == [true, true, false, true]
+                && c4MismatchOutcome.firstDiffIndices == [-1, -1, 1, -1],
+            "single-request divergence in c=4 batch must pinpoint request 2 at token index 1")
+        check(
+            !c4MismatchTracker.passed && c4MismatchTracker.exitCode == 1
+                && c4MismatchTracker.failures == ["concurrency/c=4/req=2:exact_parity=false"],
+            "c=4 token mismatch must fail tracker with exit code 1, got \(c4MismatchTracker.failures)"
+        )
+
+        let c4CountMismatchOutcome = evaluateConcurrencyParity(
+            concurrency: 4,
+            targetTokens: c4Target,
+            dsparkTokens: Array(c4Target.prefix(3)),
+            metrics: activeMetrics)
+        var c4CountTracker = ParityFailureTracker()
+        c4CountTracker.recordConcurrencyParity(c4CountMismatchOutcome, metrics: activeMetrics)
+        check(
+            !c4CountMismatchOutcome.requestCountMatched && !c4CountMismatchOutcome.exactParity
+                && c4CountTracker.exitCode == 1,
+            "c=4 request count mismatch must fail tracker with exit code 1")
+
+        var inactiveMetrics = CBv2MTPMetrics()
+        inactiveMetrics.rounds = 2
+        inactiveMetrics.draftedTokens = 0
+        let c4InactiveOutcome = evaluateConcurrencyParity(
+            concurrency: 4,
+            targetTokens: c4Target,
+            dsparkTokens: c4Target,
+            metrics: inactiveMetrics)
+        var c4InactiveTracker = ParityFailureTracker()
+        c4InactiveTracker.recordConcurrencyParity(c4InactiveOutcome, metrics: inactiveMetrics)
+        check(
+            c4InactiveOutcome.exactParity && !c4InactiveOutcome.speculationActive
+                && !c4InactiveTracker.passed && c4InactiveTracker.exitCode == 1,
+            "inactive speculation at c=4 must fail tracker with exit code 1 even when tokens match")
+
+        let c2NilOutcome = evaluateConcurrencyParity(
+            concurrency: 2,
+            targetTokens: Array(c4Target.prefix(2)),
+            dsparkTokens: Array(c4Target.prefix(2)),
+            metrics: nil)
+        var c2NilTracker = ParityFailureTracker()
+        c2NilTracker.recordConcurrencyParity(c2NilOutcome, metrics: nil)
+        check(
+            !c2NilOutcome.speculationActive && !c2NilTracker.passed && c2NilTracker.exitCode == 1
+                && c2NilTracker.failures == ["concurrency/c=2:mtp_metrics=nil"],
+            "nil mtpMetrics at c=2 must fail tracker with exit code 1")
+
+        // 7. Env snapshot captures INKLING2_* and INK2_*.
         let snap = activeInklingEnvSnapshot([
             "INKLING2_DSPARK_BITS": "4",
             "INK2_PREFILL_TUNE_GRID": "1",
@@ -1946,15 +2118,17 @@ struct Inkling2ParityBench {
 
         // Run all target-only concurrency levels BEFORE loading/prewarming drafter so
         // `physFootprintBytes()` is uncontaminated by drafter weights/prewarm.
+        var targetTokensByLevelIndex: [Int: [[Int]]] = [:]
         if sweepKind == "both" || sweepKind == "target" {
             _ = try await runSingleRequest(
                 model: model, drafter: nil, promptTokens: allPrompts[0], maxTokens: 32,
                 chunk: chunk)
-            for c in levels {
+            for (levelIdx, c) in levels.enumerated() {
                 let batch = (0 ..< c).map { allPrompts[$0 % allPrompts.count] }
                 await waitForNominalThermalIfRequested(env: env)
                 let r = try await runConcurrentBatch(
                     model: model, drafter: nil, prompts: batch, maxTokens: maxTok, chunk: chunk)
+                targetTokensByLevelIndex[levelIdx] = r.perReqTokens
                 emitJSON([
                     "kind": "concurrency_target",
                     "label": label,
@@ -1968,6 +2142,7 @@ struct Inkling2ParityBench {
                         count: r.totalDecodeTokens, seconds: r.decodeWallSeconds),
                     "mean_per_req_tok_s": r.perReqTokS.reduce(0, +) / Double(max(c, 1)),
                     "median_ttft_s": median(r.ttfts),
+                    "per_req_sha256": r.perReqTokens.map(tokenSHA256),
                     "active_gib": gib(r.activeMemBytes),
                     "cache_gib": gib(Memory.cacheMemory),
                     "peak_gib": gib(r.peakMemBytes),
@@ -1980,20 +2155,17 @@ struct Inkling2ParityBench {
             let drafter = try loadDrafterIfNeeded(
                 modelURL: modelURL, model: model, noDrafter: noDrafter, chunk: chunk)
         {
+            var tracker = ParityFailureTracker()
             _ = try await runSingleRequest(
                 model: model, drafter: drafter, promptTokens: allPrompts[0], maxTokens: 32,
                 chunk: chunk)
-            for c in levels {
+            for (levelIdx, c) in levels.enumerated() {
                 let batch = (0 ..< c).map { allPrompts[$0 % allPrompts.count] }
                 await waitForNominalThermalIfRequested(env: env)
                 let r = try await runConcurrentBatch(
                     model: model, drafter: drafter, prompts: batch, maxTokens: maxTok, chunk: chunk)
                 let act = SpeculationActivity(r.mtpMetrics)
-                guard r.mtpMetrics != nil else {
-                    fputs("Error: concurrency_dspark (c=\(c)) returned nil mtpMetrics.\n", stderr)
-                    Foundation.exit(1)
-                }
-                emitJSON([
+                var record: [String: Any] = [
                     "kind": "concurrency_dspark",
                     "label": label,
                     "concurrency": c,
@@ -2019,7 +2191,42 @@ struct Inkling2ParityBench {
                     "cache_gib": gib(Memory.cacheMemory),
                     "peak_gib": gib(r.peakMemBytes),
                     "footprint_gib": gib(r.footprintBytes),
-                ])
+                ]
+                if sweepKind == "both" {
+                    let targetTokens = targetTokensByLevelIndex[levelIdx] ?? []
+                    let outcome = evaluateConcurrencyParity(
+                        concurrency: c,
+                        targetTokens: targetTokens,
+                        dsparkTokens: r.perReqTokens,
+                        metrics: r.mtpMetrics)
+                    tracker.recordConcurrencyParity(outcome, metrics: r.mtpMetrics)
+                    record["exact_parity"] = outcome.exactParity
+                    record["matched_requests"] = outcome.matchedRequests
+                    record["per_req_exact_parity"] = outcome.perRequestExact
+                    record["per_req_first_diff_idx"] = outcome.firstDiffIndices
+                    record["target_per_req_sha256"] = outcome.targetSHA256s
+                    record["dspark_per_req_sha256"] = outcome.dsparkSHA256s
+                } else {
+                    tracker.recordSpeculationActive(
+                        caseName: "concurrency/c=\(c)", metrics: r.mtpMetrics)
+                    record["per_req_sha256"] = r.perReqTokens.map(tokenSHA256)
+                }
+                emitJSON(record)
+            }
+            emitJSON([
+                "kind": "parity_summary",
+                "suite": "concurrency-suite",
+                "label": label,
+                "passed": tracker.passed,
+                "failed_count": tracker.failures.count,
+                "failed_cases": tracker.failures,
+            ])
+            if !tracker.passed {
+                fputs(
+                    "Concurrency parity suite FAILED (\(tracker.failures.count) check(s)): "
+                        + tracker.failures.joined(separator: ", ") + "\n",
+                    stderr)
+                Foundation.exit(tracker.exitCode)
             }
         }
     }

@@ -54,9 +54,11 @@ DARKBLOOM_PREWARM_ALL=1 BENCH_LABEL=ks-prewarm1 \
   .build/release/Inkling2ParityBench diag-parity
 ```
 
-Note: `parity-suite` and `diag-parity` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, missing/inactive speculation, or unstaged/unconsumed prefix cache). PR 1–5 opt-in M5 NAX, resident-memory, DSpark optimization, and prewarm switches (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_*`, `DARKBLOOM_PREWARM_ALL`) default OFF and require explicit env opt-in on bare-metal M5 runs.
+Note: `parity-suite`, `diag-parity`, and `concurrency-suite` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, missing/inactive speculation, or unstaged/unconsumed prefix cache). PR 1–5 opt-in M5 NAX, resident-memory, DSpark optimization, and prewarm switches (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_*`, `DARKBLOOM_PREWARM_ALL`) default OFF and require explicit env opt-in on bare-metal M5 runs.
 
-### 3. Single-Stream & Concurrency Sweeps (`c=1/2/4/8`)
+### 3. Single-Stream & Concurrency Parity + Throughput Sweeps (`c=1/2/4/8`)
+
+`concurrency-suite` runs all target-only levels before loading/prewarming the drafter (keeping `physFootprintBytes()` uncontaminated), retains per-request tokens in deterministic request order (`0 ..< c`), compares DSpark against target for **every request at every `c`** (`c=1/2/4/8`), asserts speculation was active (`draftedTokens > 0 && rounds > 0`), emits per-`c` parity fields (`exact_parity`, `matched_requests`, `per_req_exact_parity`, `per_req_first_diff_idx`, per-request SHA-256 hashes) plus a final `parity_summary`, and exits non-zero (`1`) on any per-request token mismatch or inactive speculation.
 
 Set `REQUIRE_NOMINAL_THERMAL=1` to wait for `ProcessInfo.processInfo.thermalState == .nominal` before each measured leg:
 
@@ -68,6 +70,8 @@ REQUIRE_NOMINAL_THERMAL=1 CONCURRENCY_LEVELS=1,2,4,8 BENCH_LABEL=inkling2-concur
   .build/release/Inkling2ParityBench concurrency-suite
 ```
 
-## Raw Receipts (`m5-max-128g-results/`)
+## Validation Status & Raw Receipts (`m5-max-128g-results/`)
 
-See `m5-max-128g-results/README.md` for receipt capture status. Raw M5 Max 128 GiB JSONL logs (`main` vs `main + PR 1..5`) are captured on bare-metal M5 Max prior to undrafting PR 5, and bare-metal M5 Ultra `c=1/2/4/8` sweeps remain an explicit pre-promotion rollout gate.
+- **Current validation:** M4 Max local unit/GPU tests and model-free `--self-test` / `describe` only.
+- **Draft gate (M5 Max):** PR #611 stays in **Draft** until real-weights M5 Max 128 GiB `parity-suite`, `concurrency-suite` (per-request `c=1/2/4/8` parity), and kill-switch JSONL logs are captured and attached in `m5-max-128g-results/`.
+- **M5 Ultra status:** Bare-metal **M5 Ultra `c=1/2/4/8` has not been tested yet** and remains a separate pre-promotion rollout gate. See `m5-max-128g-results/README.md`.
