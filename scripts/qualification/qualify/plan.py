@@ -47,7 +47,6 @@ GATE_KEYS = {
     "exact_tokens",
     "min_speedup",
     "ci_lower_min",
-    "require_ci_lower",
     "min_hit_ratio",
     "min_cache_speedup",
     "max_worst_token_gap_ms",
@@ -55,8 +54,15 @@ GATE_KEYS = {
     "min_solo_regression",
     "max_peak_memory_ratio",
 }
+REQUIRED_KIND_GATES = {
+    "throughput": ("min_speedup",),
+    "parity": ("min_speedup",),
+    "cache-hit": ("min_speedup", "min_hit_ratio", "min_cache_speedup"),
+    "contention": ("min_speedup", "max_worst_token_gap_ms", "min_overlap_ratio", "min_solo_regression"),
+}
+MIN_BLOCKS = 3
 
-TOP_KEYS = {"schema_version", "plan_id", "description", "sdk", "model", "prompt", "cells"}
+TOP_KEYS = {"schema_version", "plan_id", "description", "machine", "sdk", "model", "prompt", "cells"}
 SDK_KEYS = {
     "repo",
     "commit",
@@ -152,6 +158,12 @@ def _validate_campaign_arm(raw, name):
     if output_parity is not None:
         require(profile in ("decode", "full") and mtp_depth > 0,
                 f"{name} output_parity requires profile decode/full and mtp_depth > 0")
+    if mtp_depth > 0:
+        require(profile in ("decode", "full"), f"{name} mtp_depth > 0 requires profile decode or full")
+        require(output_parity in PARITIES,
+                f"{name} mtp_depth > 0 requires explicit output_parity fast or byte-exact")
+    else:
+        require(output_parity is None, f"{name} non-MTP arm cannot set output_parity")
     if profile == "stock":
         require(prefill_chunk == 512 and solo_stripe is None and mtp_depth == 0,
                 f"{name} stock profile requires prefill_chunk=512, solo_stripe=null, mtp_depth=0")
@@ -195,35 +207,47 @@ def _validate_command_arm(raw, name, kind):
     }
 
 
-def _validate_gates(raw, name):
+def _validate_gates(raw, name, kind):
     _check_keys(raw, GATE_KEYS, name)
     gates = {}
     exact = raw.get("exact_tokens", True)
     require(isinstance(exact, bool), f"{name} exact_tokens must be boolean")
     require(exact is True, f"{name} exact_tokens must stay true for qualification cells")
     gates["exact_tokens"] = True
+    require(isinstance(raw, dict) and raw, f"{name} gates must declare numeric gates")
     for key in ("min_speedup", "ci_lower_min", "min_cache_speedup"):
         if key in raw:
             value = raw[key]
-            require(is_finite_number(value) and value >= 0, f"{name} {key} must be a finite nonnegative number")
+            require(is_finite_number(value) and value > 0, f"{name} {key} must be a finite positive number")
+            if key in ("min_speedup", "min_cache_speedup"):
+                require(value >= 1.0, f"{name} {key} must be >= 1.0")
             gates[key] = float(value)
     require("ci_lower_min" not in raw or "min_speedup" in raw, f"{name} ci_lower_min requires min_speedup")
-    if "require_ci_lower" in raw:
-        require(isinstance(raw["require_ci_lower"], bool), f"{name} require_ci_lower must be boolean")
-        gates["require_ci_lower"] = raw["require_ci_lower"]
-    else:
-        gates["require_ci_lower"] = True
-    for key in ("min_hit_ratio", "min_overlap_ratio", "min_solo_regression", "max_peak_memory_ratio"):
-        if key in raw:
-            value = raw[key]
-            require(is_finite_number(value) and value >= 0, f"{name} {key} must be a finite nonnegative number")
-            gates[key] = float(value)
+    if "min_hit_ratio" in raw:
+        value = raw["min_hit_ratio"]
+        require(is_finite_number(value) and 0 < value <= 1, f"{name} min_hit_ratio must be in (0, 1]")
+        gates["min_hit_ratio"] = float(value)
     if "max_worst_token_gap_ms" in raw:
         value = raw["max_worst_token_gap_ms"]
-        require(is_finite_number(value) and value >= 0, f"{name} max_worst_token_gap_ms must be finite nonnegative")
+        require(is_finite_number(value) and value > 0, f"{name} max_worst_token_gap_ms must be positive")
         gates["max_worst_token_gap_ms"] = float(value)
-    if gates.get("require_ci_lower") and "min_speedup" not in gates:
-        gates["require_ci_lower"] = False
+    if "min_overlap_ratio" in raw:
+        value = raw["min_overlap_ratio"]
+        require(is_finite_number(value) and 0 < value <= 1, f"{name} min_overlap_ratio must be in (0, 1]")
+        gates["min_overlap_ratio"] = float(value)
+    if "min_solo_regression" in raw:
+        value = raw["min_solo_regression"]
+        require(is_finite_number(value) and 0 < value <= 1,
+                f"{name} min_solo_regression must be in (0, 1]")
+        gates["min_solo_regression"] = float(value)
+    if "max_peak_memory_ratio" in raw:
+        value = raw["max_peak_memory_ratio"]
+        require(is_finite_number(value) and value >= 1.0, f"{name} max_peak_memory_ratio must be >= 1.0")
+        gates["max_peak_memory_ratio"] = float(value)
+    for key in REQUIRED_KIND_GATES[kind]:
+        require(key in gates, f"{name} requires gate {key} for kind {kind}")
+    if "min_speedup" in gates and gates["min_speedup"] < 1.0:
+        raise QualifyError(f"{name} min_speedup must be >= 1.0")
     return gates
 
 
@@ -241,12 +265,14 @@ def validate_cell(raw, index):
     require(driver in DRIVERS, f"{name} driver must be one of {','.join(DRIVERS)}")
     require(not (driver == "benchcbv2-campaign" and kind not in ("throughput", "parity")),
             f"{name} benchcbv2-campaign supports throughput/parity cells only")
-    blocks = raw.get("blocks", 2)
-    require(is_int(blocks) and 1 <= blocks <= 10, f"{name} blocks must be 1...10")
+    blocks = raw.get("blocks", MIN_BLOCKS)
+    require(is_int(blocks) and MIN_BLOCKS <= blocks <= 10, f"{name} blocks must be {MIN_BLOCKS}...10")
     warmup = raw.get("warmup_samples", 0)
     require(is_int(warmup) and 0 <= warmup <= 2, f"{name} warmup_samples must be 0...2")
-    resource = raw.get("resource", "gpu" if driver == "benchcbv2-campaign" else "gpu")
+    resource = raw.get("resource", "gpu")
     require(resource in ("gpu", "cpu-light"), f"{name} resource must be gpu or cpu-light")
+    require(not (driver == "benchcbv2-campaign" and resource != "gpu"),
+            f"{name} benchcbv2-campaign cells must use resource gpu")
     timeout = raw.get("timeout_seconds", 1800)
     require(is_int(timeout) and 30 <= timeout <= 7200, f"{name} timeout_seconds must be 30...7200")
     primary = raw.get("primary_metric")
@@ -254,7 +280,7 @@ def validate_cell(raw, index):
         primary = "decode_tps" if kind in ("throughput", "parity") else (
             "cold_over_hit_ttft" if kind == "cache-hit" else "aggregate_tps")
     require(primary in KIND_METRICS[kind], f"{name} primary_metric invalid for {kind}")
-    gates = _validate_gates(raw.get("gates", {}), name)
+    gates = _validate_gates(raw.get("gates", {}), name, kind)
     status = raw.get("status", "ready")
     require(status in ("ready", "blocked"), f"{name} status must be ready or blocked")
     blocker = raw.get("blocker")
@@ -278,6 +304,9 @@ def validate_cell(raw, index):
         if kind == "contention":
             require(clean_arms["A"]["incumbents"] == clean_arms["B"]["incumbents"],
                     f"{name} arms must use the same incumbents count; use separate cells for 1 and 3 streams")
+    for arm_key in ("A", "B"):
+        require(clean_arms[arm_key]["expect_route_contains"],
+                f"{name} arm {arm_key} requires nonempty expect_route_contains")
     arrival_prompts = raw.get("require_arrivals", [320, 2048, 32768])
     require(isinstance(arrival_prompts, list) and arrival_prompts
             and all(is_int(value) and value > 0 for value in arrival_prompts)
@@ -313,6 +342,11 @@ def validate_plan(raw):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", plan_id) is not None, "plan_id has invalid characters")
     description = raw.get("description", "")
     require(isinstance(description, str), "plan description must be a string")
+    machine = raw.get("machine")
+    _check_keys(machine, {"chip_prefix"}, "machine")
+    chip_prefix = require_clean_string(machine.get("chip_prefix"), "machine.chip_prefix")
+    require(len(chip_prefix) <= 80 and chip_prefix.startswith("Apple M5"),
+            "machine.chip_prefix must name Apple M5 scope")
     sdk = raw.get("sdk")
     _check_keys(sdk, SDK_KEYS, "sdk")
     require(sdk.get("repo") == "Layr-Labs/mlx-swift-lm", "sdk repo must be Layr-Labs/mlx-swift-lm")
@@ -344,6 +378,7 @@ def validate_plan(raw):
         "schema_version": 1,
         "plan_id": plan_id,
         "description": description,
+        "machine": {"chip_prefix": chip_prefix},
         "sdk": dict(sdk),
         "model": dict(model),
         "prompt": dict(prompt),

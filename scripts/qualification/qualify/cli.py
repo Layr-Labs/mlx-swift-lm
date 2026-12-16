@@ -35,7 +35,7 @@ def cmd_plan(args):
     if head != plan["sdk"]["commit"]:
         raise IdentityError(f"repo HEAD {head} does not match plan sdk.commit")
     if args.verify_files:
-        snapshot = verify_identity(plan, args.repo)
+        snapshot = verify_identity(plan, args.repo, chip=args.chip)
         print(f"identity {snapshot['identity_sha256']}")
     print(_preview(plan, args.out or "<run-dir>"), end="")
     return 0
@@ -111,6 +111,7 @@ def cmd_run(args):
         exclusive_gpu_lease=args.exclusive_gpu_lease,
         allow_busy_cpu=args.allow_busy_cpu,
         machine=args.machine,
+        lane_lock_path=args.lane_lock_path,
     )
     if not args.execute:
         Path(args.out).mkdir(parents=True, exist_ok=True)
@@ -148,6 +149,7 @@ def build_parser():
     p.add_argument("--repo", default=".")
     p.add_argument("--out")
     p.add_argument("--verify-files", action="store_true")
+    p.add_argument("--chip")
     p.set_defaults(func=cmd_plan)
 
     p = sub.add_parser("pins")
@@ -172,6 +174,7 @@ def build_parser():
     p.add_argument("--execute", action="store_true")
     p.add_argument("--exclusive-gpu-lease", action="store_true")
     p.add_argument("--allow-busy-cpu", action="store_true")
+    p.add_argument("--lane-lock-path")
     p.add_argument("--machine", default="local")
     p.set_defaults(func=cmd_run)
 

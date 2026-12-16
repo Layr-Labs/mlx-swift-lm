@@ -4,3 +4,10 @@ release `BenchCBv2` campaign receipts with exact commit/build-revision/binary/me
 pinning, token-digest equality, MTP/feature route assertions, strict cache-hit and contention command
 contracts, paired log-ratio statistics and a generated `.28` qualification matrix with blockers.
 GPU/M5 execution remains unrun until an assigned clean lane provides pinned artifacts.
+
+Review hardening: host-global lane lock (not per run directory), mandatory `blocks>=3`, route
+expectations and kind-required numeric gates with an always-enforced speedup CI, explicit MTP
+`output_parity`, M5 chip scope in plan/manifest/summary/matrix, matrix recomputation from
+manifest+samples with summary/identity/chip validation and registry required-gate enforcement,
+cpu-light restrictions with recorded busy-host acknowledgement, and checked-in/generated long-context
+prompts (4K plus 8K-64K generator).

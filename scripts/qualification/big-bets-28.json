@@ -28,7 +28,12 @@
           "driver": "command (qualify command contract kind=cache-hit)",
           "gates": "cold/hit token SHA-256 equal and equal across arms; first_divergence null; hit_observed true; hit_tokens>0; hit_ratio >= configured target; cold_over_hit_ttft >= configured target; peak memory recorded",
           "status": "blocked",
-          "blocker": "No cache-hit JSON emitter on mlx-swift-lm base 70a1522f: BenchCBv2 has campaign and perf modes only, and the engine prefix-cache evidence is XCTest-only. Needs a small fixed-geometry Gemma prefix-cache benchmark hook (or SW-42 provider parity prefix_reuse receipt at exact pins) before a hardware receipt can run."
+          "blocker": "No cache-hit JSON emitter on mlx-swift-lm base 70a1522f: BenchCBv2 has campaign and perf modes only, and the engine prefix-cache evidence is XCTest-only. Needs a small fixed-geometry Gemma prefix-cache benchmark hook (or SW-42 provider parity prefix_reuse receipt at exact pins) before a hardware receipt can run.",
+          "required_gates": [
+            "min_speedup",
+            "min_hit_ratio",
+            "min_cache_speedup"
+          ]
         },
         {
           "cell": "gemma-cache-hit-offline-replay",
@@ -63,8 +68,11 @@
         {
           "cell": "qwen4-campaign-abba",
           "driver": "benchcbv2-campaign (mlx-swift-lm BenchCBv2 campaign receipt)",
-          "gates": "ABBA blocks>=3 (>=6 recommended for MDE); 1024 generated tokens; prompt 80-70k tokens; identical generated + prompt token digests across arms and repeats; profile/mtp_depth/prefill_chunk route matches plan and expect_route_contains proves feature engaged; MTP rounds/proposed/emitted >0 when enabled and disabled when off; decode_tps/prefill_tps/ttft_ms speedup point and CI lower bound >= target; peak memory recorded",
-          "status": "required"
+          "gates": "ABBA blocks>=3 (>=6 recommended for MDE); 1024 generated tokens; checked-in 4K prompt for 4K context and generated 16K-64K prompts (max 70k tokens) each pinned by SHA-256; identical generated + prompt token digests across arms and repeats; profile/mtp_depth/prefill_chunk/output_parity route matches plan and expect_route_contains proves feature engaged; MTP rounds/proposed/emitted >0 when enabled and disabled when off; decode_tps/prefill_tps/ttft_ms speedup point and CI lower bound >= target; peak memory recorded",
+          "status": "required",
+          "required_gates": [
+            "min_speedup"
+          ]
         },
         {
           "cell": "qwen4-provider-pin-abba",
@@ -101,7 +109,13 @@
           "driver": "command (qualify command contract kind=contention)",
           "gates": "arrivals exactly {320, 2048, 32768} tokens beside 1 and 3 decoder streams; all rows report new_ttft_ms, overlap_decode_tps, worst_token_gap_ms, e2e_tps, aggregate_output_tps and token_sha256; worst gap <= max; overlap/solo >= min; solo B/A >= min_solo_regression; aggregate speedup and CI pass; token digests equal across arms/samples",
           "status": "blocked",
-          "blocker": "No arrival-contention JSON emitter/driver on mlx-swift-lm base 70a1522f (Tests/MLXLMTests has unit scheduling fixtures, BenchCBv2 perf mode is burst-only Markdown and not an arrival-contention receipt); BIG-04 candidate and a pinned command driver are needed."
+          "blocker": "No arrival-contention JSON emitter/driver on mlx-swift-lm base 70a1522f (Tests/MLXLMTests has unit scheduling fixtures, BenchCBv2 perf mode is burst-only Markdown and not an arrival-contention receipt); BIG-04 candidate and a pinned command driver are needed.",
+          "required_gates": [
+            "min_speedup",
+            "max_worst_token_gap_ms",
+            "min_overlap_ratio",
+            "min_solo_regression"
+          ]
         },
         {
           "cell": "ttft-trace",
@@ -120,5 +134,7 @@
         "No dedicated M5/GPU lane is assigned for contention-grid measurement."
       ]
     }
-  }
+  },
+  "required_chip_prefix": "Apple M5",
+  "min_blocks": 3
 }

@@ -42,6 +42,7 @@ MTP_ROUTE = re.compile(
     r"rounds=(?P<rounds>\d+),proposed=(?P<proposed>\d+),"
     r"accepted=(?P<accepted>\d+),emitted=(?P<emitted>\d+)$"
 )
+PARITIES = ("fast", "byte-exact")
 VERIFY_MODE = {"fast": "rectangular", "byte-exact": "rectangular_exact"}
 VERIFY_ROUTE = {
     "fast": "rectangular-target-authoritative",
@@ -131,6 +132,7 @@ def validate_campaign_receipt(receipt_path, plan, cell, arm, bench_revision_valu
     require(receipt.get("soloStripe") == arm["solo_stripe"], "receipt soloStripe mismatch")
     require(receipt["mtpDepth"] == arm["mtp_depth"], "receipt mtpDepth mismatch")
     if arm["mtp_depth"] > 0:
+        require(arm["output_parity"] in PARITIES, "MTP arm requires explicit output_parity")
         require(receipt.get("outputParity") == arm["output_parity"],
                 "receipt outputParity requires explicit matching output_parity")
         require(receipt.get("verificationRoute") == VERIFY_ROUTE[arm["output_parity"]],
@@ -153,6 +155,7 @@ def validate_campaign_receipt(receipt_path, plan, cell, arm, bench_revision_valu
         match = MTP_ROUTE.fullmatch(mtp_route)
         require(match is not None, "receipt MTP route summary malformed")
         require(int(match.group("depth")) == arm["mtp_depth"], "receipt MTP depth summary mismatch")
+        require(arm["output_parity"] in VERIFY_MODE, "MTP arm requires explicit output_parity")
         require(match.group("verify") == VERIFY_MODE[arm["output_parity"]], "receipt MTP verifier mismatch")
         require(int(match.group("rounds")) > 0 and int(match.group("proposed")) > 0
                 and int(match.group("emitted")) > 0, "requested MTP did not actually run")

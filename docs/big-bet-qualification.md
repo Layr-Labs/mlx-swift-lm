@@ -36,10 +36,17 @@ such.
 | `scripts/qualification/qualify/stats.py` | Paired log-ratio statistics, gates, confounds, verdicts, summary render |
 | `scripts/qualification/qualify/matrix.py` | `.28` big-bet qualification matrix from registry plus run summaries |
 | `scripts/qualification/big-bets-28.json` | The three top bets, targets, sources, required cells, blockers |
-| `scripts/qualification/prompts/qualification-prompt.txt` | Deterministic campaign prompt text (SHA-256 pinned by each plan) |
+| `scripts/qualification/prompts/qualification-prompt.txt` | Short deterministic campaign smoke prompt (>80 tokens after chat templating; SHA-256 pinned by each plan) |
+| `scripts/qualification/prompts/qualification-prompt-4k.txt` | Checked-in 5,000-word deterministic long prompt (~4K+ tokens) for 4K-context campaign evidence |
+| `scripts/qualification/make_prompt.py` | Deterministic prompt generator for 8K/16K/32K/64K campaign prompts (word count target; each output pinned by SHA-256 in its plan) |
 | `scripts/qualification/tests/test_qualify.py` | Offline unit/integration tests with synthetic fixtures only |
 
 ## Pinned identity
+
+Plans declare `machine.chip_prefix` (must name `Apple M5` scope); the host chip captured by the run
+must start with that prefix and is recorded in the manifest, every sample and the summary/matrix. A
+plan run on a non-M5 chip is refused at identity verification; M3/M5 lab probes require a plan
+whose scope matches that chip and a matrix registry with that scope.
 
 Every executed receipt is accepted only if all of these pins match before and during the run:
 
@@ -48,8 +55,8 @@ Every executed receipt is accepted only if all of these pins match before and du
   (a `-dirty` or `unknown` stamp is refused).
 - **MLX Swift core commit**: `sdk.mlx_swift_commit`, written into the receipt's `mlxSwiftRevision`.
 - **Bench binary**: SHA-256 of the release `BenchCBv2` binary.
-- **Metallib**: digest over every listed `mlx.metallib` (`sha256(file)` plus basename, sorted) and
-  every listed file path.
+- **Metallib**: digest over every listed file (`sha256(file)` plus basename, sorted, written as
+  `"<sha256>  <basename>\n"` lines and SHA-256'd); every listed file path is also kept and rechecked.
 - **Model**: directory revision plus the digest over all `*.safetensors` shards (streamed per-file
   SHA-256 and relative path, sorted); file size and modification time are rechecked after each
   sample.
@@ -57,10 +64,20 @@ Every executed receipt is accepted only if all of these pins match before and du
 
 `doctor` refuses GPU execution when any provider/running-service process (`darkbloom`, `darkbloom-dev`,
 `omlx`, `mlx-server`, ...) or other heavy build/test process is present, when 1-minute load per core is
-above 0.5, when free disk is below 20 GiB, or when the Mac is on battery. There is no bypass flag.
-GPU cells additionally require `--exclusive-gpu-lease`; CPU-light command cells on a busy host require
-`--allow-busy-cpu` and record the acknowledgement. Host snapshots and load are stored with every
-sample and checked for load drift (>50%) and arm load imbalance (>20%).
+above 0.5, when free disk (measured on the home volume) is below 20 GiB, or when AC power is not
+confirmed (`pmset` must report AC). There is no bypass flag. GPU cells (all `benchcbv2-campaign` cells)
+require `--exclusive-gpu-lease`. `benchcbv2-campaign` cannot be marked `cpu-light`.
+`command` cells marked `cpu-light` may run with `--allow-busy-cpu` only when the doctor failure is
+host load: provider/running-service and other heavy build/test blockers are always refused even with
+`--allow-busy-cpu`. The flag, the host failures and the per-sample acknowledgement are recorded in
+the manifest, sample and summary; non-acknowledged busy runs refuse. Host snapshots and load are stored
+with every sample and checked for load drift (>50%) and arm load imbalance (>20%).
+
+The lane lock is host-global (default `~/.capy/work/bigbet-qualification-lane.lock`, override with
+`--lane-lock-path` or `QUALIFY_LANE_LOCK`), not per run directory: two fresh run directories on the
+same host cannot both hold the lane. The lock file records the owning out-dir/pid/host and is released
+in a `finally`; a live same-host owner keeps it, a dead same-host pid or old heartbeat on another host
+is reclaimed as stale. `BenchCBv2 --gpu-lock-owner` is recorded as provenance only and is not the lock.
 
 ## Build and pin a lane
 
@@ -78,7 +95,7 @@ python3 scripts/qualification/qualify.py pins \
   --model /path/to/verified/model/snapshot \
   --model-revision <40-64-hex-model-revision> \
   --mlx-swift-commit <40-64-hex-mlx-swift-core-commit> \
-  --prompt scripts/qualification/prompts/qualification-prompt.txt > pins.json
+  --prompt scripts/qualification/prompts/qualification-prompt-4k.txt > pins.json
 ```
 
 Hashing a large model snapshot reads every weight shard once. `pins` prints the exact pin block to
@@ -86,15 +103,28 @@ copy into a plan; it never invents missing hashes.
 
 ## Plan format
 
-A plan is JSON with `schema_version: 1`, `plan_id`, optional `description`, `sdk`, `model`, `prompt`,
-and `cells`. Paths must be absolute. Placeholder/repeated 64-hex hashes, unknown keys, non-release
-builds, dirty/unpinned states, and unresolved command templates are rejected.
+A plan is JSON with `schema_version: 1`, `plan_id`, optional `description`, `machine`
+(`chip_prefix` naming Apple M5 scope), `sdk`, `model`, `prompt`, and `cells`. Paths must be absolute.
+Placeholder/repeated 64-hex hashes, unknown keys, non-release builds, dirty/unpinned states, and
+unresolved command templates are rejected. Every ready cell requires `blocks` >= 3, nonempty
+`expect_route_contains` on both arms, and the required gates for its kind:
+
+- `throughput` / `parity`: `min_speedup` (>= 1.0);
+- `cache-hit`: `min_speedup` (>= 1.0), `min_hit_ratio` in (0, 1], `min_cache_speedup` (>= 1.0);
+- `contention`: `min_speedup` (>= 1.0), `max_worst_token_gap_ms` > 0, `min_overlap_ratio` in (0, 1],
+  `min_solo_regression` in (0, 1].
+
+The CI lower bound is always enforced on the primary speedup; there is no `require_ci_lower` bypass.
+Any campaign arm with `mtp_depth > 0` must use profile `decode` or `full` and must set explicit
+`output_parity` (`fast` or `byte-exact`); non-MTP arms must leave `output_parity` null. `benchcbv2-campaign`
+cells must use `resource: gpu`; only `command` cells may be `resource: cpu-light`.
 
 ```json
 {
   "schema_version": 1,
   "plan_id": "big-bets-28-m5",
   "description": "Qwen4 throughput ABBA on the assigned M5 lane",
+  "machine": {"chip_prefix": "Apple M5"},
   "sdk": {
     "repo": "Layr-Labs/mlx-swift-lm",
     "commit": "<40-64-hex commit>",
@@ -111,7 +141,7 @@ builds, dirty/unpinned states, and unresolved command templates are rejected.
     "weights_sha256": "<64-hex>"
   },
   "prompt": {
-    "path": "/abs/path/scripts/qualification/prompts/qualification-prompt.txt",
+    "path": "/abs/path/scripts/qualification/prompts/qualification-prompt-4k.txt",
     "sha256": "<64-hex>"
   },
   "cells": [
@@ -120,15 +150,16 @@ builds, dirty/unpinned states, and unresolved command templates are rejected.
       "bet": "qwen4-throughput",
       "kind": "throughput",
       "driver": "benchcbv2-campaign",
-      "blocks": 3,
+      "blocks": 6,
       "warmup_samples": 1,
       "primary_metric": "decode_tps",
-      "gates": {"min_speedup": 1.15, "require_ci_lower": true, "max_peak_memory_ratio": 1.05},
+      "gates": {"min_speedup": 1.15, "max_peak_memory_ratio": 1.05},
       "arms": {
         "A": {
           "profile": "stock",
           "mtp_depth": 0,
-          "env": {}
+          "env": {},
+          "expect_route_contains": ["decode=pinned-default", "mtp=disabled"]
         },
         "B": {
           "profile": "decode",
@@ -157,9 +188,12 @@ proven to have engaged; a missing substring fails the `feature_engaged` gate.
 The harness runs the exact release `BenchCBv2` campaign command with `--mode perf --steps 1024
 --kv-gb <cell kv_gb, default 16> --receipt <fresh path>`, the arm's profile/MTP/chunk/stripe/parity
 flags, pinned model revision, `--mlx-swift-revision`, and a nonempty `--gpu-lock-owner`. Campaign
-receipts require exactly 1024 generated tokens and an 80 to 70,000-token chat prompt; the checked-in
-prompt is long enough for that range and pinned by SHA-256. Longer 100K-200K context evidence beyond
-70K prompt tokens comes from the provider pin ABBA prefill cells (SW-42), not this campaign.
+receipts require exactly 1024 generated tokens and an 80 to 70,000-token chat prompt. The checked-in
+short prompt is only a >=80-token smoke prompt; `qualification-prompt-4k.txt` is a checked-in
+5,000-word prompt for 4K-context evidence, and `make_prompt.py --words N --out FILE` deterministically
+generates 8K/16K/32K/64K prompts (each output SHA-256 pinned in its plan). Longer 100K-200K context
+evidence beyond 70K prompt tokens comes from the provider pin ABBA prefill cells (SW-42), not this
+campaign.
 
 The validator mirrors the Swift receipt checks (`schemaVersion: 2`, provenance hex ranges, token
 counts, phase timestamps, profile/geometry/parity fields) and adds:
@@ -233,7 +267,7 @@ for Gemma/engine; the registry records that blocker rather than inventing a driv
 
 Exit codes: `0` success/all ready cells validated; `1` run completed or aborted and summary written but
 not all validated, or summarize found non-validated cells; `2` plan/input error; `3` host/lane guard
-refusal; `4` identity pin mismatch.
+refusal; `4` identity pin mismatch (including chip scope).
 
 ## Lane run procedure (single M5/GPU lane)
 
@@ -242,9 +276,11 @@ refusal; `4` identity pin mismatch.
 2. Check out the exact candidate commit into a clean worktree, build release `BenchCBv2` and
    `mlx.metallib`, and run `pins`.
 3. Write the plan with those pins. Run `qualify.py plan --plan plan.json --repo <worktree>
-   --verify-files` (this also writes a preview and manifest without executing).
+   --verify-files` to validate pins and print the schedule (it does not write a manifest); run
+   `qualify.py run --plan plan.json --repo <worktree> --out <run-dir>` without `--execute` to write a
+   manifest and plan preview only.
 4. Execute one job: `qualify.py run --plan plan.json --repo <worktree> --out <run-dir>
-   --exclusive-gpu-lease`. The run takes the local lane lock, refuses a dirty/busy/contended host,
+   --exclusive-gpu-lease [--lane-lock-path <path>]`. The run takes the local lane lock, refuses a dirty/busy/contended host,
    creates fresh receipt paths, rechecks identity after every sample, and writes `manifest.json`,
    `samples.jsonl`, raw stdout/stderr, local receipts, and `summary.json`/`summary.md`. It aborts on
    the first invalid/failed sample instead of continuing.
@@ -252,7 +288,9 @@ refusal; `4` identity pin mismatch.
    --out <matrix.md>` and attach the summary, matrix, and raw receipts (tokens stay in local receipts;
    summaries carry digests only) to the `.28` review package.
 6. Keep `status` blockers in the registry until a real receipt clears each one. Never quote a recorded
-   baseline or a synthetic self-test as hardware qualification.
+   baseline or a synthetic self-test as hardware qualification. The full `identity` block in
+   `manifest.json`/`summary.json` contains local absolute paths (binary, model, prompt, metallib); it
+   has no secrets, but redact local paths when publishing summaries outside the lane.
 
 ### Per-bet canary and rollback
 
@@ -269,8 +307,14 @@ refusal; `4` identity pin mismatch.
 ## `.28` qualification matrix
 
 `scripts/qualification/big-bets-28.json` is the current source of truth for the three top bets:
-targets, sourced baselines, root cause, required evidence cells, gates, blockers, canary and rollback.
-The matrix is regenerated from that registry plus pinned run summaries:
+targets, sourced baselines, root cause, required evidence cells, required gate keys, `min_blocks`,
+`required_chip_prefix` (`Apple M5`), blockers, canary and rollback. The matrix does not trust a
+standalone `summary.json`: for each `--run-dir` it requires and validates `manifest.json` (plan schema
+and hash, identity fields and identity digest, chip scope) and `samples.jsonl`, recomputes the summary
+from them, checks any existing `summary.json` matches the recomputed plan/identity/verdicts, and
+requires the recorded gate spec to include the registry's required gates and `blocks >= min_blocks`.
+Forged/minimal summary files, identity-less summaries and out-of-scope chips are rejected. The matrix
+is regenerated from that registry plus pinned run directories:
 
 ```bash
 python3 scripts/qualification/qualify.py matrix \
@@ -298,7 +342,10 @@ python3 -m unittest discover -s scripts/qualification/tests -v
 ```
 
 The suite is offline and uses only synthetic fixtures (temp Git repository, fake binaries, fake
-command drivers) to cover plan validation, ABBA ordering, exactness failures, feature-route failures,
-guard/identity/confound refusals, cache-hit and contention contracts, lower-is-better metrics, lane
-lock refusal, matrix generation and CLI exit codes. No GPU, model weights, network, running service,
+command drivers) to cover plan validation (including blocks, required gates, route expectations,
+MTP parity, resource and chip scope), ABBA ordering, exactness failures, feature-route failures,
+guard/identity/confound refusals, host-global lane lock across run dirs, cache-hit and contention
+contracts, lower-is-better metrics, cpu-light busy-host acknowledgement and blocker refusal, matrix
+manifest/sample recomputation and forged-summary rejection, chip scope, prompt size/generator and CLI
+exit codes. No GPU, model weights, network, running service,
 or production endpoint is touched.

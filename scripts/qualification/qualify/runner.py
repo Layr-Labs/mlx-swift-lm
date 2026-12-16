@@ -23,8 +23,8 @@ from .common import (
     write_json,
 )
 from .identity import (
-    bench_revision,
     doctor_failures,
+    hard_doctor_failures,
     host_snapshot,
     recheck_identity,
     verify_identity,
@@ -35,6 +35,11 @@ from .stats import summarize_run
 
 SCRUBBED_ENV_PREFIXES = ("DARKBLOOM_", "MLX_", "DYLD_", "MTL_", "METAL_")
 LOCK_TTL_SECONDS = 4 * 3600
+DEFAULT_LANE_LOCK_PATH = Path.home() / ".capy" / "work" / "bigbet-qualification-lane.lock"
+
+
+def default_lane_lock_path():
+    return Path(os.environ.get("QUALIFY_LANE_LOCK", str(DEFAULT_LANE_LOCK_PATH))).expanduser()
 
 
 def _pid_alive(pid):
@@ -47,12 +52,14 @@ def _pid_alive(pid):
     return True
 
 
-def acquire_lock(out_dir, owner="big-05"):
-    lock_path = Path(out_dir) / ".lane-lock.json"
+def acquire_lock(lock_path, out_dir, owner="big-05"):
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "owner": owner,
         "pid": os.getpid(),
         "host": socket.gethostname(),
+        "out_dir": str(Path(out_dir).resolve()),
         "created_at": utc_now(),
         "heartbeat_epoch": time.time(),
     }
@@ -181,6 +188,7 @@ def _compact_identity(snapshot):
     return {
         "identity_sha256": snapshot["identity_sha256"],
         "sdk_commit": snapshot["sdk_commit"],
+        "chip": snapshot["chip"],
         "mlx_swift_commit": snapshot["mlx_swift_commit"],
         "bench_revision": snapshot["bench_revision"],
         "bench_binary_sha256": snapshot["bench_binary_sha256"],
@@ -193,7 +201,8 @@ def _compact_identity(snapshot):
 
 
 def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
-             allow_busy_cpu=False, machine="local", host_probe=None, lock_owner="big-05"):
+             allow_busy_cpu=False, machine="local", host_probe=None, lock_owner="big-05",
+             lane_lock_path=None):
     require(machine == "local", "only --machine local is supported; remote lanes are metadata-only")
     plan = load_plan(plan_path)
     out_dir = Path(out_dir)
@@ -210,6 +219,9 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
         "execute": bool(execute),
         "identity": None,
         "identity_sha256": None,
+        "allow_busy_cpu": bool(allow_busy_cpu),
+        "busy_host_acknowledged": False,
+        "lane_lock_path": str(Path(lane_lock_path).expanduser() if lane_lock_path else default_lane_lock_path()),
         "scrubbed_env_prefixes": list(SCRUBBED_ENV_PREFIXES),
     }
     write_json(out_dir / "manifest.json", manifest)
@@ -218,30 +230,37 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
         (out_dir / "plan.txt").write_text(preview, encoding="utf-8")
         return 0, preview
     ready_cells = [cell for cell in plan["cells"] if cell["status"] == "ready"]
-    if any(cell["resource"] == "gpu" for cell in ready_cells) and not exclusive_gpu_lease:
+    has_gpu = any(cell["resource"] == "gpu" or cell["driver"] == "benchcbv2-campaign" for cell in ready_cells)
+    if has_gpu and not exclusive_gpu_lease:
         raise GuardError("GPU cells require --exclusive-gpu-lease")
     probe = host_probe or host_snapshot
     snapshot_host = probe()
     failures = doctor_failures(snapshot_host)
-    has_gpu = any(cell["resource"] == "gpu" for cell in ready_cells)
+    hard = hard_doctor_failures(snapshot_host)
+    if hard:
+        raise GuardError("doctor refused lane: " + "; ".join(hard))
     if failures and has_gpu:
         raise GuardError("doctor refused GPU lane: " + "; ".join(failures))
     if failures and not allow_busy_cpu:
         raise GuardError("busy host for CPU-light cells requires --allow-busy-cpu: " + "; ".join(failures))
     try:
-        identity = verify_identity(plan, repo)
+        identity = verify_identity(plan, repo, chip=snapshot_host.get("chip"))
     except QualifyError as error:
         raise IdentityError(str(error)) from error
     manifest["identity"] = identity
     manifest["identity_sha256"] = identity["identity_sha256"]
     manifest["host_before"] = snapshot_host
     manifest["host_before_failures"] = failures
+    manifest["busy_host_acknowledged"] = bool(failures and allow_busy_cpu and not has_gpu)
     write_json(out_dir / "manifest.json", manifest)
     samples_path = out_dir / "samples.jsonl"
     if samples_path.exists():
         samples_path.unlink()
     samples_path.touch()
-    lock_path = acquire_lock(out_dir, owner=lock_owner)
+    lock_target = Path(lane_lock_path).expanduser() if lane_lock_path else default_lane_lock_path()
+    manifest["lane_lock_path"] = str(lock_target)
+    write_json(out_dir / "manifest.json", manifest)
+    lock_path = acquire_lock(lock_target, out_dir, owner=lock_owner)
     abort_reason = None
     try:
         for cell in plan["cells"]:
@@ -257,9 +276,14 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                 stderr_path = sample_dir / "stderr.txt"
                 before = probe()
                 before_failures = doctor_failures(before)
+                before_hard = hard_doctor_failures(before)
                 provider_during = bool(before.get("provider_blockers"))
-                if cell["resource"] == "gpu" and before_failures:
-                    abort_reason = f"host guard failed before sample {item['index']}: " + "; ".join(before_failures)
+                is_gpu_cell = cell["resource"] == "gpu" or cell["driver"] == "benchcbv2-campaign"
+                busy_ack = bool(before_failures) and not is_gpu_cell and bool(allow_busy_cpu)
+                if before_hard or (is_gpu_cell and before_failures) or (
+                        before_failures and not is_gpu_cell and not allow_busy_cpu):
+                    abort_reason = f"host guard failed before sample {item['index']}: " + "; ".join(
+                        before_hard if before_hard else before_failures)
                     (out_dir / "abort.txt").write_text(abort_reason + "\n", encoding="utf-8")
                     break
                 if cell["driver"] == "benchcbv2-campaign":
@@ -295,6 +319,7 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                 stderr_path.write_text(result["stderr"], encoding="utf-8")
                 after = probe()
                 after_failures = doctor_failures(after)
+                after_hard = hard_doctor_failures(after)
                 try:
                     recheck_identity(identity)
                     recheck_ok = True
@@ -347,6 +372,8 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                     "host_before_failures": before_failures,
                     "host_after_failures": after_failures,
                     "provider_blocker_during": provider_during,
+                    "allow_busy_cpu": bool(allow_busy_cpu),
+                    "busy_host_acknowledged": busy_ack,
                     "env_overrides": arm["env"],
                     "argv": argv,
                     "receipt_path": str(receipt_path.relative_to(out_dir)) if receipt_path else None,
@@ -375,8 +402,11 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                     abort_reason = f"sample {item['index']} invalid: {validation_error}"
                     (out_dir / "abort.txt").write_text(abort_reason + "\n", encoding="utf-8")
                     break
-                if cell["resource"] == "gpu" and after_failures:
-                    abort_reason = f"host guard failed after sample {item['index']}: " + "; ".join(after_failures)
+                is_gpu_cell = cell["resource"] == "gpu" or cell["driver"] == "benchcbv2-campaign"
+                if after_hard or (is_gpu_cell and after_failures) or (
+                        after_failures and not is_gpu_cell and not allow_busy_cpu):
+                    abort_reason = f"host guard failed after sample {item['index']}: " + "; ".join(
+                        after_hard if after_hard else after_failures)
                     (out_dir / "abort.txt").write_text(abort_reason + "\n", encoding="utf-8")
                     break
             if abort_reason:

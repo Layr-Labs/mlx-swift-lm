@@ -129,7 +129,7 @@ def _power_source():
 
 
 def host_snapshot():
-    stat = os.statvfs(".")
+    stat = os.statvfs(str(Path.home()))
     free_disk_gb = stat.f_bavail * stat.f_frsize / float(1 << 30)
     try:
         load1, load5, load15 = os.getloadavg()
@@ -164,8 +164,17 @@ def doctor_failures(snapshot, load_limit=LOAD_PER_CORE_LIMIT):
         failures.append(f"host load per core above {load_limit}")
     if not (snapshot.get("free_disk_gb", 0.0) >= MIN_FREE_DISK_GB):
         failures.append(f"free disk below {MIN_FREE_DISK_GB:g} GiB")
-    if snapshot.get("power_source") == "battery":
-        failures.append("Mac is on battery power")
+    if snapshot.get("power_source") != "ac":
+        failures.append("Mac AC power source is not confirmed")
+    return failures
+
+
+def hard_doctor_failures(snapshot):
+    failures = []
+    if snapshot.get("provider_blockers"):
+        failures.append("provider/running-service process present")
+    if snapshot.get("other_builds"):
+        failures.append("other heavy build/test process present")
     return failures
 
 
@@ -246,6 +255,7 @@ def identity_digest(snapshot):
     return canonical_sha256(
         {
             "sdk_commit": snapshot["sdk_commit"],
+            "chip": snapshot["chip"],
             "mlx_swift_commit": snapshot["mlx_swift_commit"],
             "bench_binary_sha256": snapshot["bench_binary_sha256"],
             "bench_revision": snapshot["bench_revision"],
@@ -261,10 +271,14 @@ def identity_digest(snapshot):
     )
 
 
-def verify_identity(plan, repo):
+def verify_identity(plan, repo, chip=None):
     sdk = plan["sdk"]
     model = plan["model"]
     prompt = plan["prompt"]
+    chip = chip or _sysctl("machdep.cpu.brand_string") or "unknown"
+    require(chip != "unknown", "host chip is unknown; refusing M5 scope claim")
+    require(chip.startswith(plan["machine"]["chip_prefix"]),
+            f"host chip {chip!r} does not match plan machine.chip_prefix {plan['machine']['chip_prefix']!r}")
     head = git_head(repo)
     require(head == sdk["commit"], f"repo HEAD {head} does not match pinned sdk commit")
     require(not git_dirty(repo), "repo worktree is dirty; clean build required")
@@ -286,6 +300,8 @@ def verify_identity(plan, repo):
         "captured_at": utc_now(),
         "repo": str(Path(repo).resolve()),
         "sdk_commit": head,
+        "chip": chip,
+        "cores": os.cpu_count() or 0,
         "mlx_swift_commit": sdk["mlx_swift_commit"],
         "bench_binary": str(binary),
         "bench_binary_sha256": binary_sha,

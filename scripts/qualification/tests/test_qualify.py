@@ -29,8 +29,10 @@ from qualify.identity import (  # noqa: E402
 )
 from qualify.matrix import build_matrix, load_registry, render_matrix_markdown, write_matrix  # noqa: E402
 from qualify.plan import abba_schedule, load_plan, validate_plan  # noqa: E402
+from qualify.identity import doctor_failures, hard_doctor_failures  # noqa: E402
 from qualify.receipts import validate_campaign_receipt  # noqa: E402
-from qualify.runner import run_plan  # noqa: E402
+from qualify.runner import acquire_lock, release_lock, run_plan  # noqa: E402
+import make_prompt  # noqa: E402
 from qualify.stats import ratio_stats, summarize_run, t_critical, t_two_sided_p  # noqa: E402
 
 FAKE_BENCH = r'''#!/usr/bin/env python3
@@ -186,7 +188,7 @@ def clean_host():
         "captured_at": "2026-12-16T00:00:00Z",
         "platform": "Darwin",
         "machine": "arm64",
-        "chip": "Test-Chip",
+        "chip": "Apple M5 Max",
         "cores": 28,
         "load1": 1.0,
         "load5": 1.0,
@@ -246,6 +248,9 @@ class Fixture:
         }
         self.write_bench(self.bench_base_cfg)
         self.write_command(self.command_base_cfg)
+        self._old_lane_lock = os.environ.get("QUALIFY_LANE_LOCK")
+        self.lock_path = self.tmp / "lane.lock"
+        os.environ["QUALIFY_LANE_LOCK"] = str(self.lock_path)
 
     def write_bench(self, cfg):
         self.base_bench.write_text(FAKE_BENCH)
@@ -266,6 +271,7 @@ class Fixture:
             "schema_version": 1,
             "plan_id": "test-plan",
             "description": "synthetic harness test plan",
+            "machine": {"chip_prefix": "Apple M5"},
             "sdk": {
                 "repo": "Layr-Labs/mlx-swift-lm",
                 "commit": self.head,
@@ -286,6 +292,10 @@ class Fixture:
         }
 
     def cleanup(self):
+        if self._old_lane_lock is None:
+            os.environ.pop("QUALIFY_LANE_LOCK", None)
+        else:
+            os.environ["QUALIFY_LANE_LOCK"] = self._old_lane_lock
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -295,12 +305,16 @@ def campaign_cell(cell_id="qwen4-campaign-abba", **overrides):
         "bet": "qwen4-throughput",
         "kind": "throughput",
         "driver": "benchcbv2-campaign",
-        "blocks": 2,
+        "blocks": 6,
         "warmup_samples": 1,
         "primary_metric": "decode_tps",
-        "gates": {"min_speedup": 1.15, "require_ci_lower": False},
+        "gates": {"min_speedup": 1.15},
         "arms": {
-            "A": {"profile": "stock", "env": {"DARKBLOOM_FAKE_ARM": "A"}},
+            "A": {
+                "profile": "stock",
+                "env": {"DARKBLOOM_FAKE_ARM": "A"},
+                "expect_route_contains": ["feature=off"],
+            },
             "B": {
                 "profile": "stock",
                 "env": {"DARKBLOOM_FAKE_ARM": "B", "DARKBLOOM_FAKE_FEATURE": "1"},
@@ -318,12 +332,12 @@ def command_cell(kind, cell_id, **overrides):
         "bet": "gemma-cache-hit" if kind == "cache-hit" else "contention-ttft",
         "kind": kind,
         "driver": "command",
-        "blocks": 2,
+        "blocks": 6,
         "primary_metric": "cold_over_hit_ttft" if kind == "cache-hit" else "aggregate_tps",
         "gates": (
-            {"min_speedup": 1.1, "require_ci_lower": False, "min_hit_ratio": 0.8, "min_cache_speedup": 3.0}
+            {"min_speedup": 1.1, "min_hit_ratio": 0.8, "min_cache_speedup": 3.0}
             if kind == "cache-hit" else
-            {"min_speedup": 1.05, "require_ci_lower": False, "max_worst_token_gap_ms": 120.0,
+            {"min_speedup": 1.05, "max_worst_token_gap_ms": 120.0,
              "min_overlap_ratio": 0.8, "min_solo_regression": 0.98}
         ),
         "arms": {
@@ -336,6 +350,7 @@ def command_cell(kind, cell_id, **overrides):
                 ],
                 "env": {"DARKBLOOM_FAKE_ARM": "A"},
                 "incumbents": 1,
+                "expect_route_contains": ["feature=on"],
             },
             "B": {
                 "command": [
@@ -463,6 +478,57 @@ class PlanTests(unittest.TestCase):
         with self.assertRaises(QualifyError):
             validate_plan(self.fx.plan([contention]))
 
+    def test_rejects_weak_gates_blocks_routes_and_mtp_parity(self):
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["blocks"] = 2
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["gates"] = {}
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["gates"] = {"min_speedup": 0.5}
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["gates"]["require_ci_lower"] = False
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["arms"]["A"]["expect_route_contains"] = []
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["resource"] = "cpu-light"
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["cells"][0]["arms"]["B"] = {
+            "profile": "decode", "mtp_depth": 3, "prefill_chunk": 512,
+            "env": {"DARKBLOOM_FAKE_ARM": "B"}, "expect_route_contains": ["inline-mtp"],
+        }
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        contention = command_cell("contention", "contention-grid")
+        contention["gates"].pop("min_solo_regression")
+        with self.assertRaises(QualifyError):
+            validate_plan(self.fx.plan([contention]))
+        cache_hit = command_cell("cache-hit", "gemma-cache-hit-engine")
+        cache_hit["gates"].pop("min_cache_speedup")
+        with self.assertRaises(QualifyError):
+            validate_plan(self.fx.plan([cache_hit]))
+
+    def test_rejects_non_m5_chip_scope(self):
+        raw = self.fx.plan([campaign_cell()])
+        raw["machine"]["chip_prefix"] = "Apple M3"
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw.pop("machine")
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+
     def test_blocked_cell_requires_blocker(self):
         raw = self.fx.plan([campaign_cell(status="blocked")])
         with self.assertRaises(QualifyError):
@@ -484,7 +550,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_identity_pass_and_recheck(self):
         plan = self.build_plan()
-        snapshot = verify_identity(plan, self.fx.repo)
+        snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
         self.assertEqual(snapshot["sdk_commit"], self.fx.head)
         self.assertEqual(snapshot["identity_sha256"], identity_digest(snapshot))
         recheck_identity(snapshot)
@@ -492,20 +558,38 @@ class IdentityTests(unittest.TestCase):
 
     def test_identity_tamper_failures(self):
         plan = self.build_plan()
-        snapshot = verify_identity(plan, self.fx.repo)
+        snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
         (self.fx.model / "model.safetensors").write_bytes(b"changed weights bytes")
         with self.assertRaises(QualifyError):
             recheck_identity(snapshot)
         with self.assertRaises(QualifyError):
-            verify_identity(plan, self.fx.repo)
+            verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
         (self.fx.model / "model.safetensors").write_bytes(b"weights bytes")
         (self.fx.repo / "untracked.txt").write_text("dirty\n")
         with self.assertRaises(QualifyError):
-            verify_identity(plan, self.fx.repo)
+            verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
         (self.fx.repo / "untracked.txt").unlink()
         self.fx.bench.write_text(self.fx.bench.read_text() + "\n# tamper")
         with self.assertRaises(QualifyError):
-            verify_identity(plan, self.fx.repo)
+            verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
+
+
+    def test_chip_scope_mismatch_refused(self):
+        plan = self.build_plan()
+        with self.assertRaises(QualifyError):
+            verify_identity(plan, self.fx.repo, chip="Apple M3 Ultra")
+        with self.assertRaises(QualifyError):
+            verify_identity(plan, self.fx.repo, chip="unknown")
+
+    def test_doctor_unknown_power_and_hard_failures(self):
+        snapshot = clean_host()
+        snapshot["power_source"] = "unknown"
+        self.assertIn("Mac AC power source is not confirmed", doctor_failures(snapshot))
+        snapshot = clean_host()
+        snapshot["load_per_core"] = 5.0
+        self.assertEqual(hard_doctor_failures(snapshot), [])
+        snapshot["other_builds"] = [{"pid": 1, "name": "swift-frontend"}]
+        self.assertTrue(hard_doctor_failures(snapshot))
 
     def test_metallib_and_model_digest(self):
         first = metallib_digest([str(self.fx.metallib)])["digest"]
@@ -545,13 +629,18 @@ class CampaignRunnerTests(unittest.TestCase):
         cell = summary["cells"][0]
         self.assertEqual(cell["verdict"], "VALIDATED")
         self.assertAlmostEqual(cell["speedup"]["point"], 1.2, places=6)
-        self.assertEqual(cell["samples"], 8)
+        self.assertEqual(cell["samples"], 24)
         self.assertEqual(cell["token_sha256"], token_list_sha256(list(range(10, 1034))))
         manifest = json.loads((out / "manifest.json").read_text())
         self.assertIsNotNone(manifest["identity_sha256"])
         self.assertEqual(manifest["identity_sha256"], summary["identity_sha256"])
+        self.assertEqual(manifest["identity"]["chip"], "Apple M5 Max")
+        self.assertEqual(summary["chip"], "Apple M5 Max")
         calls = self.fx.calls_log.read_text().split()
-        self.assertEqual(calls, ["A", "B", "A", "B", "B", "A", "B", "A", "A", "B"])
+        expected = ["A", "B"]
+        for block in range(6):
+            expected.extend(["A", "B", "B", "A"] if block % 2 == 0 else ["B", "A", "A", "B"])
+        self.assertEqual(calls, expected)
 
     def test_token_mismatch_not_validated(self):
         cfg = dict(self.fx.bench_base_cfg, prompt_sha256=sha256_file(self.fx.prompt))
@@ -623,7 +712,7 @@ class CampaignRunnerTests(unittest.TestCase):
 
     def test_campaign_receipt_validation_mtp_route(self):
         plan = validate_plan(self.raw_plan([campaign_cell()]))
-        snapshot = verify_identity(plan, self.fx.repo)
+        snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
         cell = dict(plan["cells"][0])
         arm = dict(cell["arms"]["B"])
         arm.update({"profile": "decode", "mtp_depth": 3, "prefill_chunk": 512,
@@ -665,6 +754,20 @@ class CampaignRunnerTests(unittest.TestCase):
         with self.assertRaises(QualifyError):
             validate_campaign_receipt(receipt, plan, cell, arm, snapshot["bench_revision"])
 
+
+
+    def test_mtp_arm_without_parity_is_rejected_not_keyerror(self):
+        plan = validate_plan(self.raw_plan([campaign_cell()]))
+        snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
+        cell = dict(plan["cells"][0])
+        arm = dict(cell["arms"]["B"])
+        arm.update({"profile": "decode", "mtp_depth": 3, "prefill_chunk": 512,
+                    "solo_stripe": None, "output_parity": None})
+        receipt = self.fx.tmp / "null-parity.json"
+        receipt.write_text("{}")
+        with self.assertRaises(QualifyError) as context:
+            validate_campaign_receipt(receipt, plan, cell, arm, snapshot["bench_revision"])
+        self.assertNotIsInstance(context.exception, KeyError)
 
 class CommandRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -734,7 +837,7 @@ class CommandRunnerTests(unittest.TestCase):
                 "A": {"token": "same", "route": "feature=on", "cold_ttft_ms": 200.0,
                       "hit_ttft_ms": 40.0, "hit_tokens": 900, "prefix_tokens": 1000},
                 "B": {"token": "same", "route": "feature=on", "cold_ttft_ms": 200.0,
-                      "hit_ttft_ms": 40.0, "hit_tokens": 900, "prefix_tokens": 1000,
+                      "hit_ttft_ms": 35.0, "hit_tokens": 900, "prefix_tokens": 1000,
                       "first_divergence": 3},
             }
         }
@@ -833,14 +936,16 @@ class CommandRunnerTests(unittest.TestCase):
             "bet": "qwen4-throughput",
             "kind": "throughput",
             "driver": "command",
-            "blocks": 2,
+            "blocks": 6,
             "primary_metric": "ttft_ms",
-            "gates": {"min_speedup": 1.2, "require_ci_lower": False},
+            "gates": {"min_speedup": 1.2},
             "arms": {
                 "A": {"command": [sys.executable, "PLACEHOLDER", "{context}", "{out}"],
-                      "env": {"DARKBLOOM_FAKE_ARM": "A"}},
+                      "env": {"DARKBLOOM_FAKE_ARM": "A"},
+                      "expect_route_contains": ["feature=on"]},
                 "B": {"command": [sys.executable, "PLACEHOLDER", "{context}", "{out}"],
-                      "env": {"DARKBLOOM_FAKE_ARM": "B"}},
+                      "env": {"DARKBLOOM_FAKE_ARM": "B"},
+                      "expect_route_contains": ["feature=on"]},
             },
         }
         plan_path = self.make_plan(cell)
@@ -856,7 +961,7 @@ class CommandRunnerTests(unittest.TestCase):
         plan_path = self.make_plan(cell)
         out = self.fx.tmp / "out-locked"
         out.mkdir()
-        write_json(out / ".lane-lock.json", {
+        write_json(self.fx.lock_path, {
             "owner": "other-lane",
             "pid": os.getpid(),
             "host": __import__("socket").gethostname(),
@@ -865,7 +970,8 @@ class CommandRunnerTests(unittest.TestCase):
         with self.assertRaises(GuardError):
             run_plan(plan_path, self.fx.repo, out, execute=True, exclusive_gpu_lease=True,
                      host_probe=clean_host)
-        self.assertTrue((out / ".lane-lock.json").is_file())
+        self.assertTrue(self.fx.lock_path.is_file())
+        self.assertFalse((out / ".lane-lock.json").exists())
 
     def test_blocked_cell_shows_blocked(self):
         cell = campaign_cell(status="blocked", blocker="driver missing")
@@ -879,6 +985,44 @@ class CommandRunnerTests(unittest.TestCase):
         summary = json.loads((out / "summary.json").read_text())
         self.assertEqual(summary["cells"][0]["verdict"], "BLOCKED")
 
+
+    def test_host_global_lock_blocks_second_run_dir(self):
+        first = acquire_lock(self.fx.lock_path, self.fx.tmp / "out-a", owner="test")
+        try:
+            with self.assertRaises(GuardError):
+                acquire_lock(self.fx.lock_path, self.fx.tmp / "out-b", owner="test")
+        finally:
+            release_lock(first)
+        second = acquire_lock(self.fx.lock_path, self.fx.tmp / "out-b", owner="test")
+        release_lock(second)
+
+    def test_cpu_light_busy_host_requires_ack_and_records_it(self):
+        cell = command_cell("cache-hit", "gemma-cache-hit-engine")
+        cell["resource"] = "cpu-light"
+        plan_path = self.make_plan(cell)
+        busy = clean_host()
+        busy["load_per_core"] = 2.0
+        out = self.fx.tmp / "out-busy-refused"
+        with self.assertRaises(GuardError):
+            run_plan(plan_path, self.fx.repo, out, execute=True, host_probe=lambda: busy)
+        out = self.fx.tmp / "out-busy-ack"
+        code, _ = run_plan(plan_path, self.fx.repo, out, execute=True,
+                           allow_busy_cpu=True, host_probe=lambda: busy)
+        self.assertEqual(code, 0)
+        summary = json.loads((out / "summary.json").read_text())
+        self.assertTrue(summary["all_validated"])
+        self.assertTrue(summary["allow_busy_cpu"])
+        self.assertTrue(summary["busy_host_acknowledged"])
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertTrue(manifest["allow_busy_cpu"])
+        first_sample = json.loads((out / "samples.jsonl").read_text().splitlines()[0])
+        self.assertTrue(first_sample["busy_host_acknowledged"])
+        other = clean_host()
+        other["other_builds"] = [{"pid": 99, "name": "swift-frontend"}]
+        out = self.fx.tmp / "out-other-build"
+        with self.assertRaises(GuardError):
+            run_plan(plan_path, self.fx.repo, out, execute=True, allow_busy_cpu=True,
+                     host_probe=lambda: other)
 
 class MatrixTests(unittest.TestCase):
     def setUp(self):
@@ -917,6 +1061,60 @@ class MatrixTests(unittest.TestCase):
 
 
 
+
+    def test_matrix_rejects_forged_and_tampered_summaries(self):
+        forged = self.fx.tmp / "forged"
+        forged.mkdir()
+        write_json(forged / "summary.json", {
+            "schema_version": 1, "kind": "bigbet_qualification_summary", "plan_id": "x",
+            "plan_sha256": "0" * 64, "identity_sha256": None, "identity": None,
+            "verdicts": {"qwen4-campaign-abba": "VALIDATED"},
+            "cells": [{"id": "qwen4-campaign-abba", "verdict": "VALIDATED", "blocks": 6}],
+            "all_validated": True,
+        })
+        with self.assertRaises(QualifyError):
+            write_matrix(ROOT / "big-bets-28.json", [str(forged)], str(self.fx.tmp / "m.md"))
+        plan_path = self.fx.tmp / "plan.json"
+        write_json(plan_path, self.fx.plan([campaign_cell(cell_id="qwen4-campaign-abba")]))
+        out = self.fx.tmp / "out"
+        code, _ = run_plan(plan_path, self.fx.repo, out, execute=True, exclusive_gpu_lease=True,
+                           host_probe=clean_host)
+        self.assertEqual(code, 0)
+        summary_path = out / "summary.json"
+        original = summary_path.read_text()
+        forged_summary = json.loads(original)
+        forged_summary["verdicts"] = {"qwen4-campaign-abba": "FAILED"}
+        summary_path.write_text(json.dumps(forged_summary))
+        with self.assertRaises(QualifyError):
+            write_matrix(ROOT / "big-bets-28.json", [str(out)], str(self.fx.tmp / "m2.md"))
+        summary_path.write_text(original)
+        (out / "samples.jsonl").unlink()
+        with self.assertRaises(QualifyError):
+            write_matrix(ROOT / "big-bets-28.json", [str(out)], str(self.fx.tmp / "m3.md"))
+
+    def test_matrix_rejects_out_of_scope_chip(self):
+        registry = load_registry(ROOT / "big-bets-28.json")
+        summary = {
+            "plan_id": "x", "plan_sha256": "a" * 64, "identity_sha256": "b" * 64,
+            "chip": "Apple M3 Ultra", "identity": {"chip": "Apple M3 Ultra"},
+            "all_validated": False, "cells": [],
+        }
+        with self.assertRaises(QualifyError):
+            build_matrix(registry, [summary])
+
+class PromptTests(unittest.TestCase):
+    def test_checked_in_long_prompt_and_generator(self):
+        long_prompt = ROOT / "prompts" / "qualification-prompt-4k.txt"
+        words = long_prompt.read_text(encoding="utf-8").split()
+        self.assertGreaterEqual(len(words), 4000)
+        self.assertGreater(long_prompt.stat().st_size, 20000)
+        first = make_prompt.build_prompt(1200)
+        second = make_prompt.build_prompt(1200)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first.split()), 1200)
+        self.assertLess(len(make_prompt.build_prompt(20).split()), 40)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.fx = Fixture()
@@ -932,7 +1130,7 @@ class CliTests(unittest.TestCase):
         bad.write_text("{not json")
         self.assertEqual(cli.main(["validate-plan", "--plan", str(bad)]), 2)
         self.assertEqual(cli.main(["plan", "--plan", str(plan_path), "--repo", str(self.fx.repo),
-                                   "--verify-files"]), 0)
+                                   "--verify-files", "--chip", "Apple M5 Max"]), 0)
 
     def test_cli_matrix(self):
         out = self.fx.tmp / "matrix.md"

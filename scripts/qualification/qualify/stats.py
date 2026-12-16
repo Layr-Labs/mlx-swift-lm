@@ -9,12 +9,15 @@ from pathlib import Path
 
 from .common import (
     QualifyError,
+    canonical_sha256,
     is_finite_number,
+    read_json,
     require,
     utc_now,
     write_json,
 )
-from .plan import METRIC_DIRECTION
+from .identity import identity_digest
+from .plan import METRIC_DIRECTION, validate_plan
 
 
 def _betacf(a, b, x):
@@ -300,29 +303,23 @@ def _summarize_cell(cell, samples, manifest):
         peaks = [row.get("peak_memory_bytes") for row in scalars if "peak_memory_bytes" in row]
         arm_summary[arm]["peak_memory_max_bytes"] = max(peaks) if peaks else None
     # Numeric gates.
-    min_speedup = cell["gates"].get("min_speedup")
-    if min_speedup is not None:
-        point_pass = speedup is not None and speedup["point"] >= min_speedup
-        ci_threshold = cell["gates"].get("ci_lower_min", min_speedup)
-        ci_required = cell["gates"].get("require_ci_lower", True)
-        ci_pass = None
-        if ci_required:
-            ci_pass = speedup is not None and speedup["ci_established"] and speedup["ci_low"] >= ci_threshold
-        gates["min_speedup"] = {
-            "pass": bool(point_pass),
-            "detail": f"point {speedup['point']:.4f}" if speedup else "speedup not computable",
-        }
-        gates["ci_lower"] = {
-            "pass": ci_pass,
-            "required": ci_required,
-            "detail": (
-                "not required" if not ci_required
-                else (f"CI low {speedup['ci_low']:.4f} vs {ci_threshold:.4f}" if speedup and speedup["ci_established"]
-                      else "CI not established")
-            ),
-        }
-        if not point_pass and speedup is not None and min_speedup > 0:
-            errors.append(f"speedup {speedup['point']:.4f} below minimum {min_speedup}")
+    min_speedup = cell["gates"]["min_speedup"]
+    point_pass = speedup is not None and speedup["point"] >= min_speedup
+    ci_threshold = cell["gates"].get("ci_lower_min", min_speedup)
+    ci_pass = speedup is not None and speedup["ci_established"] and speedup["ci_low"] >= ci_threshold
+    gates["min_speedup"] = {
+        "pass": bool(point_pass),
+        "detail": f"point {speedup['point']:.4f}" if speedup else "speedup not computable",
+    }
+    gates["ci_lower"] = {
+        "pass": ci_pass,
+        "detail": (
+            f"CI low {speedup['ci_low']:.4f} vs {ci_threshold:.4f}"
+            if speedup and speedup["ci_established"] else "CI not established"
+        ),
+    }
+    if not point_pass and speedup is not None and min_speedup > 0:
+        errors.append(f"speedup {speedup['point']:.4f} below minimum {min_speedup}")
     if "min_hit_ratio" in cell["gates"]:
         b_rows = [s for s in nonwarm if s["arm"] == "B" and s.get("valid")]
         hit_observed = bool(b_rows) and all(s["metrics"].get("hit_observed") is True for s in b_rows)
@@ -421,8 +418,8 @@ def _summarize_cell(cell, samples, manifest):
         if imbalance > 0.2:
             confounds.append("arm load imbalance above 20%")
     prereq_fail = not (gates["exact_tokens"]["pass"] and gates["feature_engaged"]["pass"])
-    hard_gate_fail = gates.get("min_speedup", {}).get("pass") is False or any(
-        entry.get("pass") is False and entry.get("required", True)
+    hard_gate_fail = gates["min_speedup"]["pass"] is False or any(
+        entry.get("pass") is False
         for key, entry in gates.items()
         if key not in ("exact_tokens", "feature_engaged", "ci_lower", "min_speedup")
     )
@@ -430,11 +427,8 @@ def _summarize_cell(cell, samples, manifest):
         verdict = "CONFOUNDED_RERUN"
     elif errors or prereq_fail or hard_gate_fail:
         verdict = "NOT_VALIDATED"
-    elif gates.get("ci_lower", {}).get("pass") is False or (
-        gates.get("min_speedup") is not None
-        and speedup is not None
-        and not speedup["ci_established"]
-        and cell["gates"].get("require_ci_lower", True)
+    elif gates["ci_lower"]["pass"] is False or (
+        speedup is not None and not speedup["ci_established"]
     ):
         verdict = "INCONCLUSIVE"
     else:
@@ -463,31 +457,76 @@ def _summarize_cell(cell, samples, manifest):
     }
 
 
-def summarize_run(run_dir):
+def _validate_manifest(manifest, run_dir):
+    require(isinstance(manifest, dict), "manifest must be an object")
+    require(manifest.get("schema_version") == 1, "manifest schema_version must be 1")
+    require(manifest.get("kind") == "bigbet_qualification_manifest", "manifest kind mismatch")
+    require(manifest.get("execute") is True, "manifest does not record an executed run")
+    require(isinstance(manifest.get("plan"), dict), "manifest plan missing")
+    plan = validate_plan(manifest["plan"])
+    require(canonical_sha256(plan) == manifest.get("plan_sha256"),
+            "manifest plan hash differs from validated plan")
+    identity = manifest.get("identity")
+    require(isinstance(identity, dict), "manifest identity missing")
+    for key in ("sdk_commit", "chip", "mlx_swift_commit", "bench_binary", "bench_binary_sha256",
+                "bench_revision", "metallib_files", "metallib_digest", "model_path",
+                "model_revision", "weights_sha256", "weight_files", "prompt_path", "prompt_sha256"):
+        require(key in identity, f"manifest identity missing {key}")
+    require(isinstance(identity["chip"], str) and identity["chip"].startswith(plan["machine"]["chip_prefix"]),
+            "manifest identity chip does not match machine.chip_prefix")
+    require(identity_digest(identity) == manifest.get("identity_sha256"),
+            "manifest identity digest mismatch")
+    return plan, identity
+
+
+def recompute_summary(run_dir, check_existing=True):
     run_dir = Path(run_dir)
     manifest_path = run_dir / "manifest.json"
+    samples_path = run_dir / "samples.jsonl"
     require(manifest_path.is_file(), f"manifest.json missing in {run_dir}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    require(samples_path.is_file(), f"samples.jsonl missing in {run_dir}")
+    manifest = read_json(manifest_path)
+    plan, identity = _validate_manifest(manifest, run_dir)
     samples = _load_samples(run_dir)
     by_cell = defaultdict(list)
     for sample in samples:
         by_cell[sample["cell"]].append(sample)
     cells = []
-    for cell in manifest["plan"]["cells"]:
+    for cell in plan["cells"]:
         cell_samples = by_cell.get(cell["id"], [])
         cells.append(_summarize_cell(cell, cell_samples, manifest))
     summary = {
         "schema_version": 1,
         "kind": "bigbet_qualification_summary",
         "generated_at": utc_now(),
-        "plan_id": manifest["plan"]["plan_id"],
-        "plan_sha256": manifest.get("plan_sha256"),
-        "identity": manifest.get("identity"),
-        "identity_sha256": manifest.get("identity_sha256"),
+        "plan_id": plan["plan_id"],
+        "plan_sha256": manifest["plan_sha256"],
+        "machine": plan["machine"],
+        "chip": identity["chip"],
+        "identity": identity,
+        "identity_sha256": manifest["identity_sha256"],
+        "allow_busy_cpu": bool(manifest.get("allow_busy_cpu", False)),
+        "busy_host_acknowledged": bool(manifest.get("busy_host_acknowledged", False)),
         "cells": cells,
         "verdicts": {cell["id"]: cell["verdict"] for cell in cells},
         "all_validated": bool(cells) and all(cell["verdict"] == "VALIDATED" for cell in cells),
     }
+    summary_path = run_dir / "summary.json"
+    if check_existing and summary_path.is_file():
+        existing = read_json(summary_path)
+        require(isinstance(existing, dict) and existing.get("kind") == "bigbet_qualification_summary"
+                and existing.get("schema_version") == 1,
+                "summary.json is not a bigbet qualification summary")
+        require(existing.get("plan_sha256") == summary["plan_sha256"]
+                and existing.get("identity_sha256") == summary["identity_sha256"]
+                and existing.get("verdicts") == summary["verdicts"],
+                "summary.json does not match recomputed manifest/samples verdicts")
+    return summary
+
+
+def summarize_run(run_dir):
+    summary = recompute_summary(run_dir, check_existing=False)
+    run_dir = Path(run_dir)
     write_json(run_dir / "summary.json", summary)
     (run_dir / "summary.md").write_text(render_summary_markdown(summary), encoding="utf-8")
     return summary
@@ -500,6 +539,9 @@ def render_summary_markdown(summary):
         f"- Generated: {summary['generated_at']}",
         f"- Plan SHA-256: `{summary.get('plan_sha256')}`",
         f"- Identity SHA-256: `{summary.get('identity_sha256')}`",
+        f"- Chip: `{summary.get('chip')}`",
+        f"- allow_busy_cpu: `{summary.get('allow_busy_cpu', False)}` "
+        f"(acknowledged: `{summary.get('busy_host_acknowledged', False)}`)",
         f"- All validated: **{'yes' if summary['all_validated'] else 'no'}**",
         "",
         "| Cell | Bet | Kind | Verdict | Primary metric | Point (A/B) | CI low | CI high | Token digest |",

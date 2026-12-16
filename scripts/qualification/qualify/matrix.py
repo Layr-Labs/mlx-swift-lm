@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .common import QualifyError, read_json, require, utc_now, write_json
+from .stats import recompute_summary
 
 STATUS_ORDER = ("FAILED", "NOT_VALIDATED", "CONFOUNDED_RERUN", "INCONCLUSIVE", "UNRUN", "BLOCKED", "VALIDATED")
 
@@ -13,6 +14,12 @@ def load_registry(path):
     registry = read_json(path)
     require(isinstance(registry, dict) and registry.get("schema_version") == 1,
             "registry schema_version must be 1")
+    prefix = registry.get("required_chip_prefix")
+    require(isinstance(prefix, str) and prefix.startswith("Apple M5"),
+            "registry required_chip_prefix must name Apple M5 scope")
+    min_blocks = registry.get("min_blocks")
+    require(isinstance(min_blocks, int) and not isinstance(min_blocks, bool) and 3 <= min_blocks <= 10,
+            "registry min_blocks must be 3...10")
     bets = registry.get("bets")
     require(isinstance(bets, dict) and bets, "registry bets missing")
     for bet, spec in bets.items():
@@ -26,21 +33,33 @@ def load_registry(path):
             require(cell.get("status", "required") in ("required", "blocked"), "evidence cell status invalid")
             if cell.get("status") == "blocked":
                 require(isinstance(cell.get("blocker"), str) and cell["blocker"], "blocked evidence needs blocker")
+            else:
+                gates = cell.get("required_gates")
+                require(isinstance(gates, list) and gates
+                        and all(isinstance(item, str) and item for item in gates),
+                        f"registry evidence {cell['cell']} requires nonempty required_gates")
     return registry
 
 
-def collect_summaries(run_dirs):
+def collect_summaries(run_dirs, registry):
     summaries = []
+    prefix = registry["required_chip_prefix"]
     for raw in run_dirs or []:
         directory = Path(raw)
-        candidate = directory / "summary.json" if directory.is_dir() else directory
-        if not candidate.is_file():
-            raise QualifyError(f"summary missing: {candidate}")
-        summaries.append(read_json(candidate))
+        require(directory.is_dir(), f"run directory missing: {directory}")
+        summary = recompute_summary(directory, check_existing=True)
+        require(summary["chip"].startswith(prefix),
+                f"run chip {summary['chip']!r} is outside registry scope {prefix!r}")
+        summaries.append(summary)
     return summaries
 
 
 def build_matrix(registry, summaries):
+    prefix = registry.get("required_chip_prefix", "Apple M5")
+    min_blocks = registry.get("min_blocks", 3)
+    for summary in summaries:
+        require(summary.get("identity") and summary.get("chip", "").startswith(prefix),
+                "summary is missing a pinned in-scope identity/chip")
     cell_index = {}
     for summary in summaries:
         for cell in summary.get("cells", []):
@@ -57,16 +76,29 @@ def build_matrix(registry, summaries):
                     cell = entry["cell"]
                     summary = entry["summary"]
                     status = cell["verdict"]
+                    errors = list(cell.get("errors", []))
+                    required_gates = requirement.get("required_gates", [])
+                    missing_gates = [name for name in required_gates
+                                     if name not in (cell.get("gates_spec") or {})]
+                    if missing_gates:
+                        status = "NOT_VALIDATED"
+                        errors.append("missing registry required gates: " + ", ".join(missing_gates))
+                    if cell.get("blocks", 0) < min_blocks:
+                        status = "NOT_VALIDATED"
+                        errors.append(f"blocks {cell.get('blocks', 0)} below registry minimum {min_blocks}")
                     results = {
-                        "verdict": cell["verdict"],
+                        "verdict": status,
+                        "raw_verdict": cell["verdict"],
                         "primary_metric": cell["primary_metric"],
                         "speedup": cell.get("speedup"),
                         "gates": cell.get("gates"),
-                        "errors": cell.get("errors", []),
+                        "errors": errors,
                         "confounds": cell.get("confounds", []),
                         "token_sha256": cell.get("token_sha256"),
                         "identity_sha256": summary.get("identity_sha256"),
                         "sdk_commit": (summary.get("identity") or {}).get("sdk_commit"),
+                        "chip": summary.get("chip"),
+                        "blocks": cell.get("blocks"),
                     }
                     bet_cells.append({
                         "cell": cell_id,
@@ -128,9 +160,14 @@ def build_matrix(registry, summaries):
         "release": registry.get("release", ".28"),
         "base_pins": registry.get("base_pins", {}),
         "bets": rows,
+        "required_chip_prefix": prefix,
+        "min_blocks": min_blocks,
         "run_summaries": [
             {"plan_id": summary.get("plan_id"), "plan_sha256": summary.get("plan_sha256"),
              "identity_sha256": summary.get("identity_sha256"),
+             "chip": summary.get("chip"),
+             "allow_busy_cpu": summary.get("allow_busy_cpu", False),
+             "busy_host_acknowledged": summary.get("busy_host_acknowledged", False),
              "all_validated": summary.get("all_validated")}
             for summary in summaries
         ],
@@ -202,7 +239,8 @@ def render_matrix_markdown(matrix):
     if matrix["identities_seen"]:
         for identity in matrix["identities_seen"]:
             lines.append(
-                f"- sdk `{identity.get('sdk_commit')}` / mlx-swift `{identity.get('mlx_swift_commit')}` / "
+                f"- chip `{identity.get('chip')}` / sdk `{identity.get('sdk_commit')}` / "
+                f"mlx-swift `{identity.get('mlx_swift_commit')}` / "
                 f"binary `{identity.get('bench_binary_sha256')}` / metallib `{identity.get('metallib_digest')}` / "
                 f"weights `{identity.get('weights_sha256')}` / prompt `{identity.get('prompt_sha256')}` / "
                 f"identity `{identity.get('identity_sha256')}`"
@@ -212,9 +250,12 @@ def render_matrix_markdown(matrix):
     lines.extend(["", "## Run summaries", ""])
     if matrix["run_summaries"]:
         for item in matrix["run_summaries"]:
+            busy = ""
+            if item.get("allow_busy_cpu"):
+                busy = f", allow_busy_cpu=true, acknowledged={item.get('busy_host_acknowledged')}"
             lines.append(
-                f"- {item['plan_id']} (plan `{item['plan_sha256']}`, identity "
-                f"`{item['identity_sha256']}`): all_validated={item['all_validated']}"
+                f"- {item['plan_id']} (chip `{item.get('chip')}`, plan `{item['plan_sha256']}`, identity "
+                f"`{item['identity_sha256']}`{busy}): all_validated={item['all_validated']}"
             )
     else:
         lines.append("None — harness executed no hardware qualification yet.")
@@ -226,7 +267,7 @@ def render_matrix_markdown(matrix):
 
 def write_matrix(registry_path, run_dirs, out_path, json_out_path=None):
     registry = load_registry(registry_path)
-    summaries = collect_summaries(run_dirs)
+    summaries = collect_summaries(run_dirs, registry)
     matrix = build_matrix(registry, summaries)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
