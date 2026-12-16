@@ -155,10 +155,11 @@ class QuantizationTests(unittest.TestCase):
                 self.assertAlmostEqual(packed / native, ratio, places=12)
 
     def test_invalid_geometry_is_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            search.packed_bytes_per_token_per_layer(search.QUANT_PROFILES["balanced"], 32, 1)
-        with self.assertRaises(ValueError):
-            search.packed_bytes_per_token_per_layer(search.QUANT_PROFILES["balanced"], 96, 1)
+        for head_dim in (0, -64, 32, 96, 576, 1024):
+            with self.assertRaises(ValueError):
+                search.packed_bytes_per_token_per_layer(
+                    search.QUANT_PROFILES["balanced"], head_dim, 1
+                )
 
     def test_recent_band_and_long_context_memory(self) -> None:
         profile = search.MODEL_PROFILES["qwen4-35b-a3b"]
@@ -375,7 +376,7 @@ class SearchAndPlanTests(unittest.TestCase):
         self.assertIn("PR #628 (SW-23)", prs)
         self.assertTrue(any("PR #630 (SW-27)" in pr for pr in prs) or "early-drafts" in gemma_cond_row["knob"])
 
-    def test_qwen4_exact_token_class_is_native_baseline_chunk_only(self) -> None:
+    def test_qwen4_token_parity_hypothesis_is_native_baseline_chunk_only(self) -> None:
         profile = search.MODEL_PROFILES["qwen4-35b-a3b"]
         for combo in search.combinations_for(profile):
             gates = search.required_gates(profile, combo)
@@ -395,11 +396,21 @@ class SearchAndPlanTests(unittest.TestCase):
             for row in rows:
                 self.assertGreater(row["median_lift_vs_parent"], 0.0)
                 self.assertGreaterEqual(row["win_rate_vs_default"], 0.0)
-        for row in first["exact_token_rankings"]["solo_decode"]:
-            self.assertEqual(row["combo"]["quality_class"], "exact_tokens")
+        for row in first["token_parity_rankings"]["solo_decode"]:
+            self.assertEqual(
+                row["combo"]["quality_class"], "token_parity_hypothesis_g1"
+            )
         self.assertEqual(first["assumptions"]["gpu_evidence"], "UNRUN")
         self.assertIn("quant_memory", first)
         self.assertIn("one_factor", first)
+
+    def test_scenario_axes_document_base_point_outside_grid(self) -> None:
+        profile = search.MODEL_PROFILES["qwen4-35b-a3b"]
+        axes = search.search_profile(profile)["scenario_axes"]
+        self.assertEqual(axes["base_point"]["chaining_penalty"], 0.93)
+        self.assertNotIn(axes["base_point"]["chaining_penalty"], axes["chaining_penalty"])
+        self.assertIn("outside the 216-scenario grid", axes["base_point_note"])
+        self.assertEqual(axes["fixed"]["mixed_penalty_per_doubling"], 0.02)
 
     def test_qwen4_baseline_grid_is_assumption_and_parameterized(self) -> None:
         qwen = search.MODEL_PROFILES["qwen4-35b-a3b"]
@@ -565,6 +576,32 @@ class SearchAndPlanTests(unittest.TestCase):
             self.assertIn("MLX_ENABLE_TF32=1", plan_md)
             fixture = json.loads((work / "fixture.json").read_text())
             self.assertTrue(fixture["arms"])
+            search_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "search",
+                    "--model",
+                    "qwen4-35b-a3b",
+                    "--qwen4-baseline-grid",
+                    "512",
+                    "--json-out",
+                    str(work / "search.json"),
+                    "--markdown-out",
+                    str(work / "search.md"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(search_result.returncode, 0, search_result.stderr)
+            search_data = json.loads((work / "search.json").read_text())
+            self.assertEqual(search_data["qwen4_baseline_grid"], 512)
+            qwen = search_data["results"]["qwen4-35b-a3b"]
+            self.assertEqual(qwen["combo_count"], 100)
+            self.assertEqual(qwen["assumptions"]["baseline_chunk"], "chunk=512,stripe=512")
+            self.assertIn("outside the 216-scenario grid", qwen["scenario_axes"]["base_point_note"])
+            self.assertIn("Token-parity hypothesis combos", (work / "search.md").read_text())
 
     def test_cli_conditional_flag_marks_off_base(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -614,11 +651,38 @@ class SearchAndPlanTests(unittest.TestCase):
                     }
                 )
             )
+            (root / "single.json").write_text(
+                json.dumps(
+                    {
+                        "mtpDepth": 0,
+                        "prefillChunk": 512,
+                        "profile": "decode",
+                        "phaseMetrics": {
+                            "submittedAt": 1.0,
+                            "firstTokenAt": 1.1,
+                            "lastTokenAt": 2.0,
+                            "promptTokens": 10,
+                            "generatedTokens": 1,
+                        },
+                    }
+                )
+            )
             (root / "ignore.json").write_text("{}")
             rows = search.calibrate_receipts(list(root.rglob("*.json")))
-            self.assertEqual(len(rows), 1)
-            self.assertAlmostEqual(rows[0]["ttftMs"], 100.0)
-            self.assertAlmostEqual(rows[0]["decodeTokensPerSecond"], 99 / 0.9)
+            self.assertEqual(len(rows), 2)
+            by_file = {Path(row["file"]).name: row for row in rows}
+            self.assertAlmostEqual(by_file["receipt.json"]["ttftMs"], 100.0)
+            self.assertAlmostEqual(by_file["receipt.json"]["decodeTokensPerSecond"], 99 / 0.9)
+            self.assertEqual(by_file["single.json"]["decodeTokensPerSecond"], 0.0)
+            script = Path(__file__).resolve().parent / "mtp_kv_chunk_search.py"
+            missing = subprocess.run(
+                [sys.executable, str(script), "calibrate", "--receipts", str(root / "missing")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("does not exist", missing.stderr)
 
 
 if __name__ == "__main__":

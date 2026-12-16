@@ -3,7 +3,7 @@
 
 The search covers three orthogonal axes on the pinned fork base:
 
-* MTP depth and exact-token MTP switches (adaptive vs fixed depth, width
+* MTP depth and G1 token-parity MTP switches (adaptive vs fixed depth, width
   learning, early drafts, Gemma 4 columns-as-rows);
 * live KV quantization profiles (native, K8/V8, K8/V4, K4/V4 "balanced");
 * prompt chunk geometry (prefill chunk, solo stripe, fixed grid).
@@ -53,7 +53,7 @@ QUALITY_GATE = {
         "k8v4": {"ppl_delta_upper_95_ci": "<= +0.50%", "top1_agreement": ">= 99.0%", "first_greedy_divergence": ">= 256 tokens", "max_logit_error_p99": "<= 0.10"},
         "balanced": {"ppl_delta_upper_95_ci": "<= +1.00%", "top1_agreement": ">= 98.5%", "first_greedy_divergence": ">= 128 tokens", "max_logit_error_p99": "<= 0.20"},
     },
-    "note": "Any numeric change (live KV quantization or a changed Qwen4 prompt partition grid) must clear this gate before an enable recommendation; MTP depth and exact-token MTP switches still need the G1 token-parity gate.",
+    "note": "Any numeric change (live KV quantization or a changed Qwen4 prompt partition grid) must clear this gate before an enable recommendation; MTP depth and MTP switches are expected to preserve tokens but that is a G1 hypothesis, not a proven property, until the token-parity gate passes. Base rectangular target-authoritative mode does not claim a byte-identical stream to optimized AR; a near-tie divergence requires `.rectangularExact` / `--output-parity byte-exact` or a numeric G2 classification.",
 }
 
 
@@ -83,7 +83,7 @@ class QuantProfile:
         )
 
     def _row_bytes(self, head_dim: int, bits: int) -> int:
-        if head_dim <= 0 or head_dim % 8 != 0 or head_dim % self.group_size != 0:
+        if head_dim <= 0 or head_dim > 512 or head_dim % 8 != 0 or head_dim % self.group_size != 0:
             raise ValueError(f"unsupported packed KV geometry head_dim={head_dim} profile={self.name}")
         if self.rotation_block_size not in (0,) and head_dim % min(
             self.rotation_block_size, head_dim & -head_dim
@@ -681,7 +681,7 @@ def combo_dict(profile: ModelProfile, combo: Combination, quant: QuantProfile, c
             if combo.quant != "native"
             else "chunk_numeric"
             if combo.chunk != profile.baseline_chunk
-            else "exact_tokens"
+            else "token_parity_hypothesis_g1"
         ),
         "gates": required_gates(profile, combo),
         "kv_at_32768": memory,
@@ -885,10 +885,10 @@ def search_profile(
         "rankings": {
             workload.name: per_workload[workload.name][:12] for workload in WORKLOADS
         },
-        "exact_token_rankings": {
+        "token_parity_rankings": {
             workload.name: [
                 row for row in per_workload[workload.name]
-                if row["combo"]["quality_class"] == "exact_tokens"
+                if row["combo"]["quality_class"] == "token_parity_hypothesis_g1"
             ][:8]
             for workload in WORKLOADS
         },
@@ -902,8 +902,11 @@ def search_profile(
             "quant_decode_factor": [0.95, 1.0, 1.05],
             "chaining_penalty": [0.90, 1.0],
             "mixed_penalty_per_doubling": [0.02, 0.06],
+            "base_point": asdict(BASE_SCENARIO),
+            "base_point_note": "BASE_SCENARIO is a separate reporting point outside the 216-scenario grid (chaining_penalty=0.93 is not a grid value); fixed lists the non-axis constants.",
             "fixed": {
                 "quant_prefill_time_factor": BASE_SCENARIO.quant_prefill_time_factor,
+                "mixed_penalty_per_doubling": BASE_SCENARIO.mixed_penalty_per_doubling,
                 "early_draft_factor": BASE_SCENARIO.early_draft_factor,
                 "columns_verify_factor": BASE_SCENARIO.columns_verify_factor,
                 "adaptive_tracking": BASE_SCENARIO.adaptive_tracking,
@@ -1132,8 +1135,8 @@ def build_abba_plan(profile: ModelProfile, search_result: dict[str, Any]) -> dic
             ],
             "G1_token_parity_and_mtp_witness": [
                 "Plain vs MTP on: greedy and fixed-seed sampled; B=1,2,3,4; delayed arrivals; restored prefixes; chunked continuation; mixed prefill+decode; assistant prompt replay; warm-ups; natural and forced draft rejection; repeated runs.",
-                "Assert exact token equality to the all-off parent route for MTP depth/switches, and assert metrics rounds > 0, acceptedTokens > 0, verify width histogram and switch witness counters.",
-                "MTP depth/width/early-drafts/columns-as-rows verify target-authoritatively and must not change emitted tokens; any mismatch rejects the arm.",
+                "Assert exact token equality to the all-off parent route for MTP depth/switches (G1 hypothesis: must be proven, not assumed), and assert metrics rounds > 0, acceptedTokens > 0, verify width histogram and switch witness counters.",
+                "Base rectangular target-authoritative fast mode does not claim a byte-identical stream to optimized AR (a near-tie divergence is recorded in benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md); if G1 sees a mismatch, use .rectangularExact / --output-parity byte-exact for the byte-identical route or classify the change as numeric requiring G2. Any unexplained mismatch rejects the arm.",
             ],
             "G1b_switch_witness_and_rollback": [
                 "Each new switch has a witness proving it engaged only in its arm; unset, 0/false/no/off and non-1 values restore parent behavior and the all-off route reproduces parent tokens.",
@@ -1225,10 +1228,11 @@ def calibrate_receipts(paths: list[Path]) -> list[dict[str, Any]]:
         }
         if isinstance(first, (int, float)) and isinstance(submitted, (int, float)):
             row["ttftMs"] = (first - submitted) * 1000.0
-        if isinstance(first, (int, float)) and isinstance(last, (int, float)) and generated:
-            intervals = max(int(generated) - 1, 1)
-            if last > first:
-                row["decodeTokensPerSecond"] = intervals / (last - first)
+        if isinstance(first, (int, float)) and isinstance(last, (int, float)) and isinstance(generated, (int, float)):
+            if generated > 1 and last > first:
+                row["decodeTokensPerSecond"] = (generated - 1) / (last - first)
+            else:
+                row["decodeTokensPerSecond"] = 0.0
         rows.append(row)
     return rows
 
@@ -1325,9 +1329,9 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
                 )
             )
             parts.append("")
-        parts += ["### Exact-token combos (MTP only, native KV, unchanged chunk)", ""]
+        parts += ["### Token-parity hypothesis combos (MTP only, native KV, unchanged chunk; G1 must prove exactness, byte-exact route available)", ""]
         exact_rows = []
-        for row in result["exact_token_rankings"]["solo_decode"][:8]:
+        for row in result["token_parity_rankings"]["solo_decode"][:8]:
             c = row["combo"]
             exact_rows.append(
                 [
@@ -1554,6 +1558,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     root = Path(args.receipts)
+    if not root.exists():
+        print(f"receipts path does not exist: {root}", file=sys.stderr)
+        return 2
     paths = [root] if root.is_file() else list(root.rglob("*.json"))
     rows = calibrate_receipts(paths)
     if args.json_out:

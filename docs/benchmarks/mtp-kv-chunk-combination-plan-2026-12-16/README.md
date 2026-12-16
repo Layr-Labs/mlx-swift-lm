@@ -20,7 +20,7 @@ parity). Those switches are **not on this base**; see the conditional section.
   depth, live KV quantization profile and chunk geometry; computes a transparent
   planning model with a 216-scenario grid; emits a G0-G4-gated ABBA plan, arm
   matrix and parser-validation fixture; calibrates receipt timings.
-- `scripts/test_mtp_kv_chunk_search.py` — 26 stdlib `unittest` tests for byte
+- `scripts/test_mtp_kv_chunk_search.py` — 27 stdlib `unittest` tests for byte
   identities/ratios, MTP committed-token/cost model, chunk prior shape,
   eligibility/gates, baseline-grid sensitivity, conditional-switch labeling,
   determinism, ABBA schedules, fixture sync, example-argv mirror validation and
@@ -54,14 +54,21 @@ switches, clearly labeled and excluded from the default plan).
 
 | Axis | Surface | Default / values | Tokens |
 |---|---|---|---|
-| Engine MTP config | `CBv2MTPConfig.enabled`, `maxDraftTokens`, `fixedDraftTokens`, `fixedDraftTokensByDecodeRows`, `verificationMode`, `maxAutomaticRectangularTokens`, `maxSpeculativeBatch` | `fixedDraftTokens = nil` selects adaptive; fixed `0...maxDraftTokens` available; `maxDraftTokens` clamped 0...7 (production matrix 1...8 verify width). Automatic mode with `maxAutomaticRectangularTokens = 0` performs **no speculative work** until the integrator claims a verified envelope. | exact target-authoritative for every depth |
+| Engine MTP config | `CBv2MTPConfig.enabled`, `maxDraftTokens`, `fixedDraftTokens`, `fixedDraftTokensByDecodeRows`, `verificationMode`, `maxAutomaticRectangularTokens`, `maxSpeculativeBatch` | `fixedDraftTokens = nil` selects adaptive; fixed `0...maxDraftTokens` available; `maxDraftTokens` clamped 0...7 (production matrix 1...8 verify width). Automatic mode with `maxAutomaticRectangularTokens = 0` performs **no speculative work** until the integrator claims a verified envelope. | target-authoritative; expected token-preserving (G1 hypothesis; `.rectangular` vs `.rectangularExact`) |
 | Qwen4 chain maximum | `DARKBLOOM_QWEN_MTP_MAX_DRAFT` | default 3 for `qwen4_moe`, 4 for Flash-Next; accepts 1...5 (`Qwen4ExpMTP.swift`). Fixed depth is an engine config choice, not an env value. | unchanged |
 | Gemma 4 auto policy | `Gemma4MTPAutomaticPolicy.automatic` | `moeA4B` single-stream block size 3 -> `k = 2`; dense/unknown block size 4 -> `k = 3`; provider CBv2 config must match. | unchanged |
 | Master kill | `DARKBLOOM_CBV2_MTP=0/false/no/off` | no override when unset; disables MTP when off word. | unchanged |
 
-MTP depth changes are **exact-token class** and require the G1 token-parity
-plus witness gate. A zero round count when MTP is expected invalidates the arm
-instead of counting as neutral.
+MTP depth changes are classified **`token_parity_hypothesis_g1`**: they are
+expected to preserve tokens, but that is a G1 hypothesis to prove, not a base
+property. Qwen4's MTP default is fast rectangular target-authoritative
+(`.rectangular`), whose design does not claim a byte-identical stream to
+optimized AR; `benchmarks/qwen36-a3b/OPTIMIZATION_LEDGER.md` records a near-tie
+divergence at output index 96. G1 must assert token equality vs the all-off
+parent; if a mismatch appears, use `.rectangularExact` /
+`--output-parity byte-exact` for the byte-identical route or classify the
+change as numeric requiring G2. A zero round count when MTP is expected
+invalidates the arm instead of counting as neutral.
 
 ### Conditional switches NOT on base 70a1522f
 
@@ -205,7 +212,10 @@ Cost model per workload (`solo_decode` 2K prompt/512 output/B=1;
   `{0.14, 0.24}`, verify marginal `{0.08, 0.18, 0.30}`, quant decode factor
   `{0.95, 1.0, 1.05}`, chaining penalty `{0.90, 1.0}`, mixed penalty per
   doubling `{0.02, 0.06}`. Headline is median lift; p10 and win rate expose
-  sensitivity.
+  sensitivity. The one-factor/base-scenario tables use a separate reporting
+  point `BASE_SCENARIO` (`chaining_penalty=0.93`, outside the 216 grid),
+  exposed as `scenario_axes.base_point` with `scenario_axes.fixed` listing the
+  non-axis constants.
 
 Quantization memory is exact for the documented layout (native band 128,
 packed row bytes with FP32 scale+offset) but excludes page metadata, padding,
@@ -237,7 +247,7 @@ Exact-token MTP (native KV, unchanged grid), lift vs production default
 
 Adaptive depth is robust across unknown acceptance/cost; a single fixed depth
 loses in scenarios where the optimum moves, and MTP off costs ~17-18% solo
-decode. On base there is no exact-token MTP tuning switch left to flip beyond
+decode. On base there is no token-parity-hypothesis MTP tuning switch left to flip beyond
 engine config; validate adaptive/fixed depth in ABBA with MTP rounds > 0.
 
 One-factor impact at the base scenario (relative to production default):
@@ -249,10 +259,10 @@ One-factor impact at the base scenario (relative to production default):
 | chunk=1024,stripe=1024 | 0.988 | 0.887 | 0.959 | chunk numeric (G2) |
 | chunk=512,stripe=512 | 0.931 | 0.699 | 0.787 | chunk numeric (G2) |
 | `k8v8` / `k8v4` / `balanced` live KV | 0.943 | 0.997 | 0.973 | lossy KV (G2) |
-| fixed-k2 | 1.016 | 1.001 | 1.007 | exact tokens |
-| fixed-k1 | 0.993 | 1.000 | 0.997 | exact tokens |
-| fixed-k3 | 0.987 | 0.999 | 0.994 | exact tokens |
-| MTP off | 0.818 | 0.990 | 0.908 | exact tokens |
+| fixed-k2 | 1.016 | 1.001 | 1.007 | G1 hypothesis |
+| fixed-k1 | 0.993 | 1.000 | 0.997 | G1 hypothesis |
+| fixed-k3 | 0.987 | 0.999 | 0.994 | G1 hypothesis |
+| MTP off | 0.818 | 0.990 | 0.908 | G1 hypothesis |
 
 Robust top combinations (geometric mean over workloads/scenarios, vs parent /
 vs production default): native + grid 8192 + adaptive max=3 (1.156 / 1.051),
@@ -301,7 +311,7 @@ schedule those arms on base 70a1522f; G1b witnesses would be zero.
 
 ### Highest-impact combos and recommendation order (on base)
 
-1. **MTP depth validation first (exact tokens; G0/G1 only).** Keep adaptive
+1. **MTP depth validation first (expected token-preserving; G0/G1 only).** Keep adaptive
    default; use ABBA to confirm it beats fixed-k1/k2/k3 for the actual
    acceptance and verify-width cliffs on each model/chip, and verify the
    integrator's `maxAutomaticRectangularTokens` envelope and positive round
@@ -318,7 +328,7 @@ schedule those arms on base 70a1522f; G1b witnesses would be zero.
    measured quality proof. Expect memory savings, short-context overhead,
    disabled MTP chaining, loss of legacy prefix reuse and 64 MiB segments. Do
    not enable without owner/Captain approval and paired ABBA.
-4. **Off-base follow-ups:** SW-23/SW-27 exact-token switches enter the search
+4. **Off-base follow-ups:** SW-23/SW-27 token-parity switches enter the search
    and plan only after their PRs are stacked/merged, provider-forwarded and
    re-reviewed; rerun with `--include-conditional` then.
 
@@ -339,7 +349,9 @@ schedule those arms on base 70a1522f; G1b witnesses would be zero.
   prefill+decode, assistant prompt replay, warm-ups, natural and forced draft
   rejection, repeatability; assert exact tokens vs all-off parent for MTP
   depth and witness rounds > 0, accepted tokens, verify-width histogram and
-  switch counters.
+  switch counters. Base `.rectangular` fast mode does not claim a byte-identical
+  stream to optimized AR; if a mismatch appears, use `.rectangularExact` /
+  `--output-parity byte-exact` or classify numeric (G2).
 - **G1b switch witness + rollback:** each new switch has a witness proving it
   engaged only in its arm; unset, `0/false/no/off` and non-`1` values restore
   parent behavior. The conditional SW-23/SW-27 switches do not exist on base
@@ -478,7 +490,7 @@ pools.
 Run locally on this branch (static/offline only; $0):
 
 - `python3 scripts/mtp_kv_chunk_search.py self-test` — pass.
-- `python3 -m unittest -v scripts/test_mtp_kv_chunk_search.py` — 26 tests pass.
+- `python3 -m unittest -v scripts/test_mtp_kv_chunk_search.py` — 27 tests pass.
 - `python3 -m py_compile scripts/mtp_kv_chunk_search.py scripts/test_mtp_kv_chunk_search.py` — pass.
 - `python3 scripts/mtp_kv_chunk_search.py search/plan/calibrate` — generated
   these tables and the fixture; `calibrate --receipts benchmarks/qwen36-a3b`
