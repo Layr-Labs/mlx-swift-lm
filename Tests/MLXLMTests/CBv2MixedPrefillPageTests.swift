@@ -43,7 +43,8 @@ struct CBv2MixedPrefillPageTests {
         weak var storage: MLXArray?
         var pages: [Int32] = []
         for pass in 0 ..< 3 {
-            if pass < 2 { try scheduler.enqueue(request) }
+            if pass != 2 { try scheduler.enqueue(request) }
+            scheduler.mixedPrefillLayers = pass == 1 ? 0 : 2
             _ = scheduler.plan()
             let rec = try #require(scheduler.record(for: request.id))
             let neighborID = CBv2RequestID(UInt64.max)
@@ -80,15 +81,20 @@ struct CBv2MixedPrefillPageTests {
                 let fence = backend.pool.group(row.groupKey).writeFence
                 #expect(!roots.contains { $0 === fence })
                 let slice = CBv2PrefillLayerSlice(width: 16)
-                rec.prefillSlice = slice
+                // Use the small page fixture as a synthetic suspended cell only on opt-in passes.
+                if scheduler.mixedPrefillLayers > 0 { rec.prefillSlice = slice }
                 let seed = MLXArray([Int32(7)]) + 1
                 slice.pending = (seed, seed, seed)
-                slice.appendSubmissionRoots(
-                    (seed, seed, seed), recurrent: [], caches: [cache], to: &roots)
-                #expect(roots.contains { $0 === fence })
+                if rec.prefillSlice != nil {
+                    slice.appendSubmissionRoots(
+                        (seed, seed, seed), recurrent: [], caches: [cache], to: &roots)
+                    #expect(roots.contains { $0 === fence })
+                } else {
+                    roots += ordinary
+                }
                 for root in [sidecar, positions, pooled] {
                     #expect(ordinary.contains { $0 === root } == indexV2)
-                    #expect(roots.filter { $0 === root }.count == 1)
+                    if rec.prefillSlice != nil { #expect(roots.filter { $0 === root }.count == 1) }
                 }
                 asyncEval(roots)
                 #expect(decoded[0, 0, 0, 0].item(Float.self) == 1)
@@ -99,9 +105,14 @@ struct CBv2MixedPrefillPageTests {
             storage = backend.pool.group(row.groupKey).segments.values.first?.storage
             #expect(storage != nil)
             if pass == 1 {
+                #expect(rec.prefillSlice == nil)
                 #expect(scheduler.requeueOnCapacity(request.id))
                 #expect(rec.numComputedTokens == 0 && rec.preemptionCount == 1)
             } else {
+                let cursor = try #require(rec.prefillSlice)
+                #expect(!scheduler.requeueOnCapacity(request.id))
+                #expect(rec.prefillSlice === cursor && rec.preemptionCount == (pass == 0 ? 0 : 1))
+                #expect(scheduler.record(for: request.id) === rec && row.table == pages)
                 scheduler.requestCancel(request.id)
                 scheduler.finish(id: request.id, reason: .cancelled)
             }
