@@ -5,6 +5,7 @@ import MLXHuggingFace
 import MLXLMCommon
 import MLXNN
 import MLXRandom
+import Tokenizers
 import XCTest
 
 @_spi(GemmaEncoder) @testable import MLXLLM
