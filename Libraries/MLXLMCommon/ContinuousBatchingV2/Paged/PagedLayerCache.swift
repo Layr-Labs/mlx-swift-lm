@@ -1641,7 +1641,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                             sinks: preparedSinks(sinks),
                             params: params(scale: scale),
                             softcap: attentionSoftcap != nil, source: pool.kernelSource,
-                            dispatchCache: segmentDispatchCache))
+                            dispatchCache: segmentDispatchCache,
+                            reference: segmentDecodeReference))
                     if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
                 }
                 return concatenated(outputs, axis: 0)
@@ -1662,7 +1663,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     row: rows[0], group: group, sinks: preparedSinks(sinks),
                     params: params(scale: scale),
                     softcap: attentionSoftcap != nil, source: pool.kernelSource,
-                    dispatchCache: segmentDispatchCache)
+                    dispatchCache: segmentDispatchCache,
+                    reference: segmentDecodeReference)
             }
         }
         outputs.reserveCapacity(l)

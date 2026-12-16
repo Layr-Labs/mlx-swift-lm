@@ -21,7 +21,9 @@
   and the reference hook keep zero fill even when the word is on. The
   `PagedMTPBatchedColumns` decode fallback keeps its parent
   uninitialized-scratch path when the switch is off and takes the zero-filled
-  guard only when the switch is on. Unset keeps the parent behavior.
+  guard only when the switch is on (including on paravirtual GPUs, where the
+  `PagedLayerCache` opt-in is disabled); the exactness reference always
+  zero-fills at both sites. Unset keeps the parent behavior.
 - Hotpath metadata readers fall back to parent derivation if a pool was built
   with the switch off or the cache is absent, and paged caches retain their
   sinks source array with identity comparison so heap address reuse cannot

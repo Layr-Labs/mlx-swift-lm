@@ -46,14 +46,37 @@ struct PagedKVScratchOptInTests {
         #expect(off)
         #expect(!on)
         #expect(referenceOn)
-        let batchedColumnsOff = PagedKVScratchOptIn.$overrideForTesting.withValue(false) {
-            PagedKVScratchOptIn.enabled
+        #expect(
+            !PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: false, requested: false, enabled: false, paravirtual: false))
+        #expect(
+            !PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: false, requested: false, enabled: false, paravirtual: true))
+        #expect(
+            PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: false, requested: true, enabled: false, paravirtual: true),
+            "env-on paravirtual helper must take the zero-filled guard")
+        #expect(
+            PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: false, requested: true, enabled: true, paravirtual: false))
+        #expect(
+            PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: true, requested: false, enabled: false, paravirtual: false))
+        #expect(
+            PagedKVScratchOptIn.batchedColumnsZeroFillsScratch(
+                reference: true, requested: false, enabled: false, paravirtual: true))
+        let helperOff = PagedKVScratchOptIn.$overrideForTesting.withValue(false) {
+            PagedKVScratchOptIn.usesZeroFilledScratchForBatchedColumns(reference: false)
         }
-        let batchedColumnsOn = PagedKVScratchOptIn.$overrideForTesting.withValue(true) {
-            PagedKVScratchOptIn.enabled
+        let helperOn = PagedKVScratchOptIn.$overrideForTesting.withValue(true) {
+            PagedKVScratchOptIn.usesZeroFilledScratchForBatchedColumns(reference: false)
         }
-        #expect(!batchedColumnsOff)
-        #expect(batchedColumnsOn)
+        let helperReferenceOff = PagedKVScratchOptIn.$overrideForTesting.withValue(false) {
+            PagedKVScratchOptIn.usesZeroFilledScratchForBatchedColumns(reference: true)
+        }
+        #expect(!helperOff)
+        #expect(helperOn)
+        #expect(helperReferenceOff)
     }
 
     private struct RunResult {
@@ -71,7 +94,8 @@ struct PagedKVScratchOptInTests {
         let kinds = requestedKinds ?? [kind()]
         let lengths = requestedLengths ?? [513, 530]
         let maxKVHeads = kinds.map(\.kvHeads).max() ?? 1
-        let maxHeadDim = kinds.map { max($0.headDim, $0.valueHeadDim) }.max() ?? 64
+        let maxHeadDim =
+            kinds.map { max($0.headDim, $0.valueHeadDim) }.max() ?? 64
         let pageBytes = 2 * 16 * maxKVHeads * maxHeadDim * dtype.size
         let backend = try PagedKVBackend(
             layerKinds: kinds,
@@ -94,7 +118,8 @@ struct PagedKVScratchOptInTests {
                     [kinds[layerIndex].kvHeads, length, maxHeadDim], key: MLXRandom.key(seed)
                 ).asType(dtype)
                 let value = MLXRandom.normal(
-                    [kinds[layerIndex].kvHeads, length, maxHeadDim], key: MLXRandom.key(seed + 5_000)
+                    [kinds[layerIndex].kvHeads, length, maxHeadDim],
+                    key: MLXRandom.key(seed + 5_000)
                 ).asType(dtype)
                 for start in stride(from: 0, to: length, by: 128) {
                     let count = min(128, length - start)
@@ -205,6 +230,75 @@ struct PagedKVScratchOptInTests {
             for other in [enabled, reference, referenceEnabled] {
                 expectEqual(other, parent)
             }
+        }
+    }
+
+    private struct BatchedResult {
+        let output: Data
+        let keys: Data
+        let values: Data
+    }
+
+    private func runBatchedColumns(
+        reference: Bool, optIn: Bool
+    ) throws -> BatchedResult {
+        let layer = CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2)
+        let dtype = DType.bfloat16
+        let prime = 511
+        let columns = 4
+        let backend = try PagedKVBackend(
+            layerKinds: [layer],
+            config: .init(
+                capacityBytes: 64 << 20, dtype: dtype, maxPrefillChunk: 128,
+                nominalMaxSequenceLength: 1024, maxBufferLength: 16 << 20,
+                segmentSizeBytes: 1 << 20))
+        let state = try backend.makeSequenceState(
+            layerKinds: [layer], promptLength: 0, maxLength: 1024)
+        defer { backend.release(state) }
+        let row = try #require(state[0] as? PagedSequenceKV)
+        let promptKey = MLXRandom.normal([1, prime, 64], key: MLXRandom.key(401)).asType(dtype)
+        let promptValue = MLXRandom.normal([1, prime, 64], key: MLXRandom.key(402)).asType(dtype)
+        for start in stride(from: 0, to: prime, by: 128) {
+            let count = min(128, prime - start)
+            row.write(
+                keys: promptKey[0..., start ..< (start + count), 0...],
+                values: promptValue[0..., start ..< (start + count), 0...])
+        }
+        let q = MLXRandom.normal([1, 2, columns, 64], key: MLXRandom.key(403)).asType(dtype)
+        let k = MLXRandom.normal([1, 1, columns, 64], key: MLXRandom.key(404)).asType(dtype)
+        let v = MLXRandom.normal([1, 1, columns, 64], key: MLXRandom.key(405)).asType(dtype)
+        eval(q, k, v)
+        let cache = try #require(backend.makeLayerCaches()[0] as? PagedLayerCache)
+        cache.segmentDecodeReference = reference
+        cache.setRows([row])
+        cache.mtpSerializesRectangularAttention = true
+        cache.mtpBatchesRectangularAttention = true
+        let output = PagedMultiQueryAttention.$overrideForTesting.withValue(false) {
+            PagedKVScratchOptIn.$overrideForTesting.withValue(optIn) {
+                cache.updateAndAttend(
+                    queries: q, keys: k, values: v, scale: 0.125, sinks: nil)
+            }
+        }
+        #expect(cache.mtpBatchedAttentionCalls == 1)
+        let snapshot = row.snapshot()
+        eval(output, snapshot.keys, snapshot.values)
+        let result = BatchedResult(
+            output: output.asData(access: .copy).data,
+            keys: snapshot.keys.asData(access: .copy).data,
+            values: snapshot.values.asData(access: .copy).data)
+        cache.setRows([])
+        return result
+    }
+
+    @Test func batchedColumnsHelperMatchesAcrossModesAndReference() throws {
+        let parent = try runBatchedColumns(reference: false, optIn: false)
+        let enabled = try runBatchedColumns(reference: false, optIn: true)
+        let reference = try runBatchedColumns(reference: true, optIn: false)
+        let referenceEnabled = try runBatchedColumns(reference: true, optIn: true)
+        for other in [enabled, reference, referenceEnabled] {
+            #expect(other.output == parent.output)
+            #expect(other.keys == parent.keys)
+            #expect(other.values == parent.values)
         }
     }
 }

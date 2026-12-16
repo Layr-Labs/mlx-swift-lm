@@ -17,7 +17,9 @@ import Metal
 /// GPUs keep the parent path because CI observed batched rows diverging there
 /// with uninitialized scratch. The `PagedMTPBatchedColumns` decode fallback
 /// keeps its parent uninitialized-scratch path when the switch is off and takes
-/// the zero-filled guard only when it is on. No arithmetic changes.
+/// the zero-filled guard only when it is on (even on a paravirtual GPU, where
+/// the `PagedLayerCache` opt-in is disabled); with `reference` it always
+/// zero-fills. No arithmetic changes.
 enum PagedKVScratchOptIn {
     static let environmentKey = "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE"
 
@@ -38,14 +40,14 @@ enum PagedKVScratchOptIn {
         #endif
     }()
 
-    static let enabledInProcess: Bool = {
-        let environment = ProcessInfo.processInfo.environment
-        guard enabled(environment: environment) else { return false }
-        return !isParavirtualGPU
-    }()
+    static let requestedInProcess = enabled(environment: ProcessInfo.processInfo.environment)
+
+    static let enabledInProcess: Bool = requestedInProcess && !isParavirtualGPU
 
     /// Tests only: a task-scoped replacement for the process's choice.
     @TaskLocal static var overrideForTesting: Bool?
+
+    static var requested: Bool { overrideForTesting ?? requestedInProcess }
 
     static var enabled: Bool { overrideForTesting ?? enabledInProcess }
 
@@ -55,6 +57,22 @@ enum PagedKVScratchOptIn {
 
     static func usesZeroFilledScratch(reference: Bool) -> Bool {
         usesZeroFilledScratch(reference: reference, enabled: self.enabled)
+    }
+
+    /// The batched-column helper had an uninitialized parent default. It stays
+    /// uninitialized when the switch is off (including on paravirtual GPUs),
+    /// takes the zero-filled guard when the switch is on, and the exactness
+    /// reference always zero-fills.
+    static func batchedColumnsZeroFillsScratch(
+        reference: Bool, requested: Bool, enabled: Bool, paravirtual: Bool
+    ) -> Bool {
+        reference || enabled || (requested && paravirtual)
+    }
+
+    static func usesZeroFilledScratchForBatchedColumns(reference: Bool) -> Bool {
+        batchedColumnsZeroFillsScratch(
+            reference: reference, requested: requested, enabled: enabled,
+            paravirtual: isParavirtualGPU)
     }
 }
 
@@ -312,7 +330,8 @@ enum PagedMTPBatchedColumns {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         row: PagedSequenceKV, group: PagedKVGroup,
         sinks: MLXArray?, params: MLXArray, softcap: Bool,
-        source: String, dispatchCache: PagedSegmentDispatchCache
+        source: String, dispatchCache: PagedSegmentDispatchCache,
+        reference: Bool
     ) -> MLXArray {
         precondition(eligible(queries: queries, row: row, group: group))
         let count = queries.dim(2)
@@ -348,7 +367,8 @@ enum PagedMTPBatchedColumns {
             queries: batch, newKeys: nil, newValues: nil,
             group: group, rows: descriptors, sinks: sinks, params: params, softcap: softcap,
             source: source, dispatchCache: dispatchCache,
-            zeroFilledScratch: PagedKVScratchOptIn.enabled)
+            zeroFilledScratch: PagedKVScratchOptIn.usesZeroFilledScratchForBatchedColumns(
+                reference: reference))
         let output = result.reshaped(1, count, heads, width).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
     }
@@ -372,9 +392,12 @@ enum PagedMTPBatchedColumns {
 /// the near-tie rule are the proof, not this comment). Kill switch:
 /// `DARKBLOOM_PAGED_MTP_MULTI_QUERY=0` (falls back to the per-column rows).
 enum PagedMultiQueryAttention {
-    static let enabled =
+    static let enabledInProcess =
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_PAGED_MTP_MULTI_QUERY"] != "0"
+    /// Tests only: force the per-column helper fallback in this task.
+    @TaskLocal static var overrideForTesting: Bool?
+    static var enabled: Bool { overrideForTesting ?? enabledInProcess }
     /// Dispatches issued (test/telemetry hook; process-wide).
     nonisolated(unsafe) private(set) static var dispatches = 0
     private static let lock = NSLock()

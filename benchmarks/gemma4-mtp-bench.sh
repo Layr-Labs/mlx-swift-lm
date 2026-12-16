@@ -17,7 +17,7 @@
 #   parallel_argmax  DARKBLOOM_GEMMA4_PARALLEL_ARGMAX=1
 #   mtp_row_widths   DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS=1 (standalone only; not in all)
 #   all              qualified switches including columns_as_rows/parallel_argmax/
-#                    hotpath/paged_scratch/batch_decode; omits MTP_ROW_WIDTHS
+#                    idle_wake/hotpath/paged_scratch/batch_decode; omits MTP_ROW_WIDTHS
 #
 # Usage:
 #   benchmarks/gemma4-mtp-bench.sh --repo . --allow-non-m5 --repeats 1 \
@@ -33,7 +33,8 @@ usage: gemma4-mtp-bench.sh [options]
   --out-dir <dir>          output directory (default ./gemma4-mtp-bench-<UTC>)
   --deployment lab|production  label recorded in pins (default lab)
   --arms <list>            comma list (default off,columns_as_rows,
-                            parallel_argmax,mtp_row_widths,all)
+                            parallel_argmax,all; mtp_row_widths is standalone
+                            and requires --batches 1)
   --batches <list>         comma list 1..4, default 1,2,4
   --repeats <n>            repeats per arm/batch, default 3
   --steps <n>              generated tokens per stream, default 64
@@ -55,7 +56,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="${MLX_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 OUT_DIR=""
 DEPLOYMENT="lab"
-ARMS_RAW="off,columns_as_rows,parallel_argmax,mtp_row_widths,all"
+ARMS_RAW="off,columns_as_rows,parallel_argmax,all"
 BATCHES="1,2,4"
 REPEATS=3
 STEPS=64
@@ -111,6 +112,13 @@ for batch in "${BATCH_ARRAY[@]}"; do
     is_positive_int "$batch" || die "invalid batch size '$batch'"
     (( 10#$batch >= 1 && 10#$batch <= 4 )) || die "batch size must be 1..4"
 done
+if [[ " ${ARMS[*]} " == *" mtp_row_widths "* ]]; then
+    for batch in "${BATCH_ARRAY[@]}"; do
+        if (( 10#$batch > 1 )); then
+            die "mtp_row_widths is unqualified at batch>1 (docs/qwen4-kill-switches.md); pass --batches 1 or remove the arm"
+        fi
+    done
+fi
 
 AMBIENT_SWITCH_KEYS=()
 while IFS='=' read -r env_key _; do
@@ -202,6 +210,9 @@ arm_env() {
             ARM_ENV+=("DARKBLOOM_GEMMA4_CBV2_BATCH_DECODE_SCOPE=1")
             ARM_ENV+=("DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS=1")
             ARM_ENV+=("DARKBLOOM_GEMMA4_PARALLEL_ARGMAX=1")
+            ARM_ENV+=("DARKBLOOM_GEMMA4_IDLE_WAKE=1")
+            ARM_ENV+=("DARKBLOOM_GEMMA4_IDLE_WAKE_LONG_BACKOFF=1")
+            ARM_ENV+=("DARKBLOOM_GEMMA4_IDLE_WAKE_COALESCE=1")
             ARM_ENV+=("DARKBLOOM_CBV2_STEP_HOTPATH=1")
             ARM_ENV+=("DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE=1")
             ;;
