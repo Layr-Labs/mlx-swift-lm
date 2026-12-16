@@ -18,8 +18,9 @@ This page documents the Phase 1 slice from the 0.10.27 Qwen4 kernel roadmap
 Every item is bit-exact. The new optional dispatch paths (P1.1 selector
 forwarding and P1.4 Flash-Next folds) add default-off switches; the
 compact-write mirror drop and layer boundary (T2-07-F2 / T2-04-F1) are
-correctness / engine-ordering alignments that use the existing model and
-mirror switches (see each section's Rollback). None changes a default, a
+mirror-lifecycle / engine-ordering alignments listed under "Changes without a
+switch" in `docs/qwen4-kill-switches.md` and use the existing model and mirror
+switches (see each section's Rollback). None changes a default, a
 serving profile, a cache format, the provider repository, pricing or
 coordinator behavior. **Hardware evidence is UNRUN**: the ms/round and ms/step
 figures below are roadmap estimates, not measurements; parity suites were run
@@ -32,7 +33,7 @@ Ultra and M5 Max measurements must come from those Macs, never from an M3 run.
 |---|---|---|---|---|
 | T4-06-F1 | `attendVerify` accepts and forwards `decodeSelector`, `selectorV2` to `verifySelectedBlocks` | `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD` (exact `1`, default off) | unset/anything but exact `1` restores parent `(false, false)` at the call sites; `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR=0` also resolves both false | bit-parity tests; ms estimate ~0.2-1.5 ms/round, needs hardware |
 | T4-06-F2 | `attendDecode` accepts both flags; `attendCrossover` and `attendCanonicalSparseColumns` thread them; `attendProjected` call sites pass the resolved flags only under the opt-in | `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD` (exact `1`, default off) | same; `DARKBLOOM_QWEN4_QSA_SELECTOR_V2=0` only disables V2 scoring/top-k | bit-parity tests; ~50 launches less per boundary round, needs hardware |
-| T2-07-F2 | `dropPrefillMirrorsForDecodeCall()` before the compact selected-page / selected-block writes | none | mirror arming/release switches; no separate off switch for the drop (correctness alignment) | mirror and bit tests |
+| T2-07-F2 | `dropPrefillMirrorsForDecodeCall()` before the compact selected-page / selected-block writes | none | mirror arming/release switches; no separate off switch for the drop (mirror lifecycle alignment, listed under Changes without a switch) | mirror and bit tests |
 | T2-04-F1 | `CBv2LayerSubmission.layerBoundary(layer: [keys, values])` before row mutation in the same compact writes | none | existing `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT=0` (no Qwen4 layer scope; `DARKBLOOM_CBV2_LAYER_SUBMIT=0` alone does not close it) | layer-submission and token tests |
 | T2-05-F1 | Flash-Next top-10 (hidden 2,560, routed/shared intermediate 640, 512 experts, `flatIndices.size < 64`) routed + shared MoE folds | `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS` (exact `1`, default off) | unset or any value but exact `1`; per-fold switches still restore parent launches | kernel parity tests; 0.7-1.9 ms/step estimate, needs hardware |
 
@@ -119,17 +120,19 @@ wrote K/V through a path that bypassed two pieces of the regular write path:
 - **Prompt mirrors (T2-07-F2).** `qwen4UpdateAndGatherSelectedBlocks` (both
   the returning and `PagedSelectedBlockBatch` overloads) did not call
   `dropPrefillMirrorsForDecodeCall()`, unlike `updateKVAndAdvanceOffsets`,
-  `qwen4UpdateAndGatherSelectedKV` and the dense attention paths. A row whose
-  prompt chunk went through the compact selected-block write could leave a
-  mirror covering fewer tokens than the row now holds, so a later prompt chunk
-  or verification window could read a stale mirror instead of the written
-  pages.
+  `qwen4UpdateAndGatherSelectedKV` and the dense attention paths. A bound row's
+  prompt mirror therefore stayed allocated after a compact selected-block
+  decode/verify write until its next chunk or release. The mirror's
+  `generation != row.mutationGeneration` guard already prevented serving stale
+  values; this is a mirror-lifecycle alignment (early release, matching the
+  other write paths), not a stale-read correctness fix.
 - **Layer submission boundaries (T2-04-F1).** The same compact write methods
   (`qwen4UpdateAndGatherSelectedKV` and both
   `qwen4UpdateAndGatherSelectedBlocks` overloads) did not emit
   `CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])` before
-  mutating rows, unlike `updateKVAndAdvanceOffsets`. When prefill layer
-  submission is active, no boundary was recorded at those writes.
+  mutating rows, unlike `updateKVAndAdvanceOffsets`. When a layer-submission
+  scope was open, that write did not expose its boundary; the boundary is still
+  a no-op when no scope is open.
 
 ### Change
 
@@ -140,22 +143,27 @@ wrote K/V through a path that bypassed two pieces of the regular write path:
 - Call `dropPrefillMirrorsForDecodeCall()` before writing. The helper returns
   immediately when `prefillMirrors` is empty, drops the bound row's mirror,
   and keeps an unbound row's charged mirror across decode calls under the
-  existing `DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP` rule.
+  existing `DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP` rule. The mirror generation
+  guard already rejected stale reuse; this matches one-token/selected-KV
+  mirror lifecycle.
 - Update the `DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP` row in
   `docs/qwen4-kill-switches.md` to name the selected-block methods as well.
 
 ### Rollback
 
-- Mirror drop: no new switch. This aligns selected-block writes with the
-  one-token / selected-KV write behavior and is required for correctness; do
-  not disable it separately. Existing mirror policies
-  (`DARKBLOOM_QWEN4_PREFILL_MIRROR`, `_RELEASE`, `_KEEP`, `_CHARGED`) keep
-  governing whether mirrors exist and who drops them.
-- Layer boundary: existing `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT=0` disables
-  the Qwen4 model opt-in, so the engine opens no layer-submission scope and
-  `layerBoundary` returns at its first guard; the parent all-at-once submission
-  runs. `DARKBLOOM_CBV2_LAYER_SUBMIT=0` only clears the shared engine stride
-  (the Qwen4 opt-in can still supply its own stride), so it is not by itself a
+- Mirror drop: no new switch; accepted as a parent behavior change listed
+  under "Changes without a switch" in `docs/qwen4-kill-switches.md`. It aligns
+  selected-block writes with the one-token / selected-KV write lifecycle
+  (generation guard already prevented stale reads) and holds memory no longer
+  than the other write paths. Existing mirror policies (`DARKBLOOM_QWEN4_PREFILL_MIRROR`,
+  `_RELEASE`, `_KEEP`, `_CHARGED`) keep governing whether mirrors exist and who
+  drops them.
+- Layer boundary: no new switch; also listed under "Changes without a switch".
+  Existing `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT=0` disables the Qwen4 model
+  opt-in, so the engine opens no layer-submission scope and `layerBoundary`
+  returns at its first guard; the parent all-at-once submission runs.
+  `DARKBLOOM_CBV2_LAYER_SUBMIT=0` only clears the shared engine stride (the
+  Qwen4 opt-in can still supply its own stride), so it is not by itself a
   parent rollback. Evaluation order only; tokens are identical.
 
 ## P1.4 - Flash-Next routed + shared MoE folds (opt-in)
@@ -219,12 +227,15 @@ expected to save launches per decode / short-verify step (roadmap estimate
   path and the parent path are unchanged when the gate is false.
 - Feature-ran evidence: `Qwen4ExpMoEDecodeFolds.resetFlashNextInvocations()`,
   `flashNextInvocationCount`, and `flashNextInvocationCounts()` count gated
-  Flash-Next front/tail/combine calls for tests and benches to assert that the
-  opted-in path actually ran while the default-off arm records none. Parity
-  tests exercise the direct fold calls with an explicit gate plus the pure
-  qualification predicate; a production-qualified 512-expert block forward is
-  not instantiated in unit tests (hardware/M5 qualification run is the
-  end-to-end check).
+  Flash-Next front (including the shared-front fallback), tail and combine
+  calls for tests and benches to assert that the opted-in path actually ran
+  while the default-off arm records none. Parity tests exercise the direct fold
+  calls with an explicit gate, the pure qualification predicate, and a
+  block-level `Qwen35SparseMoeBlock.forwardBody` wiring test with injected
+  qualification at rows 1, 6 and 7 (rows 1/6 fold and count, row 7 stays
+  parent; the 16-expert fixture is not a production-qualified 512-expert
+  checkpoint, so the real 512-expert family-17 forward remains the M5
+  qualification run).
 - `Qwen4Exp.swift`: pass `qwen4ModelType: args.modelType` when constructing the
   sparse MoE block.
 
@@ -288,19 +299,25 @@ MLX_ENABLE_TF32=0 DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1 \
   --filter 'Qwen4SelectorForwardingParityTests|Qwen4FlashNextFoldParityTests|Qwen4KillSwitchDocTests|Qwen4KernelVariantGuardTests'
 ```
 
-  **RUN** (exit 0): XCTest executed 18 tests, 0 failures —
-  `Qwen4FlashNextFoldParityTests` 6/6 (combine vs `weightedExpertSum` at
+  **RUN** (exit 0): XCTest executed 22 tests, 0 failures —
+  `Qwen4FlashNextFoldParityTests` 8/8 (combine vs `weightedExpertSum` at
   T=1...5, front/tail/combine vs composed parent at T=1...5, qualification
   including the shared-intermediate 512 negative, off/rollback, A3B isolation,
-  and all five Flash-Next tail kernel variants bitwise equal to the verified
-  path) and `Qwen4SelectorForwardingParityTests` 12/12. Swift Testing ran 10
-  tests in 3 suites, all passed (`Qwen4KillSwitchDocTests` key coverage and
-  the scanner self-tests; `Qwen4KernelVariantGuardTests` incl. kernel scan;
-  only pre-existing `MTP_GRAMMAR` documentation warnings).
+  all five Flash-Next tail kernel variants bitwise equal to the verified path,
+  the hardware-family lookup spy proving the lookup is skipped when the opt-in
+  is off, and injected-qualification block forward wiring at rows 1, 6, 7
+  including the shared-front fallback counter and parent bit-equality at row
+  7) and `Qwen4SelectorForwardingParityTests` 14/14 (verify widths 2, 5, 6, 9,
+  15, forwarded flag bits, `attendDecode` default `selectorV2` direct-caller
+  semantics, dynamic `Qwen4ExpAttention` init resolution, compact-write mirror
+  drop/layer boundary). Swift Testing ran 10 tests in 3 suites, all passed
+  (`Qwen4KillSwitchDocTests` key coverage and the scanner self-tests;
+  `Qwen4KernelVariantGuardTests` incl. kernel scan; only pre-existing
+  `MTP_GRAMMAR` documentation warnings).
 - Env=1 arms: exact `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD=1` on
-  `Qwen4SelectorForwardingParityTests` **RUN** 12/12 passed; exact
+  `Qwen4SelectorForwardingParityTests` **RUN** 14/14 passed; exact
   `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS=1` on `Qwen4FlashNextFoldParityTests`
-  **RUN** 6/6 passed.
+  **RUN** 8/8 passed (exit 0 each).
 - Existing regression suites:
 
 ```bash
@@ -408,14 +425,19 @@ bench logs as measured values; do not infer M5 numbers from another chip.
    not flip a default or forward the new switch to installed services without
    the full roadmap qualification (bitwise parity, tokens across plain/MTP,
    delayed arrivals, restored prefixes, ABBA).
-2. **M5 Max scope.** Selector V2 is qualified only on M5 Ultra. On M5 Max the
-   forwarded `decodeSelector` must still be measured for parity and speed; do
-   not treat M5 Ultra numbers as M5 Max evidence. Unknown GPUs keep their
-   parent paths.
-3. **Mirror correctness.** T2-07-F2 is a correctness alignment for compact
-   selected-block writes. Keeping a stale mirror would serve rows that omit
-   newly written tokens; do not add a rollback that reintroduces it. Verify
-   with `Qwen4PrefillMirrorTests` and mixed-step tests.
+2. **M5 Max and non-Ultra A3B scope.** Selector V2 (`usesV2`) is qualified only
+   on M5 Ultra. With the opt-in on, M5 Max and other A3B chips forward the
+   resolved `decodeSelector` (true) and `selectorV2` (false) into the gathered
+   verify / crossover / canonical-column paths; those chips need their own
+   parity and speed measurement before enabling, and M5 Ultra numbers are not
+   M5 Max evidence. Non-A3B models (including Flash-Next) resolve both flags
+   false and keep their parent selector paths.
+3. **Mirror lifecycle.** T2-07-F2 drops bound-row mirrors on compact
+   selected-block writes like the one-token/selected-KV paths; the mirror
+   generation guard already prevented stale reuse, so this is a memory
+   lifecycle alignment (listed under "Changes without a switch"). Verify with
+   `Qwen4PrefillMirrorTests` and mixed-step tests; do not hold a bound row's
+   mirror longer solely to avoid a rebuild without measurement.
 4. **Layer boundary ordering.** `layerBoundary` must stay before any row write
    or mirror drop so inflight inputs are submitted before mutation, matching
    `updateKVAndAdvanceOffsets`. With layer submission off it is a no-op.
@@ -426,10 +448,11 @@ bench logs as measured values; do not infer M5 numbers from another chip.
    the parent path. Int32 -> uint32 index conversion is confined to that
    branch. The A3B kernel sources, top-8 tail order and template guard table
    must remain unchanged.
-6. **Provider forwarding.** The new environment keys are SDK-only in this slice.
-   A provider that forwards them or flips defaults must update its switch
-   registry, count tests, LaunchAgent allowlist, reviewed-profile override
-   behavior and docs; none of that is done here.
+6. **Provider forwarding.** The new environment keys are SDK-only default-off
+   opt-ins in this slice and must not be forwarded by the provider in 0.10.27.
+   Adopting either is a `d-inference` follow-up: registry/`neverForwarded` or
+   `.offWord, onByDefault: false`, switch-count tests, LaunchAgent allowlist,
+   reviewed-profile override behavior and docs; none of that is done here.
 7. **Benchmark noise / co-loaded Macs.** Synthetic benches still use the GPU
    and a serialized Swift build; run one at a time, check the process guard,
    and record peak memory and loads. Estimates in this page (~0.2-1.5 ms/round

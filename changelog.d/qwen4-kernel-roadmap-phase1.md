@@ -1,4 +1,4 @@
-### Qwen4 Phase 1: selector flags reach verify/decode, compact paged writes drop stale mirrors, opt-in Flash-Next MoE folds
+### Qwen4 Phase 1: selector flags reach verify/decode, compact paged write mirror/boundary alignment, opt-in Flash-Next MoE folds
 
 - **Selector forwarding (P1.1, T4-06-F1/F2).** `Qwen4ExpGatheredQSA.attendVerify`
   now accepts `decodeSelector` and `selectorV2` and passes both to
@@ -22,10 +22,13 @@
   `qwen4UpdateAndGatherSelectedBlocks` overloads now emit
   `CBv2LayerSubmission.layerBoundary(layer: [keys, values])` before mutating
   rows and call `dropPrefillMirrorsForDecodeCall()` like the regular one-token
-  and selected-KV writes. This prevents a stale prompt mirror after a compact
-  selected-block write and lets prefill layer submission submit at those
-  writes; with layer submission off the boundary is a no-op. Tokens unchanged
-  (`Qwen4SelectorForwardingParityTests`, `Qwen4PrefillMirrorTests`).
+  and selected-KV writes. This aligns compact selected-block writes with those
+  write paths (the mirror generation guard already prevented stale reuse, so
+  the mirror drop releases the bound row's mirror earlier) and exposes the
+  layer boundary when a layer-submission scope is open; with layer submission
+  off the boundary is a no-op. Tokens unchanged; accepted as parent behavior
+  changes without a new switch (`docs/qwen4-kill-switches.md` "Changes without
+  a switch"; `Qwen4SelectorForwardingParityTests`, `Qwen4PrefillMirrorTests`).
 - **Opt-in Flash-Next MoE folds (P1.4, T2-05-F1).**
   `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS=1` (exact `1`; default off) lets the
   exact decode folds serve Flash-Next (`qwen4_exp*`, hidden 2,560, routed and

@@ -301,6 +301,16 @@ Accepted as they are:
   counts in `CBv2MTPMetrics.prefoldWindows` (provider `/metrics`:
   `mtp_prefold_windows_total`) instead of the controller reason `prefold`, so
   A3B rounds no longer read as controller fallbacks. Telemetry only.
+- Qwen4 compact selected-block writes (`PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks`,
+  both overloads; Phase-1 branch): they now drop the bound row's prompt mirror
+  like the one-token and selected-KV write paths. The mirror generation guard
+  already prevented stale reuse, so this only releases the mirror earlier
+  (memory lifecycle alignment, not a stale-read fix). They also emit
+  `CBv2LayerSubmission.layerBoundary(layer: [keys, values])` before mutation;
+  the boundary is a no-op unless a layer-submission scope is open, and only
+  the boundary point moves (tokens identical). Existing mirror policies and
+  `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT=0` still govern; accepted as parent
+  behavior changes, no new switch.
 
 Qwen4-35B-A3B support itself (the native kernels serving the A3B geometry,
 qualification, the tokenizer and template) is new behaviour. Each kernel
@@ -321,6 +331,13 @@ family stays under its earlier Flash-Next switch.
   `A3B_PREFILL_TILES`, the `MTP_CONTEXT_COPY` override and
   `RESPONSES_TEXT_FORMAT`. Each needs a task-local override (as the kernel
   folds have) and a test of the off path.
+- **Phase-1 SDK switches in the provider.** `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD`
+  and `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS` are SDK-only default-off exact-`1`
+  opt-ins on the Phase-1 branch and must not be forwarded by the provider in
+  0.10.27. Adopting either is a `d-inference` follow-up (registry /
+  `neverForwarded` or `.offWord, onByDefault: false`, switch-count tests,
+  LaunchAgent allowlist, model-support/config docs); a runtime override in a
+  provider drops reviewed serving profiles.
 - **Names.** The Qwen 3.5 `DARKBLOOM_QWEN_MTP_COHORT_DRAFTS` / `_ROW_WIDTHS` /
   `_MAX_BATCH` sit next to Qwen4's `DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS` /
   `_ROW_WIDTHS` / `_COHORTS`. The first family does not reach Qwen4, while
