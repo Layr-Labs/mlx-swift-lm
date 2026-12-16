@@ -11,8 +11,35 @@ import Testing
 /// common-width target tokens.
 @Suite("Gemma 4 MTP per-row width split", .serialized)
 struct Gemma4MTPRowWidthSplitTests {
+    private static let kind = CBv2LayerKind(
+        attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2)
+
+    /// Scores `(token + 1) % 32` through real attention caches.
+    private final class TriggerModel: CBv2SteppableModel, @unchecked Sendable {
+        static let vocabulary = 32
+
+        func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+            let b = tokens.dim(0)
+            let n = tokens.dim(1)
+            var hidden = tokens.asType(.float32).reshaped([b, 1, n, 1]) / Float(Self.vocabulary)
+            for cache in caches {
+                let kind = cache.kind
+                let output = cache.updateAndAttend(
+                    queries: MLXArray.zeros([b, kind.queryHeads, n, kind.headDim]),
+                    keys: broadcast(hidden, to: [b, kind.kvHeads, n, kind.headDim]),
+                    values: broadcast(hidden, to: [b, kind.kvHeads, n, kind.valueHeadDim]),
+                    scale: 0.125, sinks: nil)
+                hidden = mean(output, axes: [1, 3], keepDims: true)
+            }
+            let ids = MLXArray(Int32(0) ..< Int32(Self.vocabulary))
+            let next = ((tokens + 1) % Self.vocabulary).expandedDimensions(axis: -1)
+            return which(ids .== next, Float(10), Float(-10))
+                + 0 * hidden.reshaped([b, n, 1])
+        }
+    }
+
     private final class Target: CBv2MTPSteppableModel {
-        let model = CBv2NonFiniteLogitsTests.TriggerModel(poison: .nan)
+        let model = TriggerModel()
         let mtpCaptureLayers: CBv2MTPCaptureLayers? = .init(full: 0, sliding: 0)
         var mtpTargetIdentity: ObjectIdentifier? { ObjectIdentifier(self) }
 
@@ -53,7 +80,7 @@ struct Gemma4MTPRowWidthSplitTests {
 
     private func makeEngine(perRow: Bool) -> EngineV2 {
         let target = Target()
-        let kind = CBv2NonFiniteLogitsTests.kind
+        let kind = Self.kind
         let backend = CBv2ContiguousKVBackend(
             config: .init(bytesCapacity: 8 << 20, kvDType: .float32))
         return EngineV2(
