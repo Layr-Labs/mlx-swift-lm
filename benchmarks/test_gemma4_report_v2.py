@@ -25,11 +25,11 @@ CONFIGS = {
 }
 
 
-def row_tokens(rows, kind, seed=1729):
+def row_tokens(rows, kind, seed=1729, length=8):
     out = []
     for r in range(rows):
         base = 1000 * (r + 1) + (0 if kind == "greedy" else 500)
-        out.append([base + seed % 97 + i for i in range(8)])
+        out.append([base + seed % 97 + i for i in range(length)])
     return out
 
 
@@ -38,23 +38,24 @@ def make_receipt(cfg_name, cell, order=1, repetition=1, steps=16, seed=1729):
     rows = cfg["rows"]
     temp = cfg["bench_temperature"]
     multi = cfg["multi_row"]
-    greedy_tokens = row_tokens(rows, "greedy", seed)
-    sampled_tokens = row_tokens(rows, "sampled", seed)
+    sampled_steps = min(steps, 64)
+    greedy_tokens = row_tokens(rows, "greedy", seed, steps)
+    sampled_tokens = row_tokens(rows, "sampled", seed, sampled_steps)
     r = {
         "schema_version": 2,
         "config": cfg_name,
         "cell": cell,
-        "mode": cfg_name,
+        "mode": cell,
         "order": order,
         "repetition": repetition,
         "label": f"{cfg_name}:{cell}",
         "rows": rows,
-        "bench_temperature": temp,
-        "multi_row": multi,
+        "bench_temperature": bool(temp),
+        "multi_row": bool(multi),
         "seed": seed,
         "prompt_tokens": 64,
         "steps": steps,
-        "sampled_steps": min(steps, 64),
+        "sampled_steps": sampled_steps,
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),
@@ -288,6 +289,50 @@ class ParserTests(unittest.TestCase):
         rows_ok, err = rep.token_rows(rows[0], "greedy")
         self.assertIsNone(err)
         self.assertEqual(rows_ok, [rows[0]["greedy_tokens"]])
+
+    def test_unknown_config_and_config_geometry_rejected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r4" and r["cell"] == "baseline")
+        target["config"] = "bogus-r9"
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("unknown config" in e for e in errors))
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r4" and r["cell"] == "baseline")
+        target["rows"] = 2
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("requires rows=4" in e for e in errors))
+
+    def test_mode_and_types_rejected(self):
+        rows = make_matrix()
+        rows[0]["mode"] = "certified"
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("mode" in e for e in errors))
+        rows = make_matrix()
+        rows[0]["bench_temperature"] = 0
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("JSON booleans" in e for e in errors))
+        rows = make_matrix()
+        rows[0]["greedy_decode_tps"] = float("inf")
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("finite non-negative" in e for e in errors))
+
+    def test_sampled_steps_and_token_counts_rejected(self):
+        rows = make_matrix()
+        rows[0]["sampled_steps"] -= 1
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("sampled_steps" in e for e in errors))
+        rows = make_matrix()
+        rows[0]["greedy_token_count"] += 1
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("greedy_token_count" in e for e in errors))
+
+    def test_multi_row_certification_coverage_checked(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r4" and r["cell"] == "certified")
+        target["greedy_certified_rows"] = target["greedy_certified_steps"]
+        target["certified_rows"] = target["greedy_certified_rows"] + target["sampled_certified_rows"]
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("multi-row greedy" in e for e in errors))
 
     def test_cli_exit_codes_and_output(self):
         with tempfile.TemporaryDirectory() as td:

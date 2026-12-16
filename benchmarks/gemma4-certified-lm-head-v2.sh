@@ -356,11 +356,11 @@ plan_path, results_path = sys.argv[1:3]
 plan = [json.loads(line) for line in open(plan_path) if line.strip()]
 assert plan, "empty plan"
 
-def row_tokens(rows, kind, seed):
+def row_tokens(rows, kind, seed, length):
     out = []
     for r in range(rows):
         base = 1000 * (r + 1) + (0 if kind == "greedy" else 500)
-        out.append([base + seed % 97 + i for i in range(8)])
+        out.append([base + seed % 97 + i for i in range(length)])
     return out
 
 def simulate(entry, bump=False):
@@ -382,17 +382,18 @@ def simulate(entry, bump=False):
     else:
         assert env["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW"] == "0"
         assert env["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE"] == "0"
-    greedy = row_tokens(rows, "greedy", seed)
-    sampled = row_tokens(rows, "sampled", seed)
+    sampled_steps = min(steps, 64)
+    greedy = row_tokens(rows, "greedy", seed, steps)
+    sampled = row_tokens(rows, "sampled", seed, sampled_steps)
     if bump and cell == "certified":
         sampled[0][-1] += 1
     r = {
-        "schema_version": 2, "config": cfg, "cell": cell, "mode": cfg,
+        "schema_version": 2, "config": cfg, "cell": cell, "mode": cell,
         "order": entry["order"], "repetition": entry["repetition"],
         "label": f"{cfg}:{cell}", "rows": rows,
-        "bench_temperature": temp, "multi_row": multi, "seed": seed,
+        "bench_temperature": bool(temp), "multi_row": bool(multi), "seed": seed,
         "prompt_tokens": int(env["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_PROMPT_TOKENS"]),
-        "steps": steps, "sampled_steps": min(steps, 64),
+        "steps": steps, "sampled_steps": sampled_steps,
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),
