@@ -502,16 +502,16 @@ struct Gemma4AssistantConfigurationDocument {
         defer { try? handle.close() }
         let data = try handle.read(
             upToCount: Gemma4AssistantConfigurationValidator.maximumConfigBytes + 1) ?? Data()
+        return try decode(data)
+    }
+
+    static func decode(_ data: Data) throws -> Self {
         guard data.count <= Gemma4AssistantConfigurationValidator.maximumConfigBytes else {
             throw Gemma4MTPError.invalidConfiguration(
                 field: "config.json",
                 reason:
                     "exceeds \(Gemma4AssistantConfigurationValidator.maximumConfigBytes)-byte limit")
         }
-        return try decode(data)
-    }
-
-    static func decode(_ data: Data) throws -> Self {
         do {
             let decoder = JSONDecoder.json5()
             let config = try decoder.decode(Gemma4AssistantConfiguration.self, from: data)
