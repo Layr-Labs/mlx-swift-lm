@@ -87,11 +87,11 @@ extension UnitTests {
         private func mediaRequest(
             prompt: Int, span: CBv2ImageSpan, maxTokens: Int = 8
         ) -> CBv2Request {
-            var request = request(prompt: prompt, maxTokens: maxTokens)
-            request.multimodal = CBv2MultimodalInput(
+            var media = request(prompt: prompt, maxTokens: maxTokens)
+            media.multimodal = CBv2MultimodalInput(
                 spans: [span], attention: .bidirectionalSpans
             ) { [] }
-            return request
+            return media
         }
 
         /// Arms a captured claim for a waiting short prompt: decode-only
@@ -183,6 +183,7 @@ extension UnitTests {
                 let short = request(prompt: 3, maxTokens: 2)
                 let long = request(prompt: 20, maxTokens: 8)
                 try scheduler.enqueue(long)
+                try scheduler.enqueue(short)
                 var maxMixed = 0
                 var shortChunk = 0
                 var shortStepPrompt = 0
@@ -364,135 +365,136 @@ extension UnitTests {
             let recovered = on.plan()
             #expect(recovered.assignments.contains { $0.id == first.id })
         }
+
+        @Test func preemptedFinishingPromptTakesOwnStepClaim() throws {
+            let scheduler = scheduler()
+            let short = request(prompt: 3, maxTokens: 1)
+            try scheduler.enqueue(short)
+            #expect(tokens(scheduler.plan(), short.id) == 3)
+            #expect(scheduler.requeueOnCapacity(short.id))
+            let rec = try #require(scheduler.record(for: short.id))
+            #expect(rec.status == .preempted)
+            #expect(rec.numComputedTokens == 0)
+
+            scheduler.pause(short.id)
+            let decoder = try makeDecoder(scheduler)
+            let long = try startLong(scheduler)
+            scheduler.resume(short.id)
+            #expect(rec.status == .preempted)
+
+            let claim = scheduler.plan()
+            #expect(tokens(claim, short.id) == 3)
+            #expect(tokens(claim, decoder.id) == 1)
+            #expect(tokens(claim, long.id) == 0)
+            #expect(scheduler.mixedFinishingClaim == nil)
+            CBv2SchedSim.confirm(scheduler, plan: claim)
+            #expect(scheduler.record(for: short.id)?.status == .running)
+        }
+
+        @Test func claimedRowWithDemandedContinuationStaysOnParentPath() throws {
+            let scheduler = scheduler()
+            let decoder = try makeDecoder(scheduler)
+            let long = try startLong(scheduler)
+            let short = request(prompt: 3, maxTokens: 1)
+            try scheduler.enqueue(short)
+            let rec = try #require(scheduler.record(for: short.id))
+            let continuation = CBv2DemandedCheckpointContinuation(
+                start: 0, target: 2, originalEnd: 3, soloStripeTokens: 4)
+            rec.demandedCheckpointContinuation = continuation
+
+            let plan = scheduler.plan()
+            #expect(tokens(plan, long.id) == 4)
+            #expect(tokens(plan, short.id) == 3)
+            #expect(tokens(plan, decoder.id) == 1)
+            #expect(scheduler.mixedFinishingClaim == nil)
+            #expect(rec.demandedCheckpointContinuation == nil)
+            #expect(
+                plan.demandedCheckpointContinuationUndo[short.id]?.previous == continuation
+            )
+        }
+
+        @Test func deferredBlockClaimStepDefersRunningTextPrompt() throws {
+            let scheduler = scheduler(partialPrefills: nil)
+            let decoder = try makeDecoder(scheduler)
+            let runningPrompt = request(prompt: 10, maxTokens: 8)
+            try scheduler.enqueue(runningPrompt)
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+
+            let block = mediaRequest(
+                prompt: 14, span: CBv2ImageSpan(tokenOffset: 0, length: 6))
+            try scheduler.enqueue(block)
+            let deferred = scheduler.plan()
+            #expect(tokens(deferred, block.id) == 0)
+            #expect(tokens(deferred, runningPrompt.id) == 4)
+            #expect(tokens(deferred, decoder.id) == 1)
+            CBv2SchedSim.confirm(scheduler, plan: deferred)
+
+            let waitingPrompt = request(prompt: 3, maxTokens: 2)
+            try scheduler.enqueue(waitingPrompt)
+            let claimStep = scheduler.plan()
+            #expect(tokens(claimStep, block.id) == 6)
+            #expect(tokens(claimStep, decoder.id) == 1)
+            #expect(tokens(claimStep, runningPrompt.id) == 0)
+            #expect(tokens(claimStep, waitingPrompt.id) == 0)
+            #expect(scheduler.record(for: runningPrompt.id)?.numComputedTokens == 8)
+            #expect(scheduler.record(for: waitingPrompt.id)?.numComputedTokens == 0)
+            #expect(scheduler.mixedFinishingClaim == nil)
+        }
+
+        @Test func deferredBlockClaimStepDoesNotTrimWaitingTextPrompt() throws {
+            let scheduler = scheduler(partialPrefills: nil)
+            let decoder = try makeDecoder(scheduler)
+            let blocker = request(prompt: 20, maxTokens: 8)
+            try scheduler.enqueue(blocker)
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+
+            let block = mediaRequest(
+                prompt: 14, span: CBv2ImageSpan(tokenOffset: 0, length: 6))
+            try scheduler.enqueue(block)
+            let deferred = scheduler.plan()
+            #expect(tokens(deferred, block.id) == 0)
+            #expect(tokens(deferred, blocker.id) == 4)
+            #expect(tokens(deferred, decoder.id) == 1)
+            CBv2SchedSim.confirm(scheduler, plan: deferred)
+            scheduler.finish(id: blocker.id, reason: .length)
+
+            let waitingPrompt = request(prompt: 3, maxTokens: 2)
+            try scheduler.enqueue(waitingPrompt)
+            let claimStep = scheduler.plan()
+            #expect(tokens(claimStep, block.id) == 6)
+            #expect(tokens(claimStep, decoder.id) == 1)
+            #expect(tokens(claimStep, waitingPrompt.id) == 0)
+            #expect(scheduler.record(for: waitingPrompt.id)?.numComputedTokens == 0)
+            #expect(scheduler.record(for: waitingPrompt.id)?.status == .waiting)
+            #expect(scheduler.mixedFinishingClaim == nil)
+        }
+
+        @Test func staleArmedClaimIsDroppedOnPurePrefillStep() throws {
+            let scenario = try armedClaim()
+            let scheduler = scenario.scheduler
+            scheduler.finish(id: scenario.first.id, reason: .length)
+            scheduler.finish(id: scenario.second.id, reason: .length)
+
+            let pure = scheduler.plan()
+            #expect(scheduler.mixedFinishingClaim == nil)
+            #expect(tokens(pure, scenario.long.id) == 4)
+            #expect(tokens(pure, scenario.short.id) == 3)
+            #expect(pure.assignments.allSatisfy { $0.numTokens > 0 })
+        }
+
+        @Test func armedClaimDropsOnPauseFinishOrCancel() throws {
+            let paused = try armedClaim()
+            paused.scheduler.pause(paused.short.id)
+            #expect(paused.scheduler.mixedFinishingClaim == nil)
+
+            let finished = try armedClaim()
+            finished.scheduler.finish(id: finished.short.id, reason: .length)
+            #expect(finished.scheduler.mixedFinishingClaim == nil)
+
+            let cancelled = try armedClaim()
+            cancelled.scheduler.requestCancel(cancelled.short.id)
+            #expect(cancelled.scheduler.mixedFinishingClaim == nil)
+        }
     }
 
-    @Test func preemptedFinishingPromptTakesOwnStepClaim() throws {
-        let scheduler = scheduler()
-        let short = request(prompt: 3, maxTokens: 1)
-        try scheduler.enqueue(short)
-        #expect(tokens(scheduler.plan(), short.id) == 3)
-        #expect(scheduler.requeueOnCapacity(short.id))
-        let rec = try #require(scheduler.record(for: short.id))
-        #expect(rec.status == .preempted)
-        #expect(rec.numComputedTokens == 0)
-
-        scheduler.pause(short.id)
-        let decoder = try makeDecoder(scheduler)
-        let long = try startLong(scheduler)
-        scheduler.resume(short.id)
-        #expect(rec.status == .preempted)
-
-        let claim = scheduler.plan()
-        #expect(tokens(claim, short.id) == 3)
-        #expect(tokens(claim, decoder.id) == 1)
-        #expect(tokens(claim, long.id) == 0)
-        #expect(scheduler.mixedFinishingClaim == nil)
-        CBv2SchedSim.confirm(scheduler, plan: claim)
-        #expect(scheduler.record(for: short.id)?.status == .running)
-    }
-
-    @Test func claimedRowWithDemandedContinuationStaysOnParentPath() throws {
-        let scheduler = scheduler()
-        let decoder = try makeDecoder(scheduler)
-        let long = try startLong(scheduler)
-        let short = request(prompt: 3, maxTokens: 1)
-        try scheduler.enqueue(short)
-        let rec = try #require(scheduler.record(for: short.id))
-        let continuation = CBv2DemandedCheckpointContinuation(
-            start: 0, target: 2, originalEnd: 3, soloStripeTokens: 4)
-        rec.demandedCheckpointContinuation = continuation
-
-        let plan = scheduler.plan()
-        #expect(tokens(plan, long.id) == 4)
-        #expect(tokens(plan, short.id) == 3)
-        #expect(tokens(plan, decoder.id) == 1)
-        #expect(scheduler.mixedFinishingClaim == nil)
-        #expect(rec.demandedCheckpointContinuation == nil)
-        #expect(
-            plan.demandedCheckpointContinuationUndo[short.id]?.previous == continuation
-        )
-    }
-
-    @Test func deferredBlockClaimStepDefersRunningTextPrompt() throws {
-        let scheduler = scheduler(partialPrefills: nil)
-        let decoder = try makeDecoder(scheduler)
-        let runningPrompt = request(prompt: 10, maxTokens: 8)
-        try scheduler.enqueue(runningPrompt)
-        CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
-
-        let block = mediaRequest(
-            prompt: 14, span: CBv2ImageSpan(tokenOffset: 0, length: 6))
-        try scheduler.enqueue(block)
-        let deferred = scheduler.plan()
-        #expect(tokens(deferred, block.id) == 0)
-        #expect(tokens(deferred, runningPrompt.id) == 4)
-        #expect(tokens(deferred, decoder.id) == 1)
-        CBv2SchedSim.confirm(scheduler, plan: deferred)
-
-        let waitingPrompt = request(prompt: 3, maxTokens: 2)
-        try scheduler.enqueue(waitingPrompt)
-        let claimStep = scheduler.plan()
-        #expect(tokens(claimStep, block.id) == 6)
-        #expect(tokens(claimStep, decoder.id) == 1)
-        #expect(tokens(claimStep, runningPrompt.id) == 0)
-        #expect(tokens(claimStep, waitingPrompt.id) == 0)
-        #expect(scheduler.record(for: runningPrompt.id)?.numComputedTokens == 8)
-        #expect(scheduler.record(for: waitingPrompt.id)?.numComputedTokens == 0)
-        #expect(scheduler.mixedFinishingClaim == nil)
-    }
-
-    @Test func deferredBlockClaimStepDoesNotTrimWaitingTextPrompt() throws {
-        let scheduler = scheduler(partialPrefills: nil)
-        let decoder = try makeDecoder(scheduler)
-        let blocker = request(prompt: 20, maxTokens: 8)
-        try scheduler.enqueue(blocker)
-        CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
-
-        let block = mediaRequest(
-            prompt: 14, span: CBv2ImageSpan(tokenOffset: 0, length: 6))
-        try scheduler.enqueue(block)
-        let deferred = scheduler.plan()
-        #expect(tokens(deferred, block.id) == 0)
-        #expect(tokens(deferred, blocker.id) == 4)
-        #expect(tokens(deferred, decoder.id) == 1)
-        CBv2SchedSim.confirm(scheduler, plan: deferred)
-        scheduler.finish(id: blocker.id, reason: .length)
-
-        let waitingPrompt = request(prompt: 3, maxTokens: 2)
-        try scheduler.enqueue(waitingPrompt)
-        let claimStep = scheduler.plan()
-        #expect(tokens(claimStep, block.id) == 6)
-        #expect(tokens(claimStep, decoder.id) == 1)
-        #expect(tokens(claimStep, waitingPrompt.id) == 0)
-        #expect(scheduler.record(for: waitingPrompt.id)?.numComputedTokens == 0)
-        #expect(scheduler.record(for: waitingPrompt.id)?.status == .waiting)
-        #expect(scheduler.mixedFinishingClaim == nil)
-    }
-
-    @Test func staleArmedClaimIsDroppedOnPurePrefillStep() throws {
-        let scenario = try armedClaim()
-        let scheduler = scenario.scheduler
-        scheduler.finish(id: scenario.first.id, reason: .length)
-        scheduler.finish(id: scenario.second.id, reason: .length)
-
-        let pure = scheduler.plan()
-        #expect(scheduler.mixedFinishingClaim == nil)
-        #expect(tokens(pure, scenario.long.id) == 4)
-        #expect(tokens(pure, scenario.short.id) == 3)
-        #expect(pure.assignments.allSatisfy { $0.numTokens > 0 })
-    }
-
-    @Test func armedClaimDropsOnPauseFinishOrCancel() throws {
-        let paused = try armedClaim()
-        paused.scheduler.pause(paused.short.id)
-        #expect(paused.scheduler.mixedFinishingClaim == nil)
-
-        let finished = try armedClaim()
-        finished.scheduler.finish(id: finished.short.id, reason: .length)
-        #expect(finished.scheduler.mixedFinishingClaim == nil)
-
-        let cancelled = try armedClaim()
-        cancelled.scheduler.requestCancel(cancelled.short.id)
-        #expect(cancelled.scheduler.mixedFinishingClaim == nil)
-    }
 }
