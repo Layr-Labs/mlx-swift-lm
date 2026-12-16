@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Gemma 4 certified LM-head single-stream decode benchmark and token-equality harness.
 #
+# Requires a checkpoint whose tied head the v1 certified head supports: an
+# affine 8-bit group-64 bf16 QuantizedEmbedding (e.g. gemma-4-26b-8bit). A
+# 4-bit checkpoint such as the production catalog gemma-4-26b-qat-4bit is
+# explicitly unsupported: gate-on cells stay on the unchanged full projection
+# (certified_support=false, zero certified steps) and the script exits with a
+# clear error instead of writing a report.
+#
 # Loads a LOCAL Gemma 4 model directory in-process through the opt-in GPU test
 # `Gemma4CertifiedHeadRealModelTests/testRealModelABBAReceipt` (no provider,
 # server or network process is started). Each cell is a fresh test process so
@@ -189,6 +196,16 @@ import json, sys, statistics
 
 rows = [json.loads(line) for line in open(results_path) if line.strip()]
 assert rows, "no results"
+
+unsupported = [r for r in rows if not r.get("head_geometry_supported", False)]
+if unsupported:
+    bits = sorted({r.get("embedding_bits", 0) for r in rows})
+    raise SystemExit(
+        "error: checkpoint tied head geometry is not supported by the Gemma 4 certified "
+        f"head v1 (embedding bits={bits}; requires affine 8-bit group-64 tied embedding). "
+        "Gate-on cells stayed on the unchanged full projection; no report written. "
+        "Supply an 8-bit checkpoint such as gemma-4-26b-8bit."
+    )
 
 modes = ["baseline", "certified", "fallback"]
 by_mode = {m: [r for r in rows if r["mode"] == m] for m in modes}

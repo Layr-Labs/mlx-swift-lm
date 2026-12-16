@@ -76,19 +76,21 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
             Gemma4TextConfiguration.self, from: Data(json.utf8))
     }
 
-    /// Seeded tiny model in bfloat16 with an 8-bit affine group-64 tied
-    /// embedding (the 26B-8-bit head format). The trunk weights stay bf16;
-    /// only the tied embedding/lm-head is quantized.
+    /// Seeded tiny model in bfloat16 with an affine group-64 tied embedding
+    /// (default 8-bit, the certifiable 26B-8-bit head format; `bits: 4` is the
+    /// production qat-4bit format the v1 head does not support). The trunk
+    /// weights stay bf16; only the tied embedding/lm-head is quantized.
     private func makeTinyModel(
         seed: UInt64 = Fixture.modelSeed,
-        tieWordEmbeddings: Bool = true
+        tieWordEmbeddings: Bool = true,
+        bits: Int = 8
     ) throws -> Gemma4TextModel {
         let config = try makeConfiguration(tieWordEmbeddings: tieWordEmbeddings)
         let model = withRandomState(MLXRandom.RandomState(seed: seed)) {
             Gemma4TextModel(config)
         }
         model.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
-        quantize(model: model, groupSize: 64, bits: 8) { _, module in
+        quantize(model: model, groupSize: 64, bits: bits) { _, module in
             module is Embedding
         }
         model.train(false)
@@ -97,6 +99,22 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
     }
 
     // MARK: - Engine harness
+
+    fileprivate struct RecordedOffer: Equatable {
+        var rows: Int
+        var decodePhase: Bool
+    }
+
+    fileprivate final class OfferRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [RecordedOffer] = []
+
+        func record(rows: Int, decodePhase: Bool) {
+            lock.withLock { entries.append(RecordedOffer(rows: rows, decodePhase: decodePhase)) }
+        }
+
+        var snapshot: [RecordedOffer] { lock.withLock { entries } }
+    }
 
     /// Wraps the real `Gemma4TextModel` so the process-once latch gate can be
     /// exercised per task/step without mutating the test process environment.
@@ -108,15 +126,17 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         let gateEnabled: Bool
         let forceFallback: Bool
         let forceClaimSupport: Bool
+        let recorder: OfferRecorder?
 
         init(
             _ model: Gemma4TextModel, gateEnabled: Bool, forceFallback: Bool = false,
-            forceClaimSupport: Bool = false
+            forceClaimSupport: Bool = false, recorder: OfferRecorder? = nil
         ) {
             self.model = model
             self.gateEnabled = gateEnabled
             self.forceFallback = forceFallback
             self.forceClaimSupport = forceClaimSupport
+            self.recorder = recorder
         }
 
         var cbv2SupportsCertifiedTokens: Bool {
@@ -137,7 +157,10 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
             let kv = caches.map { $0 as! any KVCache }
             return Gemma4CertifiedHeadGate.$enabledOverride.withValue(gateEnabled) {
                 Gemma4CertifiedHeadGate.$forceFallbackOverride.withValue(forceFallback) {
-                    model(tokens, cache: kv)
+                    if let request = CBv2CertifiedTokenRequest.current {
+                        recorder?.record(rows: request.rows, decodePhase: request.decodePhase)
+                    }
+                    return model(tokens, cache: kv)
                 }
             }
         }
@@ -151,6 +174,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         var stats: Gemma4ModelCertifiedTokenStats.Snapshot
         var headBuilds: Int
         var headBuilt: Bool
+        var offerLog: [RecordedOffer]
     }
 
     private func makeEngine(
@@ -175,9 +199,10 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         let stats = model.certifiedTokenStats
         stats.reset()
         let kinds = model.cbv2LayerKinds
+        let recorder = OfferRecorder()
         let harness = CertifiedHarnessModel(
             model, gateEnabled: gateEnabled, forceFallback: forceFallback,
-            forceClaimSupport: forceClaimSupport)
+            forceClaimSupport: forceClaimSupport, recorder: recorder)
         let engine = makeEngine(harness, layerKinds: kinds)
         var streams: [AsyncStream<CBv2Event>] = []
         for request in requests {
@@ -196,7 +221,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
             tokens: tokens, finishReasons: reasons,
             certifiedSteps: engine.certifiedTokenSteps, certifiedRows: engine.certifiedTokenRows,
             stats: stats.snapshot, headBuilds: model.certifiedHead.buildCount,
-            headBuilt: model.certifiedHead.isBuilt)
+            headBuilt: model.certifiedHead.isBuilt, offerLog: recorder.snapshot)
         await engine.shutdown()
         return out
     }
@@ -422,6 +447,58 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         }
     }
 
+    /// The production qat-4bit checkpoint's tied embedding is affine 4-bit
+    /// group-64, which the v1 certified head does not support. Gate on must
+    /// report unsupported, build no head, take no offers through the seam and
+    /// return the parent tokens; even a seam that falsely claims support gets a
+    /// counted fallback with the unchanged full projection.
+    func testTiny4BitGroup64TiedHeadIsUnsupportedAndGateOnStaysOnParentPath() async throws {
+        try requireGPU()
+        let model = try makeTinyModel(bits: 4)
+        let embedding = try XCTUnwrap(model.model.embedTokens as? QuantizedEmbedding)
+        XCTAssertEqual(embedding.bits, 4)
+        XCTAssertEqual(embedding.groupSize, 64)
+        XCTAssertEqual(embedding.mode.rawValue, "affine")
+        XCTAssertFalse(model.certifiedHeadGeometrySupported)
+        let adapter = CBv2SteppableLanguageModelAdapter(model)
+        Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+            XCTAssertFalse(model.cbv2SupportsCertifiedTokens)
+            XCTAssertFalse(adapter.cbv2SupportsCertifiedTokens)
+            model.cbv2WarmCertifiedTokens()
+            XCTAssertEqual(model.certifiedHead.buildCount, 0)
+            XCTAssertFalse(model.certifiedHead.isBuilt)
+        }
+        let requests = mixedRequests(rows: 3)
+        let parent = try await run(model, gateEnabled: false, requests: requests)
+        let gated = try await run(model, gateEnabled: true, requests: requests)
+        for i in requests.indices {
+            XCTAssertEqual(gated.tokens[i], parent.tokens[i], "4-bit gate-on request \(i)")
+            XCTAssertEqual(gated.finishReasons[i], parent.finishReasons[i])
+        }
+        XCTAssertEqual(gated.certifiedSteps, 0)
+        XCTAssertEqual(gated.certifiedRows, 0)
+        XCTAssertEqual(gated.stats.offers, 0, "4-bit head is not offered through the seam")
+        XCTAssertEqual(gated.stats.certified, 0)
+        XCTAssertEqual(gated.headBuilds, 0)
+        XCTAssertFalse(gated.headBuilt)
+        XCTAssertTrue(gated.offerLog.isEmpty)
+
+        let forced = try await run(
+            model, gateEnabled: true, forceClaimSupport: true, requests: requests)
+        for i in requests.indices {
+            XCTAssertEqual(forced.tokens[i], parent.tokens[i], "4-bit forced claim request \(i)")
+            XCTAssertEqual(forced.finishReasons[i], parent.finishReasons[i])
+        }
+        XCTAssertEqual(forced.certifiedSteps, 0)
+        XCTAssertGreaterThan(forced.stats.offers, 0)
+        XCTAssertEqual(forced.stats.certified, 0)
+        XCTAssertEqual(forced.stats.fallbacks, forced.stats.offers)
+        XCTAssertEqual(forced.stats.offers, forced.offerLog.count)
+        XCTAssertTrue(forced.offerLog.allSatisfy { $0.decodePhase })
+        XCTAssertEqual(forced.headBuilds, 0)
+        XCTAssertFalse(forced.headBuilt)
+    }
+
     // MARK: - Direct head equivalence (rows 1...4, greedy + sampled)
 
     /// Greedy rows 1...4 over several hidden seeds: certified tokens and
@@ -430,7 +507,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
 
         try requireGPU()
         let model = try makeTinyModel()
-        let stats = model.certifiedTokenStats
+        var singleRowCertified = 0
         for rows in 1 ... 4 {
             for seed in UInt64(100) ... UInt64(103) {
                 let hidden = syntheticHidden(
@@ -446,6 +523,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
                         outcome.request.isFulfilled, "v1 certifies single-row greedy")
                     XCTAssertEqual(outcome.certified, 1)
                     XCTAssertEqual(outcome.fallbacks, 0)
+                    singleRowCertified += outcome.certified
                     let tokens = try XCTUnwrap(outcome.request.tokens).asArray(Int32.self)
                     let flags = try XCTUnwrap(outcome.request.nonFinite).asArray(Int32.self)
                     XCTAssertEqual(tokens, outcome.referenceTokens, "seed \(seed)")
@@ -468,7 +546,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
                 }
             }
         }
-        XCTAssertGreaterThan(stats.snapshot.certified, 0)
+        XCTAssertGreaterThan(singleRowCertified, 0, "single-row greedy must certify")
     }
 
     /// Temperature-only rows 1...4 at T=0.7 and T=1.0 with fixed seeds: the
@@ -607,6 +685,7 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         XCTAssertEqual(baseline.certifiedSteps, 0)
         XCTAssertEqual(baseline.stats.offers, 0)
         XCTAssertEqual(baseline.headBuilds, 0)
+        XCTAssertTrue(baseline.offerLog.isEmpty)
 
         let prompts: [[Int]] = [
             [5, 17, 29, 41, 53],
@@ -629,6 +708,10 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
                 certified.stats.offers, certified.stats.certified + certified.stats.fallbacks)
             XCTAssertEqual(certified.stats.certified, certified.certifiedSteps)
             XCTAssertEqual(certified.certifiedRows, certified.certifiedSteps, "single row")
+            XCTAssertEqual(certified.offerLog.count, certified.stats.offers)
+            XCTAssertTrue(
+                certified.offerLog.allSatisfy { $0.rows == 1 && $0.decodePhase },
+                "single-row greedy offers are decode phase")
             XCTAssertEqual(certified.headBuilds, 1)
             XCTAssertTrue(certified.headBuilt)
             certifiedSteps += certified.certifiedSteps
@@ -638,8 +721,13 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
         XCTAssertEqual(certifiedRows, certifiedSteps)
 
         // Rows 2...4 (greedy and mixed): v1 rejects multi-row offers as
-        // uncertified; the engine falls back to full logits for the whole
-        // batch, tokens unchanged and offers/fallbacks counted.
+        // uncertified, so every multi-row step runs the full projection for the
+        // whole batch. A row can still be certified on a solo step (all
+        // requests are submitted concurrently and one prompt length can be
+        // prefilled alone, and finish order can leave a single greedy row), so
+        // the invariant is that every certified step certifies exactly one row
+        // and every multi-row offer is a counted fallback; tokens always equal
+        // the parent.
         for rows in 2 ... 4 {
             let cases: [(String, [CBv2Request])] = [
                 ("greedy", greedyRequests(prompts: Array(prompts.prefix(rows)))),
@@ -655,13 +743,32 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
                     XCTAssertEqual(certified.finishReasons[i], parent.finishReasons[i])
                 }
                 XCTAssertEqual(parent.certifiedSteps, 0, "rows \(rows) \(label) parent")
-                XCTAssertEqual(
-                    certified.certifiedSteps, 0, "rows \(rows) \(label) not certified in v1")
                 XCTAssertGreaterThan(certified.stats.offers, 0, "rows \(rows) \(label) offers")
-                XCTAssertEqual(certified.stats.certified, 0, "rows \(rows) \(label)")
                 XCTAssertEqual(
-                    certified.stats.fallbacks, certified.stats.offers,
-                    "rows \(rows) \(label) fallbacks")
+                    certified.stats.offers, certified.stats.certified + certified.stats.fallbacks,
+                    "rows \(rows) \(label) offers accounting")
+                XCTAssertEqual(
+                    certified.offerLog.count, certified.stats.offers,
+                    "rows \(rows) \(label) recorded offers")
+                XCTAssertTrue(
+                    certified.offerLog.allSatisfy { $0.decodePhase },
+                    "rows \(rows) \(label) offers are decode phase")
+                let multiRowOffers = certified.offerLog.filter { $0.rows > 1 }.count
+                let singleRowOffers = certified.offerLog.filter { $0.rows == 1 }.count
+                XCTAssertGreaterThan(
+                    multiRowOffers, 0, "rows \(rows) \(label) must exercise multi-row steps")
+                XCTAssertGreaterThanOrEqual(
+                    certified.stats.fallbacks, multiRowOffers,
+                    "rows \(rows) \(label) multi-row offers fall back")
+                XCTAssertEqual(
+                    certified.stats.certified, certified.certifiedSteps,
+                    "rows \(rows) \(label) certified counters")
+                XCTAssertEqual(
+                    certified.certifiedRows, certified.certifiedSteps,
+                    "rows \(rows) \(label) certifies single-row steps only")
+                XCTAssertLessThanOrEqual(
+                    certified.certifiedSteps, singleRowOffers,
+                    "rows \(rows) \(label) certified steps need a solo offer")
             }
         }
 
@@ -678,6 +785,10 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
             XCTAssertEqual(certified.stats.certified, 0, "T=\(temperature)")
             XCTAssertEqual(
                 certified.stats.fallbacks, certified.stats.offers, "T=\(temperature)")
+            XCTAssertEqual(certified.offerLog.count, certified.stats.offers)
+            XCTAssertTrue(
+                certified.offerLog.allSatisfy { $0.decodePhase && $0.rows == 1 },
+                "T=\(temperature) single-row decode offers")
         }
     }
 
@@ -813,21 +924,31 @@ extension Gemma4CertifiedHeadEquivalenceTests {
         XCTAssertEqual(model.certifiedTokenStats.snapshot.fallbacks, 1)
         XCTAssertEqual(model.certifiedTokenStats.snapshot.certified, 0)
 
-        // Engine check: a 1-token prompt with maxTokens 1 is a single prefill
-        // step; no decode step follows, so nothing may be offered or certified.
+        // Engine check: a 1-token prompt with maxTokens 1. Its decode-shaped
+        // prefill step must not offer; after that EngineV2 may still launch one
+        // optimistic chained-decode successor (pure decode, discarded once the
+        // request reaches maxTokens), so at most that one decode offer may
+        // exist. Every recorded offer must be decode phase with one row.
         let oneToken = CBv2Request(
             id: CBv2RequestID(1), promptTokens: [5],
             sampling: CBv2SamplingParams(temperature: 0), maxTokens: 1)
         let parentOne = try await run(model, gateEnabled: false, requests: [oneToken])
         let certOne = try await run(model, gateEnabled: true, requests: [oneToken])
         XCTAssertEqual(certOne.tokens, parentOne.tokens)
-        XCTAssertEqual(certOne.certifiedSteps, 0, "1-token prompt never certifies")
-        XCTAssertEqual(certOne.certifiedRows, 0)
-        XCTAssertEqual(certOne.stats.offers, 0)
+        XCTAssertEqual(certOne.stats.offers, certOne.stats.certified + certOne.stats.fallbacks)
+        XCTAssertEqual(certOne.offerLog.count, certOne.stats.offers)
+        XCTAssertTrue(
+            certOne.offerLog.allSatisfy { $0.decodePhase && $0.rows == 1 },
+            "1-token prompt prefill step never offers")
+        XCTAssertLessThanOrEqual(
+            certOne.stats.offers, 1, "only the optimistic chained decode successor may offer")
+        XCTAssertEqual(certOne.certifiedRows, certOne.certifiedSteps)
+        XCTAssertLessThanOrEqual(certOne.certifiedSteps, 1)
 
         // Engine check: a prompt one token longer than the 16-token prefill
-        // chunk ends in a one-token final chunk; with maxTokens 1 only prompt
-        // steps run, and the decode-shaped final chunk must not offer.
+        // chunk ends in a one-token final chunk; its prefill-shaped final chunk
+        // must not offer, and with maxTokens 1 only an optimistic chained decode
+        // successor may offer.
         let chunkedPrompt = Array(1 ... 17)
         let finalChunk = CBv2Request(
             id: CBv2RequestID(1), promptTokens: chunkedPrompt,
@@ -835,9 +956,16 @@ extension Gemma4CertifiedHeadEquivalenceTests {
         let parentChunk = try await run(model, gateEnabled: false, requests: [finalChunk])
         let certChunk = try await run(model, gateEnabled: true, requests: [finalChunk])
         XCTAssertEqual(certChunk.tokens, parentChunk.tokens)
-        XCTAssertEqual(certChunk.certifiedSteps, 0, "1-token final prompt chunk never certifies")
-        XCTAssertEqual(certChunk.certifiedRows, 0)
-        XCTAssertEqual(certChunk.stats.offers, 0)
+        XCTAssertEqual(
+            certChunk.stats.offers, certChunk.stats.certified + certChunk.stats.fallbacks)
+        XCTAssertEqual(certChunk.offerLog.count, certChunk.stats.offers)
+        XCTAssertTrue(
+            certChunk.offerLog.allSatisfy { $0.decodePhase && $0.rows == 1 },
+            "1-token final prompt chunk never offers in prefill phase")
+        XCTAssertLessThanOrEqual(
+            certChunk.stats.offers, 1, "only the optimistic chained decode successor may offer")
+        XCTAssertEqual(certChunk.certifiedRows, certChunk.certifiedSteps)
+        XCTAssertLessThanOrEqual(certChunk.certifiedSteps, 1)
     }
 }
 
@@ -864,9 +992,13 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
         }
     }
 
-    /// Real-model equivalence: the certified path through the same `EngineV2`
-    /// and production model equals the full projection token-for-token over
-    /// several prompts, greedy and fixed-seed temperature-only rows.
+    /// Real-model equivalence: with a certifiable (affine 8-bit group-64 tied)
+    /// head the certified path through the same `EngineV2` and production
+    /// model equals the full projection token-for-token over several prompts,
+    /// greedy and fixed-seed temperature-only rows. With an unsupported head
+    /// geometry (the production qat-4bit 4-bit group-64 embedding) gate on must
+    /// be an honest no-op: unsupported conformance, no offers, no head build,
+    /// zero certified steps and parent-identical tokens.
     func testRealModelCertifiedPathMatchesParentAcrossPromptsGreedyAndSampled() async throws {
         try XCTSkipUnless(
             Device.defaultDevice().deviceType == .gpu,
@@ -877,9 +1009,10 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
         let directory = URL(fileURLWithPath: path)
         let container = try await LLMModelFactory.shared.loadContainer(
             from: directory, using: #huggingFaceTokenizerLoader())
-        let certifiedSteps = try await container.perform {
-            (context: ModelContext) async throws -> Int in
+        let result = try await container.perform {
+            (context: ModelContext) async throws -> (steps: Int, geometrySupported: Bool) in
             let textModel = try gemma4TextModel(from: context.model)
+            let geometrySupported = textModel.certifiedHeadGeometrySupported
             let vocab = textModel.vocabularySize
             let kinds = textModel.cbv2LayerKinds
             let prompts = [
@@ -896,9 +1029,6 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
                 textModel, gateEnabled: false)
             let certifiedHarness = Gemma4CertifiedHeadEquivalenceTests.CertifiedHarnessModel(
                 textModel, gateEnabled: true)
-            XCTAssertTrue(
-                textModel.certifiedHeadGeometrySupported,
-                "real checkpoint tied head geometry must be certifiable")
             let parentEngine = gemma4RealEngine(
                 model: parentHarness, layerKinds: kinds)
             let certifiedEngine = gemma4RealEngine(
@@ -923,17 +1053,34 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
             }
             XCTAssertEqual(parentEngine.certifiedTokenSteps, 0)
             let steps = certifiedEngine.certifiedTokenSteps
-            XCTAssertGreaterThan(steps, 0, "certified path must run on the real model")
             let snapshot = textModel.certifiedTokenStats.snapshot
-            XCTAssertGreaterThan(snapshot.certified, 0)
-            XCTAssertGreaterThan(snapshot.fallbacks, 0, "sampled rows fall back in v1")
-            XCTAssertEqual(snapshot.offers, snapshot.certified + snapshot.fallbacks)
-            XCTAssertEqual(textModel.certifiedHead.buildCount, 1)
+            if geometrySupported {
+                XCTAssertTrue(certifiedHarness.cbv2SupportsCertifiedTokens)
+                XCTAssertGreaterThan(steps, 0, "certified path must run on the real model")
+                XCTAssertGreaterThan(snapshot.certified, 0)
+                XCTAssertGreaterThan(snapshot.fallbacks, 0, "sampled rows fall back in v1")
+                XCTAssertEqual(snapshot.offers, snapshot.certified + snapshot.fallbacks)
+                XCTAssertEqual(textModel.certifiedHead.buildCount, 1)
+                XCTAssertTrue(textModel.certifiedHead.isBuilt)
+            } else {
+                XCTAssertFalse(textModel.cbv2SupportsCertifiedTokens)
+                XCTAssertFalse(certifiedHarness.cbv2SupportsCertifiedTokens)
+                XCTAssertEqual(steps, 0, "unsupported head geometry must never certify")
+                XCTAssertEqual(snapshot.offers, 0, "unsupported head geometry takes no offers")
+                XCTAssertEqual(snapshot.certified, 0)
+                XCTAssertEqual(snapshot.fallbacks, 0)
+                XCTAssertEqual(textModel.certifiedHead.buildCount, 0)
+                XCTAssertFalse(textModel.certifiedHead.isBuilt)
+            }
             await parentEngine.shutdown()
             await certifiedEngine.shutdown()
-            return steps
+            return (steps, geometrySupported)
         }
-        XCTAssertGreaterThan(certifiedSteps, 0)
+        if result.geometrySupported {
+            XCTAssertGreaterThan(result.steps, 0)
+        } else {
+            XCTAssertEqual(result.steps, 0)
+        }
     }
 
     /// One measured decode receipt for the ABBA benchmark script. The script
@@ -974,6 +1121,7 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
             let sampledSteps = min(steps, 64)
             let embedding = textModel.model.embedTokens
             let quantized = embedding as? QuantizedEmbedding
+            let geometrySupported = textModel.certifiedHeadGeometrySupported
             let adapter = CBv2SteppableLanguageModelAdapter(textModel)
             textModel.certifiedTokenStats.reset()
             MLX.Memory.peakMemory = 0
@@ -1005,8 +1153,25 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
             let candidates = telemetryModel.snapshot
             let headStats = textModel.certifiedHeadIfSupported()?.statistics
             if mode == "certified" {
-                XCTAssertGreaterThan(certifiedSteps, 0, "certified cell must certify")
-                XCTAssertGreaterThan(snapshot.certified, 0)
+                if geometrySupported {
+                    XCTAssertTrue(textModel.cbv2SupportsCertifiedTokens)
+                    XCTAssertGreaterThan(certifiedSteps, 0, "certified cell must certify")
+                    XCTAssertGreaterThan(snapshot.certified, 0)
+                    XCTAssertEqual(snapshot.offers, snapshot.certified + snapshot.fallbacks)
+                    XCTAssertEqual(builds, 1)
+                    XCTAssertTrue(built)
+                } else {
+                    XCTAssertFalse(
+                        textModel.cbv2SupportsCertifiedTokens,
+                        "unsupported head geometry is not certifiable")
+                    XCTAssertEqual(
+                        certifiedSteps, 0,
+                        "unsupported geometry (qat-4bit) stays on the full projection")
+                    XCTAssertEqual(snapshot.offers, 0)
+                    XCTAssertEqual(snapshot.certified, 0)
+                    XCTAssertEqual(builds, 0)
+                    XCTAssertFalse(built)
+                }
             } else if mode == "baseline" || mode == "fallback" {
                 XCTAssertEqual(certifiedSteps, 0, "\(mode) cell must not certify")
             }
@@ -1022,6 +1187,7 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
                 "gate_enabled": Gemma4CertifiedHeadGate.enabledInProcess,
                 "force_fallback": Gemma4CertifiedHeadGate.forceFallbackInProcess,
                 "certified_support": textModel.cbv2SupportsCertifiedTokens,
+                "head_geometry_supported": geometrySupported,
                 "prompt_tokens": prompt.count,
                 "steps": steps,
                 "sampled_steps": sampledSteps,

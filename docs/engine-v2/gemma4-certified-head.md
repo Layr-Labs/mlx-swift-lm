@@ -51,7 +51,15 @@ runs unchanged:
   bf16 scales and biases, `vocabSize % 8 == 0`, hidden width divisible by 256,
   and weight/scales/biases leading dimensions matching `config.vocabSize`
   (`Gemma4TextModel.certifiedHeadSupportsEmbedding` and
-  `Gemma4CertifiedHead.init`);
+  `Gemma4CertifiedHead.init`). **The production catalog
+  `gemma-4-26b-qat-4bit` checkpoint has an affine 4-bit group-64 tied
+  embedding and is not eligible in v1:** gate on reports
+  `cbv2SupportsCertifiedTokens == false`, builds no head, takes no offers and
+  runs the parent full projection unchanged (token-identical). A 4-bit head
+  would need a proxy below 4 bits to save bandwidth, and those residual bounds
+  are too loose for the Cauchy-Schwarz candidate proof; 4-bit support is
+  future work. Only an 8-bit checkpoint (for example
+  `gemma-4-26b-8bit`) is certifiable;
 - `finalLogitSoftcapping` is finite and greater than zero (the head rejects
   non-positive softcap);
 - the step is a CBv2 decode-shaped bf16 hidden `[rows, 1, hiddenSize]` with
@@ -64,7 +72,12 @@ runs unchanged:
   prefill phase) never receives an offer; this is enforced at the offer source
   (`EngineLoopV2.certifiedTokenRequest`, `CBv2CertifiedTokens`,
   `DefaultSamplerV2.planCertifiedTokens`) and re-checked in
-  `Gemma4TextModel.certifiedLogits`;
+  `Gemma4TextModel.certifiedLogits`. One engine nuance: after a decode-shaped
+  prefill step `EngineV2` may optimistically launch one chained-decode
+  successor before finalizing; that successor is pure decode and is discarded
+  when the request reaches `maxTokens`. With `maxTokens: 1` it can create one
+  decode-phase offer (and certified step) whose token is never emitted, while
+  the prefill-shaped step itself is never offered;
 - the offer is a single-row greedy offer (`greedy == [true]`); temperature-only
   rows and multi-row offers return an uncertified selection;
 - the head built successfully and warmed; a build failure is cached and every
@@ -178,9 +191,12 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
   bandwidth reduction. A race score-bound design exists in Inkling2 and is
   future work for this head.
 - **8-bit affine group-64 tied embedding with softcap > 0.** Untied `lm_head`,
-  tensor-parallel heads, plain bf16 embeddings, 4-bit embeddings, other group
-  sizes, non-multiple-of-256 hidden widths and non-positive softcap stay on
-  the full projection.
+  tensor-parallel heads, plain bf16 embeddings, other group sizes,
+  non-multiple-of-256 hidden widths and non-positive softcap stay on the full
+  projection. **The production `gemma-4-26b-qat-4bit` checkpoint (4-bit
+  group-64 embedding) is unsupported and stays on the full projection**; gate
+  on is an exact no-op there and the real-model tests/benchmark explicitly
+  assert/report that instead of requiring certification.
 - **CBv2 decode only.** Prefill, chunked prefill, vision/multimodal prefill,
   MTP verification windows, `forwardForMTP`, the assistant drafter head and
   legacy generation still read the full head. Steps that need the full logits
@@ -204,11 +220,25 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
 
 ## Measurement status
 
-- **Built Swift path / real 26B checkpoint: not yet measured.** The 8-bit
-  26B checkpoint is not present on this M3 Ultra host, so the Swift tests run
-  on the synthetic fixture and the ABBA harness
-  (`benchmarks/gemma4-certified-lm-head.sh`) is the measurement entry point on
-  an M5 Ultra with the model directory. M5 numbers must come from M5 hardware.
+- **M5 Ultra debug receipts at `15bfec0b` (LAB, not shipping TPS):** on
+  M5 Ultra with `gemma-4-26b-8bit`, an idle oMLX resident and a debug test
+  build, the certified cell took 62 certified steps of 64 greedy tokens
+  (128 offers across greedy+sampled, 66 fallbacks including sampled rows) with
+  the exact same greedy and fixed-seed sampled token hashes as baseline and
+  force fallback. The same debug run showed 4.42 vs 19.27 greedy decode TPS and
+  13.13 vs 13.53 sampled TPS. That debug slowdown is **not** a shipping
+  performance conclusion (debug Swift host loops in `select` scan the
+  262,144-row vocab; the benchmark requires a release build and a clean ABBA
+  run on an idle M5). The production catalog `gemma-4-26b-qat-4bit` receipt
+  on M5 reports `embedding_bits: 4`, `certified_support: false`, zero offers
+  and zero certified steps, with token hashes identical to baseline (gate on
+  is a no-op).
+- **Release ABBA performance: pending.** The release harness
+  (`benchmarks/gemma4-certified-lm-head.sh`) is the measurement entry point
+  on an idle M5 Ultra with an 8-bit model directory; it rejects a 4-bit
+  checkpoint with a clear error. M5 numbers must come from M5 hardware; until
+  a clean release ABBA run is recorded, no TPS gain is claimed and the switch
+  stays off.
 - **M3 Ultra Python-MLX prototype (lab-labelled, not the compiled Swift path):**
   on an M3 Ultra with `mlx 0.32.0.dev`, synthetic `N=262144, K=2816` affine
   8-bit group-64 weights, one bf16 hidden row: full 8-bit head product
@@ -232,6 +262,11 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
   - `testGemma4ModelConformanceTracksGateGeometryWarmAndForceFallback` — the
     real model and CBv2 adapter conformance, switch keys, lazy warm (once),
     force-fallback builds nothing, untied head rejected.
+  - `testTiny4BitGroup64TiedHeadIsUnsupportedAndGateOnStaysOnParentPath` — the
+    tiny affine 4-bit group-64 fixture (the qat-4bit geometry) reports
+    unsupported with gate on, builds no head, takes zero seam offers and
+    returns parent-identical tokens; a seam that forcibly claims support gets
+    counted fallbacks, zero certified steps and no head build.
   - `testDirectHeadGreedyRowsOneThroughFourEqualFullProjection` — rows 1...4
     greedy: row 1 certifies with exact token/flags; rows 2...4 decline the
     offer and return bit-identical full logits.
@@ -246,9 +281,13 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
   - `testEngineCertifiedPathMatchesParentForRowsOneThroughFourGreedyAndSampled`
     — `EngineV2` + `CBv2DefaultSampler` streams equal the gate-off parent for
     several prompts, rows 1...4, T=0.7/1.0 fixed seeds and mixed batches;
-    single-row greedy asserts `certifiedTokenSteps > 0` and the certified
-    counter > 0; rows 2...4 and temperature rows assert zero certified steps and
-    `offers == fallbacks > 0`.
+    single-row greedy asserts `certifiedTokenSteps > 0`, the certified counter
+    > 0 and decode-phase single-row offers; rows 2...4 assert the batch has
+    multi-row offers, every multi-row offer is a counted fallback,
+    `certifiedRows == certifiedSteps` (multi-row steps never certify), and a
+    solo greedy step left by concurrent admission/finish may certify one row;
+    temperature rows assert zero certified steps and `offers == fallbacks > 0`
+    with single-row decode offers.
   - `testEngineTopKTopPPenaltiesBiasAndLogprobsBlockOffersAndEqualPlainSampling`
     — sampled top-k/top-p/min-p, repetition/frequency/presence penalties, logit
     bias and logprobs, plus greedy bias/penalties/logprobs: `offers == 0`, zero
@@ -261,17 +300,24 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
   - `testPrefillPhaseOneTokenPromptAndFinalChunkNeverOfferCertification` — a
     prefill-phase request is declined directly; a 1-token prompt and a 1-token
     final prompt chunk (17-token prompt with 16-token prefill chunk) with
-    `maxTokens: 1` produce zero offers and zero certified steps and match the
-    parent tokens.
+    `maxTokens: 1` record only decode-phase single-row offers (the prefill
+    step itself never offers), at most one offer from EngineV2's optimistic
+    discarded chained-decode successor, `certifiedRows == certifiedSteps` and
+    parent-identical tokens.
 - `Gemma4CertifiedHeadFallbackTests`: gate parsing, default-off parent bits,
   forced-fallback logits bits, geometry predicates, adversarial hidden rows and
   the v1 single-row greedy selection.
 - `Gemma4CertifiedHeadRealModelTests` (opt-in): set
   `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=/path/to/gemma-4-26b-a4b-it-8bit` and
-  `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`. It runs multi-prompt greedy and
-  fixed-seed temperature-only equivalence against the parent path and a
-  single-cell receipt for the benchmark script. It skips cleanly when either
-  variable is absent.
+  `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`. On an 8-bit checkpoint it runs
+  multi-prompt greedy and fixed-seed temperature-only equivalence against the
+  parent path and asserts certified steps; on an unsupported geometry (the
+  production qat-4bit checkpoint) the same test asserts unsupported
+  conformance, zero offers, zero head builds, zero certified steps and
+  parent-identical tokens, and the receipt records
+  `head_geometry_supported: false`. The benchmark script exits with a clear
+  error instead of writing a report for a 4-bit checkpoint. It skips cleanly
+  when either variable is absent.
 
 Commands for the tiny suite (one suite at a time, from the package root):
 
@@ -292,6 +338,14 @@ weights, prompt and build:
 - **certified**: `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1`
 - **fallback**: `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1` and
   `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1`
+
+The checkpoint must have a certifiable affine 8-bit group-64 tied embedding
+(for example `gemma-4-26b-8bit`). For an unsupported geometry such as the
+production `gemma-4-26b-qat-4bit` (4-bit group-64 embedding), the gate-on
+cells still emit receipts with `head_geometry_supported: false`,
+`certified_support: false` and zero offers/certified steps, and the script
+exits with a clear error without writing a report; it never treats a 4-bit
+checkpoint as certifiable.
 
 Each cell runs in a fresh release test process with
 `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, so the process-once switches are read
