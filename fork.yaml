@@ -1150,9 +1150,14 @@ def:
         per frame pair, M-RoPE `t = 1` per block) under `UserInput.VideoProcessing.maxFrames`/`maxPixels`;
         `Qwen3VLVideoReferenceLayoutTests` compares it with a golden of Transformers' own processor
         (`scripts/qwen35_video_layout_golden.py`).
+        Qwen 3.5/3.6/3.8 VL has an opt-in (`DARKBLOOM_QWEN35_VISION_FAST_PATH`, default off) exact vision
+        tower fast path: host-built bilinear corner, rotary coordinate and attention-segment tables once per
+        forward, and one shared cos/sin rotary table across blocks; other vision model types and GPU
+        families keep the parent tower.
       globs:
         - "Libraries/MLXVLM/**"
         - "changelog.d/qwen3vl-video-reference-layout.md"
+        - "changelog.d/qwen35-vision-fast-path.md"
         - "scripts/qwen35_video_layout_golden.py"
         - "Tests/MLXLMTests/Idefics3ImageSequenceLengthTests.swift"
         - "Tests/MLXLMTests/ProcessorConfigLoadingTests.swift"
@@ -1161,6 +1166,7 @@ def:
         - "Tests/MLXLMTests/LFM2VLImagePlaceholderAndTileTests.swift"
         - "Tests/MLXLMTests/MediaProcessing*.swift"
         - "Tests/MLXLMTests/Gemma3VLMEmbeddingScaleTests.swift"
+        - "Tests/MLXLMTests/Qwen35VisionFastPath*.swift"
     - title: "Hugging Face macros and the Gemma 4 masked embedder test"
       description: |
         The tokenizer bridge macro adds the `applyChatTemplate(messages:chatTemplate:)` overloads and loads
