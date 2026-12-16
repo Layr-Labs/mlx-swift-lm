@@ -159,7 +159,7 @@ rows.
    `coef_j = ||w_j - p_j|| + 1e-3 ||w_j|| + 1e-3 ||p_j||` and `norm_j = ||w_j||`
    (each rounded up with a `1.001`/`1e-6` safety margin and `nextUp`).
    `coef` (`[N]` float32, about 1 MB at 262,144 rows) and the host `norm_j`
-   array are kept (about 1 MB together).
+   array (about 1 MB) are both kept.
 2. **Softcap envelope.** The final-logit transform is tabulated over all
    65,536 bf16 bit patterns through `Inkling2CertifiedHead.Envelope` (reused
    without editing Inkling2), giving a table and monotone lower/upper
@@ -349,13 +349,13 @@ softcap run unchanged.
     `EngineV2` + `CBv2DefaultSampler` streams for rows=4 greedy and rows=2
     T=0.7 fixed seeds match the parent and certify through the seam.
 - `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2` (opt-in):
-  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`,
-  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B 8-bit dir>`, the parent/sub-switch
-  gates (`DARKBLOOM_GEMMA4_CERTIFIED_HEAD`, `..._MULTI_ROW`, `..._TEMPERATURE`,
-  `..._FORCE_FALLBACK`) and the full `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*`
-  cell environment exactly as `benchmarks/gemma4-certified-lm-head-v2.sh` does
-  (or use the script); it prints one `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line
-  for the ABBA report. The v1 `Gemma4CertifiedHeadRealModelTests` remain opt-in
+  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, `MLX_ENABLE_TF32=0`,
+  `DARKBLOOM_CERTIFIED_TOKENS=1`, `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B
+  8-bit dir>`, the parent/sub-switch gates (`DARKBLOOM_GEMMA4_CERTIFIED_HEAD`,
+  `..._MULTI_ROW`, `..._TEMPERATURE`, `..._FORCE_FALLBACK`) and the full
+  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*` cell environment exactly as
+  `benchmarks/gemma4-certified-lm-head-v2.sh` does (or use the script); it
+  prints one `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line for the ABBA report. The v1 `Gemma4CertifiedHeadRealModelTests` remain opt-in
   for prompts/seeds parity and the v1 single-row receipt.
 
 Commands for the tiny suites (one suite at a time, from the package root):
