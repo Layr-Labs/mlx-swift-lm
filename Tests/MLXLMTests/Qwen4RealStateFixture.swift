@@ -22,14 +22,18 @@ final class Qwen4RealStateFixture {
     // requires more than 1 GiB even for a one-token output. Preserve admission
     // accounting and its measured demand; this does not retune production or
     // certify the physical 128-GB hardware tier.
-    let diagnosticKVCapacityBytes = 2 << 30
+    let diagnosticKVCapacityBytes: Int
 
-    init(chunk: Int = 128, maximumLength: Int = 2304) throws {
-        guard (1 ... 2048).contains(chunk), (chunk ... 16384).contains(maximumLength) else {
+    init(chunk: Int = 128, maximumLength: Int = 2304,
+         diagnosticKVCapacityBytes: Int = 2 << 30) throws {
+        guard (1 ... 2048).contains(chunk), (chunk ... 16384).contains(maximumLength),
+            ((64 << 20) ... (16 << 30)).contains(diagnosticKVCapacityBytes)
+        else {
             throw Failure.invalidPrerequisite
         }
         self.chunk = chunk
         self.maximumLength = maximumLength
+        self.diagnosticKVCapacityBytes = diagnosticKVCapacityBytes
         let env = ProcessInfo.processInfo.environment
         let path = try XCTUnwrap(
             env["DARKBLOOM_QWEN4_REAL_MODEL"], "Explicit owned artifact path required")
