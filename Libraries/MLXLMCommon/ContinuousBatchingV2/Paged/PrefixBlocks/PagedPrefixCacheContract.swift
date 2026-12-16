@@ -38,6 +38,7 @@ struct CBv2PagedPrefixProbe: Sendable {
     let hasher: CBv2BlockHasher
     let chainHashes: [Data]
     let maxLookupBlocks: Int
+    var mediaKey: CBv2PrefixMediaKey? = nil
 
     var blockSize: Int { hasher.blockSize }
 }
@@ -46,6 +47,7 @@ struct CBv2PagedPrefixCursor {
     let hasher: CBv2BlockHasher
     var chainHashes: [Data]
     var publishedBlockCount: Int
+    var mediaKey: CBv2PrefixMediaKey? = nil
 }
 
 struct CBv2PagedPrefixMatch: Sendable {
@@ -61,6 +63,9 @@ struct CBv2PagedSharedPrefix: Sendable {
 
 protocol CBv2PagedPrefixSharingBackend: CBv2KVBackend {
     func preparePrefixProbe(tokens: [Int], cacheSalt: String?) -> CBv2PagedPrefixProbe?
+    func preparePrefixProbe(
+        tokens: [Int], cacheSalt: String?, mediaKey: CBv2PrefixMediaKey?
+    ) -> CBv2PagedPrefixProbe?
     func peekResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch?
     func longestResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch?
     func makeSequenceState(
