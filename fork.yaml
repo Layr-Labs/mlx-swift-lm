@@ -374,6 +374,19 @@ def:
             - "Tests/MLXLMTests/PenaltyLongPromptTests.swift"
             - "Tests/MLXLMTests/ContinuousBatchingTestPlan.md"
             - "Tests/MLXLMTests/Resources/**"
+        - title: "Prefix cache media binding, block alignment and ZDR gates"
+          description: |
+            Opt-in T4-MLX prefix-cache parity and safety gates: `T4MLX*.swift` cover
+            incremental block-boundary alignment, sub-block tail continuity and paged
+            increment publication, token-value and prompt-contract/scope parity,
+            repeated versus changed media-identity lookup binding, recency/pin eviction
+            retention, and ZDR `memory_only` non-read/non-write/non-consumption across
+            snapshot, hybrid RAM, complete-checkpoint and DiffusionGemma resident paths.
+            The v2 media block-key layout remains an SDK proposal pending cross-repo golden
+            vectors; all opt-in switches default off.
+          globs:
+            - "Tests/MLXLMTests/T4MLX*.swift"
+            - "changelog.d/cbv2-prefix-cache-media-lookup-parity.md"
     - title: "Compiled cache copy ownership"
       description: |
         `CompilableKVCache.copy()` gives new arrays, so an update of the copy does not change the original.
@@ -659,6 +672,7 @@ def:
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
             - "changelog.d/gemma4-cbv2-decode-scaling.md"
+            - "changelog.d/gemma4-certified-lm-head.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
             - "Tests/MLXLMTests/Integration/Gemma/**"
             - "docs/benchmarks/gemma4-lossless-dispatch-2026-10-25/README.md"
@@ -918,6 +932,8 @@ def:
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
             - "changelog.d/qwen4-video-caps.md"
+            - "changelog.d/qwen4-long-context-scaling.md"
+            - "changelog.d/qwen4-ms-cache-hits.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
             - "Tests/MLXLMTests/KernelKeyScan.swift"
