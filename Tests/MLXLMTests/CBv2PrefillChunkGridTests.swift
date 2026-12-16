@@ -134,6 +134,75 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
+    func testWarmPreviewChargesOnlyTheSuffixAndRejectsOnlyPossibleSlices() throws {
+        for grid in [2_048, 4_096] {
+            for authenticated in [false, true] {
+                for backend: CBv2PrefixReuseBackend in [.contiguousUnquantized, .pagedFP16] {
+                    for layers in [0, 2] {
+                        for company in [false, true] {
+                            for width in [127, 128] {
+                                try checkWarmPreview(
+                                    grid: grid, authenticated: authenticated, backend: backend,
+                                    layers: layers, company: company, width: width)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkWarmPreview(
+        grid: Int, authenticated: Bool, backend: CBv2PrefixReuseBackend,
+        layers: Int, company: Bool, width: Int
+    ) throws {
+        let s = scheduler(
+            alignment: nil, budget: grid, chunk: grid, partialPrefills: 1, mixedCap: 256)
+        s.fixedPrefillChunkGrid = grid
+        s.disarmsSoloStripe = true
+        s.projectsCheckpointGrid = authenticated
+        s.mixedPrefillLayers = layers
+        if layers > 0 {
+            s.speculationPlanner = { _ in 2 }
+            s.speculationDraftTokenUpperBound = 2
+        }
+        let decoder = try company ? decodingRow(s) : nil
+        let request = try enqueue(s, length: grid + width)
+        let rec = try XCTUnwrap(s.record(for: request.id))
+        let capability = CBv2PrefixReuseCapability.derive(
+            layerKinds: CBv2SchedFixtures.tinyLayerKinds(), backend: backend)
+        let plan = try XCTUnwrap(
+            capability.plan(
+                matchedBoundary: grid, maximumSequenceLength: grid + width + request.maxTokens,
+                additionalStagedBackingBytes: 128, reserveFullSequenceTokens: true))
+        rec.prefixReusePlan = plan
+        rec.numComputedTokens = plan.replayStart
+        func forecast() -> CBv2FirstTokenWorkProjection {
+            s.firstTokenWorkProjection(for: request.id, unmaterializedPrefixAdoption: true)
+        }
+        if layers > 0, let decoder, width == 128 {
+            XCTAssertEqual(forecast(), .unbounded(reason: .unsupportedScheduler))
+            s.finish(id: decoder.id, reason: .length)
+        }
+        guard case .bounded(let work, let operations) = forecast() else {
+            return XCTFail("idle and unsliced warm cells must remain admissible")
+        }
+        XCTAssertEqual(work.prefillTokens, width)
+        XCTAssertEqual(work.scheduledSteps, 1)
+        XCTAssertEqual(
+            operations.first,
+            .reserve(
+                .init(
+                    id: request.id, additionalTokens: plan.capacityReservationTokens,
+                    additionalBytes: plan.initialAdditionalCapacityBytes)))
+        XCTAssertEqual(
+            operations.filter {
+                if case .reserve(let reservation) = $0 { return reservation.id == request.id }
+                return false
+            }.count, 1)
+        XCTAssertEqual(tokens(s.plan(), request.id), width)
+    }
+
     func testSuspendedCellKeepsOneReservationAcrossRetries() throws {
         let capacity = CBv2SchedMockCapacity(tokenLimit: 4096)
         let scheduler = SchedulerV2(

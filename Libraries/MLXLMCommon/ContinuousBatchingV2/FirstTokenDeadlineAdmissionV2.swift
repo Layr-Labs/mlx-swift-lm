@@ -558,6 +558,14 @@ extension SchedulerV2 {
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
         var claim = claimGrid == nil ? nil : fixedGridFinishingClaimID
         var passes: [CBv2RequestID: Int] = claimGrid == nil ? [:] : finishingClaimsPassed
+        func supportsGridPreview(_ rec: CBv2ScheduledRequest) -> Bool {
+            guard let plan = rec.prefixReusePlan else { return true }
+            // Both recurrent tiers resume at the confirmed cursor. No forced
+            // stride or replay boundary can cut the next projected cell.
+            return plan.strategy == .direct && plan.recurrentChunkSize == nil
+                && plan.replayStart == plan.matchedBoundary
+                && plan.matchedBoundary <= rec.numComputedTokens - inFlightByID[rec.id, default: 0]
+        }
         if claimGrid != nil {
             // A deferred block owns first priority. Do not spend a pending
             // claim or predict a release from external admission backpressure.
@@ -565,7 +573,7 @@ extension SchedulerV2 {
                 inFlightByID.count == inFlightAssignments.count,
                 inFlightByID.keys.allSatisfy({ runningIDs.contains($0) }),
                 (running + waiting).allSatisfy({
-                    $0.prefixReusePlan == nil && $0.request.multimodal == nil
+                    supportsGridPreview($0) && $0.request.multimodal == nil
                         && $0.multimodalBlocks.isEmpty && $0.recurrentChunkWaits < 3
                         && $0.tokens.count >= $0.request.promptTokens.count
                         && ($0.tokens.count == $0.request.promptTokens.count
@@ -575,10 +583,11 @@ extension SchedulerV2 {
         }
 
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
-            // Text-only, no reuse or unconfirmed waiter samples (above).
-            Self.fitsFixedGridCell(
-                start: row.computedTokens, end: row.promptTokens,
-                remaining: row.knownTokens - row.computedTokens, grid: grid)
+            // Warm rows may run normally but cannot take a finishing claim.
+            row.prefixReusePlan == nil
+                && Self.fitsFixedGridCell(
+                    start: row.computedTokens, end: row.promptTokens,
+                    remaining: row.knownTokens - row.computedTokens, grid: grid)
         }
 
         func midPrompt(_ key: CBv2RequestID) -> Bool {
@@ -1078,7 +1087,7 @@ extension SchedulerV2 {
                 claim = key
             }
 
-            if let grid = claimGrid {
+            if let grid = claimGrid, claim != nil {
                 // A speculative width can change which rows fit after the
                 // reserve. Never forecast that order from an upper bound.
                 guard !hasDecodeWork || speculationPlanner == nil || speculationLimit == 0 else {
