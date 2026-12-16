@@ -15,6 +15,9 @@ encoder:
 - `DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE=1` (also `true`, `yes` or `on`,
   trimmed, any case) enables it for the process. Unset, empty or any other
   value keeps the parent row encoder. The switch is read once per process.
+  This is an SDK-only switch read from the process environment; the
+  d-inference provider does not forward it through its LaunchAgent yet, and
+  that forwarding is a follow-up before any turn-on.
 - With the switch off, `CBv2NativeCheckpointBatchCoding` calls the parent
   `CBv2PreparedNativeCheckpointRowEncoder.encode(_:into:)` for every row; no
   vector conversion or group bound code runs.
@@ -42,5 +45,8 @@ checkpoint export policy, not a model or chip path. Rollback is unsetting
 Tests: `Tests/MLXLMTests/Unit/Cache/CheckpointRowEncodeFastPathTests.swift`
 covers the environment parser, byte equality with the reference codec across
 all four bit-width profiles, FP16/BF16/FP32, widths 64 through 512, key/value
-roles and one or four coding workers, and refusal parity for non-finite,
-near-maximum and invalid-size inputs.
+roles and one, two or four coding workers, plus group sizes 32/64/128 and key
+rotations 0/32/64/128. Rows the codec refuses (for example near-maximum FP16
+keys whose rotated reconstruction leaves the dtype) are checked for refusal
+parity on both paths; refusal parity also covers non-finite, near-maximum and
+invalid-size inputs.

@@ -14,13 +14,13 @@ extension UnitTests {
 
         private func role(
             dtype: DType, width: Int, values: Bool, keyBits: Int, valueBits: Int,
-            rotation: Int = 128
+            groupSize: Int = 64, rotation: Int = 128
         ) throws -> CBv2CheckpointPagedRoleLayout {
             try CBv2CheckpointPagedRoleLayout(
                 key: PagedKVGroupKey(
                     kvHeads: 1, headDim: width, dtype: dtype, valueHeadDim: width,
                     quantization: PagedKVQuantizationConfig(
-                        keyBits: keyBits, valueBits: valueBits, groupSize: 64,
+                        keyBits: keyBits, valueBits: valueBits, groupSize: groupSize,
                         rotationBlockSize: rotation, recentTokenCount: 128)),
                 position: 300, values: values, preservePackedRecent: false)
         }
@@ -53,7 +53,8 @@ extension UnitTests {
         /// Rows covering signed zeros, rounding ties, tiny groups, near-max
         /// finite values and constant groups, in a deterministic order.
         private func rows(
-            count: Int, width: Int, dtype: DType, keyBits: Int, valueBits: Int
+            count: Int, width: Int, dtype: DType, keyBits: Int, valueBits: Int,
+            groupSize: Int = 64
         ) -> [Data] {
             let limit: Float
             switch dtype {
@@ -102,9 +103,11 @@ extension UnitTests {
                             * Float(index % 5 == 0 ? 1 : 0.0001)
                     }
                 default:
-                    let constant = Float(Int(next() % 801) - 400) / 100
+                    let constant =
+                        Float(Int(next() % 801) - 400)
+                        / Float(groupSize / 32)
                     for index in 0 ..< width {
-                        values[index] = Float(index / 64) * constant
+                        values[index] = Float(index / groupSize) * constant
                     }
                 }
                 if row % 7 == 1, width >= 2 {
@@ -119,11 +122,61 @@ extension UnitTests {
         func switchParser() {
             let key = CBv2CheckpointRowEncodeFastPath.environmentKey
             #expect(!CBv2CheckpointRowEncodeFastPath.enabled(environment: [:]))
-            for raw in ["", " ", "0", "false", "no", "off", "2", "on ", "yes!", "enable"] {
+            for raw in ["", " ", "0", "false", "no", "off", "2", "yes!", "enable", "on off"] {
                 #expect(!CBv2CheckpointRowEncodeFastPath.enabled(environment: [key: raw]))
             }
-            for raw in ["1", "true", "yes", "on", " TRUE ", "Yes", "ON", " 1 "] {
+            for raw in ["1", "true", "yes", "on", " TRUE ", "Yes", "ON", " 1 ", "on ", "on\n"] {
                 #expect(CBv2CheckpointRowEncodeFastPath.enabled(environment: [key: raw]))
+            }
+        }
+
+        private func assertBatch(
+            role: CBv2CheckpointPagedRoleLayout, native: [Data], workers: Int, fast: Bool,
+            equals reference: Data, label: String
+        ) throws {
+            var coded = Data(count: native.count * role.packedRowBytes)
+            try CBv2NativeCheckpointBatchCoding(
+                role: role, workers: workers, fastEncode: fast
+            ).code(native.reduce(Data(), +), rows: native.count, into: &coded)
+            #expect(coded == reference, "\(label) workers \(workers) fast \(fast)")
+        }
+
+        /// Rows the production codec refuses stay refused on the fast path;
+        /// accepted rows must match the reference bytes.
+        private func assertRows(
+            role: CBv2CheckpointPagedRoleLayout, native: [Data], workers: [Int], label: String
+        ) throws {
+            var accepted: [Data] = []
+            var acceptedReference = Data()
+            var refused = 0
+            for row in native {
+                do {
+                    let expected = try CBv2NativeCheckpointRowCodec.encode(row, role: role)
+                    accepted.append(row)
+                    acceptedReference.append(expected)
+                } catch {
+                    refused += 1
+                    #expect(error as? CBv2CompleteCheckpointError == .incompatibleCheckpoint)
+                    for fast in [false, true] {
+                        var coded = Data(count: role.packedRowBytes)
+                        #expect {
+                            try CBv2NativeCheckpointBatchCoding(
+                                role: role, workers: 1, fastEncode: fast
+                            ).code(row, rows: 1, into: &coded)
+                        } throws: { error in
+                            error as? CBv2CompleteCheckpointError == .incompatibleCheckpoint
+                        }
+                    }
+                }
+            }
+            #expect(!accepted.isEmpty, "\(label) produced no accepted rows")
+            guard !accepted.isEmpty else { return }
+            for workerCount in workers {
+                for fast in [false, true] {
+                    try assertBatch(
+                        role: role, native: accepted, workers: workerCount, fast: fast,
+                        equals: acceptedReference, label: "\(label) refused \(refused)")
+                }
             }
         }
 
@@ -137,23 +190,37 @@ extension UnitTests {
                                 dtype: dtype, width: width, values: values,
                                 keyBits: keyBits, valueBits: valueBits)
                             let native = rows(
-                                count: 29, width: width, dtype: dtype, keyBits: keyBits,
+                                count: 72, width: width, dtype: dtype, keyBits: keyBits,
                                 valueBits: valueBits)
-                            let joined = native.reduce(Data(), +)
-                            let reference = try native.map {
-                                try CBv2NativeCheckpointRowCodec.encode($0, role: role)
-                            }.reduce(Data(), +)
-                            for workers in [1, 4] {
-                                for fast in [false, true] {
-                                    var coded = Data(count: native.count * role.packedRowBytes)
-                                    try CBv2NativeCheckpointBatchCoding(
-                                        role: role, workers: workers, fastEncode: fast
-                                    ).code(joined, rows: native.count, into: &coded)
-                                    #expect(
-                                        coded == reference,
-                                        "\(keyBits)/\(valueBits) \(dtype) width \(width) values \(values) workers \(workers) fast \(fast)"
-                                    )
-                                }
+                            try assertRows(
+                                role: role, native: native, workers: [1, 2, 4],
+                                label:
+                                    "\(keyBits)/\(valueBits) \(dtype) width \(width) values \(values)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test("fast batch equals reference across group sizes and rotations")
+        func fastBatchMatchesGroupAndRotationGeometry() throws {
+            for groupSize in [32, 64, 128] {
+                for rotation in [0, 32, 64, 128] {
+                    for (keyBits, valueBits) in bitPairs {
+                        for dtype: DType in [.bfloat16, .float16, .float32] {
+                            for values in [false, true] {
+                                let role = try role(
+                                    dtype: dtype, width: 128, values: values, keyBits: keyBits,
+                                    valueBits: valueBits, groupSize: groupSize, rotation: rotation)
+                                let native = rows(
+                                    count: 40, width: 128, dtype: dtype, keyBits: keyBits,
+                                    valueBits: valueBits, groupSize: groupSize)
+                                try assertRows(
+                                    role: role, native: native, workers: [1, 4],
+                                    label:
+                                        "g\(groupSize) r\(rotation) \(keyBits)/\(valueBits) \(dtype) values \(values)"
+                                )
                             }
                         }
                     }
