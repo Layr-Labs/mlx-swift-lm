@@ -3990,6 +3990,36 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             """, header: header, ensureRowContiguous: true)
 
+    // Same staged arithmetic and schedule, but group-32 scale/bias indexing.
+    private static let projectionGroup32 = MLXFast.metalKernel(
+        name: "gemma4_affine4_row_mapped_staged_group32",
+        inputNames: ["x", "w", "scales", "biases", "row_map", "offsets", "params"],
+        outputNames: ["y"],
+        source: """
+            constexpr int BM = 64;
+            constexpr int BK = 64;
+            constexpr int BN = 64;
+            constexpr int GROUP = 32;
+            constexpr int BK_PADDED = BK + 16 / sizeof(T);
+            threadgroup T Ws[2 * BN * BK_PADDED];
+            int row;
+            int expert;
+            short rows;
+            const int M = params[0];
+            const int E = params[1];
+            if (!schedule_row_tile<BM>(offsets, E, M,
+                    threadgroup_position_in_grid.y, thread_index_in_simdgroup,
+                    row, expert, rows)) { return; }
+            const size_t weight_offset = size_t(expert) * params[3] * (params[2] / 8);
+            const size_t scale_offset = size_t(expert) * params[3] * (params[2] / GROUP);
+            qmm_t_nax_staged_row_mapped_fixture_impl<T, GROUP, 4, T, BM, BK, BN, 16>(
+                w + weight_offset, scales + scale_offset, biases + scale_offset,
+                x, row_map + row, y + size_t(row) * params[3], Ws,
+                params[2], params[3], int(rows), params[2],
+                uint3(threadgroup_position_in_grid.x, 0, 0),
+                simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            """, header: header, ensureRowContiguous: true)
+
     struct Bank {
         let weight: MLXArray
         let scales: MLXArray
@@ -4002,17 +4032,21 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
     final class Kernels: @unchecked Sendable {
         let offsets: MLXFast.MLXFastKernel
         let projection: MLXFast.MLXFastKernel
+        /// Separate group-32 pipeline so group-64 output and compilation are unchanged.
+        let projectionGroup32: MLXFast.MLXFastKernel?
         /// The production projection uses NAX; a test substitute need not.
         let requiresNAX: Bool
         private let lock = NSLock()
         private var compiled: Bool?
+        private var compiledGroup32: Bool?
 
         init(
             offsets: MLXFast.MLXFastKernel, projection: MLXFast.MLXFastKernel,
-            requiresNAX: Bool
+            projectionGroup32: MLXFast.MLXFastKernel? = nil, requiresNAX: Bool
         ) {
             self.offsets = offsets
             self.projection = projection
+            self.projectionGroup32 = projectionGroup32
             self.requiresNAX = requiresNAX
         }
 
@@ -4028,6 +4062,21 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
                     )
                 }
                 compiled = failure == nil
+                return failure == nil
+            }
+        }
+
+        /// Group-32 availability, checked and compiled only when that path is selected.
+        var availableGroup32: Bool {
+            lock.withLock {
+                if let compiledGroup32 { return compiledGroup32 }
+                let failure = probeGroup32()
+                if let failure {
+                    Gemma4RowMappedNAXKernel.logger.error(
+                        "gemma4_row_map_group32_kernels_unavailable fallback=core error=\(failure, privacy: .public)"
+                    )
+                }
+                compiledGroup32 = failure == nil
                 return failure == nil
             }
         }
@@ -4056,16 +4105,41 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
                 return error.localizedDescription
             }
         }
+
+        private func probeGroup32() -> String? {
+            guard let projectionGroup32 else { return "group32 projection kernel missing" }
+            do {
+                try withError {
+                    let none = MLXArray.zeros([8], dtype: .uint32)
+                    let empty = MLXArray.zeros([8], dtype: .bfloat16)
+                    let offsets = self.offsets(
+                        [none, MLXArray([Int32(0)])], grid: (128, 1, 1),
+                        threadGroup: (128, 1, 1), outputShapes: [[128]], outputDTypes: [.int32])[0]
+                    let params = MLXArray([Int32(0), 0, 2816, 704])
+                    eval(
+                        projectionGroup32(
+                            [empty, none, empty, empty, none, offsets, params],
+                            template: [("T", DType.bfloat16)],
+                            grid: (128, 1, 1), threadGroup: (128, 1, 1),
+                            outputShapes: [[8]], outputDTypes: [.bfloat16]))
+                }
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
     }
 
     static let production = Kernels(
-        offsets: offsetKernel, projection: projection, requiresNAX: true)
+        offsets: offsetKernel, projection: projection, projectionGroup32: projectionGroup32,
+        requiresNAX: true)
 
     // The caller validates the full route before entering this known-shape kernel.
     static func pair(
         tokenRows: MLXArray, sortedExperts: MLXArray, rowMap: MLXArray,
-        gate: Bank, up: Bank, kernels: Kernels = production
+        gate: Bank, up: Bank, groupSize: Int = 64, kernels: Kernels = production
     ) -> (gate: MLXArray, up: MLXArray) {
+        precondition(groupSize == 64 || groupSize == 32)
         let rows = sortedExperts.size
         precondition(rows >= 512 && rows <= 16384 && rows % 8 == 0)
         precondition(tokenRows.shape == [rows / 8, 1, 2816] && tokenRows.dtype == .bfloat16)
@@ -4073,8 +4147,19 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
         precondition(rowMap.shape == [rows] && rowMap.dtype == .uint32)
         for bank in [gate, up] {
             precondition(bank.weight.shape == [128, 704, 352] && bank.weight.dtype == .uint32)
-            precondition(bank.scales.shape == [128, 704, 44] && bank.scales.dtype == .bfloat16)
+            precondition(
+                bank.scales.shape == [128, 704, 2816 / groupSize]
+                    && bank.scales.dtype == .bfloat16)
             precondition(bank.biases.shape == bank.scales.shape && bank.biases.dtype == .bfloat16)
+        }
+        let projection: MLXFast.MLXFastKernel
+        if groupSize == 32 {
+            guard let kernel = kernels.projectionGroup32 else {
+                preconditionFailure("group-32 projection kernel is not configured")
+            }
+            projection = kernel
+        } else {
+            projection = kernels.projection
         }
         let offsets = kernels.offsets(
             [sortedExperts, MLXArray([Int32(rows)])], grid: (128, 1, 1),
@@ -4082,7 +4167,7 @@ METAL_FUNC void qmm_t_nax_staged_row_mapped_fixture_impl(
         let params = MLXArray([Int32(rows), 128, 2816, 704])
         let tiles = min(rows, (rows + 63) / 64 + 127)
         func run(_ bank: Bank) -> MLXArray {
-            kernels.projection(
+            projection(
                 [tokenRows, bank.weight, bank.scales, bank.biases, rowMap, offsets, params],
                 template: [("T", DType.bfloat16)],
                 grid: (11 * 128, tiles, 1), threadGroup: (128, 1, 1),
