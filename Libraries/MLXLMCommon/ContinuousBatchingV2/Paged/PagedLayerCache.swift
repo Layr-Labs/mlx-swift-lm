@@ -128,6 +128,12 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// upload on every call. It is the exactness reference; output and KV
     /// bytes must not differ.
     var segmentDecodeReference = false
+    /// Parent path zero-fills the merge scratch unless
+    /// `DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE` is on; the reference hook always
+    /// keeps the zero-filled exactness reference.
+    var segmentDecodeZeroFillsScratch: Bool {
+        PagedKVScratchOptIn.usesZeroFilledScratch(reference: segmentDecodeReference)
+    }
 
     // Kernel params `{softcap, scale, 0…}` are constant across steps for a
     // layer; cache the device array keyed on the scale actually passed.
@@ -135,9 +141,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     private var cachedParamsScale: Float?
 
     // Sinks prepared for the kernel (fp32, >= 8 elements). Models pass the
-    // same parameter array every step, so key the cache on object identity.
+    // same parameter array every step, so key the cache on object identity;
+    // retaining the source prevents an address reuse from serving stale bytes.
     private var cachedSinks: MLXArray?
-    private var cachedSinksSource: ObjectIdentifier?
+    private var cachedSinksSource: MLXArray?
 
     /// WS-3.4 (`CBv2MTPRectangularSerializing`): while set, a rectangular
     /// `[B, *, L > 1, *]` call is attended one query column at a time, so
@@ -1459,9 +1466,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 params: params(scale: scale), softcap: attentionSoftcap != nil,
                 source: pool.kernelSource,
                 dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
-                // Keep the merge scratch zero-filled. With uninitialized scratch,
-                // CI's paravirtual GPU saw batched rows diverge from rows run alone.
-                zeroFilledScratch: true,
+                // Parent path keeps the merge scratch zero-filled; the opt-in
+                // lets the first bucket allocate it as kernel outputs.
+                zeroFilledScratch: segmentDecodeZeroFillsScratch,
                 seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo
             ).expandedDimensions(axis: 2)
             let output = result.dtype == queries.dtype ? result : result.asType(queries.dtype)
@@ -1734,7 +1741,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             sinks: preparedSinks(sinks), params: params(scale: scale),
             softcap: attentionSoftcap != nil, source: pool.kernelSource,
             dispatchCache: segmentDecodeReference ? nil : segmentDispatchCache,
-            zeroFilledScratch: true,
+            zeroFilledScratch: segmentDecodeZeroFillsScratch,
             seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo)
         mtpColumnsAsRowsCalls += 1
         let output = result.reshaped(b, l, qh, d).transposed(0, 2, 1, 3)
@@ -1758,7 +1765,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// so the generated signature keeps the `device` address space.
     private func preparedSinks(_ sinks: MLXArray?) -> MLXArray? {
         guard let sinks else { return nil }
-        if let cached = cachedSinks, cachedSinksSource == ObjectIdentifier(sinks) {
+        if let cached = cachedSinks, cachedSinksSource === sinks {
             return cached
         }
         var s = sinks.asType(.float32).reshaped([-1])
@@ -1766,7 +1773,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             s = concatenated([s, MLXArray.zeros([8 - s.dim(0)], dtype: .float32)])
         }
         cachedSinks = s
-        cachedSinksSource = ObjectIdentifier(sinks)
+        cachedSinksSource = sinks
         return s
     }
 

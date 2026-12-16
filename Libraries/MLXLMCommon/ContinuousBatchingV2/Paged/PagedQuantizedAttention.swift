@@ -218,7 +218,11 @@ enum PagedQuantizedAttention {
             prepared.metadata.flatMap { [$0.records, $0.valueOffsets] }
                 + [queries, native.keys, native.values, params])
         if let owner = native.owner { workspace.lease.retainOwners([owner]) }
-        let noSinks = sinks ?? MLXArray.zeros([max(8, heads)], dtype: .float32)
+        let noSinks =
+            sinks
+            ?? (CBv2StepHotpath.enabled
+                ? CBv2StepHotpath.zeroSinkArray(queryHeads: heads)
+                : MLXArray.zeros([max(8, heads)], dtype: .float32))
         let mask = booleanMask ?? MLXArray.ones([1, 1, 1, 8], dtype: .bool)
         let nativeBounds = MLXArray([Int64(native.start), Int64(workspace.maximumPartitions)])
         let nativeInfo = nativeLayoutKernel(

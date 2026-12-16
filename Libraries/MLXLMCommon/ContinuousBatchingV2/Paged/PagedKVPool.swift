@@ -273,8 +273,27 @@ public final class PagedKVPool {
 
     /// Groups in deterministic order (for tests/telemetry).
     public var groupKeys: [PagedKVGroupKey] {
-        if CBv2StepHotpath.enabled { return orderedGroupKeys }
+        if CBv2StepHotpath.enabled, orderedGroupKeys.count == groups.count {
+            return orderedGroupKeys
+        }
         return groups.keys.sorted { $0.sortKey < $1.sortKey }
+    }
+
+    /// Ordered group objects, cached when built under the same switch state;
+    /// a pool built with the hotpath off falls back to the parent derivation.
+    var hotpathOrderedGroups: [PagedKVGroup] {
+        if CBv2StepHotpath.enabled, orderedGroups.count == groups.count {
+            return orderedGroups
+        }
+        return groupKeys.map { groups[$0]! }
+    }
+
+    /// Quantized-storage flag with the same cached-or-parent fallback.
+    var hotpathHasQuantizedStorage: Bool {
+        if CBv2StepHotpath.enabled, orderedGroupKeys.count == groups.count {
+            return poolHasQuantizedStorage
+        }
+        return groups.keys.contains { $0.quantization != nil }
     }
 
     /// Build a pool sized for `layerKinds` (one entry per model layer;

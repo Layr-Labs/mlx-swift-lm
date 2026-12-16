@@ -50,8 +50,7 @@ private final class PagedGatheredRequestOwner {
 
 public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowRegistering {
     public var usesQuantizedStorage: Bool {
-        if CBv2StepHotpath.enabled { return pool.poolHasQuantizedStorage }
-        return pool.groupKeys.contains { $0.quantization != nil }
+        pool.hotpathHasQuantizedStorage
     }
     /// Native tensor snapshots cannot preserve packed rows and their exact
     /// native band. Authenticated complete checkpoints use a separate codec.

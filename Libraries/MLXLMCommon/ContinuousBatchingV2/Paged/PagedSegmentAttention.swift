@@ -1,6 +1,60 @@
 import Foundation
 import MLX
 import MLXFast
+#if canImport(Metal)
+import Metal
+#endif
+
+/// `DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE`: segmented decode lets the first
+/// bucket's part kernel allocate the merge scratch (`partials`, `meta`) as
+/// uninitialized outputs, and later buckets write their disjoint slots in
+/// place, instead of zero-filling both buffers on every call. The merge reads
+/// only partitions `[0, ceil(attendLength / PTOK))` of each row, the plan
+/// issues one work record per such `(row, partition)`, and each record's
+/// threadgroups write every query head's full partial and `(m, l)`. Unset or
+/// anything other than `1`, `true`, `yes`, `on` (trimmed, case-insensitive)
+/// keeps the parent zero-filled scratch. Read once per process. Paravirtual
+/// GPUs keep the parent path because CI observed batched rows diverging there
+/// with uninitialized scratch. No arithmetic changes.
+enum PagedKVScratchOptIn {
+    static let environmentKey = "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE"
+
+    static func enabled(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment[environmentKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    static let isParavirtualGPU: Bool = {
+        #if canImport(Metal)
+        let name = MTLCreateSystemDefaultDevice()?.name ?? ""
+        return name.contains("Paravirtual") || name.contains("(Virtual)")
+        #else
+        return false
+        #endif
+    }()
+
+    static let enabledInProcess: Bool = {
+        let environment = ProcessInfo.processInfo.environment
+        guard enabled(environment: environment) else { return false }
+        return !isParavirtualGPU
+    }()
+
+    /// Tests only: a task-scoped replacement for the process's choice.
+    @TaskLocal static var overrideForTesting: Bool?
+
+    static var enabled: Bool { overrideForTesting ?? enabledInProcess }
+
+    static func usesZeroFilledScratch(reference: Bool, enabled: Bool) -> Bool {
+        reference || !enabled
+    }
+
+    static func usesZeroFilledScratch(reference: Bool) -> Bool {
+        usesZeroFilledScratch(reference: reference, enabled: self.enabled)
+    }
+}
 
 /// Decode over any number of native segments using bounded binding buckets.
 /// Only address resolution differs from the direct-slab numerical reference.
@@ -184,7 +238,14 @@ enum PagedSegmentAttention {
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)
-        let mergeSinks = sinks ?? MLXArray.zeros([max(8, qh)], dtype: .float32)
+        let mergeSinks: MLXArray
+        if let sinks {
+            mergeSinks = sinks
+        } else if CBv2StepHotpath.enabled {
+            mergeSinks = CBv2StepHotpath.zeroSinkArray(queryHeads: qh)
+        } else {
+            mergeSinks = MLXArray.zeros([max(8, qh)], dtype: .float32)
+        }
         return mergeKernel(key: mergeKey, source: source)(
             [partials!, meta!, seqinfo, mergeSinks, group.writeFence],
             template: [("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil)],
@@ -552,7 +613,10 @@ enum PagedMultiQueryAttention {
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)
-        let zeroSinks = MLXArray.zeros([max(8, qh)], dtype: .float32)
+        let zeroSinks =
+            CBv2StepHotpath.enabled
+            ? CBv2StepHotpath.zeroSinkArray(queryHeads: qh)
+            : MLXArray.zeros([max(8, qh)], dtype: .float32)
         return PagedSegmentAttention.mergeKernel(key: mergeKey, source: source)(
             [partials, meta, seqinfo, sinks ?? zeroSinks, group.writeFence],
             template: [("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil)],
