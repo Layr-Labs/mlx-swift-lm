@@ -415,7 +415,8 @@ struct Gemma4SharedTowerContractTests {
             MLXVLM.Gemma4Configuration.self,
             from: Data(vlmJSON(textQuantization: nil, rootQuantization: nil).utf8))
         let model = MLXVLM.Gemma4(config)
-        let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] != "0"
+        let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
+        let enabled = setting == nil || setting == "1"
         #expect(model.cbv2WakesIdleEngine == enabled)
         #expect(model.cbv2IdleWakeLongBackoff == enabled)
         #expect(!model.cbv2IdleWakeCoalesce)

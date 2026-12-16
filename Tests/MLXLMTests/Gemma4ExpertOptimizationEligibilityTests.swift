@@ -79,6 +79,7 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         c.numGlobalKeyValueHeads = 2
         let gpu = "Apple M5 Ultra"
         for value in [nil, "0", "1", "invalid"] {
+            #expect(Gemma4Wave4.idleWakeAndSampling(value) == (value == nil || value == "1"))
             #expect(Gemma4Wave4.rectangular(c, setting: value, gpu: gpu) == (value == "1"))
         }
         #expect(!Gemma4Wave4.rectangular(c, setting: "1", gpu: "Apple M5 Max"))

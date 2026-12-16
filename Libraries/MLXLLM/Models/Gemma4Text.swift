@@ -2464,6 +2464,7 @@ func gemma4TextSymmetrizeMask(
 // MARK: - Public Model
 
 public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
+    var enablesWakeAndSampling = Gemma4Wave4.idleWakeAndSampling(Gemma4Wave4.setting)
     public let vocabularySize: Int
     public let kvHeads: [Int]
 
@@ -2927,13 +2928,13 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
-        capabilities.parallelArgMaxSampling = Gemma4Wave4.idleWakeAndSampling
+        capabilities.parallelArgMaxSampling = enablesWakeAndSampling
         return capabilities
     }
 }
 
 extension Gemma4TextModel: CBv2IdleWakeModel {
-    public var cbv2WakesIdleEngine: Bool { Gemma4Wave4.idleWakeAndSampling }
-    public var cbv2IdleWakeLongBackoff: Bool { Gemma4Wave4.idleWakeAndSampling }
+    public var cbv2WakesIdleEngine: Bool { enablesWakeAndSampling }
+    public var cbv2IdleWakeLongBackoff: Bool { enablesWakeAndSampling }
     public var cbv2IdleWakeCoalesce: Bool { false }
 }

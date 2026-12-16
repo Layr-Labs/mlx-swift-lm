@@ -647,6 +647,11 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             pool.writeValidation.record(error)
             return (0, 0)
         }
+        return commitDecodeWrite()
+    }
+
+    /// Caller has prepared the entire cohort's fallible writes.
+    func commitDecodeWrite() -> (page: Int32, slot: Int) {
         let s = pool.config.pageSize
         let page = ensurePage(logicalPage: absoluteOffset / s)
         let slot = absoluteOffset % s
@@ -1145,6 +1150,39 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return copies
     }
 
+    /// Copy shared pages before publishing any replacement or advancing a cursor.
+    static func stageRectangularWrites(
+        _ rows: [PagedSequenceKV], columns: Int, beforeReservation: ((Int) throws -> Void)?
+    ) throws {
+        guard let first = rows.first else { throw PagedImmutableSnapshotError.ineligible }
+        let pool = first.pool
+        guard
+            !pool.refuseUnplannedAttentionMutation(
+                "cursor-only fused decode writes", dtype: first.groupKey.dtype)
+        else { throw PagedImmutableSnapshotError.ineligible }
+        var staged: [(PagedSequenceKV, ImmutablePageCopy, Int32)] = []
+        let group = pool.group(first.groupKey)
+        let fence = group.writeFence
+        do {
+            for (index, row) in rows.enumerated() {
+                try beforeReservation?(index)
+                for copy in try row.immutableCopiesForWrite(count: columns) {
+                    let page = try pool.cloneImmutablePage(
+                        copy.source, initializedTokens: copy.initializedTokens)
+                    staged.append((row, copy, page))
+                }
+                try pool.writeValidation.check()
+            }
+        } catch {
+            for (row, _, page) in staged { pool.freePages(group: row.groupKey, pages: [page]) }
+            group.writeFence = fence
+            throw error
+        }
+        for (row, copy, page) in staged {
+            row.installReplacement(copy, page: page, deferred: false)
+        }
+    }
+
     private func prepareImmutableWrite(count: Int) throws {
         for copy in try immutableCopiesForWrite(count: count) {
             let deferred: Bool
@@ -1161,14 +1199,20 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
                     copy.source, initializedTokens: copy.initializedTokens)
                 deferred = false
             }
-            let oldPage = table[copy.logicalPage]
-            table[copy.logicalPage] = replacement
-            recordSegmentRefRemoved(oldPage)
-            recordSegmentRefAdded(replacement)
-            devicePageTableSyncedPrefix = min(devicePageTableSyncedPrefix, copy.logicalPage)
-            tableVersion += 1
-            if !deferred { pool.freePages(group: groupKey, pages: [copy.source.page]) }
+            installReplacement(copy, page: replacement, deferred: deferred)
         }
+    }
+
+    private func installReplacement(
+        _ copy: ImmutablePageCopy, page replacement: Int32, deferred: Bool
+    ) {
+        let oldPage = table[copy.logicalPage]
+        table[copy.logicalPage] = replacement
+        recordSegmentRefRemoved(oldPage)
+        recordSegmentRefAdded(replacement)
+        devicePageTableSyncedPrefix = min(devicePageTableSyncedPrefix, copy.logicalPage)
+        tableVersion += 1
+        if !deferred { pool.freePages(group: groupKey, pages: [copy.source.page]) }
     }
 
     /// Generation-checked handles for an immutable, page-aligned range of a

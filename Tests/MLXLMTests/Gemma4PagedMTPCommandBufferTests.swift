@@ -118,6 +118,44 @@ struct Gemma4PagedMTPCommandBufferTests {
             sampling: CBv2SamplingParams(temperature: 0), maxTokens: maxTokens)
     }
 
+    @Test func unsetWakeAndSamplingMatchParentAtFixedBatchSizes() async throws {
+        MLXRandom.seed(0x6E49)
+        let target = Gemma4TextModel(try targetConfig())
+        let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
+        eval(target, drafter)
+        for batch in 1 ... 4 {
+            let requests = (0 ..< batch).map { index in
+                greedy(
+                    id: UInt64(index + 1),
+                    prompt: makePromptTokens(
+                        length: 32, seed: UInt64(80 + index), vocabSize: vocabSize), maxTokens: 48)
+            }
+            for speculative in [false, true] {
+                var reference = [[Int]]()
+                for setting in ["0", nil] {
+                    target.enablesWakeAndSampling = Gemma4Wave4.idleWakeAndSampling(setting)
+                    let engine = try makeEngine(
+                        target: target, drafter: speculative ? drafter : nil,
+                        verification: .rectangular)
+                    let loop = engine.loopForTesting
+                    loop.onEngineQueueSync {
+                        loop.suspendStepExecutionAtCountForTesting = loop.stepCount
+                    }
+                    let streams = try requests.map { try engine.submit($0) }
+                    loop.onEngineQueueSync { loop.suspendStepExecutionAtCountForTesting = nil }
+                    var outputs = [[Int]]()
+                    for stream in streams {
+                        let out = await cbv2SchedCollect(stream)
+                        #expect(out.tokens.count == 48)
+                        outputs.append(out.tokens)
+                    }
+                    await engine.shutdown()
+                    if setting == "0" { reference = outputs } else { #expect(outputs == reference) }
+                }
+            }
+        }
+    }
+
     @Test func greedyRoundsStayTokenExact() async throws {
         MLXRandom.seed(0x6E44)
         let target = Gemma4TextModel(try targetConfig())
@@ -248,7 +286,7 @@ struct Gemma4PagedMTPCommandBufferTests {
         let specs: [(kind: CBv2LayerKind, prime: Int, isFull: Bool)] = [
             (
                 CBv2LayerKind(attention: .full, headDim: 512, kvHeads: 2, queryHeads: 16),
-                63, true
+                255, true
             ),
             (
                 CBv2LayerKind(
@@ -324,9 +362,13 @@ struct Gemma4PagedMTPCommandBufferTests {
                     #expect(batchedCache.mtpMultiQueryCalls == 0)
                 } else if spec.isFull && PagedMTPBatchedColumns.enabled {
                     #expect(batchedCache.mtpBatchedAttentionCalls == batch)
-                    #expect(
-                        batchedCache.mtpMultiQueryCalls
-                            == (PagedMultiQueryAttention.enabled ? batch : 0))
+                    let mq =
+                        PagedMultiQueryAttention.enabled
+                        && PagedMultiQueryAttention.eligible(
+                            columns: columns, queryHeads: spec.kind.queryHeads,
+                            headDim: spec.kind.headDim,
+                            group: backend.pool.group(batchedRows[0].groupKey))
+                    #expect(batchedCache.mtpMultiQueryCalls == (mq ? batch : 0))
                     #expect(batchedCache.mtpColumnsAsRowsCalls == 0)
                 } else {
                     #expect(batchedCache.mtpColumnsAsRowsCalls == 1)
@@ -337,45 +379,92 @@ struct Gemma4PagedMTPCommandBufferTests {
         }
     }
 
-    @Test func invalidLaterOwnerRejectsEntireRectangularWrite() throws {
+    @Test func rectangularWritesRespectRemainingRingHeadroom() throws {
+        let kind = CBv2LayerKind(
+            attention: .slidingWindow(64), headDim: 64, kvHeads: 1, queryHeads: 2)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 64 << 20, dtype: .float32, maxPrefillChunk: 16,
+                nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20))
+        let state = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 1, maxLength: 512)
+        defer { backend.release(state) }
+        let row = try #require(state[0] as? PagedSequenceKV)
+        row.beginSpeculativeWrite()
+        defer { row.commitSpeculativeWrite() }
+        let used = row.speculativeHeadroom - 1
+        for _ in 0 ..< used { _ = row.prepareDecodeWrite() }
+        let cache = backend.makeLayerCaches()[0]
+        cache.setRows([row])
+        cache.mtpSerializesRectangularAttention = true
+        let q = MLXArray.ones([1, 2, 2, 64], dtype: .float32)
+        let k = MLXArray.ones([1, 1, 2, 64], dtype: .float32)
+        let result = cache.updateAndAttend(queries: q, keys: k, values: k, scale: 0.125, sinks: nil)
+        #expect(result === q)
+        #expect(backend.pool.writeValidation.isFaulted)
+        #expect(row.absoluteOffset == used)
+    }
+
+    enum InvalidOwner: CaseIterable { case duplicate, released, frozen, overlength, reservation }
+
+    @Test(arguments: InvalidOwner.allCases)
+    func invalidLaterOwnerRejectsEntireRectangularWrite(failure: InvalidOwner) throws {
         let kind = CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2)
         for fast in [false, true] {
-            for frozen in [false, true] {
-                let backend = try PagedKVBackend(
-                    layerKinds: [kind],
-                    config: .init(
-                        capacityBytes: 64 << 20, dtype: .float32, maxPrefillChunk: 16,
-                        nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20))
-                let a = try backend.makeSequenceState(
-                    layerKinds: [kind], promptLength: 1, maxLength: 16)
-                let b = try backend.makeSequenceState(
-                    layerKinds: [kind], promptLength: 1, maxLength: frozen ? 16 : 1)
-                defer {
-                    backend.release(a)
-                    backend.release(b)
-                }
-                let first = try #require(a[0] as? PagedSequenceKV)
-                let last = try #require(b[0] as? PagedSequenceKV)
-                if frozen {
-                    let kv = MLXArray.ones([1, 2, 64], dtype: .float32)
-                    last.adoptFrozen(keys: kv, values: kv, replayStart: 0)
-                }
-                let cache = backend.makeLayerCaches()[0]
-                cache.setRows([first, last])
-                cache.mtpSerializesRectangularAttention = true
-                cache.mtpBatchesRectangularAttention = fast
-                cache.mtpBatchesRectangularColumnsAsRows = fast
-                let fence = backend.pool.group(first.groupKey).writeFence
-                let q = MLXArray.ones([2, 2, 2, 64], dtype: .float32)
-                let k = MLXArray.ones([2, 1, 2, 64], dtype: .float32)
-                let result = cache.updateAndAttend(
-                    queries: q, keys: k, values: k, scale: 0.125, sinks: nil)
-                #expect(result === q)
-                #expect(backend.pool.writeValidation.isFaulted)
-                #expect(first.absoluteOffset == 0 && last.absoluteOffset == 0)
-                #expect(first.table.isEmpty)
-                #expect(backend.pool.group(first.groupKey).writeFence === fence)
+            if fast && failure == .reservation { continue }
+            let backend = try PagedKVBackend(
+                layerKinds: [kind],
+                config: .init(
+                    capacityBytes: 64 << 20, dtype: .float32, maxPrefillChunk: 16,
+                    nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20))
+            let a = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 1, maxLength: 16)
+            let b = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 1, maxLength: failure == .overlength ? 1 : 16)
+            let first = try #require(a[0] as? PagedSequenceKV)
+            let last = try #require(b[0] as? PagedSequenceKV)
+            if failure == .frozen {
+                let kv = MLXArray.ones([1, 2, 64], dtype: .float32)
+                last.adoptFrozen(keys: kv, values: kv, replayStart: 0)
             }
+            let cache = backend.makeLayerCaches()[0]
+            cache.setRows([first, failure == .duplicate ? first : last])
+            if failure == .released { backend.release(b) }
+            if failure == .reservation {
+                cache.beforeRectangularReservationForTesting = { index in
+                    if index == 1 { throw PagedImmutableSnapshotError.stale }
+                }
+            }
+            let offsets = cache.positionOffsets
+            cache.mtpSerializesRectangularAttention = true
+            cache.mtpBatchesRectangularAttention = fast
+            cache.mtpBatchesRectangularColumnsAsRows = fast
+            let fence = backend.pool.group(first.groupKey).writeFence
+            let q = MLXArray.ones([2, 2, 2, 64], dtype: .float32)
+            let k = MLXArray.ones([2, 1, 2, 64], dtype: .float32)
+            let result = cache.updateAndAttend(
+                queries: q, keys: k, values: k, scale: 0.125, sinks: nil)
+            #expect(result === q)
+            #expect(backend.pool.writeValidation.isFaulted)
+            #expect(first.absoluteOffset == 0 && last.absoluteOffset == 0)
+            #expect(first.table.isEmpty)
+            #expect(backend.pool.group(first.groupKey).writeFence === fence)
+            #expect(cache.positionOffsets === offsets)
+            backend.release(a)
+            if failure != .released { backend.release(b) }
+            backend.pool.writeValidation.clearAfterRetirement()
+            let fresh = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 1, maxLength: 16)
+            defer { backend.release(fresh) }
+            let next = try #require(fresh[0] as? PagedSequenceKV)
+            cache.beforeRectangularReservationForTesting = nil
+            cache.setRows([next])
+            let out = cache.updateAndAttend(
+                queries: q[0 ..< 1], keys: k[0 ..< 1], values: k[0 ..< 1], scale: 0.125, sinks: nil)
+            try backend.pool.writeValidation.check()
+            eval(out)
+            #expect(next.absoluteOffset == 2)
         }
     }
 
@@ -404,7 +493,8 @@ struct Gemma4PagedMTPCommandBufferTests {
     }
 
     @Test func gemma4DeclaresIdleWakeAndParallelArgMaxCapabilities() throws {
-        let enabled = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] != "0"
+        let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
+        let enabled = setting == nil || setting == "1"
         let textConfig = try targetConfig()
         let textModel = Gemma4TextModel(textConfig)
         #expect(textModel.cbv2WakesIdleEngine == enabled)

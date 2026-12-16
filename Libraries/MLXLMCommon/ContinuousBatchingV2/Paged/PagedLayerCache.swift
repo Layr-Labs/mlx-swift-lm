@@ -157,6 +157,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     package var mtpBatchesRectangularColumnsAsRows = false
     /// Rounds attended as decode rows (test hook).
     public private(set) var mtpColumnsAsRowsCalls = 0
+    var beforeRectangularReservationForTesting: ((Int) throws -> Void)?
     /// Diagnosis (`DARKBLOOM_PAGED_ENGINE_TRACE=1`): segment dispatch plan
     /// hits/rebuilds and host nanoseconds, nil when tracing is off.
     public static let engineTrace =
@@ -688,14 +689,16 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         // Validate every owner before any column can advance, including serial fallback.
         if mtpSerializesRectangularAttention, queries.ndim == 4 {
             let columns = queries.dim(2)
-            guard columns > 0,
+            guard columns > 0, Set(pagedRows.map(\.serial)).count == pagedRows.count,
                 pagedRows.allSatisfy({ row in
-                    !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+                    let used = row.absoluteOffset - (row.speculativeBase ?? row.absoluteOffset)
+                    return !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+                        && (row.speculativeBase == nil || columns <= row.speculativeHeadroom - used)
                         && row.absoluteOffset <= row.maxLength - columns
                 })
             else {
                 pool.writeValidation.refuse(
-                    "invalid rectangular KV write range or released row",
+                    "invalid rectangular KV write range or duplicate/released owner",
                     expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
                 return faultOutput(queries)
             }
@@ -768,7 +771,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 // Decode: reserve each row's destination host-side; the kernel
                 // writes the tiles IN PLACE before attending (fused write —
                 // the slabs are never versioned through MLX ops).
-                let targets = pagedRows.map { $0.prepareDecodeWrite() }
+                let targets: [(page: Int32, slot: Int)]
+                if mtpSerializesRectangularAttention {
+                    guard stageRectangle(pagedRows, columns: 1) else { return faultOutput(queries) }
+                    targets = pagedRows.map { $0.commitDecodeWrite() }
+                } else {
+                    targets = pagedRows.map { $0.prepareDecodeWrite() }
+                }
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
                 output = dispatchDecode(
                     queries: queries,
                     newKeys: keys.squeezed(axis: 2),
@@ -845,6 +855,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
             retainedPrefillKV = retainsChunkForBorrowers ? views : []
         }
+        guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
         // Advance offsets ON-DEVICE (uniform L for every row in the call:
         // decode is [B,1], a prompt chunk is [1,chunk], and a packed group
         // is [B,chunk] with one common chunk length) — the rows just
@@ -1683,11 +1694,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         {
             return output
         }
+        if keys != nil, !stageRectangle(rows, columns: l) {
+            return faultOutput(queries)
+        }
         outputs.reserveCapacity(l)
         for t in 0 ..< l {
             let column = queries[0..., 0..., t ..< (t + 1), 0...]
             if let newKeys = keys, let newValues = values {
-                let targets = rows.map { $0.prepareDecodeWrite() }
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
+                let targets = rows.map { $0.commitDecodeWrite() }
                 outputs.append(
                     dispatchDecode(
                         queries: column,
@@ -1704,6 +1719,18 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+
+    private func stageRectangle(_ rows: [PagedSequenceKV], columns: Int) -> Bool {
+        do {
+            try PagedSequenceKV.stageRectangularWrites(
+                rows, columns: columns,
+                beforeReservation: beforeRectangularReservationForTesting)
+            return true
+        } catch {
+            pool.writeValidation.record(error)
+            return false
+        }
     }
 
     /// `mtpBatchesRectangularColumnsAsRows`: `[B, QH, L, D]` as `B * L`

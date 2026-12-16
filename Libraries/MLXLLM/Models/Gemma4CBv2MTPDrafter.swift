@@ -30,7 +30,9 @@ import MLXLMCommon
 
 enum Gemma4Wave4 {
     static let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-    static let idleWakeAndSampling = setting != "0"
+    static func idleWakeAndSampling(_ value: String?) -> Bool {
+        value == nil || value == "1"
+    }
 
     static func rectangular(_ config: Gemma4TextConfiguration, setting: String?, gpu: String)
         -> Bool
