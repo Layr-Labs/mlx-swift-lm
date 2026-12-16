@@ -54,6 +54,7 @@ public enum Inkling2Layer0Precompute {
     @TaskLocal static var firstVisitOverride: Bool? = nil
     @TaskLocal static var seedTableOverride: Bool? = nil
     @TaskLocal static var physicalMemoryOverride: UInt64? = nil
+    @TaskLocal static var headroomReserveBytesOverride: Int? = nil
 
     enum Table {
         case firstVisit
@@ -125,9 +126,10 @@ public enum Inkling2Layer0Precompute {
         let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
         let afterPeak = Memory.activeMemory + requiredPeak
         let wireCap = min(64 << 30, Int(Double(recommended) * 0.80))
+        let reserve = headroomReserveBytesOverride ?? (16 << 30)
         return gpu.maxBufferSize >= largestBuffer
             && afterPeak <= wireCap
-            && afterPeak + (16 << 30) <= min(recommended, Memory.memoryLimit)
+            && afterPeak + reserve <= min(recommended, Memory.memoryLimit)
     }
 }
 

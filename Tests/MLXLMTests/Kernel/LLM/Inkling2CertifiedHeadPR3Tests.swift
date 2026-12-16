@@ -375,14 +375,17 @@ extension KernelTests {
 
         private static func withLayer0Scope<T>(
             physicalMemory: UInt64, enabled: Bool, firstVisit: Bool = true, seedTable: Bool = true,
+            headroomReserveBytes: Int? = nil,
             _ body: () throws -> T
         ) rethrows -> T {
             try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
                 try Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(physicalMemory) {
                     try Inkling2Layer0Precompute.$enabledOverride.withValue(enabled) {
                         try Inkling2Layer0Precompute.$firstVisitOverride.withValue(firstVisit) {
-                            try Inkling2Layer0Precompute.$seedTableOverride.withValue(
-                                seedTable, operation: body)
+                            try Inkling2Layer0Precompute.$seedTableOverride.withValue(seedTable) {
+                                try Inkling2Layer0Precompute.$headroomReserveBytesOverride
+                                    .withValue(headroomReserveBytes, operation: body)
+                            }
                         }
                     }
                 }
@@ -448,14 +451,72 @@ extension KernelTests {
                 #expect(dspark.seedTableResidentBytes == 0)
             }
 
-            // 4. Opted in on >= 96 GiB host at H = 2304 -> populates both tables with GPU 0-ULP parity.
+            // 3b. Transient peak budgeting: reject when peakBytes exceeds working-set headroom even
+            // when retained `bytes` alone is small, reject zero-byte tables, and prove both
+            // `prepareFirstVisit()` and `prepareSeedTable(_:)` leave 0 B resident when over budget.
+            #expect(
+                !Inkling2Layer0Precompute.hasDeviceHeadroom(
+                    bytes: 4096, peakBytes: Int.max / 4, largestBuffer: 4096))
+            #expect(
+                !Inkling2Layer0Precompute.hasDeviceHeadroom(
+                    bytes: 0, peakBytes: 4096, largestBuffer: 4096))
+            Self.withLayer0Scope(
+                physicalMemory: 128 * gib, enabled: true, headroomReserveBytes: Int.max / 4
+            ) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                #expect(!model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes == 0)
+                #expect(!dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == 0)
+            }
+
+            // 4. Opted in on >= 96 GiB host at H = 2304 -> check real-host GPU headroom first.
+            let attn0Weights = model.model.layers[0].attention
+            let firstVisitN =
+                attn0Weights.queryProjection.weight.dim(0)
+                + attn0Weights.relativeLinear.weight.dim(0)
+                + attn0Weights.sinkProjection.weight.dim(0)
+                + attn0Weights.outputGate.weight.dim(0)
+                + attn0Weights.keyProjection.weight.dim(0)
+                + attn0Weights.valueProjection.weight.dim(0)
+            let expectedFirstVisitBytes = vocab * (firstVisitN + hiddenSize) * 2
+            let expectedFirstVisitPeakBytes = expectedFirstVisitBytes + vocab * hiddenSize * 2
             let expectedSeedBytes = (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2
-            try Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: true) {
+            let hostHasNaturalHeadroom =
+                Inkling2Layer0Precompute.hasDeviceHeadroom(
+                    bytes: expectedFirstVisitBytes,
+                    peakBytes: expectedFirstVisitPeakBytes,
+                    largestBuffer: vocab * firstVisitN * 2)
+                && Inkling2Layer0Precompute.hasDeviceHeadroom(
+                    bytes: expectedSeedBytes,
+                    peakBytes: expectedSeedBytes * 2,
+                    largestBuffer: expectedSeedBytes)
+
+            // On constrained hosts (e.g. 24 GiB CI VMs where recommendedMaxWorkingSetSize <= 16 GiB),
+            // opt-in MUST still respect the 16 GiB reserve and cleanly refuse allocation (0 B).
+            // Afterwards, relax only the 16 GiB reserve for this tiny ~1.3 MB synthetic table so
+            // full 0-ULP GPU parity at H = 2304 and teardown still run non-vacuously on every host.
+            if !hostHasNaturalHeadroom {
+                Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: true) {
+                    model.model.prepareFirstVisit()
+                    dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                    #expect(!model.model.isFirstVisitTablePopulated)
+                    #expect(model.model.firstVisitResidentBytes == 0)
+                    #expect(!dspark.isSeedTablePopulated)
+                    #expect(dspark.seedTableResidentBytes == 0)
+                }
+            }
+            let parityReserveBytes: Int? = hostHasNaturalHeadroom ? nil : 0
+
+            try Self.withLayer0Scope(
+                physicalMemory: 128 * gib, enabled: true, headroomReserveBytes: parityReserveBytes
+            ) {
                 model.model.prepareFirstVisit()
                 dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
 
                 #expect(model.model.isFirstVisitTablePopulated)
-                #expect(model.model.firstVisitResidentBytes > 0)
+                #expect(model.model.firstVisitResidentBytes == expectedFirstVisitBytes)
                 #expect(dspark.isSeedTablePopulated)
                 #expect(dspark.seedTableResidentBytes == expectedSeedBytes)
 
@@ -620,7 +681,10 @@ extension KernelTests {
                     vocabSize: vocab, hiddenSize: hiddenSize)
                 weakModel = scopedModel
                 weakDSpark = scopedDSpark
-                Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: true) {
+                Self.withLayer0Scope(
+                    physicalMemory: 128 * gib, enabled: true,
+                    headroomReserveBytes: parityReserveBytes
+                ) {
                     Inkling2Model.$certifiedHeadOverride.withValue(true) {
                         scopedModel.model.prepareFirstVisit()
                         scopedDSpark.prepareSeedTable(

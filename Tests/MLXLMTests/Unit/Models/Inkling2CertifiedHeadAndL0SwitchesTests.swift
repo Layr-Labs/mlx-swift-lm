@@ -1,7 +1,6 @@
 // Copyright © 2026 Eigen Labs.
 
 import Foundation
-import MLX
 import Testing
 
 @testable import MLXLLM
@@ -10,9 +9,10 @@ import Testing
 extension UnitTests {
 
     /// Production switches, opt-in default-OFF NAX & Layer-0 precompute RAM gates,
-    /// unified `Inkling2Env` parsing across all 15+ switches, transient headroom
-    /// budgeting, and `<= 24 KB` non-NAX threadgroup memory ceilings parsed directly
-    /// from all 23 live non-NAX MSL kernel sources for PR 3.
+    /// unified `Inkling2Env` parsing across all 15+ switches, and `<= 24 KB` non-NAX
+    /// threadgroup memory ceilings parsed directly from all 23 live non-NAX MSL kernel
+    /// sources for PR 3 (100% pure Swift — zero MLX/Metal runtime calls so UnitTests
+    /// runs without `mlx.metallib` staged).
     @Suite(.serialized)
     struct Inkling2CertifiedHeadAndL0SwitchesTests {
 
@@ -62,7 +62,6 @@ extension UnitTests {
             }
             if !Inkling2Env.isSet(naxKey) {
                 #expect(!Inkling2CertifiedHead.naxEnabled)
-                #expect(!Inkling2CertifiedHead.naxActive)
             }
 
             // 4–8. All remaining certified-head boolean switches.
@@ -255,15 +254,6 @@ extension UnitTests {
                             Inkling2Layer0Precompute.seedTableSwitchKey: "false",
                         ]))
             }
-
-            // Transient peak budgeting: reject when peakBytes exceeds working-set headroom even
-            // when retained `bytes` alone is small.
-            #expect(
-                !Inkling2Layer0Precompute.hasDeviceHeadroom(
-                    bytes: 4096, peakBytes: Int.max / 4, largestBuffer: 4096))
-            #expect(
-                !Inkling2Layer0Precompute.hasDeviceHeadroom(
-                    bytes: 0, peakBytes: 4096, largestBuffer: 4096))
         }
 
         @Test func nonNAXMetalKernelsStayWithin24KBThreadgroupCeiling() {
