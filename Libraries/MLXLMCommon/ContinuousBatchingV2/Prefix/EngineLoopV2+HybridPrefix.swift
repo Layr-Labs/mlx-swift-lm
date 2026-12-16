@@ -164,13 +164,28 @@ extension EngineLoopV2 {
                 available: max(0, backend.bytesCapacity - backend.bytesReserved - existing))
         }
         if let mtp, mtp.tracksPersistentHistory, !checkpoint.mediaTargetOnly {
-            guard let checkpoint = checkpoint.assistant,
+            guard let assistantCheckpoint = checkpoint.assistant,
                 let drafter = mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter,
-                let assistant = drafter.restorePrefixCheckpoint(checkpoint)
+                let assistant = drafter.restorePrefixCheckpoint(assistantCheckpoint)
             else {
                 try recurrent.release()
                 throw CBv2KVError.backendIneligible(
                     reason: "assistant checkpoint cannot be restored")
+            }
+            // Seed the restored assistant's host-token view with the validated
+            // prompt prefix. The first suffix observation starts at the
+            // checkpoint boundary, never at position 0, so without this the
+            // context-copy index and draft-vocabulary tiers miss the cached
+            // prefix for the whole warm request. request.promptTokens is a host
+            // [Int] already checked against the checkpoint: the durable
+            // manifest's prefixTokens in plan(manifest:request:), and the radix
+            // token match for a hybrid hit.
+            if assistantCheckpoint.targetInputCount == checkpoint.position,
+                request.promptTokens.count >= checkpoint.position
+            {
+                drafter.observeCommittedHostTokens(
+                    request.promptTokens[0 ..< checkpoint.position], startingAt: 0,
+                    requestState: assistant)
             }
             // A restored donor keeps capturing deeper boundaries, as a cold
             // one does (`mtpTakeHistoryState` installs at its first
