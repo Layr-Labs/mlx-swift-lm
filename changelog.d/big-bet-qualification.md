@@ -1,0 +1,6 @@
+Added an offline-validated big-bet qualification harness under `scripts/qualification/` for the `.28`
+Qwen4 throughput, Gemma 4 cache-hit and contention/TTFT bets. It runs guarded ABBA blocks around
+release `BenchCBv2` campaign receipts with exact commit/build-revision/binary/metallib/weights/prompt
+pinning, token-digest equality, MTP/feature route assertions, strict cache-hit and contention command
+contracts, paired log-ratio statistics and a generated `.28` qualification matrix with blockers.
+GPU/M5 execution remains unrun until an assigned clean lane provides pinned artifacts.

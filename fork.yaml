@@ -1233,6 +1233,9 @@ def:
         - "scripts/stamp-bench-revision.sh"
         - "scripts/build-qwen36-python-contexts.py"
         - "scripts/patch-qwen36-mtp.py"
+        - "scripts/qualification/**"
+        - "docs/big-bet-qualification.md"
+        - "changelog.d/big-bet-qualification.md"
         - "Makefile"
     - title: "Design plans and specs"
       description: Dated plans and design specs for the Qwen 3.6 A3B and Qwen3-VL ports and output parity.
