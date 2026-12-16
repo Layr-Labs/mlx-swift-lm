@@ -149,7 +149,7 @@ def build_parser():
     p.add_argument("--repo", default=".")
     p.add_argument("--out")
     p.add_argument("--verify-files", action="store_true")
-    p.add_argument("--chip")
+    p.add_argument("--chip", help="offline plan-preview chip override; never used by run")
     p.set_defaults(func=cmd_plan)
 
     p = sub.add_parser("pins")

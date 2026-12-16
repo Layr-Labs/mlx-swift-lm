@@ -114,6 +114,8 @@ def validate_campaign_receipt(receipt_path, plan, cell, arm, bench_revision_valu
     generated_ids = receipt["generatedTokenIDs"]
     require(isinstance(prompt_ids, list) and all(is_int(v) for v in prompt_ids)
             and 80 <= len(prompt_ids) <= 70_000, "receipt promptTokenIDs invalid")
+    require(plan["prompt"]["min_tokens"] <= len(prompt_ids) <= plan["prompt"]["max_tokens"],
+            "receipt prompt token count outside plan prompt bucket")
     require(isinstance(generated_ids, list) and all(is_int(v) for v in generated_ids),
             "receipt generatedTokenIDs invalid")
     require(isinstance(receipt["generatedText"], str), "receipt generatedText invalid")
@@ -202,7 +204,7 @@ def _metric_keys(metrics, keys, name):
     require(not missing, f"{name} metrics missing keys: {', '.join(missing)}")
 
 
-def validate_command_output(out_path, context, cell, arm, arm_key):
+def validate_command_output(out_path, context, cell, arm, arm_key, plan):
     require(Path(out_path).is_file(), "command driver did not write metrics output")
     output = read_json(out_path)
     require(isinstance(output, dict), "command output must be an object")
@@ -226,6 +228,8 @@ def validate_command_output(out_path, context, cell, arm, arm_key):
         require(is_int(metrics["peak_memory_bytes"]) and metrics["peak_memory_bytes"] > 0,
                 "command metrics peak_memory_bytes invalid")
         require(is_int(metrics["prompt_tokens"]) and metrics["prompt_tokens"] > 0, "command prompt_tokens invalid")
+        require(plan["prompt"]["min_tokens"] <= metrics["prompt_tokens"] <= plan["prompt"]["max_tokens"],
+                "command prompt token count outside plan prompt bucket")
         require(is_int(metrics["generated_tokens"]) and metrics["generated_tokens"] > 0,
                 "command generated_tokens invalid")
         for key in ("token_sha256", "prompt_token_sha256"):

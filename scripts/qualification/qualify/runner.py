@@ -346,7 +346,7 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                             extracted = validate_campaign_receipt(
                                 receipt_path, plan, cell, arm, identity["bench_revision"])
                         else:
-                            extracted = validate_command_output(out_path, context_path, cell, arm, arm_key)
+                            extracted = validate_command_output(out_path, context_path, cell, arm, arm_key, plan)
                     except QualifyError as error:
                         valid = False
                         validation_error = str(error)
@@ -366,6 +366,7 @@ def run_plan(plan_path, repo, out_dir, execute=False, exclusive_gpu_lease=False,
                     "valid": valid,
                     "validation_error": validation_error,
                     "identity_sha256": identity["identity_sha256"],
+                    "chip": identity["chip"],
                     "identity_recheck_ok": recheck_ok,
                     "host_load_before": before.get("load_per_core"),
                     "host_load_after": after.get("load_per_core"),

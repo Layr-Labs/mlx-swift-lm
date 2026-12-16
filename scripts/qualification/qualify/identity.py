@@ -277,7 +277,7 @@ def verify_identity(plan, repo, chip=None):
     prompt = plan["prompt"]
     chip = chip or _sysctl("machdep.cpu.brand_string") or "unknown"
     require(chip != "unknown", "host chip is unknown; refusing M5 scope claim")
-    require(chip.startswith(plan["machine"]["chip_prefix"]),
+    require(chip == plan["machine"]["chip_prefix"],
             f"host chip {chip!r} does not match plan machine.chip_prefix {plan['machine']['chip_prefix']!r}")
     head = git_head(repo)
     require(head == sdk["commit"], f"repo HEAD {head} does not match pinned sdk commit")

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+MAX_WORDS = 40000
 
 PARAGRAPHS = [
     "Explain how unified memory on Apple silicon is shared by the central processor, graphics processor and neural engine. Describe why memory bandwidth often limits token generation for a dense model, how cache hierarchy and page size affect access patterns, and why tiled matrix multiplication keeps working sets resident in faster memory.",
@@ -22,6 +27,8 @@ PARAGRAPHS = [
 def build_prompt(words):
     if words <= 0:
         raise ValueError("words must be positive")
+    if words > MAX_WORDS:
+        raise ValueError(f"words must be <= {MAX_WORDS} to stay below the 70k-token campaign cap")
     parts = []
     count = 0
     index = 0

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .common import QualifyError, read_json, require, utc_now, write_json
+from .plan import ALLOWED_CHIP_PREFIXES
 from .stats import recompute_summary
 
 STATUS_ORDER = ("FAILED", "NOT_VALIDATED", "CONFOUNDED_RERUN", "INCONCLUSIVE", "UNRUN", "BLOCKED", "VALIDATED")
@@ -14,9 +15,11 @@ def load_registry(path):
     registry = read_json(path)
     require(isinstance(registry, dict) and registry.get("schema_version") == 1,
             "registry schema_version must be 1")
-    prefix = registry.get("required_chip_prefix")
-    require(isinstance(prefix, str) and prefix.startswith("Apple M5"),
-            "registry required_chip_prefix must name Apple M5 scope")
+    prefixes = registry.get("required_chip_prefixes")
+    require(isinstance(prefixes, list) and prefixes
+            and all(isinstance(item, str) and item in ALLOWED_CHIP_PREFIXES for item in prefixes)
+            and len(set(prefixes)) == len(prefixes),
+            "registry required_chip_prefixes must list Apple M5 Max/Ultra scope")
     min_blocks = registry.get("min_blocks")
     require(isinstance(min_blocks, int) and not isinstance(min_blocks, bool) and 3 <= min_blocks <= 10,
             "registry min_blocks must be 3...10")
@@ -38,27 +41,36 @@ def load_registry(path):
                 require(isinstance(gates, list) and gates
                         and all(isinstance(item, str) and item for item in gates),
                         f"registry evidence {cell['cell']} requires nonempty required_gates")
+                if "min_prompt_tokens" in cell:
+                    require(isinstance(cell["min_prompt_tokens"], int)
+                            and not isinstance(cell["min_prompt_tokens"], bool)
+                            and 80 <= cell["min_prompt_tokens"] <= 70_000,
+                            f"registry evidence {cell['cell']} min_prompt_tokens invalid")
     return registry
+
+
+def _chip_in_scope(chip, prefixes):
+    return isinstance(chip, str) and chip in prefixes
 
 
 def collect_summaries(run_dirs, registry):
     summaries = []
-    prefix = registry["required_chip_prefix"]
+    prefixes = registry["required_chip_prefixes"]
     for raw in run_dirs or []:
         directory = Path(raw)
         require(directory.is_dir(), f"run directory missing: {directory}")
         summary = recompute_summary(directory, check_existing=True)
-        require(summary["chip"].startswith(prefix),
-                f"run chip {summary['chip']!r} is outside registry scope {prefix!r}")
+        require(_chip_in_scope(summary["chip"], prefixes),
+                f"run chip {summary['chip']!r} is outside registry scope {prefixes!r}")
         summaries.append(summary)
     return summaries
 
 
 def build_matrix(registry, summaries):
-    prefix = registry.get("required_chip_prefix", "Apple M5")
+    prefixes = registry.get("required_chip_prefixes", list(ALLOWED_CHIP_PREFIXES))
     min_blocks = registry.get("min_blocks", 3)
     for summary in summaries:
-        require(summary.get("identity") and summary.get("chip", "").startswith(prefix),
+        require(summary.get("identity") and _chip_in_scope(summary.get("chip"), prefixes),
                 "summary is missing a pinned in-scope identity/chip")
     cell_index = {}
     for summary in summaries:
@@ -86,6 +98,14 @@ def build_matrix(registry, summaries):
                     if cell.get("blocks", 0) < min_blocks:
                         status = "NOT_VALIDATED"
                         errors.append(f"blocks {cell.get('blocks', 0)} below registry minimum {min_blocks}")
+                    if "min_prompt_tokens" in requirement:
+                        prompt_tokens = cell.get("prompt_tokens")
+                        if not isinstance(prompt_tokens, int) or prompt_tokens < requirement["min_prompt_tokens"]:
+                            status = "NOT_VALIDATED"
+                            errors.append(
+                                f"prompt tokens {prompt_tokens} below registry minimum "
+                                f"{requirement['min_prompt_tokens']}")
+                    results_prompt_tokens = cell.get("prompt_tokens")
                     results = {
                         "verdict": status,
                         "raw_verdict": cell["verdict"],
@@ -99,6 +119,7 @@ def build_matrix(registry, summaries):
                         "sdk_commit": (summary.get("identity") or {}).get("sdk_commit"),
                         "chip": summary.get("chip"),
                         "blocks": cell.get("blocks"),
+                        "prompt_tokens": results_prompt_tokens,
                     }
                     bet_cells.append({
                         "cell": cell_id,
@@ -160,7 +181,7 @@ def build_matrix(registry, summaries):
         "release": registry.get("release", ".28"),
         "base_pins": registry.get("base_pins", {}),
         "bets": rows,
-        "required_chip_prefix": prefix,
+        "required_chip_prefixes": prefixes,
         "min_blocks": min_blocks,
         "run_summaries": [
             {"plan_id": summary.get("plan_id"), "plan_sha256": summary.get("plan_sha256"),

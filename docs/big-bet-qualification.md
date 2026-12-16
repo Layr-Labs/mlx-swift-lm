@@ -21,8 +21,10 @@ The lane composes existing tools instead of duplicating them:
 - **end-to-end latency trace** is owned by SW-47 (`darkbloom-platform coordinator/cmd/latency-report`).
 
 No production write, running-service request, flag mutation, merge, tag, or deploy is performed by
-this lane. M5 numbers come only from M5 hardware; other hardware or recorded logs are labelled as
-such.
+this lane. The qualification scope is hard-limited to Apple M5 Max and Apple M5 Ultra hardware (`Apple
+M5 Max`/`Apple M5 Ultra` exact chip names); other hardware, non-M5 lab probes and recorded logs are
+outside this lane's plans/registry and require a separate scope. M5 numbers come only from M5
+hardware; recorded logs are never treated as new hardware evidence.
 
 ## Files
 
@@ -37,16 +39,23 @@ such.
 | `scripts/qualification/qualify/matrix.py` | `.28` big-bet qualification matrix from registry plus run summaries |
 | `scripts/qualification/big-bets-28.json` | The three top bets, targets, sources, required cells, blockers |
 | `scripts/qualification/prompts/qualification-prompt.txt` | Short deterministic campaign smoke prompt (>80 tokens after chat templating; SHA-256 pinned by each plan) |
-| `scripts/qualification/prompts/qualification-prompt-4k.txt` | Checked-in 5,000-word deterministic long prompt (~4K+ tokens) for 4K-context campaign evidence |
-| `scripts/qualification/make_prompt.py` | Deterministic prompt generator for 8K/16K/32K/64K campaign prompts (word count target; each output pinned by SHA-256 in its plan) |
+| `scripts/qualification/prompts/qualification-prompt-4k.txt` | Checked-in 5,000-word deterministic long prompt for 4K-context campaign evidence (word count is approximate; use its tokenizer count in the plan prompt bucket) |
+| `scripts/qualification/make_prompt.py` | Deterministic prompt generator at a requested word count (8K/16K/32K/64K targets, hard cap 40,000 words; approximate token count; each output pinned by SHA-256 in its plan) |
 | `scripts/qualification/tests/test_qualify.py` | Offline unit/integration tests with synthetic fixtures only |
 
 ## Pinned identity
 
-Plans declare `machine.chip_prefix` (must name `Apple M5` scope); the host chip captured by the run
-must start with that prefix and is recorded in the manifest, every sample and the summary/matrix. A
-plan run on a non-M5 chip is refused at identity verification; M3/M5 lab probes require a plan
-whose scope matches that chip and a matrix registry with that scope.
+Plans declare `machine.chip_prefix`, which must be exactly `Apple M5 Max` or `Apple M5 Ultra`; the
+host chip captured by the run must equal it and is recorded in the manifest, every sample and the
+summary/matrix. Plans and matrix summaries on any other chip (including `Apple M5`, M3, or a
+non-matching M5 variant) are refused by plan, identity and matrix validation. The matrix registry
+carries the same hard scope in `required_chip_prefixes`.
+
+Plans also declare a prompt token bucket with `prompt.min_tokens`/`prompt.max_tokens` integers in
+`80...70000` (`min_tokens <= max_tokens`); the tokenized `promptTokenIDs` length in every campaign
+receipt and `prompt_tokens` in every throughput/parity command output must fall inside that bucket.
+The registry additionally requires at least 4,096 prompt tokens for the Qwen4 campaign cell, and the
+matrix marks a cell `NOT_VALIDATED` when its recorded prompt token count is below that minimum.
 
 Every executed receipt is accepted only if all of these pins match before and during the run:
 
@@ -60,7 +69,9 @@ Every executed receipt is accepted only if all of these pins match before and du
 - **Model**: directory revision plus the digest over all `*.safetensors` shards (streamed per-file
   SHA-256 and relative path, sorted); file size and modification time are rechecked after each
   sample.
-- **Prompt**: SHA-256 of the prompt file and of the tokenized prompt IDs recorded in the receipt.
+- **Prompt**: SHA-256 of the prompt file, the tokenized prompt IDs recorded in the receipt, and the
+  planned prompt token bucket (`min_tokens <= len(promptTokenIDs) <= max_tokens`; reported as
+  `prompt_tokens` in summary/matrix).
 
 `doctor` refuses GPU execution when any provider/running-service process (`darkbloom`, `darkbloom-dev`,
 `omlx`, `mlx-server`, ...) or other heavy build/test process is present, when 1-minute load per core is
@@ -104,7 +115,8 @@ copy into a plan; it never invents missing hashes.
 ## Plan format
 
 A plan is JSON with `schema_version: 1`, `plan_id`, optional `description`, `machine`
-(`chip_prefix` naming Apple M5 scope), `sdk`, `model`, `prompt`, and `cells`. Paths must be absolute.
+(`chip_prefix` exactly `Apple M5 Max` or `Apple M5 Ultra`), `sdk`, `model`, `prompt` (`path`, `sha256`,
+`min_tokens`, `max_tokens`), and `cells`. Paths must be absolute.
 Placeholder/repeated 64-hex hashes, unknown keys, non-release builds, dirty/unpinned states, and
 unresolved command templates are rejected. Every ready cell requires `blocks` >= 3, nonempty
 `expect_route_contains` on both arms, and the required gates for its kind:
@@ -124,7 +136,7 @@ cells must use `resource: gpu`; only `command` cells may be `resource: cpu-light
   "schema_version": 1,
   "plan_id": "big-bets-28-m5",
   "description": "Qwen4 throughput ABBA on the assigned M5 lane",
-  "machine": {"chip_prefix": "Apple M5"},
+  "machine": {"chip_prefix": "Apple M5 Max"},
   "sdk": {
     "repo": "Layr-Labs/mlx-swift-lm",
     "commit": "<40-64-hex commit>",
@@ -142,7 +154,9 @@ cells must use `resource: gpu`; only `command` cells may be `resource: cpu-light
   },
   "prompt": {
     "path": "/abs/path/scripts/qualification/prompts/qualification-prompt-4k.txt",
-    "sha256": "<64-hex>"
+    "sha256": "<64-hex>",
+    "min_tokens": 4096,
+    "max_tokens": 70000
   },
   "cells": [
     {
@@ -188,12 +202,16 @@ proven to have engaged; a missing substring fails the `feature_engaged` gate.
 The harness runs the exact release `BenchCBv2` campaign command with `--mode perf --steps 1024
 --kv-gb <cell kv_gb, default 16> --receipt <fresh path>`, the arm's profile/MTP/chunk/stripe/parity
 flags, pinned model revision, `--mlx-swift-revision`, and a nonempty `--gpu-lock-owner`. Campaign
-receipts require exactly 1024 generated tokens and an 80 to 70,000-token chat prompt. The checked-in
-short prompt is only a >=80-token smoke prompt; `qualification-prompt-4k.txt` is a checked-in
-5,000-word prompt for 4K-context evidence, and `make_prompt.py --words N --out FILE` deterministically
-generates 8K/16K/32K/64K prompts (each output SHA-256 pinned in its plan). Longer 100K-200K context
-evidence beyond 70K prompt tokens comes from the provider pin ABBA prefill cells (SW-42), not this
-campaign.
+receipts require exactly 1024 generated tokens, `phaseMetrics.promptTokens == len(promptTokenIDs)`, and
+a token count inside the plan's prompt bucket (80 to 70,000-token chat prompt). The checked-in short
+prompt is only a >=80-token smoke prompt; `qualification-prompt-4k.txt` is a checked-in 5,000-word
+prompt for 4K-context evidence, and `make_prompt.py --words N --out FILE` deterministically generates
+prompts at word-count targets (8K/16K/32K/64K; hard cap 40,000 words, because token count is not
+measured by the generator and longer prompts can exceed the 70K-token campaign cap). Word counts are
+approximate token targets: pin each generated file's SHA-256 and its tokenizer-count bucket in the
+plan, and the receipt/registry prompt-token checks enforce the bucket and the 4,096-token campaign
+minimum. Longer 100K-200K context evidence beyond 70K prompt tokens comes from the provider pin ABBA
+prefill cells (SW-42), not this campaign.
 
 The validator mirrors the Swift receipt checks (`schemaVersion: 2`, provenance hex ranges, token
 counts, phase timestamps, profile/geometry/parity fields) and adds:
@@ -242,6 +260,8 @@ decode), `e2e_tps` (mean end-to-end). Arrival token digests must match across ar
 
 `throughput`/`parity` command metrics contain `decode_tps`, `prefill_tps`, `ttft_ms`,
 `peak_memory_bytes`, `prompt_tokens`, `generated_tokens`, `token_sha256`, `prompt_token_sha256`.
+`prompt_tokens` must be inside the plan's prompt bucket (`min_tokens <= prompt_tokens <= max_tokens`);
+a short-prompt output aborts the run and writes `abort.txt`.
 
 A cell whose `status` is `blocked` must carry a `blocker`; it is skipped on execution and reported as
 `BLOCKED` in the summary. The base tree currently has no cache-hit or arrival-contention JSON emitter
@@ -276,7 +296,10 @@ refusal; `4` identity pin mismatch (including chip scope).
 2. Check out the exact candidate commit into a clean worktree, build release `BenchCBv2` and
    `mlx.metallib`, and run `pins`.
 3. Write the plan with those pins. Run `qualify.py plan --plan plan.json --repo <worktree>
-   --verify-files` to validate pins and print the schedule (it does not write a manifest); run
+   --verify-files` to validate pins and print the schedule (it does not write a manifest); `--chip`
+   overrides the chip only for this offline plan preview (a preview on a non-matching host can still
+   be inspected), and is never used by `run`, identity verification, receipts or matrix evidence — a
+   run always uses the live host probe chip. Run
    `qualify.py run --plan plan.json --repo <worktree> --out <run-dir>` without `--execute` to write a
    manifest and plan preview only.
 4. Execute one job: `qualify.py run --plan plan.json --repo <worktree> --out <run-dir>
@@ -308,12 +331,15 @@ refusal; `4` identity pin mismatch (including chip scope).
 
 `scripts/qualification/big-bets-28.json` is the current source of truth for the three top bets:
 targets, sourced baselines, root cause, required evidence cells, required gate keys, `min_blocks`,
-`required_chip_prefix` (`Apple M5`), blockers, canary and rollback. The matrix does not trust a
+`required_chip_prefixes` (`Apple M5 Max`, `Apple M5 Ultra`), per-cell `min_prompt_tokens` (4,096 for
+the Qwen4 campaign cell), blockers, canary and rollback. The matrix does not trust a
 standalone `summary.json`: for each `--run-dir` it requires and validates `manifest.json` (plan schema
 and hash, identity fields and identity digest, chip scope) and `samples.jsonl`, recomputes the summary
 from them, checks any existing `summary.json` matches the recomputed plan/identity/verdicts, and
-requires the recorded gate spec to include the registry's required gates and `blocks >= min_blocks`.
-Forged/minimal summary files, identity-less summaries and out-of-scope chips are rejected. The matrix
+requires the recorded gate spec to include the registry's required gates, `blocks >= min_blocks`,
+and `prompt_tokens >= min_prompt_tokens` where the registry specifies it (each results block records
+`prompt_tokens`). Forged/minimal summary files, identity-less summaries, broad legacy chip prefixes
+and out-of-scope chips are rejected. The matrix
 is regenerated from that registry plus pinned run directories:
 
 ```bash
@@ -346,6 +372,8 @@ command drivers) to cover plan validation (including blocks, required gates, rou
 MTP parity, resource and chip scope), ABBA ordering, exactness failures, feature-route failures,
 guard/identity/confound refusals, host-global lane lock across run dirs, cache-hit and contention
 contracts, lower-is-better metrics, cpu-light busy-host acknowledgement and blocker refusal, matrix
-manifest/sample recomputation and forged-summary rejection, chip scope, prompt size/generator and CLI
-exit codes. No GPU, model weights, network, running service,
-or production endpoint is touched.
+manifest/sample recomputation and forged-summary rejection, hard chip scope and registry scope,
+prompt bucket validation for plans/campaign/command drivers, registry min prompt tokens, full
+MTP-receipt null/absent parity rejection, generator word cap, a clean-checkout CLI test proving no
+`__pycache__`/untracked files are created, and CLI exit codes. No GPU, model weights, network,
+running service, or production endpoint is touched.

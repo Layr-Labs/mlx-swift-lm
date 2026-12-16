@@ -68,11 +68,12 @@
         {
           "cell": "qwen4-campaign-abba",
           "driver": "benchcbv2-campaign (mlx-swift-lm BenchCBv2 campaign receipt)",
-          "gates": "ABBA blocks>=3 (>=6 recommended for MDE); 1024 generated tokens; checked-in 4K prompt for 4K context and generated 16K-64K prompts (max 70k tokens) each pinned by SHA-256; identical generated + prompt token digests across arms and repeats; profile/mtp_depth/prefill_chunk/output_parity route matches plan and expect_route_contains proves feature engaged; MTP rounds/proposed/emitted >0 when enabled and disabled when off; decode_tps/prefill_tps/ttft_ms speedup point and CI lower bound >= target; peak memory recorded",
+          "gates": "ABBA blocks>=3 (>=6 recommended for MDE) on exact Apple M5 Max or Apple M5 Ultra hardware; 1024 generated tokens; checked-in 5,000-word 4K prompt and generated 8K/16K/32K/64K word-target prompts (word counts are approximate; plan prompt token bucket enforced and registry requires >=4096 prompt tokens; max 70k tokens) each pinned by SHA-256; identical generated + prompt token digests across arms and repeats; profile/mtp_depth/prefill_chunk/output_parity route matches plan and expect_route_contains proves feature engaged; MTP rounds/proposed/emitted >0 when enabled and disabled when off; decode_tps/prefill_tps/ttft_ms speedup point and CI lower bound >= target; peak memory recorded",
           "status": "required",
           "required_gates": [
             "min_speedup"
-          ]
+          ],
+          "min_prompt_tokens": 4096
         },
         {
           "cell": "qwen4-provider-pin-abba",
@@ -135,6 +136,9 @@
       ]
     }
   },
-  "required_chip_prefix": "Apple M5",
-  "min_blocks": 3
+  "min_blocks": 3,
+  "required_chip_prefixes": [
+    "Apple M5 Max",
+    "Apple M5 Ultra"
+  ]
 }

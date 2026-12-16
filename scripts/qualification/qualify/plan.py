@@ -61,6 +61,7 @@ REQUIRED_KIND_GATES = {
     "contention": ("min_speedup", "max_worst_token_gap_ms", "min_overlap_ratio", "min_solo_regression"),
 }
 MIN_BLOCKS = 3
+ALLOWED_CHIP_PREFIXES = ("Apple M5 Max", "Apple M5 Ultra")
 
 TOP_KEYS = {"schema_version", "plan_id", "description", "machine", "sdk", "model", "prompt", "cells"}
 SDK_KEYS = {
@@ -74,7 +75,7 @@ SDK_KEYS = {
     "build_configuration",
 }
 MODEL_KEYS = {"path", "revision", "weights_sha256"}
-PROMPT_KEYS = {"path", "sha256"}
+PROMPT_KEYS = {"path", "sha256", "min_tokens", "max_tokens"}
 CELL_KEYS = {
     "id",
     "bet",
@@ -345,8 +346,8 @@ def validate_plan(raw):
     machine = raw.get("machine")
     _check_keys(machine, {"chip_prefix"}, "machine")
     chip_prefix = require_clean_string(machine.get("chip_prefix"), "machine.chip_prefix")
-    require(len(chip_prefix) <= 80 and chip_prefix.startswith("Apple M5"),
-            "machine.chip_prefix must name Apple M5 scope")
+    require(chip_prefix in ALLOWED_CHIP_PREFIXES,
+            "machine.chip_prefix must be Apple M5 Max or Apple M5 Ultra")
     sdk = raw.get("sdk")
     _check_keys(sdk, SDK_KEYS, "sdk")
     require(sdk.get("repo") == "Layr-Labs/mlx-swift-lm", "sdk repo must be Layr-Labs/mlx-swift-lm")
@@ -369,6 +370,12 @@ def validate_plan(raw):
     _check_keys(prompt, PROMPT_KEYS, "prompt")
     _absolute_path(prompt.get("path"), "prompt.path")
     require_sha256(prompt.get("sha256"), "prompt.sha256")
+    min_tokens = prompt.get("min_tokens")
+    max_tokens = prompt.get("max_tokens")
+    require(is_int(min_tokens) and 80 <= min_tokens <= 70_000,
+            "prompt.min_tokens must be an integer in 80...70000")
+    require(is_int(max_tokens) and min_tokens <= max_tokens <= 70_000,
+            "prompt.max_tokens must be an integer in min_tokens...70000")
     cells_raw = raw.get("cells")
     require(isinstance(cells_raw, list) and cells_raw, "plan cells must be a nonempty list")
     cells = [validate_cell(item, index) for index, item in enumerate(cells_raw)]
@@ -381,7 +388,12 @@ def validate_plan(raw):
         "machine": {"chip_prefix": chip_prefix},
         "sdk": dict(sdk),
         "model": dict(model),
-        "prompt": dict(prompt),
+        "prompt": {
+            "path": prompt["path"],
+            "sha256": prompt["sha256"],
+            "min_tokens": min_tokens,
+            "max_tokens": max_tokens,
+        },
         "cells": cells,
     }
 

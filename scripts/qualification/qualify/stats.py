@@ -433,6 +433,8 @@ def _summarize_cell(cell, samples, manifest):
         verdict = "INCONCLUSIVE"
     else:
         verdict = "VALIDATED"
+    prompt_counts = [s.get("metrics", {}).get("prompt_tokens") for s in nonwarm
+                     if s.get("valid") and is_finite_number(s.get("metrics", {}).get("prompt_tokens"))]
     return {
         "id": cell["id"],
         "bet": cell["bet"],
@@ -452,6 +454,7 @@ def _summarize_cell(cell, samples, manifest):
         "samples": len(nonwarm),
         "valid_samples": len(valid_samples),
         "blocks": cell["blocks"],
+        "prompt_tokens": min(prompt_counts) if prompt_counts else None,
         "gates_spec": cell["gates"],
         "warmup_samples": cell.get("warmup_samples", 0),
     }

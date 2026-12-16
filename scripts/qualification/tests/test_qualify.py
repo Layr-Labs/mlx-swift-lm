@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.dont_write_bytecode = True
 
 from qualify.common import (  # noqa: E402
     GuardError,
@@ -33,7 +34,7 @@ from qualify.identity import doctor_failures, hard_doctor_failures  # noqa: E402
 from qualify.receipts import validate_campaign_receipt  # noqa: E402
 from qualify.runner import acquire_lock, release_lock, run_plan  # noqa: E402
 import make_prompt  # noqa: E402
-from qualify.stats import ratio_stats, summarize_run, t_critical, t_two_sided_p  # noqa: E402
+from qualify.stats import ratio_stats, recompute_summary, summarize_run, t_critical, t_two_sided_p  # noqa: E402
 
 FAKE_BENCH = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -77,12 +78,12 @@ receipt = {
     "mlxSwiftRevision": val("--mlx-swift-revision"),
     "profile": profile,
     "promptSHA256": cfg["prompt_sha256"],
-    "promptTokenIDs": list(range(100, 100 + 120)),
+    "promptTokenIDs": list(range(100, 100 + 4096)),
     "generatedTokenIDs": tokens,
     "requestedGeneratedTokens": 1024,
     "generatedText": "synthetic harness test",
     "phaseMetrics": {
-        "promptTokens": 120,
+        "promptTokens": 4096,
         "submittedAt": submitted,
         "firstTokenAt": submitted + ttft,
         "lastTokenAt": last,
@@ -125,7 +126,7 @@ if kind in ("throughput", "parity"):
         "prefill_tps": float(controls.get("prefill_tps", 1000.0)),
         "ttft_ms": float(controls.get("ttft_ms", 50.0)),
         "peak_memory_bytes": int(controls.get("peak", 1000000)),
-        "prompt_tokens": 120,
+        "prompt_tokens": int(controls.get("prompt_tokens", 4096)),
         "generated_tokens": 64,
         "token_sha256": digest(controls.get("token", "same")),
         "prompt_token_sha256": digest("prompt"),
@@ -225,7 +226,7 @@ class Fixture:
         self.metallib = self.tmp / "mlx.metallib"
         self.metallib.write_bytes(b"metallib bytes")
         self.prompt = self.tmp / "prompt.txt"
-        self.prompt.write_text("qualification prompt text " * 20)
+        shutil.copyfile(ROOT / "prompts" / "qualification-prompt-4k.txt", self.prompt)
         self.bench = self.tmp / "fake-bench"
         self.base_bench = self.tmp / "fake-bench.base"
         self.calls_log = self.tmp / "calls.log"
@@ -271,7 +272,7 @@ class Fixture:
             "schema_version": 1,
             "plan_id": "test-plan",
             "description": "synthetic harness test plan",
-            "machine": {"chip_prefix": "Apple M5"},
+            "machine": {"chip_prefix": "Apple M5 Max"},
             "sdk": {
                 "repo": "Layr-Labs/mlx-swift-lm",
                 "commit": self.head,
@@ -287,7 +288,12 @@ class Fixture:
                 "revision": "c" * 40,
                 "weights_sha256": model_artifact_digest(self.model)["digest"],
             },
-            "prompt": {"path": str(self.prompt), "sha256": sha256_file(self.prompt)},
+            "prompt": {
+                "path": str(self.prompt),
+                "sha256": sha256_file(self.prompt),
+                "min_tokens": 4096,
+                "max_tokens": 70000,
+            },
             "cells": cells,
         }
 
@@ -520,14 +526,37 @@ class PlanTests(unittest.TestCase):
             validate_plan(self.fx.plan([cache_hit]))
 
     def test_rejects_non_m5_chip_scope(self):
+        for chip in ("Apple M3", "Apple M3 Ultra", "Apple M5"):
+            raw = self.fx.plan([campaign_cell()])
+            raw["machine"]["chip_prefix"] = chip
+            with self.assertRaises(QualifyError):
+                validate_plan(raw)
         raw = self.fx.plan([campaign_cell()])
-        raw["machine"]["chip_prefix"] = "Apple M3"
-        with self.assertRaises(QualifyError):
-            validate_plan(raw)
+        raw["machine"]["chip_prefix"] = "Apple M5 Ultra"
+        self.assertEqual(validate_plan(raw)["machine"]["chip_prefix"], "Apple M5 Ultra")
         raw = self.fx.plan([campaign_cell()])
         raw.pop("machine")
         with self.assertRaises(QualifyError):
             validate_plan(raw)
+
+    def test_prompt_bucket_validation(self):
+        for overrides in (
+            {"min_tokens": 79, "max_tokens": 70000},
+            {"min_tokens": 4096, "max_tokens": 70001},
+            {"min_tokens": 70000, "max_tokens": 4096},
+            {"min_tokens": True, "max_tokens": 70000},
+        ):
+            raw = self.fx.plan([campaign_cell()])
+            raw["prompt"].update(overrides)
+            with self.assertRaises(QualifyError):
+                validate_plan(raw)
+        raw = self.fx.plan([campaign_cell()])
+        raw["prompt"].pop("max_tokens")
+        with self.assertRaises(QualifyError):
+            validate_plan(raw)
+        plan = validate_plan(self.fx.plan([campaign_cell()]))
+        self.assertEqual(plan["prompt"]["min_tokens"], 4096)
+        self.assertEqual(plan["prompt"]["max_tokens"], 70000)
 
     def test_blocked_cell_requires_blocker(self):
         raw = self.fx.plan([campaign_cell(status="blocked")])
@@ -576,10 +605,10 @@ class IdentityTests(unittest.TestCase):
 
     def test_chip_scope_mismatch_refused(self):
         plan = self.build_plan()
-        with self.assertRaises(QualifyError):
-            verify_identity(plan, self.fx.repo, chip="Apple M3 Ultra")
-        with self.assertRaises(QualifyError):
-            verify_identity(plan, self.fx.repo, chip="unknown")
+        for chip in ("Apple M3 Ultra", "Apple M5", "Apple M5 Max Pro", "unknown"):
+            with self.subTest(chip=chip):
+                with self.assertRaises(QualifyError):
+                    verify_identity(plan, self.fx.repo, chip=chip)
 
     def test_doctor_unknown_power_and_hard_failures(self):
         snapshot = clean_host()
@@ -631,6 +660,9 @@ class CampaignRunnerTests(unittest.TestCase):
         self.assertAlmostEqual(cell["speedup"]["point"], 1.2, places=6)
         self.assertEqual(cell["samples"], 24)
         self.assertEqual(cell["token_sha256"], token_list_sha256(list(range(10, 1034))))
+        self.assertEqual(cell["prompt_tokens"], 4096)
+        first_sample = json.loads((out / "samples.jsonl").read_text().splitlines()[0])
+        self.assertEqual(first_sample["chip"], "Apple M5 Max")
         manifest = json.loads((out / "manifest.json").read_text())
         self.assertIsNotNone(manifest["identity_sha256"])
         self.assertEqual(manifest["identity_sha256"], summary["identity_sha256"])
@@ -726,11 +758,11 @@ class CampaignRunnerTests(unittest.TestCase):
             "mlxSwiftRevision": plan["sdk"]["mlx_swift_commit"],
             "profile": "decode",
             "promptSHA256": sha256_file(self.fx.prompt),
-            "promptTokenIDs": list(range(120)),
+            "promptTokenIDs": list(range(4096)),
             "generatedTokenIDs": list(range(1024)),
             "requestedGeneratedTokens": 1024,
             "generatedText": "x",
-            "phaseMetrics": {"promptTokens": 120, "submittedAt": 10.0, "firstTokenAt": 10.1,
+            "phaseMetrics": {"promptTokens": 4096, "submittedAt": 10.0, "firstTokenAt": 10.1,
                              "lastTokenAt": 20.1, "generatedTokens": 1024},
             "prefillChunk": 512,
             "mtpDepth": 3,
@@ -756,6 +788,36 @@ class CampaignRunnerTests(unittest.TestCase):
 
 
 
+    def mtp_receipt(self, plan, snapshot, parity="fast"):
+        return {
+            "schemaVersion": 2,
+            "modelPath": str(self.fx.model.resolve()),
+            "modelRevision": plan["model"]["revision"],
+            "sourceRevision": snapshot["bench_revision"],
+            "mlxSwiftRevision": plan["sdk"]["mlx_swift_commit"],
+            "profile": "decode",
+            "promptSHA256": sha256_file(self.fx.prompt),
+            "promptTokenIDs": list(range(4096)),
+            "generatedTokenIDs": list(range(1024)),
+            "requestedGeneratedTokens": 1024,
+            "generatedText": "x",
+            "phaseMetrics": {"promptTokens": 4096, "submittedAt": 10.0, "firstTokenAt": 10.1,
+                             "lastTokenAt": 20.1, "generatedTokens": 1024},
+            "prefillChunk": 512,
+            "mtpDepth": 3,
+            "outputParity": parity,
+            "verificationRoute": "rectangular-target-authoritative",
+            "routeSummary": {
+                "engine": "v2-contiguous", "target": "pinned-default",
+                "prefill": "chunk=512,solo-stripe=off", "decode": "inline-mtp",
+                "mtp": "inline-fixed-k3,verify=rectangular,rounds=64,proposed=256,accepted=128,emitted=1024",
+                "modelOptimizations": "feature=on", "outputParity": parity,
+                "verificationRoute": "rectangular-target-authoritative",
+            },
+            "gpuLockOwner": "big-05",
+            "peakMemoryBytes": 123,
+        }
+
     def test_mtp_arm_without_parity_is_rejected_not_keyerror(self):
         plan = validate_plan(self.raw_plan([campaign_cell()]))
         snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
@@ -763,11 +825,36 @@ class CampaignRunnerTests(unittest.TestCase):
         arm = dict(cell["arms"]["B"])
         arm.update({"profile": "decode", "mtp_depth": 3, "prefill_chunk": 512,
                     "solo_stripe": None, "output_parity": None})
-        receipt = self.fx.tmp / "null-parity.json"
-        receipt.write_text("{}")
+        valid = self.mtp_receipt(plan, snapshot)
+        for label, mutate in (
+            ("absent-key", lambda data: data.pop("outputParity")),
+            ("null-value", lambda data: data.update({"outputParity": None})),
+            ("bad-value", lambda data: data.update({"outputParity": "bogus"})),
+        ):
+            data = json.loads(json.dumps(valid))
+            mutate(data)
+            receipt = self.fx.tmp / f"null-parity-{label}.json"
+            receipt.write_text(json.dumps(data))
+            with self.subTest(label=label):
+                with self.assertRaises(QualifyError) as context:
+                    validate_campaign_receipt(receipt, plan, cell, arm, snapshot["bench_revision"])
+                self.assertNotIsInstance(context.exception, KeyError)
+
+    def test_receipt_prompt_bucket_enforced(self):
+        plan = validate_plan(self.raw_plan([campaign_cell()]))
+        snapshot = verify_identity(plan, self.fx.repo, chip="Apple M5 Max")
+        cell = dict(plan["cells"][0])
+        arm = dict(cell["arms"]["B"])
+        arm.update({"profile": "decode", "mtp_depth": 3, "prefill_chunk": 512,
+                    "solo_stripe": None, "output_parity": "fast"})
+        data = self.mtp_receipt(plan, snapshot)
+        data["promptTokenIDs"] = list(range(120))
+        data["phaseMetrics"]["promptTokens"] = 120
+        receipt = self.fx.tmp / "short-prompt.json"
+        receipt.write_text(json.dumps(data))
         with self.assertRaises(QualifyError) as context:
             validate_campaign_receipt(receipt, plan, cell, arm, snapshot["bench_revision"])
-        self.assertNotIsInstance(context.exception, KeyError)
+        self.assertIn("prompt bucket", str(context.exception))
 
 class CommandRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -1024,6 +1111,42 @@ class CommandRunnerTests(unittest.TestCase):
             run_plan(plan_path, self.fx.repo, out, execute=True, allow_busy_cpu=True,
                      host_probe=lambda: other)
 
+    def test_command_prompt_bucket_enforced(self):
+        cfg = {
+            "arms": {
+                "A": {"decode_tps": 10.0, "token": "same", "route": "feature=on",
+                      "prompt_tokens": 120},
+                "B": {"decode_tps": 12.0, "token": "same", "route": "feature=on",
+                      "prompt_tokens": 120},
+            }
+        }
+        self.fx.write_command(cfg)
+        cell = {
+            "id": "qwen4-ttft-cmd",
+            "bet": "qwen4-throughput",
+            "kind": "throughput",
+            "driver": "command",
+            "blocks": 6,
+            "primary_metric": "decode_tps",
+            "gates": {"min_speedup": 1.15},
+            "arms": {
+                "A": {"command": [sys.executable, "PLACEHOLDER", "{context}", "{out}"],
+                      "env": {"DARKBLOOM_FAKE_ARM": "A"},
+                      "expect_route_contains": ["feature=on"]},
+                "B": {"command": [sys.executable, "PLACEHOLDER", "{context}", "{out}"],
+                      "env": {"DARKBLOOM_FAKE_ARM": "B"},
+                      "expect_route_contains": ["feature=on"]},
+            },
+        }
+        plan_path = self.make_plan(cell)
+        out = self.fx.tmp / "out-short-prompt"
+        code, reason = run_plan(plan_path, self.fx.repo, out, execute=True, exclusive_gpu_lease=True,
+                                host_probe=clean_host)
+        self.assertEqual(code, 1)
+        self.assertIn("prompt bucket", reason)
+        self.assertTrue((out / "abort.txt").is_file())
+
+
 class MatrixTests(unittest.TestCase):
     def setUp(self):
         self.fx = Fixture()
@@ -1055,6 +1178,7 @@ class MatrixTests(unittest.TestCase):
         qwen = next(bet for bet in matrix["bets"] if bet["bet"] == "qwen4-throughput")
         self.assertEqual(qwen["overall_status"], "BLOCKED")
         self.assertEqual(qwen["required_evidence"][0]["status"], "VALIDATED")
+        self.assertEqual(qwen["required_evidence"][0]["results"]["prompt_tokens"], 4096)
         self.assertEqual(qwen["required_evidence"][1]["status"], "BLOCKED")
         self.assertIn("sdk `" + self.fx.head, md_path.read_text())
         self.assertTrue(md_path.with_suffix(".json").is_file())
@@ -1094,13 +1218,45 @@ class MatrixTests(unittest.TestCase):
 
     def test_matrix_rejects_out_of_scope_chip(self):
         registry = load_registry(ROOT / "big-bets-28.json")
-        summary = {
-            "plan_id": "x", "plan_sha256": "a" * 64, "identity_sha256": "b" * 64,
-            "chip": "Apple M3 Ultra", "identity": {"chip": "Apple M3 Ultra"},
-            "all_validated": False, "cells": [],
-        }
-        with self.assertRaises(QualifyError):
-            build_matrix(registry, [summary])
+        self.assertEqual(registry["required_chip_prefixes"], ["Apple M5 Max", "Apple M5 Ultra"])
+        self.assertEqual(registry["bets"]["qwen4-throughput"]["required_evidence"][0]["min_prompt_tokens"], 4096)
+        for chip in ("Apple M3 Ultra", "Apple M5", "Apple M5 Max Pro", "unknown"):
+            summary = {
+                "plan_id": "x", "plan_sha256": "a" * 64, "identity_sha256": "b" * 64,
+                "chip": chip, "identity": {"chip": chip},
+                "all_validated": False, "cells": [],
+            }
+            with self.assertRaises(QualifyError):
+                build_matrix(registry, [summary])
+
+    def test_registry_rejects_legacy_or_broad_chip_scope(self):
+        raw = json.loads((ROOT / "big-bets-28.json").read_text())
+        for prefixes in (["Apple M5"], [], ["Apple M3 Ultra"], ["Apple M5 Max", "Apple M5 Max"], "Apple M5 Max"):
+            data = json.loads(json.dumps(raw))
+            data["required_chip_prefixes"] = prefixes
+            path = self.fx.tmp / "bad-registry.json"
+            path.write_text(json.dumps(data))
+            with self.subTest(prefixes=prefixes):
+                with self.assertRaises(QualifyError):
+                    load_registry(path)
+
+    def test_matrix_enforces_registry_min_prompt_tokens(self):
+        cell = campaign_cell(cell_id="qwen4-campaign-abba")
+        plan_path = self.fx.tmp / "plan.json"
+        write_json(plan_path, self.fx.plan([cell]))
+        out = self.fx.tmp / "out"
+        code, _ = run_plan(plan_path, self.fx.repo, out, execute=True, exclusive_gpu_lease=True,
+                           host_probe=clean_host)
+        self.assertEqual(code, 0)
+        raw = json.loads((ROOT / "big-bets-28.json").read_text())
+        raw["bets"]["qwen4-throughput"]["required_evidence"][0]["min_prompt_tokens"] = 5000
+        registry_path = self.fx.tmp / "strict-registry.json"
+        registry_path.write_text(json.dumps(raw))
+        matrix = build_matrix(load_registry(registry_path), [recompute_summary(out, check_existing=True)])
+        qwen = next(bet for bet in matrix["bets"] if bet["bet"] == "qwen4-throughput")
+        entry = qwen["required_evidence"][0]
+        self.assertEqual(entry["status"], "NOT_VALIDATED")
+        self.assertTrue(any("prompt tokens" in item for item in entry["results"]["errors"]))
 
 class PromptTests(unittest.TestCase):
     def test_checked_in_long_prompt_and_generator(self):
@@ -1113,6 +1269,9 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(len(first.split()), 1200)
         self.assertLess(len(make_prompt.build_prompt(20).split()), 40)
+        self.assertEqual(make_prompt.MAX_WORDS, 40000)
+        with self.assertRaises(ValueError):
+            make_prompt.build_prompt(40001)
 
 
 class CliTests(unittest.TestCase):
@@ -1138,6 +1297,47 @@ class CliTests(unittest.TestCase):
                                    "--out", str(out)]), 0)
         self.assertTrue(out.is_file())
         self.assertTrue(out.with_suffix(".json").is_file())
+
+
+class CleanCheckoutTests(unittest.TestCase):
+    def test_cli_creates_no_bytecode_or_untracked_files(self):
+        tmp = Path(tempfile.mkdtemp(prefix="qualify-clean-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        package = tmp / "scripts" / "qualification"
+        shutil.copytree(ROOT, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        repo = tmp / "repo"
+        (repo / "scripts").mkdir(parents=True)
+        shutil.copytree(package, repo / "scripts" / "qualification")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Test User")
+        git(repo, "config", "user.email", "test@example.com")
+        git(repo, "add", "scripts/qualification")
+        git(repo, "commit", "-q", "-m", "qualification harness")
+        fx = Fixture()
+        self.addCleanup(fx.cleanup)
+        fx.write_bench(dict(fx.bench_base_cfg, prompt_sha256=sha256_file(fx.prompt)))
+        plan_path = fx.tmp / "plan.json"
+        write_json(plan_path, fx.plan([campaign_cell()]))
+        prompt_out = fx.tmp / "made.txt"
+        commands = [
+            [sys.executable, str(repo / "scripts/qualification/qualify.py"),
+             "validate-plan", "--plan", str(plan_path)],
+            [sys.executable, str(repo / "scripts/qualification/qualify.py"),
+             "plan", "--plan", str(plan_path), "--repo", str(fx.repo),
+             "--verify-files", "--chip", "Apple M5 Max"],
+            [sys.executable, str(repo / "scripts/qualification/make_prompt.py"),
+             "--words", "100", "--out", str(prompt_out)],
+        ]
+        for command in commands:
+            proc = subprocess.run(command, cwd=str(tmp), capture_output=True, text=True)
+            with self.subTest(command=command[1:]):
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        status = subprocess.run(["/usr/bin/git", "-C", str(repo), "status", "--porcelain", "-uall"],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
+        pycache = list(package.rglob("__pycache__")) + list(package.rglob("*.pyc"))
+        self.assertEqual(pycache, [])
+        self.assertTrue(prompt_out.is_file())
 
 
 if __name__ == "__main__":

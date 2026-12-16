@@ -11,3 +11,12 @@ expectations and kind-required numeric gates with an always-enforced speedup CI,
 manifest+samples with summary/identity/chip validation and registry required-gate enforcement,
 cpu-light restrictions with recorded busy-host acknowledgement, and checked-in/generated long-context
 prompts (4K plus 8K-64K generator).
+
+Follow-up hardening: qualification scope is hard-limited to exact `Apple M5 Max`/`Apple M5 Ultra`
+chips in plans and `required_chip_prefixes` in the registry (legacy broad `Apple M5` scope rejected);
+plans declare a `min_tokens`/`max_tokens` prompt bucket enforced on campaign receipts and
+throughput/parity command outputs and recorded as `prompt_tokens` in summaries/matrix, with a
+registry minimum of 4,096 prompt tokens and a 40,000-word generator cap; every sample records its
+`chip`; the `plan --chip` flag is documented as offline-preview-only; harness entry points and tests
+disable bytecode writes so a clean checkout stays clean; tests cover short-prompt rejection, full
+MTP receipts with null/absent parity (not `KeyError`), and a clean-checkout CLI run.
