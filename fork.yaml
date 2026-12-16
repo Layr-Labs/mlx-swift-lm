@@ -208,6 +208,7 @@ def:
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"
             - "changelog.d/paged-import-host-zeroed-growth.md"
+            - "changelog.d/w2-67-paged-allocator-v2.md"
             - "docs/runtime-kv-quantization.md"
         - title: "Prefix checkpoints"
           description: |

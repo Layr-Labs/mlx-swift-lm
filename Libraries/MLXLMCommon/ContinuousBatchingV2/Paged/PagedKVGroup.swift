@@ -7,6 +7,9 @@ final class PagedKVGroup {
     let pageSize: Int
     let dtype: DType
     let writeValidation: CBv2PagedKVWriteValidation
+    /// Opt-in segmented allocator overhaul; false keeps every parent allocator
+    /// path, metadata store and placement rule byte for byte.
+    let allocatorV2Enabled: Bool
     private let fixedPageCount: Int
     var pageCount: Int { segmentLayout?.pageCount ?? fixedPageCount }
     /// `[pageCount, kvHeads, pageSize, headDim]`. STABLE arrays: written
@@ -41,13 +44,17 @@ final class PagedKVGroup {
     var writeFence: MLXArray
     /// Free pages and the choice of the next one (`PagedKVFreePages`).
     private var freePages: PagedKVFreePages
-    var freeList: [Int32] { freePages.elements }
+    /// Opt-in copy-free/fragmentation-aware free-page index; nil runs parent.
+    private var freePagesV2: PagedKVFreePagesV2?
+    var freeList: [Int32] { freePagesV2?.elements ?? freePages.elements }
     /// Per-page active-owner count. A cached page may have count zero (in the
     /// free queue) or positive (shared by one or more request tables).
-    var refCounts: [Int]
+    var refCounts: PagedKVPageMetadata<Int>
     /// Incremented immediately before a zero-ref page is reused for a write.
     /// Prefix metadata carries this generation to close page-id ABA races.
-    var generations: [UInt64]
+    var generations: PagedKVPageMetadata<UInt64>
+    /// Allocator counters when the v2 path runs; nil on the parent path.
+    var allocatorV2Stats: PagedKVAllocatorV2Stats? { freePagesV2?.stats }
     /// Pages currently held by sequences (refCount > 0).
     private(set) var pagesInUse: Int = 0
     /// Pages promised to admitted sequences (lazily materialized).
@@ -94,9 +101,12 @@ final class PagedKVGroup {
     init(
         key: PagedKVGroupKey, pageCount: Int, pageSize: Int, dtype: DType,
         segmentLayout: PagedKVSegmentLayout? = nil,
-        writeValidation: CBv2PagedKVWriteValidation = CBv2PagedKVWriteValidation()
+        writeValidation: CBv2PagedKVWriteValidation = CBv2PagedKVWriteValidation(),
+        allocatorV2: Bool = false
     ) {
         self.writeValidation = writeValidation
+        let v2 = allocatorV2 && segmentLayout != nil
+        self.allocatorV2Enabled = v2
         precondition(
             segmentLayout != nil || pageCount >= 2,
             "[PagedKVPool] group \(key) needs at least one usable page beyond the poison page")
@@ -111,9 +121,15 @@ final class PagedKVGroup {
         self.fixedV = segmentLayout == nil ? MLXArray.zeros(valueShape, dtype: dtype) : nil
         self.writeFence = MLXArray.zeros([1], dtype: .int32)
         // The poison page is excluded permanently.
-        self.freePages =
-            segmentLayout.map { PagedKVFreePages(layout: $0) }
-            ?? PagedKVFreePages(fixedPageCount: pageCount)
+        if v2, let segmentLayout {
+            self.freePages = PagedKVFreePages(fixedPageCount: 2)
+            self.freePagesV2 = PagedKVFreePagesV2(layout: segmentLayout)
+        } else {
+            self.freePages =
+                segmentLayout.map { PagedKVFreePages(layout: $0) }
+                ?? PagedKVFreePages(fixedPageCount: pageCount)
+            self.freePagesV2 = nil
+        }
         // The slabs are zero-initialised and no write can ever address the
         // poison page (every slot comes from an allocated page id), so
         // pinning its refcount at 1 is the whole of "permanently zeroed":
@@ -126,8 +142,21 @@ final class PagedKVGroup {
         } else {
             counts[Int(Self.poisonPage)] = 1
         }
-        self.refCounts = counts
-        self.generations = [UInt64](repeating: 0, count: pageCount)
+        if v2 {
+            var chunkedCounts = PagedKVPageMetadata<Int>.chunkedRepeating(0, count: pageCount)
+            if let segmentLayout {
+                for index in 0 ..< segmentLayout.segmentCount {
+                    chunkedCounts[segmentLayout.range(index).lowerBound] = 1
+                }
+            } else {
+                chunkedCounts[Int(Self.poisonPage)] = 1
+            }
+            self.refCounts = chunkedCounts
+            self.generations = PagedKVPageMetadata<UInt64>.chunkedRepeating(0, count: pageCount)
+        } else {
+            self.refCounts = .flat(counts)
+            self.generations = .flat([UInt64](repeating: 0, count: pageCount))
+        }
     }
 
     deinit {
@@ -156,11 +185,50 @@ final class PagedKVGroup {
             && generations[Int(handle.page)] == handle.generation
     }
 
+    private func freeContains(_ page: Int32) -> Bool {
+        if let freePagesV2 { return freePagesV2.contains(page) }
+        return freePages.contains(page)
+    }
+
+    private func freeRemove(_ page: Int32) {
+        if freePagesV2 != nil {
+            freePagesV2!.remove(page)
+        } else {
+            freePages.remove(page)
+        }
+    }
+
+    private func freeMarkUncached(_ page: Int32) {
+        if freePagesV2 != nil {
+            freePagesV2!.markUncached(page)
+        } else {
+            freePages.markUncached(page)
+        }
+    }
+
+    private func freeAddReleased(uncached: [Int32], cached: [Int32]) {
+        if freePagesV2 != nil {
+            freePagesV2!.addReleased(uncached: uncached, cached: cached)
+        } else {
+            freePages.addReleased(uncached: uncached, cached: cached)
+        }
+    }
+
     /// `hint`: the page this row layer allocated last, if any.
     func allocatePage(after hint: Int32? = nil, willReuse: (PagedKVPageHandle) -> Void) -> Int32 {
-        guard let page = freePages.next(after: hint) else {
-            preconditionFailure(
-                "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug")
+        let page: Int32
+        if freePagesV2 != nil {
+            guard let next = freePagesV2!.next(after: hint) else {
+                preconditionFailure(
+                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug")
+            }
+            page = next
+        } else {
+            guard let next = freePages.next(after: hint) else {
+                preconditionFailure(
+                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug")
+            }
+            page = next
         }
         precondition(
             isAllocatable(page),
@@ -173,7 +241,7 @@ final class PagedKVGroup {
         // This selected page stays queued until the callback returns, then is
         // removed explicitly below, so no half-allocation can escape.
         willReuse(currentHandle(page))
-        freePages.remove(page)
+        freeRemove(page)
         let nextGeneration = generations[Int(page)] &+ 1
         precondition(nextGeneration != 0, "page generation overflow in group \(key)")
         generations[Int(page)] = nextGeneration
@@ -189,11 +257,11 @@ final class PagedKVGroup {
         precondition(isValid(handle))
         let index = Int(handle.page)
         if refCounts[index] == 0 {
-            precondition(freePages.contains(handle.page))
-            freePages.remove(handle.page)
+            precondition(freeContains(handle.page))
+            freeRemove(handle.page)
             pagesInUse += 1
         } else {
-            precondition(!freePages.contains(handle.page))
+            precondition(!freeContains(handle.page))
         }
         refCounts[index] += 1
     }
@@ -201,8 +269,8 @@ final class PagedKVGroup {
     func reclassifyAsUncached(_ handle: PagedKVPageHandle) {
         guard isValid(handle) else { return }
         let index = Int(handle.page)
-        guard refCounts[index] == 0, freePages.contains(handle.page) else { return }
-        freePages.markUncached(handle.page)
+        guard refCounts[index] == 0, freeContains(handle.page) else { return }
+        freeMarkUncached(handle.page)
     }
 
     /// Release in caller-supplied eviction order. vLLM frees a request's
@@ -223,7 +291,7 @@ final class PagedKVGroup {
             precondition(refCounts[index] > 0, "double free of page \(page) in group \(key)")
             refCounts[index] -= 1
             guard refCounts[index] == 0 else { continue }
-            precondition(!freePages.contains(page))
+            precondition(!freeContains(page))
             pagesInUse -= 1
             if isCached(currentHandle(page)) {
                 cached.append(page)
@@ -231,7 +299,7 @@ final class PagedKVGroup {
                 uncached.append(page)
             }
         }
-        freePages.addReleased(uncached: uncached, cached: cached)
+        freeAddReleased(uncached: uncached, cached: cached)
     }
 
     /// Queue `page` for release at the end of a speculative transaction.
@@ -266,9 +334,10 @@ final class PagedKVGroup {
     struct PreparedGrowth {
         let layout: PagedKVSegmentLayout
         let segments: [Int: PagedKVSegment]
-        let refCounts: [Int]
-        let generations: [UInt64]
+        let refCounts: PagedKVPageMetadata<Int>
+        let generations: PagedKVPageMetadata<UInt64>
         let freePages: PagedKVFreePages
+        let freePagesV2: PagedKVFreePagesV2?
     }
 
     /// Metadata-only plan. Callers check aggregate bytes before materializing
@@ -299,11 +368,16 @@ final class PagedKVGroup {
         var counts = refCounts
         var versions = generations
         var free = freePages
+        var free2 = freePagesV2
         let appended = plan.layout.pageCount - pageCount
         if appended > 0 {
-            counts.append(contentsOf: repeatElement(0, count: appended))
-            versions.append(contentsOf: repeatElement(0, count: appended))
-            free.extend(to: plan.layout)
+            counts.append(contentsOf: 0, count: appended)
+            versions.append(contentsOf: 0, count: appended)
+            if free2 != nil {
+                free2!.extend(to: plan.layout)
+            } else {
+                free.extend(to: plan.layout)
+            }
         }
         for index in plan.segmentIDs {
             let segment = try growthSegment(
@@ -311,11 +385,15 @@ final class PagedKVGroup {
                 admission: admission, hostZeroed: hostZeroed)
             replacement[index] = segment
             counts[segment.pages.lowerBound] = 1
-            free.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            if free2 != nil {
+                free2!.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            } else {
+                free.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            }
         }
         return PreparedGrowth(
             layout: plan.layout, segments: replacement,
-            refCounts: counts, generations: versions, freePages: free)
+            refCounts: counts, generations: versions, freePages: free, freePagesV2: free2)
     }
 
     /// Only complete ownership swaps occur here. Preparation already performed
@@ -326,6 +404,7 @@ final class PagedKVGroup {
         refCounts = prepared.refCounts
         generations = prepared.generations
         freePages = prepared.freePages
+        freePagesV2 = prepared.freePagesV2
     }
 
     struct ImportPlan {
@@ -413,11 +492,16 @@ final class PagedKVGroup {
         var counts = refCounts
         var versions = generations
         var free = freePages
+        var free2 = freePagesV2
         let appended = plan.layout.pageCount - pageCount
         if appended > 0 {
-            counts.append(contentsOf: repeatElement(0, count: appended))
-            versions.append(contentsOf: repeatElement(0, count: appended))
-            free.extend(to: plan.layout)
+            counts.append(contentsOf: 0, count: appended)
+            versions.append(contentsOf: 0, count: appended)
+            if free2 != nil {
+                free2!.extend(to: plan.layout)
+            } else {
+                free.extend(to: plan.layout)
+            }
         }
         for (old, new) in zip(plan.sourceIDs, plan.importedIDs) {
             replacement[new] = PagedKVSegment(
@@ -438,12 +522,17 @@ final class PagedKVGroup {
                 hostZeroed: hostZeroed)
             replacement[id] = segment
             counts[segment.pages.lowerBound] = 1
-            free.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            if free2 != nil {
+                free2!.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            } else {
+                free.addFresh(segment.pages.dropFirst().lazy.map { Int32($0) })
+            }
         }
         return PreparedImport(
             growth: PreparedGrowth(
                 layout: plan.layout, segments: replacement,
-                refCounts: counts, generations: versions, freePages: free),
+                refCounts: counts, generations: versions, freePages: free,
+                freePagesV2: free2),
             pagesInUse: pagesInUse + plan.pages.count,
             pagesReserved: pagesReserved + plan.additionalReservedPages)
     }
@@ -552,7 +641,7 @@ final class PagedKVGroup {
             for page in pages {
                 let id = Int32(page)
                 willRetire(currentHandle(id))
-                freePages.remove(id)
+                freeRemove(id)
                 let next = generations[page] &+ 1
                 precondition(next != 0, "page generation overflow")
                 generations[page] = next

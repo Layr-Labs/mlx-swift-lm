@@ -69,6 +69,11 @@ public struct PagedKVPoolConfig: Sendable {
     /// Explicit foundation opt-in. nil retains the fixed-slab reference.
     /// Segments grow under the same byte grant; this is not a total-pool cap.
     public var segmentSizeBytes: Int?
+    /// Opt-in segmented allocator overhaul
+    /// (`DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2`). nil resolves the switch once at
+    /// pool construction; false forces the parent allocator for exact rollback
+    /// and tests. Fixed-slab pools keep the parent allocator.
+    public var allocatorV2: Bool?
     /// Free segment backing kept evaluated across row release, in bytes. A
     /// retained buffer leaves the committed set exactly as a trim does (grant,
     /// floor and ledger coverage are released), so admission and headroom see
@@ -128,8 +133,10 @@ public struct PagedKVPoolConfig: Sendable {
         nativeLayerIndices: Set<Int> = [],
         retainedFreeSegmentBytes: Int = 0,
         retainedFreeSegmentIdleSeconds: Double = 30,
-        hostZeroedSegments: Bool = false
+        hostZeroedSegments: Bool = false,
+        allocatorV2: Bool? = nil
     ) {
+        self.allocatorV2 = allocatorV2
         self.retainedFreeSegmentBytes = retainedFreeSegmentBytes
         self.retainedFreeSegmentIdleSeconds = retainedFreeSegmentIdleSeconds
         self.hostZeroedSegments = hostZeroedSegments
@@ -154,6 +161,8 @@ public struct PagedKVPoolConfig: Sendable {
 public final class PagedKVPool {
     public let config: PagedKVPoolConfig
     let layerKinds: [CBv2LayerKind]
+    /// Resolved once at construction; false runs every parent allocator path.
+    let allocatorV2Enabled: Bool
     /// Authoritative native types and roots in dense attention-storage order.
     public let layerDTypes: [DType]
     private let layerGroupKeys: [PagedKVGroupKey]
@@ -271,6 +280,23 @@ public final class PagedKVPool {
         groups.keys.sorted { $0.sortKey < $1.sortKey }
     }
 
+    /// Summed v2 allocator counters; nil on the parent path.
+    var allocatorV2Stats: PagedKVAllocatorV2Stats? {
+        guard allocatorV2Enabled else { return nil }
+        var total = PagedKVAllocatorV2Stats()
+        for group in groups.values {
+            guard let stats = group.allocatorV2Stats else { continue }
+            total.segmentsExtended += stats.segmentsExtended
+            total.pageMapCopiedValues += stats.pageMapCopiedValues
+            total.roomiestQueries += stats.roomiestQueries
+            total.lowestQueries += stats.lowestQueries
+            total.holePlacements += stats.holePlacements
+            total.placements += stats.placements
+            total.bitmapWordsRead += stats.bitmapWordsRead
+        }
+        return total
+    }
+
     /// Build a pool sized for `layerKinds` (one entry per model layer;
     /// KV-shared layers own no storage and contribute no demand).
     ///
@@ -278,7 +304,11 @@ public final class PagedKVPool {
     /// group's worst-case per-sequence demand at
     /// `nominalMaxSequenceLength` (windowed layers capped at their ring).
     public init(layerKinds: [CBv2LayerKind], config: PagedKVPoolConfig) throws {
+        let resolvedAllocatorV2 =
+            config.segmentSizeBytes != nil
+            && (config.allocatorV2 ?? CBv2PagedAllocatorV2.enabled())
         self.layerKinds = layerKinds
+        self.allocatorV2Enabled = resolvedAllocatorV2
         guard [.float16, .bfloat16, .float32].contains(config.dtype) else {
             throw CBv2KVError.backendIneligible(
                 reason: "PagedKVPool: unsupported page dtype \(config.dtype)")
@@ -469,10 +499,12 @@ public final class PagedKVPool {
                 let layout = try PagedKVSegmentLayout(
                     pageBytes: pageBytes, targetBytes: target,
                     maximumBufferBytes: config.maxBufferLength,
-                    maximumAddressPages: Int(Int32.max) / config.pageSize)
+                    maximumAddressPages: Int(Int32.max) / config.pageSize,
+                    chunkedPageMap: resolvedAllocatorV2)
                 groups[key] = PagedKVGroup(
                     key: key, pageCount: 0, pageSize: config.pageSize,
-                    dtype: key.dtype, segmentLayout: layout, writeValidation: writeValidation)
+                    dtype: key.dtype, segmentLayout: layout, writeValidation: writeValidation,
+                    allocatorV2: resolvedAllocatorV2)
                 continue
             }
             // Keep the fixed reference's construction quota unchanged.
