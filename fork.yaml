@@ -1387,6 +1387,25 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "Metal kernel compile and warm-up cache"
+      description: |
+        `DARKBLOOM_QWEN4_METAL_KERNEL_CACHE` (default off; explicit on word,
+        `qwen4_moe`/`qwen4_moe_text`, M5-family GPUs) shares bounded compiled
+        custom Metal kernels and prepared launches across the Qwen4 pipelined
+        decode scores/values kernels, and runs the existing Qwen4 MTP load-time
+        warm-ups through an idempotent receipt registry. With the switch off
+        the parent static kernel caches, direct launches and parent warm-ups
+        run unchanged; tokens are unchanged. Pure unit tests cover switch
+        parsing, model/chip gates, source/launch identity, LRU bounds,
+        single-flight concurrency, warm-up dedup and receipts. GPU/M5
+        qualification is UNRUN in this change.
+      globs:
+        - "Libraries/MLXLMCommon/MetalKernelCache.swift"
+        - "Libraries/MLXLMCommon/MetalKernelWarmupRegistry.swift"
+        - "Libraries/MLXLMCommon/MetalKernelRuntime.swift"
+        - "Tests/MLXLMTests/Unit/Common/MetalKernelCacheTests.swift"
+        - "docs/metal-kernel-cache.md"
+        - "changelog.d/metal-kernel-compile-cache.md"
 
 # ignored globally, does not count towards line count
 ignore:
