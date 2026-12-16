@@ -121,7 +121,8 @@ enum Qwen4ExpProcessorFiles {
         } else {
             let imageURL = directory.appendingPathComponent("preprocessor_config.json")
             video =
-                fm.fileExists(atPath: imageURL.path) ? try object(weightFileContents(of: imageURL)) : nil
+                fm.fileExists(atPath: imageURL.path)
+                ? try object(weightFileContents(of: imageURL)) : nil
         }
         image["video_processor"] = video ?? NSNull()
         return try JSONSerialization.data(withJSONObject: image, options: [.sortedKeys])

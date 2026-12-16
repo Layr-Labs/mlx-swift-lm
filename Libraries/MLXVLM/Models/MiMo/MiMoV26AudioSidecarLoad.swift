@@ -201,7 +201,8 @@ public final class MiMoV26AudioSidecarLoadSession {
                 authenticated = value
                 try checkpoint(.authenticating)
             }
-            try source.requireAuthenticatedHeader(isCancelled: { isCancelled() || Task.isCancelled })
+            try source.requireAuthenticatedHeader(isCancelled: { isCancelled() || Task.isCancelled }
+            )
             try checkpoint(.authenticated)
             // Full-byte authentication is complete before constructing any
             // tensor. Decoder/vocoder/training payloads are never instantiated.

@@ -11,7 +11,9 @@ private let logger = Logger(subsystem: "mlx-swift-lm", category: "paroquant")
 /// Inspects `config.json` for `quant_method == "paroquant"` in `quantization_config`
 /// and verifies a supported architecture is declared.
 public func isParoQuantModel(directory: URL) -> Bool {
-    guard let configData = try? weightFileContents(of: directory.appendingPathComponent("config.json"))
+    guard
+        let configData = try? weightFileContents(
+            of: directory.appendingPathComponent("config.json"))
     else {
         return false
     }

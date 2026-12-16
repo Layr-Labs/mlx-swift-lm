@@ -7,9 +7,9 @@ import MLXLLM
 import MLXLMCommon
 
 #if canImport(Darwin)
-    import Darwin
+import Darwin
 #else
-    import Glibc
+import Glibc
 #endif
 
 public enum MiMoV26AudioSidecarError: Error, Equatable, Sendable {
@@ -77,11 +77,11 @@ final class MiMoV26AudioSidecarDescriptor {
             throw MiMoV26AudioSidecarError.unsafeFile
         }
         #if canImport(Darwin)
-            let modified = value.st_mtimespec
-            let changed = value.st_ctimespec
+        let modified = value.st_mtimespec
+        let changed = value.st_ctimespec
         #else
-            let modified = value.st_mtim
-            let changed = value.st_ctim
+        let modified = value.st_mtim
+        let changed = value.st_ctim
         #endif
         return .init(
             device: String(value.st_dev), inode: String(value.st_ino), bytes: bytes,

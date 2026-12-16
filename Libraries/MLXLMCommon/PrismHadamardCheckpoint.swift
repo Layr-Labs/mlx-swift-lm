@@ -7,7 +7,9 @@ import MLXNN
 public enum PrismCheckpointError: Error, LocalizedError {
     case invalid(String)
     public var errorDescription: String? {
-        if case .invalid(let detail) = self { return "Invalid Prism Hadamard checkpoint: \(detail)" }
+        if case .invalid(let detail) = self {
+            return "Invalid Prism Hadamard checkpoint: \(detail)"
+        }
         return nil
     }
 }
@@ -20,15 +22,31 @@ public struct PrismHadamardCheckpointConfiguration: Decodable, Sendable {
         public let embedding: Bool
         public let dtype: String
     }
-    private struct Components: Decodable { let text: Bool; let vision: Bool; let mtp: Bool }
-    private struct Quantization: Decodable { let bits: Int; let group_size: Int; let mode: String }
-    private struct Text: Decodable { let mtp_num_hidden_layers: Int?; let num_experts: Int? }
+    private struct Components: Decodable {
+        let text: Bool
+        let vision: Bool
+        let mtp: Bool
+    }
+    private struct Quantization: Decodable {
+        let bits: Int
+        let group_size: Int
+        let mode: String
+    }
+    private struct Text: Decodable {
+        let mtp_num_hidden_layers: Int?
+        let num_experts: Int?
+    }
     public let modules: [Record]
     public let hasVision: Bool
     enum CodingKeys: String, CodingKey {
-        case schemaVersion = "schema_version", modelType = "model_type", baseType = "base_model_type"
-        case components, modules, quantization, text = "text_config"
-        case layout = "gdn_activation_layout", namespace = "tensor_namespace", metadata = "hadamard_config"
+        case schemaVersion = "schema_version"
+        case modelType = "model_type"
+        case baseType = "base_model_type"
+        case components, modules, quantization
+        case text = "text_config"
+        case layout = "gdn_activation_layout"
+        case namespace = "tensor_namespace"
+        case metadata = "hadamard_config"
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -51,7 +69,10 @@ public struct PrismHadamardCheckpointConfiguration: Decodable, Sendable {
             Set(modules.map(\.path)).count == modules.count,
             modules.allSatisfy({ record in
                 let parts = record.path.split(separator: ".", omittingEmptySubsequences: false)
-                return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" } }
+                return !parts.isEmpty
+                    && parts.allSatisfy {
+                        !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+                    }
                     && [512, 1024, 2048, 4096].contains(record.block) && record.dtype == "float16"
                     && record.embedding == (record.path == "model.embed_tokens")
             }), modules.filter(\.embedding).count == 1
@@ -67,29 +88,43 @@ struct PrismHadamardCheckpoint {
     let configuration: PrismHadamardCheckpointConfiguration
     let transforms: PrismHadamardConfiguration
 
-    init(directory: URL, configuration: PrismHadamardCheckpointConfiguration,
-         weights: [String: MLXArray]) throws {
+    init(
+        directory: URL, configuration: PrismHadamardCheckpointConfiguration,
+        weights: [String: MLXArray]
+    ) throws {
         self.configuration = configuration
-        // Hugging Face snapshots normally symlink immutable blobs. Resolve the
-        // fixed metadata filename before the bounded regular-file check.
-        let file = directory.appendingPathComponent("hadamard.json").resolvingSymlinksInPath()
-        let values = try file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        // Hugging Face snapshots normally symlink immutable blobs. Check the
+        // link target, but read by the snapshot name its weight source knows.
+        let file = directory.appendingPathComponent("hadamard.json")
+        let values = try file.resolvingSymlinksInPath().resourceValues(
+            forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true,
             let size = values.fileSize, size > 0, size <= 8 * 1024 * 1024
         else { throw PrismCheckpointError.invalid("unsafe transform metadata") }
-        transforms = try JSONDecoder().decode(PrismHadamardConfiguration.self, from: weightFileContents(of: file))
+        let data = try weightFileContents(of: file)
+        guard data.count == size else {
+            throw PrismCheckpointError.invalid("unsafe transform metadata")
+        }
+        transforms = try JSONDecoder().decode(PrismHadamardConfiguration.self, from: data)
         let normalizers = weights.filter {
             $0.key.hasPrefix("language_model.model.layers.")
-                && ($0.key.hasSuffix(".input_layernorm.weight") || $0.key.hasSuffix(".post_attention_layernorm.weight"))
+                && ($0.key.hasSuffix(".input_layernorm.weight")
+                    || $0.key.hasSuffix(".post_attention_layernorm.weight"))
         }
         guard !normalizers.isEmpty, normalizers.values.allSatisfy({ $0.dtype == .float32 }) else {
-            throw PrismCheckpointError.invalid("schema-2 native state requires the published FP32 normalizers")
+            throw PrismCheckpointError.invalid(
+                "schema-2 native state requires the published FP32 normalizers")
         }
-        let forward = Set(configuration.modules.filter { !$0.embedding }.map { "language_model.\($0.path).weight" })
-        let inverse = Set(configuration.modules.filter(\.embedding).map { "language_model.\($0.path).weight" })
+        let forward = Set(
+            configuration.modules.filter { !$0.embedding }.map {
+                "language_model.\($0.path).weight"
+            })
+        let inverse = Set(
+            configuration.modules.filter(\.embedding).map { "language_model.\($0.path).weight" })
         guard transforms.gdnVGrouped, Set(transforms.weightNames) == forward,
             Set(transforms.inverseWeightNames) == inverse,
-            Set(weights.keys.filter { $0.hasSuffix(".signs") }) == Set(configuration.modules.map { "language_model.\($0.path).signs" }),
+            Set(weights.keys.filter { $0.hasSuffix(".signs") })
+                == Set(configuration.modules.map { "language_model.\($0.path).signs" }),
             !weights.keys.contains(where: { $0.contains(".mtp.") || $0.hasPrefix("mtp.") })
         else { throw PrismCheckpointError.invalid("transform manifest disagrees with tensors") }
         for record in configuration.modules {
@@ -123,14 +158,18 @@ struct PrismHadamardCheckpoint {
             if record.embedding {
                 guard let embedding = module as? Embedding,
                     embedding.shape.0 == weight.dim(0), embedding.shape.1 == transform.width
-                else { throw PrismCheckpointError.invalid("embedding dimensions differ from model") }
-                replacement = try HadamardQuantizedEmbedding(weight: weight, scales: scales,
+                else {
+                    throw PrismCheckpointError.invalid("embedding dimensions differ from model")
+                }
+                replacement = try HadamardQuantizedEmbedding(
+                    weight: weight, scales: scales,
                     biases: biases, groupSize: 128, bits: 2, transform: transform)
             } else {
                 guard let linear = module as? Linear,
                     linear.shape.0 == weight.dim(0), linear.shape.1 == transform.width
                 else { throw PrismCheckpointError.invalid("linear dimensions differ from model") }
-                replacement = try HadamardQuantizedLinear(weight: weight, scales: scales,
+                replacement = try HadamardQuantizedLinear(
+                    weight: weight, scales: scales,
                     biases: biases, groupSize: 128, bits: 2, transform: transform)
             }
             replacements.append((name, replacement))

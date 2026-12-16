@@ -605,7 +605,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         let index: WeightIndex
         do {
-            index = try JSONDecoder().decode(WeightIndex.self, from: weightFileContents(of: indexURL))
+            index = try JSONDecoder().decode(
+                WeightIndex.self, from: weightFileContents(of: indexURL))
         } catch {
             throw Qwen4ExpInlineMTPError.invalidWeightIndex(String(describing: error))
         }

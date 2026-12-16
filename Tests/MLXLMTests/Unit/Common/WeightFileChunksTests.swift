@@ -266,5 +266,51 @@ extension UnitTests {
                 try weightFileContents(of: file.url)
             }
         }
+
+        @Test func tokenizerAndTemplateFilesAreReadThroughAnInstalledSource() throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("metadata-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let served = [
+                "tokenizer_config.json": Data(
+                    #"{"processor_class":"DiffusionGemma4Processor","tokenizer_class":"GemmaTokenizer"}"#
+                        .utf8),
+                "chat_template.jinja": Data("{{ served }}".utf8),
+                "tokenizer.json": Data(#"{"served":true}"#.utf8),
+            ]
+            for name in served.keys {
+                try Data("on disk".utf8).write(to: directory.appendingPathComponent(name))
+            }
+            let root = directory.path
+            WeightFileSources.setOpener { url in
+                guard url.deletingLastPathComponent().path == root else { return nil }
+                return served[url.lastPathComponent].map(BytesSource.init)
+            }
+            defer { WeightFileSources.setOpener(nil) }
+
+            let inputs = try #require(
+                try DiffusionGemmaTokenizerConfiguration.load(from: directory))
+            #expect(
+                try inputs.configurationDictionary()["chat_template"] as? String == "{{ served }}")
+            #expect(try inputs.dataDictionary()["served"] as? Bool == true)
+            #expect(
+                TokenizerToolCallConfiguration(directory: directory).chatTemplate == "{{ served }}")
+        }
+
+        /// Fixed bytes, as a verified snapshot serves what it verified.
+        private final class BytesSource: WeightFileSource {
+            let bytes: Data
+            init(_ bytes: Data) { self.bytes = bytes }
+            var byteCount: Int { bytes.count }
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {
+                bytes.withUnsafeBytes {
+                    buffer.copyMemory(
+                        from: UnsafeRawBufferPointer(rebasing: $0[offset ..< offset + buffer.count])
+                    )
+                }
+            }
+        }
     }
 }
