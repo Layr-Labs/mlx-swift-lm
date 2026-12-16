@@ -7,6 +7,9 @@ import MLX
 
 /// One reserved cell. Only the final slice advances the prompt frontier.
 package final class CBv2PrefillLayerSlice {
+    // Count all target layers, not just the attention layers with KV caches.
+    package static let a3bLayerCount = 40
+
     // On both A3B grids 320 stayed under 60 ms; 352 crossed it on the 2K grid.
     // Suffixes may also gather restored history.
     static func exceedsBudget(start: Int, width: Int) -> Bool {

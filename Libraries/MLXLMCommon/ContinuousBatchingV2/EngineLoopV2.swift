@@ -2757,9 +2757,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                             // verdict. Queue wait and projection CPU time have
                             // consumed the original absolute budget.
                             let now = config.clock.now()
-                            reachable =
-                                now < admission.deadline
-                                && serviceDuration <= admission.deadline - now
+                            reachable = admission.canFinish(serviceDuration, at: now)
                         case .unbounded:
                             reachable = false
                         case .unmeasuredNativeMedia:

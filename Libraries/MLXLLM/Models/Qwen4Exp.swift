@@ -319,7 +319,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
 
     var isQwen4A3B: Bool {
         (modelType == "qwen4_moe_text" || modelType == "qwen4_moe")
-            && hiddenSize == 2048 && hiddenLayers == 40 && numExperts == 256
+            && hiddenSize == 2048 && hiddenLayers == CBv2PrefillLayerSlice.a3bLayerCount
+            && numExperts == 256
             && numExpertsPerTok == 8
     }
 

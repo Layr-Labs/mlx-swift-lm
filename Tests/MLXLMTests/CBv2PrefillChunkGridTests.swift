@@ -100,7 +100,31 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
-    func testProjectionRefusesUnpricedLayerTurnsOnBothGrids() throws {
+    // Simulate a full verify cohort on every layer turn, including a cohort
+    // arriving after the forecast. The fixtures have six admission slots.
+    private func assertCoversSlice(
+        _ forecast: CBv2FirstTokenWorkProjection, prefill: Int, width: Int,
+        precedingDecode: Int = 0, file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        guard case .bounded(let work, _) = forecast else {
+            return XCTFail("expected finite work: \(forecast)", file: file, line: line)
+        }
+        let shape = CBv2DecodeRateShape(batchRows: 5, tokensPerStep: 1, stepWidth: Double(width))
+        var decode = precedingDecode
+        var batches = precedingDecode > 0 ? 1 : 0
+        for _ in stride(from: 0, to: 40, by: 2) {
+            decode += 5 * width
+            batches += 1
+        }
+        XCTAssertEqual(work.prefillTokens, prefill, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(work.decodeTokens, decode, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(
+            try XCTUnwrap(work.batchDecodeTokens(rate: shape)),
+            Double(batches), file: file, line: line)
+        XCTAssertGreaterThanOrEqual(work.scheduledSteps, batches, file: file, line: line)
+    }
+
+    func testProjectionPricesLayerTurnsOnBothGrids() throws {
         for grid in [2_048, 4_096] {
             for authenticated in [false, true] {
                 for width in [320, 321] {
@@ -111,7 +135,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                     s.disarmsSoloStripe = true
                     s.projectsCheckpointGrid = authenticated
                     s.mixedPrefillLayers = 2
-                    _ = try decodingRow(s)
+                    let decoder = try decodingRow(s)
                     let prompt = try enqueue(s, length: width)
                     let forecast = s.firstTokenWorkProjection(for: prompt.id)
                     XCTAssertEqual(tokens(s.plan(), prompt.id), width)
@@ -121,13 +145,20 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                         }
                         XCTAssertEqual(work.scheduledSteps, 1)
                     } else {
-                        XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                        try assertCoversSlice(forecast, prefill: width, width: 1)
                         let row = try XCTUnwrap(s.record(for: prompt.id))
                         row.numComputedTokens = 0
                         row.prefillSlice = CBv2PrefillLayerSlice(width: width)
-                        XCTAssertEqual(
-                            s.firstTokenWorkProjection(for: row.id),
-                            .unbounded(reason: .unsupportedScheduler))
+                        let retry = s.firstTokenWorkProjection(
+                            for: row.id, inFlightAssignments: [(decoder.id, 1)])
+                        try assertCoversSlice(retry, prefill: width, width: 1)
+                        if case .bounded(_, let operations) = retry {
+                            XCTAssertFalse(
+                                operations.contains {
+                                    if case .reserve(let r) = $0 { return r.id == row.id }
+                                    return false
+                                })
+                        }
                     }
                 }
             }
@@ -179,7 +210,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1 + depth, 64, width])
         if layers > 0 && !short {
             XCTAssertTrue(s.canSlicePrefill(row, start: start, width: width, sharing: true))
-            XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+            try assertCoversSlice(forecast, prefill: width + 64, width: 3)
         } else if case .unbounded = forecast {
             XCTFail("the second waiter cannot suspend")
         }
@@ -214,7 +245,9 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                             s.plan().assignments.map(\.numTokens),
                             middleLimit == 1 ? [width] : [1 + depth, width])
                         if width == 321 {
-                            XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                            try assertCoversSlice(
+                                forecast, prefill: 705, width: 4,
+                                precedingDecode: 1 + depth)
                         } else if case .unbounded = forecast {
                             XCTFail("all three prompts fit the unsliced budget")
                         }
@@ -236,10 +269,71 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                     let target = try enqueue(s, length: width)
                     let forecast = s.firstTokenWorkProjection(for: target.id)
                     if layers > 0 && width > 320 {
-                        XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
-                    } else if case .unbounded = forecast {
+                        try assertCoversSlice(forecast, prefill: width, width: 1)
+                    } else if case .bounded(let work, _) = forecast {
+                        XCTAssertEqual(work.decodeTokens, 0)
+                    } else {
                         XCTFail("unsliced work should remain priceable")
                     }
+                }
+            }
+        }
+    }
+
+    func testLongPromptFitsAmpleDeadlineWithOrWithoutDecoders() throws {
+        for grid in [2_048, 4_096] {
+            for company in [0, 3] {
+                for layers in [2, 3] {
+                    var config = CBv2SchedulerConfig(
+                        maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
+                        prefillChunkSize: grid, maxConcurrentPartialPrefills: 1)
+                    config.decodeStepsBetweenPrefillChunks = 1
+                    let s = SchedulerV2(config: config)
+                    s.fixedPrefillChunkGrid = grid
+                    s.disarmsSoloStripe = true
+                    s.mixedPrefillLayers = layers
+                    for _ in 0 ..< company { try enqueue(s, length: 1, maxTokens: 1_000) }
+                    if company > 0 { CBv2SchedSim.confirm(s, plan: s.plan()) }
+                    s.speculationPlanner = { _ in 0 }
+                    s.speculationDraftTokenUpperBound = 7
+                    let target = try enqueue(s, length: 32_768)
+                    let forecast = s.firstTokenWorkProjection(for: target.id)
+                    guard case .bounded(let work, _) = forecast else {
+                        return XCTFail("long prompt must have a finite projection: \(forecast)")
+                    }
+                    let turns = (layers == 2 ? 20 : 14) * (32_768 / grid)
+                    let steps = turns + (turns - 1)
+                    XCTAssertEqual(work.prefillTokens, 32_768)
+                    XCTAssertEqual(work.mixedSteps, turns)
+                    XCTAssertEqual(work.scheduledSteps, steps)
+                    XCTAssertEqual(work.decodeSteps, [.init(rows: 3, width: 8): steps])
+                    XCTAssertEqual(work.decodeTokens, steps * 3 * 8)
+
+                    let now = ContinuousClock.now
+                    func policy(_ rate: Double?) -> CBv2FirstTokenDeadlineAdmission {
+                        .init(
+                            deadline: now.advanced(by: .seconds(60)),
+                            conservativePrefillTokensPerSecond: 8_192,
+                            conservativeDecodeTokensPerSecond: rate,
+                            decodeRateShape: .init(batchRows: 3, tokensPerStep: 2, stepWidth: 4))
+                    }
+                    func price(_ admission: CBv2FirstTokenDeadlineAdmission)
+                        -> CBv2FirstTokenProjectedWork
+                    {
+                        EngineLoopV2.priceFirstTokenWork(
+                            work, request: target, reusedPrefix: false,
+                            targetComputedTokens: 0, admission: admission, calibratedSeconds: nil,
+                            idle: company == 0, clock: .continuous)
+                    }
+                    XCTAssertEqual(price(policy(nil)), .unbounded(reason: .decodeRateUnavailable))
+                    let admission = policy(100)
+                    guard case .bounded(_, let duration) = price(admission) else {
+                        return XCTFail("measured step rate should price the full cohort")
+                    }
+                    XCTAssertEqual(duration, .seconds(4.0 + Double(steps * 4) / 100))
+                    XCTAssertTrue(admission.canFinish(duration, at: now))
+                    XCTAssertFalse(
+                        admission.canFinish(duration, at: admission.deadline - .seconds(1)))
                 }
             }
         }
@@ -252,16 +346,14 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         s.mixedPrefillLayers = 2
         let peer = try enqueue(s, length: 321)
         let target = try enqueue(s, length: 64)
-        XCTAssertEqual(
-            s.firstTokenWorkProjection(for: target.id),
-            .unbounded(reason: .unsupportedScheduler))
+        try assertCoversSlice(s.firstTokenWorkProjection(for: target.id), prefill: 385, width: 1)
         s.finish(id: peer.id, reason: .length)
         guard case .bounded = s.firstTokenWorkProjection(for: target.id) else {
             return XCTFail("retired work must no longer block the short request")
         }
     }
 
-    func testWarmPreviewChargesOnlyTheSuffixAndRejectsOnlyPossibleSlices() throws {
+    func testWarmPreviewPricesOnlyTheSuffixAndItsPossibleSlices() throws {
         for grid in [2_048, 4_096] {
             for authenticated in [false, true] {
                 for backend: CBv2PrefixReuseBackend in [.contiguousUnquantized, .pagedFP16] {
@@ -307,19 +399,20 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         func forecast() -> CBv2FirstTokenWorkProjection {
             s.firstTokenWorkProjection(for: request.id, unmaterializedPrefixAdoption: true)
         }
-        if layers > 0, width == 128 {
-            XCTAssertEqual(forecast(), .unbounded(reason: .unsupportedScheduler))
-            if let decoder {
-                s.finish(id: decoder.id, reason: .length)
-                XCTAssertEqual(forecast(), .unbounded(reason: .unsupportedScheduler))
-            }
-            return
-        }
         guard case .bounded(let work, let operations) = forecast() else {
-            return XCTFail("unsliced warm cells must remain admissible")
+            return XCTFail("warm cells must remain priceable")
         }
         XCTAssertEqual(work.prefillTokens, width)
-        XCTAssertEqual(work.scheduledSteps, 1)
+        if layers > 0, width == 128 {
+            try assertCoversSlice(forecast(), prefill: width, width: 3)
+            if let decoder {
+                s.finish(id: decoder.id, reason: .length)
+                try assertCoversSlice(forecast(), prefill: width, width: 3)
+            }
+        } else {
+            XCTAssertEqual(work.scheduledSteps, 1)
+            XCTAssertEqual(work.decodeTokens, company ? (layers > 0 ? 3 : 1) : 0)
+        }
         XCTAssertEqual(
             operations.first,
             .reserve(

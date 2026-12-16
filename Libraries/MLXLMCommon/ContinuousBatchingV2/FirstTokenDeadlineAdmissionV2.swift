@@ -66,6 +66,10 @@ public struct CBv2FirstTokenDeadlineAdmission: Sendable, Equatable {
     var mirrorsSpeculationDepth: Bool {
         chargesDecodePerBatch && calibration == nil
     }
+
+    func canFinish(_ duration: Duration, at now: ContinuousClock.Instant) -> Bool {
+        now < deadline && duration <= deadline - now
+    }
 }
 
 /// The decode steps behind a per-request decode rate, averaged over the
@@ -327,7 +331,8 @@ extension SchedulerV2 {
     /// The decode-only interleave (`decodeStepsBetweenPrefillChunks`) is
     /// replayed from the live owed count: every held step is charged as a
     /// decode-only step of the rows decoding then, so prompt work behind the
-    /// held steps is priced at their measured decode-step cost.
+    /// held steps is priced at their measured decode-step cost. Sliceable
+    /// cells instead use the full cohort and configured width for every turn.
     func firstTokenWorkProjection(
         for id: CBv2RequestID,
         inFlightAssignments: [(id: CBv2RequestID, numTokens: Int)] = [],
@@ -347,11 +352,6 @@ extension SchedulerV2 {
         }
         guard record(for: id) != nil else {
             return .unbounded(reason: .targetMissing)
-        }
-        // A suspended row already owns its reservation, but its unfinished
-        // layers are absent from the in-flight completed assignments.
-        if running.contains(where: { $0.prefillSlice != nil }) {
-            return .unbounded(reason: .unsupportedScheduler)
         }
         // A grid cell that did not fit holds a first claim on the next step
         // (`prefillChunkAlignment`); the projection does not model the claim.
@@ -403,11 +403,16 @@ extension SchedulerV2 {
             return true
         }
 
-        func chargeStep(_ assignments: [CBv2ProjectionAssignment]) -> Bool {
+        // A sliced step prepays its decode-only spacing. Still simulate those
+        // steps for cursor and capacity changes, but charge their time once.
+        var prepaidSpacing = 0
+        func chargeStep(_ assignments: [CBv2ProjectionAssignment], future: Bool = false) -> Bool {
             var prefillTokens = 0
             var decodeTokens = 0
             var decodeRows = 0
             var widestDecode = 0
+            var sliceTurns = 0
+            var samplesTarget = false
             for assignment in assignments {
                 guard assignment.count > 0,
                     assignment.prefillCount >= 0,
@@ -421,29 +426,74 @@ extension SchedulerV2 {
                 }
                 prefillTokens = nextPrefill
                 decodeTokens = nextDecode
+                if assignment.id == id {
+                    samplesTarget =
+                        assignment.count >= assignment.knownTokensBeforeStep
+                        - assignment.startComputedTokens
+                }
+                if future, mixedPrefillLayers > 0, config.maxConcurrentRequests > 1,
+                    assignment.prefillCount > 1,
+                    let rec = record(for: assignment.id),
+                    canSlicePrefill(
+                        rec, start: assignment.startComputedTokens,
+                        width: assignment.prefillCount, sharing: true)
+                {
+                    let turns = 1 + (CBv2PrefillLayerSlice.a3bLayerCount - 1) / mixedPrefillLayers
+                    guard let total = Self.projectionAdd(sliceTurns, turns) else { return false }
+                    sliceTurns = total
+                }
                 if assignment.decodeCount > 0 {
                     decodeRows += 1
                     widestDecode = max(widestDecode, assignment.decodeCount)
                 }
+            }
+            var steps = 1
+            if sliceTurns > 0 {
+                // Any turn may share with a full verify cohort, even on an idle
+                // slot. Replace this step's predicted decode, don't add it twice.
+                decodeRows = config.maxConcurrentRequests - 1
+                let drafts =
+                    speculationDraftTokenUpperBound
+                    ?? (speculationPlanner == nil ? 0 : CBv2MTPConfig.testedMaxDraftTokens)
+                guard let width = Self.projectionAdd(1, max(0, drafts)),
+                    let holds = Self.projectionMultiply(
+                        sliceTurns - (samplesTarget ? 1 : 0), decodeStepsBetweenChunks),
+                    let total = Self.projectionAdd(sliceTurns, holds),
+                    let perStep = Self.projectionMultiply(decodeRows, width),
+                    let tokens = Self.projectionMultiply(perStep, total)
+                else { return false }
+                widestDecode = width
+                steps = total
+                decodeTokens = tokens
+                prepaidSpacing = samplesTarget ? 0 : decodeStepsBetweenChunks
+            } else if future, prepaidSpacing > 0 {
+                if projectedDecodeOnlyStepsOwed > 0, prefillTokens == 0,
+                    decodeRows < config.maxConcurrentRequests
+                {
+                    prepaidSpacing -= 1
+                    return true
+                }
+                prepaidSpacing = 0
             }
             guard !assignments.isEmpty,
                 let nextPrefill = Self.projectionAdd(
                     projectedPrefillTokens, prefillTokens),
                 let nextDecode = Self.projectionAdd(
                     projectedDecodeTokens, decodeTokens),
-                let nextSteps = Self.projectionAdd(projectedSteps, 1)
+                let nextSteps = Self.projectionAdd(projectedSteps, steps)
             else {
                 return false
             }
             if decodeRows > 0 {
-                guard chargeDecodeSteps(rows: decodeRows, width: widestDecode, steps: 1)
+                guard chargeDecodeSteps(rows: decodeRows, width: widestDecode, steps: steps)
                 else { return false }
             }
             projectedPrefillTokens = nextPrefill
             projectedDecodeTokens = nextDecode
             projectedSteps = nextSteps
             if prefillTokens > 0, decodeTokens > 0 {
-                guard let nextMixed = Self.projectionAdd(projectedMixedSteps, 1) else {
+                guard let nextMixed = Self.projectionAdd(projectedMixedSteps, max(1, sliceTurns))
+                else {
                     return false
                 }
                 projectedMixedSteps = nextMixed
@@ -880,18 +930,6 @@ extension SchedulerV2 {
             removeTerminatedRows()
         }
 
-        // A decoder can appear at any turn boundary. Check all runnable tails
-        // before simulating queue order; the token forecast cannot price layer turns.
-        if mixedPrefillLayers > 0, let grid = claimGrid {
-            for row in rows.values where !row.isPaused && row.computedTokens < row.promptTokens {
-                guard let rec = record(for: row.id),
-                    !canSlicePrefill(
-                        rec, start: row.computedTokens,
-                        width: min(grid, row.promptTokens - row.computedTokens), sharing: true)
-                else { return .unbounded(reason: .unsupportedScheduler) }
-            }
-        }
-
         // A request can carry very large output budgets. Decode-only full-slot
         // stretches are jumped exactly below; this guard bounds adversarial
         // prompt/chunk shapes so projection itself cannot monopolize the
@@ -1179,6 +1217,11 @@ extension SchedulerV2 {
                     let proposed = min(
                         remaining, chunkCap(for: runningID), budget, prefillHeadroom())
                     count = gridCount(row, proposed: proposed, grid: grid)
+                    if count > 0, let rec = record(for: runningID),
+                        rec.numComputedTokens == row.computedTokens, let slice = rec.prefillSlice
+                    {
+                        count = slice.width
+                    }
                 } else if isPrefill {
                     count = min(remaining, chunkCap(for: runningID), budget)
                     if prefillCap != nil {
@@ -1359,6 +1402,12 @@ extension SchedulerV2 {
                 }
             }
             for assignment in assignments {
+                // A suspended cell owns its full width until it completes.
+                if let rec = record(for: assignment.id), rec.prefillSlice != nil,
+                    rec.numComputedTokens == assignment.startComputedTokens
+                {
+                    continue
+                }
                 guard
                     appendCapacityReservation(
                         id: assignment.id,
@@ -1368,7 +1417,7 @@ extension SchedulerV2 {
                     return .unbounded(reason: .invalidPrefixReservation)
                 }
             }
-            guard chargeStep(assignments) else {
+            guard chargeStep(assignments, future: true) else {
                 return .unbounded(reason: .projectionArithmetic)
             }
             settleInterleave(hasDecodeRows: hasDecodeWork, promptRows: promptRowsAssigned)
