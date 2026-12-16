@@ -35,6 +35,104 @@ public final class Inkling2FullSequenceState: Inkling2StepState {
 /// under the key `visitCount`.
 public typealias Inkling2CapturedHidden = [Int: MLXArray]
 
+/// RAM gate and opt-in switch policy for Layer-0 vocabulary precompute tables:
+/// - `Inkling2TextModel.prepareFirstVisit()`: `[V, H]` normed embeddings + `[V, N]` Layer-0
+///   attention projections (`4,383,931,392 B` / `4.083 GiB` at `V = 201,024, H = 2,304, N = 8,600`).
+/// - `Inkling2DSparkModel.prepareSeedTable(_:)`: `[V + 1, QKV]` Layer-0 DSpark seed+mask QKV
+///   (`2,058,496,000 B` / `1.917 GiB` at `V = 201,024, QKV = 5,120`).
+///
+/// Default OFF (`0 B` allocated) until `d-inference` budgets the 6.000 GiB residency in
+/// `SlotSizingSnapshot`. Opt-in via `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1`, still gated to hosts
+/// with `physicalMemory >= 96 GiB` (`96 * 1024^3 B`).
+public enum Inkling2Layer0Precompute {
+    public static let minimumPhysicalMemoryBytes: UInt64 = 96 * 1024 * 1024 * 1024
+    static let masterSwitchKey = "DARKBLOOM_INKLING2_L0_PRECOMPUTE"
+    static let firstVisitSwitchKey = "DARKBLOOM_INKLING2_FIRST_VISIT_TABLE"
+    static let seedTableSwitchKey = "DARKBLOOM_INKLING2_DSPARK_SEED_TABLE"
+
+    @TaskLocal static var enabledOverride: Bool? = nil
+    @TaskLocal static var firstVisitOverride: Bool? = nil
+    @TaskLocal static var seedTableOverride: Bool? = nil
+    @TaskLocal static var physicalMemoryOverride: UInt64? = nil
+    @TaskLocal static var headroomReserveBytesOverride: Int? = nil
+
+    enum Table {
+        case firstVisit
+        case seedTable
+
+        var switchKey: String {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitSwitchKey
+            case .seedTable: Inkling2Layer0Precompute.seedTableSwitchKey
+            }
+        }
+
+        var enabledFromEnvironment: Bool {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitEnabledFromEnvironment
+            case .seedTable: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment
+            }
+        }
+
+        var override: Bool? {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitOverride
+            case .seedTable: Inkling2Layer0Precompute.seedTableOverride
+            }
+        }
+    }
+
+    static let enabledFromEnvironment: Bool = Inkling2Env.bool(
+        masterSwitchKey, default: false)
+    static let firstVisitEnabledFromEnvironment: Bool = Inkling2Env.bool(
+        firstVisitSwitchKey, default: true)
+    static let seedTableEnabledFromEnvironment: Bool = Inkling2Env.bool(
+        seedTableSwitchKey, default: true)
+
+    /// Single gate evaluated by both production (`prepareFirstVisit`, `firstVisit`,
+    /// `prepareSeedTable`, `seedQKV`) and unit tests.
+    static func isActive(
+        table: Table? = nil,
+        physicalMemory: UInt64? = nil,
+        environment: [String: String]? = nil
+    ) -> Bool {
+        let mem =
+            physicalMemory ?? physicalMemoryOverride ?? ProcessInfo.processInfo.physicalMemory
+        guard mem >= minimumPhysicalMemoryBytes else { return false }
+        let master: Bool
+        if let environment {
+            master = Inkling2Env.bool(masterSwitchKey, default: false, environment: environment)
+        } else {
+            master = enabledOverride ?? enabledFromEnvironment
+        }
+        guard master else { return false }
+        guard let table else { return true }
+        if let environment {
+            return Inkling2Env.bool(table.switchKey, default: true, environment: environment)
+        }
+        return table.override ?? table.enabledFromEnvironment
+    }
+
+    /// Checks device working-set and max-buffer headroom before materializing a table of `bytes`
+    /// retained bytes and `peakBytes` transient build peak (defaults to `bytes`).
+    static func hasDeviceHeadroom(
+        bytes: Int, peakBytes: Int? = nil, largestBuffer: Int
+    ) -> Bool {
+        let requiredPeak = max(bytes, peakBytes ?? bytes)
+        guard bytes > 0, largestBuffer > 0, Device.defaultDevice().deviceType == .gpu else {
+            return false
+        }
+        let gpu = GPU.deviceInfo()
+        let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
+        let afterPeak = Memory.activeMemory + requiredPeak
+        let wireCap = min(64 << 30, Int(Double(recommended) * 0.80))
+        let reserve = headroomReserveBytesOverride ?? (16 << 30)
+        return gpu.maxBufferSize >= largestBuffer
+            && afterPeak <= wireCap
+            && afterPeak + reserve <= min(recommended, Memory.memoryLimit)
+    }
+}
+
 private final class Inkling2PreparedModelCell: @unchecked Sendable {
     final class Snapshot: @unchecked Sendable {
         let dtype: DType
@@ -55,11 +153,18 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
 
     private let lock = NSLock()
     private var current: Snapshot?
+    private var first: Inkling2TextModel.FirstVisit?
+
+    var firstVisit: Inkling2TextModel.FirstVisit? {
+        get { lock.withLock { first } }
+        set { lock.withLock { first = newValue } }
+    }
 
     func invalidate() {
         let dropped: Snapshot? = lock.withLock {
             let prev = current
             current = nil
+            first = nil
             return prev
         }
         for layer in dropped?.layers ?? [] { layer?.clearExpertIds() }
@@ -173,6 +278,166 @@ public final class Inkling2TextModel: Module {
         invalidateDecodeProjections()
         return try super.update(
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    private static let firstVisitKernel = MLXFast.metalKernel(
+        name: "inkling2_first_visit_gather",
+        inputNames: ["ids", "embedRows", "projRows", "liveRows"],
+        outputNames: ["hidden", "products"],
+        source: """
+            const uint i = thread_position_in_grid.x;
+            const uint r = thread_position_in_grid.y;
+            const int id = ids[r];
+            const uint row = uint(id < 0 ? id + int(V) : id);
+            if (i >= uint(H_V4 + N_V4) || row >= uint(V)) return;
+            if (i < uint(H_V4)) {
+                reinterpret_cast<device uint4*>(hidden)[r * uint(H_V4) + i] =
+                    reinterpret_cast<const device uint4*>(embedRows)[row * uint(H_V4) + i];
+            } else if (int(r) < max(1, liveRows[0])) {
+                const uint j = i - uint(H_V4);
+                reinterpret_cast<device uint4*>(products)[r * uint(N_V4) + j] =
+                    reinterpret_cast<const device uint4*>(projRows)[row * uint(N_V4) + j];
+            }
+            """)
+
+    fileprivate struct FirstVisit {
+        let key: Inkling2BytesProjection.ActivationKey
+        let embeddings, projected: MLXArray
+        let gathers: [Int: MLXFast.MLXFastKernel.Launch]
+        let residentBytes: Int
+
+        func gather(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+            guard let launch = gathers[ids.dim(1)] else { return nil }
+            let out = launch([ids, embeddings, projected, Inkling2Kernels.liveRowsScalar()])
+            return (out[0], out[1])
+        }
+    }
+
+    var isFirstVisitTablePopulated: Bool { _prepared.firstVisit != nil }
+    var firstVisitResidentBytes: Int { _prepared.firstVisit?.residentBytes ?? 0 }
+
+    /// Persistent / load-time prerequisites for materializing the Layer-0 first-visit table.
+    /// (`Inkling2RowExact.active` is a per-step `@TaskLocal` bound to `true` by `Inkling2CBv2`
+    /// during decode/verify steps and `false` at model-load time, so load-time preparation checks
+    /// persistent switches while per-step lookup checks `canUseFirstVisit`.)
+    private var canPrepareFirstVisit: Bool {
+        Inkling2Layer0Precompute.isActive(table: .firstVisit)
+            && Inkling2Kernels.fusedLayerActive && Inkling2Kernels.narrowOperands
+            && Inkling2BytesProjection.projectionPairsEnabled
+            && Inkling2StageFusion.active && Inkling2StageFusion.rmsNormCastFuseEnabled
+            && [3, 4].contains { Inkling2BytesProjection.pairedRows($0) }
+    }
+
+    private var canUseFirstVisit: Bool {
+        canPrepareFirstVisit
+            && Inkling2RowExact.active
+            && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
+    }
+
+    private func firstVisitSources(_ layer: Inkling2DecoderLayer) -> [MLXArray] {
+        let a = layer.attention
+        return [
+            embedding.weight, embeddingNorm.weight, layer.inputNorm!.weight,
+            a.queryProjection.weight, a.relativeLinear.weight, a.sinkProjection.weight,
+            a.outputGate.weight, a.keyProjection.weight, a.valueProjection.weight,
+        ]
+    }
+
+    /// Precomputes Layer-0 normed embeddings `[V, H]` and attention projections `[V, N]`
+    /// (bf16; `4,383,931,392 B` / `4.083 GiB` at `V = 201,024, H = 2,304, N = 8,600`).
+    /// Opt-in via `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1` (default OFF) on hosts with
+    /// `physicalMemory >= 96 GiB`, verified bit-exact (`0-ULP`) on GPU before installation,
+    /// and evicted on `invalidateDecodeProjections()` and `deinit`.
+    func prepareFirstVisit() {
+        let v = embedding.weight.dim(0)
+        let h = configuration.hiddenSize
+        guard canPrepareFirstVisit, !Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+            v > 0, h > 0, h % 32 == 0,
+            configuration.loop.coreStart > 0,
+            embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,
+            embeddingNorm.weight.shape == [h], embeddingNorm.weight.strides[0] == 1,
+            embeddingNorm.weight.dtype == .bfloat16 || embeddingNorm.weight.dtype == .float32,
+            let layer = layers.first, !layer.isFull, layer.index == 0,
+            layer.attentionInput == nil, layer.inputNorm != nil,
+            _prepared.firstVisit == nil,
+            let prep = _prepared.snapshot(for: self, dtype: .bfloat16, hidden: h).layers[0],
+            prep.matches(layer, dtype: .bfloat16, hidden: h), let plan = prep.pairedShared,
+            let spec = prep.projShared, spec.weightType == .bfloat16,
+            spec.sk == Inkling2Kernels.segmentedSplitK(h, outputs: spec.total)
+        else { return }
+        let n = spec.sizes.reduce(0, +)
+        guard n > 0, n % 8 == 0 else { return }
+        let totalBytes = v * (n + h) * 2
+        let largestBuffer = v * n * 2
+        // Transient build peak holds `embeddings` [V, H], `rowMix` output `x` [V, H], and
+        // `projected` [V, N] simultaneously after `eval(embeddings)` releases the raw lookup.
+        let peakBytes = totalBytes + v * h * 2
+        guard
+            Inkling2Layer0Precompute.hasDeviceHeadroom(
+                bytes: totalBytes, peakBytes: peakBytes, largestBuffer: largestBuffer),
+            let key = Inkling2BytesProjection.ActivationKey(
+                firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
+        else { return }
+
+        // Use the row-exact decode MMA with the same split-K as live decode, even at
+        // vocabulary size. A prefill GEMM would change the reduction order.
+        let embeddings = embed(MLXArray(0 ..< v).asType(.int32).reshaped(1, v))
+        eval(embeddings)
+        let x = Inkling2Kernels.rowMix(
+            partial: embeddings.reshaped(v, h), convolved: nil, blocks: [], queries: nil,
+            norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+            eps: layer.attention.eps, dtype: .bfloat16, rows: v, hidden: h,
+            epsParams: prep.epsParams)[0].reshaped(v, h)
+        let projected = Inkling2Kernels.segmentedProduct(
+            [x], prepared: spec, dtype: .bfloat16, rows: v, outType: .bfloat16, tryCoded: false)
+        eval(projected)
+
+        let hV4 = h / 8
+        let nV4 = n / 8
+        let gridX = ((hV4 + nV4 + 127) / 128) * 128
+        var gathers = [Int: MLXFast.MLXFastKernel.Launch]()
+        for rows in [3, 4] where Inkling2BytesProjection.pairedRows(rows) {
+            gathers[rows] = Self.firstVisitKernel.prepare(
+                template: [("V", v), ("H_V4", hV4), ("N_V4", nV4)],
+                grid: (gridX, rows, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, rows, h], [rows, n]], outputDTypes: [.bfloat16, .bfloat16])
+        }
+        guard !gathers.isEmpty else { return }
+        let table = FirstVisit(
+            key: key, embeddings: embeddings, projected: projected, gathers: gathers,
+            residentBytes: totalBytes)
+        // Exercise both packed live layouts, including the last 16-byte vector.
+        // Never install on a mismatch or a missing coded binding.
+        let probeIds: [Int32] = [0, Int32(v - 1), Int32(min(63, v - 1)), Int32(min(64, v - 1))]
+        for rows in gathers.keys {
+            let ids = MLXArray(Array(probeIds.prefix(rows))).reshaped(1, rows)
+            let ref = embed(ids)
+            var pairs: MLXArray?
+            _ = Inkling2Kernels.rowMix(
+                partial: ref.reshaped(rows, h), convolved: nil, blocks: [], queries: nil,
+                norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
+                eps: layer.attention.eps, dtype: .bfloat16, rows: rows, hidden: h,
+                epsParams: prep.epsParams, onProjectionPairs: { pairs = $0 }, pairsOnly: true)
+            guard let pairs, let y = plan.product(pairs, rows: rows, touch: nil),
+                let sample = table.gather(ids),
+                (ref.view(dtype: .uint16) .== sample.hidden.view(dtype: .uint16)).all().item(
+                    Bool.self),
+                (y.view(dtype: .uint16) .== sample.products.view(dtype: .uint16)).all().item(
+                    Bool.self)
+            else { return }
+        }
+        _prepared.firstVisit = table
+    }
+
+    func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
+        guard canUseFirstVisit, ids.dtype == .int32,
+            ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
+            let table = _prepared.firstVisit, let layer = layers.first,
+            layer.attentionInput == nil, layer.inputNorm != nil,
+            table.key.matches(
+                firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
+        else { return nil }
+        return table.gather(ids)
     }
 
     /// Normed token embeddings in the model dtype.
@@ -517,12 +782,14 @@ public final class Inkling2Model: Module, LLMModel {
     public func newCache(parameters: GenerateParameters?) -> [KVCache] { [] }
 
     deinit {
+        certifiedHead.invalidate()
         Inkling2BytesProjection.invalidate(weights: [lmHead.weight])
     }
 
-    /// Evicts all prepared layer snapshots, fused decode projections, and lossless codec caches
-    /// for this model (including `lmHead` coded banks and expert scale/tile/plane caches).
+    /// Evicts all prepared layer snapshots, Layer-0 precompute tables, certified head sidecars,
+    /// fused decode projections, and lossless codec caches for this model.
     public func invalidateDecodeProjections() {
+        certifiedHead.invalidate()
         model.invalidateDecodeProjections(lmHead: lmHead.weight)
     }
 

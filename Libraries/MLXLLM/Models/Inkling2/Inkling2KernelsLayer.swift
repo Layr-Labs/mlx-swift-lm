@@ -5383,10 +5383,18 @@ extension Inkling2Kernels {
         let eps = attention.eps
         let flat = hidden.reshaped(rows, h)
         let convSlot = step.engine?.packedConvStates(slot: slot)
-        guard
-            let products = attentionProducts(
-                prep, flat: flat, blocks: blocks, msg: msg, eps: eps, step: step)
-        else { return nil }
+        let products: MLXArray
+        if layer.index == 0, blocks.isEmpty, msg == nil,
+            let cached = step.engine?.firstVisitProducts
+        {
+            products = cached
+        } else {
+            guard
+                let p = attentionProducts(
+                    prep, flat: flat, blocks: blocks, msg: msg, eps: eps, step: step)
+            else { return nil }
+            products = p
+        }
         let ntot = prep.ntot
         let engine = step.engine
         let capture = step.capture

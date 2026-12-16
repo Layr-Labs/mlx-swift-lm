@@ -419,7 +419,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             let anchors = target.dsparkNormedEmbedding(tokens).reshaped(1, c.hiddenSize)
             let block = model.blockHidden(
                 anchors: anchors, positions: [position],
-                contexts: contexts.map { (keys: $0.keys, values: $0.values, mask: nil) })
+                contexts: contexts.map { (keys: $0.keys, values: $0.values, mask: nil) },
+                seedTokens: tokens.reshaped(1).asType(.int32),
+                embedParameters: target.dsparkEmbeddingParameters)
             s.blockHidden = block
             s.plan = model.markovPlan(
                 rows: block[0..., 1..., 0...],
@@ -499,6 +501,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         }
         let seeds = concatenated(tokens, axis: 0).asType(.int32)
         let anchors = target.dsparkNormedEmbedding(seeds).reshaped(batch, c.hiddenSize)
+        let flatSeeds = seeds.reshaped(batch)
+        let embedParams = target.dsparkEmbeddingParameters
         let block: MLXArray
         if batch > 1, Self.rowBlocksEnabled {
             block = concatenated(
@@ -507,13 +511,17 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         anchors: anchors[row ..< (row + 1)], positions: [positions[row]],
                         contexts: rowContexts[row].map {
                             (keys: $0.keys, values: $0.values, mask: nil)
-                        })
+                        },
+                        seedTokens: flatSeeds[row ..< (row + 1)],
+                        embedParameters: embedParams)
                 }, axis: 0)
         } else {
             let contexts = (0 ..< c.numHiddenLayers).map { layer in
                 Self.padded(rowContexts.map { $0[layer] }, block: c.blockSize)
             }
-            block = model.blockHidden(anchors: anchors, positions: positions, contexts: contexts)
+            block = model.blockHidden(
+                anchors: anchors, positions: positions, contexts: contexts,
+                seedTokens: flatSeeds, embedParameters: embedParams)
         }
         let plan = model.markovPlan(
             rows: block[0..., 1 ... depth, 0...],
