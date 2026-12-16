@@ -107,6 +107,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
     }
 
     let positions: MLXArray
+    /// True when the caller supplied explicit 2D `positionIds` (which may differ from
+    /// `rowOffsets + t`, e.g. shifted or non-monotonic speculative verification positions).
+    let hasExplicitPositions: Bool
     let caches: [any CBv2AttendingLayerCache]
     let recurrentState: [CBv2RecurrentStateEvaluation]
     let rowOffsets: [Int]
@@ -162,7 +165,9 @@ final class Inkling2EngineStepState: Inkling2StepState {
             "Inkling2 CBv2 recurrent rows \(recurrentState.count) != batch \(rowOffsets.count)")
         if let positionIds, positionIds.ndim == 2 {
             positions = positionIds.dtype == .int32 ? positionIds : positionIds.asType(.int32)
+            hasExplicitPositions = true
         } else if rowOffsets.count == 1 {
+            hasExplicitPositions = false
             let b0 = Int32(rowOffsets[0])
             switch length {
             case 1: positions = MLXArray([b0], [1, 1])
@@ -173,6 +178,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
             default: positions = MLXArray((0 ..< length).map { b0 + Int32($0) }, [1, length])
             }
         } else {
+            hasExplicitPositions = false
             let rows = rowOffsets.map { offset in
                 (0 ..< length).map { Int32(offset + $0) }
             }
@@ -384,6 +390,32 @@ final class Inkling2EngineStepState: Inkling2StepState {
     func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
         pendingFlushSlots.append(slot)
         return core.attend(slot: slot, cache: caches[slot], rowOffsets: rowOffsets, inputs)
+    }
+
+    func attendFusedPrep(
+        slot: Int, batch: Int, queries: Int, queryHeads: Int, kvHeads: Int, headDim: Int,
+        window: Int?, scale: Float, relativeProjection: MLXArray,
+        prep: Inkling2PagedAttention.FusedPrepInputs,
+        fallback: () -> (inputs: Inkling2AttentionInputs, convState: MLXArray)
+    ) -> (output: MLXArray, convState: MLXArray, gated: Bool, prepacked: Bool)? {
+        // `fused8PrepBody` derives full-attention log scaling from `qstart + t` (the KV-cache
+        // offset). Decline fusion on full-attention layers whenever explicit `positionIds` were
+        // supplied or slot offsets diverge so `attentionPrepKernel` applies `step.positionsInt32`.
+        if prep.isFull {
+            let slotOffsetsMatch =
+                caches[slot].rows.count == rowOffsets.count
+                && zip(caches[slot].rows, rowOffsets).allSatisfy { $0.absoluteOffset == $1 }
+            guard !hasExplicitPositions, slotOffsetsMatch else { return nil }
+        }
+        guard let pagedCore = core as? Inkling2KernelAttentionCore,
+            caches[slot] is PagedLayerCache
+        else { return nil }
+        pendingFlushSlots.append(slot)
+        return pagedCore.attendFusedPrep(
+            slot: slot, cache: caches[slot], batch: batch, queries: queries,
+            queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim, dtype: dtype,
+            window: window, scale: scale, relativeProjection: relativeProjection,
+            prep: prep, fallback: fallback)
     }
 
     private func hasPendingWriteFault() -> Bool {
@@ -673,6 +705,20 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
+        if let caches = cache {
+            var seen = Set<ObjectIdentifier>()
+            var prefillSequences: [any CBv2SequenceKV] = []
+            for item in caches {
+                if let attending = item as? any CBv2AttendingLayerCache {
+                    for seq in attending.rows where seen.insert(ObjectIdentifier(seq)).inserted {
+                        prefillSequences.append(seq)
+                    }
+                }
+            }
+            if !prefillSequences.isEmpty {
+                model.clearLayerRoutingHints(for: prefillSequences)
+            }
+        }
         let length = inputEmbedding?.dim(1) ?? inputs.dim(1)
         let finalLayer: Int? =
             invariantPrefillBlockRows == nil && length > Self.promptHeadRows

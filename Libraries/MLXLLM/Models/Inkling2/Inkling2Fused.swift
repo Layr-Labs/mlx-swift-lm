@@ -27,11 +27,21 @@ enum Inkling2Fused {
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { override ?? enabled }
 
+    /// Opt-in switch (`DARKBLOOM_INKLING2_LUT_SWIGLU=1`) enabling the 65,536-entry
+    /// BF16 SwiGLU LUT kernel (`512 KiB` per `(gateCap, upCap)` pair).
+    /// Default OFF so unbudgeted resident GPU buffers stay at `0 B` unless opted in.
+    static let lutSwiGLUKey = "DARKBLOOM_INKLING2_LUT_SWIGLU"
+    static let lutSwiGLUEnabled: Bool = Inkling2Env.bool(lutSwiGLUKey, default: false)
+    @TaskLocal static var lutSwiGLUOverride: Bool? = nil
+    static var lutSwiGLUActive: Bool { lutSwiGLUOverride ?? lutSwiGLUEnabled }
+
     typealias Function = @Sendable ([MLXArray]) -> [MLXArray]
 
     private final class Cache: @unchecked Sendable {
         let lock = NSLock()
         var functions: [String: Function] = [:]
+        var actLUTs: [UInt64: (MLXArray, MLXArray)] = [:]
+        var actLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
         func function(_ key: String, _ make: () -> Function) -> Function {
             lock.withLock {
                 if let f = functions[key] { return f }
@@ -40,8 +50,75 @@ enum Inkling2Fused {
                 return f
             }
         }
+        func actLUT(gateCap: Float, upCap: Float) -> (MLXArray, MLXArray) {
+            let key = (UInt64(gateCap.bitPattern) << 32) | UInt64(upCap.bitPattern)
+            if let hit = lock.withLock({ actLUTs[key] }) { return hit }
+            let all = MLXArray(Array(UInt16(0) ... UInt16.max), [65536]).view(dtype: .bfloat16)
+                .asType(.float32)
+            let gLut = Inkling2Math.softcap(all, gateCap) * sigmoid(all)
+            let uLut = Inkling2Math.softcap(all, upCap)
+            eval(gLut, uLut)
+            return lock.withLock {
+                if let hit = actLUTs[key] { return hit }
+                actLUTs[key] = (gLut, uLut)
+                return (gLut, uLut)
+            }
+        }
+        func actLaunch(total: Int) -> MLXFast.MLXFastKernel.Launch {
+            lock.withLock {
+                if let l = actLaunches[total] { return l }
+                if actLaunches.count >= 512 { actLaunches.removeAll() }
+                let threads = (total + 3) / 4
+                let l = Inkling2Fused.expertActLUTKernel.prepare(
+                    grid: (((threads + 255) / 256) * 256, 1, 1),
+                    threadGroup: (256, 1, 1),
+                    outputShapes: [[total]], outputDTypes: [.bfloat16])
+                actLaunches[total] = l
+                return l
+            }
+        }
+        func invalidateLUTs() {
+            lock.withLock {
+                actLUTs.removeAll()
+                actLaunches.removeAll()
+            }
+        }
+        var cachedLUTCount: Int {
+            lock.withLock { actLUTs.count }
+        }
     }
     private static let cache = Cache()
+
+    /// Evicts cached BF16 SwiGLU LUT arrays and launches (called on model teardown
+    /// and `invalidateDecodeProjections()`).
+    static func invalidateLUTs() {
+        cache.invalidateLUTs()
+    }
+
+    static var cachedLUTCount: Int {
+        cache.cachedLUTCount
+    }
+
+    /// 0-ULP BF16 interleaved softcapped SwiGLU via cached exact GPU-built 65536-entry LUTs
+    /// (12 GPR, 0 B spill on `g17s`/`g15d`, eliminates BF16->FP32 copy + strided SFU graph).
+    private static let expertActLUTKernel = MLXFast.metalKernel(
+        name: "inkling2_fused_expert_act_lut",
+        inputNames: ["x", "gLut", "uLut"], outputNames: ["y"],
+        source: #"""
+            #pragma clang fp contract(off)
+            const size_t total=size_t(x_shape[0])>>1, o=size_t(thread_position_in_grid.x)*4;
+            if (o>=total) return;
+            if (o+4<=total&&((reinterpret_cast<ulong>(x)&15ul)==0ul)&&((reinterpret_cast<ulong>(y)&7ul)==0ul)) {
+            const uint4 xv=*(const device uint4*)(x+o*2);
+            *(device bfloat4*)(y+o)=bfloat4(
+            bfloat(gLut[xv.x&0xFFFFu]*uLut[xv.x>>16]), bfloat(gLut[xv.y&0xFFFFu]*uLut[xv.y>>16]),
+            bfloat(gLut[xv.z&0xFFFFu]*uLut[xv.z>>16]), bfloat(gLut[xv.w&0xFFFFu]*uLut[xv.w>>16]));
+            } else {
+            const size_t end=min(o+4,total);
+            for (size_t i=o; i<end; ++i) y[i]=bfloat(gLut[as_type<ushort>(x[i*2])]*uLut[as_type<ushort>(x[i*2+1])]);
+            }
+            """#,
+        ensureRowContiguous: true)
 
     static func call(
         _ key: String, shapeless: Bool, _ inputs: [MLXArray], _ body: @escaping Function
@@ -145,7 +222,17 @@ enum Inkling2Fused {
     static func expertActivation(
         _ gateUp: MLXArray, gateCap: Float, upCap: Float, dtype: DType
     ) -> MLXArray {
-        call("act:\(gateCap):\(upCap):\(dtype)", shapeless: false, [gateUp]) { a in
+        if lutSwiGLUActive, gateUp.dtype == .bfloat16, dtype == .bfloat16, gateUp.ndim >= 2,
+            gateUp.dim(-1) % 2 == 0, gateUp.size > 0
+        {
+            var outShape = gateUp.shape
+            outShape[outShape.count - 1] /= 2
+            let total = gateUp.size / 2
+            let (gLut, uLut) = cache.actLUT(gateCap: gateCap, upCap: upCap)
+            return cache.actLaunch(total: total)([gateUp.reshaped(gateUp.size), gLut, uLut])[0]
+                .reshaped(outShape)
+        }
+        return call("act:\(gateCap):\(upCap):\(dtype)", shapeless: false, [gateUp]) { a in
             let x = a[0].asType(.float32)
             let gate = x[.ellipsis, .stride(from: 0, by: 2)]
             let up = x[.ellipsis, .stride(from: 1, by: 2)]
