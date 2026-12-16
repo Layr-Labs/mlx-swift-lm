@@ -17,12 +17,15 @@
 - `Gemma4FusedNorms` also declines custom GPU streams for the attention
   prologue rotation cache and fused routing, and `Gemma4TextModel.prepare()`
   warms the norm-chain readiness check at load when the gate is on (the
-  `Gemma4Model` and `MLXVLM.Gemma4` wrappers forward `prepare()`).
-- `Gemma4Model` and `MLXVLM.Gemma4` now forward the inner text model's
-  `CBv2DecodeCommandBufferLimitsProviding` limits for `LLM`/`VLM` direct callers.
+  `Gemma4Model` and `MLXVLM.Gemma4` wrappers forward `prepare()`). Decode
+  command-buffer limits remain on `Gemma4TextModel` only; wrapper conformance is
+  left to the gated integration work.
 - Added `scripts/benchmark-gemma4-kernel-tuning.sh` and
   `docs/benchmarks/gemma4-kernel-tuning-2026-12-16/README.md` for M5 Ultra
   ABBA measurement of the `CB_OPS` sweep, MTP command-buffer toggle,
-  FusedNorms/CompiledFF A/B and group-32 parity/rollback legs (same hook
-  contract as `benchmark-gemma4-row-mapped-nax-group32.sh`). No M5
+  FusedNorms/CompiledFF A/B and group-32 parity/rollback legs (same JSON output
+  schema and workload keys as `benchmark-gemma4-row-mapped-nax-group32.sh`; env
+  adds `BENCH_KERNEL_TUNING`/`BENCH_GROUP`/`BENCH_MTP_ENABLED`/
+  `BENCH_EVIDENCE_CLASS`, sets `BENCH_HARNESS=gemma4-kernel-tuning-abba`, and
+  names the candidate arm `candidate` rather than `rowmap`). No M5
   measurements have been taken yet; `--dry-run` and `--self-test` only.

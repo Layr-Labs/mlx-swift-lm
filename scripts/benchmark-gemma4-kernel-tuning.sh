@@ -11,9 +11,11 @@
 #   4. compiled-ff: DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD 0 vs 1 A/B (default on).
 #   5. group32:   DARKBLOOM_GEMMA4_NAX_GROUP32 0 vs 1 parity legs with
 #                 GEMMA4_ROW_MAP_GROUP32_PRODUCTION_TEST=1, plus rollback leg
-#                 (ROW_MAP=1, GROUP32=0). Uses the same external eval-hook
-#                 contract and workload keys as
-#                 scripts/benchmark-gemma4-row-mapped-nax-group32.sh.
+#                 (ROW_MAP=1, GROUP32=0). Uses the same JSON output schema and
+#                 workload keys as scripts/benchmark-gemma4-row-mapped-nax-group32.sh
+#                 (env adds BENCH_KERNEL_TUNING/BENCH_GROUP/BENCH_MTP_ENABLED/
+#                 BENCH_EVIDENCE_CLASS, BENCH_HARNESS=gemma4-kernel-tuning-abba,
+#                 and names the candidate arm `candidate` rather than `rowmap`).
 #
 # The driver never loads, downloads or uploads weights, never stops services,
 # and never invents measurements: missing hook output or a failed hook aborts
@@ -259,6 +261,9 @@ run_leg() {
         -u DARKBLOOM_GEMMA4_FUSED_ROUTING
         -u GEMMA4_ROW_MAP_GROUP32_PRODUCTION_TEST
         -u MLX_GEMMA4_NAX_GATHER_STAGED -u MLX_GEMMA4_NAX_GATHER_EXPERIMENT
+        -u MLX_COMPILED_DECODE -u MLX_GEMMA4_FUSED_WEIGHTED_UNSORT
+        -u DARKBLOOM_GEMMA4_PREFILL_CHUNK_EVAL -u DARKBLOOM_GEMMA4_PREFILL_TAIL_ROWS
+        -u DARKBLOOM_GEMMA4_PREFILL_TAIL_MIN_CHUNK -u DARKBLOOM_GEMMA4_PREFILL_LAST_QUERY
         "MLX_ENABLE_TF32=0"
         "DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1"
         "BENCH_HARNESS=gemma4-kernel-tuning-abba"
@@ -284,13 +289,14 @@ run_leg() {
 
     echo "  leg $family/${group:+$group/}$leg/$arm"
     local status=0
-    if [[ "$SELF_TEST_MODE" -eq 1 || "$USE_TASKPOLICY" -eq 0 ]]; then
+    if [[ "$SELF_TEST_MODE" -eq 1 ]]; then
         "${env_cmd[@]}" bash -c "$EVAL_CMD" >"$log" 2>&1 || status=$?
+    elif [[ "$USE_TASKPOLICY" -ne 1 ]]; then
+        die "--no-taskpolicy is valid only with --self-test; real M5 runs require taskpolicy -b nice -n 19"
     elif command -v taskpolicy >/dev/null 2>&1; then
         taskpolicy -b nice -n 19 "${env_cmd[@]}" bash -c "$EVAL_CMD" >"$log" 2>&1 || status=$?
     else
-        echo "warning: taskpolicy not found; running leg without it (not suitable for M5 qualification)" >&2
-        "${env_cmd[@]}" bash -c "$EVAL_CMD" >"$log" 2>&1 || status=$?
+        die "taskpolicy not found; required for M5 qualification (use --self-test for synthetic validation)"
     fi
     if [[ "$status" -ne 0 ]]; then
         echo "error: eval hook failed for $family/$slug (exit $status)" >&2
@@ -303,17 +309,6 @@ run_leg() {
         return 1
     fi
     return 0
-}
-
-pinned_env() {
-    # Prints the six pinned gate assignments, then the caller appends overrides.
-    printf '%s\n' \
-        "DARKBLOOM_GEMMA4_NAX_ROW_MAP=1" \
-        "DARKBLOOM_GEMMA4_NAX_GROUP32=0" \
-        "DARKBLOOM_GEMMA4_CB_OPS=$CB_OPS_BASELINE" \
-        "DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS=1" \
-        "DARKBLOOM_GEMMA4_FUSED_NORMS=0" \
-        "DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD=1"
 }
 
 run_ab_leg() {

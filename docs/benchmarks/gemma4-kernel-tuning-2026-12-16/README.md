@@ -54,10 +54,13 @@ All line numbers were checked in the O1-KER worktree on 2026-12-16; Wave-1
 - MTP command-buffer limits are on by default
   (`DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS` unset or `1/true/yes/on`); any other
   value disables the limits for MTP rounds (`:58-67`).
-- `Gemma4TextModel` conforms for `gemma4_text`; this branch adds pure
-  forwarding through `Gemma4Model` and `MLXVLM.Gemma4` in their
-  `Gemma4DecodeCommandBufferForwarding.swift` files for direct LLM/VLM callers.
-  Limits affect commit partitioning only, not results (`:15-17`).
+- `Gemma4TextModel` conforms for `gemma4_text`; wrapper conformance for
+  `Gemma4Model`/`MLXVLM.Gemma4` is intentionally not added here (it would turn
+  on 100-op limits by default for wrapper callers without M5 evidence). This
+  branch adds only `prepare()` forwarding in the new
+  `Gemma4PrepareForwarding.swift` files, which is inert unless
+  `DARKBLOOM_GEMMA4_FUSED_NORMS=1`. Limits affect commit partitioning only,
+  not results (`:15-17`).
 
 ### Fused norms
 
@@ -216,8 +219,9 @@ Families and schedules (fresh process per leg, static gates re-read):
    family is the parity/rollback check and shares its hook contract.
 
 All pins are set explicitly every leg: `MLX_ENABLE_TF32=0`,
-`DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, `NAX_ROW_MAP=1` (unless group32
-stock/rollback), `NAX_GROUP32=0` (unless relevant candidate),
+`DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, `NAX_ROW_MAP=1` (set to `0` on group32
+stock legs A1/A4; rollback R1 keeps `ROW_MAP=1`), `NAX_GROUP32=0` (unless
+relevant candidate),
 `CB_OPS=100` (unless cb-ops arm), `MTP_COMMAND_BUFFERS=1` (unless mtp-cb arm),
 `FUSED_NORMS=0` (unless fused-norms arm), `COMPILED_FEEDFORWARD=1` (unless
 compiled-ff arm); diagnostic sub-switches and NAX gather experiment variables
