@@ -22,10 +22,10 @@ public enum Qwen4ExpMetalHeaders {
         return firstKernel.map { String(quantized[..<$0.lowerBound]) } ?? quantized
     }()
 
-    public enum ResourceError: Error, CustomStringConvertible {
+    enum ResourceError: Error, CustomStringConvertible {
         case missing(String)
 
-        public var description: String {
+        var description: String {
             switch self {
             case .missing(let name): "Required Qwen4 Metal source is missing or empty: \(name)"
             }
