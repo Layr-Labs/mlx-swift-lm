@@ -1,0 +1,582 @@
+{
+  "template": true,
+  "schema_version": 1,
+  "unit": "W2-08",
+  "kind": "paged-kv-ssd-checkpoint-qualification-receipt",
+  "status": "UNRUN",
+  "evidence_class": "none",
+  "generated_at": "<YYYY-MM-DDTHH:MM:SSZ>",
+  "provenance": {
+    "repo": "Layr-Labs/mlx-swift-lm",
+    "base_branch": "feat/qwen4-ms-cache-hits",
+    "base_sha": "<40-hex base commit>",
+    "head_sha": "<40-hex head commit>",
+    "head_branch": "<branch or (detached)>",
+    "git_tree": "<40-hex tree object>",
+    "commits_ahead": "<integer>",
+    "base_is_ancestor": true,
+    "changed_files": [
+      "<repo-relative path>"
+    ],
+    "diff_sha256": "<64-hex diff sha256>",
+    "worktree_clean": true,
+    "dirty_paths": []
+  },
+  "pins": {
+    "head_sha": "<40-hex head commit>",
+    "test_bundle_sha256": "<64-hex or null when no lane suite ran>",
+    "mlx_metallib_sha256": "<64-hex or null when no lane suite ran>",
+    "weights_sha256": "<64-hex or null when no model weights ran>",
+    "model_revision": "<model revision or null when no model weights ran>"
+  },
+  "environment": {
+    "captured_at": "<YYYY-MM-DDTHH:MM:SSZ>",
+    "chip": "<Apple chip>",
+    "cpu_cores": "<integer>",
+    "memory_bytes": "<integer>",
+    "os": "<os>",
+    "system": "<Darwin>",
+    "machine": "<arm64>",
+    "python": "<version>",
+    "load_1": "<float>",
+    "load_5": "<float>",
+    "load_15": "<float>",
+    "load_per_core": "<float>",
+    "provider_services": [
+      "<service record or empty>"
+    ]
+  },
+  "lane": {
+    "assigned": false,
+    "lane_id": null,
+    "authorization": null,
+    "doctor": {
+      "ok": false,
+      "failures": [
+        "<lane not assigned>"
+      ]
+    }
+  },
+  "rollback": {
+    "runtime_code_changed": false,
+    "default_off": true,
+    "summary": "Offline qualification harness, tests, receipt template and docs only. No Swift runtime path, engine dispatch, cache identity, manifest byte, default or provider switch changes; parent behavior is byte-for-byte untouched when the commit is absent or reverted.",
+    "rollback": "Revert the harness commit (or delete scripts/paged-checkpoint-qualification, docs/paged-kv-ssd-checkpoint-qualification.md, changelog.d/paged-kv-ssd-checkpoint-qualification.md and the fork.yaml globs). No runtime switch exists to roll back.",
+    "switches": [
+      {
+        "key": "DARKBLOOM_CBV2_CHECKPOINT_QUANTIZATION",
+        "purpose": "Checkpoint storage precision selection for paged/contiguous complete checkpoints.",
+        "default": "checkpoint purpose defaults to balanced (k4v4); nativeCheckpointModelTypes (nemotron_h) default to native unless explicitly overridden; explicit native/off/0 selects native",
+        "parent_rollback": "DARKBLOOM_CBV2_CHECKPOINT_QUANTIZATION=native (or off/0; or unset for nativeCheckpointModelTypes) restores native checkpoint rows. The selection changes the manifest layout and checkpointQuantization identity, so state written under another selection is refused.",
+        "identity_impact": true
+      },
+      {
+        "key": "DARKBLOOM_CBV2_KV_QUANTIZATION",
+        "purpose": "Live KV execution precision selection; separate from checkpoint storage selection.",
+        "default": "live purpose defaults to native",
+        "parent_rollback": "DARKBLOOM_CBV2_KV_QUANTIZATION=native (or off/0/unset) restores native live KV; invalid selections throw instead of silently falling back",
+        "identity_impact": true
+      },
+      {
+        "key": "DARKBLOOM_PREFIX_CHECKPOINT_STRIDE",
+        "purpose": "Which prompt-chunk boundaries of a prefill capture complete prefix checkpoints.",
+        "default": "all (unset, empty or unrecognized values -> all; 1 = all)",
+        "parent_rollback": "DARKBLOOM_PREFIX_CHECKPOINT_STRIDE=all (or unset/empty/1) restores a checkpoint at every chunk boundary; last/every(n) are opt-in capture reductions",
+        "identity_impact": false
+      },
+      {
+        "key": "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE",
+        "purpose": "Parallel row decoding during native checkpoint staging.",
+        "default": "enabled (unset or any value except 0/false/no/off uses parallel staging when more than three active cores exist)",
+        "parent_rollback": "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE=0 (or false/no/off) restores single-worker sequential staging; both paths must produce identical bytes and refusals",
+        "identity_impact": false
+      }
+    ]
+  },
+  "cells": [
+    {
+      "id": "offline.registry_consistency",
+      "kind": "offline",
+      "requirement": "offline",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "offline.switch_surface_audit",
+      "kind": "offline",
+      "requirement": "offline",
+      "scenarios": [
+        "harness_self_check",
+        "rollback_default_off"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "offline.fork_yaml_coverage",
+      "kind": "offline",
+      "requirement": "offline",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "offline.receipt_contract_self_test",
+      "kind": "offline",
+      "requirement": "offline",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "offline.scenario_coverage",
+      "kind": "offline",
+      "requirement": "offline",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.unit_policy",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "checkpoint_policy_defaults",
+        "rollback_default_off",
+        "model_family_scope"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.unit_batch_coding",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "ssd_stream_boundaries",
+        "rollback_default_off"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.rollback_policy_explicit_off",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "rollback_default_off",
+        "checkpoint_policy_defaults",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.paged_storage",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "native_quantized_dtypes",
+        "page_map_import_adoption",
+        "partial_corrupt_refusal",
+        "storage_retention_lifetime",
+        "ssd_stream_boundaries"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.paged_codec",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "manifest_identity",
+        "byte_exact_roundtrip",
+        "native_quantized_dtypes",
+        "page_map_import_adoption",
+        "partial_corrupt_refusal"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.paged_adoption",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "page_map_import_adoption",
+        "storage_retention_lifetime",
+        "partial_corrupt_refusal"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.paged_direct_export",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "storage_retention_lifetime",
+        "ssd_stream_boundaries"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.native_quantized_paged",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.native_quantized_contiguous",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "manifest_identity",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.mimo_paged_io",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "ssd_stream_boundaries",
+        "page_map_import_adoption",
+        "native_quantized_dtypes",
+        "storage_retention_lifetime",
+        "historical_window_ring",
+        "model_family_scope"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.mimo_mtp_prefix",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "mtp_restore_parity",
+        "manifest_identity",
+        "model_family_scope"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.quantized_complete",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "native_quantized_dtypes",
+        "byte_exact_roundtrip",
+        "storage_retention_lifetime"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.quantized_historical_boundary",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "partial_corrupt_refusal"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.complete_transfer",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "storage_retention_lifetime"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.retention",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "storage_retention_lifetime"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.historical_retention",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "storage_retention_lifetime",
+        "historical_window_ring"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.complete_codec",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "historical_window_ring",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.qwen4_codec",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "model_family_scope",
+        "manifest_identity",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.qwen4_native_engine",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "engine_restore_token_parity",
+        "model_family_scope",
+        "rollback_default_off"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.qwen4_mtp_prefix",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "mtp_restore_parity",
+        "model_family_scope",
+        "manifest_identity"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.complete_engine",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "engine_restore_token_parity",
+        "storage_retention_lifetime",
+        "manifest_identity"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "lane.qwen35_quantized",
+      "kind": "suite",
+      "requirement": "lane",
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "model_family_scope",
+        "byte_exact_roundtrip"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "driver.engine_token_parity_long_context",
+      "kind": "driver",
+      "requirement": "lane",
+      "scenarios": [
+        "engine_restore_token_parity",
+        "mtp_restore_parity",
+        "rollback_default_off"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "driver.restore_abba_speed",
+      "kind": "driver",
+      "requirement": "lane",
+      "scenarios": [
+        "restore_speed_abba"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "driver.peak_memory_coresidency",
+      "kind": "driver",
+      "requirement": "lane",
+      "scenarios": [
+        "peak_memory_coresidency"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    },
+    {
+      "id": "driver.provider_ssd_durability",
+      "kind": "driver",
+      "requirement": "lane",
+      "scenarios": [
+        "provider_ssd_durability"
+      ],
+      "status": "UNRUN",
+      "reason": "<fill with executed check result or exact unrun/blocker reason>"
+    }
+  ],
+  "measurements": {
+    "restore_token_parity": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "lane.complete_engine",
+        "lane.qwen4_native_engine",
+        "driver.engine_token_parity_long_context"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    },
+    "mtp_restore_parity": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "lane.mimo_mtp_prefix",
+        "lane.qwen4_mtp_prefix",
+        "driver.engine_token_parity_long_context"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    },
+    "ssd_roundtrip_byte_exact": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "lane.paged_storage",
+        "lane.paged_codec",
+        "lane.paged_direct_export",
+        "lane.mimo_paged_io",
+        "lane.unit_batch_coding"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    },
+    "restore_ttft_ms": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "driver.restore_abba_speed"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>",
+      "unit": "ms"
+    },
+    "restore_save_restore_ms": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "driver.restore_abba_speed"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>",
+      "unit": "ms"
+    },
+    "peak_memory_bytes": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "driver.peak_memory_coresidency"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>",
+      "unit": "bytes"
+    },
+    "provider_ssd_durability": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "driver.provider_ssd_durability"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    },
+    "scenario_coverage": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "offline.scenario_coverage"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    },
+    "switch_surface": {
+      "status": "UNRUN",
+      "evidence_class": "none",
+      "source_cells": [
+        "offline.switch_surface_audit"
+      ],
+      "value": null,
+      "reason": "<derived from source cells>"
+    }
+  },
+  "coverage": {
+    "cells_total": 31,
+    "offline_cells": 5,
+    "suite_cells": 22,
+    "driver_cells": 4,
+    "passed": 0,
+    "failed": 0,
+    "unrun": 31,
+    "blocked": 0,
+    "scenarios": {}
+  },
+  "summary": {
+    "status": "UNRUN",
+    "offline_passed": 0,
+    "offline_failed": 0,
+    "lane_passed": 0,
+    "lane_failed": 0,
+    "lane_unrun": 26,
+    "lane_blocked": 0,
+    "blockers": [
+      "<driver/blocker reasons>"
+    ]
+  }
+}
