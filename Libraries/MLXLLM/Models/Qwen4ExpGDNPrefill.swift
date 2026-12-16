@@ -204,9 +204,32 @@ enum Qwen4ExpGDNPrefillPrework {
             weight.ndim == 3, weight.dim(0) == channels, weight.dim(1) == 4, weight.dim(2) == 1,
             weight.dtype == .bfloat16
         else { return nil }
-        let steps = qkv.dim(1)
         let scale = MLXArray(pow(Float(keyDim), -0.5)).asType(.bfloat16).reshaped([1])
-        let outputs = kernel(
+        let outputs: [MLXArray]
+        if Qwen4ExpGDNPrefillPreworkSliding.isEnabled,
+            Qwen4ExpGDNPrefillPreworkSliding.selected(
+                keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+        {
+            Qwen4ExpGDNPrefillPreworkSliding.recordInvocation()
+            outputs = Qwen4ExpGDNPrefillPreworkSliding.launch(
+                convState: convState, qkv: qkv, weight: weight, scale: scale,
+                keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+        } else {
+            outputs = legacyLaunch(
+                convState: convState, qkv: qkv, weight: weight, scale: scale,
+                keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+        }
+        return (outputs[0], outputs[1], outputs[2])
+    }
+
+    /// The parent single-launch prework kernel (also the sliding kernel's
+    /// probe reference).
+    static func legacyLaunch(
+        convState: MLXArray, qkv: MLXArray, weight: MLXArray, scale: MLXArray,
+        keyHeads: Int, valueHeads: Int, keyDim: Int, valueDim: Int
+    ) -> [MLXArray] {
+        let steps = qkv.dim(1)
+        return kernel(
             [convState, qkv, weight, scale],
             template: [("T", qkv.dtype), ("HK", keyHeads), ("HV", valueHeads)],
             grid: (32, steps, 2 * keyHeads + valueHeads), threadGroup: (32, 1, 1),
@@ -215,7 +238,6 @@ enum Qwen4ExpGDNPrefillPrework {
                 [1, steps, valueHeads, valueDim],
             ],
             outputDTypes: [qkv.dtype, qkv.dtype, qkv.dtype])
-        return (outputs[0], outputs[1], outputs[2])
     }
 
     private static let kernel = MLXFast.metalKernel(

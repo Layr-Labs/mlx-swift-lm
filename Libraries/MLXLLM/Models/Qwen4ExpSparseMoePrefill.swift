@@ -105,11 +105,20 @@ enum Qwen4ExpSparseMoePrefill {
         }
 
         // Router: dense bf16 gate, precise softmax, top-8, normalized scores
-        // (the stock route for more than 16 rows).
+        // (the row-owned tournament kernel with
+        // DARKBLOOM_QWEN4_MOE_PREFILL_ROW_ROUTER=1, else the stock route).
+        let routerRows = x.dim(1)
         let route = P.substage(
             "moe.router",
             {
                 let probabilities = MLX.softmax(block.gate(x), axis: -1, precise: true)
+                if Qwen4ExpSparseMoeRowRouter.isEnabled,
+                    Qwen4ExpSparseMoeRowRouter.applies(
+                        probabilities: probabilities, rows: routerRows)
+                {
+                    return Qwen4ExpSparseMoeRowRouter.route(
+                        probabilities: probabilities, rows: routerRows)
+                }
                 return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
             }, arrays: { [$0.expertIDs, $0.routeScores] })
         let flatX = x.reshaped([-1, x.dim(-1)])

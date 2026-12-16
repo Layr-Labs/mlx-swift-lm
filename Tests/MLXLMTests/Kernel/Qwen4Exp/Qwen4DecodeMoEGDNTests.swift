@@ -482,6 +482,117 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             })
     }
 
+    // MARK: Row-owned prefill router opt-in
+
+    func testQwen4MoEPrefillRowRouterSwitchAcceptsExactOne() {
+        let flag = Qwen4ExpSparseMoeRowRouter.envFlag
+        XCTAssertEqual(flag, "DARKBLOOM_QWEN4_MOE_PREFILL_ROW_ROUTER")
+        XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [:]))
+        for on in ["1", " 1 ", "\t1\n"] {
+            XCTAssertTrue(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [flag: on]), on)
+        }
+        for off in ["", "0", "2", "01", "true", "on", "yes", " 0 ", "1x"] {
+            XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [flag: off]), off)
+        }
+    }
+
+    func testQwen4MoEPrefillRowRouterAppliesGuard() {
+        for rows in [33, 64, 300, 2_048] {
+            let ok = MLXArray.zeros([1, rows, 256], dtype: .bfloat16)
+            XCTAssertTrue(Qwen4ExpSparseMoeRowRouter.applies(probabilities: ok, rows: rows))
+            XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.applies(probabilities: ok, rows: rows + 1))
+        }
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 64, 256], dtype: .float32), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 64, 255], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([2, 64, 256], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([64, 256], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 0, 256], dtype: .bfloat16), rows: 0))
+    }
+
+    /// The row-owned prefill router returns the stock route's ids and scores
+    /// bits for windows of 33, 300 and 2,048 rows, random and with exact ties.
+    func testQwen4MoEPrefillRowRouterKeepsTheStockRouteBits() throws {
+        for rows in [33, 300, 2_048] {
+            let random = withRandomState(MLXRandom.RandomState(seed: UInt64(6_100 + rows))) {
+                softmax(
+                    (MLXRandom.normal([1, rows, 256]) * 2).asType(.bfloat16), axis: -1,
+                    precise: true)
+            }
+            eval(random)
+            let ties = tiedProbabilities(shape: [1, rows, 256], seed: UInt64(6_200 + rows))
+            for (label, probabilities) in [("random", random), ("ties", ties)] {
+                XCTAssertTrue(
+                    Qwen4ExpSparseMoeRowRouter.applies(probabilities: probabilities, rows: rows))
+                Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+                let routed = Qwen4ExpSparseMoeRowRouter.route(
+                    probabilities: probabilities, rows: rows)
+                XCTAssertEqual(Qwen4ExpSparseMoeRowRouter.invocationCount(), 1)
+                let stock = qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
+                eval(routed.expertIDs, routed.routeScores, stock.expertIDs, stock.routeScores)
+                assertBitIdentical(
+                    routed.expertIDs, stock.expertIDs, "ids rows=\(rows) \(label)")
+                assertBitIdentical(
+                    routed.routeScores, stock.routeScores, "scores rows=\(rows) \(label)")
+            }
+        }
+    }
+
+    /// The row-owned router inside `Qwen4ExpSparseMoePrefill`: on and off give
+    /// the block's output bits for windows of 33, 300 and 2,048 tokens; the
+    /// router is not reached with the row-router override off or on a window
+    /// the prefill dispatch leaves to the block.
+    func testQwen4MoEPrefillRowRouterKeepsTheBlocksBytes() throws {
+        let block = try qwen4A3BMoE(seed: 153)
+        for tokens in [33, 300, 2_048] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(6_300 + tokens))) {
+                (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+            let parent = try XCTUnwrap(
+                Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(false) {
+                        Qwen4ExpSparseMoePrefill.apply(block, x)
+                    }
+                }, "T=\(tokens) not covered")
+            XCTAssertEqual(
+                Qwen4ExpSparseMoeRowRouter.invocationCount(), 0,
+                "T=\(tokens): the switch off keeps the stock route")
+            let routed = try XCTUnwrap(
+                Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(true) {
+                        Qwen4ExpSparseMoePrefill.apply(block, x)
+                    }
+                }, "T=\(tokens) not covered")
+            XCTAssertEqual(
+                Qwen4ExpSparseMoeRowRouter.invocationCount(), 1,
+                "T=\(tokens): the row-owned route ran once")
+            eval(parent, routed)
+            assertBitIdentical(routed, parent, "T=\(tokens)")
+        }
+        Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+        XCTAssertNil(
+            Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoePrefill.apply(
+                        block, MLXArray.zeros([1, 32, 2048], dtype: .bfloat16))
+                }
+            })
+        XCTAssertEqual(
+            Qwen4ExpSparseMoeRowRouter.invocationCount(), 0,
+            "windows the prefill dispatch leaves to the block do not route")
+    }
+
     // MARK: Tensor-unit expert GEMMs (Qwen4ExpNAXGateUp)
 
     func testQwen4MoENAXSwitchesParse() {
