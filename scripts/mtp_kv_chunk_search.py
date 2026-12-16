@@ -203,8 +203,9 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         base_prefill_tps=3500.0,
         notes=(
             "DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL defaults on with exact multirow: every text prompt is cut on one fixed grid "
-            "(resolved solo stripe or prefillChunkSize) alone or in company; the historical 2,048-token solo stripe is the planning baseline. "
-            "Changing the grid changes the prompt partition, so Qwen4 chunk changes are numeric-class. Provider serving profile may already set a different grid; record it first."
+            "(resolved solo stripe or prefillChunkSize) alone or in company. The planning baseline grid 2048 is an assumption from the historical "
+            "2,048-token solo stripe note; the SDK default is prefillChunkSize=512 with stripe off and the provider serving profile is outside this repo. "
+            "Changing the grid changes the prompt partition, so Qwen4 chunk changes are numeric-class; record the actual provider grid first and use --qwen4-baseline-grid to match it."
         ),
     ),
     "gemma4-26b-a4b": ModelProfile(
@@ -234,7 +235,7 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         base_prefill_tps=1800.0,
         notes=(
             "Gemma 4 26B A4B (MoE, 30 layers). Solo stripe arms only for a lone text request; mixed/company prompt chunks use prefillChunkSize. "
-            "SW-27 columns-as-rows applies to Gemma 4 rectangular MTP verify; SW-23 early drafts applies to stateless drafters declaring early submission. "
+            "The SW-23 early-drafts and SW-27 columns-as-rows switches are absent on base 70a1522f (unmerged PR #628/#630); they are excluded from the default on-base search/plan and labeled conditional under --include-conditional. "
             "Baseline chunk/stripe is the SDK default because the provider serving profile is outside this repo."
         ),
     ),
@@ -254,7 +255,10 @@ MODEL_PROFILES: dict[str, ModelProfile] = {
         supports_columns_as_rows=True,
         base_decode_tps=45.0,
         base_prefill_tps=1100.0,
-        notes="Gemma 4 dense 31B planning profile; no absolute KV memory model in this repo.",
+        notes=(
+            "Gemma 4 dense 31B planning profile; no absolute KV memory model in this repo. "
+            "SW-23/SW-27 switch options are absent on base 70a1522f (unmerged PR #628/#630) and excluded by default."
+        ),
     ),
 }
 
@@ -286,6 +290,14 @@ class MTPConfig:
         if self.columns_as_rows:
             parts.append("columns-as-rows")
         return "+".join(parts)
+
+    def conditional_prs(self) -> list[str]:
+        prs: list[str] = []
+        if self.width_learning or self.early_drafts:
+            prs.append("PR #628 (SW-23)")
+        if self.columns_as_rows:
+            prs.append("PR #630 (SW-27)")
+        return prs
 
     def env(self, profile: ModelProfile) -> dict[str, str]:
         env: dict[str, str] = {}
@@ -393,8 +405,13 @@ class Combination:
         return f"{self.quant} | {self.chunk.label()} | {self.mtp.label()}"
 
 
-def mtp_configs(profile: ModelProfile) -> list[MTPConfig]:
+def mtp_configs(profile: ModelProfile, include_conditional: bool = False) -> list[MTPConfig]:
     configs = [MTPConfig("off", max_drafts=profile.mtp_default_max_drafts)]
+    if not include_conditional:
+        configs.append(MTPConfig("adaptive", max_drafts=profile.mtp_default_max_drafts))
+        for depth in range(1, profile.mtp_default_max_drafts + 1):
+            configs.append(MTPConfig("fixed", depth=depth))
+        return configs
     adaptive_options: list[dict[str, bool]] = [{}]
     if profile.supports_width_learning:
         adaptive_options.append({"width_learning": True})
@@ -432,10 +449,10 @@ def mtp_configs(profile: ModelProfile) -> list[MTPConfig]:
     return configs
 
 
-def combinations_for(profile: ModelProfile) -> list[Combination]:
+def combinations_for(profile: ModelProfile, include_conditional: bool = False) -> list[Combination]:
     combos: list[Combination] = []
     for quant_name, chunk, mtp in product(
-        profile.eligible_quant, profile.chunks, mtp_configs(profile)
+        profile.eligible_quant, profile.chunks, mtp_configs(profile, include_conditional)
     ):
         combos.append(Combination(profile.key, quant_name, chunk, mtp))
     return combos
@@ -634,6 +651,8 @@ def required_gates(profile: ModelProfile, combo: Combination) -> list[str]:
         gates.append("G1_token_parity_and_mtp_witness")
     if combo.mtp.width_learning or combo.mtp.early_drafts or combo.mtp.columns_as_rows:
         gates.append("G1b_switch_witness_and_rollback")
+    if combo.mtp.conditional_prs():
+        gates.append("G0b_unmerged_pr_required")
     if combo.quant != "native":
         gates.append("G2_kv_quality_teacher_forced")
     if combo.chunk != profile.baseline_chunk:
@@ -651,6 +670,10 @@ def combo_dict(profile: ModelProfile, combo: Combination, quant: QuantProfile, c
         "chunk_label": combo.chunk.label(),
         "mtp": asdict(combo.mtp),
         "mtp_label": combo.mtp.label(),
+        "required_unmerged_prs": combo.mtp.conditional_prs(),
+        "availability": (
+            "conditional_unmerged" if combo.mtp.conditional_prs() else "on_base_70a1522f"
+        ),
         "quality_class": (
             "lossy_kv_and_chunk_numeric"
             if combo.quant != "native" and combo.chunk != profile.baseline_chunk
@@ -680,8 +703,48 @@ def quantile(values: list[float], q: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
 
 
-def search_profile(profile: ModelProfile, scenarios: list[Scenario] = SCENARIOS) -> dict[str, Any]:
-    combos = combinations_for(profile)
+def baseline_grid_sensitivity(profile: ModelProfile, scenarios: list[Scenario]) -> dict[str, dict[str, float]]:
+    table: dict[str, dict[str, float]] = {}
+    for baseline in profile.chunks:
+        p = replace(profile, baseline_chunk=baseline)
+        default = production_default_combo(p)
+        default_scores = {
+            (workload.name, idx): evaluate(p, default, workload, scenario)["e2e_tps"]
+            for workload in WORKLOADS
+            for idx, scenario in enumerate(scenarios)
+        }
+        row: dict[str, float] = {}
+        for candidate in profile.chunks:
+            if candidate == baseline:
+                row[str(candidate.prefill_chunk)] = 1.0
+                continue
+            combo = replace(default, chunk=candidate)
+            lifts: list[float] = []
+            for idx, scenario in enumerate(scenarios):
+                geom: list[float] = []
+                for workload in WORKLOADS:
+                    score = evaluate(p, combo, workload, scenario)["e2e_tps"]
+                    geom.append(score / default_scores[(workload.name, idx)])
+                lifts.append(math.exp(statistics.fmean(math.log(v) for v in geom)))
+            row[str(candidate.prefill_chunk)] = quantile(lifts, 0.5)
+        table[str(baseline.prefill_chunk)] = row
+    return table
+
+
+def search_profile(
+    profile: ModelProfile,
+    scenarios: list[Scenario] = SCENARIOS,
+    include_conditional: bool = False,
+    baseline_grid: int | None = None,
+) -> dict[str, Any]:
+    if baseline_grid is not None:
+        if profile.chunk_domain != "fixed_grid":
+            raise ValueError("baseline_grid applies only to fixed-grid profiles")
+        matches = [c for c in profile.chunks if c.prefill_chunk == baseline_grid]
+        if not matches:
+            raise ValueError(f"baseline grid {baseline_grid} is not in the candidate grid set")
+        profile = replace(profile, baseline_chunk=matches[0])
+    combos = combinations_for(profile, include_conditional)
     parent = parent_combo(profile)
     default = production_default_combo(profile)
 
@@ -795,17 +858,29 @@ def search_profile(profile: ModelProfile, scenarios: list[Scenario] = SCENARIOS)
                 ),
             }
 
-    return {
+    assumptions = {
+        "base_decode_tps": profile.base_decode_tps,
+        "base_prefill_tps": profile.base_prefill_tps,
+        "mtp_source": profile.mtp_source,
+        "kv_source": profile.kv_source,
+        "notes": profile.notes,
+        "scenario_count": len(scenarios),
+        "gpu_evidence": GPU_EVIDENCE,
+        "baseline_chunk": profile.baseline_chunk.label(),
+        "default_max_drafts": profile.mtp_default_max_drafts,
+        "include_conditional_switches": include_conditional,
+        "baseline_assumption": (
+            "Qwen4 planning baseline grid " + str(profile.baseline_chunk.prefill_chunk)
+            + " is an assumption: SDK default is prefillChunkSize=512, stripe off, and the provider serving profile is outside this repo. "
+            "Use --qwen4-baseline-grid to match the recorded provider grid; see baseline_sensitivity."
+            if profile.chunk_domain == "fixed_grid"
+            else "Gemma 4 planning baseline chunk=512,stripe=off is the SDK default, not a measured provider serving profile."
+        ),
+    }
+    result: dict[str, Any] = {
         "profile": profile.key,
-        "assumptions": {
-            "base_decode_tps": profile.base_decode_tps,
-            "base_prefill_tps": profile.base_prefill_tps,
-            "mtp_source": profile.mtp_source,
-            "kv_source": profile.kv_source,
-            "notes": profile.notes,
-            "scenario_count": len(scenarios),
-            "gpu_evidence": GPU_EVIDENCE,
-        },
+        "assumptions": assumptions,
+        "baseline_chunk": asdict(profile.baseline_chunk),
         "combo_count": len(combos),
         "rankings": {
             workload.name: per_workload[workload.name][:12] for workload in WORKLOADS
@@ -819,7 +894,7 @@ def search_profile(profile: ModelProfile, scenarios: list[Scenario] = SCENARIOS)
         },
         "robust": robust[:12],
         "quant_memory": quant_memory,
-        "one_factor": one_factor(profile),
+        "one_factor": one_factor(profile, include_conditional),
         "scenario_axes": {
             "acceptance_p": [0.55, 0.72, 0.88],
             "draft_ratio": [0.14, 0.24],
@@ -837,9 +912,12 @@ def search_profile(profile: ModelProfile, scenarios: list[Scenario] = SCENARIOS)
             },
         },
     }
+    if profile.chunk_domain == "fixed_grid":
+        result["baseline_sensitivity"] = baseline_grid_sensitivity(profile, scenarios)
+    return result
 
 
-def one_factor(profile: ModelProfile) -> list[dict[str, Any]]:
+def one_factor(profile: ModelProfile, include_conditional: bool = False) -> list[dict[str, Any]]:
     base = production_default_combo(profile)
     rows: list[dict[str, Any]] = []
 
@@ -865,18 +943,16 @@ def one_factor(profile: ModelProfile) -> list[dict[str, Any]]:
         if chunk == profile.baseline_chunk:
             continue
         rows.append(row("chunk_geometry", chunk.label(), replace(base, chunk=chunk)))
-    for mtp in mtp_configs(profile):
+    for mtp in mtp_configs(profile, include_conditional):
         if mtp == base.mtp:
             continue
-        if mtp.enabled and (mtp.width_learning or mtp.early_drafts or mtp.columns_as_rows):
-            continue
-        rows.append(row("mtp_depth", mtp.label(), replace(base, mtp=mtp)))
-    for mtp in mtp_configs(profile):
-        if not mtp.enabled:
-            continue
-        if not (mtp.width_learning or mtp.early_drafts or mtp.columns_as_rows):
-            continue
-        rows.append(row("mtp_exact_switch", mtp.label(), replace(base, mtp=mtp)))
+        if mtp.conditional_prs():
+            family = "mtp_exact_switch_conditional"
+        elif mtp.enabled and (mtp.width_learning or mtp.early_drafts or mtp.columns_as_rows):
+            family = "mtp_exact_switch"
+        else:
+            family = "mtp_depth"
+        rows.append(row(family, mtp.label(), replace(base, mtp=mtp)))
     return rows
 
 
@@ -888,7 +964,10 @@ def chunk_stripe_flags(chunk: ChunkGeometry) -> list[str]:
 
 
 def arm_env(profile: ModelProfile, combo: Combination) -> dict[str, str]:
-    env = {"MLX_ENABLE_TF32": "0"}
+    # M5 serving/default posture is MLX_ENABLE_TF32=1 (see
+    # docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/README.md); CI and
+    # reference-equation tests may use 0 separately for numerical checks.
+    env = {"MLX_ENABLE_TF32": "1"}
     quant = QUANT_PROFILES[combo.quant]
     if quant.is_native:
         env["DARKBLOOM_CBV2_KV_QUANTIZATION"] = "native"
@@ -902,6 +981,45 @@ def arm_cli(combo: Combination) -> list[str]:
     args = chunk_stripe_flags(combo.chunk)
     if combo.mtp.mode == "fixed" and combo.mtp.depth > 0:
         args += ["--mtp-depth", str(combo.mtp.depth)]
+    return args
+
+
+def benchcbv2_example_arguments(combo: Combination) -> list[str] | None:
+    """Parse-valid BenchCBv2 campaign argv for native fixed/off arms."""
+    if combo.quant != "native" or combo.mtp.mode not in ("off", "fixed"):
+        return None
+    if combo.mtp.conditional_prs():
+        return None
+    stock_geometry = combo.chunk.prefill_chunk == 512 and combo.chunk.solo_stripe is None
+    if combo.mtp.mode == "off":
+        profile = "stock" if stock_geometry else "full"
+    else:
+        profile = "decode" if stock_geometry else "full"
+    args = [
+        "--model",
+        "/path/to/model",
+        "--mode",
+        "correctness",
+        "--profile",
+        profile,
+        *chunk_stripe_flags(combo.chunk),
+    ]
+    if combo.mtp.mode == "fixed" and combo.mtp.depth > 0:
+        args += ["--mtp-depth", str(combo.mtp.depth), "--output-parity", "fast"]
+    args += [
+        "--prompt-file",
+        "/path/to/prompt.json",
+        "--receipt",
+        "/path/to/receipt.json",
+        "--steps",
+        "1024",
+        "--model-revision",
+        "0" * 40,
+        "--mlx-swift-revision",
+        "0" * 40,
+        "--gpu-lock-owner",
+        "sw59-bench",
+    ]
     return args
 
 
@@ -949,15 +1067,20 @@ def build_abba_plan(profile: ModelProfile, search_result: dict[str, Any]) -> dic
 
     arm_records = []
     for name, combo in arms.items():
-        native_fixed = combo.quant == "native" and combo.mtp.mode in ("off", "fixed")
-        runner = "BenchCBv2+env" if native_fixed else "provider-serving (adaptive depth or KV quantization)"
-        command = None
-        if native_fixed:
-            command = (
-                "swift run -c release BenchCBv2 --model <MODEL_DIR> --mode correctness "
-                "--output-parity fast "
-                + " ".join(arm_cli(combo))
+        example_args = benchcbv2_example_arguments(combo)
+        if example_args is not None:
+            runner = "BenchCBv2+env"
+            command = "swift run -c release BenchCBv2 " + " ".join(example_args)
+        elif combo.mtp.conditional_prs():
+            runner = (
+                "provider-serving (requires unmerged "
+                + ", ".join(combo.mtp.conditional_prs())
+                + "; not present on base 70a1522f)"
             )
+            command = None
+        else:
+            runner = "provider-serving (adaptive depth or KV quantization)"
+            command = None
         abba_schedule = []
         for block, order in enumerate((["A", "B", "B", "A"], ["B", "A", "A", "B"]), 1):
             for slot, role in enumerate(order, 1):
@@ -978,7 +1101,9 @@ def build_abba_plan(profile: ModelProfile, search_result: dict[str, Any]) -> dic
                 "engine_config": combo.mtp.engine_config(),
                 "benchcbv2_args": arm_cli(combo),
                 "runner": runner,
+                "example_arguments": example_args,
                 "example_command": command,
+                "requires_unmerged_prs": combo.mtp.conditional_prs(),
                 "gates": required_gates(profile, combo),
                 "abba_schedule": abba_schedule,
             }
@@ -992,18 +1117,36 @@ def build_abba_plan(profile: ModelProfile, search_result: dict[str, Any]) -> dic
     return {
         "profile": profile.key,
         "label": "GPU/M5 UNRUN — offline plan only",
+        "baseline_chunk": search_result["baseline_chunk"],
+        "baseline_assumption": search_result["assumptions"]["baseline_assumption"],
+        "serving_posture": {
+            "MLX_ENABLE_TF32": "1",
+            "source": "M5 serving/default posture (docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/README.md); CI policy is 0 and numerical reference checks follow their own test doc.",
+        },
         "gates": {
             "G0_rollback_all_off": [
                 "With every candidate env key unset (or 0/off), reproduce parent tokens byte-for-byte and confirm no new branch executes.",
                 "Record git SHA 70a1522f-derived build, mlx-swift revision, metallib hash, binary hash, weights hash, chip/OS and host load.",
                 "No shared default changed; restore exact parent profile to roll back.",
+                "Performance arms run M5 serving posture MLX_ENABLE_TF32=1; any numerical/reference check that uses MLX_ENABLE_TF32=0 (per its test doc) is a separate measurement and both postures must be recorded.",
             ],
             "G1_token_parity_and_mtp_witness": [
                 "Plain vs MTP on: greedy and fixed-seed sampled; B=1,2,3,4; delayed arrivals; restored prefixes; chunked continuation; mixed prefill+decode; assistant prompt replay; warm-ups; natural and forced draft rejection; repeated runs.",
                 "Assert exact token equality to the all-off parent route for MTP depth/switches, and assert metrics rounds > 0, acceptedTokens > 0, verify width histogram and switch witness counters.",
                 "MTP depth/width/early-drafts/columns-as-rows verify target-authoritatively and must not change emitted tokens; any mismatch rejects the arm.",
             ],
+            "G1b_switch_witness_and_rollback": [
+                "Each new switch has a witness proving it engaged only in its arm; unset, 0/false/no/off and non-1 values restore parent behavior and the all-off route reproduces parent tokens.",
+                "DARKBLOOM_CBV2_MTP_WIDTH_LEARNING / DARKBLOOM_CBV2_MTP_EARLY_DRAFTS require unmerged PR #628 (SW-23); DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS requires unmerged PR #630 (SW-27). They do not exist on base 70a1522f, are excluded from the default on-base plan, and are inert there (G1b witness zero).",
+                "MTP depth is an engine-config choice (fixedDraftTokens/maxDraftTokens); set maxAutomaticRectangularTokens to a verified envelope and prove MTP rounds actually occurred before attributing any timing.",
+            ],
             "G2_quality": QUALITY_GATE,
+            "G4_contention_capacity_memory": [
+                "Mixed arrivals: 1 and 3 decoding streams beside 320-token, 2K and 32K arrivals; record worst token gap, decode speed during overlap, new-request TTFT, per-request and aggregate throughput.",
+                "Capacity/long context: 32K and 128K if memory allows; peak GPU memory measured during the cell plus bytesInUse (bytesInUse alone is not a peak-memory proof).",
+                "Same-KV-grant maximum concurrent sequences for each quantization profile; page reuse after cancellation and delayed arrivals; restored-prefix hits.",
+                "Qwen4 512 MiB paged segment eligibility applies only to unquantized eligible M5 A3B pools; packed pools keep the 64 MiB serving segment and must be compared with that recorded.",
+            ],
             "G3_abba_performance": {
                 "arms": arm_records,
                 "blocked_sequence": "Per arm: block 1 A B B A, block 2 B A A B (8 measurements per arm, 4 per role); same host/weights/build across A and B; randomize candidate arm order across blocks; at least 1 warm-up per arm before timing.",
@@ -1097,12 +1240,18 @@ def format_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(lines)
 
 
+def brief_availability(combo: dict[str, Any]) -> str:
+    prs = combo.get("required_unmerged_prs") or []
+    return "base" if not prs else "conditional_unmerged:" + ",".join(prs)
+
+
 def search_markdown(results: dict[str, dict[str, Any]]) -> str:
     parts = [
         "# MTP × KV quantization × chunk geometry offline search",
         "",
         f"GPU/M5 evidence: **{GPU_EVIDENCE}** (offline planning model; no measured speed claims).",
         f"Base: `{BASE_COMMIT}`.",
+        "Default search covers only switches present on the base commit; SW-23/SW-27 switches from unmerged PR #628/#630 are excluded unless `--include-conditional` is passed and are labeled conditional.",
         "",
     ]
     for key, result in results.items():
@@ -1112,11 +1261,25 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
             f"{result['assumptions']['base_decode_tps']} tok/s, base prefill "
             f"{result['assumptions']['base_prefill_tps']} tok/s, "
             f"{result['assumptions']['scenario_count']} scenario points, "
-            f"{result['combo_count']} eligible combinations."
+            f"{result['combo_count']} eligible combinations; "
+            f"baseline {result['assumptions']['baseline_chunk']}; "
+            f"conditional switches {'included' if result['assumptions']['include_conditional_switches'] else 'excluded'}."
         )
         parts.append("")
         parts.append(result["assumptions"]["notes"])
         parts.append("")
+        parts.append(f"**Baseline assumption:** {result['assumptions']['baseline_assumption']}")
+        parts.append("")
+        if "baseline_sensitivity" in result:
+            grids = list(next(iter(result["baseline_sensitivity"].values())).keys())
+            sens_rows = []
+            for baseline, row in result["baseline_sensitivity"].items():
+                sens_rows.append(
+                    [baseline] + [f"{row[grid]:.3f}" if grid != baseline else "1.000" for grid in grids]
+                )
+            parts += ["### Baseline-grid sensitivity (median lift of adaptive/native combo vs production default at that baseline, geometric mean over workloads/scenarios)", ""]
+            parts.append(format_table(["baseline grid"] + [f"cand {grid}" for grid in grids], sens_rows))
+            parts.append("")
         parts += ["### Quantization memory ratio (packed + native recent band vs native)", ""]
         mem_rows = []
         for quant_name, mem in result["quant_memory"].items():
@@ -1148,6 +1311,7 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
                         c["quant"],
                         c["chunk_label"],
                         c["mtp_label"],
+                        brief_availability(c),
                         f"{row['median_lift_vs_parent']:.3f} / p10 {row['p10_lift_vs_parent']:.3f}",
                         f"{row['median_lift_vs_default']:.3f} / p10 {row['p10_lift_vs_default']:.3f}",
                         f"{row['win_rate_vs_default'] * 100:.1f}%",
@@ -1156,25 +1320,26 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
                 )
             parts.append(
                 format_table(
-                    ["#", "KV", "chunk", "MTP", "lift vs parent", "lift vs default", "wins vs default", "gates"],
+                    ["#", "KV", "chunk", "MTP", "availability", "lift vs parent", "lift vs default", "wins vs default", "gates"],
                     table_rows,
                 )
             )
             parts.append("")
         parts += ["### Exact-token combos (MTP only, native KV, unchanged chunk)", ""]
         exact_rows = []
-        for row in result["exact_token_rankings"]["solo_decode"][:6]:
+        for row in result["exact_token_rankings"]["solo_decode"][:8]:
             c = row["combo"]
             exact_rows.append(
                 [
                     c["mtp_label"],
+                    brief_availability(c),
                     f"{row['median_lift_vs_default']:.3f}",
                     f"{row['p10_lift_vs_default']:.3f}",
                     f"{row['win_rate_vs_default'] * 100:.1f}%",
                     ", ".join(c["gates"]),
                 ]
             )
-        parts.append(format_table(["MTP", "solo decode lift vs default", "p10", "wins", "gates"], exact_rows))
+        parts.append(format_table(["MTP", "availability", "solo decode lift vs default", "p10", "wins", "gates"], exact_rows))
         parts.append("")
         parts += ["### Robust ranking (geometric mean over workloads/scenarios)", ""]
         table_rows = []
@@ -1186,6 +1351,7 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
                     c["quant"],
                     c["chunk_label"],
                     c["mtp_label"],
+                    brief_availability(c),
                     f"{row['combined_median_lift_vs_parent']:.3f} / p10 {row['combined_p10_lift_vs_parent']:.3f}",
                     f"{row['combined_median_lift_vs_default']:.3f} / p10 {row['combined_p10_lift_vs_default']:.3f}",
                     c["quality_class"],
@@ -1193,7 +1359,7 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
             )
         parts.append(
             format_table(
-                ["#", "KV", "chunk", "MTP", "vs parent", "vs default", "quality class"],
+                ["#", "KV", "chunk", "MTP", "availability", "vs parent", "vs default", "quality class"],
                 table_rows,
             )
         )
@@ -1206,6 +1372,7 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
                 [
                     row["family"],
                     row["knob"],
+                    brief_availability(row["combo"]),
                     f"{lifts['solo_decode']:.3f}",
                     f"{lifts['solo_long_prefill']:.3f}",
                     f"{lifts['mixed_batch4']:.3f}",
@@ -1215,7 +1382,7 @@ def search_markdown(results: dict[str, dict[str, Any]]) -> str:
             )
         parts.append(
             format_table(
-                ["family", "knob", "solo decode", "long prefill", "mixed B4", "quality class", "gates"],
+                ["family", "knob", "availability", "solo decode", "long prefill", "mixed B4", "quality class", "gates"],
                 of_rows,
             )
         )
@@ -1228,11 +1395,16 @@ def plan_markdown(results: dict[str, dict[str, Any]], plans: dict[str, dict[str,
         "# ABBA benchmark plan (GPU/M5 UNRUN)",
         "",
         f"Base: `{BASE_COMMIT}`. This plan is generated by `scripts/mtp_kv_chunk_search.py plan`.",
-        "No benchmark was executed; every candidate arm is subject to G0–G4 before any enable decision.",
+        "No benchmark was executed; every candidate arm is subject to G0-G4 before any enable decision.",
+        "Default plan covers only switches present on base 70a1522f; SW-23/SW-27 switches require unmerged PR #628/#630 and are excluded unless `--include-conditional` is passed.",
         "",
     ]
     for key, plan in plans.items():
         parts += [f"## {key}", ""]
+        parts.append(f"**Baseline assumption:** {plan['baseline_assumption']}")
+        parts.append("")
+        parts.append(f"**Serving posture:** MLX_ENABLE_TF32={plan['serving_posture']['MLX_ENABLE_TF32']} ({plan['serving_posture']['source']})")
+        parts.append("")
         parts += ["### Arms", ""]
         table_rows = []
         for arm in plan["gates"]["G3_abba_performance"]["arms"]:
@@ -1244,24 +1416,30 @@ def plan_markdown(results: dict[str, dict[str, Any]], plans: dict[str, dict[str,
                     c["quant"],
                     c["chunk_label"],
                     c["mtp_label"],
+                    brief_availability(c),
                     arm["runner"],
                     env_text,
                     ", ".join(arm["gates"]),
                 ]
             )
-        parts.append(format_table(["arm", "KV", "chunk", "MTP", "runner", "env", "gates"], table_rows))
+        parts.append(format_table(["arm", "KV", "chunk", "MTP", "availability", "runner", "env", "gates"], table_rows))
         parts.append("")
         for arm in plan["gates"]["G3_abba_performance"]["arms"]:
             if arm.get("example_command"):
-                parts.append(f"- `{arm['arm']}` example: `{arm['example_command']}`")
+                parts.append(f"- `{arm['arm']}` example (BenchCBv2 parser-valid campaign argv): `{arm['example_command']}`")
         parts.append("")
         parts += ["### Gates", ""]
         for gate, steps in plan["gates"].items():
             if gate == "G3_abba_performance":
                 continue
-            parts.append(f"- **{gate}**: " + " ".join(steps if isinstance(steps, list) else [json.dumps(steps)]))
-        parts.append("")
+            parts += [f"#### {gate}", ""]
+            if isinstance(steps, list):
+                parts += [f"- {step}" for step in steps]
+            else:
+                parts += ["```json", json.dumps(steps, indent=2), "```"]
+            parts.append("")
         perf = plan["gates"]["G3_abba_performance"]
+        parts += ["#### G3_abba_performance", ""]
         parts += [f"**Sequence**: {perf['blocked_sequence']}", ""]
         parts += ["**Cells**:", ""]
         parts += [f"- {cell}" for cell in perf["cells"]]
@@ -1275,8 +1453,27 @@ def plan_markdown(results: dict[str, dict[str, Any]], plans: dict[str, dict[str,
         parts += ["### Dispatch sites to trace", ""]
         parts += [f"- {site}" for site in plan["dispatch_sites"]]
         parts.append("")
-    parts += ["## Quality gate", "", "```json", json.dumps(QUALITY_GATE, indent=2), "```", ""]
     return "\n".join(parts)
+
+
+def example_commands_fixture(plans: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    arms = []
+    for model, plan in plans.items():
+        for arm in plan["gates"]["G3_abba_performance"]["arms"]:
+            if arm.get("example_arguments") is not None:
+                arms.append(
+                    {
+                        "profile": model,
+                        "arm": arm["arm"],
+                        "exampleArguments": arm["example_arguments"],
+                    }
+                )
+    return {
+        "schema": "mtp-kv-chunk-benchcbv2-examples/v1",
+        "base_commit": BASE_COMMIT,
+        "note": "Fed to the real Swift BenchOptions.parse by Tests/BenchCBv2Tests/BenchCBv2SearchPlanTests.swift.",
+        "arms": arms,
+    }
 
 
 def write_text(path: str | None, text: str) -> None:
@@ -1287,9 +1484,24 @@ def write_text(path: str | None, text: str) -> None:
         print(text)
 
 
-def cmd_search(args: argparse.Namespace) -> int:
+def run_searches(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     models = args.model or list(MODEL_PROFILES)
-    results = {m: search_profile(MODEL_PROFILES[m]) for m in models}
+    results = {}
+    for model in models:
+        profile = MODEL_PROFILES[model]
+        baseline_grid = (
+            args.qwen4_baseline_grid if profile.chunk_domain == "fixed_grid" else None
+        )
+        results[model] = search_profile(
+            profile,
+            include_conditional=args.include_conditional,
+            baseline_grid=baseline_grid,
+        )
+    return results
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    results = run_searches(args)
     if args.json_out:
         Path(args.json_out).write_text(
             json.dumps(
@@ -1297,6 +1509,8 @@ def cmd_search(args: argparse.Namespace) -> int:
                     "schema": SCHEMA,
                     "base_commit": BASE_COMMIT,
                     "gpu_evidence": GPU_EVIDENCE,
+                    "include_conditional_switches": args.include_conditional,
+                    "qwen4_baseline_grid": args.qwen4_baseline_grid,
                     "results": results,
                 },
                 indent=2,
@@ -1309,9 +1523,8 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    models = args.model or list(MODEL_PROFILES)
-    results = {m: search_profile(MODEL_PROFILES[m]) for m in models}
-    plans = {m: build_abba_plan(MODEL_PROFILES[m], results[m]) for m in models}
+    results = run_searches(args)
+    plans = {m: build_abba_plan(MODEL_PROFILES[m], results[m]) for m in results}
     if args.json_out:
         Path(args.json_out).write_text(
             json.dumps(
@@ -1319,6 +1532,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
                     "schema": SCHEMA,
                     "base_commit": BASE_COMMIT,
                     "gpu_evidence": GPU_EVIDENCE,
+                    "include_conditional_switches": args.include_conditional,
+                    "qwen4_baseline_grid": args.qwen4_baseline_grid,
                     "quality_gate": QUALITY_GATE,
                     "results": results,
                     "plans": plans,
@@ -1327,6 +1542,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
             )
         )
         print(f"wrote {args.json_out}")
+    if args.fixture_out:
+        Path(args.fixture_out).write_text(
+            json.dumps(example_commands_fixture(plans), indent=2) + "\n"
+        )
+        print(f"wrote {args.fixture_out}")
     md = plan_markdown(results, plans)
     write_text(args.markdown_out, md)
     return 0
@@ -1394,16 +1614,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    def add_search_options(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--model", action="append", choices=sorted(MODEL_PROFILES))
+        parser.add_argument(
+            "--include-conditional",
+            action="store_true",
+            help="include SW-23/SW-27 switches from unmerged PR #628/#630 (off-base; labeled)",
+        )
+        parser.add_argument(
+            "--qwen4-baseline-grid",
+            type=int,
+            choices=[grid for grid in (512, 1024, 2048, 4096, 8192)],
+            default=2048,
+            help="assumed Qwen4 provider production grid (SDK default is 512; assumption is labeled)",
+        )
+        parser.add_argument("--json-out")
+        parser.add_argument("--markdown-out")
+
     search = sub.add_parser("search", help="enumerate and rank combinations offline")
-    search.add_argument("--model", action="append", choices=sorted(MODEL_PROFILES))
-    search.add_argument("--json-out")
-    search.add_argument("--markdown-out")
+    add_search_options(search)
     search.set_defaults(func=cmd_search)
 
     plan = sub.add_parser("plan", help="emit the ABBA benchmark plan and arm matrix")
-    plan.add_argument("--model", action="append", choices=sorted(MODEL_PROFILES))
-    plan.add_argument("--json-out")
-    plan.add_argument("--markdown-out")
+    add_search_options(plan)
+    plan.add_argument("--fixture-out", help="write parser-validation argv fixture JSON")
     plan.set_defaults(func=cmd_plan)
 
     calibrate = sub.add_parser("calibrate", help="extract TTFT/decode rates from receipt JSON files")
