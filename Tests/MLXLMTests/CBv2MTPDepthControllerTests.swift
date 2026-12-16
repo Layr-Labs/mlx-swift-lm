@@ -1298,6 +1298,54 @@ struct CBv2MTPDepthControllerTests {
         #expect(driver.submitsStatelessDraftStepEarly(7, supportsEarlyDraftSubmission: true))
         #expect(!driver.submitsStatelessDraftStepEarly(3, supportsEarlyDraftSubmission: false))
     }
+
+    @Test func defaultOffMTPEnvFlagsAcceptOnlyExactOnValues() {
+        for key in [
+            "DARKBLOOM_CBV2_MTP_EARLY_DRAFTS", "DARKBLOOM_CBV2_MTP_WIDTH_LEARNING",
+        ] {
+            #expect(!CBv2MTPRoundDriver.envFlag(key, environment: [:]))
+            for off in ["", "0", "false", "no", "off", "2", "truee"] {
+                #expect(!CBv2MTPRoundDriver.envFlag(key, environment: [key: off]))
+            }
+            for on in ["1", "true", "TRUE", " yes ", "On"] {
+                #expect(CBv2MTPRoundDriver.envFlag(key, environment: [key: on]))
+            }
+        }
+    }
+
+    @Test func driverExactWidthLearningKeepsWidthCostStatesSeparate() throws {
+        let model = MTPControllerTestModel()
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(
+                model: model,
+                drafter: MTPControllerTestDrafter(target: model),
+                config: CBv2MTPConfig(
+                    enabled: true, maxDraftTokens: 1, maxSpeculativeBatch: 4,
+                    fixedDraftTokens: nil),
+                exactWidthDepthLearning: true))
+        for (rows, nanos) in [(3, UInt64(10_000_000)), (4, UInt64(30_000_000))] {
+            let decision = CBv2MTPDepthDecision(
+                depth: 0, decodeRowBucket: rows, reason: "warmup_baseline",
+                isExploration: true)
+            driver.recordStepCost(
+                CBv2MTPStepMeasurement(
+                    decision: decision, actualDepth: 0, costEligible: true,
+                    chained: false, seedOnly: false),
+                wallTimeNanos: nanos, finalizedPlainWork: true, finalizedSeedIDs: [],
+                finalizedVerification: false, claimedSeedCostNanos: 0)
+        }
+        let inputs = driver.metricsSnapshot().costInputs
+        #expect(
+            inputs.contains {
+                $0.decodeRowBucket == 3 && $0.depth == 0 && $0.samples == 1
+                    && $0.ewmaWallTimeNanos == 10_000_000
+            })
+        #expect(
+            inputs.contains {
+                $0.decodeRowBucket == 4 && $0.depth == 0 && $0.samples == 1
+                    && $0.ewmaWallTimeNanos == 30_000_000
+            })
+    }
 }
 
 private final class MTPControllerTestPrepared: CBv2MTPPreparedCapture {}

@@ -323,12 +323,14 @@ def:
             several drafting rows takes the depth with the most committed tokens per round cost over the
             whole rectangle, and each target-only step relaxes a row's acceptance estimate toward the
             prior (`DARKBLOOM_CBV2_MTP_BATCH_DEPTH=0` restores the minimum of the rows' own depths).
-            `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1` (off by default) keys depth-controller costs,
-            acceptance, committed baselines and marginal raw cost estimates by exact planned decode
-            rows instead of the power-of-two bucket, so widths sharing a bucket keep separate curves;
-            tokens are unaffected. `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1` (off by default) submits every
-            chained draft step of a stateless drafter as soon as it is built, not only step zero;
-            graphs and tokens are unchanged.
+            `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1` (off by default) keys adaptive/marginal
+            depth-controller costs, acceptance, committed baselines and marginal raw cost estimates
+            by exact planned decode rows (including non-drafting neighbor rows) instead of the
+            power-of-two bucket, so widths sharing a bucket keep separate curves; fixed-depth plans
+            bypass learned state and emitted tokens are unchanged. `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1`
+            (off by default) submits every chained draft step of a stateless drafter that declares
+            `supportsEarlyDraftSubmission` as soon as it is built, not only step zero; draft graphs
+            and emitted tokens are unchanged, only submission timing differs.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/**"
             - "Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift"

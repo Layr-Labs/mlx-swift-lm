@@ -345,18 +345,26 @@ final class CBv2MTPRoundDriver {
     /// Tests may set it before the driver measures its first step.
     var coldRefreshEnabled = CBv2MTPRoundDriver.envColdRefresh
 
+    /// True only for `1`, `true`, `yes` or `on` after trimming and
+    /// lowercasing; unset or any other value is off. Shared by the two
+    /// default-off switches below.
+    static func envFlag(_ key: String, environment: [String: String]) -> Bool {
+        guard
+            let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw.lowercased())
+    }
+
     /// `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1/true/yes/on`: submit every draft
     /// step of a stateless drafter as soon as its graph is built, not only
     /// step zero, so the GPU drafts step k while the host builds step k + 1
-    /// and the target verification window. The graphs and tokens are
-    /// unchanged. Off by default; read once.
-    static let envEarlyDraftSteps: Bool = {
-        guard
-            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_EARLY_DRAFTS"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return false }
-        return ["1", "true", "yes", "on"].contains(raw.lowercased())
-    }()
+    /// and the target verification window. Only stateless drafters that
+    /// already opt into `supportsEarlyDraftSubmission` are eligible; stateful
+    /// drafters keep their own `submitsEveryDraftStepEarly`. The draft graphs
+    /// and emitted tokens are unchanged; only submission timing changes. Off
+    /// by default; read once.
+    static let envEarlyDraftSteps = envFlag(
+        "DARKBLOOM_CBV2_MTP_EARLY_DRAFTS", environment: ProcessInfo.processInfo.environment)
     /// Tests may set it before executing MTP rounds.
     var earlyDraftStepsEnabled = CBv2MTPRoundDriver.envEarlyDraftSteps
 
@@ -372,18 +380,15 @@ final class CBv2MTPRoundDriver {
     /// `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1/true/yes/on`: key depth
     /// controller costs, conditional acceptance, committed baselines and
     /// marginal raw cost estimates by the exact planned decode rows instead
-    /// of the power-of-two bucket. Three- and four-row plans share a bucket
-    /// by default; the opt-in keeps each verify width's cost curve separate.
-    /// Every depth still verifies target-authoritatively, so tokens are
-    /// unchanged. Off by default; read once.
-    static let envExactWidthLearning: Bool = {
-        guard
-            let raw = ProcessInfo.processInfo.environment[
-                "DARKBLOOM_CBV2_MTP_WIDTH_LEARNING"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        else { return false }
-        return ["1", "true", "yes", "on"].contains(raw.lowercased())
-    }()
+    /// of the power-of-two bucket. Adaptive/marginal plans count every
+    /// planned decode row, including non-drafting neighbor rows; fixed-depth
+    /// plans bypass learned state and widths above a fixed depth table still
+    /// take its last entry. Three- and four-row plans share a bucket by
+    /// default; the opt-in keeps each verify width's cost curve separate.
+    /// Every depth still verifies target-authoritatively, so emitted tokens
+    /// are unchanged; off keeps bucket keying. Read once.
+    static let envExactWidthLearning = envFlag(
+        "DARKBLOOM_CBV2_MTP_WIDTH_LEARNING", environment: ProcessInfo.processInfo.environment)
 
     /// `DARKBLOOM_CBV2_MTP_COST_TRACE=1/true/yes/on` writes one stderr line per
     /// isolated raw cost sample (diagnostics). Read once.

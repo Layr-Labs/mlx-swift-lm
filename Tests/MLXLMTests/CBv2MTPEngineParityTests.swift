@@ -27,17 +27,20 @@ final class CBv2ParityScriptedDrafter: CBv2MTPDrafter {
     private let offsetsByStep: [Int]?
     private let vocabSize: Int
     var supportsTargetPrefixAcceptance: Bool { true }
+    let supportsEarlyDraftSubmission: Bool
     let mtpTargetIdentity: ObjectIdentifier?
 
     init(
         script: [Int], promptLength: Int, offset: Int, vocabSize: Int,
-        target: Gemma4TextModel, offsetsByStep: [Int]? = nil
+        target: Gemma4TextModel, offsetsByStep: [Int]? = nil,
+        earlyDraftSubmission: Bool = false
     ) {
         self.script = script
         self.promptLength = promptLength
         self.offset = offset
         self.offsetsByStep = offsetsByStep
         self.vocabSize = vocabSize
+        self.supportsEarlyDraftSubmission = earlyDraftSubmission
         self.mtpTargetIdentity = ObjectIdentifier(target)
     }
 
@@ -726,6 +729,44 @@ struct CBv2MTPEngineParityTests {
         #expect(metrics.emittedTokens == metrics.acceptedTokens + metrics.rounds)
         #expect(metrics.perPositionAccepted == Array(repeating: expectedRounds, count: k))
         expectAccounting(metrics)
+    }
+
+    /// `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS`: the stateless draft loop submits
+    /// each of its draft steps as soon as built (one submission per drafted
+    /// token), off leaves only step zero (one per round), and the emitted
+    /// target tokens are identical.
+    @Test func statelessEarlyDraftSubmissionOverlapsEveryDraftStepWithExactTokens() async throws {
+        let fixture = try makeFixture()
+        let prompt = makePromptTokens(length: 14, seed: 431, vocabSize: vocabSize)
+        let probe = try await baseline(fixture, prompt: prompt, maxTokens: 20)
+        let maxTokens = 14
+        func engine(earlySteps: Bool) -> EngineV2 {
+            let scripted = CBv2ParityScriptedDrafter(
+                script: probe.tokens, promptLength: prompt.count, offset: 0,
+                vocabSize: vocabSize, target: fixture.target,
+                earlyDraftSubmission: true)
+            let engine = makeEngine(
+                target: fixture.target, drafter: scripted, fixedDepth: k)
+            engine.loopForTesting.mtp?.earlyDraftStepsEnabled = earlySteps
+            return engine
+        }
+        let offEngine = engine(earlySteps: false)
+        let off = try await run(offEngine, request(id: 1, prompt: prompt, maxTokens: maxTokens))
+        let offMetrics = try #require(offEngine.mtpMetricsSnapshot())
+        await offEngine.shutdown()
+        let onEngine = engine(earlySteps: true)
+        let on = try await run(onEngine, request(id: 2, prompt: prompt, maxTokens: maxTokens))
+        let onMetrics = try #require(onEngine.mtpMetricsSnapshot())
+        await onEngine.shutdown()
+
+        #expect(off.tokens == Array(probe.tokens.prefix(maxTokens)))
+        #expect(on.tokens == off.tokens)
+        #expect(onMetrics.rounds > 0)
+        #expect(onMetrics.rounds == offMetrics.rounds)
+        #expect(offMetrics.draftedTokens == onMetrics.draftedTokens)
+        #expect(offMetrics.earlyDraftSubmissions == offMetrics.rounds)
+        #expect(onMetrics.earlyDraftSubmissions == onMetrics.draftedTokens)
+        #expect(onMetrics.draftedTokens > onMetrics.rounds)
     }
 
     @Test func adversarialDrafterEmitsTargetCorrection() async throws {
