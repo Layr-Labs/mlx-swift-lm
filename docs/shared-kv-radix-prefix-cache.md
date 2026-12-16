@@ -71,9 +71,10 @@ Owner salt is enforced at the backend boundary, not left to caller memory:
 whitespace-only `cacheSalt` yields no probe/hit, no publication and a refused
 fork. A provider that explicitly wants one unscoped single-owner cache may set
 `requiresOwnerSalt: false`; it must never be used where multiple authenticated
-owners share a backend. Public publish/fork APIs require a nonempty
+owners share a backend. Public fork APIs require a nonempty
 authenticated salt under the default policy and accept tokens only as the
-caller's finalized row prefix (the engine supplies its own bound cursor).
+caller's finalized row prefix (the engine supplies its own bound cursor);
+`publishSharedRadixPrefix` additionally rejects speculative rows.
 
 ## Ownership and reservation conservation
 
@@ -185,10 +186,10 @@ uses ordinary row materialization.
   loop: `closeSharedRadixPrefixCache()` refuses future inserts and evicts every
   unpinned leaf, `evictUnpinnedSharedRadixLeaves()` reclaims unpinned leaves,
   and `evictSharedRadixPrefixCache(bytesNeeded:)` evicts until a byte target is
-  met. A node still pinned by a live row stays after close; `release(_:)`
-  drains unpinned leaves automatically once the cache is closed, so releasing
-  rows after close returns the remaining reservation. Ordinary engine shutdown
-  releases rows first.
+  met. A node still pinned by a live row stays after close; the common release
+  path (`release(_:)` / `releaseRowsAfterValidation`) drains unpinned leaves
+  automatically once the cache is closed, so releasing rows after close returns
+  the remaining reservation. Ordinary engine shutdown releases rows first.
 - Lookups/probes are safe from the submit thread; all owner callbacks and all
   mutations run on the engine queue, matching `PagedKVPool`'s thread affinity.
 - Publishing/evicting does not read or write KV values; no kernel numerics

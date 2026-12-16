@@ -593,8 +593,8 @@ struct CBv2SharedRadixPrefixCacheTests {
         // permanently unevictable node and no reservation leak.
         backend.release(donor.state)
         #expect(backend.pool.bytesReserved == 4 * pageBytes)
-        let closed = backend.closeSharedRadixPrefixCache()
-        #expect(closed.nodes == 2)
+        let evicted = backend.evictUnpinnedSharedRadixLeaves()
+        #expect(evicted.nodes == 2)
         #expect(backend.pool.bytesReserved == 0)
         #expect(backend.residentPrefixCacheStats?.blockCount == 0)
         let group = backend.pool.group(backend.pool.groupKey(forLayer: 0))

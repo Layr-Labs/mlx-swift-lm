@@ -1225,7 +1225,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// handle and releases it through the normal table lifecycle.
     func adoptSharedPages(
         _ handles: [PagedKVPageHandle], storedThrough: Int, cursor: Int,
-        frozenThrough: Int, sharedReservationCredit: Int = 0
+        frozenThrough: Int, sharedReservationCredit: Int = 0,
+        protectSharedPrefixThrough: Int? = nil
     ) {
         precondition(windowSize == nil, "shared-page adoption is full-attention only")
         precondition(
@@ -1237,6 +1238,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(cursor >= 0 && cursor <= storedThrough)
         precondition(frozenThrough == 0 || frozenThrough == storedThrough)
         precondition(frozenThrough == 0 ? cursor == storedThrough : cursor <= frozenThrough)
+        precondition(
+            protectSharedPrefixThrough.map { $0 > 0 && $0 <= storedThrough } ?? true)
         for handle in handles {
             precondition(handle.group == groupKey && pool.isValid(handle))
         }
@@ -1250,7 +1253,10 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         absoluteOffset = cursor
         writtenHighWater = storedThrough
         frozenHighWater = frozenThrough
-        sharedPrefixProtectedThrough = max(sharedPrefixProtectedThrough, storedThrough)
+        if let protectSharedPrefixThrough {
+            sharedPrefixProtectedThrough = max(
+                sharedPrefixProtectedThrough, protectSharedPrefixThrough)
+        }
         if sharedReservationCredit > 0 {
             grantSharedPageCredit(sharedReservationCredit)
         }

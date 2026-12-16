@@ -186,7 +186,8 @@ extension PagedKVBackend {
                 row.adoptSharedPages(
                     pages, storedThrough: storedThrough, cursor: plan.replayStart,
                     frozenThrough: storedThrough,
-                    sharedReservationCredit: credits[index] ?? 0)
+                    sharedReservationCredit: credits[index] ?? 0,
+                    protectSharedPrefixThrough: storedThrough)
             }
             states.append(row)
         }
@@ -352,7 +353,8 @@ extension PagedKVBackend {
             row.adoptSharedPages(
                 pages, storedThrough: tokenCount, cursor: tokenCount,
                 frozenThrough: tokenCount,
-                sharedReservationCredit: adoptCredits[index] ?? 0)
+                sharedReservationCredit: adoptCredits[index] ?? 0,
+                protectSharedPrefixThrough: tokenCount)
             states.append(row)
         }
         // The source rows now share their committed prefix with the fork or
@@ -428,6 +430,7 @@ extension PagedKVBackend {
     ) -> Int {
         guard let sharedRadixIndex, sharedRadixLayoutEligible,
             sharedRadixIndex.acceptsOwnerSalt(cacheSalt),
+            state.allSatisfy({ ($0 as? PagedSequenceKV)?.speculativeBase == nil }),
             tokenCount > 0, tokens.count >= tokenCount
         else {
             return 0
