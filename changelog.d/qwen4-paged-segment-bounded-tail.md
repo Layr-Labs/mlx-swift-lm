@@ -10,7 +10,10 @@
   passes drop from two to one on the affected boundaries. Unset or any value
   other than `1` (and `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64`) keeps the parent
   layout byte for byte. Padded tails are charged at their padded range (poison
-  page + reused class), add at most `quantum - 1` usable pages per group over
-  the parent layout, and are part of checkpoint storage identity; checkpoints
-  written under one layout refuse the other. Provider forwarding via
+  page + reused class) and add at most `quantum - 1` usable pages per group
+  over the parent layout. The paged checkpoint storage plan is built with the
+  pool's policy and `PagedKVGroup.planImport` rejects a mismatched staging
+  layout; normal EngineV2 imports derive both sides from one pool config, so
+  the guard is defense in depth, while provider checkpoint storage identity
+  binds `storage.segmentTailPolicy` when non-parent. Provider forwarding via
   `LaunchAgent.inferencePassthroughEnvKeys`; M5 throughput qualification unrun.

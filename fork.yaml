@@ -209,8 +209,9 @@ def:
             qualified unquantized M5 A3B pools with the 512 MiB target) uses full segments
             plus one bounded-quantum tail padded to `maximumUsablePages / 64` usable pages
             for demands past one full segment, keeping the minimum segment count and gather
-            binding passes; padded ranges are charged and checkpoint import rejects the
-            other layout, while the parent power-of-two layout is unchanged when off.
+            binding passes; padded ranges are charged, the storage plan carries the policy
+            and `planImport` rejects a mismatched staging layout, while the parent
+            power-of-two layout is unchanged when off.
             `docs/runtime-kv-quantization.md` defines the storage and completion contracts.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"
