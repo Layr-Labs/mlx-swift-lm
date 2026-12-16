@@ -781,6 +781,8 @@ private final class CBv2FirstTokenDeadlineOperation: @unchecked Sendable {
 struct CBv2DonationIntent {
     let requestID: CBv2RequestID
     let tokens: [Int]
+    /// Complete export can include the final sample, which has no resident KV.
+    var confirmedTokens: [Int]? = nil
     let cacheSalt: String?
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true

@@ -539,6 +539,12 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
                 complete.append((id, positions))
                 lock.unlock()
             }
+            func published(_ id: CBv2RequestID, resident prompt: Int, complete terminal: Int) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return resident.contains { $0.0 == id && $0.1.contains(prompt) }
+                    && complete.contains { $0.0 == id && $0.1.contains(terminal) }
+            }
         }
         let receipts = ReceiptTracker()
         engine.setResidentPrefixPublicationHandler { receipts.recordResident($0, $1) }
@@ -609,6 +615,21 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         store.finishPublicationCallbacks(engine: engine)
         // Verify no L1 pin leaked when L2 won the tie-break.
         XCTAssertEqual(engine.hybridPrefixCache?.resizeReservation(to: 0), 0)
+        _ = engine.hybridPrefixCache?.resizeReservation(to: 8 << 20)
+        engine.loopForTesting.onEngineQueueSync {
+            engine.completeCheckpointCapture?.terminalGeneratedEnabledOverride = true
+        }
+        // The final sample has no KV. L1 keeps the prompt while L2 exports through 512.
+        let generated = await cbv2SchedCollect(
+            try engine.submit(CBv2Request(
+                id: .init(505), promptTokens: Array(repeating: 1, count: 255), maxTokens: 258,
+                cacheSalt: "generated", prefixCacheReceiptID: .init(1505))))
+        XCTAssertEqual(generated.finishReason, .length)
+        store.finishPublicationCallbacks(engine: engine)
+        let both = await cbv2SchedWait {
+            receipts.published(.init(1505), resident: 255 / chunk * chunk, complete: 512)
+        }
+        XCTAssertTrue(both, "terminal export must not displace the resident prompt receipt")
         XCTAssertEqual(backend.bytesReserved, 0)
         await engine.shutdown()
     }

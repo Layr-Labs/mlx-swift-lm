@@ -387,6 +387,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                 try nativeWork.retain(arrays: captures.flatMap(\.evaluationRoots), owners: captures)
             } catch { return }
         }
+        let tokens = intent.confirmedTokens ?? intent.tokens
         var exports: [CBv2CompleteCheckpointExport] = []
         if !intent.allowsCompletePublication {
             for capture in captures {
@@ -400,15 +401,15 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                     if let checkpoint = capture.contiguous {
                         source = try checkpoint.export(
                             codec: codec, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else if let checkpoint = capture.historical {
                         source = try codec.exportHistorical(
                             checkpoint: checkpoint, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else if let checkpoint = capture.checkpoint {
                         source = try codec.export(
                             checkpoint: checkpoint, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else {
                         throw CBv2CompleteCheckpointError.incompatibleCheckpoint
                     }
@@ -426,17 +427,17 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                 if let checkpoint = capture.contiguous {
                     exports.append(
                         try checkpoint.export(
-                            codec: codec, state: state, tokens: intent.tokens,
+                            codec: codec, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else if let checkpoint = capture.historical {
                     exports.append(
                         try codec.exportHistorical(
-                            checkpoint: checkpoint, state: state, tokens: intent.tokens,
+                            checkpoint: checkpoint, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else if let checkpoint = capture.checkpoint {
                     exports.append(
                         try codec.export(
-                            checkpoint: checkpoint, state: state, tokens: intent.tokens,
+                            checkpoint: checkpoint, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else {
                     continue
@@ -467,7 +468,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         let hasExports = !exports.isEmpty
         let batch = CBv2CompleteCheckpointPublication(
             captures: captures, exports: exports, receiptID: intent.receiptID,
-            tokens: intent.tokens, cacheSalt: intent.cacheSalt,
+            tokens: tokens, cacheSalt: intent.cacheSalt,
             nativeWork: nativeWork, onRetired: onRetired, completion: completion)
         queue.async { [self] in
             if let nativeWork {

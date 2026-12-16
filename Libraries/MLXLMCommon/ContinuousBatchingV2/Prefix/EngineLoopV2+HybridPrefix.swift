@@ -266,18 +266,17 @@ extension EngineLoopV2 {
             && rec.request.permitsHybridCheckpoint(
                 layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
         guard hasComplete || allowsHybrid else { return nil }
-        var tokens = rec.request.promptTokens
-        if normalFinish, hasComplete, let capture = completeCheckpointCapture,
-            capture.terminalGeneratedEnabled, capture.hasTerminalCheckpoint(requestID: rec.id),
-            rec.tokens.count > tokens.count, rec.tokens.starts(with: tokens)
-        {
-            // The provider needs the last sampled token after the deepest block.
-            tokens = rec.tokens
-        }
         var intent = CBv2DonationIntent(
-            requestID: rec.id, tokens: tokens,
+            requestID: rec.id, tokens: rec.request.promptTokens,
             cacheSalt: rec.request.checkpointCacheSalt,
             receiptID: rec.request.prefixCacheReceiptID)
+        if normalFinish, hasComplete, let capture = completeCheckpointCapture,
+            capture.terminalGeneratedEnabled, capture.hasTerminalCheckpoint(requestID: rec.id),
+            rec.tokens.count > intent.tokens.count, rec.tokens.starts(with: intent.tokens)
+        {
+            // The provider needs the last sampled token after the deepest block.
+            intent.confirmedTokens = rec.tokens
+        }
         intent.allowsCompletePublication = hasComplete && normalFinish
         intent.allowsHybridPublication = allowsHybrid
         return intent
