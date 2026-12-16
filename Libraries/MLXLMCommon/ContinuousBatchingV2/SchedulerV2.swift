@@ -750,8 +750,9 @@ public final class SchedulerV2 {
             if !claimStep, deferredBlockRequestID == nil { deferredBlockRequestID = rec.id }
         }
         /// The fixed-grid finishing claim (`finishingPromptsClaimUnderFixedGrid`)
-        /// for a head waiter held by the partial cap: a text prompt with no prefix
-        /// reuse whose whole remainder lies in one grid cell, while every
+        /// for a head waiter held by the partial cap: a text prompt (a
+        /// prefix-reuse plan allowed when its clamped whole remainder stays in
+        /// the cell) whose whole remainder lies in one grid cell, while every
         /// mid-prefill row has room for one more pass.
         func armFixedGridFinishingClaim(_ rec: CBv2ScheduledRequest) {
             // Company-invariant grid only (`disarmsSoloStripe`, EngineV2): there
@@ -1221,15 +1222,25 @@ public final class SchedulerV2 {
     }
 
     /// Whether `rec` may take a fixed-grid finishing claim: a waiting text
-    /// prompt (no media, no prefix reuse, no pending samples) whose whole
-    /// remainder lies in ONE cell of the grid, so its partition is the one it
-    /// has alone.
+    /// prompt (no media, no pending samples; a prefix-reuse plan may claim
+    /// when its whole remainder survives the plan's own chunk clamp) whose
+    /// whole remainder lies in ONE cell of the grid, so its partition is the
+    /// one it has alone.
     static func claimsWholeCell(_ rec: CBv2ScheduledRequest, grid: Int) -> Bool {
         let end = rec.request.promptTokens.count
         let start = rec.numComputedTokens
-        return grid > 0 && rec.request.multimodal == nil && rec.multimodalBlocks.isEmpty
-            && rec.prefixReusePlan == nil && rec.pendingSamples == 0
-            && start < end && rec.remainingTokens == end - start && start / grid == (end - 1) / grid
+        let remainder = end - start
+        guard
+            grid > 0 && rec.request.multimodal == nil && rec.multimodalBlocks.isEmpty
+                && rec.pendingSamples == 0
+                && start < end && rec.remainingTokens == remainder
+                && start / grid == (end - 1) / grid
+        else { return false }
+        guard let plan = rec.prefixReusePlan else { return true }
+        // A recurrent stride without a prompt length cannot be bounded by
+        // `clampedChunk`; keep it fail-closed.
+        if plan.recurrentChunkSize != nil, plan.recurrentPromptLength == nil { return false }
+        return plan.clampedChunk(start: start, proposed: remainder) == remainder
     }
 
     /// Admits the fixed-grid finishing claim's row whole: its remainder, which
@@ -1255,20 +1266,29 @@ public final class SchedulerV2 {
         if let capacity {
             let reservationTokens = rec.capacityTokensForChunk(
                 start: rec.numComputedTokens, count: chunk)
-            do {
-                if reservationTokens > 0 {
+            let reservationBytes =
+                rec.prefixReusePlan?.capacityBytesForChunk(
+                    start: rec.numComputedTokens, count: chunk) ?? 0
+            if reservationTokens > 0 || reservationBytes > 0 {
+                do {
                     try capacity.reserve(
-                        id: rec.id, additionalTokens: reservationTokens, additionalBytes: 0)
+                        id: rec.id, additionalTokens: reservationTokens,
+                        additionalBytes: reservationBytes)
+                } catch {
+                    return nil  // no preemption on behalf of WAITING requests
                 }
-            } catch {
-                return nil  // no preemption on behalf of WAITING requests
             }
         }
         // The chunk size the row records when it runs alone (`prefillChunkCap`
-        // for a text row without reuse under the company-invariant grid), so
-        // its recurrent checkpoint metadata matches its alone run.
-        rec.plannedPrefillChunkSize = max(
-            config.plainPrefillChunkSize(hasBidirectionalBlocks: false), grid)
+        // for a text row): a reuse plan's forced stride when it has one, else
+        // the company-invariant grid (or the plain chunk above it), so its
+        // recurrent checkpoint metadata matches its alone run.
+        if let stride = rec.prefixReusePlan?.recurrentChunkSize {
+            rec.plannedPrefillChunkSize = stride
+        } else {
+            rec.plannedPrefillChunkSize = max(
+                config.plainPrefillChunkSize(hasBidirectionalBlocks: false), grid)
+        }
         waiting.remove(at: wIdx)
         rec.status = .running
         rec.numComputedTokens += chunk

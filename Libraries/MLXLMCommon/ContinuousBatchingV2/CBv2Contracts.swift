@@ -949,9 +949,10 @@ public struct CBv2SchedulerConfig: Sendable {
     /// chunk grid (`SchedulerV2.fixedPrefillChunkGrid` with `disarmsSoloStripe`,
     /// e.g. Qwen4-35B-A3B's), where a cell runs whole or waits and the lone
     /// cell of a step is the mid-prefill row's, so a short prompt would wait
-    /// for the long prompt's whole remainder. A waiting text prompt (no media,
-    /// no prefix reuse) whose WHOLE remainder lies in one grid cell, behind a
-    /// full complement of partial prefills, claims the next step's cell: it is
+    /// for the long prompt's whole remainder. A waiting text prompt (no media;
+    /// a prefix-reuse plan may claim when its clamped whole remainder stays in
+    /// the cell) whose WHOLE remainder lies in one grid cell, behind a full
+    /// complement of partial prefills, claims the next step's cell: it is
     /// admitted first, beside one token for every live decode row (else the
     /// claim is dropped and it waits as before), and finishes its prompt in
     /// that step; the mid-prefill row's next cell waits one step. Every prompt keeps the cuts it has
@@ -961,9 +962,10 @@ public struct CBv2SchedulerConfig: Sendable {
     /// and each mid-prefill row is passed by at most
     /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` claims, which bounds its
     /// extra wait. The first-token projection charges supported fixed-grid
-    /// claims and declines ambiguous claim forecasts. Off unless
-    /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID` is on; a host may also set
-    /// it here.
+    /// claims (including a live MTP decode row's 1+k width and a prefix-reuse
+    /// plan's clamp/capacity) and declines ambiguous claim forecasts. Off in
+    /// the SDK unless `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID` is on (the
+    /// provider turns it on by default); a host may also set it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
     /// Max queue depth before rejecting with capacity error.
@@ -1006,7 +1008,8 @@ public struct CBv2SchedulerConfig: Sendable {
 
     /// `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID`: `1`, `true`, `yes` or
     /// `on` (trimmed, any case) turns `finishingPromptsClaimUnderFixedGrid` on;
-    /// unset or any other value leaves it off. Read once per process.
+    /// unset or any other value leaves it off (the provider's SDK defaults set
+    /// it to `1`). Read once per process.
     public static let envFinishingPromptsClaimUnderFixedGrid = finishingPromptLaneOnGrid(
         environment: ProcessInfo.processInfo.environment)
 

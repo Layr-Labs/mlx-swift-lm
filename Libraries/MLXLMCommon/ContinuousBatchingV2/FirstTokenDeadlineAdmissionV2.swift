@@ -554,32 +554,43 @@ extension SchedulerV2 {
         if claimGrid != nil {
             // A deferred block owns first priority. Do not spend a pending
             // claim or predict a release from external admission backpressure.
+            // Prefix-reusing rows are modeled with their plan's chunk clamp
+            // and capacity charge; a recurrent stride without a prompt length
+            // cannot be bounded and stays unforecastable.
             guard deferredBlockRequestID == nil, !admissionHeld,
                 inFlightByID.count == inFlightAssignments.count,
                 inFlightByID.keys.allSatisfy({ runningIDs.contains($0) }),
                 (running + waiting).allSatisfy({
-                    $0.prefixReusePlan == nil && $0.request.multimodal == nil
+                    $0.request.multimodal == nil
                         && $0.multimodalBlocks.isEmpty && $0.recurrentChunkWaits < 3
                         && $0.tokens.count >= $0.request.promptTokens.count
                         && ($0.tokens.count == $0.request.promptTokens.count
                             || $0.numComputedTokens >= $0.request.promptTokens.count)
+                        && ($0.prefixReusePlan?.recurrentChunkSize == nil
+                            || $0.prefixReusePlan?.recurrentPromptLength != nil)
                 }), waiting.allSatisfy({ $0.pendingSamples == 0 && $0.generatedTokenCount == 0 })
             else { return .unbounded(reason: .unsupportedScheduler) }
         }
 
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
-            // Text-only, no reuse or unconfirmed waiter samples (above).
-            guard
-                row.computedTokens < row.promptTokens && row.knownTokens == row.promptTokens
-                    && row.computedTokens / grid == (row.promptTokens - 1) / grid
+            // Text-only, no unconfirmed waiter samples (above). A reuse plan
+            // must keep the whole remainder in this cell after its clamp.
+            guard row.computedTokens < row.promptTokens, row.knownTokens == row.promptTokens,
+                row.computedTokens / grid == (row.promptTokens - 1) / grid
             else { return false }
             // A whole-cell prompt the near-prompt-end demanded cut would split
             // does not finish in a claim step.
-            return config.demandedLatestCheckpointCut(
-                promptTokens: row.promptTokens, hintTokens: row.checkpointTargetTokens,
-                computedTokens: row.computedTokens,
-                proposed: row.promptTokens - row.computedTokens,
-                requestAllowsCheckpoint: row.requestAllowsCheckpoint) == nil
+            guard
+                config.demandedLatestCheckpointCut(
+                    promptTokens: row.promptTokens, hintTokens: row.checkpointTargetTokens,
+                    computedTokens: row.computedTokens,
+                    proposed: row.promptTokens - row.computedTokens,
+                    requestAllowsCheckpoint: row.requestAllowsCheckpoint) == nil
+            else { return false }
+            guard let plan = row.prefixReusePlan else { return true }
+            if plan.recurrentChunkSize != nil, plan.recurrentPromptLength == nil { return false }
+            let remainder = row.promptTokens - row.computedTokens
+            return plan.clampedChunk(start: row.computedTokens, proposed: remainder) == remainder
         }
 
         func midPrompt(_ key: CBv2RequestID) -> Bool {
@@ -1032,6 +1043,9 @@ extension SchedulerV2 {
             func chunkCap(for rowID: CBv2RequestID) -> Int {
                 if let row = rows[rowID], let cell = gridCell(for: row) { return cell }
                 if let grid = claimGrid {
+                    if let stride = rows[rowID]?.prefixReusePlan?.recurrentChunkSize {
+                        return stride
+                    }
                     return max(grid, config.plainPrefillChunkSize(hasBidirectionalBlocks: false))
                 }
                 return rows[rowID]?.prefixReusePlan?.recurrentChunkSize
@@ -1071,6 +1085,28 @@ extension SchedulerV2 {
                 return n
             }
 
+            /// The scheduler's `snappedChunkTokens` clamp then `gridChunk`
+            /// under the claim grid. Nil fails closed for an unmodelable
+            /// recurrent stride; a zero clamp with a recurrent plan is
+            /// reported by the caller.
+            func claimGridChunk(
+                _ row: CBv2ProjectionRow, proposed: Int, grid: Int
+            ) -> Int? {
+                let clamped: Int
+                if let plan = row.prefixReusePlan {
+                    if plan.recurrentChunkSize != nil, plan.recurrentPromptLength == nil {
+                        return nil
+                    }
+                    clamped = plan.clampedChunk(start: row.computedTokens, proposed: proposed)
+                } else {
+                    clamped = proposed
+                }
+                if clamped == 0, row.prefixReusePlan?.recurrentChunkSize != nil {
+                    return nil
+                }
+                return gridCount(row, proposed: clamped, grid: grid)
+            }
+
             /// Mirrors `SchedulerV2.gridChunk`'s near-prompt-end cut: the
             /// cell that crosses the aligned boundary ends on it instead.
             func gridCountCut(_ row: CBv2ProjectionRow, _ count: Int) -> Int {
@@ -1097,11 +1133,11 @@ extension SchedulerV2 {
             }
 
             if let grid = claimGrid {
-                // A speculative width can change which rows fit after the
-                // reserve. Never forecast that order from an upper bound.
-                guard !hasDecodeWork || speculationPlanner == nil || speculationLimit == 0 else {
-                    return .unbounded(reason: .unsupportedScheduler)
-                }
+                // A claim beside live speculative decode rows is priced by the
+                // per-row 1+min(upper bound, depth ceiling) charge below, with
+                // the scheduler's plain-1 fallback when that width does not fit
+                // the remaining budget. A claim step that cannot seat every
+                // decode row still refuses below (fail-closed).
                 if let key = claim, !promptWorkHeld {
                     claim = nil
                     if let index = waitingIDs.firstIndex(of: key), var row = rows[key],
@@ -1175,8 +1211,9 @@ extension SchedulerV2 {
                     }
                     let proposed = min(
                         remaining, chunkCap(for: runningID), budget, prefillHeadroom())
-                    count = gridCountCut(
-                        row, gridCount(row, proposed: proposed, grid: grid))
+                    guard let gridded = claimGridChunk(row, proposed: proposed, grid: grid)
+                    else { return .unbounded(reason: .prefixGeometryBlocked) }
+                    count = gridCountCut(row, gridded)
                 } else if isPrefill {
                     count = min(remaining, chunkCap(for: runningID), budget)
                     if prefillCap != nil {
@@ -1302,8 +1339,9 @@ extension SchedulerV2 {
                     else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
-                    count = gridCountCut(
-                        row, gridCount(row, proposed: count, grid: grid))
+                    guard let gridded = claimGridChunk(row, proposed: count, grid: grid)
+                    else { return .unbounded(reason: .prefixGeometryBlocked) }
+                    count = gridCountCut(row, gridded)
                 } else {
                     count = prefixClamp(row: &row, proposed: count)
                 }
