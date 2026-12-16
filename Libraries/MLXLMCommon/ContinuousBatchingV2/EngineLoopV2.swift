@@ -6007,6 +6007,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeShutdownState?.retireCompleted(step.nativeRootIDs)
         for work in step.mimoKeyRangeWork { work.retireCompletedGraph() }
         releaseCompletedNativeRetiredRows()
+        finishAllocatorGovernorStep(step)
     }
 
     /// Refresh each live participant's progress lease and its reconciled usage
