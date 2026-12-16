@@ -313,8 +313,8 @@ softcap run unchanged.
   candidate rows (`take` copies about 3 KB per candidate, read again by the
   exact projection) plus three host readbacks. Multi-row reads the proxy once
   for all rows but exacts the union of each row's candidates, so exact-stage
-  work scales with rows; sampled rows also pay log/noise score work and extra
-  readbacks. If the margin or candidate cap declines, the step runs the proxy
+  work scales with rows; sampled rows also pay log/noise score work and larger
+  readback payloads. If the margin or candidate cap declines, the step runs the proxy
   plus the full projection, so repeated uncertain steps can be slower than the
   parent. Candidate counts and fallback counters are the telemetry to watch. No
   speedup is claimed here; measure on the target hardware before citing one.

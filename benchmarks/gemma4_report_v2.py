@@ -196,6 +196,8 @@ def validate_cell(r, configs):
             "certified_steps", "certified_rows", "offers", "certified", "fallbacks",
             "greedy_offers", "greedy_certified", "greedy_fallbacks",
             "sampled_offers", "sampled_certified", "sampled_fallbacks",
+            "greedy_certified_steps", "greedy_certified_rows",
+            "sampled_certified_steps", "sampled_certified_rows",
         ):
             if r[key] != 0:
                 errors.append(f"baseline cell {key} must be 0")
