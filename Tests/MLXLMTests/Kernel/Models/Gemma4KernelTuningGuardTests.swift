@@ -503,7 +503,7 @@ extension KernelTests {
                 #"{"model_type": "gemma4_unified", "vocab_size": 128, "text_config": "#
                 + configJSON + "}"
             let config = try JSONDecoder().decode(
-                Gemma4Configuration.self, from: Data(wrapped.utf8))
+                MLXLLM.Gemma4Configuration.self, from: Data(wrapped.utf8))
             let model = Gemma4Model(config)
             let width = model.textModel.configuration.hiddenSize
             #expect(width == 192)
