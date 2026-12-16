@@ -133,7 +133,11 @@ struct Gemma4PagedMTPCommandBufferTests {
             for speculative in [false, true] {
                 var reference = [[Int]]()
                 for setting in ["0", nil] {
-                    target.enablesWakeAndSampling = Gemma4Wave4.idleWakeAndSampling(setting)
+                    target.wave4 = Gemma4Wave4(
+                        setting.map { ["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY": $0] } ?? [:])
+                    #expect(
+                        !target.cbv2WakesIdleEngine
+                            && !target.cbv2Capabilities.parallelArgMaxSampling)
                     let engine = try makeEngine(
                         target: target, drafter: speculative ? drafter : nil,
                         verification: .rectangular)
@@ -468,18 +472,22 @@ struct Gemma4PagedMTPCommandBufferTests {
         }
     }
 
-    @Test func gemma4ParallelArgMaxMatchesMLXAcrossChunkBoundaries() throws {
+    @Test(arguments: 2 ... 8)
+    func gemma4ParallelArgMaxMatchesMLXAcrossChunkBoundaries(batch: Int) throws {
         let vocab = 262_144
-        let cases: [(Float, Float, Float, Int32, Int32)] = [
+        let fixtures: [(Float, Float, Float, Int32, Int32)] = [
+            (-1, 1, 3, 262143, 0), (-1, 3, 3, 0, 0),
             (-1, 5, 5, 8191, 0), (-1, -0.0, 0.0, 8191, 0),
             (0, .infinity, .infinity, 8191, 1),
             (-.infinity, -.infinity, -.infinity, 0, 1),
             (0, .infinity, .nan, 8192, 1), (0, .nan, .nan, 8191, 1),
         ]
-        let values = cases.flatMap { fill, a, b, _, _ -> [Float] in
+        let cases = Array(fixtures.prefix(batch))
+        let values = cases.enumerated().flatMap { index, fixture -> [Float] in
+            let (fill, a, b, _, _) = fixture
             var row = [Float](repeating: fill, count: vocab)
-            row[8191] = a
-            row[8192] = b
+            row[index < 2 ? 0 : 8191] = a
+            row[index < 2 ? vocab - 1 : 8192] = b
             return row
         }
         for dtype in [DType.float32, .float16, .bfloat16] {
@@ -493,20 +501,20 @@ struct Gemma4PagedMTPCommandBufferTests {
     }
 
     @Test func gemma4DeclaresIdleWakeAndParallelArgMaxCapabilities() throws {
-        let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-        let enabled = setting == nil || setting == "1"
+        let enabled = Gemma4Wave4.current.idleWake
+        let parallel = Gemma4Wave4.current.parallelArgMax
         let textConfig = try targetConfig()
         let textModel = Gemma4TextModel(textConfig)
         #expect(textModel.cbv2WakesIdleEngine == enabled)
         #expect(textModel.cbv2IdleWakeLongBackoff == enabled)
         #expect(!textModel.cbv2IdleWakeCoalesce)
-        #expect(textModel.cbv2Capabilities.parallelArgMaxSampling == enabled)
+        #expect(textModel.cbv2Capabilities.parallelArgMaxSampling == parallel)
 
         let textAdapter = CBv2SteppableLanguageModelAdapter(textModel)
         #expect(textAdapter.cbv2WakesIdleEngine == enabled)
         #expect(textAdapter.cbv2IdleWakeLongBackoff == enabled)
         #expect(!textAdapter.cbv2IdleWakeCoalesce)
-        #expect(textAdapter.cbv2Capabilities.parallelArgMaxSampling == enabled)
+        #expect(textAdapter.cbv2Capabilities.parallelArgMaxSampling == parallel)
 
         let rootJSON = """
             {
@@ -540,6 +548,6 @@ struct Gemma4PagedMTPCommandBufferTests {
         #expect(wrapperAdapter.cbv2WakesIdleEngine == enabled)
         #expect(wrapperAdapter.cbv2IdleWakeLongBackoff == enabled)
         #expect(!wrapperAdapter.cbv2IdleWakeCoalesce)
-        #expect(wrapperAdapter.cbv2Capabilities.parallelArgMaxSampling == enabled)
+        #expect(wrapperAdapter.cbv2Capabilities.parallelArgMaxSampling == parallel)
     }
 }

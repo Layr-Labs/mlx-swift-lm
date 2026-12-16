@@ -415,12 +415,11 @@ struct Gemma4SharedTowerContractTests {
             MLXVLM.Gemma4Configuration.self,
             from: Data(vlmJSON(textQuantization: nil, rootQuantization: nil).utf8))
         let model = MLXVLM.Gemma4(config)
-        let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-        let enabled = setting == nil || setting == "1"
+        let enabled = Gemma4Wave4.current.idleWake
         #expect(model.cbv2WakesIdleEngine == enabled)
         #expect(model.cbv2IdleWakeLongBackoff == enabled)
         #expect(!model.cbv2IdleWakeCoalesce)
-        #expect(model.cbv2Capabilities.parallelArgMaxSampling == enabled)
+        #expect(model.cbv2Capabilities.parallelArgMaxSampling == Gemma4Wave4.current.parallelArgMax)
     }
 
     @Test("nested text_config quantization survives decode-encode-decode")

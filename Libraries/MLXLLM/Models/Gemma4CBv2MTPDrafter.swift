@@ -28,16 +28,23 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-enum Gemma4Wave4 {
-    static let setting = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-    static func idleWakeAndSampling(_ value: String?) -> Bool {
-        value == nil || value == "1"
+struct Gemma4Wave4: Sendable {
+    static let current = Gemma4Wave4(ProcessInfo.processInfo.environment)
+    let idleWake: Bool
+    let parallelArgMax: Bool
+    let rectAttention: Bool
+
+    init(_ environment: [String: String]) {
+        let master = environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
+        idleWake = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"]) == "1"
+        parallelArgMax = (master ?? environment["DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"]) == "1"
+        rectAttention = (master ?? environment["DARKBLOOM_GEMMA4_RECT_ATTENTION"]) == "1"
     }
 
-    static func rectangular(_ config: Gemma4TextConfiguration, setting: String?, gpu: String)
+    func rectangular(_ config: Gemma4TextConfiguration, gpu: String)
         -> Bool
     {
-        setting == "1" && gpu == "Apple M5 Ultra" && config.modelType == "gemma4_text"
+        rectAttention && gpu == "Apple M5 Ultra" && config.modelType == "gemma4_text"
             && gemma4SupportsProductionExpertTopology(config)
             && config.numAttentionHeads == 16 && config.numKeyValueHeads == 8
             && config.numGlobalKeyValueHeads == 2 && config.headDim == 256
@@ -78,9 +85,8 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
-        rectangularVerify = Gemma4Wave4.rectangular(
-            target.mtpConfiguration,
-            setting: Gemma4Wave4.setting, gpu: Qwen4ExpInexactOptIn.gpuName)
+        rectangularVerify = Gemma4Wave4.current.rectangular(
+            target.mtpConfiguration, gpu: Qwen4ExpInexactOptIn.gpuName)
     }
 
     // MARK: - CBv2MTPDrafter

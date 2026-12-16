@@ -4,9 +4,12 @@
   - `DARKBLOOM_GEMMA4_MTP_RECT_VERIFY=1` opts the Gemma 4 26B-A4B geometry on
     M5 Ultra into `prefersBatchedRectangularAttention` and
     `batchesVerifyColumnsAsDecodeRows` together. Unset keeps the parent B-wide
-    column loop with idle wake and parallel argmax on. `1` retains those two
-    speedups and enables rectangular attention on qualified models. `0` or
-    an invalid value disables all three. The command-buffer knob is independent.
+    column loop, idle polling and serial argmax. `1` enables idle wake, parallel
+    argmax and qualified rectangular attention. `0` or an invalid master value
+    disables all three, overriding diagnostics. With the master unset, enable
+    one diagnostic at a time using `DARKBLOOM_GEMMA4_IDLE_WAKE=1`,
+    `DARKBLOOM_GEMMA4_PARALLEL_ARGMAX=1` or `DARKBLOOM_GEMMA4_RECT_ATTENTION=1`.
+    The command-buffer knob is independent.
     Restart after changing these settings.
   - `PagedLayerCache.attendRectangularColumns` checks `PagedMTPBatchedColumns`
     (`PagedMultiQueryAttention`, single KV scan across verify columns) before
