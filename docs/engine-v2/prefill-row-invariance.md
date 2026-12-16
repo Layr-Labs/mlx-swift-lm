@@ -71,22 +71,26 @@ paged storage, production geometry 512-token chunks / 4,096-token solo stripe /
 checkpoints near each prompt end, 12 recorded conversations):
 
 - Research binary with process-wide MLX routes: 268/268 follow-ups and 17/17
-  first turns bit-equal to cold across both GPUs (M5 Max 205/205 + 12/12,
-  M3 Ultra 63/63 + 5/5), against stock 69/268 + 1/17. Median first-token
-  speedup 11.1x on M5 Max (0.86 s vs 11.2 s; total 8.22x) and 7.8x on M3 Ultra
-  (1.02 s vs 11.2 s; total 6.68x). Source: `local-research/2026-11-11-m5-fixed-route/FINDINGS.md`
-  §22.58–22.60 and `results/reuse-*`.
+  first turns bit-equal to a cold no-cache engine across both GPUs (M5 Max
+  205/205 + 12/12, M3 Ultra 63/63 + 5/5), against stock 69/268 + 1/17 (stock
+  already gives 10.31x/8.16x M5, 7.83x/6.70x M3: the speed is prefix reuse).
+  Median of per-turn cold/bank TTFT ratios 11.07x on M5 Max / 7.81x on M3
+  Ultra (ratio of medians 13.08x/10.92x); summed per-turn TTFT ratio 8.22x /
+  6.68x. Equality is over 8 greedy tokens + per-step top-20 log-prob bits
+  (B=1, MTP off). Source: `local-research/2026-11-11-m5-fixed-route/FINDINGS.md`
+  §22.58–22.60, `results/reuse-*`, and independent V10-PROVE recompute.
 - PR stack binary (this code shape, `DARKBLOOM_PREFILL_ROW_INVARIANCE=1` on the
-  old name): M3 Ultra reuse proof 63/63 + 5/5, 7.76x median / 6.69x total;
-  M3 bits census for 9B (all 128-aligned partitions equal today's 4,096-row
-  digest) and 27B (all five partitions equal today's digest); switch `0`
-  equals stock on every partition.
-- Cold cost (M3 Ultra, clean pass, medians): 6,000-token stripes +0.04%,
-  512/640 0.0%, 256 chunks +0.5%; 2,779 stripes 0.0%, 256 chunks +1.68% (raw
-  pass). No measurable cost on the M5 Max research timing (noisy shared GPU).
-- Denser checkpoints (M3 Ultra, sessions 0-2): 256-token checkpoints 40/40
-  exact, median first token 0.71 s vs 0.84 s, total speedup 7.53x vs 6.78x
-  (+11%). Stock gives 3/40.
+  old name): M3 Ultra reuse proof 63/63 + 5/5, 7.76x median / 6.69x summed
+  TTFT; M3 bits census for 9B (all 128-aligned partitions equal today's
+  4,096-row digest) and 27B (bits-only, 2 prompts, 5 partitions, 1 sample/arm;
+  no 27B reuse proof); switch `0` equals stock on every partition.
+- Cold cost (M3 Ultra, clean PR-binary pass, medians; old "+0.0–0.5%" claim is
+  disproven): 6,000-token stripes +0.04%, 512/640 0.0%, 256 chunks +0.5%;
+  2,779 stripes 0.0%, 256 chunks +1.7%. No measurable cost on the noisy M5 Max
+  research timing; M5 PR timing and contexts >8K unmeasured.
+- Denser checkpoints (M3 Ultra, sessions 0-2, separate baseline run):
+  256-token checkpoints 40/40 exact, median first token 0.71 s vs 0.84 s,
+  summed-TTFT speedup 7.53x vs 6.78x (+11%). Stock gives 3/40.
 
 Not re-measured in this port, and gaps found during review:
 
@@ -159,9 +163,10 @@ guarded bench runner (`BENCH_MLX_CACHE_GB=2`, `BENCH_MLX_MEMORY_GB=40` or 24 on
 M5 Max, `--kv-gb 4`, start at >= 60% memory free, watchdog at 48/32 GB
 resident). Expected: switch `0` equals the parent digests on every partition;
 switch `1` gives one digest for every 128-aligned partition equal to today's
-4,096-row digest for long chunks; M3 Ultra follow-up median 7.8x / M5 Max
-11.1x with 100% bit-equal follow-ups; cold cost within ±0.5% on stripes;
-256-token checkpoints +11% total with 40/40 exact.
+4,096-row digest for long chunks; M3 Ultra median per-turn follow-up TTFT
+ratio 7.8x / M5 Max 11.1x with 100% bit-equal follow-ups; cold cost within
+noise on stripes and up to +1.7% on all-256 chunks; 256-token checkpoints
++11% summed-TTFT speedup with 40/40 exact.
 
 1. Build `BenchCBv2` from this branch plus the census/reuse probes
    (`DARKBLOOM_CHUNK_CENSUS=1`, `DARKBLOOM_REUSE_PROOF=1`) and run bits-only
