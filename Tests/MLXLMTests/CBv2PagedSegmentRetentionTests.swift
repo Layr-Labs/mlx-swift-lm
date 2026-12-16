@@ -7,6 +7,33 @@ import Testing
 
 @Suite("CBv2 paged segment retention", .serialized)
 struct CBv2PagedSegmentRetentionTests {
+    @Test func failedWrapReclaimsMappingWithOrWithoutDestructor() {
+        for callsDestructor in [false, true] {
+            var releases = 0
+            let pages = CBv2HostPages(onRelease: { releases += 1 })
+            pages.transfer { payload in
+                if callsDestructor { CBv2HostPages.destroy(payload) }
+                return false
+            }
+            #expect(releases == 1)
+        }
+    }
+
+    @Test func successfulWrapTransfersUntilDestructorOrCopyFallback() {
+        for copied in [false, true] {
+            var releases = 0
+            var token: UnsafeMutableRawPointer?
+            CBv2HostPages(onRelease: { releases += 1 }).transfer { payload in
+                token = payload
+                if copied { CBv2HostPages.destroy(payload) }
+                return true
+            }
+            #expect(releases == (copied ? 1 : 0))
+            if !copied { CBv2HostPages.destroy(token!) }
+            #expect(releases == 1)
+        }
+    }
+
     private func kind(_ dim: Int = 64, kvHeads: Int = 1) -> CBv2LayerKind {
         CBv2LayerKind(attention: .full, headDim: dim, kvHeads: kvHeads, queryHeads: 2 * kvHeads)
     }
