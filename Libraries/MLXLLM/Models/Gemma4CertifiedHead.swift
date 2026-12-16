@@ -18,7 +18,7 @@
 // 2. At select time for one or more decode rows (`hidden` [R, K] bf16, R <= 8
 //    and below the MLX qmv row limit for this chip):
 //      a = quantizedMM(hidden, proxy)            (6-bit proxy logits, bf16)
-//      M_j = ((coef_j * ||h|| + 0.004 * |a_j|) / (1 - 0.004)) * 1.001 + 1e-6
+//      M_j = (coef_j * ||h|| * 1.004 + 0.008 * |a_j| / (1 - 0.004)) * 1.001 + 1e-6
 //    bounds the engine's pre-softcap full-head product:
 //      |A_engine_j - a_j| <= M_j.
 //    Endpoints a_j +/- M_j are widened outward and mapped through the
@@ -229,7 +229,17 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     static func safeBatchRows(columns: Int, vocabulary: Int) -> Int {
         let limit = qmvVectorLimit(columns: columns, vocabulary: vocabulary)
         guard limit > 2 else { return 1 }
-        return min(Gemma4CertifiedHead.maximumBatchRows, limit - 1)
+        var allowed = min(Gemma4CertifiedHead.maximumBatchRows, limit - 1)
+        // At M == 8, an aligned output width of 2048...8192 rows makes MLX's
+        // NAX split-K quantized matmul route eligible (tiles * 2 <= 256,
+        // M * N >= 16384) instead of dispatch_qmv; cap this geometry at 7 so the
+        // exact stage's gathered-row layout stays on the full head's kernel.
+        if allowed >= 8, columns % 64 == 0, vocabulary % 64 == 0,
+            vocabulary >= 2048, vocabulary <= 8192
+        {
+            allowed = 7
+        }
+        return allowed
     }
 
     /// `embedding`: the tied Gemma 4 head. Only an exact affine 8-bit
@@ -484,7 +494,7 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
             }
             if !greedy[r] {
                 let t = temperatureValues[r]
-                guard t.isFinite, t > 0,
+                guard t.isFinite, t >= 1e-5,
                     Self.raceMargin(temperature: Double(t), softcap: Double(softcap)).isFinite
                 else {
                     return uncertified(rows: rowCount)
@@ -539,21 +549,24 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         // Read the upper-score bounds, per-row best lower score and validity
         // in one sync.
         let bestLoArr = scoreLo.max(axis: -1)
-        let badArr: MLXArray
+        var badElements = logicalOr(
+            logicalOr(isNaN(scoreLo), isNaN(scoreHi)),
+            logicalOr(isInf(scoreLo), isInf(scoreHi)))
+        let badRange = logicalOr(
+            logicalOr(isNaN(rMin), isNaN(rMax)),
+            logicalOr(isInf(rMin), isInf(rMax)))
+        badElements = logicalOr(badElements, badRange)
         if sampled, let noiseArray {
-            let badScores = logicalOr(
-                logicalOr(isNaN(scoreLo), isNaN(scoreHi)),
-                logicalOr(isInf(scoreLo), isInf(scoreHi)))
+            // The sampler's Exp(1) noise is floored at 2^-33 and is at most
+            // about 16.6; accept a generous [2^-33, 2^24] window so the
+            // softmax/noise arithmetic cannot leave the score-margin proof.
             let badNoise = logicalOr(
                 logicalOr(isNaN(noiseArray), isInf(noiseArray)),
-                logicalNot(noiseArray .> Float(0)))
-            badArr = logicalOr(any(badScores, axis: -1), any(badNoise, axis: -1))
-        } else {
-            let badScores = logicalOr(
-                logicalOr(isNaN(scoreLo), isNaN(scoreHi)),
-                logicalOr(isInf(scoreLo), isInf(scoreHi)))
-            badArr = any(badScores, axis: -1)
+                logicalOr(
+                    noiseArray .< Float(0x1p-33), noiseArray .> Float(0x1p24)))
+            badElements = logicalOr(badElements, badNoise)
         }
+        let badArr = any(badElements, axis: -1)
         let boundCount = rowCount * vocabularySize
         let scorePacked = concatenated(
             [
@@ -615,6 +628,13 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         for (index, id) in unionIds.enumerated() { position[id] = index }
         var paddedIds = unionIds
         while paddedIds.count % 8 != 0 { paddedIds.append(unionIds[0]) }
+        // Keep the gathered width off the 64-row NAX split-K route: with M >= 8
+        // a padded N % 64 == 0 and 2048...8192 rows would make the exact stage
+        // use qmm_splitk_nax while the full head (N = vocab) stays on qmv_wide.
+        // An 8-row pad keeps N % 8 == 0 and makes N % 64 == 8.
+        if paddedIds.count % 64 == 0 {
+            for _ in 0 ..< 8 { paddedIds.append(unionIds[0]) }
+        }
         let paddedCount = paddedIds.count
         let idArray = MLXArray(paddedIds)
 
@@ -740,40 +760,33 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
             biases: quantizedBiases[0 ..< 1],
             groupSize: 64, bits: 8, mode: .affine, dtype: .float32)
         let hidden = w0.asType(.bfloat16).reshaped([1, columns])
-        let greedySel = select(hidden, greedy: [true], temperature: nil, noise: nil)
-        eval(greedySel.tokens, greedySel.nonFinite, greedySel.candidateCounts)
-        if rows > 1 && Gemma4CertifiedHeadGate.multiRowEnabled {
-            let warmRows = min(2, rows)
-            let hidden2 = concatenated(
-                Array(repeating: hidden, count: warmRows), axis: 0)
-            let batchSel = select(
-                hidden2, greedy: Array(repeating: true, count: warmRows),
+        let warmMaxRows =
+            Gemma4CertifiedHeadGate.multiRowEnabled ? rows : 1
+        for rowCount in 1 ... warmMaxRows {
+            let hiddenRows = concatenated(
+                Array(repeating: hidden, count: rowCount), axis: 0)
+            let greedySel = select(
+                hiddenRows, greedy: Array(repeating: true, count: rowCount),
                 temperature: nil, noise: nil)
-            eval(batchSel.tokens, batchSel.nonFinite, batchSel.candidateCounts)
+            eval(greedySel.tokens, greedySel.nonFinite, greedySel.candidateCounts)
         }
         if Gemma4CertifiedHeadGate.temperatureEnabled {
-            let warmRows = cumulativeWarmRaceRows()
-            if warmRows > 0 {
-                let hiddenRace = concatenated(
-                    Array(repeating: hidden, count: warmRows), axis: 0)
+            var raceRowCounts = [1]
+            if warmMaxRows > 1 { raceRowCounts.append(warmMaxRows) }
+            for rowCount in raceRowCounts {
+                let hiddenRows = concatenated(
+                    Array(repeating: hidden, count: rowCount), axis: 0)
                 let temperature = MLXArray(
-                    Array(repeating: Float(1), count: warmRows)
-                ).reshaped([warmRows, 1])
+                    Array(repeating: Float(1), count: rowCount)
+                ).reshaped([rowCount, 1])
                 let noise = MLXArray.ones(
-                    [warmRows, vocabularySize], dtype: .float32)
+                    [rowCount, vocabularySize], dtype: .float32)
                 let raceSel = select(
-                    hiddenRace, greedy: Array(repeating: false, count: warmRows),
+                    hiddenRows, greedy: Array(repeating: false, count: rowCount),
                     temperature: temperature, noise: noise)
                 eval(raceSel.tokens, raceSel.nonFinite, raceSel.candidateCounts)
             }
         }
         resetStatistics()
-    }
-
-    private func cumulativeWarmRaceRows() -> Int {
-        if rows > 1 && Gemma4CertifiedHeadGate.multiRowEnabled {
-            return min(2, rows)
-        }
-        return 1
     }
 }

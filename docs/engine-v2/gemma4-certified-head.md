@@ -191,7 +191,9 @@ rows.
    `excludedMax_r` is their largest `sHi`). The **union** of candidate rows
    across all rows is capped at `candidateCapacity` (default 65,536); exceeding
    the cap returns an uncertified selection rather than truncating the proof.
-   Candidates are padded to a multiple of 8 rows with a repeated index. The
+   Candidates are padded to a multiple of 8 rows with a repeated index, and an
+   extra 8-row pad is added when the width is a multiple of 64 so the exact
+   stage never becomes eligible for MLX's NAX split-K route at `M >= 8`. The
    selection has three synchronous host readbacks: (1) hidden norms and, for
    sampled steps, the temperature values; (2) the upper-score bounds, per-row
    best lower score and validity; (3) the gathered exact-stage arrays below.
