@@ -14,6 +14,7 @@ package final class CBv2PrefillLayerSlice {
     }
 
     let width: Int
+    let diagnosticOffset: Int
     var inputs: MLXArray?
     var states: [Int: CBv2RecurrentLayerState] = [:]
     package var limit = 0
@@ -21,7 +22,20 @@ package final class CBv2PrefillLayerSlice {
     package var attention = 0
     package var pending: (MLXArray, MLXArray, MLXArray)?
 
-    init(width: Int) { self.width = width }
+    init(width: Int, diagnosticOffset: Int = 0) {
+        self.width = width
+        self.diagnosticOffset = diagnosticOffset
+    }
+
+    func appendSubmissionRoots(
+        _ residual: (MLXArray, MLXArray, MLXArray), recurrent: [MLXArray],
+        caches: [CBv2AttendingLayerCache], to roots: inout [MLXArray]
+    ) {
+        roots += [residual.0, residual.1, residual.2]
+        roots += recurrent
+        // A seed-only neighbor won't collect the prompt's later write fence or sidecars.
+        roots += EngineLoopV2.cacheEvaluationRoots(caches)
+    }
 }
 
 struct CBv2MTPRowWork {
@@ -449,7 +463,8 @@ extension EngineLoopV2 {
                 ).reshaped([1, row.count])
             let caches = eagerCaches(rowStates: [kvStates[rec.id]!])
             let diagnosticOffset =
-                logitDiagnostic == nil ? 0 : Self.positionOffset(kvStates[rec.id]!)
+                rec.prefillSlice?.diagnosticOffset
+                ?? (logitDiagnostic == nil ? 0 : Self.positionOffset(kvStates[rec.id]!))
             let requirement: CBv2PrefillRequirement =
                 row.samples ? .lastPositionLogits : .evaluationOnly
             let output: MLXArray
@@ -518,7 +533,8 @@ extension EngineLoopV2 {
                         && multimodal == nil
                         && CBv2NativePagedMTPWork.current == nil)
                 {
-                    let slice = rec.prefillSlice ?? CBv2PrefillLayerSlice(width: row.count)
+                    let slice = rec.prefillSlice ?? CBv2PrefillLayerSlice(
+                        width: row.count, diagnosticOffset: diagnosticOffset)
                     slice.limit = sharing ? stride : Int.max
                     evaluation.resume(slice)
                 }
@@ -535,8 +551,9 @@ extension EngineLoopV2 {
                     rec.numComputedTokens = row.start
                     // Submit with this turn's decode. Its readback is the fence;
                     // don't also synchronously eval the suspended prompt.
-                    cacheInnerState += [pending.0, pending.1, pending.2]
-                    cacheInnerState += evaluation.suspend(slice)
+                    slice.appendSubmissionRoots(
+                        pending, recurrent: evaluation.suspend(slice), caches: caches,
+                        to: &cacheInnerState)
                     continue
                 }
                 rec.prefillSlice = nil

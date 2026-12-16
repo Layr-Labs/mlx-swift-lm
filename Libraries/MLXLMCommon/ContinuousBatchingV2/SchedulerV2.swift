@@ -1408,6 +1408,7 @@ public final class SchedulerV2 {
         if rec.status == .running { admissionHeld = false }
         running.removeAll { $0 === rec }
         waiting.removeAll { $0 === rec }
+        rec.prefillSlice = nil
         rec.status = .finished(reason)
         return rec
     }
