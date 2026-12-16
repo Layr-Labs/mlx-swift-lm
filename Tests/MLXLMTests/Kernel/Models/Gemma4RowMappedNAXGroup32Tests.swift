@@ -429,14 +429,9 @@ extension KernelTests {
 
             let dense = SwitchLinear(inputDims: 64, outputDims: 64, numExperts: 1, bias: false)
             let mxfp4 = QuantizedSwitchLinear(dense, groupSize: 32, bits: 4, mode: .mxfp4)
-            O.setParameters(
-                mxfp4,
-                [
-                    ("weight", O.alias(base[0].weight)), ("scales", O.alias(base[0].scales)),
-                    ("biases", O.alias(base[0].biases)),
-                ])
             mxfp4.train(false)
-            eval(mxfp4.weight, mxfp4.scales, mxfp4.biases!)
+            // mxfp4 has no affine biases; the mode guard rejects it before shapes.
+            eval(mxfp4.weight, mxfp4.scales)
             rejected(mxfp4, "mxfp4 mode")
 
             let biasValues = full(
@@ -451,6 +446,36 @@ extension KernelTests {
 
             rejected(
                 try O.child(base[0], index: 0, groupSize: 32, custom: true), "subclass")
+        }
+
+        @Test("valid parameter mapping preserves group32 eligibility")
+        func validParameterMappingKeepsEligibility() throws {
+            try #require(Device.defaultDevice().deviceType == .gpu)
+            let banks = O.banks(groupSize: 32, randomized: true, seedBase: 94500)
+            let gate = try O.child(banks[0], index: 0, groupSize: 32)
+            let up = try O.child(banks[1], index: 1, groupSize: 32)
+            let input = O.pairInputs()
+            let kernels = O.substituteKernels("valid_mapping")
+            #expect(
+                O.accepted(
+                    kernels, input.x, input.indices, gate: gate, up: up, groupSize32: true))
+            O.setParameters(
+                gate,
+                [
+                    ("weight", O.alias(banks[0].weight)),
+                    ("scales", O.alias(banks[0].scales)),
+                    ("biases", O.alias(banks[0].biases)),
+                ])
+            eval(gate.weight, gate.scales, gate.biases!)
+            #expect(gate.weight.shape == [128, 704, 352])
+            #expect(gate.scales.shape == [128, 704, 88])
+            #expect(gate.biases?.shape == [128, 704, 88])
+            #expect(
+                O.accepted(
+                    kernels, input.x, input.indices, gate: gate, up: up, groupSize32: true))
+            #expect(
+                !O.accepted(
+                    kernels, input.x, input.indices, gate: gate, up: up, groupSize32: false))
         }
 
         @Test("down projection admits group32 only behind the same switch")
