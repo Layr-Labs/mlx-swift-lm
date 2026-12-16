@@ -250,12 +250,11 @@ def build_env(args: argparse.Namespace, arm: str, extra_env: list[str]) -> dict[
 def default_bench_argv(
     args: argparse.Namespace, prompt_file: Path, render_date: str
 ) -> list[str]:
-    argv = [args.darkbloom_bin]
+    argv = [args.darkbloom_bin, "benchmark"]
     if args.config:
         argv.extend(["-c", args.config])
     argv.extend(
         [
-            "benchmark",
             "--runtime-generation",
             "--runtime-mtp",
             "--kv-backend",
@@ -1048,6 +1047,16 @@ def self_test() -> int:
     expect(run_order(1) == [("off", "p0"), ("default", "p1"), ("default", "p2"), ("off", "p3")], "BAAB order")
     expect(median([1.0, 3.0, 2.0]) == 2.0, "median")
     expect(finite_number(float("nan")) is None, "NaN rejected")
+    cfg_args = build_parser().parse_args(["--config", "/tmp/x.toml"])
+    cfg_argv = default_bench_argv(cfg_args, Path("/tmp/p.txt"), "2026-12-16")
+    expect(
+        cfg_argv[:4] == ["darkbloom", "benchmark", "-c", "/tmp/x.toml"],
+        "config option follows benchmark subcommand",
+    )
+    expect(
+        "--runtime-concurrency" in cfg_argv and cfg_argv[cfg_argv.index("--runtime-concurrency") + 1] == "1",
+        "default command requests B=1 concurrency",
+    )
 
     with tempfile.TemporaryDirectory(prefix="qwen4-copy-selftest-") as raw_temp:
         temp = Path(raw_temp)

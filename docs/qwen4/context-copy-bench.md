@@ -144,9 +144,10 @@ Self-test (no model, GPU or provider build):
 python3 scripts/bench-qwen4-context-copy.py --self-test
 ```
 
-It runs 27 assertions against synthetic concurrency and generation reports,
-including ABBA/BAAB order, parity, mismatch rejection, MTP-inactive rejection
-and env-arm protection (actual output: `self-test OK: 27 checks passed`).
+It runs 29 assertions against synthetic concurrency and generation reports,
+including ABBA/BAAB order, provider CLI argument order, parity, mismatch
+rejection, MTP-inactive rejection and env-arm protection (actual output:
+`self-test OK: 29 checks passed`).
 
 Example pilot command (once the companion provider binary and a cleared lab
 config at `/path/lab-provider.toml` exist):
@@ -258,7 +259,7 @@ failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
 Companion-provider benchmark invocation (the script builds this itself):
 
 ```bash
-darkbloom -c "$WORK/lab-provider.toml" benchmark \
+darkbloom benchmark -c "$WORK/lab-provider.toml" \
   --runtime-generation --runtime-mtp --runtime-concurrency 1 \
   --kv-backend paged --model qwen4-35b-a3b --max-tokens 256 \
   --runtime-prompt-file "$WORK/prompts/copy-quoted__01.txt" \
