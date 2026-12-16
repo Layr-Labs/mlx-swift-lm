@@ -472,7 +472,7 @@ extension KernelTests {
         @Test func pagedChunksOnTheGridKeepTheOneChunkBitsInTheScope() throws {
             let kind = fullKind(headDim: 256, kvHeads: 1, queryHeads: 4)
             let scale: Float = 1 / Float(256).squareRoot()
-            let total = 640
+            let total = 1280
             let prompt = Prompt(tokens: total, kind: kind, dtype: .bfloat16, seed: 19)
 
             func prefill(_ chunks: [Int], scoped: Bool) throws -> [MLXArray] {
@@ -496,7 +496,11 @@ extension KernelTests {
             }
 
             let whole = try prefill([total], scoped: true)[0]
-            for cuts in [[256, 384], [128, 384, 128]] {
+            let unscopedWhole = try prefill([total], scoped: false)[0]
+            #expect(
+                bitPatternIdentical(whole, unscopedWhole),
+                "a chunk already over the unscoped fused threshold keeps its route in the scope")
+            for cuts in [[256, 1024], [1024, 256], [128, 384, 256, 512]] {
                 let chunks = try prefill(cuts, scoped: true)
                 var start = 0
                 for (chunk, count) in zip(chunks, cuts) {
@@ -511,6 +515,14 @@ extension KernelTests {
                         #expect(bitPatternIdentical(a, b), "off NAX the scope keeps the blocks")
                     }
                 }
+            }
+            if MiMoV26NAXGatherQMM.naxAvailable {
+                let scopedShort = try prefill([256, 1024], scoped: true)
+                let unscopedShort = try prefill([256, 1024], scoped: false)
+                #expect(
+                    !bitPatternIdentical(scopedShort[0], unscopedShort[0])
+                        || !bitPatternIdentical(scopedShort[1], unscopedShort[1]),
+                    "on NAX the scope changes the 256-query chunk route")
             }
         }
     }

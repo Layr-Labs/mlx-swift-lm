@@ -184,18 +184,29 @@ def:
             `CBv2AttentionV1.mlxFusesCausalAttention` follows the scope). Paged prompt attention
             already blocks queries in 128s from the chunk start, so a prompt then has the same
             bits however it is cut on multiples of 128, and a prefix restored at such a position
-            continues a cold run bit for bit without a canonical prefill grid. Qualified: dense
-            `Qwen35Model` (Qwen 3.5 9B, Qwen 3.8 27B); MoE, Prism Hadamard, Gemma 4 and Qwen 4
-            return no family. Default off for every family (`defaultOn` is empty);
+            continues a cold run bit for bit without a canonical prefill grid. Qualified:
+            architecture-wide dense `Qwen35Model` / `Qwen35TextModel` with `numExperts == 0` (all
+            dense Qwen 3.5-family sizes/configs; only 9B and 27B measured, per-model census
+            required before production enablement); MoE, Prism Hadamard, Gemma 4 and Qwen 4 return
+            no family. Default off for every family (`defaultOn` is empty);
             `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE=1` turns qualified families on. The key prefix
-            enters the provider's complete-checkpoint `numericsFingerprint` filter, and `EngineV2`
-            appends `cacheIdentityToken(rows:)` to the in-memory hybrid prefix cache `buildID` when
-            on (`scopedHybridConfig(_:rows:)`). Decode rows,
-            mixed decode and prompt steps, MTP verification and drafts stay outside the scope;
-            MTP prompt (`prefill`) forwards are inside it. Configured chunk/stripe sizes must be
-            multiples of 128 or the scope stays off; with the scope on, T4 prompt-end sub-block
-            capture is refused at prompt ends off the 128 grid. Batch-invariant kernels (Thinking
-            Machines, 2025) applied to chunked prefill.
+            enters the provider's complete-checkpoint `numericsFingerprint` filter;
+            `cacheIdentityToken(rows:)` / `identityAdditionalNumerics(rows:)` let the provider
+            encode the engine's reference rows too, and `EngineV2` appends the token to the
+            in-memory hybrid prefix cache `buildID` when on (`scopedHybridConfig(_:rows:)`, exact
+            token match; metadata/provenance only, lookups do not key on `buildID`). Decode rows,
+            mixed decode and prompt steps, `.mixedFrontier` prompt rows, MTP verification and
+            non-prefill drafts stay outside the scope; MTP prompt (`prefill`) forwards, including
+            drafter prompt forwards, are inside it. With the scope on, the scheduler trims every
+            non-final prompt cut to the 128-token grid, checkpoint geometry rejects off-grid
+            recurrent capture boundaries (normal and chunk-grid branches), and T4 prompt-end
+            sub-block capture is refused at prompt ends off the 128 grid. Configured chunk sizes,
+            solo stripes, positive media ceilings, step budget (with per-decode-row reserve) and
+            mixed-step quota must all permit positive 128-grid cuts or the scope stays off.
+            Qualified evidence covers 128-aligned partitions; one-row products and short NAX tails
+            remain outside it. Batch-invariant kernels (Thinking Machines, 2025) applied to chunked
+            prefill. Qualification under concurrent load, MTP/mixed/restored-prefix parity, SPM
+            resolve and Metal CI remain unrun.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2PrefillRowInvariance.swift"
             - "Libraries/MLXLLM/Models/Qwen35PrefillRowInvariance.swift"
@@ -1283,7 +1294,11 @@ def:
         `Package.swift` points MLX at the Layr-Labs `mlx-swift` fork and adds the server, bench and
         test targets. Its native pin includes the current-pass barrier before fast Metal fence
         waits; this ordering correction does not qualify an installed distributed model. The pin
-        also carries the per-thread prefill-row scope (Layr-Labs/mlx-swift#78, Layr-Labs/mlx#71).
+        also carries the per-thread prefill-row scope from draft Layr-Labs/mlx-swift#78
+        (`6e3f4415`) on draft Layr-Labs/mlx#71 (`5d7fbfa0`). Both upstream PRs are marked "Draft,
+        not for merge yet"; do not merge this branch into shared main until they merge and both
+        pins re-point to merged SHAs, and keep the dependency in mind for rollback (unsetting the
+        switch keeps the scope off but leaves the pin).
         `patches/` carries the loader patches applied to that dependency; `.gitignore`
         keeps reference implementations out of the tree and `.gitattributes` protects the immutable
         benchmark prompt whose byte content is committed alongside its token IDs and receipts.

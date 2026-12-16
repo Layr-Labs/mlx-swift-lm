@@ -1015,6 +1015,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         }
         let prefillRowInvarianceRows = CBv2PrefillRowInvariance.engineRows(
             model: model, config: schedulerConfig)
+        if prefillRowInvarianceRows > 0 {
+            scheduler.promptChunkCutAlignment = CBv2PrefillRowInvariance.promptCutAlignment
+        }
         self.hybridPrefixCache =
             hybridEligible
             ? hybridPrefixCache.flatMap { config -> CBv2HybridPrefixCache? in

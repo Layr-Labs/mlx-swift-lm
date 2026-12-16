@@ -317,6 +317,30 @@ public final class SchedulerV2 {
     /// not fit runs within two steps; others take claims in running order.
     var prefillChunkAlignment: Int?
 
+    /// Grid that non-final prompt cuts end on while the opt-in chunk-invariant
+    /// prefill-row scope is on (`CBv2PrefillRowInvariance.promptCutAlignment`).
+    /// Installed only by the engine for a qualified model and valid chunk
+    /// configuration; nil plans byte-identically to the ordinary scheduler.
+    /// The final chunk (ending at the prompt end) is not trimmed, and rows
+    /// carrying multimodal blocks keep their block snapping.
+    var promptChunkCutAlignment: Int?
+
+    /// Trim a non-final prompt chunk so it ends on `alignment` at or before
+    /// `start + proposed`. Returns 0 when no positive-length aligned cut is
+    /// available past `start`, so the row waits for a step with budget to
+    /// reach the next grid boundary instead of taking an off-grid cut.
+    static func alignedPromptCut(
+        alignment: Int?, start: Int, promptTokens: Int, proposed: Int,
+        hasMultimodalBlocks: Bool
+    ) -> Int {
+        guard let alignment, alignment > 0, proposed > 0, !hasMultimodalBlocks,
+            start < promptTokens
+        else { return proposed }
+        let end = start + proposed
+        guard end < promptTokens else { return proposed }
+        return max(0, (end / alignment) * alignment - start)
+    }
+
     /// Whether a text prompt that finishes in this step may be admitted past
     /// a full complement of partial prefills
     /// (`CBv2SchedulerConfig.finishingPromptsPassPartialCap`). A fixed grid
@@ -927,6 +951,17 @@ public final class SchedulerV2 {
                 idx += 1
                 continue
             }
+            if isPrefillRow, promptChunkCutAlignment != nil {
+                let aligned = Self.alignedPromptCut(
+                    alignment: promptChunkCutAlignment, start: rec.numComputedTokens,
+                    promptTokens: rec.request.promptTokens.count, proposed: n,
+                    hasMultimodalBlocks: !rec.multimodalBlocks.isEmpty)
+                guard aligned > 0 else {
+                    idx += 1
+                    continue
+                }
+                n = aligned
+            }
 
             // Reserve KV headroom; preemption is the backstop.
             // A striped solo chunk holds capacity it only wants
@@ -1146,6 +1181,14 @@ public final class SchedulerV2 {
                     }
                     break
                 }
+                if promptChunkCutAlignment != nil {
+                    let aligned = Self.alignedPromptCut(
+                        alignment: promptChunkCutAlignment, start: rec.numComputedTokens,
+                        promptTokens: rec.request.promptTokens.count, proposed: chunk,
+                        hasMultimodalBlocks: !rec.multimodalBlocks.isEmpty)
+                    guard aligned > 0 else { break }
+                    chunk = aligned
+                }
                 // Past a full complement only a prompt this chunk finishes is
                 // admitted; one that would stay mid-prompt keeps its place.
                 if partialCapFull, rec.remainingTokens - chunk > 1 {
@@ -1345,7 +1388,14 @@ public final class SchedulerV2 {
         if let gridCell, chunk < gridCell { return nil }
         chunk = rec.snappedChunkTokens(
             start: rec.numComputedTokens, proposed: chunk, budget: budget)
-        guard chunk > 0 else { return nil }
+        chunk = Self.alignedPromptCut(
+            alignment: promptChunkCutAlignment, start: rec.numComputedTokens,
+            promptTokens: rec.request.promptTokens.count, proposed: chunk,
+            hasMultimodalBlocks: !rec.multimodalBlocks.isEmpty)
+        guard chunk > 0 else {
+            deferredBlockRequestID = rec.id
+            return nil
+        }
         if let capacity {
             let reservationTokens = rec.capacityTokensForChunk(
                 start: rec.numComputedTokens,

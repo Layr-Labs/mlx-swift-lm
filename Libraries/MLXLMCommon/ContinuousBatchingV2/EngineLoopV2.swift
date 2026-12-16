@@ -1502,8 +1502,12 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.rectangularDenseBudget = rectangularDenseBudget
         self.nativeQuiescentCleanup = nativeQuiescentCleanup
         self.model = model
-        self.prefillRowInvarianceRows = CBv2PrefillRowInvariance.engineRows(
+        let prefillRowInvarianceRows = CBv2PrefillRowInvariance.engineRows(
             model: model, config: scheduler.config)
+        self.prefillRowInvarianceRows = prefillRowInvarianceRows
+        if prefillRowInvarianceRows > 0 {
+            scheduler.promptChunkCutAlignment = CBv2PrefillRowInvariance.promptCutAlignment
+        }
         self.layerKinds = layerKinds
         self.backend = backend
         self.cacheProvider = cacheProvider

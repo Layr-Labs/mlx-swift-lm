@@ -182,7 +182,8 @@ struct CBv2RecurrentCheckpointGeometry {
     /// the request.
     mutating func record(
         range: Range<Int>, cap: Int, promptLength: Int, packed: Bool,
-        stride: Int = Self.recurrentCheckpointStrideTokens, chunkGrid: Int? = nil
+        stride: Int = Self.recurrentCheckpointStrideTokens, chunkGrid: Int? = nil,
+        boundaryAlignment: Int? = nil
     ) -> Bool {
         guard isArmed else { return false }
         guard !packed else { return disarm(.packed) }
@@ -196,11 +197,17 @@ struct CBv2RecurrentCheckpointGeometry {
             else { return disarm(.geometry) }
             position = range.upperBound
             chunkSize = cap
+            if let boundaryAlignment, boundaryAlignment > 0,
+                !position.isMultiple(of: boundaryAlignment)
+            {
+                return false
+            }
             return position.isMultiple(of: chunkGrid)
         }
         position = range.upperBound
         chunkSize = cap
-        return Self.isRecurrentBoundary(position, chunkSize: cap, stride: stride)
+        return Self.isRecurrentBoundary(
+            position, chunkSize: cap, stride: stride, boundaryAlignment: boundaryAlignment)
     }
 
     /// Alignment shared by capture and manifest validation: a multiple of
@@ -210,9 +217,15 @@ struct CBv2RecurrentCheckpointGeometry {
     /// chunk clause, since every position ends a "chunk" of 1; only the
     /// stride rule applies then.
     static func isRecurrentBoundary(
-        _ position: Int, chunkSize: Int = 0, stride: Int = recurrentCheckpointStrideTokens
+        _ position: Int, chunkSize: Int = 0, stride: Int = recurrentCheckpointStrideTokens,
+        boundaryAlignment: Int? = nil
     ) -> Bool {
         guard position > 0 else { return false }
+        if let boundaryAlignment, boundaryAlignment > 0,
+            !position.isMultiple(of: boundaryAlignment)
+        {
+            return false
+        }
         if chunkSize > 1, position % chunkSize == 0 { return true }
         let block = CBv2AttentionV1.queryBlockSize
         return stride > 0 && position % stride == 0 && (block <= 0 || position % block == 0)

@@ -50,6 +50,23 @@ public enum CBv2PrefillRowInvariance {
 
     static let environmentValue = ProcessInfo.processInfo.environment[environmentKey]
 
+    private static let testingRowsLock = NSLock()
+    nonisolated(unsafe) private static var testingRows: Int?
+
+    /// Test-only: force the engine's reference rows without the process
+    /// environment switch. Reset to nil with `defer` when the test ends.
+    public static func setTestingRowsForTesting(_ rows: Int?) {
+        testingRowsLock.lock()
+        testingRows = rows
+        testingRowsLock.unlock()
+    }
+
+    private static func testingRowsOverride() -> Int? {
+        testingRowsLock.lock()
+        defer { testingRowsLock.unlock() }
+        return testingRows
+    }
+
     /// The smallest reference row count: today's solo stripe.
     public static let minimumReferenceRows = 4096
 
@@ -89,16 +106,46 @@ public enum CBv2PrefillRowInvariance {
         phase == .prefill
     }
 
-    /// Configured prompt chunk and solo stripe sizes must be multiples of
-    /// `promptCutAlignment` for the scope to be enabled.
+    /// Conservative step-budget reserve per concurrently running decode row
+    /// (one token plus the largest accepted MTP draft window of five, rounded up)
+    /// so a prompt row can always reach the next aligned cut beside decodes.
+    static let decodeBudgetReservePerRow = 8
+
+    /// Configured prompt chunk, solo stripe, media ceilings, step budget and
+    /// mixed-step quota must all permit positive cuts on `promptCutAlignment`:
+    /// the scope fails closed (stays off) when the scheduler could only take
+    /// an off-grid non-final cut or starve a prompt row below one grid step.
     public static func validChunkConfiguration(
-        prefillChunkSize: Int, soloPrefillStripeTokens: Int?
+        prefillChunkSize: Int,
+        soloPrefillStripeTokens: Int?,
+        maxBatchedTokensPerStep: Int? = nil,
+        mixedStepPrefillTokenCap: Int? = nil,
+        maxConcurrentRequests: Int? = nil,
+        soloPrefillStripeMediaCeiling: Int? = nil,
+        bidirectionalMediaPrefillChunkCeiling: Int? = nil
     ) -> Bool {
-        guard prefillChunkSize > 0, prefillChunkSize % promptCutAlignment == 0 else {
+        let grid = promptCutAlignment
+        guard prefillChunkSize > 0, prefillChunkSize % grid == 0 else {
             return false
         }
-        if let stripe = soloPrefillStripeTokens, stripe > 0 {
-            return stripe % promptCutAlignment == 0
+        if let stripe = soloPrefillStripeTokens, stripe > 0, stripe % grid != 0 {
+            return false
+        }
+        if let cap = mixedStepPrefillTokenCap, cap < grid { return false }
+        if let budget = maxBatchedTokensPerStep {
+            let decodeReserve =
+                max(0, maxConcurrentRequests ?? 1) * decodeBudgetReservePerRow
+            guard budget >= grid + decodeReserve else { return false }
+        }
+        if let ceiling = soloPrefillStripeMediaCeiling, ceiling > 0,
+            ceiling % grid != 0
+        {
+            return false
+        }
+        if let ceiling = bidirectionalMediaPrefillChunkCeiling, ceiling > 0,
+            ceiling % grid != 0
+        {
+            return false
         }
         return true
     }
@@ -114,21 +161,39 @@ public enum CBv2PrefillRowInvariance {
 
     /// Stable identity fragment for a provider's prefix-cache/checkpoint build
     /// identity: differs when the scope is off, on, or uses other reference rows.
+    /// Complete-checkpoint identity must carry the resulting rows, not only the
+    /// environment switch, because `rows` also depends on the scheduler config.
     public static func cacheIdentityToken(rows: Int) -> String {
         rows > 0 ? "prefill-row-invariance=v1:rows=\(rows)" : "prefill-row-invariance=off"
     }
 
+    /// Provider `additionalNumerics` fragment for the complete-checkpoint cache
+    /// identity (d-inference `EngineV2SlotFactory+CompletePrefixCache`). The
+    /// provider must pass this alongside its other numeric gates so a checkpoint
+    /// written with the scope off, on, or at other rows is never restored across
+    /// settings.
+    public static func identityAdditionalNumerics(rows: Int) -> [String: String] {
+        ["prefillRowInvariance": cacheIdentityToken(rows: rows)]
+    }
+
     /// The in-memory hybrid prefix cache's `buildID` with the scope identity
     /// appended when `rows > 0`; `config` unchanged when the scope is off or the
-    /// token is already present. The engine applies this before constructing the
-    /// cache so entries identified under one setting never serve another.
+    /// exact token segment is already present. The engine applies this before
+    /// constructing the cache so entries identified under one setting never
+    /// serve another. `buildID` is metadata only: `CBv2HybridPrefixCache` does
+    /// not key lookups by it (complete-checkpoint identity is the provider's).
     public static func scopedHybridConfig(
         _ config: CBv2HybridPrefixCacheConfig, rows: Int
     ) -> CBv2HybridPrefixCacheConfig {
         let token = cacheIdentityToken(rows: rows)
-        guard rows > 0, !config.buildID.contains(token) else { return config }
+        guard rows > 0 else { return config }
+        let suffix = ":" + token
+        let present =
+            config.buildID == token || config.buildID.hasSuffix(suffix)
+            || config.buildID.contains(suffix + ":")
+        guard !present else { return config }
         var copy = config
-        copy.buildID += ":" + token
+        copy.buildID += suffix
         return copy
     }
 
@@ -138,15 +203,41 @@ public enum CBv2PrefillRowInvariance {
         environment: String? = environmentValue
     ) -> Int {
         let family = (model as? CBv2PrefillRowInvarianceProviding)?.prefillRowInvarianceFamily
-        guard enabled(family, environment: environment) else { return 0 }
+        let override = testingRowsOverride()
+        if override == nil {
+            guard enabled(family, environment: environment) else { return 0 }
+        } else {
+            guard let family, qualified.contains(family) else { return 0 }
+        }
+        let effectiveMixedCap: Int?
+        if let configured = config.mixedStepPrefillTokenCap {
+            effectiveMixedCap = configured
+        } else if let raw = ProcessInfo.processInfo.environment[
+            "DARKBLOOM_CBV2_MIXED_PREFILL_CAP"],
+            let cap = Int(raw), cap >= 0
+        {
+            effectiveMixedCap = cap
+        } else {
+            effectiveMixedCap = nil
+        }
         guard
             validChunkConfiguration(
                 prefillChunkSize: config.prefillChunkSize,
-                soloPrefillStripeTokens: config.soloPrefillStripeTokens)
+                soloPrefillStripeTokens: config.soloPrefillStripeTokens,
+                maxBatchedTokensPerStep: config.maxBatchedTokensPerStep,
+                mixedStepPrefillTokenCap: effectiveMixedCap,
+                maxConcurrentRequests: config.maxConcurrentRequests,
+                soloPrefillStripeMediaCeiling: config.soloPrefillStripeMediaCeiling,
+                bidirectionalMediaPrefillChunkCeiling:
+                    config.bidirectionalMediaPrefillChunkCeiling)
         else { return 0 }
-        return referenceRows(
+        let rows = referenceRows(
             prefillChunkSize: config.prefillChunkSize,
             soloPrefillStripeTokens: config.soloPrefillStripeTokens)
+        if let override {
+            return override >= rows ? override : 0
+        }
+        return rows
     }
 }
 

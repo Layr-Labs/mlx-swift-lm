@@ -195,12 +195,14 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         hintTokens: Int? = nil, resumedAt: Int = 0,
         nativeWork: CBv2NativeCompletePrefixWork? = nil,
-        prefix: CBv2CheckpointManifestPrefix? = nil
+        prefix: CBv2CheckpointManifestPrefix? = nil,
+        boundaryAlignment: Int? = nil
     ) -> [MLXArray] {
         guard codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
             !codec.historicalRecurrent, !isClosed,
             position > 1, chunkSize > 1,
-            CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(position, chunkSize: chunkSize),
+            CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(
+                position, chunkSize: chunkSize, boundaryAlignment: boundaryAlignment),
             !mediaTargetOnly || mediaIdentity != nil,
             !(staged[requestID]?.contains { $0.checkpoint?.position == position } ?? false)
         else { return [] }

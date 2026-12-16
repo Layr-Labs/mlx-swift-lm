@@ -25,13 +25,17 @@ extension EngineLoopV2 {
             else { continue }
             var geometry = recurrentCheckpointGeometry[id] ?? .init()
             let wasArmed = geometry.isArmed
+            let boundaryAlignment =
+                prefillRowInvarianceRows > 0
+                ? CBv2PrefillRowInvariance.promptCutAlignment : nil
             // The cap is provenance for the manifest; the boundary rule is
             // position alignment alone, whatever chunk produced the range,
             // unless the model's prefill output depends on the partition.
             let capture = geometry.record(
                 range: range, cap: cap, promptLength: rec.request.promptTokens.count,
                 packed: step.packedPrefixRows.contains(id),
-                chunkGrid: recurrentCheckpointChunkGrid)
+                chunkGrid: recurrentCheckpointChunkGrid,
+                boundaryAlignment: boundaryAlignment)
             recurrentCheckpointGeometry[id] = geometry
             if !geometry.isArmed { rec.shortCheckpointCaptureDisarmed = true }
             recurrentGeometryObserverForTesting?(
@@ -94,7 +98,8 @@ extension EngineLoopV2 {
                         nativeWork: nativeCaptureWork,
                         prefix: .init(
                             tokens: rec.request.promptTokens,
-                            cacheSalt: rec.request.checkpointCacheSalt)))
+                            cacheSalt: rec.request.checkpointCacheSalt),
+                        boundaryAlignment: boundaryAlignment))
             }
             // The durable codec already owns the loaded recurrent geometry.
             // Resolve the resident codec's spec only for an actual capture:
@@ -130,7 +135,8 @@ extension EngineLoopV2 {
                     mediaFirstTokenOffset:
                         CBv2Request.sharedMediaPrefixDefaultEnabled
                         ? rec.request.hybridMediaFirstTokenOffset : nil,
-                    allowsSubBlockBoundary: promptEndSubBlock))
+                    allowsSubBlockBoundary: promptEndSubBlock,
+                    boundaryAlignment: boundaryAlignment))
         }
         // Detach on the sole evaluator of the live graph. Publication/drop
         // may then wait for these events on another queue without a graph race.

@@ -115,12 +115,12 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:],
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         mediaSideStateRequired: Bool = true, mediaFirstTokenOffset: Int? = nil,
-        allowsSubBlockBoundary: Bool = false
+        allowsSubBlockBoundary: Bool = false, boundaryAlignment: Int? = nil
     ) -> [MLXArray] {
         guard position > 0, chunkSize > 1,
             allowsSubBlockBoundary
                 || CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(
-                    position, chunkSize: chunkSize)
+                    position, chunkSize: chunkSize, boundaryAlignment: boundaryAlignment)
         else { return [] }
         guard assistant == nil || assistant?.targetInputCount == position else { return [] }
         // Bound, target-only media; QSA side state unless the model's only
