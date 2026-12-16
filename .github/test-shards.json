@@ -1225,7 +1225,6 @@
             "MLXLMTests.CBv2CheckpointAdmissionTransferTests",
             "MLXLMTests.CBv2ConstrainedChainingSamplerTests",
             "MLXLMTests.CBv2ForwardShapeEngineTests",
-            "MLXLMTests.CBv2HiddenResourceTests",
             "MLXLMTests.CBv2NativeRequestRetirementTests",
             "MLXLMTests.CBv2NonSpeculatingRowCheckpointTests",
             "MLXLMTests.CBv2PackedPrefillActivityTests",

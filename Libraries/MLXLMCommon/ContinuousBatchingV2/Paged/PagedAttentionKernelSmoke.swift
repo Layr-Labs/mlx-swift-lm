@@ -47,8 +47,8 @@ public struct PagedAttentionKernelSmokeShape: Hashable, Sendable {
             let queryHeads = Int(fields[2]),
             let sinks = Int(fields[3]),
             let write = Int(fields[4]),
-            (sinks == 0 || sinks == 1),
-            (write == 0 || write == 1)
+            sinks == 0 || sinks == 1,
+            write == 0 || write == 1
         else {
             throw PagedAttentionKernelSmokeError.invalidShape(argumentValue)
         }
@@ -98,14 +98,17 @@ extension PagedAttentionKernel {
     public static func smokeShapes(
         layerKinds: [CBv2LayerKind]
     ) -> [PagedAttentionKernelSmokeShape] {
-        Array(Set(layerKinds.map {
-            PagedAttentionKernelSmokeShape(
-                headDim: $0.headDim,
-                kvHeads: $0.kvHeads,
-                queryHeads: $0.queryHeads,
-                hasSinks: $0.hasSinks,
-                hasWrite: $0.sharesKVWithLayer == nil)
-        })).sorted {
+        Array(
+            Set(
+                layerKinds.map {
+                    PagedAttentionKernelSmokeShape(
+                        headDim: $0.headDim,
+                        kvHeads: $0.kvHeads,
+                        queryHeads: $0.queryHeads,
+                        hasSinks: $0.hasSinks,
+                        hasWrite: $0.sharesKVWithLayer == nil)
+                })
+        ).sorted {
             (
                 $0.headDim,
                 $0.kvHeads,
@@ -122,11 +125,18 @@ extension PagedAttentionKernel {
         }
     }
 
-    /// Catchable resource preflight used by backend construction and
-    /// packaged-artifact verification. A packaged process searches only
-    /// its sealed app resources.
+    /// Packaged-artifact verification: the paged-attention source compiled
+    /// into this binary defines the kernels the pool dispatches.
     public static func validateRuntimeResources() throws {
-        _ = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
+        guard
+            source.contains("namespace cbv2"),
+            source.contains("paged_attention_part_impl"),
+            source.contains("paged_kv_write_impl")
+        else {
+            throw CBv2KVError.backendIneligible(
+                reason: "PagedAttentionKernelSmoke: invalid embedded paged-attention source")
+        }
     }
 
     /// Pre-JIT every paged kernel specialization a model can dispatch:
@@ -146,17 +156,7 @@ extension PagedAttentionKernel {
     public static func runtimeSmoke(
         shapes: [PagedAttentionKernelSmokeShape] = gptOSSRuntimeSmokeShapes
     ) throws -> PagedAttentionKernelSmokeCoverage {
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
-        return try runtimeSmoke(source: source, shapes: shapes)
-    }
-
-    @discardableResult
-    static func runtimeSmokeForTesting(
-        searchRoots: [URL],
-        shapes: [PagedAttentionKernelSmokeShape] = gptOSSRuntimeSmokeShapes
-    ) throws -> PagedAttentionKernelSmokeCoverage {
-        let source = try PagedAttentionResources.loadSource(roots: searchRoots)
-        return try runtimeSmoke(source: source, shapes: shapes)
+        try runtimeSmoke(source: PagedAttentionResources.source, shapes: shapes)
     }
 
     /// Attended lengths that walk `partitionTokensForDispatch` across every
@@ -309,7 +309,8 @@ extension PagedAttentionKernel {
             let decodeTile = MLXArray.zeros(
                 [1, shape.kvHeads, shape.headDim],
                 dtype: .float16)
-            let sinks = shape.hasSinks
+            let sinks =
+                shape.hasSinks
                 ? MLXRandom.normal(
                     [max(shape.queryHeads, 8)],
                     dtype: .float32)

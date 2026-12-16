@@ -52,13 +52,13 @@ struct PagedScratchClearTests {
     }
 
     @Test func pagedSourceCarriesTheSharedHelper() throws {
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         #expect(source.contains(ThreadgroupScratch.metalSource))
         #expect(PagedQuantizedMetal.header.contains(ThreadgroupScratch.metalSource))
     }
 
     @Test func partitionPassClearsScratchAfterItsLastStore() throws {
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         let start = try #require(source.range(of: "inline void paged_attention_part_cached_impl("))
         let end = try #require(
             source.range(
