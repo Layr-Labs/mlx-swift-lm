@@ -949,25 +949,79 @@ final class Indexer: Module {
         q = q.transposed(0, 2, 1, 3)  // [B, nHeads, L, headDim]
         q = rope.callAsFunction(q, offset: offset)
 
-        // scores: [B, nHeads, L, P]
-        let scores = q.asType(.float32)
-            .matmul(pooled[0..., .newAxis, 0..., 0...].transposed(0, 1, 3, 2).asType(.float32))
-        let posScores = MLX.maximum(scores, MLXArray(Float(0))) * scale
+        let rawWeights = weights_proj(x)
+        let combined: MLXArray
+        if L > 1, Self.naxIndexScoreEnabled,
+            let naxScores = Self.naxIndexScores(
+                queries: q, pooledKeys: pooled, headWeights: rawWeights,
+                ratio: compressor.compressRatio, queryCount: L, offset: offset)
+        {
+            // Tensor-unit prefill scores: [B, L, P] FP32, heads already
+            // combined and scored to the finite-mask convention.
+            combined = MLX.where(
+                pooledWindowMask(
+                    queryCount: L, offset: offset, poolCount: P,
+                    ratio: compressor.compressRatio
+                ).expandedDimensions(axis: 0),
+                naxScores, MLXArray(Float(-Float.infinity)))
+        } else {
+            // scores: [B, nHeads, L, P]
+            let scores = q.asType(.float32)
+                .matmul(pooled[0..., .newAxis, 0..., 0...].transposed(0, 1, 3, 2).asType(.float32))
+            let posScores = MLX.maximum(scores, MLXArray(Float(0))) * scale
 
-        // Head weights: [B, L, nHeads]
-        let w = weights_proj(x).asType(.float32) * pow(Float(nHeads), -0.5)
-        // Combine heads: [B, L, P]
-        let combined = (posScores * w.transposed(0, 2, 1).expandedDimensions(axis: -1))
-            .sum(axis: 1)
-
-        // Hide the pooled windows that end after each query.
-        let pm = pooledWindowMask(
-            queryCount: L, offset: offset, poolCount: P, ratio: compressor.compressRatio)
-        let maskedScores = MLX.where(
-            pm.expandedDimensions(axis: 0), combined, MLXArray(Float(-Float.infinity)))
+            // Head weights: [B, L, nHeads]
+            let w = rawWeights.asType(.float32) * pow(Float(nHeads), -0.5)
+            // Combine heads: [B, L, P]
+            let weighted = (posScores * w.transposed(0, 2, 1).expandedDimensions(axis: -1))
+                .sum(axis: 1)
+            let pm = pooledWindowMask(
+                queryCount: L, offset: offset, poolCount: P, ratio: compressor.compressRatio)
+            combined = MLX.where(
+                pm.expandedDimensions(axis: 0), weighted, MLXArray(Float(-Float.infinity)))
+        }
 
         let k = min(indexTopk, P)
-        return argPartition(-maskedScores, kth: k - 1, axis: -1)[0..., 0..., ..<k]
+        return argPartition(-combined, kth: k - 1, axis: -1)[0..., 0..., ..<k]
+    }
+
+    /// Opt in with `DARKBLOOM_DEEPSEEK_INDEXER_NAX=1/true/yes/on`; unset or
+    /// off keeps the FP32 reference score path.
+    static let naxIndexScoreKey = "DARKBLOOM_DEEPSEEK_INDEXER_NAX"
+    static let naxIndexScoreEnabled: Bool = naxIndexScoreOptIn(
+        environment: ProcessInfo.processInfo.environment)
+    static func naxIndexScoreOptIn(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment[naxIndexScoreKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// Prefill index scores through the in-tree M5 tensor-unit kernel
+    /// (`GLM5NextPrefillIndexScoreKernel`) when the device, stream, dtype and
+    /// geometry qualify; nil keeps the reference FP32 path. Head sum order is
+    /// the kernel's tensor-core order (tolerance parity, not bitwise).
+    static func naxIndexScores(
+        queries: MLXArray, pooledKeys: MLXArray, headWeights: MLXArray,
+        ratio: Int, queryCount: Int, offset: Int
+    ) -> MLXArray? {
+        guard naxIndexScoreEnabled, queryCount > 1, ratio > 0 else { return nil }
+        let batch = queries.dim(0)
+        let pools = pooledKeys.dim(1)
+        let kernelQueries = queries.transposed(0, 2, 1, 3).contiguous()
+        guard batch > 0, pools > 0,
+            batch * queryCount * pools <= Int(Int32.max),
+            GLM5NextPrefillIndexScoreKernel.supports(
+                indexQueries: kernelQueries, pooledKeys: pooledKeys)
+        else { return nil }
+        let poolEnds = broadcast(
+            MLXArray((0 ..< pools).map { Int32(($0 + 1) * ratio - 1) }).reshaped([1, pools]),
+            to: [batch, pools])
+        let completePools = MLXArray.ones([batch, pools], dtype: .bool)
+        return try? GLM5NextPrefillIndexScoreKernel.scores(
+            indexQueries: kernelQueries, headWeights: headWeights, pooledKeys: pooledKeys,
+            completePools: completePools, poolEnds: poolEnds, queryStart: offset)
     }
 }
 
