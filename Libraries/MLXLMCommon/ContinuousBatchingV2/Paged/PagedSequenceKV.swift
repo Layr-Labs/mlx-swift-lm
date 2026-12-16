@@ -967,6 +967,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
                 )
             }
         }
+        if views, let covering = gatherRangeCovering(start: start, count: count) {
+            return covering
+        }
         let s = pool.config.pageSize
         let lpFirst = start / s
         let lpLast = (start + count - 1) / s
