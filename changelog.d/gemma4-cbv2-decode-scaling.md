@@ -9,6 +9,9 @@
   verification round commit each row's own accepted prefix instead of cutting
   every row to the shortest row's emitted count. Target tokens are unchanged;
   unset keeps the common width.
+- `Gemma4Model` forwards the batch-decode frame, capability and idle-wake
+  conformances to its `textModel`, so `gemma4`/`gemma4_unified` LLM models
+  share the switches; test-only overrides are task-scoped.
 - `DARKBLOOM_GEMMA4_PARALLEL_ARGMAX=1` takes Gemma 4's argmaxes and
   decode/verify non-finite flags through `CBv2ParallelArgMax` (the same tokens
   and flags); unset keeps MLX's single-threadgroup reductions.

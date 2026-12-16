@@ -86,7 +86,8 @@ struct Gemma4PagedMTPCommandBufferTests {
 
     private func makeEngine(
         target: Gemma4TextModel, drafter: Gemma4AssistantDraftModel?,
-        verification: CBv2MTPVerificationMode = .serialTarget, segmentBytes: Int? = nil
+        verification: CBv2MTPVerificationMode = .serialTarget, segmentBytes: Int? = nil,
+        rowWidths: Bool? = nil
     ) throws -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         let backend = try PagedKVBackend(
@@ -95,7 +96,8 @@ struct Gemma4PagedMTPCommandBufferTests {
                 capacityBytes: 64 << 20, dtype: .float32, maxPrefillChunk: 16,
                 nominalMaxSequenceLength: 512, segmentSizeBytes: segmentBytes))
         let mtpDrafter = try drafter.map {
-            try Gemma4CBv2MTPDrafter(drafter: $0, target: target)
+            try Gemma4CBv2MTPDrafter(
+                drafter: $0, target: target, commitsAcceptedPrefixPerRow: rowWidths)
         }
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
@@ -205,7 +207,6 @@ struct Gemma4PagedMTPCommandBufferTests {
         let target = Gemma4TextModel(try targetConfig())
         let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
         eval(target, drafter)
-        defer { Gemma4MTPRowWidths.overrideForTesting = nil }
         let prompts = [
             makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize),
             makePromptTokens(length: 40, seed: 62, vocabSize: vocabSize),
@@ -213,9 +214,9 @@ struct Gemma4PagedMTPCommandBufferTests {
         var outputs: [Bool: [[Int]]] = [:]
         var splits: [Bool: Int] = [:]
         for perRow in [false, true] {
-            Gemma4MTPRowWidths.overrideForTesting = perRow
             let engine = try makeEngine(
-                target: target, drafter: drafter, verification: .rectangular)
+                target: target, drafter: drafter, verification: .rectangular,
+                rowWidths: perRow)
             let first = try engine.submit(greedy(id: 1, prompt: prompts[0], maxTokens: 48))
             let second = try engine.submit(greedy(id: 2, prompt: prompts[1], maxTokens: 48))
             async let firstOut = cbv2SchedCollect(first)

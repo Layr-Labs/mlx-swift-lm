@@ -21,9 +21,8 @@ enum Gemma4MTPRowWidths {
 
     static let enabledInProcess = enabled(environment: ProcessInfo.processInfo.environment)
 
-    /// Tests only: replaces the environment's choice. Set it only while no
-    /// engine runs, and do not run tests reading the environment in parallel.
-    nonisolated(unsafe) static var overrideForTesting: Bool?
+    /// Tests only: a task-scoped replacement for the environment's choice.
+    @TaskLocal static var overrideForTesting: Bool?
 
     static var enabled: Bool { overrideForTesting ?? enabledInProcess }
 }
