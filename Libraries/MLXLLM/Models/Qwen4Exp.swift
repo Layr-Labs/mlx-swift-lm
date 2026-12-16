@@ -2317,6 +2317,26 @@ final class Qwen4ExpDecoderLayer: Module {
             attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
                     if !captureRecurrentWindow, recurrentState.count == 1,
+                        let window = Qwen4ExpGDNWindowPrefill.recurrent(
+                            linearAttn!, attnMixed,
+                            states: [
+                                recurrentState[0].inputState(modelLayerIndex: modelLayerIndex)
+                            ],
+                            tieStates: tiesPrefillStates)
+                    {
+                        // A short prompt window (2...16 rows): one-launch chain.
+                        do {
+                            try recurrentState[0].stage(
+                                modelLayerIndex: modelLayerIndex, conv: window.states[0].conv!,
+                                ssm: window.states[0].ssm!)
+                        } catch {
+                            preconditionFailure(
+                                "Qwen4 GDN window prefill stage failed at layer \(modelLayerIndex): \(error)"
+                            )
+                        }
+                        return window.output
+                    }
+                    if !captureRecurrentWindow, recurrentState.count == 1,
                         let prefill = Qwen4ExpGDNPrefill.recurrent(
                             linearAttn!, attnMixed,
                             states: [
