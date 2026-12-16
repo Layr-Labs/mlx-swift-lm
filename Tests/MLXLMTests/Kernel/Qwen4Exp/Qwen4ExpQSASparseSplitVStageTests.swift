@@ -36,9 +36,10 @@ extension KernelTests {
             let staged = Qwen4ExpQSASparseSplitVStage.source(keyMode: 0)
             let stagedDirect = Qwen4ExpQSASparseSplitVStage.source(keyMode: 1)
             let parent = Qwen4ExpQSASparseSplit.source(keyMode: 0)
-            #expect(staged.contains("threadgroup T Vs[2 * BK * LDVS]"))
+            #expect(staged.contains("alignas(16) threadgroup T Vs[2 * BK * LDVS]"))
+            #expect(staged.contains("alignas(16) threadgroup T Ks[KMODE == 1 ? 8"))
             #expect(staged.contains("const bool v_words"))
-            #expect(stagedDirect.contains("threadgroup T Vs[2 * BK * LDVS]"))
+            #expect(stagedDirect.contains("alignas(16) threadgroup T Vs[2 * BK * LDVS]"))
             #expect(!parent.contains("Vmine"))
             #expect(!parent.contains("LDVS"))
             #expect(staged != stagedDirect)
@@ -163,6 +164,139 @@ extension KernelTests {
                 return out
             }
             #expect(Support.bitPatterns(output) == Support.bitPatterns(steel))
+        }
+
+        /// Unset environment: no vStage lookup or counter, parent split serves.
+        @Test func unsetEnvironmentKeepsParentSplit() throws {
+            let w = Base.window(
+                width: 64, keyTokens: 2101, dtype: .bfloat16, seed: 9761)
+            let parent = try Support.withEnvironment([
+                Qwen4ExpQSASparseSplitVStage.envFlag: nil
+            ]) {
+                let beforeSplit = Qwen4ExpQSASparseSplitInvocation.snapshot()
+                let beforeNew = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                let output = try Base.attend(w.queries16, w)
+                let afterSplit = Qwen4ExpQSASparseSplitInvocation.snapshot()
+                let afterNew = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                #expect(afterNew.staged == beforeNew.staged)
+                #expect(afterNew.direct == beforeNew.direct)
+                #expect(afterSplit.staged == beforeSplit.staged + 1)
+                #expect(afterSplit.direct == beforeSplit.direct)
+                return output
+            }
+            let staged = try Support.withEnvironment([
+                Qwen4ExpQSASparseSplitVStage.envFlag: "1"
+            ]) {
+                try Base.attend(w.queries16, w)
+            }
+            #expect(Support.bitPatterns(staged) == Support.bitPatterns(parent))
+        }
+
+        /// Production declines for decode/verify widths (the key-major gate is
+        /// prefill-only) and for direct calls outside the kernel contract.
+        @Test func declinesOutsideContract() throws {
+            let decode = Base.window(
+                width: 4, keyTokens: 2053, dtype: .bfloat16, seed: 9767)
+            let parent = try Support.withEnvironment([
+                Qwen4ExpQSASparseSplitVStage.envFlag: "0"
+            ]) {
+                try Base.attend(decode.queries16, decode)
+            }
+            let decoded = try Support.withEnvironment([
+                Qwen4ExpQSASparseSplitVStage.envFlag: "1"
+            ]) {
+                let before = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                let output = try Base.attend(decode.queries16, decode)
+                #expect(Qwen4ExpQSASparseSplitVStageInvocation.snapshot() == before)
+                return output
+            }
+            #expect(Support.bitPatterns(decoded) == Support.bitPatterns(parent))
+
+            let keys = MLXArray.zeros([1, 2, 16, 256], dtype: .bfloat16)
+            let values = MLXArray.zeros([1, 2, 16, 256], dtype: .bfloat16)
+            let blocks = MLXArray.zeros([1, 1, 7, 512], dtype: .uint32)
+            let offset = MLXArray([Int32(15)])
+            Support.withEnvironment([Qwen4ExpQSASparseSplitVStage.envFlag: "1"]) {
+                let before = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                // qL 7 is accepted only with all other inputs in contract:
+                #expect(
+                    Qwen4ExpQSASparseSplitVStage.attend(
+                        queries: MLXArray.zeros([1, 16, 6, 256], dtype: .bfloat16),
+                        keys: keys, values: values, blocks: blocks, offset: offset) == nil,
+                    "decode width declines")
+                #expect(
+                    Qwen4ExpQSASparseSplitVStage.attend(
+                        queries: MLXArray.zeros([1, 16, 7, 256], dtype: .float32),
+                        keys: keys, values: values, blocks: blocks, offset: offset) == nil,
+                    "float32 declines")
+                #expect(
+                    Qwen4ExpQSASparseSplitVStage.attend(
+                        queries: MLXArray.zeros([1, 16, 7, 256], dtype: .bfloat16),
+                        keys: keys, values: values,
+                        blocks: MLXArray.zeros([1, 7, 512], dtype: .uint32),
+                        offset: offset) == nil,
+                    "3D blocks declines")
+                #expect(
+                    Qwen4ExpQSASparseSplitVStage.attend(
+                        queries: MLXArray.zeros([1, 16, 7, 256], dtype: .bfloat16),
+                        keys: keys, values: values, blocks: blocks,
+                        offset: MLXArray([Int32(15), Int32(16)])) == nil,
+                    "two-element offset declines")
+                #expect(Qwen4ExpQSASparseSplitVStageInvocation.snapshot() == before)
+            }
+        }
+
+        /// Slow (non-fast) V staging: an unaligned base/odd row stride uses the
+        /// raw packed-load path, and a last-dimension stride-by-2 view uses the
+        /// strided raw-load path. Both keep the parent split bits.
+        @Test func slowVStagingBranchKeepsParentBits() throws {
+            let width = 64
+            let keyTokens = 2101
+            let dtype = DType.bfloat16
+            let w = Base.window(
+                width: width, keyTokens: keyTokens, dtype: dtype, seed: 9779)
+            let pad = MLXArray.zeros([1, 2, keyTokens, 1], dtype: dtype)
+            let unalignedKeys = concatenated([pad, w.keys], axis: -1)[
+                0..., 0..., 0..., 1 ..< 257]
+            let unalignedValues = concatenated([pad, w.values], axis: -1)[
+                0..., 0..., 0..., 1 ..< 257]
+            let zeroHalf = MLXArray.zeros([1, 2, keyTokens, 256], dtype: dtype)
+            let stridedKeys = stacked([w.keys, zeroHalf], axis: -1)
+                .reshaped([1, 2, keyTokens, 512])[.ellipsis, .stride(by: 2)]
+            let stridedValues = stacked([w.values, zeroHalf], axis: -1)
+                .reshaped([1, 2, keyTokens, 512])[.ellipsis, .stride(by: 2)]
+            eval(unalignedKeys, unalignedValues, stridedKeys, stridedValues)
+            for (label, keys, values) in [
+                ("unaligned", unalignedKeys, unalignedValues),
+                ("stride-by-2", stridedKeys, stridedValues),
+            ] {
+                let parent = try Support.withEnvironment([
+                    Qwen4ExpQSASparseSplitVStage.envFlag: "0"
+                ]) {
+                    try Base.attend(
+                        w.queries16, w, keys: keys, values: values, preserveKVStrides: true)
+                }
+                for mode in ["direct", nil] as [String?] {
+                    var environment: [String: String?] = [
+                        Qwen4ExpQSASparseSplitVStage.envFlag: "1"
+                    ]
+                    if let mode { environment[Qwen4ExpQSASparseSplit.keyModeEnvFlag] = mode }
+                    let staged = try Support.withEnvironment(environment) {
+                        let before = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                        let output = try Base.attend(
+                            w.queries16, w, keys: keys, values: values,
+                            preserveKVStrides: true)
+                        let after = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
+                        let direct = mode == "direct"
+                        #expect(after.staged - before.staged == (direct ? 0 : 1))
+                        #expect(after.direct - before.direct == (direct ? 1 : 0))
+                        return output
+                    }
+                    #expect(
+                        Support.bitPatterns(staged) == Support.bitPatterns(parent),
+                        "\(label) \(mode ?? "staged")")
+                }
+            }
         }
 
         /// Kernel probe for an assigned hardware lane: set

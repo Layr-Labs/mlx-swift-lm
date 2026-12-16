@@ -3,11 +3,13 @@
 // Qwen4 A3B (GQA 8) sparse-attention prefill tiles with the selected values
 // staged key-major into threadgroup memory in 32-dimension chunks before the
 // P . V loop (`Qwen4ExpQSASparseSplit` default V reads). Default off:
-// `DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_VSTAGE` = an on word. Every value fragment
-// is the same element converted to float and multiplied in the same key order;
-// the per-tile softmax and output are the same bits. With the switch off
-// `attend` returns nil before any check or kernel lookup and the parent split
-// kernel runs unchanged.
+// `DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_VSTAGE` = an on word. On the aligned fast
+// path the staged words are 16-byte loads; the strided/slow path uses packed
+// 2-byte-aligned raw loads. Every value fragment is the same element converted
+// to float and multiplied in the same key order; the per-tile softmax and
+// output are the same computation (GPU parity tests included). With the switch
+// off `attend` returns nil before any check or kernel lookup and the parent
+// split kernel runs unchanged.
 
 import Foundation
 import MLX
@@ -36,11 +38,18 @@ enum Qwen4ExpQSASparseSplitVStage {
         queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, offset: MLXArray
     ) -> MLXArray? {
         guard isEnabled, Qwen4ExpQSASparseSplit.isEnabled else { return nil }
-        guard queries.ndim == 4, queries.dim(1) == 16,
-            keys.ndim == 4, values.ndim == 4, keys.dim(1) == 2, values.dim(1) == 2,
+        guard queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 16,
+            queries.dim(2) > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens,
+            keys.ndim == 4, values.ndim == 4, keys.dim(0) == 1, values.dim(0) == 1,
+            keys.dim(1) == 2, values.dim(1) == 2, keys.dim(2) > 0,
+            keys.shape == values.shape,
             queries.dim(3) == 256, keys.dim(3) == 256, values.dim(3) == 256,
             queries.dtype == keys.dtype, keys.dtype == values.dtype,
-            [.bfloat16, .float16].contains(queries.dtype)
+            [.bfloat16, .float16].contains(queries.dtype),
+            blocks.ndim == 4, blocks.dim(0) == 1, blocks.dim(1) == 1,
+            blocks.dim(2) == queries.dim(2), blocks.dim(3) == 512,
+            blocks.dtype == .int32 || blocks.dtype == .uint32,
+            offset.ndim == 1, offset.dim(0) == 1, offset.dtype == .int32
         else { return nil }
         let q = queries
         let qL = q.dim(2)
@@ -106,10 +115,10 @@ enum Qwen4ExpQSASparseSplitVStage {
             const int q_pos = int(tid.x);
             const int kv_head = int(tid.y);
 
-            threadgroup float Ss[GQA * LDS];
-            threadgroup int selected_pos[BK];
-            threadgroup T Ks[KMODE == 1 ? 1 : 2 * (BK / 2) * LDKS];
-            threadgroup T Vs[2 * BK * LDVS];
+            alignas(16) threadgroup float Ss[GQA * LDS];
+            alignas(16) threadgroup int selected_pos[BK];
+            alignas(16) threadgroup T Ks[KMODE == 1 ? 8 : 2 * (BK / 2) * LDKS];
+            alignas(16) threadgroup T Vs[2 * BK * LDVS];
 
             using Frag = QsaBaseMMAFrag<float>;
             QsaMMATile<float, 1, 1> Qtile;
