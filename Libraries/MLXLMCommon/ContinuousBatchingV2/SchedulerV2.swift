@@ -296,6 +296,7 @@ public final class SchedulerV2 {
     /// no solo stripe arms, and every text prompt row may take a whole grid
     /// chunk (the grid is the stripe a lone request took).
     public var disarmsSoloStripe = false
+    var projectsCheckpointGrid = false
 
     /// The model's prefill grid (`CBv2ModelCapabilities.prefillChunkAlignment`),
     /// installed by the engine; nil keeps ordinary chunking. A text prompt is
@@ -564,22 +565,9 @@ public final class SchedulerV2 {
         }
         func gridChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int? {
             guard gridApplies(to: rec), let grid = fixedGrid else { return nil }
-            let start = rec.numComputedTokens
-            let promptEnd = rec.request.promptTokens.count
-            var chunk: Int
-            if start + proposed >= promptEnd {
-                chunk = promptEnd - start
-            } else {
-                let boundary = ((start + proposed) / grid) * grid
-                chunk = boundary > start ? boundary - start : 0
-            }
-            if chunk <= 0, !gridChunkAssigned {
-                // Progress guarantee: the first prompt row of the step takes
-                // its full grid chunk whatever the budget left.
-                chunk = min(promptEnd, (start / grid + 1) * grid) - start
-            }
-            if chunk > 0 { gridChunkAssigned = true }
-            return chunk
+            return Self.fixedGridCount(
+                start: rec.numComputedTokens, end: rec.request.promptTokens.count,
+                proposed: proposed, grid: grid, assigned: &gridChunkAssigned)
         }
         // A step always holds one grid cell (`prefillChunkAlignment`).
         let stepTokenLimit = max(config.maxBatchedTokensPerStep, prefillChunkAlignment ?? 0)
@@ -1199,6 +1187,23 @@ public final class SchedulerV2 {
         return result
     }
 
+    /// Keep demand hints out of both planning and projection. Only the first
+    /// grid row may exceed the residual budget to guarantee progress.
+    static func fixedGridCount(
+        start: Int, end: Int, proposed: Int, grid: Int, assigned: inout Bool
+    ) -> Int {
+        let left = end - start
+        let limit = start + max(0, min(left, proposed))
+        var count = limit == end ? left : max(0, limit - limit % grid - start)
+        if count == 0 && !assigned { count = min(left, grid - start % grid) }
+        if count > 0 { assigned = true }
+        return count
+    }
+
+    static func fitsFixedGridCell(start: Int, end: Int, remaining: Int, grid: Int) -> Bool {
+        grid > 0 && start < end && remaining == end - start && start / grid == (end - 1) / grid
+    }
+
     /// Whether `rec` may take a fixed-grid finishing claim: a waiting text
     /// prompt (no media, no prefix reuse, no pending samples) whose whole
     /// remainder lies in ONE cell of the grid, so its partition is the one it
@@ -1208,7 +1213,7 @@ public final class SchedulerV2 {
         let start = rec.numComputedTokens
         return grid > 0 && rec.request.multimodal == nil && rec.multimodalBlocks.isEmpty
             && rec.prefixReusePlan == nil && rec.pendingSamples == 0
-            && start < end && rec.remainingTokens == end - start && start / grid == (end - 1) / grid
+            && fitsFixedGridCell(start: start, end: end, remaining: rec.remainingTokens, grid: grid)
     }
 
     /// Admits the fixed-grid finishing claim's row whole: its remainder, which

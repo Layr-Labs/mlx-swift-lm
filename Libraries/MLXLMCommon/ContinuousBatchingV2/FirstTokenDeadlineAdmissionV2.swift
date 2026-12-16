@@ -546,7 +546,7 @@ extension SchedulerV2 {
         var runningIDs = running.map(\.id)
         var waitingIDs = waiting.map(\.id)
         let claimGrid =
-            config.finishingPromptsClaimUnderFixedGrid && disarmsSoloStripe
+            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid) && disarmsSoloStripe
                 && prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
         var claim = claimGrid == nil ? nil : fixedGridFinishingClaimID
@@ -569,8 +569,9 @@ extension SchedulerV2 {
 
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
             // Text-only, no reuse or unconfirmed waiter samples (above).
-            row.computedTokens < row.promptTokens && row.knownTokens == row.promptTokens
-                && row.computedTokens / grid == (row.promptTokens - 1) / grid
+            Self.fitsFixedGridCell(
+                start: row.computedTokens, end: row.promptTokens,
+                remaining: row.knownTokens - row.computedTokens, grid: grid)
         }
 
         func midPrompt(_ key: CBv2RequestID) -> Bool {
@@ -1053,17 +1054,14 @@ extension SchedulerV2 {
             // The first grid row may exceed residual budget. Later rows
             // must fit a boundary or the entire prompt tail.
             func gridCount(_ row: CBv2ProjectionRow, proposed: Int, grid: Int) -> Int {
-                let start = row.computedTokens
-                let left = row.promptTokens - start
-                let end = start + max(0, min(left, proposed))
-                var n = end == row.promptTokens ? left : max(0, end - end % grid - start)
-                if n == 0 && !gridUsed { n = min(left, grid - start % grid) }
-                if n > 0 { gridUsed = true }
-                return n
+                Self.fixedGridCount(
+                    start: row.computedTokens, end: row.promptTokens, proposed: proposed,
+                    grid: grid, assigned: &gridUsed)
             }
 
             func armHead(_ key: CBv2RequestID) {
-                guard let grid = claimGrid, claimedID == nil, claim == nil,
+                guard config.finishingPromptsClaimUnderFixedGrid,
+                    let grid = claimGrid, claimedID == nil, claim == nil,
                     let head = rows[key], !head.isPaused, !head.cancelRequested,
                     wholeCell(head, grid: grid),
                     runningIDs.filter(midPrompt).allSatisfy({

@@ -968,6 +968,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // Prove every range through the checkpoint, including inherited ranges.
         let checkpointGrid = modelCapabilities.authenticatesCheckpointGrid
             ? scheduler.fixedPrefillChunkGrid : nil
+        scheduler.projectsCheckpointGrid = checkpointGrid != nil
         let fullRecurrentCheckpointEligible =
             modelCapabilities.supportsRecurrentCheckpointReuse
             && (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil

@@ -95,6 +95,35 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         return (long, short)
     }
 
+    func testDemandHintsPreserveColdGridAndForecastBesideDecoder() throws {
+        for grid in [2_048, 4_096] {
+            for claim in [false, true] {
+                var config = CBv2SchedulerConfig(
+                    maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
+                    prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, enablePrefixCache: true)
+                config.finishingPromptsClaimUnderFixedGrid = claim
+                config.demandedLatestCheckpointMinimumTokens = 1_024
+                let s = SchedulerV2(config: config)
+                s.fixedPrefillChunkGrid = grid
+                s.disarmsSoloStripe = true
+                s.projectsCheckpointGrid = true
+                _ = try decodingRow(s, token: 1)
+                let row = CBv2Request(
+                    id: .init(99_999), promptTokens: Array(repeating: 7, count: grid + 1_500),
+                    maxTokens: 1, cacheSalt: "tenant")
+                try s.enqueue(row)
+                for (step, count) in [grid, 1_500].enumerated() {
+                    guard case .bounded(let work, _) = s.firstTokenWorkProjection(for: row.id)
+                    else { return XCTFail("expected a bounded grid forecast") }
+                    XCTAssertEqual(work.scheduledSteps, 2 - step)
+                    let plan = s.plan()
+                    XCTAssertEqual(tokens(plan, row.id), count)
+                    CBv2SchedSim.confirm(s, plan: plan)
+                }
+            }
+        }
+    }
+
     func testForecastChargesTheHeadAndDisplacedPromptWithoutSpendingTheClaim() throws {
         let s = scheduler(claim: true)
         let (long, short) = try longThenShort(s)
