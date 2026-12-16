@@ -110,8 +110,10 @@ directly from the mapped pages:
   `loadWeights` steps. The pack stores post-sanitize, post-dtype-conversion
   module parameters (fused gate/up banks, renamed modules, bf16 scales), so
   sanitizers see the final names and do not concatenate or recast large tensors.
-  Because the saved bytes are already bf16, the fp16-to-bf16 conversion step is
-  a no-op.
+  For the default bf16-converted pack the saved bytes are already bf16, so the
+  fp16-to-bf16 conversion step is a no-op; a pack written with
+  `DARKBLOOM_BF16_WEIGHTS=0` still passes through that step when it is enabled
+  at load.
 
 ## Conversion and use
 
