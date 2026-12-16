@@ -201,7 +201,8 @@ rejection, MTP-inactive rejection, guard process matching (provider binaries vs
 log paths and benchmark scripts, ancestor exclusion), env scrubbing of
 inherited `DARKBLOOM_*` and MTP controls, model/backend/weight validation,
 invalid-run exclusion from stats and parity, zero-copy witness gate and
-downgrade, failed-cell partial summary, prompt/stratum path safety, relative
+downgrade, failed-cell partial summary, prompt/stratum path safety + output
+confinement, relative
 prompt resolution with `--cwd`, host/manifest/provenance pins, bootstrap CIs,
 peak-RSS capture, host-lock and timeout handling, and privacy-filtered summary
 records (actual output: `self-test OK: 80 checks passed`).
