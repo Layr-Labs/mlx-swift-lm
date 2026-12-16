@@ -597,7 +597,10 @@ public final class Inkling2DSparkModel: Module {
         "DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4", default: false)
 
     private static let q2Hoist = boolEnvDefaultOff("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
-    private static let slcTouch = boolEnvDefaultOff("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
+    private static let slcTouchFromEnvironment = boolEnvDefaultOff(
+        "DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
+    @TaskLocal static var slcTouchOverride: Bool? = nil
+    static var slcTouch: Bool { slcTouchOverride ?? slcTouchFromEnvironment }
     private static let slcTouchQKV = boolEnvDefaultOff("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
     /// M5 NAX `matmul2d(8, 32, 64)` DSpark MLP path (`DARKBLOOM_INKLING2_DSPARK_NAX_MLP=1`,
     /// default OFF; opt-in on M5+ GPUs with neural accelerators).
@@ -6023,7 +6026,8 @@ public final class Inkling2DSparkModel: Module {
 
     /// Compile-only prewarm of the Q3/VQ shortlist SLC-touch Metal pipeline so
     /// the first speculated decode round does not pay JIT compilation latency.
-    /// Returns `true` when the Metal touch kernel actually executed.
+    /// Clears MLX's buffer cache after compilation. Returns `true` when the
+    /// Metal touch kernel actually executed.
     @discardableResult
     func prewarmShortlistTouch() -> Bool {
         guard CBv2PrewarmAll.enabled, Self.slcTouch, Inkling2CertifiedHead.dsparkVQActive,
@@ -6031,8 +6035,11 @@ public final class Inkling2DSparkModel: Module {
         else { return false }
         let hidden = configuration.hiddenSize
         guard hidden > 0 else { return false }
-        let dep = MLXArray.zeros([1, 2, hidden], dtype: .bfloat16)
-        eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
+        do {
+            let dep = MLXArray.zeros([1, 2, hidden], dtype: .bfloat16)
+            eval(Inkling2CertifiedHead.touchDSparkShortlist(prepared.weights, after: dep))
+        }
+        Memory.clearCache()
         return true
     }
 

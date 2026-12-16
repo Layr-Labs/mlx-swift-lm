@@ -1,24 +1,30 @@
 import Foundation
 import MLX
 
-/// Compile-only prewarm policy for ContinuousBatchingV2 and model-specific MTP
-/// pipelines that would otherwise JIT-compile on the first timed request.
+/// Opt-in compile-only prewarm policy for ContinuousBatchingV2 and
+/// model-specific MTP pipelines that would otherwise JIT-compile on the first
+/// timed request.
 ///
-/// Unlike the challenge prototype, `defaultPromptRows` is empty (`[]`) rather
-/// than hardcoding a benchmark prompt length (`[512]`). Serving callers (such
-/// as `d-inference`'s `EngineV2Factory+Inkling2Warmup` / `Inkling2DepthWarmup`)
-/// pass explicit serving chunk buckets via `prewarm(promptRows:)` or configure
-/// `DARKBLOOM_PREWARM_PROMPT_ROWS`.
+/// Defaults to **OFF** (`false`) with empty `defaultPromptRows` (`[]`) so
+/// standalone SDK loads incur **0 B** extra GPU residency and zero startup GPU
+/// work unless explicitly opted in by serving hosts (`d-inference`) via
+/// `DARKBLOOM_PREWARM_ALL=1` or `@TaskLocal` test overrides.
 ///
-/// Rollback switches (both default ON; disable with `0`, `false`, `off`, or `no`):
-/// - `DARKBLOOM_PREWARM_ALL=0`: disables all `CBv2PrewarmAll`-gated compile-only
+/// Environment switches (strict boolean parsing: `1`/`true`/`on`/`yes` enable;
+/// `0`/`false`/`off`/`no`, empty, or unrecognized strings stay `false`):
+/// - `DARKBLOOM_PREWARM_ALL=1`: opts in to `CBv2PrewarmAll`-gated compile-only
 ///   prewarm hooks (`contextKV` `[8, 32]`, `fusedSpecPreambleAndContextKV`
 ///   sibling/`earlyContext` at `k = 2, 3`, `prewarmShortlistTouch`,
 ///   `prewarmFeaturesOneCopy`, and `prewarmMTPSeedDraftJoin`). Base PR 4
 ///   `Inkling2DSparkDrafter.init` warmups remain governed by their own switches
 ///   (e.g., `DARKBLOOM_INKLING2_WARM_CTXKV=0`).
-/// - `DARKBLOOM_TTFT_SHAPE_WARMUP=0`: provider shape-warmup kill switch; also
-///   disables all `CBv2PrewarmAll`-gated hooks above.
+/// - `DARKBLOOM_TTFT_SHAPE_WARMUP=0`: unidirectional provider kill switch; when
+///   explicitly set to an off word (`0`/`false`/`off`/`no`), disables
+///   `CBv2PrewarmAll` even if `DARKBLOOM_PREWARM_ALL=1` is set. Setting
+///   `DARKBLOOM_TTFT_SHAPE_WARMUP=1` alone does not enable `CBv2PrewarmAll`.
+/// - `DARKBLOOM_PREWARM_PROMPT_ROWS`: comma-separated positive serving row
+///   buckets (`1...16_384`, order-preserving dedup) warmed via
+///   `prewarmFeaturesOneCopy(rows:width:)`.
 public enum CBv2PrewarmAll {
     public static let enabledKey = "DARKBLOOM_PREWARM_ALL"
     public static let shapeWarmupKey = "DARKBLOOM_TTFT_SHAPE_WARMUP"
@@ -42,26 +48,30 @@ public enum CBv2PrewarmAll {
     @TaskLocal static var enabledOverride: Bool?
     @TaskLocal static var promptRowsOverride: [Int]?
 
+    private static let onWords: Set<String> = ["1", "true", "on", "yes"]
     private static let offWords: Set<String> = ["0", "false", "off", "no"]
 
     /// Parses whether compile-only prewarm is enabled from an environment map.
-    /// Disables prewarm if either `DARKBLOOM_PREWARM_ALL` or
-    /// `DARKBLOOM_TTFT_SHAPE_WARMUP` is set to an off word (`0`/`false`/`off`/`no`,
-    /// whitespace-trimmed and case-insensitive).
+    /// Defaults to `false` (opt-in). Only explicit `onWords`
+    /// (`1`/`true`/`on`/`yes`, trimmed and case-insensitive) on
+    /// `DARKBLOOM_PREWARM_ALL` enable prewarm; unrecognized strings stay
+    /// `false`. An explicit `offWords` value on `DARKBLOOM_TTFT_SHAPE_WARMUP`
+    /// acts as a hard kill switch overriding `DARKBLOOM_PREWARM_ALL=1`.
     public static func parseEnabled(environment: [String: String]) -> Bool {
-        if let raw = environment[enabledKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            offWords.contains(raw)
+        if let rawKill = environment[shapeWarmupKey]?.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ).lowercased(),
+            offWords.contains(rawKill)
         {
             return false
         }
-        if let raw = environment[shapeWarmupKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-            offWords.contains(raw)
-        {
+        guard
+            let raw = environment[enabledKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        else {
             return false
         }
-        return true
+        return onWords.contains(raw)
     }
 
     /// Filters and deduplicates caller- or env-supplied prompt-row buckets,
@@ -79,19 +89,45 @@ public enum CBv2PrewarmAll {
         return result
     }
 
-    /// Parses comma-separated prompt-row buckets from `DARKBLOOM_PREWARM_PROMPT_ROWS`.
-    /// Returns `defaultPromptRows` (`[]`) when unset or blank.
-    public static func parsePromptRows(environment: [String: String]) -> [Int] {
+    /// Parses comma-separated prompt-row buckets from `DARKBLOOM_PREWARM_PROMPT_ROWS`,
+    /// returning both valid deduplicated buckets and any rejected tokens
+    /// (non-integer, non-positive, or `> maxPromptRowsBucket`).
+    public static func parsePromptRowsDetailed(
+        environment: [String: String]
+    ) -> (rows: [Int], rejectedTokens: [String]) {
         guard
             let raw = environment[promptRowsKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
             !raw.isEmpty
         else {
-            return defaultPromptRows
+            return (defaultPromptRows, [])
         }
-        let parsed = raw.split(separator: ",").compactMap {
-            Int($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        var valid: [Int] = []
+        var rejected: [String] = []
+        for piece in raw.split(separator: ",", omittingEmptySubsequences: false) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let value = Int(trimmed),
+                value > 0 && value <= maxPromptRowsBucket
+            else {
+                rejected.append(trimmed)
+                continue
+            }
+            valid.append(value)
         }
-        return sanitizePromptRows(parsed)
+        return (sanitizePromptRows(valid), rejected)
+    }
+
+    /// Parses comma-separated prompt-row buckets from `DARKBLOOM_PREWARM_PROMPT_ROWS`.
+    /// Returns `defaultPromptRows` (`[]`) when unset or blank. Emits a stderr
+    /// warning when malformed or out-of-range tokens are ignored.
+    public static func parsePromptRows(environment: [String: String]) -> [Int] {
+        let parsed = parsePromptRowsDetailed(environment: environment)
+        if !parsed.rejectedTokens.isEmpty {
+            let list = parsed.rejectedTokens.map { "'\($0)'" }.joined(separator: ", ")
+            fputs(
+                "Warning: \(promptRowsKey) ignored invalid bucket token(s): \(list) (expected integers in 1...\(maxPromptRowsBucket)).\n",
+                stderr)
+        }
+        return parsed.rows
     }
 
     private static let enabledFromEnvironment: Bool = parseEnabled(
@@ -100,7 +136,7 @@ public enum CBv2PrewarmAll {
     private static let promptRowsFromEnvironment: [Int] = parsePromptRows(
         environment: ProcessInfo.processInfo.environment)
 
-    /// Whether compile-only prewarm hooks are active.
+    /// Whether opt-in compile-only prewarm hooks are active (`false` by default).
     public static var enabled: Bool {
         enabledOverride ?? enabledFromEnvironment
     }
@@ -114,9 +150,11 @@ public enum CBv2PrewarmAll {
     }
 
     /// Compile-only prewarm of `cbv2MTPJoinSeedDraftKernel` for the given verify
-    /// widths (`depth + 1`). Produces no persistent state and discards outputs.
-    public static func prewarmMTPSeedDraftJoin(widths: [Int] = [3, 4, 8]) {
-        guard enabled else { return }
+    /// widths (`depth + 1`). Clears MLX's buffer cache after compilation so no
+    /// transient GPU buffers remain cached.
+    @discardableResult
+    public static func prewarmMTPSeedDraftJoin(widths: [Int] = [3, 4, 8]) -> Int {
+        guard enabled else { return 0 }
         var seen = Set<Int>()
         var outputs: [MLXArray] = []
         for width in widths where width >= 2 && width <= maxJoinWidth {
@@ -134,6 +172,10 @@ public enum CBv2PrewarmAll {
         }
         if !outputs.isEmpty {
             eval(outputs)
+            outputs.removeAll()
+            Memory.clearCache()
+            return seen.count
         }
+        return 0
     }
 }

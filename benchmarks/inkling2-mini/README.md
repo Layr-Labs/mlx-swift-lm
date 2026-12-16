@@ -37,8 +37,8 @@ BENCH_LABEL=inkling2-pr5 \
 ### 2. Kill-Switch & Adaptive PTOK Checks
 
 ```bash
-# Disable sibling-tree verify
-DARKBLOOM_INKLING2_SIBLING_VERIFY=0 BENCH_LABEL=ks-sibling0 \
+# Opt in to sibling-tree verify (default OFF)
+DARKBLOOM_INKLING2_SIBLING_VERIFY=1 BENCH_LABEL=ks-sibling1 \
   .build/release/Inkling2ParityBench diag-parity
 
 # Enable adaptive PTOK (must cleanly disable sibling-tree verify with exact parity)
@@ -49,12 +49,12 @@ DARKBLOOM_CBV2_PAGED_PTOK_TARGET=64 BENCH_LABEL=ks-ptok64 \
 DARKBLOOM_INKLING2_L0_PRECOMPUTE=1 BENCH_LABEL=ks-l0on \
   .build/release/Inkling2ParityBench diag-parity
 
-# Disable compile-only PR 5 prewarm hooks
-DARKBLOOM_PREWARM_ALL=0 BENCH_LABEL=ks-prewarm0 \
+# Opt in to compile-only PR 5 prewarm hooks (default OFF)
+DARKBLOOM_PREWARM_ALL=1 BENCH_LABEL=ks-prewarm1 \
   .build/release/Inkling2ParityBench diag-parity
 ```
 
-Note: `parity-suite` and `diag-parity` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, or unstaged prefix cache). PR 1–4 opt-in M5 NAX and resident-memory features (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_NAX_MLP`, `DSPARK_SDPA_DIRECT`) default OFF and require explicit env opt-in on bare-metal M5 runs.
+Note: `parity-suite` and `diag-parity` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, missing/inactive speculation, or unstaged/unconsumed prefix cache). PR 1–5 opt-in M5 NAX, resident-memory, DSpark optimization, and prewarm switches (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_*`, `DARKBLOOM_PREWARM_ALL`) default OFF and require explicit env opt-in on bare-metal M5 runs.
 
 ### 3. Single-Stream & Concurrency Sweeps (`c=1/2/4/8`)
 

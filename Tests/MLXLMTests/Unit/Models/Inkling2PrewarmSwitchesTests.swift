@@ -6,66 +6,80 @@ import Testing
 extension UnitTests {
     @Suite("Inkling2PrewarmSwitchesTests")
     struct Inkling2PrewarmSwitchesTests {
-        @Test("CBv2PrewarmAll defaults to enabled with empty promptRows (no hardcoded [512])")
-        func defaultsToEnabledWithEmptyPromptRows() {
+        @Test("CBv2PrewarmAll defaults to OFF with empty promptRows (no hardcoded [512])")
+        func defaultsToOffWithEmptyPromptRows() {
             #expect(CBv2PrewarmAll.defaultPromptRows.isEmpty)
-            #expect(CBv2PrewarmAll.parseEnabled(environment: [:]))
+            #expect(!CBv2PrewarmAll.parseEnabled(environment: [:]))
             #expect(CBv2PrewarmAll.parsePromptRows(environment: [:]).isEmpty)
         }
 
-        @Test("DARKBLOOM_PREWARM_ALL and DARKBLOOM_TTFT_SHAPE_WARMUP disable prewarm")
-        func parseEnabledHonorsBothRollbackSwitches() {
+        @Test(
+            "DARKBLOOM_PREWARM_ALL uses strict boolean parsing and honors TTFT_SHAPE_WARMUP=0 kill switch"
+        )
+        func parseEnabledUsesStrictBooleansAndKillSwitch() {
+            let onWords = ["1", " 1 ", "true", "TRUE", " on ", "Yes", "\tyes\n"]
             let offWords = ["0", " 0 ", "false", "FALSE", " off ", "No", "\tno\n"]
-            let onWords = ["1", " 1 ", "true", "TRUE", "on", "yes", "anything"]
+            let invalidWords = ["", "   ", "banana", "anything", "2", "enabled", "y", "t"]
+
+            for on in onWords {
+                #expect(
+                    CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.enabledKey: on]),
+                    "DARKBLOOM_PREWARM_ALL=\(on) must enable prewarm")
+                #expect(
+                    !CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.shapeWarmupKey: on]),
+                    "DARKBLOOM_TTFT_SHAPE_WARMUP=\(on) alone must not enable prewarm")
+            }
 
             for off in offWords {
                 #expect(
                     !CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.enabledKey: off]),
-                    "DARKBLOOM_PREWARM_ALL=\(off) must disable prewarm")
-                #expect(
-                    !CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.shapeWarmupKey: off]),
-                    "DARKBLOOM_TTFT_SHAPE_WARMUP=\(off) must disable prewarm")
+                    "DARKBLOOM_PREWARM_ALL=\(off) must stay disabled")
                 #expect(
                     !CBv2PrewarmAll.parseEnabled(environment: [
                         CBv2PrewarmAll.enabledKey: "1",
                         CBv2PrewarmAll.shapeWarmupKey: off,
                     ]),
-                    "DARKBLOOM_TTFT_SHAPE_WARMUP=\(off) must still disable prewarm when PREWARM_ALL=1"
+                    "DARKBLOOM_TTFT_SHAPE_WARMUP=\(off) must disable prewarm even when PREWARM_ALL=1"
                 )
             }
 
-            for on in onWords {
+            for invalid in invalidWords {
                 #expect(
-                    CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.enabledKey: on]),
-                    "DARKBLOOM_PREWARM_ALL=\(on) must keep prewarm enabled")
-                #expect(
-                    CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.shapeWarmupKey: on]),
-                    "DARKBLOOM_TTFT_SHAPE_WARMUP=\(on) must keep prewarm enabled")
+                    !CBv2PrewarmAll.parseEnabled(environment: [CBv2PrewarmAll.enabledKey: invalid]),
+                    "DARKBLOOM_PREWARM_ALL=\(invalid) must stay disabled (never treat typos as ON)")
             }
         }
 
-        @Test("DARKBLOOM_PREWARM_PROMPT_ROWS parses, deduplicates, and bounds serving buckets")
-        func parsePromptRowsParsesDeduplicatesAndBounds() {
-            #expect(
-                CBv2PrewarmAll.parsePromptRows(environment: [
-                    CBv2PrewarmAll.promptRowsKey: "  "
-                ]).isEmpty)
-            #expect(
-                CBv2PrewarmAll.parsePromptRows(environment: [
-                    CBv2PrewarmAll.promptRowsKey: "64, 512, 2048"
-                ]) == [64, 512, 2048])
-            #expect(
-                CBv2PrewarmAll.parsePromptRows(environment: [
-                    CBv2PrewarmAll.promptRowsKey: "2048, 64, 2048, 0, -8, abc, 999999, 512"
-                ]) == [2048, 64, 512])
+        @Test(
+            "DARKBLOOM_PREWARM_PROMPT_ROWS parses, deduplicates, bounds, and flags rejected tokens")
+        func parsePromptRowsParsesDeduplicatesBoundsAndFlagsRejected() {
+            let blank = CBv2PrewarmAll.parsePromptRowsDetailed(environment: [
+                CBv2PrewarmAll.promptRowsKey: "  "
+            ])
+            #expect(blank.rows.isEmpty)
+            #expect(blank.rejectedTokens.isEmpty)
+
+            let clean = CBv2PrewarmAll.parsePromptRowsDetailed(environment: [
+                CBv2PrewarmAll.promptRowsKey: "64, 512, 2048"
+            ])
+            #expect(clean.rows == [64, 512, 2048])
+            #expect(clean.rejectedTokens.isEmpty)
+
+            let mixed = CBv2PrewarmAll.parsePromptRowsDetailed(environment: [
+                CBv2PrewarmAll.promptRowsKey: "2048, 64, 2048, 0, -8, abc, 999999, 512"
+            ])
+            #expect(mixed.rows == [2048, 64, 512])
+            #expect(mixed.rejectedTokens == ["0", "-8", "abc", "999999"])
+
             #expect(
                 CBv2PrewarmAll.parsePromptRows(environment: [
                     CBv2PrewarmAll.promptRowsKey: "\(CBv2PrewarmAll.maxPromptRowsBucket)"
                 ]) == [CBv2PrewarmAll.maxPromptRowsBucket])
-            #expect(
-                CBv2PrewarmAll.parsePromptRows(environment: [
-                    CBv2PrewarmAll.promptRowsKey: "\(CBv2PrewarmAll.maxPromptRowsBucket + 1)"
-                ]).isEmpty)
+            let overLimit = CBv2PrewarmAll.parsePromptRowsDetailed(environment: [
+                CBv2PrewarmAll.promptRowsKey: "\(CBv2PrewarmAll.maxPromptRowsBucket + 1)"
+            ])
+            #expect(overLimit.rows.isEmpty)
+            #expect(overLimit.rejectedTokens == ["\(CBv2PrewarmAll.maxPromptRowsBucket + 1)"])
         }
 
         @Test("sanitizePromptRows and TaskLocal overrides work deterministically")
