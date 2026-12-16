@@ -314,6 +314,14 @@ class ReceiptTests(BaseCase):
         dirty["provenance"]["worktree_clean"] = False
         with self.assertRaises(common.ValidationError):
             receipts.validate_receipt(dirty, self.registry)
+        busy = copy.deepcopy(receipt)
+        busy["environment"]["provider_services"] = [{"pid": 10, "name": "omlx-server"}]
+        with self.assertRaises(common.ValidationError):
+            receipts.validate_receipt(busy, self.registry)
+        loaded = copy.deepcopy(receipt)
+        loaded["environment"]["load_per_core"] = 5.0
+        with self.assertRaises(common.ValidationError):
+            receipts.validate_receipt(loaded, self.registry)
         tampered = copy.deepcopy(receipt)
         tampered["measurements"]["ssd_roundtrip_byte_exact"]["status"] = "FAIL"
         with self.assertRaises(common.ValidationError):
@@ -525,7 +533,7 @@ class RunnerTests(BaseCase):
                 self.assertEqual(cli.main(["--repo", str(REPO), "plan"]), 0)
             with contextlib.redirect_stdout(io.StringIO()):
                 code = cli.main(["--repo", str(REPO), "doctor", "--lane-id", "T3-HW-TEST"])
-            self.assertIn(code, (0, 3))
+            self.assertEqual(code, 3)
 
 
 if __name__ == "__main__":

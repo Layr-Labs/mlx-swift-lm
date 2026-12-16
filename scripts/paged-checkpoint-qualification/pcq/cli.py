@@ -148,6 +148,7 @@ def run_qualification(
         build_result = None
         if build:
             build_env = environment_without_switches(registry["switches"])
+            build_env.pop("DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST", None)
             build_env["MLX_ENABLE_TF32"] = "0"
             build_result = executor(
                 plan["build"]["command"], build_env, repo,

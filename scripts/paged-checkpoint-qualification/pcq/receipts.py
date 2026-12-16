@@ -364,7 +364,12 @@ def _validate_lane(lane: Any, receipt: dict[str, Any], registry: dict[str, Any],
         require(isinstance(authorization.get("authorized_by"), str) and authorization["authorized_by"].strip(),
                 "lane authorization needs authorized_by")
         parse_utc(authorization.get("expires_at"))
+        if "unit" in authorization:
+            require(authorization["unit"] == UNIT, "lane authorization unit mismatch")
+        if "lane_id" in authorization:
+            require(authorization["lane_id"] == lane["lane_id"], "lane authorization lane_id mismatch")
         require(doctor["ok"] is True, "lane doctor must pass for executed lane cells")
+        require(doctor["failures"] == [], "lane doctor with failures cannot back executed lane cells")
         require(receipt["provenance"]["worktree_clean"] is True, "lane run requires a clean worktree")
 
 
@@ -381,7 +386,7 @@ def _validate_offline_cell(cell: Any, registry_cell: dict[str, Any], template: b
     require(isinstance(cell["details"], dict), f"{cell['id']}: details must be an object")
 
 
-def _validate_suite_cell(cell: Any, registry_cell: dict[str, Any], receipt: dict[str, Any], template: bool) -> None:
+def _validate_suite_cell(cell: Any, registry_cell: dict[str, Any], receipt: dict[str, Any], registry: dict[str, Any], template: bool) -> None:
     base_keys = {"id", "kind", "requirement", "scenarios", "status", "reason"}
     if template:
         require(isinstance(cell, dict) and set(cell) == base_keys, f"{cell.get('id')}: template cell keys mismatch")
@@ -449,6 +454,12 @@ def _validate_suite_cell(cell: Any, registry_cell: dict[str, Any], receipt: dict
             require(chip.startswith("Apple M5"), f"{cell['id']}: M5 scope requires Apple M5 hardware, got {chip!r}")
         require(receipt["environment"].get("system") == "Darwin" and receipt["environment"].get("machine") == "arm64",
                 f"{cell['id']}: lane PASS requires macOS arm64")
+        require(not receipt["environment"].get("provider_services", []),
+                f"{cell['id']}: lane PASS with a provider service running")
+        limit = receipt["lane"]["doctor"].get("load_per_core_limit", registry.get("lane_policy", {}).get("load_per_core_limit", 1.0))
+        require(is_number(limit) and limit > 0, f"{cell['id']}: invalid lane load limit")
+        require(receipt["environment"]["load_per_core"] <= limit,
+                f"{cell['id']}: lane PASS over load limit")
     else:
         require(not pass_conditions, f"{cell['id']}: FAIL cell satisfies all pass conditions")
 
@@ -482,7 +493,7 @@ def _validate_cells(receipt: dict[str, Any], registry: dict[str, Any], template:
         if expected["kind"] == "offline":
             _validate_offline_cell(cell, expected, template)
         elif expected["kind"] == "suite":
-            _validate_suite_cell(cell, expected, receipt, template)
+            _validate_suite_cell(cell, expected, receipt, registry, template)
         else:
             _validate_driver_cell(cell, expected, template)
     require(seen == set(expected_by_id), "cells do not match registry ids")
