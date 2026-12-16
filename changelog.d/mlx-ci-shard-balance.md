@@ -3,7 +3,7 @@
 - `.github/test-shards.json` is re-planned from the 9,198 base tests and the
   durations of green run 49841740631 (16 native shards): all base tests are
   mapped and predicted "Run the shard" is 298 to 303 s per shard
-  (`estimated_seconds` 308) against 207 to 462 s for the old map, whose 960
+  (`estimated_seconds` 308) against 207 to 462 s for the old map, whose 961
   unmapped tests ran in the rest runs. Groups, extra passes, settings,
   timeouts, runners and the hosted audio shard are unchanged, and every test
   still runs exactly once.

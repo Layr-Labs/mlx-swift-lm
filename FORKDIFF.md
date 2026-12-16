@@ -62,7 +62,7 @@ places jobs round robin, the build of a 16-shard run started 39 s after it
 was queued, before any of its shards (run 44937126105).
 
 By 2026-12-16 the suite had grown to 9,198 tests on the base while the map
-still carried its 169 to 170 s estimates: 960 of those tests were in no shard
+still carried its 169 to 170 s estimates: 961 of those tests were in no shard
 and ran in the rest runs, split by test count rather than duration. In the
 green run 49841740631 (PR #621, 16 native shards on 4x24) the measured "Run
 the shard" was 160 to 490 s, longest shard 2 at 490 s (shard 16 379 s, shard
