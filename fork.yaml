@@ -271,7 +271,7 @@ def:
             plus config opt-in gate construction; no engine call site exists
             yet and with the switch off parent paths are unchanged. The
             offline CPU harness and XCTest suite cover contracts, eviction,
-            dedup and randomized oracle parity; hardware evidence is UNRUN.
+            dedup, exact UTF-8 scope/salt isolation and randomized oracle parity; hardware evidence is UNRUN.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/HybridRadix/**"
             - "Tests/MLXLMTests/CBv2HybridRadixSynthesisTests.swift"

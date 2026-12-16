@@ -32,7 +32,9 @@ public enum CBv2HybridRadixTier: String, CaseIterable, Hashable, Sendable, Codab
 /// `layoutDigest` must encode every numeric switch that changes stored state
 /// (dtype, KV quantization, geometry/chunk grid, attention layout). Callers
 /// fold the authenticated owner salt into `cacheSalt`; it composes with, and
-/// never replaces, the model/build scope.
+/// never replaces, the model/build scope. Every identity string is compared by
+/// exact UTF-8 bytes (Swift's canonical equivalence is disabled), and an empty
+/// `cacheSalt` is invalid so an omitted owner scope cannot widen sharing.
 public struct CBv2HybridRadixScope: Hashable, Sendable, Codable {
     public let modelID: String
     public let promptContractID: String
@@ -42,7 +44,7 @@ public struct CBv2HybridRadixScope: Hashable, Sendable, Codable {
 
     public init(
         modelID: String, promptContractID: String, buildID: String,
-        layoutDigest: String, cacheSalt: String = ""
+        layoutDigest: String, cacheSalt: String
     ) {
         self.modelID = modelID
         self.promptContractID = promptContractID
@@ -53,7 +55,54 @@ public struct CBv2HybridRadixScope: Hashable, Sendable, Codable {
 
     public var isValid: Bool {
         !modelID.isEmpty && !promptContractID.isEmpty && !buildID.isEmpty
-            && !layoutDigest.isEmpty
+            && !layoutDigest.isEmpty && !cacheSalt.isEmpty
+    }
+
+    public static func == (lhs: CBv2HybridRadixScope, rhs: CBv2HybridRadixScope) -> Bool {
+        CBv2HybridRadixExactText.equal(lhs.modelID, rhs.modelID)
+            && CBv2HybridRadixExactText.equal(lhs.promptContractID, rhs.promptContractID)
+            && CBv2HybridRadixExactText.equal(lhs.buildID, rhs.buildID)
+            && CBv2HybridRadixExactText.equal(lhs.layoutDigest, rhs.layoutDigest)
+            && CBv2HybridRadixExactText.equal(lhs.cacheSalt, rhs.cacheSalt)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        CBv2HybridRadixExactText.hash(modelID, into: &hasher)
+        CBv2HybridRadixExactText.hash(promptContractID, into: &hasher)
+        CBv2HybridRadixExactText.hash(buildID, into: &hasher)
+        CBv2HybridRadixExactText.hash(layoutDigest, into: &hasher)
+        CBv2HybridRadixExactText.hash(cacheSalt, into: &hasher)
+    }
+}
+
+/// Byte-exact string identity used for cache scopes, media and storage names.
+/// Swift `String` equality treats canonically equivalent Unicode forms as
+/// equal; cache identity must not.
+enum CBv2HybridRadixExactText {
+    static func equal(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    static func equal(_ lhs: String?, _ rhs: String?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case (let lhs?, let rhs?): return equal(lhs, rhs)
+        default: return false
+        }
+    }
+
+    static func hash(_ value: String, into hasher: inout Hasher) {
+        hasher.combine(value.utf8.count)
+        for byte in value.utf8 { hasher.combine(byte) }
+    }
+
+    static func hash(_ value: String?, into hasher: inout Hasher) {
+        guard let value else {
+            hasher.combine(false)
+            return
+        }
+        hasher.combine(true)
+        hash(value, into: &hasher)
     }
 }
 

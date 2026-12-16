@@ -28,6 +28,26 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
         let mediaIdentity: String?
         let mediaTargetOnly: Bool
         let blockSize: Int?
+
+        static func == (lhs: Constraints, rhs: Constraints) -> Bool {
+            lhs.maximumChunkSize == rhs.maximumChunkSize
+                && CBv2HybridRadixExactText.equal(lhs.mediaIdentity, rhs.mediaIdentity)
+                && lhs.mediaTargetOnly == rhs.mediaTargetOnly
+                && lhs.blockSize == rhs.blockSize
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(maximumChunkSize)
+            CBv2HybridRadixExactText.hash(mediaIdentity, into: &hasher)
+            hasher.combine(mediaTargetOnly)
+            hasher.combine(blockSize)
+        }
+    }
+
+    private struct ExactStorageKey: Hashable {
+        let bytes: [UInt8]
+
+        init(_ value: String) { bytes = Array(value.utf8) }
     }
 
     private struct CanonicalPublication {
@@ -95,7 +115,7 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
     private let lock = NSLock()
     private var indexes: [CBv2HybridRadixScope: CBv2TokenRadixIndex<EndpointKey>] = [:]
     private var backings: [UInt64: Backing] = [:]
-    private var storageIdentityToBacking: [String: UInt64] = [:]
+    private var storageIdentityToBacking: [ExactStorageKey: UInt64] = [:]
     private var pins: [UInt64: PinRecord] = [:]
     private var nextBackingID: UInt64 = 0
     private var nextPin: UInt64 = 0
@@ -153,7 +173,7 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
         guard budget > 0 else { return .refused(.disabledTier) }
 
         if let storageIdentity = canonical.storageIdentity,
-            let existingID = storageIdentityToBacking[storageIdentity],
+            let existingID = storageIdentityToBacking[ExactStorageKey(storageIdentity)],
             let existing = backings[existingID]
         {
             if existing.scope == publication.scope, existing.tier == tier,
@@ -266,7 +286,7 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
             storageIdentity: canonical.storageIdentity, lastUse: clock)
         backings[backing.id] = backing
         if let storageIdentity = canonical.storageIdentity {
-            storageIdentityToBacking[storageIdentity] = backing.id
+            storageIdentityToBacking[ExactStorageKey(storageIdentity)] = backing.id
         }
         var index = indexes[publication.scope] ?? CBv2TokenRadixIndex<EndpointKey>()
         for position in uncoveredPositions {
@@ -464,7 +484,8 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
         {
             return false
         }
-        guard backing.constraints.mediaIdentity == query.mediaIdentity,
+        guard
+            CBv2HybridRadixExactText.equal(backing.constraints.mediaIdentity, query.mediaIdentity),
             backing.constraints.mediaTargetOnly == query.mediaTargetOnly
         else { return false }
         if backing.tier == .residentPaged {
@@ -582,9 +603,9 @@ public final class CBv2HybridRadixSynthesis: @unchecked Sendable {
             }
         }
         if let storageIdentity = backing.storageIdentity,
-            storageIdentityToBacking[storageIdentity] == backing.id
+            storageIdentityToBacking[ExactStorageKey(storageIdentity)] == backing.id
         {
-            storageIdentityToBacking.removeValue(forKey: storageIdentity)
+            storageIdentityToBacking.removeValue(forKey: ExactStorageKey(storageIdentity))
         }
         subtractStatsLocked(for: backing)
         if countEviction {

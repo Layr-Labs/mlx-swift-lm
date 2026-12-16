@@ -14,13 +14,15 @@ call site. Parent paths stay byte-for-byte unchanged.
 ## Tiers and identity
 
 One `CBv2HybridRadixScope` partitions the index:
-`(modelID, promptContractID, buildID, layoutDigest, cacheSalt)`. The model,
-prompt contract, build and layout digest are required non-empty, and the
-layout digest must encode every numeric switch that changes stored KV or
-checkpoint state (dtype, quantization, geometry, chunk grid, attention layout).
-`cacheSalt` composes the authenticated owner scope with the model scope; empty
-is the unscoped in-process case. Different identities never share a radix
-subtree.
+`(modelID, promptContractID, buildID, layoutDigest, cacheSalt)`. Every field is
+required non-empty, including `cacheSalt`, so an omitted owner scope fails
+closed instead of widening sharing between owners. The layout digest must
+encode every numeric switch that changes stored KV or checkpoint state (dtype,
+quantization, geometry, chunk grid, attention layout). `cacheSalt` composes the
+authenticated owner scope with the model scope. Scope fields, media identities
+and storage identities are compared by exact UTF-8 bytes; Swift's Unicode
+canonical equivalence is deliberately not used, so canonically equivalent
+strings never share an entry. Different identities never share a radix subtree.
 
 Three tiers share the index with separate byte budgets:
 
@@ -146,7 +148,7 @@ canary are follow-up work and this unit is not ON-ready.
 - Standalone CPU harness `scripts/hybrid-radix-synthesis-harness.swift`
   compiled with `xcrun swiftc -O -parse-as-library` against the actual
   `TokenRadixIndex.swift`, `HybridRadixSynthesisContract.swift` and
-  `HybridRadixSynthesis.swift`: PASS, 21,454 checks, 0 failures (deterministic
+  `HybridRadixSynthesis.swift`: PASS, 21,461 checks, 0 failures (deterministic
   contracts, eviction/pin/close, invalid shapes, 1,200 randomized operations
   against a brute-force oracle, a 720-request synthetic three-tier workload
   checked against the same oracle, and a 60,000-operation metadata latency

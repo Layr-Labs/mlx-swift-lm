@@ -10,6 +10,9 @@
   already covered in the same tier and constraints; rejects conflicting live
   storage identities; and admits publications only when leaf-first LRU
   eviction can satisfy the tier's byte budget atomically.
+- Every scope, media and storage identity compares exact UTF-8 bytes (no Swift
+  Unicode canonical folding), and all scope fields including `cacheSalt` are
+  required non-empty so an omitted owner scope fails closed.
 - `DARKBLOOM_CBV2_HYBRID_RADIX_SYNTHESIS` (only `1`/`true`/`yes`/`on`) plus
   `CBv2HybridRadixSynthesisConfig.isEnabled` gate construction. With either
   off no coordinator exists and the parent hybrid, paged, shared radix and

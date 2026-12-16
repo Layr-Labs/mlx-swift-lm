@@ -307,6 +307,55 @@ func exerciseDeterministicContracts(_ checker: Checker) {
     checker.equal(closedStats.backings, 0, "close releases unpinned backings")
     checker.expect(closedStats.evictions == 0, "close removals are not capacity evictions")
 
+    // Exact UTF-8 scope identity and fail-closed owner salt.
+    let emptySalt = CBv2HybridRadixScope(
+        modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+        layoutDigest: "layout-fp16", cacheSalt: "")
+    checker.expect(!emptySalt.isValid, "empty cache salt must be invalid")
+    let composed = CBv2HybridRadixScope(
+        modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+        layoutDigest: "layout-fp16", cacheSalt: "\u{00E9}")
+    let decomposed = CBv2HybridRadixScope(
+        modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+        layoutDigest: "layout-fp16", cacheSalt: "e\u{0301}")
+    checker.expect(composed != decomposed, "canonically equivalent salts must differ")
+    guard let exactScope = CBv2HybridRadixSynthesis(config: enabledConfig()) else {
+        checker.expect(false, "exact scope synthesis")
+        return
+    }
+    checker.expect(
+        exactScope.publish(
+            publication(
+                scope: emptySalt, tier: .residentHybrid, tokens: [1, 2], positions: [1], bytes: 1))
+            == .refused(.invalidScope),
+        "publication with empty salt refused")
+    let exactTokens = Array(0 ..< 16)
+    let exactInserted = exactScope.publish(
+        publication(
+            scope: composed, tier: .residentHybrid, tokens: exactTokens, positions: [16],
+            bytes: 10, storage: "\u{00E9}"))
+    checker.expect(
+        { if case .inserted = exactInserted { return true } else { return false } }(),
+        "composed scope insert")
+    checker.expect(
+        exactScope.lookup(tokens: exactTokens + [9], scope: decomposed, query: .init()) == nil,
+        "decomposed scope cannot read composed entry")
+    if let exactHit = exactScope.lookup(tokens: exactTokens + [9], scope: composed, query: .init())
+    {
+        exactScope.endAdoption(pin: exactHit.pin, tokensSaved: exactHit.matchedTokens)
+    } else {
+        checker.expect(false, "composed scope hit")
+    }
+    let exactSecond = exactScope.publish(
+        publication(
+            scope: decomposed, tier: .residentHybrid, tokens: [50] + Array(0 ..< 15),
+            positions: [16], bytes: 10, storage: "e\u{0301}"))
+    checker.expect(
+        { if case .inserted = exactSecond { return true } else { return false } }(),
+        "byte-exact storage identity stays distinct")
+    checker.equal(exactScope.stats.conflicts, 0, "no conflict for distinct storage bytes")
+    exactScope.close()
+
     // Gate and scope isolation.
     checker.expect(
         CBv2HybridRadixSynthesisGate.parse(" 1 ") && CBv2HybridRadixSynthesisGate.parse("TRUE")
@@ -516,7 +565,8 @@ func exerciseEvictionSemantics(_ checker: Checker) {
             scope: scope(), tier: .residentHybrid, tokens: Array(0 ..< 32), positions: [16],
             bytes: 1, storage: ""),
         publication(
-            scope: .init(modelID: "", promptContractID: "c", buildID: "b", layoutDigest: "l"),
+            scope: .init(
+                modelID: "", promptContractID: "c", buildID: "b", layoutDigest: "l", cacheSalt: "s"),
             tier: .residentHybrid, tokens: [1], positions: [1], bytes: 1),
     ]
     for (index, invalid) in invalidCases.enumerated() {

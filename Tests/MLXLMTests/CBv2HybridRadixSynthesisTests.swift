@@ -390,7 +390,9 @@ final class CBv2HybridRadixSynthesisTests: XCTestCase {
             pub(.residentPaged, tokens: Array(0 ..< 32), positions: [32], bytes: 1, blockSize: 16),
             pub(
                 .residentHybrid, tokens: Array(0 ..< 32), positions: [16], bytes: 1,
-                scope: .init(modelID: "", promptContractID: "c", buildID: "b", layoutDigest: "l")),
+                scope: .init(
+                    modelID: "", promptContractID: "c", buildID: "b", layoutDigest: "l",
+                    cacheSalt: "s")),
         ]
         for (index, publication) in invalid.enumerated() {
             let outcome = validation.publish(publication)
@@ -478,5 +480,69 @@ final class CBv2HybridRadixSynthesisTests: XCTestCase {
         synthesis.close()
         XCTAssertEqual(synthesis.stats.retainedBytes, 0)
         XCTAssertEqual(synthesis.stats.backings, 0)
+    }
+
+    func testScopeIdentityIsByteExactAndSaltRequired() throws {
+        let emptySalt = CBv2HybridRadixScope(
+            modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+            layoutDigest: "layout-fp16", cacheSalt: "")
+        XCTAssertFalse(emptySalt.isValid)
+        let synthesis = try makeSynthesis()
+        XCTAssertEqual(
+            synthesis.publish(
+                pub(.residentHybrid, tokens: [1, 2], positions: [1], bytes: 1, scope: emptySalt)),
+            .refused(.invalidScope))
+
+        let composed = CBv2HybridRadixScope(
+            modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+            layoutDigest: "layout-fp16", cacheSalt: "\u{00E9}")
+        let decomposed = CBv2HybridRadixScope(
+            modelID: "qwen4", promptContractID: "template-v1", buildID: "build-1",
+            layoutDigest: "layout-fp16", cacheSalt: "e\u{0301}")
+        XCTAssertEqual(composed.cacheSalt, decomposed.cacheSalt)
+        XCTAssertNotEqual(composed, decomposed)
+        XCTAssertNotEqual(composed.hashValue, decomposed.hashValue)
+        let tokens = Array(0 ..< 16)
+        guard
+            case .inserted = synthesis.publish(
+                pub(.residentHybrid, tokens: tokens, positions: [16], bytes: 10, scope: composed))
+        else { return XCTFail("composed scope publish failed") }
+        XCTAssertNil(synthesis.lookup(tokens: tokens + [9], scope: decomposed, query: .init()))
+        let hit = try XCTUnwrap(
+            synthesis.lookup(tokens: tokens + [9], scope: composed, query: .init()))
+        XCTAssertEqual(hit.matchedTokens, 16)
+        synthesis.endAdoption(pin: hit.pin, tokensSaved: 16)
+
+        let mediaComposed = "\u{00E9}"
+        let mediaDecomposed = "e\u{0301}"
+        guard
+            case .inserted = synthesis.publish(
+                pub(
+                    .residentHybrid, tokens: tokens, positions: [16], bytes: 20,
+                    media: mediaComposed, scope: decomposed))
+        else { return XCTFail("decomposed media publish failed") }
+        XCTAssertNil(
+            synthesis.lookup(
+                tokens: tokens + [9], scope: decomposed,
+                query: .init(mediaIdentity: mediaDecomposed)))
+        let mediaHit = try XCTUnwrap(
+            synthesis.lookup(
+                tokens: tokens + [9], scope: decomposed,
+                query: .init(mediaIdentity: mediaComposed)))
+        XCTAssertEqual(mediaHit.matchedTokens, 16)
+        synthesis.endAdoption(pin: mediaHit.pin, tokensSaved: 16)
+
+        guard
+            case .inserted = synthesis.publish(
+                pub(
+                    .residentHybrid, tokens: [50] + Array(0 ..< 15), positions: [16], bytes: 30,
+                    storage: "\u{00E9}")),
+            case .inserted = synthesis.publish(
+                pub(
+                    .residentHybrid, tokens: [60] + Array(0 ..< 15), positions: [16], bytes: 30,
+                    storage: "e\u{0301}"))
+        else { return XCTFail("byte-exact storage identities should stay distinct") }
+        XCTAssertEqual(synthesis.stats.conflicts, 0)
+        synthesis.close()
     }
 }
