@@ -410,7 +410,7 @@ struct CBv2PagedPrefixBlockCacheTests {
     ) throws -> PagedKVBackend {
         let kind = fullKind()
         let pageBytes = 2 * Self.pageSize * kind.kvHeads * kind.headDim * DType.float16.size
-        return try PagedKVBackend(
+        let backend = try PagedKVBackend(
             layerKinds: [kind],
             config: PagedKVPoolConfig(
                 pageSize: Self.pageSize,
@@ -425,6 +425,8 @@ struct CBv2PagedPrefixBlockCacheTests {
                 blockSize: Self.blockSize,
                 promptContractID: "segmented-resident-cache-tests",
                 scopeID: "default-scope"))
+        backend.pool.preserveIdlePrefixes = true
+        return backend
     }
 
     private func makeSegmentedState(
@@ -446,6 +448,18 @@ struct CBv2PagedPrefixBlockCacheTests {
             _ = row.prepareDecodeWrite()
         }
         return (state, row)
+    }
+
+    @Test func disablingIdlePrefixesStillAllowsOrdinaryParking() throws {
+        let backend = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 2 << 20)
+        backend.pool.preserveIdlePrefixes = false
+        let donor = try makeSegmentedState(backend: backend, tokenCount: 64, maxLength: 64)
+        _ = try publish(backend, state: donor.state, tokens: Array(0 ..< 65))
+        backend.release(donor.state)
+        #expect(backend.bytesWired == 0)
+        #expect(backend.pool.retainedSegmentBytes > 0)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 0)
     }
 
     @Test func segmentedPoolPreservesCachedPrefixSegmentsAcrossIdleTurns() throws {

@@ -37,6 +37,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     }
 
     public let config: CBv2HybridPrefixCacheConfig
+    private let leafFirst = Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_LEAF_FIRST"] != "0"
     private let lock = NSLock()
     private let publicationQueue = DispatchQueue(label: "com.eigen.cbv2.hybrid-prefix")
     private var indexes: [Scope: CBv2TokenRadixIndex<Endpoint>] = [:]
@@ -539,6 +540,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         let candidates = entries.values.filter { $0.pins == 0 }
         guard !candidates.isEmpty else { return nil }
         guard candidates.count > 1 else { return candidates[0] }
+        guard leafFirst else { return candidates.min { $0.lastUse < $1.lastUse } }
         let allEntries = Array(entries.values)
         var best: Entry?
         var bestIsLeaf = false

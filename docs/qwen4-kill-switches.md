@@ -52,6 +52,18 @@ below claims the bits of the launches it replaces, pinned by kernel tests;
 the Flash-Next exactness gate (plain == MTP == reference) is their
 end-to-end check.
 
+## CBv2 storage rollbacks
+
+These controls operate on already configured caches. They do not enable a cache, change
+model arithmetic, relax scope checks or change the persisted format.
+
+| switch | default | exact `=0` rollback |
+|---|---|---|
+| `DARKBLOOM_CBV2_AUX_VM_PAGES` | on for host-zeroed paged imports; aligned anonymous pages receive the same authenticated bytes | copied host zeros for auxiliary arrays; segment fills retain their separate policy |
+| `DARKBLOOM_CBV2_LEAF_FIRST` | on for hybrid banks; changes only which unpinned entries survive | ordinary unpinned LRU |
+| `DARKBLOOM_CBV2_MANIFEST_BOUNDS` | on for complete stores; conservative size bounds with exact encoding on uncertainty | encode every candidate to measure it |
+| `DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX` | off; exact `1` opts indexed segmented pools into keeping idle cached pages committed within the existing shared budget and grant | invalidate idle cached pages; ordinary free backing can still park |
+
 ## Idle segment sizing
 
 With retention enabled, providers call `PagedKVPoolConfig.retentionAllowance(admittedGrantBytes:segmentBytes:modelType:)`

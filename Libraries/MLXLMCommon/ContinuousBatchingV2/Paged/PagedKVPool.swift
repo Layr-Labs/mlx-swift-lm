@@ -251,6 +251,9 @@ public final class PagedKVPool {
     var synchronizeEmptyRetirement: (MLX.Stream) -> Void = { $0.synchronize() }
     /// Last time retained segment backing was parked, preserved, or reinstalled.
     var retainedSegmentsTouchedNanos: UInt64 = 0
+    // Indexed pools do not carry model identity. Keep idle physical-floor retention opt-in.
+    var preserveIdlePrefixes =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX"] == "1"
     /// Committed idle segment bytes kept live across turns for resident prefix reuse.
     private(set) var retainedCachedPrefixSegmentBytes = 0
     /// Last process-wide retained-segment release request this pool honored.
@@ -895,7 +898,7 @@ public final class PagedKVPool {
         guard config.segmentSizeBytes != nil else { return }
         let previousBytes = bytesMaterialized
         let preserveCached =
-            allowCachedPrefixRetention && pageReuseObserver != nil
+            allowCachedPrefixRetention && preserveIdlePrefixes && pageReuseObserver != nil
             && config.retainedFreeSegmentBytes > 0
         var cachedBudget = 0
         if preserveCached {

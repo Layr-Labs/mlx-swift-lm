@@ -72,6 +72,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     /// Test seam: counts how many times `manifestFits` fell through to exact
     /// `storageEncoding()` instead of deciding via the O(1) / zero-alloc bound.
     var manifestFitsExactEncodeCountForTesting = 0
+    var useManifestBounds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_MANIFEST_BOUNDS"] != "0"
     // Deterministic native construction/evaluation fault seam, engine-queue
     // only. Production always uses the ordinary private historical owner.
     var makeHistoricalWindow: (PagedSequenceKV, Int, AdmissionV2) throws -> CBv2HistoricalWindow = {
@@ -684,9 +685,11 @@ extension CBv2CompleteCheckpointCapture {
         guard limit > 0 else { return false }
         let packsTokens = CBv2CompleteCheckpointManifest.packsPrefixTokens(
             backendLayout: codec.backendLayout, position: position)
-        let metadataBound = manifestMetadataUpperBoundBytes(
-            position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
-            mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+        let metadataBound = useManifestBounds
+            ? manifestMetadataUpperBoundBytes(
+                position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
+                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+            : nil
         if !packsTokens, let metadataBound,
             let worstTokenBytes = Self.checkedMultiply(position, 21),
             let tokenFieldBound = Self.checkedAdd(18, worstTokenBytes),

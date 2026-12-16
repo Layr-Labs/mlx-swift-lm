@@ -278,7 +278,9 @@ final class PagedKVSegment {
             // Wrapped host pages arrive zeroed and available: nothing to
             // evaluate or fence, so growth never waits behind queued GPU work
             // or for the MLX eval lock that the pool's evaluator takes.
-            if hostZeroed, let array = MLXArray.cbv2ZeroFilledPages(shape, dtype: storageType) {
+            if hostZeroed,
+                let array = MLXArray.cbv2ZeroFilledPages(shape, dtype: storageType, auxiliary: false)
+            {
                 CBv2NativePagedOperation.constructing?.retain(array)
                 try fault.check()
                 return array
@@ -320,7 +322,12 @@ extension MLXArray {
     /// exists beside the one MLX counts. nil unless the byte size is
     /// page-granular; MLX itself falls back to a copied allocation if Metal
     /// refuses the wrap.
-    static func cbv2ZeroFilledPages(_ shape: [Int], dtype: DType) -> MLXArray? {
+    static func cbv2ZeroFilledPages(
+        _ shape: [Int], dtype: DType, auxiliary: Bool = true
+    ) -> MLXArray? {
+        if auxiliary, Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_AUX_VM_PAGES"] == "0" {
+            return nil
+        }
         let byteCount = shape.reduce(dtype.size, *)
         let page = Int(getpagesize())
         let dims = shape.compactMap { Int32(exactly: $0) }
