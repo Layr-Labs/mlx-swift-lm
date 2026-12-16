@@ -260,5 +260,77 @@ extension UnitTests {
                     MappedWeightResidency.isEnabled(environment: ["DARKBLOOM_MMAP_WEIGHTS": value]))
             }
         }
+
+        @Test func rejectsHugeHeaderLengthWithoutTrapping() throws {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mapped-huge-header-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            for raw in [
+                UInt64.max, UInt64(1) << 63, UInt64(MappedSafetensorsIndex.maximumHeaderLength),
+            ] {
+                let url = dir.appendingPathComponent("bad-\(raw).safetensors")
+                var data = Data()
+                var value = raw.littleEndian
+                withUnsafeBytes(of: &value) { data.append(contentsOf: $0) }
+                data.append(Data(count: 16))
+                try data.write(to: url)
+                #expect(throws: MappedSafetensorsError.self) {
+                    _ = try MappedSafetensorsIndex.parse(fileURL: url)
+                }
+            }
+        }
+
+        @Test func rejectsJSONBooleanShapeAndOffsets() throws {
+            let shapeHeader = try JSONSerialization.data(withJSONObject: [
+                "a": ["dtype": "F32", "shape": [true], "data_offsets": [0, 4]]
+            ])
+            #expect(throws: MappedSafetensorsError.self) {
+                _ = try MappedSafetensorsIndex.parse(headerJSON: shapeHeader, fileSize: 100)
+            }
+            let offsetHeader = try JSONSerialization.data(withJSONObject: [
+                "a": ["dtype": "F32", "shape": [1], "data_offsets": [false, true]]
+            ])
+            #expect(throws: MappedSafetensorsError.self) {
+                _ = try MappedSafetensorsIndex.parse(headerJSON: offsetHeader, fileSize: 100)
+            }
+        }
+
+        @Test func rejectsTensorsBeyondInt32MLXShape() throws {
+            let header: [String: Any] = [
+                "huge": [
+                    "dtype": "U8", "shape": [3_000_000_000], "data_offsets": [0, 3_000_000_000],
+                ],
+                "ok": [
+                    "dtype": "U8", "shape": [4], "data_offsets": [3_000_000_000, 3_000_000_004],
+                ],
+            ]
+            let data = fileData(header: header, payload: Data())
+            let headerLength = Int(
+                data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian)
+            let headerData = data.subdata(in: 8 ..< 8 + headerLength)
+            let index = try MappedSafetensorsIndex.parse(
+                headerJSON: headerData, fileSize: 8 + headerLength + 3_000_000_004)
+            let huge = try #require(index.tensorByName["huge"])
+            let ok = try #require(index.tensorByName["ok"])
+            #expect(!MappedSafetensorsIndex.fitsMLXShape(huge))
+            #expect(MappedSafetensorsIndex.fitsMLXShape(ok))
+        }
+
+        @Test func pageAlignedRangesSplitAtMaxRangeBytes() throws {
+            let page = 16
+            let payload = Data(count: 4 * page)
+            let header: [String: Any] = [
+                "a": ["dtype": "U8", "shape": [page], "data_offsets": [0, page]],
+                "b": ["dtype": "U8", "shape": [page], "data_offsets": [page, 2 * page]],
+                "c": ["dtype": "U8", "shape": [page], "data_offsets": [2 * page, 3 * page]],
+            ]
+            let index = try parse(header: header, payload: payload)
+            let ranges = index.pageAlignedRanges(
+                for: index.tensors, pageSize: page, maxRangeBytes: 2 * page)
+            #expect(ranges.count == 2)
+            #expect(ranges.allSatisfy { $0.length <= 2 * page })
+            #expect(ranges.flatMap(\.tensors).map(\.name) == ["a", "b", "c"])
+        }
     }
 }

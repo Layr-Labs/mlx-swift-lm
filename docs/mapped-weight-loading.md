@@ -29,9 +29,11 @@ first non-empty file metadata.
 
 ## Bounds, parking and fallback
 
-A single mapped range larger than 8 GiB, a zero-byte tensor, an invalid header
-or any mapping error returns `nil`, so the stock loader performs the load and
-owns errors and bytes. Active mappings are owned by the MLX array that wraps
+A single mapped range or tensor byte count above Int32.max (the Swift MLX shape
+limit), a zero-byte tensor, an invalid header (including header lengths rejected
+as UInt64 before narrowing) or any mapping error returns `nil`, so the stock
+loader performs the load and owns errors and bytes. The index also rejects JSON
+booleans in numeric shape/offset fields, matching the stock parser. Active mappings are owned by the MLX array that wraps
 them and unmap when the last owner is released and the mapping is retired.
 Ownerless mappings park in a bounded process-wide LRU (64 ranges, 64 GiB) keyed
 by path, file offset, length and stat fingerprint (device, inode, size and
@@ -39,7 +41,7 @@ mtime). A later load of the same unchanged shard reuses the parked mapping
 without a new `open`/`mmap`; the OS may still evict its clean pages.
 `MappedWeightResidency.releaseParkedMappings()` drops only ownerless mappings,
 and `MappedWeightResidency.snapshot()` reports active/parked ranges and bytes,
-mapping creations, reuses and zero-copy versus copy-fallback bytes.
+mapping creations, reuses and zero-copy versus copy-fallback bytes (range-relative offset alignment bound).
 
 ## Tests and qualification
 

@@ -61,14 +61,14 @@ public struct MappedWeightResidencySnapshot: Equatable, Sendable {
     public let copyFallbackBytes: Int
 }
 
-/// Public residency view for diagnostics and the provider's co-residency
-/// manager. All state is process-wide (one MLX allocator per process).
+/// Public residency view for diagnostics. All state is process-wide (one MLX
+/// allocator per process).
 public enum MappedWeightResidency {
     public static let environmentKey = "DARKBLOOM_MMAP_WEIGHTS"
-    /// A single mapped range above this size falls back to the stock loader.
-    /// Keeps a mapping safely under Metal's maxBufferLength on every Apple GPU
-    /// tier; real checkpoints shard well below it.
-    public static let maxMappedRangeBytes = 8 * 1024 * 1024 * 1024
+    /// Mapped ranges are kept at or below Int32.max bytes, the largest Swift
+    /// MLX shape dimension; larger tensors or ranges fall back to the stock
+    /// loader.
+    public static let maxMappedRangeBytes = Int(Int32.max)
     public static let maxParkedRanges = 64
     public static let maxParkedBytes = 64 * 1024 * 1024 * 1024
 
@@ -346,7 +346,9 @@ enum MappedWeightLoading {
                 // Still a real file whose metadata the checkpoint exposes.
                 continue
             }
-            if readTensors.contains(where: { $0.byteCount == 0 }) {
+            if readTensors.contains(where: {
+                $0.byteCount == 0 || !MappedSafetensorsIndex.fitsMLXShape($0)
+            }) {
                 return nil
             }
             let ranges = index.pageAlignedRanges(for: readTensors)
@@ -375,9 +377,11 @@ enum MappedWeightLoading {
                     let shaped = typed.reshaped(tensor.shape)
                     weights[tensor.name] = shaped
                     weightMetadata[tensor.name] = index.metadata
+                    let rangeRelativeOffset =
+                        tensor.absoluteOffset(dataStart: index.dataStart) - range.fileOffset
                     MappedRangeCache.shared.noteTensor(
                         byteCount: tensor.byteCount,
-                        zeroCopyCandidate: tensor.dataOffset % tensor.dtype.byteSize == 0)
+                        zeroCopyCandidate: rangeRelativeOffset % tensor.dtype.byteSize == 0)
                 }
             }
         }

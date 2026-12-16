@@ -78,6 +78,19 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
     public let tensors: [Tensor]
     public let tensorByName: [String: Tensor]
 
+    static func isJSONBoolean(_ number: NSNumber) -> Bool {
+        let type = String(cString: number.objCType)
+        return type == "c" || type == "B"
+    }
+
+    /// True when MLX's Swift shape conversion (Int32) can represent this
+    /// tensor. The mapped loader returns nil and lets the stock loader run
+    /// otherwise, before constructing any Swift MLX shape.
+    public static func fitsMLXShape(_ tensor: Tensor) -> Bool {
+        tensor.byteCount <= Int(Int32.max)
+            && tensor.shape.allSatisfy { $0 <= Int(Int32.max) }
+    }
+
     /// Parse the complete header from a file without mapping its payload.
     public static func parse(fileURL: URL) throws -> MappedSafetensorsIndex {
         let fileSize: Int
@@ -89,22 +102,25 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
                 throw MappedSafetensorsError.malformedHeader(
                     "file shorter than 8-byte header length")
             }
-            let headerLength = Int(
-                lengthData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
-                    .littleEndian)
-            guard headerLength > 0, headerLength < maximumHeaderLength else {
+            let rawHeaderLength = lengthData.withUnsafeBytes {
+                $0.loadUnaligned(as: UInt64.self)
+            }.littleEndian
+            guard rawHeaderLength > 0,
+                rawHeaderLength < UInt64(maximumHeaderLength)
+            else {
                 throw MappedSafetensorsError.malformedHeader(
-                    "invalid header length \(headerLength)")
+                    "invalid header length \(rawHeaderLength)")
             }
             let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
             guard let size = (attributes[.size] as? NSNumber)?.intValue else {
                 throw MappedSafetensorsError.fileUnreadable("missing file size")
             }
             fileSize = size
-            guard fileSize >= headerLength + 8 else {
+            guard fileSize >= 8, rawHeaderLength <= UInt64(fileSize - 8) else {
                 throw MappedSafetensorsError.malformedHeader(
-                    "header length \(headerLength) exceeds file size \(fileSize)")
+                    "header length \(rawHeaderLength) exceeds file size \(fileSize)")
             }
+            let headerLength = Int(rawHeaderLength)
             let headerData = try handle.read(upToCount: headerLength) ?? Data()
             guard headerData.count == headerLength else {
                 throw MappedSafetensorsError.malformedHeader("short header read")
@@ -167,7 +183,8 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
             }
             var shape: [Int] = []
             for dimValue in rawShape {
-                guard let number = dimValue as? NSNumber, number.intValue >= 0,
+                guard let number = dimValue as? NSNumber, !Self.isJSONBoolean(number),
+                    number.intValue >= 0,
                     Double(number.intValue) == number.doubleValue
                 else {
                     throw MappedSafetensorsError.malformedHeader(
@@ -179,6 +196,7 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
                 rawOffsets.count == 2,
                 let startNumber = rawOffsets[0] as? NSNumber,
                 let endNumber = rawOffsets[1] as? NSNumber,
+                !Self.isJSONBoolean(startNumber), !Self.isJSONBoolean(endNumber),
                 Double(startNumber.intValue) == startNumber.doubleValue,
                 Double(endNumber.intValue) == endNumber.doubleValue
             else {
@@ -226,8 +244,12 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
     /// the selected tensors' bytes (and at most one page of slack at each end
     /// of a run). Adjacent runs merge. Excluded tensors (for example Qwen4's
     /// SSD-backed PLE table) are not mapped or charged.
+    public static let defaultMaxRangeBytes = 1 << 30
+
     public func pageAlignedRanges(
-        for tensors: [Tensor], pageSize: Int = MappedSafetensorsIndex.defaultPageSize
+        for tensors: [Tensor],
+        pageSize: Int = MappedSafetensorsIndex.defaultPageSize,
+        maxRangeBytes: Int = MappedSafetensorsIndex.defaultMaxRangeBytes
     ) -> [MappedRange] {
         let page = max(1, pageSize)
         let nonEmpty = tensors.filter { $0.byteCount > 0 }
@@ -252,6 +274,7 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
                 MappedRange(fileOffset: runStart, length: runEnd - runStart, tensors: runTensors))
             runTensors = []
         }
+        let maxBytes = max(alignUp(maxRangeBytes), page)
         for tensor in nonEmpty {
             let absoluteStart = tensor.absoluteOffset(dataStart: dataStart)
             let absoluteEnd = absoluteStart + tensor.byteCount
@@ -261,7 +284,7 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
                 runStart = start
                 runEnd = end
                 runTensors = [tensor]
-            } else if start <= runEnd {
+            } else if start <= runEnd, max(runEnd, end) - runStart <= maxBytes {
                 runEnd = max(runEnd, end)
                 runTensors.append(tensor)
             } else {

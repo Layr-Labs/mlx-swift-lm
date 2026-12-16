@@ -205,7 +205,8 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
     -> ModelCheckpoint
 {
     if MappedWeightResidency.isEnabled(),
-        let mapped = (try? MappedWeightLoading.loadModelCheckpoint(urls: urls, isRead: isRead)) ?? nil
+        let mapped = (try? MappedWeightLoading.loadModelCheckpoint(urls: urls, isRead: isRead))
+            ?? nil
     {
         return mapped
     }
