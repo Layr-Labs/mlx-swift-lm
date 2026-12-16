@@ -10,10 +10,11 @@ once at first use (`Qwen4ExpGDNPrefillPreworkSliding`, exact string `1` after
 trimming; every other value, unset included, keeps the parent). With the
 switch on and the `qwen4L2` 128-wide bf16 head geometry, the prework runs
 `Qwen4ExpGDNPrefillPreworkSliding.launch`: one thread owns four channels for
-eight consecutive rows, caches its four conv taps in registers and keeps the
-three preceding rows as its conv window, vector-loading and storing
-`vec<T, 4>` where the input or state last stride is 1 and the row stride is a
-multiple of 4, with scalar loads otherwise. Conv accumulation order, the
+eight consecutive rows, caches its four conv taps and the three preceding rows
+as its conv window in per-thread local arrays, vector-loading `vec<T, 4>` where
+the input or state last stride is 1 and the row stride is a multiple of 4
+(scalar input loads otherwise), and vector-storing `vec<T, 4>` to the
+contiguous outputs. Conv accumulation order, the
 sigmoid (`metal::precise::exp`), L2 sum order, epsilon, rsqrt and the q scale
 are the parent kernel's.
 

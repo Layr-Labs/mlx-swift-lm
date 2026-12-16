@@ -3,10 +3,10 @@
 - **`DARKBLOOM_QWEN4_GDN_PREWORK_SLIDING=1`** (exact `1`, default off):
   `Qwen4ExpGDNPrefillPrework` launches `Qwen4ExpGDNPrefillPreworkSliding`,
   a prompt-window prework kernel where one thread owns four channels across
-  eight consecutive rows, keeps its four conv taps in registers and a
-  three-row conv window in threadgroup memory-local arrays, and vector-loads
-  and vector-stores four channels where strides allow (scalar fallback
-  otherwise). The conv accumulation, SiLU, L2 norm and q scale are the
+  eight consecutive rows, keeps its four conv taps and three-row conv window
+  in per-thread local arrays, vector-loads four channels where strides allow
+  (scalar input loads otherwise) and vector-stores to the contiguous outputs.
+  The conv accumulation, SiLU, L2 norm and q scale are the
   parent kernel's. The first call per head geometry probes both kernels on a
   fixed 17-row window and falls back to the parent launch on any mismatch.
   With the switch unset or off, no sliding code runs and the parent kernel
