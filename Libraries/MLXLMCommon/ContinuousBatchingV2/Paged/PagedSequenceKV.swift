@@ -1208,6 +1208,29 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         }
     }
 
+    /// Segment page counts built before entering `PagedKVGrant.publish`, so
+    /// publication installs the row's segment metadata as a pure ownership
+    /// swap instead of rescanning `table` under the grant lock.
+    struct PreparedSegmentRefCounts {
+        fileprivate let counts: [Int: Int]
+        fileprivate let sortedIDs: [Int]
+
+        init(pages: [Int32], layout: PagedKVSegmentLayout) {
+            var counts: [Int: Int] = [:]
+            for page in pages {
+                counts[layout.segmentIndex(page: page), default: 0] += 1
+            }
+            self.counts = counts
+            self.sortedIDs = counts.isEmpty ? [] : counts.keys.sorted()
+        }
+    }
+
+    private func installSegmentRefCounts(_ prepared: PreparedSegmentRefCounts) {
+        segmentRefCounts = prepared.counts
+        sortedSegmentIDs = prepared.sortedIDs
+        sortedSegmentIDsDirty = false
+    }
+
     /// Install pages whose retains were acquired transactionally by the pool.
     /// FULL rows only; the row takes ownership of exactly one reference per
     /// handle and releases it through the normal table lifecycle.
@@ -1240,14 +1263,21 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// Imported pages have one exclusive owner. Their final page may be
     /// partial; appending at M cannot mutate another row's prefix. The table
     /// was prepared before publication and is moved here without mapping.
-    func adoptExclusiveCheckpointPages(_ pages: [Int32], storedThrough: Int) {
+    func adoptExclusiveCheckpointPages(
+        _ pages: [Int32], storedThrough: Int,
+        segmentRefs: PreparedSegmentRefCounts? = nil
+    ) {
         precondition(windowSize == nil && !released)
         precondition(table.isEmpty && absoluteOffset == 0 && baseOffset == 0)
         precondition(storedThrough > 0 && storedThrough <= maxLength)
         precondition(pages.count == (storedThrough - 1) / pool.config.pageSize + 1)
         precondition(pages.count <= reservedPages)
         table = pages
-        rebuildSegmentRefCounts()
+        if let segmentRefs, gatherV2 {
+            installSegmentRefCounts(segmentRefs)
+        } else {
+            rebuildSegmentRefCounts()
+        }
         invalidateDevicePageTable()
         tableVersion += 1
         absoluteOffset = storedThrough
@@ -1257,14 +1287,21 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// A private complete-checkpoint ring was filled at its absolute slots.
     /// Only [retainedStart, storedThrough) is initialized history; speculative
     /// margin and earlier slots must never be exposed by cursor rollback.
-    func adoptHistoricalWindowPages(_ pages: [Int32], retainedStart: Int, storedThrough: Int) {
+    func adoptHistoricalWindowPages(
+        _ pages: [Int32], retainedStart: Int, storedThrough: Int,
+        segmentRefs: PreparedSegmentRefCounts? = nil
+    ) {
         precondition(windowSize != nil && !released)
         precondition(table.isEmpty && absoluteOffset == 0 && baseOffset == 0)
         precondition(storedThrough > 0 && storedThrough <= maxLength)
         precondition(retainedStart == max(0, storedThrough - windowSize!))
         precondition(pages.count == reservedPages && pages.count <= ringPages!)
         table = pages
-        rebuildSegmentRefCounts()
+        if let segmentRefs, gatherV2 {
+            installSegmentRefCounts(segmentRefs)
+        } else {
+            rebuildSegmentRefCounts()
+        }
         invalidateDevicePageTable()
         tableVersion += 1
         baseOffset = retainedStart
