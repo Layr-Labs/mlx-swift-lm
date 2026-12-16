@@ -39,9 +39,9 @@ enum Gemma4FusedNorms {
     private static func eligible(width: Int, dtype: DType) -> Bool {
         isEnabled && (1 ... 4096).contains(width)
             && Device.defaultDevice().deviceType == .gpu
+            && MLXProcessStreams.isOnDefaultGPUStream
             && verifiedFamilies.contains(AffineQuantizedVectors.family())
             && RMSNormMeanForm.measured(width: width, dtype: dtype) != nil
-            && MLXProcessStreams.isOnDefaultGPUStream
     }
 
     /// Whether the kernels cover rows of `width` in `dtype`: `eligible` and
