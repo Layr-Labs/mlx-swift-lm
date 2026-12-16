@@ -334,8 +334,10 @@ enum Gemma4FusedNorms {
         func rotation(headDim: Int, base: Float?, frequencies: MLXArray?, dtype: DType)
             -> Rotation?
         {
-            // The kernels run only on the GPU (a test may make the CPU the default).
+            // The kernels run only on the GPU (a test may make the CPU the default)
+            // and on the process default GPU stream; custom streams keep the unfused ops.
             guard Device.defaultDevice().deviceType == .gpu,
+                MLXProcessStreams.isOnDefaultGPUStream,
                 verifiedFamilies.contains(AffineQuantizedVectors.family())
             else { return nil }
             if let known = lock.withLock({ rotations[dtype] }) { return known }
@@ -481,6 +483,7 @@ enum Gemma4FusedNorms {
     static func routing(experts: Int, topK: Int, dtype: DType) -> Routing? {
         guard isRoutingEnabled, (1 ... 1024).contains(experts),
             (1 ... min(128, experts)).contains(topK),
+            MLXProcessStreams.isOnDefaultGPUStream,
             let form = SoftmaxForm.measured(axis: topK, dtype: dtype)
         else { return nil }
         return Routing(form: form, dtype: dtype)
