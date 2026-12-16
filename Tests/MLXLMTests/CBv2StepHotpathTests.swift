@@ -81,9 +81,11 @@ struct CBv2StepHotpathTests {
         let parallel = CBv2DefaultSampler(fallbackSeed: 991)
         parallel.enableParallelArgMax()
         let expected = parent.mtpCoupledProposal(
-            logits: logits, params: params, requestIDs: ids, stepBases: bases)
+            logits: logits, params: params, requestIDs: ids, stepBases: bases
+        ).reshaped([-1])
         let actual = parallel.mtpCoupledProposal(
-            logits: logits, params: params, requestIDs: ids, stepBases: bases)
+            logits: logits, params: params, requestIDs: ids, stepBases: bases
+        ).reshaped([-1])
         eval(expected, actual)
         #expect(expected.asArray(Int32.self) == actual.asArray(Int32.self))
     }
