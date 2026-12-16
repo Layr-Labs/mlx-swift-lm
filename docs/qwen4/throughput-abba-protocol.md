@@ -238,7 +238,7 @@ python3 scripts/qwen4_abba.py commands --plan plan.json --manifest samples.jsonl
 python3 scripts/qwen4_abba.py evaluate --plan plan.json \
   --run-dir <run-dir> --parity-dir <parity-dir> --out-md summary.md --out-json summary.json
 
-# CPU tests (synthetic fixtures; 25 tests)
+# CPU tests (synthetic fixtures; 26 tests)
 python3 -m unittest scripts/test_qwen4_abba.py -v
 ```
 
@@ -250,7 +250,7 @@ failed/unrun summary, 2 input/schema error.
 
 The plan generator, manifest (`504` samples at 3 blocks), commands, receipt
 validation, ABBA ordering, Student-t interval, sign test, MDE, parity matrix
-and equivalence groups are covered by 25 CPU-only tests on synthetic fixtures.
+and equivalence groups are covered by 26 CPU-only tests on synthetic fixtures.
 The harness is pure Python standard library and has no GPU, model, network,
 service or production access.
 

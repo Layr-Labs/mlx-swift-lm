@@ -11,7 +11,7 @@
   enforces pinned identity, M5 Max/Ultra scope, exact token parity, feature
   routes/witnesses, rollback arms and ABBA/CI/memory gates, and reports `UNRUN`
   with no receipts; it never launches a benchmark, provider, GPU or network.
-- Add 25 CPU-only fixture tests in `scripts/test_qwen4_abba.py`. Hardware runs
+- Add 26 CPU-only fixture tests in `scripts/test_qwen4_abba.py`. Hardware runs
   are UNRUN: no M5 lane is assigned; 200K prompts, B>1, delayed arrivals,
   restored prefixes and shared-Mac contention remain external provider-driver
   cells because BenchCBv2 campaign receipts cap prompts at 70,000 tokens and
