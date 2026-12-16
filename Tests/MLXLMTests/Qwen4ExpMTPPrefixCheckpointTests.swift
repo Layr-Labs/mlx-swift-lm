@@ -224,17 +224,20 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
         let assistant = try fixture(modelType: "qwen4_moe_text", primeTokenLimit: 8)
         let donor = assistant.makeRequestState()
         assistant.observeCommittedTarget(observation(range: 63 ..< 87), requestState: donor)
-        let checkpoint = try #require(assistant.capturePrefixCheckpoint(
-            requestState: donor, targetInputCount: 24))
-        let restored = try #require(assistant.restorePrefixCheckpoint(checkpoint)
-            as? Qwen4ExpInlineMTPAssistant.RequestState)
+        let checkpoint = try #require(
+            assistant.capturePrefixCheckpoint(
+                requestState: donor, targetInputCount: 24))
+        let restored = try #require(
+            assistant.restorePrefixCheckpoint(checkpoint)
+                as? Qwen4ExpInlineMTPAssistant.RequestState)
         defer {
             assistant.releaseRequestState(restored)
             assistant.releaseRequestState(donor)
         }
         let prefix = [63] + Array(0 ... 22)
         assistant.restoreHostHistory(prefix[...], requestState: restored)
-        assistant.observeCommittedHostTokens(prefix[1 ... 12], startingAt: 24, requestState: restored)
+        assistant.observeCommittedHostTokens(
+            prefix[1 ... 12], startingAt: 24, requestState: restored)
         #expect(restored.maximumHostToken == 63)
         if assistant.usesContextCopy {
             #expect(restored.contextCopy?.count == 36)

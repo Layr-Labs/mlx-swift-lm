@@ -254,13 +254,13 @@ extension UnitTests {
                     }
                 }
                 var geometry = CBv2RecurrentCheckpointGeometry()
-                #expect(!geometry.record(
+                let short = geometry.record(
                     range: 0 ..< 1_280, cap: grid, promptLength: grid + 1, packed: false,
-                    chunkGrid: grid))
-                #expect(!geometry.record(
+                    chunkGrid: grid)
+                let aligned = geometry.record(
                     range: 1_280 ..< grid, cap: grid, promptLength: grid + 1, packed: false,
-                    chunkGrid: grid))
-                #expect(!geometry.isArmed)
+                    chunkGrid: grid)
+                #expect(!short && !aligned && !geometry.isArmed)
             }
         }
     }

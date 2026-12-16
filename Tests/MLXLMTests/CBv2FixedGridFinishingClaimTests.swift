@@ -100,7 +100,8 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
             for claim in [false, true] {
                 var config = CBv2SchedulerConfig(
                     maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
-                    prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, enablePrefixCache: true)
+                    prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, enablePrefixCache: true
+                )
                 config.finishingPromptsClaimUnderFixedGrid = claim
                 config.demandedLatestCheckpointMinimumTokens = 1_024
                 let s = SchedulerV2(config: config)

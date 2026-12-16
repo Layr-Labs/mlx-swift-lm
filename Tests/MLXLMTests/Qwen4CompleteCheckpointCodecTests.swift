@@ -6,6 +6,47 @@ import XCTest
 @testable import MLXLMCommon
 
 final class Qwen4CompleteCheckpointCodecTests: XCTestCase {
+    func testRecurrentArchiveRequiresMatchingGridProofBeforeStaging() throws {
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)]
+        let admission = AdmissionV2(
+            layerKinds: kinds, bytesCapacity: 64 << 20,
+            config: .init(watermarkFraction: 0, elementBytes: 2),
+            residency: CBv2ContiguousKVResidency())
+        let spec = CBv2RecurrentStateSpec(layers: [
+            .init(
+                modelLayerIndex: 1, convShape: [1, 2], convDType: .float32,
+                ssmShape: [1, 2], ssmDType: .float32)
+        ])
+        let request = CBv2Request(
+            id: .init(1), promptTokens: Array(repeating: 3, count: 4_097), maxTokens: 2,
+            cacheSalt: "tenant")
+        for grid in [2_048, 4_096] {
+            let codec = CBv2CompleteCheckpointCodec(
+                identity: .init(
+                    modelAggregateHash: "grid", promptContractID: "text", buildID: "test",
+                    numericsFingerprint: "native"),
+                layerKinds: kinds, recurrentSpec: spec, kvDTypes: [.bfloat16], assistant: nil,
+                admission: admission, historicalPrefillPolicy: .fixed(grid))
+            for position in [1_280, 2_048, 4_096] {
+                var manifest = CBv2CompleteCheckpointManifest(
+                    identity: codec.identity, position: position, chunkSize: grid,
+                    prefixTokens: Array(request.promptTokens.prefix(position)), cacheSalt: "tenant",
+                    assistantCodecID: nil, tensors: try codec.tensorDescriptors(position: position))
+                for proof in [nil, 2_048, 4_096] as [Int?] {
+                    manifest.historicalPrefillGrid = proof
+                    let archive = try JSONDecoder().decode(
+                        CBv2CompleteCheckpointManifest.self, from: manifest.storageEncoding())
+                    if proof == grid && position.isMultiple(of: grid) {
+                        XCTAssertNoThrow(try codec.plan(manifest: archive, request: request))
+                    } else {
+                        XCTAssertThrowsError(try codec.plan(manifest: archive, request: request))
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(admission.bytesReserved, 0)
+    }
+
     func testContiguousAndPagedTransferRestoreAllQSAStateWithoutConversion() throws {
         for paged in [false, true] {
             for pooled in [false, true] {
@@ -144,7 +185,8 @@ final class Qwen4CompleteCheckpointCodecTests: XCTestCase {
         XCTAssertEqual(source.manifest.assistantCodecID, assistant.prefixCheckpointCodecID)
         XCTAssertEqual(
             source.manifest.assistantCodecID,
-            legacy ? "qwen4-hc-residual-history-v1:rectangular_exact"
+            legacy
+                ? "qwen4-hc-residual-history-v1:rectangular_exact"
                 : "qwen4-hc-residual-tail-v2:rectangular_exact:\(limit)")
         let assistantHidden = try XCTUnwrap(
             source.manifest.tensors.first { $0.role == .assistantHidden })

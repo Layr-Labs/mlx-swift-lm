@@ -546,7 +546,8 @@ extension SchedulerV2 {
         var runningIDs = running.map(\.id)
         var waitingIDs = waiting.map(\.id)
         let claimGrid =
-            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid) && disarmsSoloStripe
+            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid)
+                && disarmsSoloStripe
                 && prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
         var claim = claimGrid == nil ? nil : fixedGridFinishingClaimID

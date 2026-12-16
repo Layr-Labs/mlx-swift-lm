@@ -966,7 +966,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 "CBv2 mixed-step prefill cap: \(cap, privacy: .public) tokens")
         }
         // Prove every range through the checkpoint, including inherited ranges.
-        let checkpointGrid = modelCapabilities.authenticatesCheckpointGrid
+        let checkpointGrid =
+            modelCapabilities.authenticatesCheckpointGrid
             ? scheduler.fixedPrefillChunkGrid : nil
         scheduler.projectsCheckpointGrid = checkpointGrid != nil
         let fullRecurrentCheckpointEligible =
@@ -1210,7 +1211,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             capacity: admission,
             prefixCache: activePrefixCache,
             residentPrefixBackend: residentPrefixBackend,
-            hybridPrefixCache: self.completePrefixCache == nil || modelCapabilities.dualTierCheckpoints
+            hybridPrefixCache: self.completePrefixCache == nil
+                || modelCapabilities.dualTierCheckpoints
                 ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
             recurrentCheckpointChunkGrid: checkpointGrid
@@ -1810,7 +1812,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     private func resolvePrefixLookup(for request: CBv2Request) -> CBv2PrefixLookup {
-        if modelCapabilities.dualTierCheckpoints, let hybridPrefixCache, completePrefixCache != nil {
+        if modelCapabilities.dualTierCheckpoints, let hybridPrefixCache, completePrefixCache != nil
+        {
             let resident = hybridPrefixLookup(for: request, cache: hybridPrefixCache)
             let durable = completeCheckpointLookup(for: request)
             if resident.adoption != nil, durable.adoption != nil {
@@ -1968,7 +1971,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 return hybridPrefixCache.candidate(
                     tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
                     maximumChunkSize: max(
-                        schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0))
+                        schedulerConfig.prefillChunkSize,
+                        schedulerConfig.soloPrefillStripeTokens ?? 0))
             }
             return hybridPrefixCache.candidate(
                 tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,

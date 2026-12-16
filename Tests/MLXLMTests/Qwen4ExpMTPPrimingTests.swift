@@ -431,7 +431,9 @@ struct Qwen4ExpMTPPrimingTests {
             for gpu in ["Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
                 let enabled = gpu != "Apple M4" && ["qwen4_moe", "qwen4_moe_text"].contains(type)
                 let p = Qwen4CheckpointPolicy(modelType: type, gpu: gpu, environment: [:])
-                let flags = [p.grid, p.dualTier, p.shortPrime, p.tailCodec, p.trim, p.restoreHostHistory]
+                let flags = [
+                    p.grid, p.dualTier, p.shortPrime, p.tailCodec, p.trim, p.restoreHostHistory,
+                ]
                 #expect(flags.allSatisfy { $0 == enabled })
                 let limit = Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
                     modelType: type, override: nil, shortPrime: p.shortPrime)
@@ -439,7 +441,9 @@ struct Qwen4ExpMTPPrimingTests {
             }
         }
         func off(_ key: String) -> Qwen4CheckpointPolicy {
-            .init(modelType: "qwen4_moe", gpu: "Apple M5", environment: ["DARKBLOOM_QWEN4_" + key: "0"])
+            .init(
+                modelType: "qwen4_moe", gpu: "Apple M5",
+                environment: ["DARKBLOOM_QWEN4_" + key: "0"])
         }
         #expect(!off("CHECKPOINT_GRID").grid)
         #expect(!off("CHECKPOINT_DUAL_TIER").dualTier)

@@ -192,7 +192,8 @@ extension EngineLoopV2 {
             }
             // Both tiers have authenticated these tokens. Replay before any suffix observation.
             if let observer = drafter as? any CBv2CheckpointHostHistoryRestoring {
-                observer.restoreHostHistory(request.promptTokens.prefix(position), requestState: assistant)
+                observer.restoreHostHistory(
+                    request.promptTokens.prefix(position), requestState: assistant)
             }
             mtp.restoreAssistantState(assistant, for: requestID)
         } else if checkpoint.assistant != nil {
