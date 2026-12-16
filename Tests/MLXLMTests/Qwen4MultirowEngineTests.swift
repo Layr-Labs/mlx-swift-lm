@@ -107,7 +107,7 @@ struct Qwen4MultirowEngineTests {
         target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
-        ordinaryHistory: Bool = true
+        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -147,7 +147,9 @@ struct Qwen4MultirowEngineTests {
             mtpConfig: .init(
                 enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp && !adaptive ? 2 : nil,
                 verificationMode: .rectangular, ordinaryDecodeHistory: ordinaryHistory,
-                constrainedSpeculation: grammarMTP ?? grammar, freeSpanSpeculation: freeSpans))
+                constrainedSpeculation: grammarMTP ?? grammar,
+                batchedGrammarVerification: batchedGrammarVerification,
+                freeSpanSpeculation: freeSpans))
     }
 
     /// A free-span constraint whose whole output is one protected span: with
@@ -240,12 +242,19 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// One allowed token per state: the constrained row's only output is `path`.
-    private final class PathGrammar: CBv2TokenConstraint, Sendable {
+    private final class PathGrammar: CBv2TokenConstraint, @unchecked Sendable {
         let mode: CBv2TokenConstraintMode = .required
         let initialState = 0
         let fallbackTokenID = 0
         let path = [31, 32, 41, 42, 51, 52, 21, 22, 11, 12, 61, 62]
         var maxTokens: Int { path.count }
+        private let lock = NSLock()
+        private var previews = 0
+        var previewCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return previews
+        }
 
         func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
             guard path.indices.contains(state), remainingTokens > 0 else { return [] }
@@ -253,6 +262,16 @@ struct Qwen4MultirowEngineTests {
         }
 
         func nextState(state: Int, tokenID: Int) -> Int? {
+            guard path.indices.contains(state), tokenID == path[state] else { return nil }
+            return state + 1
+        }
+
+        var allowsSpeculativeGrammarPreview: Bool { true }
+
+        func previewNextState(state: Int, tokenID: Int) -> Int? {
+            lock.lock()
+            previews += 1
+            lock.unlock()
             guard path.indices.contains(state), tokenID == path[state] else { return nil }
             return state + 1
         }
@@ -324,6 +343,79 @@ struct Qwen4MultirowEngineTests {
         // neighbours instead of holding the cohort plain.
         #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
         await together.shutdown()
+    }
+
+    @Test func testGrammarRowInsideAnMTPCohortWithBatchedGrammarMatchesSerial() async throws {
+        let target = model(budget: 16)
+        let (rowsToServe, constrainedID) = grammarCohortRows()
+        let expected = try await tokensAlone(rowsToServe, target: target)
+        #expect(expected[constrainedID] == PathGrammar().path)
+        let grammar = try #require(rowsToServe.last?.tokenConstraint as? PathGrammar)
+        for batched in [false, true] {
+            let before = grammar.previewCount
+            let together = try engine(
+                target: target, rows: 3, mtp: true, grammar: true,
+                batchedGrammarVerification: batched)
+            together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
+            let streams = try rowsToServe.map {
+                (id: $0.id, stream: try together.submit($0))
+            }
+            var actual: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, out) in group { actual[id] = out.tokens }
+            }
+            for request in rowsToServe {
+                #expect(actual[request.id] == expected[request.id], "\(request.id) \(batched)")
+            }
+            let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(metrics.draftedTokens > 0)
+            if batched {
+                #expect(grammar.previewCount > before)
+            } else {
+                #expect(grammar.previewCount == before)
+            }
+            await together.shutdown()
+        }
+    }
+
+    @Test func testBatchedGrammarFlagKeepsGrammarCohortPlainWithoutGrammarOptIn() async throws {
+        let target = model(budget: 16)
+        let (rowsToServe, constrainedID) = grammarCohortRows()
+        let expected = try await tokensAlone(rowsToServe, target: target)
+        #expect(expected[constrainedID] == PathGrammar().path)
+        let grammar = try #require(rowsToServe.last?.tokenConstraint as? PathGrammar)
+        for batched in [false, true] {
+            let before = grammar.previewCount
+            let together = try engine(
+                target: target, rows: 3, mtp: true, grammar: true, grammarMTP: false,
+                batchedGrammarVerification: batched)
+            together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            let streams = try rowsToServe.map {
+                (id: $0.id, stream: try together.submit($0))
+            }
+            var actual: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, out) in group { actual[id] = out.tokens }
+            }
+            for request in rowsToServe {
+                #expect(actual[request.id] == expected[request.id], "\(request.id) \(batched)")
+            }
+            let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(metrics.controllerFallbacks["grammar_cohort"] == nil)
+            #expect(grammar.previewCount == before)
+            await together.shutdown()
+        }
     }
 
     /// The `qwen4_moe` default (`constrainedRowsDraftOnlyAlone`): a grammar row

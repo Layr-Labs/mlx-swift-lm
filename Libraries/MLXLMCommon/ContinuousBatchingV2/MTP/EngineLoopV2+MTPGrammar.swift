@@ -36,8 +36,65 @@ extension EngineLoopV2 {
     ) -> [CBv2RequestID: CBv2MTPGrammarPrefix]? {
         precondition(nativeShutdownState == nil || nativeConstrainedMTPVerification)
         var rows = rows
-        var prefixes = rows.map { _ in CBv2MTPGrammarPrefix() }
         let limit = independentWidths ? depth + 1 : commonLimit
+        if mtp?.config.batchedGrammarVerification == true, limit > 1, !rows.isEmpty,
+            rows.allSatisfy({ !$0.nonFinite.contains(true) }),
+            let batchedSampler = sampler as? any CBv2BatchedConstrainedMTPSampler
+        {
+            let drafts = rows.flatMap { row in
+                (0 ..< depth).map { Int(draftPacket[row.batchIndex * depth + $0]) }
+            }
+            if let batched = batchedSampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: rows.map(\.context), sourceRows: rows.map(\.batchIndex),
+                drafts: drafts, depth: depth, limit: limit, stepIndex: stepCount)
+            {
+                let sampled: [Int32]
+                if nativeShutdownState != nil {
+                    guard
+                        let values = mtpNativeGrammarColumns(
+                            batched.tokens, columns: limit, step: step,
+                            commitHeld: &nativeCommitHeld)
+                    else { return nil }
+                    sampled = values
+                } else {
+                    sampled = batched.tokens.asArray(Int32.self)
+                    CBv2CoreInstrumentation.recordHostSync()
+                }
+                var prefixes = rows.map { _ in CBv2MTPGrammarPrefix() }
+                for column in 0 ..< limit {
+                    var active: [Int] = []
+                    for index in rows.indices where !prefixes[index].finished {
+                        active.append(index)
+                    }
+                    guard !active.isEmpty else { break }
+                    let ids = active.map { rows[$0].context.id }
+                    let tokens = active.map { Int(sampled[$0 * limit + column]) }
+                    batchedSampler.confirmBatchedConstrainedColumns(
+                        tokens, requestIDs: ids,
+                        maskFailures: active.map { batched.maskFailures[column][$0] })
+                    var commonFinished = false
+                    for (index, token) in zip(active, tokens) {
+                        let row = rows[index]
+                        prefixes[index].tokens.append(token)
+                        rows[index].context.outputTokens.append(token)
+                        let failure = sampler.tokenConstraintFailure(for: row.context.id)
+                        prefixes[index].failure = failure
+                        let matches =
+                            column < depth
+                            && token == Int(draftPacket[row.batchIndex * depth + column])
+                        if matches && failure == nil { prefixes[index].accepted += 1 }
+                        let finished =
+                            !matches || failure != nil || row.stopTokens.contains(token)
+                            || rows[index].context.outputTokens.count >= row.context.maxTokens
+                        prefixes[index].finished = finished
+                        commonFinished = commonFinished || finished
+                    }
+                    if !independentWidths && commonFinished { break }
+                }
+                return Dictionary(uniqueKeysWithValues: zip(rows.map(\.context.id), prefixes))
+            }
+        }
+        var prefixes = rows.map { _ in CBv2MTPGrammarPrefix() }
         for column in 0 ..< limit {
             var active: [Int] = []
             var failedAtColumn = false
@@ -99,6 +156,45 @@ extension EngineLoopV2 {
             if !independentWidths && commonFinished { break }
         }
         return Dictionary(uniqueKeysWithValues: zip(rows.map(\.context.id), prefixes))
+    }
+
+    /// Submit and read back every batched grammar column under the native work
+    /// protocol, never under finalize's commit lock, which is held again on a
+    /// non-nil return. nil: native completion is sealed (any failure here seals
+    /// it).
+    func mtpNativeGrammarColumns(
+        _ sampled: MLXArray, columns: Int, step: CBv2InFlightStep,
+        commitHeld: inout Bool
+    ) -> [Int32]? {
+        guard let tracking = nativeShutdownState else {
+            preconditionFailure("CBv2 MTP: native grammar columns without native tracking")
+        }
+        if commitHeld {
+            tracking.endCommit()
+            commitHeld = false
+        }
+        do {
+            if let handle = retainNativeWork([sampled]) { step.nativeRootIDs.append(handle) }
+            try requireNativeWork()
+            try withError { error in
+                eval(sampled)
+                try error.check()
+            }
+            try nativeWorkSubmitted()
+            for column in 0 ..< columns {
+                try mtpGrammarColumnSubmittedForTesting?(column)
+            }
+        } catch {
+            failNativeCompletion(.nativeWorkFailed)
+            return nil
+        }
+        var values: [Int32] = []
+        guard completedNativeReadback({ values = sampled.asArray(Int32.self) }),
+            tracking.beginCommit()
+        else { return nil }
+        commitHeld = true
+        CBv2CoreInstrumentation.recordHostSync()
+        return values
     }
 
     /// Submit and read back one column under the native work protocol, never

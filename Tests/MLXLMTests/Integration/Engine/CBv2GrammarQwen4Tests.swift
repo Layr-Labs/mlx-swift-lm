@@ -10,12 +10,19 @@ import Testing
 
 @Suite("Qwen4 grammar-aware MTP", .serialized, .tags(.integration))
 struct CBv2GrammarQwen4Tests {
-    private final class Grammar: CBv2TokenConstraint, Sendable {
+    private final class Grammar: CBv2TokenConstraint, @unchecked Sendable {
         let mode: CBv2TokenConstraintMode = .required
         let initialState = 0
         let fallbackTokenID = 0
         let path = [31, 32, 41, 42, 51, 52, 21, 22, 11, 12, 61, 62]
         var maxTokens: Int { path.count }
+        private let lock = NSLock()
+        private var previews = 0
+        var previewCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return previews
+        }
 
         func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
             guard path.indices.contains(state), remainingTokens > 0 else { return [] }
@@ -26,9 +33,21 @@ struct CBv2GrammarQwen4Tests {
             guard path.indices.contains(state), tokenID == path[state] else { return nil }
             return state + 1
         }
+
+        var allowsSpeculativeGrammarPreview: Bool { true }
+
+        func previewNextState(state: Int, tokenID: Int) -> Int? {
+            lock.lock()
+            previews += 1
+            lock.unlock()
+            guard path.indices.contains(state), tokenID == path[state] else { return nil }
+            return state + 1
+        }
     }
 
-    private func makeEngine(speculating: Bool) throws -> EngineV2 {
+    private func makeEngine(speculating: Bool, batchedGrammarVerification: Bool = false) throws
+        -> EngineV2
+    {
         var config = Qwen4ExpTextConfiguration()
         config.hiddenSize = 64
         config.hiddenLayers = 2
@@ -93,7 +112,8 @@ struct CBv2GrammarQwen4Tests {
             mtpDrafter: assistant,
             mtpConfig: .init(
                 enabled: speculating, maxDraftTokens: 2, fixedDraftTokens: 2,
-                verificationMode: .rectangular, constrainedSpeculation: true))
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batchedGrammarVerification))
     }
 
     @Test func nativeQwen4AssistantMatchesActualConstrainedTargetOnlyEngine() async throws {
@@ -115,5 +135,30 @@ struct CBv2GrammarQwen4Tests {
         #expect(actual.finishReason == expected.finishReason)
         #expect(metrics.rounds > 0)
         #expect(metrics.rectangularVerificationRounds > 0)
+    }
+
+    @Test(arguments: [false, true])
+    func batchedGrammarVerificationMatchesSerialAndTargetOnly(batched: Bool) async throws {
+        let grammar = Grammar()
+        var item = CBv2Request(
+            id: .init(1002), promptTokens: [1, 3, 6, 10, 16],
+            sampling: .init(temperature: 0), maxTokens: grammar.maxTokens, stopTokens: [0],
+            tokenConstraint: grammar)
+        let oracle = try makeEngine(speculating: false)
+        let expected = await cbv2SchedCollect(try oracle.submit(item))
+        await oracle.shutdown()
+        #expect(expected.tokens == grammar.path)
+        let candidateGrammar = Grammar()
+        item.tokenConstraint = candidateGrammar
+        let candidate = try makeEngine(
+            speculating: true, batchedGrammarVerification: batched)
+        let actual = await cbv2SchedCollect(try candidate.submit(item))
+        let metrics = try #require(candidate.mtpMetricsSnapshot())
+        await candidate.shutdown()
+        #expect(actual.tokens == expected.tokens)
+        #expect(actual.finishReason == expected.finishReason)
+        #expect(metrics.rounds > 0)
+        #expect(metrics.rectangularVerificationRounds > 0)
+        #expect(batched ? candidateGrammar.previewCount > 0 : candidateGrammar.previewCount == 0)
     }
 }

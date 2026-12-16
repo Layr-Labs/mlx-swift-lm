@@ -53,6 +53,25 @@ All changes are additive; implementations were updated consistently.
   without advancing grammar state. Flag-off ordinary confirmation is unchanged.
   Each grammar position adds a host readback; full-model acceptance and throughput
   need separate hardware qualification.
+- **Opt-in batched grammar-aware verification:** `CBv2MTPConfig.batchedGrammarVerification`
+  defaults from `DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH=1/true/yes/on` (unset/off and any
+  other value off) and is orthogonal to `constrainedSpeculation`. On, a
+  grammar-verified row whose `CBv2TokenConstraint` opts into
+  `allowsSpeculativeGrammarPreview` has its column masks built from the draft
+  prefix with the pure `previewNextState` (no `nextState` call, no interning),
+  every column is drawn through the same ordinary sampler transform pipeline,
+  and the lazy `[rows, limit]` tokens are read back in one host sync (the native
+  work protocol still submits and reads one root, with its test hook called per
+  column). `confirmBatchedConstrainedColumns` then replays the committed
+  per-column `nextState` calls and mask failures exactly as the serial walk,
+  so tokens, failure strings and constraint state are unchanged. Any constraint
+  without preview, any non-finite verify target in the grammar rows, or a
+  non-default sampler keeps the serial per-column walk; flag off runs none of
+  the batched path. Native-batched failures seal completion like the serial
+  native walk. No in-tree production constraint opts into the preview contract
+  yet; provider constraints must implement pure preview equality and forward
+  `DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH` before production rows can take the batched
+  path.
 - **Grammar verification beside free spans:** with both `DARKBLOOM_CBV2_MTP_GRAMMAR`
   and `DARKBLOOM_CONSTRAINT_SPANS` on, a row whose committed state is an opted-in free
   span keeps the pure same-state preview (masked window, drafts accepted only while

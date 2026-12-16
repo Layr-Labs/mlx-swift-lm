@@ -67,12 +67,36 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
     /// beyond its return value. `nextState` is still called only for
     /// host-confirmed tokens, in order. Default false.
     var allowsChainedDecode: Bool { get }
+
+    /// Opt-in to batched grammar-aware MTP verification: the engine may build
+    /// the allowed masks for every verified column from the draft prefix
+    /// before sampling, then read all sampled columns back together. Requires
+    /// pure transitions: `previewNextState` must return exactly the state
+    /// `nextState` would return for that `(state, tokenID)` without mutating
+    /// the automaton (no interning, cache or counter changes), and
+    /// `allowedTokenIDs`, `leavesUnmasked` and `maskCacheKey` must stay pure
+    /// for the speculative states and budgets those preview walks reach
+    /// (some of which are later discarded on a draft mismatch or failure).
+    /// `nextState` is still called only for host-confirmed tokens, in order.
+    /// Default false: the engine keeps the serial per-column walk.
+    var allowsSpeculativeGrammarPreview: Bool { get }
+
+    /// Pure preview of `nextState(state:tokenID:)` for
+    /// `allowsSpeculativeGrammarPreview` constraints. Returns exactly what
+    /// `nextState(state:tokenID:)` would return for that pair: nil when that
+    /// transition has no next state, and a non-nil state whenever `nextState`
+    /// would accept the token. nil is not an "unsupported preview" signal;
+    /// an implementation that cannot provide pure equality must leave
+    /// `allowsSpeculativeGrammarPreview` false.
+    func previewNextState(state: Int, tokenID: Int) -> Int?
 }
 
 extension CBv2TokenConstraint {
     public func maskCacheKey(state: Int, remainingTokens: Int) -> Int? { nil }
     public func leavesUnmasked(state: Int) -> Bool { false }
     public var allowsChainedDecode: Bool { false }
+    public var allowsSpeculativeGrammarPreview: Bool { false }
+    public func previewNextState(state: Int, tokenID: Int) -> Int? { nil }
 }
 
 /// A grammar with opaque spans that can use MTP without previewing mutable state.

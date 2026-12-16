@@ -830,6 +830,25 @@ public struct CBv2MTPConfig: Sendable {
         return value.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
     }
 
+    /// Opt-in batched grammar-aware MTP verification. Grammar-verified rows
+    /// whose constraints allow a pure speculative preview draw all
+    /// verification columns before one host readback through the same
+    /// per-column sampler transforms (one native work submission on a
+    /// native-tracked engine); any other row or constraint keeps the serial
+    /// per-column walk. Default off; enabled by
+    /// `DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH=1`.
+    public var batchedGrammarVerification: Bool
+    public static func batchedGrammarVerificationSwitch(
+        environment: [String: String]
+    ) -> Bool {
+        guard let value = environment["DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+    public static var envBatchedGrammarVerification: Bool {
+        batchedGrammarVerificationSwitch(environment: ProcessInfo.processInfo.environment)
+    }
+
     /// Draft only through opted-in grammar spans. Off preserves request-wide exclusion.
     public var freeSpanSpeculation: Bool
     /// Opt-in: admit rows with presence/frequency penalties to target-prefix
@@ -972,6 +991,7 @@ public struct CBv2MTPConfig: Sendable {
         ordinaryDecodeHistory: Bool = Self.envOrdinaryDecodeHistory,
         prefillCarry: Bool = Self.envPrefillCarry,
         constrainedSpeculation: Bool = Self.envConstrainedSpeculation,
+        batchedGrammarVerification: Bool = Self.envBatchedGrammarVerification,
         freeSpanSpeculation: Bool = Self.envFreeSpanSpeculation,
         penaltySpeculation: Bool = false,
         repetitionPenaltySpeculation: Bool = false,
@@ -991,6 +1011,7 @@ public struct CBv2MTPConfig: Sendable {
         self.ordinaryDecodeHistory = ordinaryDecodeHistory
         self.prefillCarry = prefillCarry
         self.constrainedSpeculation = constrainedSpeculation
+        self.batchedGrammarVerification = batchedGrammarVerification
         self.freeSpanSpeculation = freeSpanSpeculation
         self.penaltySpeculation = penaltySpeculation
         self.repetitionPenaltySpeculation = repetitionPenaltySpeculation
