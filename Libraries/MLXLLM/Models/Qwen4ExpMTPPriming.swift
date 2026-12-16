@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Bounded assistant-only catch-up. This can change draft proposals, never
 /// target weights or the target verification/rollback contract. Explicit zero
@@ -21,16 +22,16 @@ enum Qwen4ExpMTPPriming {
 
     enum ReplayPolicy { case full, coldOnly, unprimed }
 
-    /// The policy when neither switch is set. Flash-Next (`qwen4_exp`) keeps
-    /// its qualified carry-only head. The Qwen4 MoE family (`qwen4_moe`) folds
-    /// the whole trusted prompt history into the head before its first draft,
-    /// as the reference runtime primes its head during prefill (omlx
-    /// `mlx_lm_mtp/prompt_priming.py`); a restored prefix replays the
-    /// checkpointed history the same way, so cached and uncached prompts
-    /// still initialize identically. `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY=1`
-    /// restores the carry-only head for every target.
-    static func defaultReplayPolicy(modelType: String) -> ReplayPolicy {
-        Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: modelType) ? .full : .unprimed
+    /// A3B on M5 and Flash-Next use carry-only drafts for cold and restored prompts alike.
+    static func defaultReplayPolicy(
+        _ target: Qwen4ExpTextConfiguration, gpu: String = Qwen4ExpInexactOptIn.gpuName
+    ) -> ReplayPolicy {
+        if target.isQwen4A3B, Qwen4ExpInexactOptIn.qualified(modelType: target.modelType, gpu: gpu)
+        {
+            return .unprimed
+        }
+        return Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: target.modelType)
+            ? .full : .unprimed
     }
 
     /// Prefix checkpoints contain unprimed target history. The default must

@@ -250,8 +250,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 $0 ? Qwen4ExpMTPPriming.ReplayPolicy.coldOnly : .full
             }
             ?? Qwen4ExpMTPPriming.replayPolicy(
-                defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(
-                    modelType: target.configuration.modelType))
+                defaultPolicy: Qwen4ExpMTPPriming.defaultReplayPolicy(target.configuration))
         self.skipColdPromptReplay = replayPolicy != .full
         self.skipUnprimedRestoredReplay = replayPolicy == .unprimed
         self.installedVerificationMode = Self.resolvedVerificationMode(

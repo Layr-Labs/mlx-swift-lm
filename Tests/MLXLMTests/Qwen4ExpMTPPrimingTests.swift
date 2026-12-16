@@ -43,11 +43,26 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
-    @Test func moeTargetsPrimeTheHeadByDefaultAndSwitchesStillWin() {
+    @Test func onlyM5A3BSkipsMoEReplayByDefaultAndSwitchesStillWin() {
         let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
         let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
         for type in ["qwen4_moe", "qwen4_moe_text"] {
-            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type)
+            var target = Qwen4ExpTextConfiguration()
+            target.modelType = type
+            target.hiddenSize = 2048
+            target.hiddenLayers = 40
+            target.numExperts = 256
+            target.numExpertsPerTok = 8
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                let skip = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: gpu)
+                #expect(skip == .unprimed)
+                #expect(
+                    Qwen4ExpMTPPriming.replayPolicy(
+                        environment: [replayKey: "0"], defaultPolicy: skip) == .full)
+            }
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M4") == .full)
+            target.hiddenLayers = 48
+            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M5 Ultra")
             #expect(policy == .full)
             #expect(
                 Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy) == .full)
@@ -61,7 +76,9 @@ struct Qwen4ExpMTPPrimingTests {
         }
         // Flash-Next keeps its qualified carry-only head.
         for type in ["qwen4_exp", "qwen4_exp_text"] {
-            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type) == .unprimed)
+            var target = Qwen4ExpTextConfiguration()
+            target.modelType = type
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(target) == .unprimed)
         }
     }
 

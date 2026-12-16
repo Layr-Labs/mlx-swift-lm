@@ -292,6 +292,12 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         return CBv2RecurrentStateSpec(layers: layers)
     }
 
+    var isQwen4A3B: Bool {
+        (modelType == "qwen4_moe_text" || modelType == "qwen4_moe")
+            && hiddenSize == 2048 && hiddenLayers == 40 && numExperts == 256
+            && numExpertsPerTok == 8
+    }
+
     public var cbv2Capabilities: CBv2ModelCapabilities {
         cbv2Capabilities(gpu: Qwen4ExpInexactOptIn.gpuName)
     }
@@ -315,10 +321,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
-        if capabilities.prefillPartitionIgnoresCompany,
-            modelType == "qwen4_moe_text" || modelType == "qwen4_moe",
-            hiddenSize == 2048, hiddenLayers == 40, numExperts == 256, numExpertsPerTok == 8
-        {
+        if capabilities.prefillPartitionIgnoresCompany, isQwen4A3B {
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
             let defaultLayers =
                 Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu) ? 2 : 0
