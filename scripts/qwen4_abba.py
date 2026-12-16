@@ -149,7 +149,14 @@ PROVIDER_200K_BUCKET = {"min_tokens": 190000, "max_tokens": 215000}
 PARITY_BUCKETS = {
     **THROUGHPUT_BUCKETS,
     "any": {"min_tokens": 1, "max_tokens": 70000},
+    "262k": {"min_tokens": 250000, "max_tokens": 275000},
+    "524k": {"min_tokens": 500000, "max_tokens": 545000},
 }
+THERMAL_ALLOWED = ("nominal", "fair")
+DRIFT_THRESHOLD = 0.10
+MULTIPLICITY_ALPHA = 0.05
+MIN_BLOCKS = 3
+PLAN_DEFAULT_BLOCKS = 6
 
 CELL_CONFIGS = (
     {
@@ -231,6 +238,11 @@ class AbbaError(Exception):
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AbbaError(message)
+
+
+def require_nonplaceholder_hex(value: Any, lengths: range, label: str) -> None:
+    require(is_hex(value, lengths), f"{label} invalid")
+    require(not is_placeholder_hex(value), f"{label} is a placeholder hash")
 
 
 def canonical_json(value: Any) -> str:
@@ -365,6 +377,7 @@ def build_throughput_comparisons(cells: list[dict[str, Any]], blocks: int) -> li
                     "blocks": blocks,
                     "warmup_samples": 1,
                     "min_blocks_for_mde": 6,
+                    "primary_claim": min_speedup > 1.0,
                     "gates": {
                         "min_speedup": min_speedup,
                         "min_ci_lower": min_ci_lower,
@@ -408,6 +421,7 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
         rollback_key: str | None = None,
         min_repeats: int = 2,
         note: str = "",
+        required_route_witness: str | None = None,
     ) -> None:
         projected = []
         for row in rows:
@@ -424,6 +438,7 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
                 "grid": grid_rows(knobs, projected),
                 "min_repeats": min_repeats,
                 "rollback_key": rollback_key,
+                "required_route_witness": required_route_witness,
                 "note": note,
                 "expected": "tokens identical to arm A for every arm, config and repeat",
             }
@@ -453,7 +468,7 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
         base(bucket=bucket) for bucket in ("4k", "16k", "64k")
     ])
     add("decode-plain-sampled", "decode", "benchcbv2-campaign", BASE_KNOBS, [
-        base(mode="sampled", seed=20261216, bucket=bucket) for bucket in ("4k", "64k")
+        base(mode="sampled", seed=20261216, bucket=bucket) for bucket in ("4k", "16k", "64k")
     ])
     add("decode-mtp-greedy", "decode/MTP verify", "benchcbv2-campaign", BASE_KNOBS, [
         base(bucket=bucket, mtp=depth, parity="fast")
@@ -461,7 +476,7 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
     ])
     add("decode-mtp-sampled", "decode/MTP verify", "benchcbv2-campaign", BASE_KNOBS, [
         base(mode="sampled", seed=20261216, bucket=bucket, mtp=depth, parity="fast")
-        for bucket in ("4k", "16k") for depth in (1, 3)
+        for bucket in ("4k", "16k") for depth in (1, 2, 3)
     ])
     add("decode-mtp-byte-exact", "MTP verify byte-exact", "benchcbv2-campaign", BASE_KNOBS, [
         base(bucket="4k", mtp=3, parity="byte-exact")
@@ -469,7 +484,7 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
     rejection_knobs = BASE_KNOBS + ["draft_rejection"]
     add("decode-mtp-draft-rejection", "MTP draft/verify rejection", "benchcbv2-campaign", rejection_knobs, [
         base(bucket="4k", mtp=3, parity="fast", draft_rejection=kind)
-        for kind in ("natural", "forced")
+        for kind in ("natural", "forced-full", "forced-partial")
     ])
     add("batch-plain", "batched decode", "sw42-provider-pin-abba", BASE_KNOBS, [
         base(bucket="4k", batch=batch) for batch in (1, 2, 3, 4)
@@ -504,6 +519,25 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
         base(bucket=bucket, mtp=mtp, parity="fast" if mtp > 0 else None, prefix_mode=mode)
         for bucket in ("4k", "16k") for mtp in (0, 3) for mode in ("cold", "restored")
     ])
+    add("next-step-kv", "next-step KV state", "sw42-provider-pin-abba", BASE_KNOBS, [
+        base(bucket="4k", mtp=mtp, parity="fast" if mtp > 0 else None)
+        for mtp in (0, 3)
+    ], note="Next-step KV state/carry parity across arms.")
+    boundary_knobs = BASE_KNOBS + ["boundary"]
+    add("page-partition-segment-sliding-ring", "paged KV page/partition/segment/sliding-ring boundaries",
+        "sw42-provider-pin-abba", boundary_knobs, [
+            base(bucket="4k", boundary=kind)
+            for kind in ("page", "partition", "segment", "sliding-ring")
+        ])
+    restore_knobs = BASE_KNOBS + ["restore_source"]
+    add("ssd-vs-ram-restore", "cold vs warm RAM/SSD restore", "sw42-provider-pin-abba", restore_knobs, [
+        base(bucket="4k", mtp=mtp, parity="fast" if mtp > 0 else None, restore_source=source)
+        for mtp in (0, 3) for source in ("cold", "ram", "ssd")
+    ])
+    add("long-context-parity", "long-context 262K/524K prefill/decode", "sw42-provider-pin-abba", BASE_KNOBS, [
+        base(bucket=bucket, mtp=mtp, parity="fast" if mtp > 0 else None, chunk=4096)
+        for bucket in ("262k", "524k") for mtp in (0, 3)
+    ], note="Requires memory headroom; 524K is governed by the same exactness gate.")
     replay_knobs = BASE_KNOBS + ["replay_kind"]
     add("assistant-prompt-replay", "assistant prompt replay", "sw42-provider-pin-abba", replay_knobs, [
         base(bucket="any", replay_kind="assistant-tool-history")
@@ -512,6 +546,9 @@ def build_parity_scenarios() -> list[dict[str, Any]]:
     add("warmup-stability", "warm-ups", "benchcbv2-campaign", warmup_knobs, [
         base(bucket="4k", mtp=3, parity="fast", warmup_steps=8)
     ])
+    add("wide-mtp-route-witness", "wide MTP / qmv_wide route witness", "benchcbv2-campaign", BASE_KNOBS, [
+        base(bucket="4k", mtp=3, parity="fast")
+    ], required_route_witness="qmv_wide")
     add("rollback-all-off", "all-off rollback", "benchcbv2-campaign", BASE_KNOBS, [
         base(bucket="4k", mtp=mtp, parity="fast" if mtp > 0 else None)
         for mtp in (0, 3)
@@ -539,15 +576,15 @@ def build_equivalence_groups() -> list[dict[str, Any]]:
             "id": "plain-vs-mtp-greedy",
             "scenarios": ["decode-plain-greedy", "decode-mtp-greedy", "decode-mtp-byte-exact"],
             "match": ["arm", "mode", "seed", "batch_size", "prompt_bucket", "prefill_chunk", "prompt_sha256"],
-            "vary": "mtp_depth",
-            "note": "plain and MTP (fast and byte-exact) emit identical tokens for the same prompt",
+            "vary": "mtp_depth+output_parity",
+            "note": "plain and every MTP variant (fast and byte-exact) emit identical tokens for the same prompt",
         },
         {
             "id": "plain-vs-mtp-sampled",
             "scenarios": ["decode-plain-sampled", "decode-mtp-sampled"],
             "match": ["arm", "mode", "seed", "batch_size", "prompt_bucket", "prefill_chunk", "prompt_sha256"],
             "vary": "mtp_depth",
-            "note": "plain and MTP emit identical fixed-seed sampled tokens",
+            "note": "plain and every MTP depth emit identical fixed-seed sampled tokens",
         },
         {
             "id": "chunk-invariance",
@@ -565,11 +602,19 @@ def build_equivalence_groups() -> list[dict[str, Any]]:
             "vary": "prefix_mode",
             "note": "restored prefix emits the same tokens as the cold run",
         },
+        {
+            "id": "restore-source-invariance",
+            "scenarios": ["ssd-vs-ram-restore"],
+            "match": ["arm", "mode", "seed", "batch_size", "prompt_bucket", "mtp_depth",
+                      "output_parity", "prefill_chunk", "prompt_sha256"],
+            "vary": "restore_source",
+            "note": "cold, RAM restore and SSD restore emit the same tokens",
+        },
     ]
 
 
-def build_plan(blocks: int = 3) -> dict[str, Any]:
-    require(blocks >= 1, "blocks must be >= 1")
+def build_plan(blocks: int = PLAN_DEFAULT_BLOCKS) -> dict[str, Any]:
+    require(blocks >= MIN_BLOCKS, f"blocks must be >= {MIN_BLOCKS}")
     cells = build_throughput_cells()
     return {
         "schema_version": SCHEMA_VERSION,
@@ -593,9 +638,13 @@ def build_plan(blocks: int = 3) -> dict[str, Any]:
             "chip_prefixes": list(CHIP_PREFIXES),
             "refuse_other_chips": True,
             "requires_exclusive_gpu_lease": True,
-            "requires_clean_host": "no darkbloom/omlx/provider processes, load per core <= 0.5, AC power, >=20 GiB free disk",
+            "requires_clean_host": "no darkbloom/omlx/provider processes or heavy builds, load per core <= 0.5, AC power, >=20 GiB free disk, exclusive GPU lease, thermal pressure nominal/fair, fresh process per sample",
         },
         "unrun_status": "UNRUN: no M5 Max or M5 Ultra lane is assigned to W2-02; every throughput and parity cell stays UNRUN until a pinned lane run produces receipts.",
+        "external_review_prerequisites": [
+            "Arm B DARKBLOOM_QWEN4_EXACT_PACKAGE is local BIG-02 9829040e; provider forwarding branch 80110be721.",
+            "Arm C/D/E switches are in draft PRs SW-24/25/35/23/34/33/28; exact semantics and rollback precedence require re-verification when those land at a pinned candidate head.",
+        ],
         "arms": {
             arm: {
                 "label": ARM_DESCRIPTIONS[arm]["label"],
@@ -632,26 +681,30 @@ def build_plan(blocks: int = 3) -> dict[str, Any]:
                 "driver": "provider-pin-abba",
                 "prompt_bucket": "200k",
                 "status": "BLOCKED",
-                "blocker": "BenchCBv2 CampaignReceipt.validate() caps promptTokenIDs at 80...70,000 (Sources/BenchCBv2Core/BenchCBv2RealModel.swift), so 200K prompts cannot use benchcbv2-campaign. Use d-inference SW-42 qualify-pin-abba prefill cells (4K-300K) or a separately reviewed emitter.",
+                "owner": "SW-42 (d-inference qualify-pin-abba) + BIG-05 provider lane",
+                "blocker": "BenchCBv2 CampaignReceipt.validate() caps promptTokenIDs at 80...70,000 (Sources/BenchCBv2Core/BenchCBv2RealModel.swift), so 200K prompts cannot use benchcbv2-campaign. SW-42 code accepts arbitrary prefill lengths but its current example/plan defines only a prefill-4k cell ([4096]); add 4K-300K provider cells at exact pins or a separately reviewed emitter.",
             },
             {
                 "id": "q4-200k-decode-mtp3",
                 "driver": "provider-pin-abba",
                 "prompt_bucket": "200k",
                 "status": "BLOCKED",
-                "blocker": "Same 70,000-token campaign receipt cap as q4-200k-prefill; 200K decode/MTP needs the provider pin ABBA runtime-concurrency driver.",
+                "owner": "SW-42 (d-inference qualify-pin-abba) + BIG-05 provider lane",
+                "blocker": "Same 70,000-token campaign receipt cap as q4-200k-prefill; 200K decode/MTP needs SW-42 provider runtime cells added above 4K at exact pins.",
             },
             {
                 "id": "q4-provider-runtime-b1-b4",
                 "driver": "sw42-provider-pin-abba",
                 "status": "BLOCKED",
-                "blocker": "BenchCBv2 campaign fixes maxConcurrentRequests=1 (campaignSchedulerConfig); B=1-4, delayed arrivals, mixed prefill+decode, restored prefixes and shared-Mac contention are validated by the SW-42 provider pin ABBA harness once reviewed and a clean provider lane exists.",
+                "owner": "SW-42 (d-inference qualify-pin-abba) + BIG-05 provider lane",
+                "blocker": "BenchCBv2 campaign fixes maxConcurrentRequests=1 (campaignSchedulerConfig); B=1-4, delayed arrivals, mixed prefill+decode and restored prefixes need SW-42 provider runtime-concurrency cells at exact pins (SW-42 is local/review pending and has no clean arm builds yet).",
             },
             {
                 "id": "q4-provider-shared-contention",
-                "driver": "sw42-provider-pin-abba",
+                "driver": "shared-mac-provider-driver",
                 "status": "BLOCKED",
-                "blocker": "Shared-Mac contention grid (320/2K/32K arrivals beside 1 and 3 decoders) requires the provider runtime concurrency driver and BIG-04 admission/cache levers.",
+                "owner": "BIG-04 + a dedicated busy-host provider lane",
+                "blocker": "SW-42's run guard refuses busy hosts/providers (correct for clean ABBA), so the shared-Mac contention grid (320/2K/32K arrivals beside 1 and 3 decoders on a co-loaded Mac) requires a separate busy/shared-Mac provider driver and BIG-04 admission/cache levers.",
             },
             {
                 "id": "q4-arm-e-mixed-batching",
@@ -676,15 +729,53 @@ def build_plan(blocks: int = 3) -> dict[str, Any]:
             "Qwen4PerformanceDefaultsTests",
             "constituent kernel suites for HC_RPT8, MOE_FRONT_PAIRED, GDN_STEP_ROWS, GDN_DEFER_Y, QSA_STRIDED_KV, SPARSE_SELECT_WIDE",
         ],
+        "agents_section7_coverage": {
+            "plain_vs_mtp_greedy_sampled": [
+                "decode-plain-greedy", "decode-mtp-greedy", "decode-plain-sampled", "decode-mtp-sampled",
+                "decode-mtp-byte-exact",
+            ],
+            "forced_full_and_partial_draft_rejection": ["decode-mtp-draft-rejection"],
+            "next_step_kv": ["next-step-kv"],
+            "page_partition_segment_sliding_ring": ["page-partition-segment-sliding-ring"],
+            "cold_warm_ssd_ram_restore": ["ssd-vs-ram-restore", "prefix-capture-restore"],
+            "long_context_262k_524k": ["long-context-parity"],
+            "wide_mtp_qmv_wide_route_witness": ["wide-mtp-route-witness"],
+            "batch_b1_to_b4": ["batch-plain", "batch-mtp-cohort"],
+            "delayed_arrivals": ["delayed-arrivals"],
+            "restored_prefixes": ["prefix-capture-restore", "ssd-vs-ram-restore"],
+            "assistant_prompt_replay": ["assistant-prompt-replay"],
+            "warmups": ["warmup-stability"],
+            "rollback_all_off_and_per_key": [
+                "rollback-all-off", "rollback-HC_RPT8", "rollback-MOE_FRONT_PAIRED",
+                "rollback-GDN_STEP_ROWS", "rollback-GDN_DEFER_Y", "rollback-QSA_STRIDED_KV",
+                "rollback-SPARSE_SELECT_WIDE",
+            ],
+        },
         "statistics": {
             "blocks_default": blocks,
+            "min_blocks_for_ci": 3,
             "recommended_blocks_for_mde": 6,
+            "primary_claim_min_blocks": 6,
             "warmup_samples": 1,
+            "fresh_process_per_sample": True,
             "paired_ratio": "candidate/baseline for higher-is-better metrics",
             "estimate": "geometric mean of block medians ratios",
             "interval": "two-sided 95% Student-t on paired log ratios",
-            "sign_test": "two-sided exact sign test",
+            "sign_test": "two-sided exact sign test; primary claims require p <= 0.05",
             "mde": "approximate 80% power log-scale MDE when blocks >= 6",
+            "multiplicity": {
+                "policy": "holm-bonferroni",
+                "alpha": MULTIPLICITY_ALPHA,
+                "family": "all primary claims (comparisons with min_speedup > 1.0) across the plan",
+                "guard_cells": "comparisons with min_speedup == 1.0 use the two-sided 95% CI lower bound against min_ci_lower",
+            },
+            "timing_contract": {
+                "noise_band": "95th percentile of within-block same-arm relative half-differences |x1-x2|/mean; primary claims require geomean gain >= noise_band",
+                "percentiles": "p50/p95/p99 reported per arm for primary metric and ttft_ms/decode_tps/prefill_tps/e2e_tps",
+                "drift_guard": f"block-vs-block arm median drift > {DRIFT_THRESHOLD:.2f} marks the comparison CONFOUNDED and requires rerun",
+                "thermal_states_allowed": list(THERMAL_ALLOWED),
+                "contaminated_samples": "host.contaminated true excludes the sample with reasons; comparison stays UNRUN until rerun; unflagged guard violations are INVALID",
+            },
         },
         "parity_receipt_schema": {
             "schema_version": 1,
@@ -692,7 +783,7 @@ def build_plan(blocks: int = 3) -> dict[str, Any]:
             "required_keys": [
                 "schema_version", "kind", "scenario", "arm", "rollback_key", "repeat",
                 "config", "prompt_sha256", "prompt_tokens", "identity", "env",
-                "feature_witnesses", "token_sha256", "mtp_activity",
+                "feature_witnesses", "route_summary", "token_sha256", "mtp_activity",
             ],
             "config_keys": "exact scenario knobs set",
             "identity_required": [
@@ -774,8 +865,8 @@ def validate_plan(plan: dict[str, Any]) -> None:
         require(plan["arms"][comparison["candidate"]].get("campaign_enabled"),
                 f"comparison {comparison['id']} candidate arm not campaign-enabled")
         require(comparison.get("cell") in cell_map, f"comparison {comparison['id']} cell invalid")
-        require(is_int(comparison.get("blocks")) and comparison["blocks"] >= 1,
-                f"comparison {comparison['id']} blocks invalid")
+        require(is_int(comparison.get("blocks")) and comparison["blocks"] >= MIN_BLOCKS,
+                f"comparison {comparison['id']} blocks must be >= {MIN_BLOCKS}")
         require(is_int(comparison.get("warmup_samples")) and comparison["warmup_samples"] >= 0,
                 f"comparison {comparison['id']} warmup_samples invalid")
         gates = comparison.get("gates")
@@ -787,6 +878,7 @@ def validate_plan(plan: dict[str, Any]) -> None:
     scenarios = plan.get("parity_scenarios")
     require(isinstance(scenarios, list) and scenarios, "plan parity_scenarios missing")
     scenario_ids = set()
+    scenario_ids_all = {scenario.get("id") for scenario in scenarios if isinstance(scenario, dict)}
     for scenario in scenarios:
         require(scenario.get("id") not in scenario_ids, f"duplicate parity scenario {scenario.get('id')}")
         scenario_ids.add(scenario["id"])
@@ -811,6 +903,18 @@ def validate_plan(plan: dict[str, Any]) -> None:
         if "B-rollback" in scenario["arms"]:
             require(scenario.get("rollback_key") in CONSTITUENT_ROLLBACK,
                     f"scenario {scenario['id']} needs valid rollback_key")
+        if scenario.get("required_route_witness") is not None:
+            require(isinstance(scenario["required_route_witness"], str)
+                    and scenario["required_route_witness"].strip() != "",
+                    f"scenario {scenario['id']} required_route_witness invalid")
+    coverage = plan.get("agents_section7_coverage")
+    require(isinstance(coverage, dict) and coverage, "plan agents_section7_coverage missing")
+    for item, scenario_ids in coverage.items():
+        require(isinstance(scenario_ids, list) and scenario_ids,
+                f"agents coverage {item} must list scenarios")
+        for scenario_id in scenario_ids:
+            require(scenario_id in scenario_ids_all,
+                    f"agents coverage {item} references unknown scenario {scenario_id}")
     buckets = plan.get("parity_buckets")
     require(isinstance(buckets, dict), "plan parity_buckets missing")
     for name, bounds in PARITY_BUCKETS.items():
@@ -887,20 +991,20 @@ def expand_manifest_samples(plan: dict[str, Any]) -> list[dict[str, Any]]:
 def validate_pins(pins: dict[str, Any], plan: dict[str, Any] | None = None) -> None:
     require(isinstance(pins, dict), "pins must be an object")
     require(pins.get("schema_version") == SCHEMA_VERSION, "pins schema_version must be 1")
-    require(is_hex(pins.get("sdk_commit"), range(40, 65)), "pins sdk_commit invalid")
-    require(is_hex(pins.get("mlx_swift_commit"), range(40, 65)), "pins mlx_swift_commit invalid")
+    require_nonplaceholder_hex(pins.get("sdk_commit"), range(40, 65), "pins sdk_commit")
+    require_nonplaceholder_hex(pins.get("mlx_swift_commit"), range(40, 65), "pins mlx_swift_commit")
     require(isinstance(pins.get("bench_binary"), str) and pins["bench_binary"].startswith("/"),
             "pins bench_binary must be an absolute path")
-    require(is_hex(pins.get("bench_binary_sha256"), range(64, 65)), "pins bench_binary_sha256 invalid")
+    require_nonplaceholder_hex(pins.get("bench_binary_sha256"), range(64, 65), "pins bench_binary_sha256")
     metallib_paths = pins.get("metallib_paths")
     require(isinstance(metallib_paths, list) and metallib_paths
             and all(isinstance(path, str) and path.startswith("/") for path in metallib_paths),
             "pins metallib_paths invalid")
-    require(is_hex(pins.get("metallib_sha256"), range(64, 65)), "pins metallib_sha256 invalid")
+    require_nonplaceholder_hex(pins.get("metallib_sha256"), range(64, 65), "pins metallib_sha256")
     require(isinstance(pins.get("model_path"), str) and pins["model_path"].startswith("/"),
             "pins model_path must be an absolute path")
-    require(is_hex(pins.get("model_revision"), range(40, 65)), "pins model_revision invalid")
-    require(is_hex(pins.get("weights_sha256"), range(64, 65)), "pins weights_sha256 invalid")
+    require_nonplaceholder_hex(pins.get("model_revision"), range(40, 65), "pins model_revision")
+    require_nonplaceholder_hex(pins.get("weights_sha256"), range(64, 65), "pins weights_sha256")
     require(pins.get("chip") in CHIP_PREFIXES, "pins chip outside Apple M5 Max/Ultra scope")
     require(isinstance(pins.get("gpu_lock_owner"), str)
             and pins["gpu_lock_owner"].strip() != "", "pins gpu_lock_owner required")
@@ -911,7 +1015,7 @@ def validate_pins(pins: dict[str, Any], plan: dict[str, Any] | None = None) -> N
         require(isinstance(entry, dict), f"pins prompt bucket {bucket} missing")
         require(isinstance(entry.get("path"), str) and entry["path"].startswith("/"),
                 f"pins prompt {bucket} path must be absolute")
-        require(is_hex(entry.get("sha256"), range(64, 65)), f"pins prompt {bucket} sha256 invalid")
+        require_nonplaceholder_hex(entry.get("sha256"), range(64, 65), f"pins prompt {bucket} sha256")
         require(is_int(entry.get("min_tokens")) and is_int(entry.get("max_tokens")),
                 f"pins prompt {bucket} token bounds invalid")
         require(entry["min_tokens"] == THROUGHPUT_BUCKETS[bucket]["min_tokens"]
@@ -964,6 +1068,7 @@ def build_command(sample: dict[str, Any], pins: dict[str, Any]) -> dict[str, Any
         "receipt_path": sample["receipt_path"],
         "env": sample["env"],
         "env_scrub_prefixes": list(ENV_SCRUB_PREFIXES),
+        "fresh_process": True,
         "argv": argv,
     }
 
@@ -1035,8 +1140,8 @@ def validate_bench_receipt(
     require(receipt["prefillChunk"] == cell["prefill_chunk"], f"{label}: prefillChunk mismatch")
     require(receipt.get("soloStripe") == cell["solo_stripe"], f"{label}: soloStripe mismatch")
     require(receipt["mtpDepth"] == cell["mtp_depth"], f"{label}: mtpDepth mismatch")
-    require(isinstance(receipt["gpuLockOwner"], str) and receipt["gpuLockOwner"].strip() != "",
-            f"{label}: gpuLockOwner required")
+    require(receipt["gpuLockOwner"] == pins["gpu_lock_owner"],
+            f"{label}: gpuLockOwner does not match pinned gpu_lock_owner")
     require(isinstance(receipt["peakMemoryBytes"], int) and not isinstance(receipt["peakMemoryBytes"], bool)
             and receipt["peakMemoryBytes"] > 0, f"{label}: peakMemoryBytes invalid")
     route = receipt["routeSummary"]
@@ -1103,6 +1208,43 @@ def first_divergence(left: list[int], right: list[int]) -> int | None:
     return None
 
 
+def validate_sample_host(host: Any, label: str) -> tuple[bool, list[str]]:
+    require(isinstance(host, dict), f"{label}: sample host snapshot missing")
+    for key in ("load_per_core", "providers_running", "heavy_build_running", "ac_power",
+                "disk_free_gib", "gpu_lease_acquired", "quiet_host", "thermal_pressure",
+                "contaminated", "contamination_reasons"):
+        require(key in host, f"{label}: sample host missing {key}")
+    load = host.get("load_per_core")
+    require(is_number(load) and math.isfinite(load) and load >= 0, f"{label}: host load_per_core invalid")
+    require(isinstance(host.get("providers_running"), bool), f"{label}: providers_running must be bool")
+    require(isinstance(host.get("heavy_build_running"), bool), f"{label}: heavy_build_running must be bool")
+    require(isinstance(host.get("ac_power"), bool), f"{label}: ac_power must be bool")
+    disk = host.get("disk_free_gib")
+    require(is_number(disk) and math.isfinite(disk), f"{label}: disk_free_gib invalid")
+    require(isinstance(host.get("gpu_lease_acquired"), bool), f"{label}: gpu_lease_acquired must be bool")
+    require(isinstance(host.get("quiet_host"), bool), f"{label}: quiet_host must be bool")
+    require(isinstance(host.get("thermal_pressure"), str), f"{label}: thermal_pressure must be string")
+    contaminated = host.get("contaminated")
+    require(isinstance(contaminated, bool), f"{label}: contaminated must be bool")
+    reasons = host.get("contamination_reasons")
+    require(isinstance(reasons, list) and all(isinstance(reason, str) and reason.strip() for reason in reasons),
+            f"{label}: contamination_reasons must be a list of non-empty strings")
+    require(not contaminated or len(reasons) > 0,
+            f"{label}: contaminated sample needs contamination_reasons")
+    if contaminated:
+        return True, list(reasons)
+    require(load <= 0.5, f"{label}: host load_per_core outside guard (0..0.5)")
+    require(host.get("providers_running") is False, f"{label}: provider process running")
+    require(host.get("heavy_build_running") is False, f"{label}: heavy build/test process running")
+    require(host.get("ac_power") is True, f"{label}: AC power not confirmed")
+    require(disk >= 20, f"{label}: free disk below 20 GiB")
+    require(host.get("gpu_lease_acquired") is True, f"{label}: exclusive GPU lease not acquired")
+    require(host.get("quiet_host") is True, f"{label}: quiet host not confirmed")
+    require(host.get("thermal_pressure") in THERMAL_ALLOWED,
+            f"{label}: thermal pressure outside allowed states")
+    return False, []
+
+
 def validate_run_dir(run_dir: Path, plan: dict[str, Any]) -> dict[str, Any]:
     run_meta_path = run_dir / "run.json"
     require(run_meta_path.exists(), f"run.json missing in {run_dir}")
@@ -1115,7 +1257,15 @@ def validate_run_dir(run_dir: Path, plan: dict[str, Any]) -> dict[str, Any]:
     host = run_meta.get("host")
     require(isinstance(host, dict), "run.json host missing")
     require(host.get("providers_running") is False, "host guard: provider process was running")
+    require(host.get("heavy_build_running") is False, "host guard: heavy build/test process was running")
     require(host.get("ac_power") is True, "host guard: AC power not confirmed")
+    require(host.get("gpu_lease_acquired") is True, "host guard: exclusive GPU lease not acquired")
+    require(host.get("quiet_host") is True, "host guard: quiet host not confirmed")
+    disk = host.get("disk_free_gib")
+    require(is_number(disk) and math.isfinite(disk) and disk >= 20,
+            "host guard: free disk below 20 GiB")
+    require(host.get("thermal_pressure") in THERMAL_ALLOWED,
+            "host guard: thermal pressure outside allowed states")
     cleared = run_meta.get("env_cleared_prefixes")
     require(isinstance(cleared, list) and set(ENV_SCRUB_PREFIXES).issubset(set(cleared)),
             "run.json env_cleared_prefixes must include all scrub prefixes")
@@ -1133,6 +1283,31 @@ def validate_run_dir(run_dir: Path, plan: dict[str, Any]) -> dict[str, Any]:
     return {"meta": run_meta, "pins": pins, "samples": samples}
 
 
+def percentile(values: list[float], p: float) -> float:
+    require(len(values) > 0, "percentile needs values")
+    require(0 < p <= 100, "percentile must be in (0, 100]")
+    ordered = sorted(values)
+    rank = max(0, min(len(ordered) - 1, math.ceil(p / 100.0 * len(ordered)) - 1))
+    return ordered[rank]
+
+
+def mean_test_p_value(ratios: list[float], null_ratio: float) -> float | None:
+    if len(ratios) < 2:
+        return None
+    logs = [math.log(ratio) for ratio in ratios]
+    mean_log = statistics.fmean(logs)
+    sd_log = statistics.stdev(logs)
+    null_log = math.log(null_ratio)
+    if sd_log == 0:
+        if mean_log > null_log + 1e-12:
+            return 0.0
+        if mean_log < null_log - 1e-12:
+            return 1.0
+        return 0.5
+    t_stat = (mean_log - null_log) / (sd_log / math.sqrt(len(logs)))
+    return 1.0 - student_t_cdf(t_stat, len(logs) - 1)
+
+
 def evaluate_comparison(
     comparison: dict[str, Any],
     plan: dict[str, Any],
@@ -1142,14 +1317,17 @@ def evaluate_comparison(
 ) -> dict[str, Any]:
     expected_order = abba_order(comparison["baseline"], comparison["candidate"],
                                 comparison["blocks"], comparison["warmup_samples"])
+    primary_claim = comparison["gates"]["min_speedup"] > 1.0
     result: dict[str, Any] = {
         "comparison_id": comparison["id"],
         "cell": comparison["cell"],
         "baseline": comparison["baseline"],
         "candidate": comparison["candidate"],
         "primary_metric": comparison["primary_metric"],
+        "primary_claim": primary_claim,
         "status": "UNRUN",
         "issues": [],
+        "excluded_samples": [],
     }
     measured_blocks: list[dict[str, Any]] = []
     missing_samples = False
@@ -1161,7 +1339,6 @@ def evaluate_comparison(
     token_reference: list[int] | None = None
     token_reference_label = ""
     arm_loads: dict[str, list[float]] = {comparison["baseline"]: [], comparison["candidate"]: []}
-    token_lists: dict[str, list[int]] = {}
 
     for item in expected_order:
         key = (item["block"], item["slot"], item["warmup"], item["arm"])
@@ -1172,18 +1349,21 @@ def evaluate_comparison(
             continue
         label = f"{comparison['id']}/{item['arm']}/b{item['block']}-s{item['slot']}"
         try:
+            require(sample.get("fresh_process") is True, f"{label}: sample was not a fresh process")
+            pid = sample.get("process_pid")
+            require(is_int(pid) and pid > 0, f"{label}: process_pid invalid")
+            contaminated, reasons = validate_sample_host(sample.get("host"), label)
+            if contaminated:
+                result["excluded_samples"].append(
+                    {"block": item["block"], "slot": item["slot"], "arm": item["arm"], "reasons": reasons}
+                )
+                missing_samples = True
+                continue
             receipt_path = Path(sample["receipt_path"])
             require(not receipt_path.is_absolute() and ".." not in receipt_path.parts,
                     f"{label}: receipt_path must stay inside run dir")
             full_path = Path(sample["_run_dir"]) / receipt_path
             receipt = read_json(full_path)
-            host = sample.get("host")
-            require(isinstance(host, dict), f"{label}: sample host snapshot missing")
-            load = host.get("load_per_core")
-            require(is_number(load) and math.isfinite(load) and 0 <= load <= 0.5,
-                    f"{label}: host load_per_core outside guard (0..0.5)")
-            require(host.get("providers_running") is False, f"{label}: provider process running")
-            require(host.get("ac_power") is True, f"{label}: AC power not confirmed")
             require(sample.get("cell") == comparison["cell"], f"{label}: sample cell mismatch")
             expected_env = plan["arms"][item["arm"]]["env"]
             require(sample.get("env") == expected_env, f"{label}: sample env mismatch for arm")
@@ -1207,7 +1387,6 @@ def evaluate_comparison(
                 failed_issues.append(
                     f"{label}: tokens differ from {token_reference_label} at index {divergence}"
                 )
-        token_lists[label] = checked["generated_tokens"]
         arm_loads[item["arm"]].append(float(sample["host"]["load_per_core"]))
         if not item["warmup"]:
             measured_blocks.append(
@@ -1228,6 +1407,8 @@ def evaluate_comparison(
         result["status"] = "FAILED"
         return result
     if missing_samples or len(measured_blocks) < len([item for item in expected_order if not item["warmup"]]):
+        if result["excluded_samples"]:
+            result["issues"].append(f"{len(result['excluded_samples'])} contaminated sample(s) excluded; rerun required")
         result["status"] = "UNRUN"
         return result
     if len(all_prompt_digests) != 1 or len(all_prompt_sha) != 1:
@@ -1250,13 +1431,20 @@ def evaluate_comparison(
     metric = comparison["primary_metric"]
     by_block: dict[int, dict[str, list[float]]] = {}
     memory_by_block: dict[int, dict[str, list[float]]] = {}
+    arm_metric_values: dict[str, dict[str, list[float]]] = {
+        comparison["baseline"]: {name: [] for name in ("decode_tps", "prefill_tps", "ttft_ms", "e2e_tps", "peak_memory_bytes")},
+        comparison["candidate"]: {name: [] for name in ("decode_tps", "prefill_tps", "ttft_ms", "e2e_tps", "peak_memory_bytes")},
+    }
     for item in measured_blocks:
         by_block.setdefault(item["block"], {}).setdefault(item["arm"], []).append(item["metrics"][metric])
         memory_by_block.setdefault(item["block"], {}).setdefault(item["arm"], []).append(
             item["metrics"]["peak_memory_bytes"]
         )
+        for name, value in item["metrics"].items():
+            arm_metric_values[item["arm"]][name].append(value)
     ratios: list[float] = []
     memory_ratios: list[float] = []
+    noise_terms: list[float] = []
     block_rows: list[dict[str, Any]] = []
     for block in sorted(by_block):
         base_values = by_block[block].get(comparison["baseline"], [])
@@ -1265,6 +1453,10 @@ def evaluate_comparison(
             result["status"] = "UNRUN"
             result["issues"].append(f"incomplete block {block}")
             return result
+        for values in (base_values, cand_values):
+            mean_value = statistics.fmean(values)
+            if mean_value > 0:
+                noise_terms.append(abs(values[0] - values[1]) / mean_value)
         base_value = statistics.median(base_values)
         cand_value = statistics.median(cand_values)
         ratio = cand_value / base_value
@@ -1282,16 +1474,44 @@ def evaluate_comparison(
             }
         )
     stats = paired_stats(ratios)
+    stats["p_value_vs_gate_one_sided"] = mean_test_p_value(ratios, comparison["gates"]["min_speedup"])
     max_memory_ratio = max(memory_ratios)
     gates = comparison["gates"]
+    noise_band = percentile(noise_terms, 95) if noise_terms else 0.0
+    percentiles: dict[str, dict[str, dict[str, float]]] = {}
+    for arm in (comparison["baseline"], comparison["candidate"]):
+        percentiles[arm] = {}
+        for name, values in arm_metric_values[arm].items():
+            percentiles[arm][name] = {
+                "p50": percentile(values, 50),
+                "p95": percentile(values, 95),
+                "p99": percentile(values, 99),
+            }
+    drift: dict[str, float] = {}
+    for arm in (comparison["baseline"], comparison["candidate"]):
+        median_key = "baseline_median" if arm == comparison["baseline"] else "candidate_median"
+        medians = [row[median_key] for row in block_rows]
+        minimum = min(medians)
+        drift[arm] = (max(medians) - minimum) / minimum if minimum > 0 else 0.0
+    max_drift = max(drift.values()) if drift else 0.0
     gate_results = {
         "point_estimate": stats["geomean"] >= gates["min_speedup"],
         "ci_lower": stats["ci_lower"] is not None and stats["ci_lower"] >= gates["min_ci_lower"],
         "peak_memory": max_memory_ratio <= gates["max_peak_memory_ratio"],
+        "noise_band": (not primary_claim) or ((stats["geomean"] - 1.0) >= noise_band),
+        "sign_test": (not primary_claim) or (
+            stats["sign_test_p"] is not None and stats["sign_test_p"] <= MULTIPLICITY_ALPHA
+        ),
+        "min_blocks": len(ratios) >= MIN_BLOCKS,
     }
     if not gate_results["point_estimate"] or not gate_results["peak_memory"]:
         status = "FAILED"
-    elif not gate_results["ci_lower"]:
+    elif max_drift > DRIFT_THRESHOLD:
+        status = "CONFOUNDED"
+        result["issues"].append(f"block thermal/drift span {max_drift:.3f} exceeds {DRIFT_THRESHOLD:.2f}; rerun")
+    elif not gate_results["min_blocks"]:
+        status = "INCONCLUSIVE"
+    elif not (gate_results["ci_lower"] and gate_results["noise_band"] and gate_results["sign_test"]):
         status = "INCONCLUSIVE"
     else:
         status = "VALIDATED"
@@ -1300,6 +1520,10 @@ def evaluate_comparison(
             "status": status,
             "blocks": block_rows,
             "stats": stats,
+            "noise_band": noise_band,
+            "percentiles": percentiles,
+            "block_drift": drift,
+            "max_block_drift": max_drift,
             "max_peak_memory_ratio": max_memory_ratio,
             "gate_results": gate_results,
             "gates": gates,
@@ -1326,6 +1550,7 @@ def evaluate_throughput(plan: dict[str, Any], run_dir: Path | None) -> dict[str,
                     "baseline": comparison["baseline"],
                     "candidate": comparison["candidate"],
                     "primary_metric": comparison["primary_metric"],
+                    "primary_claim": comparison["gates"]["min_speedup"] > 1.0,
                     "status": "UNRUN",
                     "issues": ["no hardware receipt"],
                 }
@@ -1348,7 +1573,18 @@ def evaluate_throughput(plan: dict[str, Any], run_dir: Path | None) -> dict[str,
         (sample["comparison_id"], sample["block"], sample["slot"], sample["warmup"], sample["arm"])
         for sample in expected_samples
     }
+    seen_pids: set[int] = set()
     for sample in run["samples"]:
+        fresh = sample.get("fresh_process")
+        pid = sample.get("process_pid")
+        if fresh is not True:
+            extras.append(f"sample {sample.get('sample_index')} missing fresh_process=true")
+        if not is_int(pid) or pid <= 0:
+            extras.append(f"sample {sample.get('sample_index')} invalid process_pid")
+        elif pid in seen_pids:
+            extras.append(f"process_pid {pid} reused across samples; every sample needs a fresh process")
+        else:
+            seen_pids.add(pid)
         key = (
             sample.get("comparison_id"),
             sample.get("block"),
@@ -1378,6 +1614,42 @@ def evaluate_throughput(plan: dict[str, Any], run_dir: Path | None) -> dict[str,
             "reason": "; ".join(extras[:5]),
             "comparisons": comparisons,
         }
+    primary_indices = [i for i, comparison in enumerate(comparisons) if comparison.get("primary_claim")]
+    family_size = len(primary_indices)
+    scored = [
+        (i, comparisons[i]["stats"]["p_value_vs_gate_one_sided"])
+        for i in primary_indices
+        if comparisons[i].get("stats") and comparisons[i]["stats"].get("p_value_vs_gate_one_sided") is not None
+    ]
+    scored.sort(key=lambda pair: (pair[1], comparisons[pair[0]]["comparison_id"]))
+    multiplicity: dict[int, dict[str, Any]] = {}
+    stopped = False
+    for rank, (index, p_value) in enumerate(scored):
+        adjusted_alpha = MULTIPLICITY_ALPHA / (family_size - rank)
+        significant = (not stopped) and p_value <= adjusted_alpha
+        if not significant:
+            stopped = True
+        multiplicity[index] = {
+            "family_size": family_size,
+            "holm_rank": rank,
+            "adjusted_alpha": adjusted_alpha,
+            "p_value": p_value,
+            "significant": significant,
+        }
+    for index in primary_indices:
+        comparison = comparisons[index]
+        entry = multiplicity.get(index, {
+            "family_size": family_size,
+            "holm_rank": None,
+            "adjusted_alpha": None,
+            "p_value": None,
+            "significant": False,
+        })
+        comparison["multiplicity"] = entry
+        comparison.setdefault("gate_results", {})["multiplicity"] = entry["significant"]
+        if comparison["status"] == "VALIDATED" and not entry["significant"]:
+            comparison["status"] = "INCONCLUSIVE"
+            comparison["issues"].append("Holm-Bonferroni multiplicity gate not met")
     statuses = {comparison["status"] for comparison in comparisons}
     if "INVALID" in statuses:
         overall = "INVALID"
@@ -1410,7 +1682,7 @@ def validate_parity_receipt(
     require(isinstance(receipt, dict), f"{label}: parity receipt must be an object")
     for key in ("schema_version", "kind", "scenario", "arm", "rollback_key", "repeat",
                 "config", "prompt_sha256", "prompt_tokens", "identity", "env",
-                "feature_witnesses", "token_sha256", "mtp_activity"):
+                "feature_witnesses", "route_summary", "token_sha256", "mtp_activity"):
         require(key in receipt, f"{label}: parity receipt missing {key}")
     require(receipt.get("schema_version") == SCHEMA_VERSION, f"{label}: schema_version must be 1")
     require(receipt.get("kind") == "qwen4-abba-parity", f"{label}: kind must be qwen4-abba-parity")
@@ -1453,19 +1725,19 @@ def validate_parity_receipt(
         bounds = plan["parity_buckets"][prompt_bucket]
         require(bounds["min_tokens"] <= prompt_tokens <= bounds["max_tokens"],
                 f"{label}: prompt_tokens outside bucket")
-    require(is_hex(receipt.get("prompt_sha256"), range(64, 65)), f"{label}: prompt_sha256 invalid")
+    require_nonplaceholder_hex(receipt.get("prompt_sha256"), range(64, 65), f"{label}: prompt_sha256")
     identity = receipt.get("identity")
     require(isinstance(identity, dict), f"{label}: identity must be an object")
-    require(is_hex(identity.get("sdk_commit"), range(40, 65)), f"{label}: identity.sdk_commit invalid")
+    require_nonplaceholder_hex(identity.get("sdk_commit"), range(40, 65), f"{label}: identity.sdk_commit")
     require(is_hex(identity.get("source_revision"), range(7, 65)), f"{label}: identity.source_revision invalid")
     require(identity["sdk_commit"].startswith(identity["source_revision"]),
             f"{label}: identity.source_revision must prefix sdk_commit")
-    require(is_hex(identity.get("mlx_swift_commit"), range(40, 65)), f"{label}: identity.mlx_swift_commit invalid")
-    require(is_hex(identity.get("model_revision"), range(40, 65)), f"{label}: identity.model_revision invalid")
-    require(is_hex(identity.get("weights_sha256"), range(64, 65)), f"{label}: identity.weights_sha256 invalid")
+    require_nonplaceholder_hex(identity.get("mlx_swift_commit"), range(40, 65), f"{label}: identity.mlx_swift_commit")
+    require_nonplaceholder_hex(identity.get("model_revision"), range(40, 65), f"{label}: identity.model_revision")
+    require_nonplaceholder_hex(identity.get("weights_sha256"), range(64, 65), f"{label}: identity.weights_sha256")
     require(identity.get("chip") in CHIP_PREFIXES, f"{label}: chip outside M5 Max/Ultra scope")
     if "provider_commit" in identity and identity["provider_commit"] is not None:
-        require(is_hex(identity["provider_commit"], range(7, 65)), f"{label}: provider_commit invalid")
+        require_nonplaceholder_hex(identity["provider_commit"], range(7, 65), f"{label}: provider_commit")
 
     env = receipt.get("env")
     expected_env = expected_scenario_arm_env(scenario, arm)
@@ -1494,23 +1766,35 @@ def validate_parity_receipt(
     else:
         require(mtp_activity is None, f"{label}: non-MTP config must have null mtp_activity")
     route = receipt.get("route_summary")
-    if route is not None:
-        require(isinstance(route, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in route.items()),
-                f"{label}: route_summary must be string map")
-        if mtp_depth > 0:
-            require(route.get("mtp", "").startswith(f"inline-fixed-k{mtp_depth}"),
-                    f"{label}: route_summary mtp does not show enabled MTP")
-            if config.get("output_parity") == "byte-exact":
-                require("verify=rectangular_exact" in route.get("mtp", ""),
-                        f"{label}: route_summary lacks byte-exact verify")
-        else:
-            if "mtp" in route:
-                require(route["mtp"] == "disabled", f"{label}: non-MTP route shows MTP")
-            if "decode" in route:
-                require(route["decode"] == "pinned-default", f"{label}: non-MTP route decode mismatch")
+    require(isinstance(route, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in route.items()),
+            f"{label}: route_summary must be a string map")
+    if mtp_depth > 0:
+        require(route.get("decode") == "inline-mtp", f"{label}: MTP route_summary decode must be inline-mtp")
+        parsed = parse_mtp_route(route.get("mtp", ""))
+        require(parsed is not None, f"{label}: route_summary mtp not parseable")
+        require(parsed["depth"] == mtp_depth, f"{label}: route_summary MTP depth mismatch")
+        require(parsed["verify"] == VERIFY_MODE[config["output_parity"]],
+                f"{label}: route_summary verify mode mismatch")
+        require(parsed["rounds"] > 0 and parsed["proposed"] > 0 and parsed["emitted"] > 0,
+                f"{label}: route_summary MTP activity not observed")
+        require(parsed["accepted"] <= parsed["proposed"], f"{label}: route_summary MTP accepted invalid")
+        require(route.get("outputParity") == config["output_parity"],
+                f"{label}: route_summary outputParity mismatch")
+        require(route.get("verificationRoute") == VERIFICATION_ROUTE[config["output_parity"]],
+                f"{label}: route_summary verificationRoute mismatch")
+    else:
+        require(route.get("decode") == "pinned-default", f"{label}: non-MTP route decode must be pinned-default")
+        require(route.get("mtp") == "disabled", f"{label}: non-MTP route mtp must be disabled")
+        require(route.get("outputParity") is None, f"{label}: non-MTP route must not set outputParity")
+        require(route.get("verificationRoute") is None, f"{label}: non-MTP route must not set verificationRoute")
+    required_witness = scenario.get("required_route_witness")
+    if required_witness is not None:
+        witness_text = " ".join(list(witnesses.values()) + [str(v) for v in route.values()])
+        require(required_witness in witness_text,
+                f"{label}: required route witness {required_witness} not present")
 
     token_sha = receipt.get("token_sha256")
-    require(is_hex(token_sha, range(64, 65)), f"{label}: token_sha256 invalid")
+    require_nonplaceholder_hex(token_sha, range(64, 65), f"{label}: token_sha256")
     tokens = receipt.get("tokens")
     if tokens is not None:
         require(isinstance(tokens, list) and tokens and all(is_int(token) for token in tokens),
@@ -1577,6 +1861,12 @@ def evaluate_parity(plan: dict[str, Any], parity_dir: Path | None) -> dict[str, 
             issues.append(str(error))
             if receipt_scenario is not None:
                 invalid_scenarios.add(receipt_scenario)
+
+    global_identity_mismatch = False
+    identity_digests = {canonical_json(item["identity"]) for item in validated}
+    if len(identity_digests) > 1:
+        issues.append("identity differs across parity receipts (rows/scenarios must share one pinned identity)")
+        global_identity_mismatch = True
 
     # Group receipts by scenario, arm, grid cell, repeat.
     grouped: dict[tuple[str, str, str, int], dict[str, Any]] = {}
@@ -1645,7 +1935,7 @@ def evaluate_parity(plan: dict[str, Any], parity_dir: Path | None) -> dict[str, 
                     if divergence is not None:
                         issues.append(f"{scenario_id}/{cell_key}: arm {entry['arm']} token list differs at {divergence}")
                         failed = True
-        if failed or scenario_issues or scenario_id in invalid_scenarios:
+        if failed or scenario_issues or scenario_id in invalid_scenarios or global_identity_mismatch:
             status = "FAILED"
         elif missing:
             status = "UNRUN" if not present else "INCOMPLETE"
@@ -1679,15 +1969,27 @@ def evaluate_parity(plan: dict[str, Any], parity_dir: Path | None) -> dict[str, 
         group_issues: list[str] = []
         checks = 0
         for key, entries in buckets.items():
-            values: dict[str, str] = {}
+            variants: dict[str, str] = {}
             for entry in entries:
-                vary = entry["grid_cell"].get(group["vary"])
-                values[str(vary)] = entry["token_sha256"]
-            if len(values) < 2:
+                varied_config = {
+                    config_key: config_value
+                    for config_key, config_value in entry["grid_cell"].items()
+                    if config_key not in group["match"]
+                }
+                label = f"{entry['scenario']}/{canonical_json(varied_config)}/repeat{entry['repeat']}"
+                variants[label] = entry["token_sha256"]
+            distinct_variants = {
+                (entry["scenario"], canonical_json({
+                    k: v for k, v in entry["grid_cell"].items() if k not in group["match"]
+                }))
+                for entry in entries
+            }
+            if len(distinct_variants) < 2:
                 continue
             checks += 1
-            if len(set(values.values())) != 1:
-                group_issues.append(f"{group['id']}: {key} differs across {group['vary']}: {values}")
+            digests = {entry["token_sha256"] for entry in entries}
+            if len(digests) != 1:
+                group_issues.append(f"{group['id']}: {key} differs across variants: {variants}")
         if group_issues:
             group_status = "FAILED"
             issues.extend(group_issues)
@@ -1866,16 +2168,24 @@ def render_markdown(summary: dict[str, Any], plan: dict[str, Any]) -> str:
     comparisons = throughput.get("comparisons", [])
     if comparisons:
         lines.append("")
-        lines.append("| Comparison | Cell | Metric | Status | Geomean | CI lower | Blocks | Issues |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| Comparison | Cell | Metric | Status | Geomean | CI lower | Noise band | TTFT p50/p95/p99 ms A -> B | Blocks | Issues |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
         for comparison in comparisons:
             stats = comparison.get("stats") or {}
             geomean = f"{stats['geomean']:.4f}" if stats.get("geomean") is not None else "n/a"
             ci_lower = f"{stats['ci_lower']:.4f}" if stats.get("ci_lower") is not None else "n/a"
+            noise = f"{comparison.get('noise_band', 0.0):.4f}" if comparison.get("noise_band") is not None else "n/a"
+            percentiles = comparison.get("percentiles") or {}
+            def pct(arm: str) -> str:
+                entry = (percentiles.get(arm) or {}).get("ttft_ms")
+                if not entry:
+                    return "n/a"
+                return f"{entry['p50']:.1f}/{entry['p95']:.1f}/{entry['p99']:.1f}"
+            ttft = f"{pct(comparison['baseline'])} -> {pct(comparison['candidate'])}"
             lines.append(
                 f"| {comparison['comparison_id']} | {comparison['cell']} | {comparison['primary_metric']} | "
-                f"{comparison['status']} | {geomean} | {ci_lower} | {len(comparison.get('blocks', []))} | "
-                f"{'; '.join(comparison.get('issues', [])[:2]) or '-'} |"
+                f"{comparison['status']} | {geomean} | {ci_lower} | {noise} | {ttft} | "
+                f"{len(comparison.get('blocks', []))} | {'; '.join(comparison.get('issues', [])[:2]) or '-'} |"
             )
     lines.append("")
     lines.append("## Parity matrix")
@@ -1930,7 +2240,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     plan_parser = sub.add_parser("plan", help="emit the BIG-02 Qwen4 ABBA/parity plan")
-    plan_parser.add_argument("--blocks", type=int, default=3)
+    plan_parser.add_argument("--blocks", type=int, default=PLAN_DEFAULT_BLOCKS)
     plan_parser.add_argument("--out", type=Path)
 
     validate_parser = sub.add_parser("validate-plan", help="validate a plan JSON file")
@@ -1982,22 +2292,37 @@ def main(argv: list[str] | None = None) -> int:
             pins = read_json(args.pins)
             validate_pins(pins, plan)
             lines = [line for line in args.manifest.read_text(encoding="utf-8").splitlines() if line.strip()]
-            samples = [json.loads(line) for line in lines]
+            samples = []
+            for number, line in enumerate(lines, start=1):
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise AbbaError(f"manifest line {number}: invalid JSON: {error}") from error
+                require(isinstance(record, dict), f"manifest line {number}: must be an object")
+                samples.append(record)
             expected_map = {
                 (sample["sample_index"], sample["comparison_id"], sample["arm"], sample["block"], sample["slot"]): sample
                 for sample in expand_manifest_samples(plan)
             }
+            keys = []
             checked_samples = []
             for sample in samples:
                 key = (sample.get("sample_index"), sample.get("comparison_id"), sample.get("arm"),
                        sample.get("block"), sample.get("slot"))
                 require(key in expected_map, f"manifest sample {key} not in plan schedule")
+                keys.append(key)
                 expected_sample = expected_map[key]
                 for field in ("cell", "warmup", "env", "label", "receipt_path", "profile", "mtp_depth",
                               "prefill_chunk", "solo_stripe", "output_parity", "steps", "kv_gb", "prompt_bucket"):
                     require(sample.get(field) == expected_sample[field],
                             f"manifest sample {key} field {field} differs from plan")
                 checked_samples.append(sample)
+            require(len(keys) == len(set(keys)), "manifest contains duplicate sample keys")
+            missing_keys = set(expected_map) - set(keys)
+            require(not missing_keys,
+                    f"manifest is incomplete: {len(missing_keys)} planned sample(s) missing")
+            require(len(keys) == len(expected_map),
+                    f"manifest sample count {len(keys)} != planned {len(expected_map)}")
             dump_jsonl(args.out, [build_command(sample, pins) for sample in checked_samples])
             print(f"commands written: {len(samples)} (not executed; hardware lane only)")
             return 0
@@ -2008,10 +2333,12 @@ def main(argv: list[str] | None = None) -> int:
             parity = evaluate_parity(plan, args.parity_dir)
             t_status = throughput.get("status")
             p_status = parity.get("status")
-            if any(status in ("FAILED", "INVALID", "INVALID_RUN") for status in (t_status, p_status)):
-                overall = "FAILED" if "FAILED" in (t_status, p_status) else (
-                    "CONFOUNDED" if "CONFOUNDED" in (t_status, p_status) else "INVALID"
-                )
+            if any(status in ("INVALID", "INVALID_RUN") for status in (t_status, p_status)):
+                overall = "INVALID"
+            elif "FAILED" in (t_status, p_status):
+                overall = "FAILED"
+            elif "CONFOUNDED" in (t_status, p_status):
+                overall = "CONFOUNDED"
             elif t_status == "VALIDATED" and p_status == "VALIDATED":
                 overall = "VALIDATED"
             elif t_status == "UNRUN" and p_status == "UNRUN":
@@ -2036,6 +2363,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if overall == "VALIDATED" else 1
         raise AbbaError(f"unknown command {args.command}")
     except AbbaError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    except (OSError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
