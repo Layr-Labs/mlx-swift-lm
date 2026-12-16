@@ -48,7 +48,7 @@ ENV_PREFIXES = (
 )
 FORBIDDEN_ENV_PREFIXES = ("DYLD_", "MTL_", "METAL_", "HOME", "PATH")
 ENV_SCRUB_PREFIXES = ["DARKBLOOM_", "MLX_", "DYLD_", "MTL_", "METAL_"]
-FORBIDDEN_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH")
+FORBIDDEN_ENV_SUBSTRINGS = ("SECRET", "PASSWORD", "API_KEY", "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL")
 
 EXACT_PACKAGE_KEY = "DARKBLOOM_QWEN4_EXACT_PACKAGE"
 CONSTITUENT_ROLLBACK = {
@@ -1561,16 +1561,22 @@ def evaluate_parity(plan: dict[str, Any], parity_dir: Path | None) -> dict[str, 
         }
     issues: list[str] = []
     validated: list[dict[str, Any]] = []
+    invalid_scenarios: set[str] = set()
     for path in paths:
         label = path.name
+        receipt_scenario = None
         try:
             receipt = read_json(path)
             scenario_id = receipt.get("scenario") if isinstance(receipt, dict) else None
+            if scenario_id in scenarios:
+                receipt_scenario = scenario_id
             require(scenario_id in scenarios, f"{label}: unknown scenario {scenario_id}")
             checked = validate_parity_receipt(receipt, scenarios[scenario_id], plan, label)
             validated.append(checked)
         except AbbaError as error:
             issues.append(str(error))
+            if receipt_scenario is not None:
+                invalid_scenarios.add(receipt_scenario)
 
     # Group receipts by scenario, arm, grid cell, repeat.
     grouped: dict[tuple[str, str, str, int], dict[str, Any]] = {}
@@ -1639,7 +1645,7 @@ def evaluate_parity(plan: dict[str, Any], parity_dir: Path | None) -> dict[str, 
                     if divergence is not None:
                         issues.append(f"{scenario_id}/{cell_key}: arm {entry['arm']} token list differs at {divergence}")
                         failed = True
-        if failed or scenario_issues:
+        if failed or scenario_issues or scenario_id in invalid_scenarios:
             status = "FAILED"
         elif missing:
             status = "UNRUN" if not present else "INCOMPLETE"

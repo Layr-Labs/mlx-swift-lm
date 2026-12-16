@@ -62,7 +62,7 @@ commit; only the environment differs. Environment is scrubbed of inherited
 | Arm | Label | Environment (exact values) | Readiness (2026-12-16) |
 | --- | --- | --- | --- |
 | A | parent defaults | empty | base `70a1522f` |
-| B | exact package | `DARKBLOOM_QWEN4_EXACT_PACKAGE=1` | BIG-02 local `9829040e`, review pending |
+| B | exact package | `DARKBLOOM_QWEN4_EXACT_PACKAGE=1` | BIG-02 local MLX `9829040e`, provider branch `80110be721` (forwarding `c40ad47e25`); review pending |
 | C | selector/MoE/GDN | B + `DARKBLOOM_QWEN4_QSA_TOPK_COMPACT_DESC=1`, `DARKBLOOM_QWEN4_GDN_PREWORK_SLIDING=1`, `DARKBLOOM_QWEN4_MOE_PREFILL_ROW_ROUTER=1`, `DARKBLOOM_QWEN4_ROUTER_PREFILL=1` | Draft PRs SW-24 #629, SW-25 #640, SW-35 #638 |
 | D | MTP width/carry | C + `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1`, `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS=1` | Draft PRs SW-23 #628, SW-34 #637 |
 | E | mixed batching | D + `DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE=1`, `DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK=1` | Draft PRs SW-33 #635, SW-28 #643; external provider driver only |

@@ -403,6 +403,7 @@ class PlanAndScheduleTests(unittest.TestCase):
             q.validate_env_overrides({"DARKBLOOM_API_KEY": "x"}, "test")
         with self.assertRaises(q.AbbaError):
             q.validate_env_overrides({"OTHER_FLAG": "1"}, "test")
+        q.validate_env_overrides({"DARKBLOOM_QWEN4_MTP_PRIME_TOKENS": "512"}, "real qwen4 key")
 
 
 class ReceiptValidationTests(unittest.TestCase):
@@ -615,6 +616,19 @@ class ParityEvaluationTests(unittest.TestCase):
             result = q.evaluate_parity(plan, parity)
             self.assertEqual(result["status"], "FAILED")
             self.assertIn("index 2", " ".join(result["issues"]))
+            self.assertEqual(result["scenario_results"][0]["status"], "FAILED")
+
+    def test_parity_invalid_receipt_marks_scenario_failed(self) -> None:
+        plan, scenario = narrow_parity_plan(arms=["A", "B"], min_repeats=1)
+        row = scenario["grid"][0]
+        receipts = [
+            make_parity_receipt(scenario, row, "A"),
+            make_parity_receipt(scenario, row, "B", env={"DARKBLOOM_QWEN4_EXACT_PACKAGE": "1",
+                                                         "DARKBLOOM_EXTRA": "1"}),
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            result = q.evaluate_parity(plan, write_parity_dir(Path(raw), receipts))
+            self.assertEqual(result["status"], "FAILED")
             self.assertEqual(result["scenario_results"][0]["status"], "FAILED")
 
     def test_parity_digest_only_mismatch_fails(self) -> None:
