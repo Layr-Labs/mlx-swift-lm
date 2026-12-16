@@ -100,7 +100,9 @@ public enum MLXServerApplication {
                         request: chatRequest, frameGenerationErrors: true)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createChatCompletion(request: chatRequest))
+                return try await collectedJSON {
+                    try await service.createChatCompletion(request: chatRequest)
+                }
             }
 
         router.post("/v1/chat/completions", use: handler)
@@ -110,11 +112,13 @@ public enum MLXServerApplication {
                 as: [OpenAIChatCompletionRequest].self,
                 context: context
             )
-            var responses: [OpenAIChatCompletionResponse] = []
-            for chatRequest in requests {
-                responses.append(try await service.createChatCompletion(request: chatRequest))
+            return try await collectedJSON {
+                var responses: [OpenAIChatCompletionResponse] = []
+                for chatRequest in requests {
+                    responses.append(try await service.createChatCompletion(request: chatRequest))
+                }
+                return responses
             }
-            return try jsonResponse(responses)
         }
     }
 
@@ -159,7 +163,9 @@ public enum MLXServerApplication {
                     let frames = try await service.streamResponseFrames(request: responseRequest)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createResponse(request: responseRequest))
+                return try await collectedJSON {
+                    try await service.createResponse(request: responseRequest)
+                }
             }
 
         router.post("/v1/responses", use: create)
@@ -227,6 +233,29 @@ public enum MLXServerApplication {
         router.post("/v1/embeddings", use: handler)
         router.post("/embeddings", use: handler)
         router.post("/embedding", use: handler)
+    }
+}
+
+private func collectedJSON<T: Encodable>(_ collect: () async throws -> T) async throws -> Response {
+    do {
+        return try jsonResponse(try await collect())
+    } catch let error as MLXOpenAIServiceError {
+        let message: String
+        let code: String
+        switch error {
+        case .invalidResponseFormatOutput:
+            // Schema diagnostics can contain model output. Only return fixed text.
+            message = "The model's output did not satisfy the requested response_format."
+            code = "tool_noncompliance"
+        case .responseFormatCutOffByMaxTokens:
+            message = "The model's output hit max_tokens before satisfying the requested response_format."
+            code = "client_error"
+        default:
+            throw error
+        }
+        return try jsonResponse(
+            OpenAIErrorResponse(message: message, type: "invalid_request_error", code: code),
+            status: .init(code: 422))
     }
 }
 

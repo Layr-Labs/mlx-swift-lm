@@ -334,6 +334,45 @@ struct OpenAIResponsesCompatibilityTests {
         }
     }
 
+    @Test func collectedStructuredOutputFailuresReturnOpenAIErrors() async throws {
+        let chat = #"{"model":"m","messages":[{"role":"user","content":"hi"}],"#
+            + #""response_format":{"type":"json_object"}}"#
+        let responses = #"{"model":"m","input":"hi","text":{"format":{"type":"json_schema","#
+            + #""name":"city","schema":{"type":"object","additionalProperties":false,"#
+            + #""properties":{"city":{"type":"string"}}}}}}"#
+        for (uri, body, output, stop) in [
+            ("/v1/chat/completions", chat, "private-output", "stop"),
+            ("/v1/chat/completions/batch", "[\(chat)]", "private-output", "stop"),
+            ("/v1/responses", responses, #"{"private-output":true}"#, "stop"),
+            ("/v1/chat/completions", chat, "private-output", "length"),
+        ] {
+            let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
+                .content(output), .info(info(prompt: 3, output: 1, stop: stop)),
+            ]))
+            let app = MLXServerApplication.buildApplication(
+                service: service, host: "127.0.0.1", port: 8080)
+            try await app.test(.router) { client in
+                try await client.execute(
+                    uri: uri, method: .post, headers: [.contentType: "application/json"],
+                    body: ByteBuffer(string: body)
+                ) { response in
+                    #expect(response.status.code == 422)
+                    #expect(response.headers[.contentType] == "application/json")
+                    let text = String(buffer: response.body)
+                    #expect(!text.contains("private-output"))
+                    let payload = try JSONDecoder().decode(
+                        OpenAIErrorResponse.self, from: Data(text.utf8)).error
+                    #expect(payload.type == "invalid_request_error")
+                    let code = stop == "length" ? "client_error" : "tool_noncompliance"
+                    #expect(payload.code == code)
+                    #expect(payload.message.contains("response_format"))
+                    let detail = stop == "length" ? "max_tokens" : "did not satisfy"
+                    #expect(payload.message.contains(detail))
+                }
+            }
+        }
+    }
+
     @Test func responsesTextFormatRejectsNonConformingCollectedAndStreamedOutput() async throws {
         let malformed: [MLXServerGenerationEvent] = [
             .content("not json"),
