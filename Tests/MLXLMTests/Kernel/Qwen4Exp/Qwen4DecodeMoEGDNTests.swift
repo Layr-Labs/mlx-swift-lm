@@ -521,6 +521,46 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             ]), production)
         XCTAssertEqual(Qwen4ExpNAXGateUp.check, .first)
         XCTAssertFalse(Qwen4ExpNAXGateUp.selfTestRequested)
+
+        // The wide gate/up schedule is an explicit opt-in; unset and off keep
+        // the parent 64-row schedule.
+        XCTAssertFalse(Qwen4ExpNAXGateUp.wideGateUpEnabled(environment: [:]))
+        for on in ["1", "true", "yes", "on", " ON "] {
+            XCTAssertTrue(
+                Qwen4ExpNAXGateUp.wideGateUpEnabled(
+                    environment: [Qwen4ExpNAXGateUp.wideGateUpEnvironmentFlag: on]), on)
+        }
+        for off in ["0", "false", "no", "off", " OFF "] {
+            XCTAssertFalse(
+                Qwen4ExpNAXGateUp.wideGateUpEnabled(
+                    environment: [Qwen4ExpNAXGateUp.wideGateUpEnvironmentFlag: off]), off)
+        }
+    }
+
+    func testQwen4MoENAXWideGateUpScheduleThresholdAndRollback() {
+        let production = Qwen4ExpNAXGateUp.Options(
+            tileRows: 64, doubleBuffer: false, gridX: 32, rowMap: true, swiGLU: true, down: true)
+        let rolledBack = Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(false) {
+            [1024, 2048, 4096].map {
+                Qwen4ExpNAXGateUp.gateUpOptions(forPromptTokens: $0, production)
+            }
+        }
+        XCTAssertEqual(rolledBack, [production, production, production])
+        var wide = production
+        wide.tileRows = 128
+        let enabled = Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(true) {
+            [1023, 1024, 2048, 4096].map {
+                Qwen4ExpNAXGateUp.gateUpOptions(forPromptTokens: $0, production)
+            }
+        }
+        XCTAssertEqual(enabled, [production, wide, wide, wide])
+        let alreadyWide = Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(true) {
+            Qwen4ExpNAXGateUp.gateUpOptions(
+                forPromptTokens: 4096, Qwen4ExpNAXGateUp.Options(tileRows: 128))
+        }
+        XCTAssertEqual(alreadyWide.tileRows, 128)
+        XCTAssertEqual(
+            Qwen4ExpNAXGateUp.parse(["DARKBLOOM_QWEN4_MOE_NAX_BM": "128"]), production)
     }
 
     /// NAX kernels run only on hosts that opt in (DARKBLOOM_QWEN4_NAX_DEVICE_TESTS=1
@@ -707,7 +747,9 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
 
     /// The dispatch with every switch on returns the block's bytes: the
     /// kernels' own results (no self-check) and, with the first-call check,
-    /// each kind verified once and never disabled.
+    /// each kind verified once and never disabled. With the wide gate/up
+    /// opt-in on, wide windows use the 128-row gate/up schedule while the
+    /// down projection keeps the selected schedule.
     func testQwen4MoENAXDispatchKeepsTheBlocksBytes() throws {
         try skipUnlessNAXDeviceTests()
         let block = try qwen4A3BMoE(seed: 181)
@@ -720,43 +762,57 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             ),
         ]
         Qwen4ExpNAXGateUp.resetForTesting()
-        for tokens in [33, 127, 128, 300, 2048] {
-            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(9_700 + tokens))) {
-                (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
-            }
-            eval(x)
-            let reference = block(x)
-            eval(reference)
-            for options in variants {
-                let gateKind = Qwen4ExpNAXGateUp.key(
-                    (options.swiGLU ? "gateup+swiglu " : "gateup ") + "\(options)", rows: 1024,
-                    experts: 256)
-                let downKind = Qwen4ExpNAXGateUp.key("down \(options)", rows: 1024, experts: 256)
-                let before = (Qwen4ExpNAXGateUp.calls(gateKind), Qwen4ExpNAXGateUp.calls(downKind))
-                for check in [Qwen4ExpNAXGateUp.Check.off, .first] {
-                    let got = try XCTUnwrap(
-                        Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
-                            Qwen4ExpNAXGateUp.$optionsOverride.withValue(options) {
-                                Qwen4ExpNAXGateUp.$checkOverride.withValue(check) {
-                                    Qwen4ExpSparseMoePrefill.apply(block, x)
+        for wide in [false, true] {
+            for tokens in [33, 127, 128, 300, 2048] {
+                let x = withRandomState(MLXRandom.RandomState(seed: UInt64(9_700 + tokens))) {
+                    (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
+                }
+                eval(x)
+                let reference = block(x)
+                eval(reference)
+                for options in variants {
+                    let gateOptions = Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(wide) {
+                        Qwen4ExpNAXGateUp.gateUpOptions(forPromptTokens: tokens, options)
+                    }
+                    let gateKind = Qwen4ExpNAXGateUp.key(
+                        (options.swiGLU ? "gateup+swiglu " : "gateup ") + "\(gateOptions)",
+                        rows: 1024, experts: 256)
+                    let downKind = Qwen4ExpNAXGateUp.key(
+                        "down \(options)", rows: 1024, experts: 256)
+                    let before = (
+                        Qwen4ExpNAXGateUp.calls(gateKind), Qwen4ExpNAXGateUp.calls(downKind)
+                    )
+                    for check in [Qwen4ExpNAXGateUp.Check.off, .first] {
+                        let got = try XCTUnwrap(
+                            Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                                Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(wide) {
+                                    Qwen4ExpNAXGateUp.$optionsOverride.withValue(options) {
+                                        Qwen4ExpNAXGateUp.$checkOverride.withValue(check) {
+                                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                                        }
+                                    }
                                 }
-                            }
-                        })
-                    eval(got)
-                    assertBitIdentical(got, reference, "T=\(tokens) \(options) check=\(check)")
+                            })
+                        eval(got)
+                        assertBitIdentical(
+                            got, reference,
+                            "T=\(tokens) \(options) wide=\(wide) check=\(check)")
+                    }
+                    if tokens * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: 256) {
+                        XCTAssertGreaterThan(Qwen4ExpNAXGateUp.calls(gateKind), before.0, gateKind)
+                        XCTAssertGreaterThan(Qwen4ExpNAXGateUp.calls(downKind), before.1, downKind)
+                    } else {
+                        // Below MLX's sorted route the kernels never run.
+                        XCTAssertEqual(
+                            Qwen4ExpNAXGateUp.calls(gateKind), before.0,
+                            "T=\(tokens) wide=\(wide) \(gateKind)")
+                        XCTAssertEqual(
+                            Qwen4ExpNAXGateUp.calls(downKind), before.1,
+                            "T=\(tokens) wide=\(wide) \(downKind)")
+                    }
+                    XCTAssertFalse(Qwen4ExpNAXGateUp.isDisabled(gateKind), gateKind)
+                    XCTAssertFalse(Qwen4ExpNAXGateUp.isDisabled(downKind), downKind)
                 }
-                if tokens * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: 256) {
-                    XCTAssertGreaterThan(Qwen4ExpNAXGateUp.calls(gateKind), before.0, gateKind)
-                    XCTAssertGreaterThan(Qwen4ExpNAXGateUp.calls(downKind), before.1, downKind)
-                } else {
-                    // Below MLX's sorted route the kernels never run.
-                    XCTAssertEqual(
-                        Qwen4ExpNAXGateUp.calls(gateKind), before.0, "T=\(tokens) \(gateKind)")
-                    XCTAssertEqual(
-                        Qwen4ExpNAXGateUp.calls(downKind), before.1, "T=\(tokens) \(downKind)")
-                }
-                XCTAssertFalse(Qwen4ExpNAXGateUp.isDisabled(gateKind), gateKind)
-                XCTAssertFalse(Qwen4ExpNAXGateUp.isDisabled(downKind), downKind)
             }
         }
     }

@@ -377,6 +377,9 @@ launches back. **Accepts** codes as above.
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
 | `DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS` | 0 on every chip | `0` | Whole prompt cells by default. Set `2` to opt Qwen4-35B-A3B into two-layer turns (valid range 1–39). On a 2,048 or 4,096 fixed grid, persistent-history MTP text prefill yields only while a decoder waits. First cells up to 320 tokens and history-bearing tails under 128 run whole. At `2`, strict admission prices up to 20 turns plus decode spacing at maximum verify width and cohort, even when idle. If needed it retries with whole cells for this request only (`usage.timing.deadlineWholePrefill`). With slicing off there is no slicing surcharge or fallback. |
+| `DARKBLOOM_QWEN3VL_FUSED_SDPA_72` | off | `on` | Opt in to direct fused SDPA at head dim 72 for Qwen3VL-family vision towers; unset or off keeps the parent zero-pad-to-80 path |
+| `DARKBLOOM_GLM5NEXT_ABSORBED_VALUE_BF16` | off | `on` | Opt in to the GLM5Next absorbed value GEMM in the projection input dtype when `q.dtype == projections.inputDType`; unset or off restores the parent FP32 value GEMM |
+| `DARKBLOOM_DEEPSEEK_V4_SPARSE_GATHER_1D` | off | `on` | Opt in to the flattened 1-D sparse pooled gather with per-batch row offsets; unset or off restores the parent `takeAlong` with a tiled index across the vector width |
 | `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR` | on (A3B) | `off` | Off disables selector prechecks, batched selection and V2. Use native index scores, parent radix top-k, sort and cast. |
 | `DARKBLOOM_QWEN4_QSA_SELECTOR_V2` | on only for A3B on M5 Ultra with decode selector enabled | `off` | Off restores parent compact narrow scoring and 256-thread ascending top-k, gathered native selection, and legacy native top-k plus sort for prefill and fallback. On enables wide singleton scoring, parallel radix selection, ascending native IDs and gathered decode selection. |
 | `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH` | off | `on` | Opt in to batched sparse verify for widths 2–6 only with V2 and sparse row batching on M5 Ultra. Unset or `0` restores decode-only batching; `SPARSE_ROWS_BATCH=0` restores per-row execution at every width. |
@@ -435,11 +438,14 @@ The Qwen4 MoE prefill tensor-unit switches (BATCH, `Qwen4ExpNAXGateUp`):
 | `DARKBLOOM_QWEN4_MOE_NAX_ROWMAP` | on | off: gate/up reads the route sort's replicated token rows instead of the token rows through the sort map | `off` |
 | `DARKBLOOM_QWEN4_MOE_NAX_SWIGLU` | on | off: gate/up writes the `[rows, 2n]` product and the compiled `silu(gate) * up` runs as its own pass | `off` |
 | `DARKBLOOM_QWEN4_MOE_NAX_DOWN` | on | off: the down projection keeps MLX's sorted gather QMM | `off` |
+| `DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128` | off | on: gate/up windows of at least 1,024 prompt tokens use the compiled 128-row tile schedule; the down projection and narrower windows keep 64 rows; unset or off restores the parent 64-row schedule | `on` |
 | `DARKBLOOM_QWEN4_NAX_DEVICE_TESTS` | unset | `1`: a test process (XCTest loaded) may run the A3B MoE NAX kernels and their device tests; production processes ignore it | `exact 1` |
 
-The MoE NAX schedule and diagnostics are build-time, not environment, settings: 64-row tiles, single-buffered
-weight tiles and tiles on the grid's x in groups of 32, with the first-call self-check. A diagnostic build may
-pass `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles), `-DQWEN4_NAX_DIAG_DB` (double-buffered weight tiles),
+Without the opt-in switch, the MoE NAX schedule and diagnostics are build-time settings: 64-row tiles,
+single-buffered weight tiles and tiles on the grid's x in groups of 32, with the first-call self-check. The opt-in
+`DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128` environment switch selects the compiled 128-row guard for wide gate/up
+windows; down and narrow windows keep 64 rows, and its off value restores the parent 64-row schedule. A
+diagnostic build may pass `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles), `-DQWEN4_NAX_DIAG_DB` (double-buffered weight tiles),
 `-DQWEN4_NAX_DIAG_GX0` (MLX's grid), all with the same bits, `-DQWEN4_NAX_DIAG_CHECK_ALL` (every call compared
 with the stock graph) or `-DQWEN4_NAX_DIAG_SELFTEST` (the device self-test on the first MoE prefill call).
 

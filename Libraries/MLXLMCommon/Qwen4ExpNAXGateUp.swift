@@ -10,11 +10,16 @@
 //   DARKBLOOM_QWEN4_MOE_NAX_ROWMAP=0   gate/up reads the route sort's replicated token rows
 //   DARKBLOOM_QWEN4_MOE_NAX_SWIGLU=0   gate/up writes [rows, 2n]; the compiled SwiGLU runs alone
 //   DARKBLOOM_QWEN4_MOE_NAX_DOWN=0     the down projection keeps MLX's sorted gather QMM
+//   DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128=1   opt in: 128-row gate/up tiles for prompt
+//                                       windows of at least 1024 tokens (off by default)
 //
-// The schedule is fixed at build time: 64-row tiles, MLX's single-buffered
-// K loop and tiles on the grid's x in groups of 32 (the measured best on
-// sd2, 32K prefill +3.9 %). A diagnostic build may pick another, with the
-// same bits: `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles),
+// The base schedule's build-time defaults are 64-row tiles, MLX's
+// single-buffered K loop and tiles on the grid's x in groups of 32 (the
+// measured best on sd2, 32K prefill +3.9 %). The opt-in
+// `DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128` environment switch selects the
+// compiled 128-row schedule for wide gate/up windows; down and narrow
+// windows keep 64 rows. A diagnostic build may pick another, with the same
+// bits: `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles),
 // `-DQWEN4_NAX_DIAG_DB` (double-buffered weight tiles), `-DQWEN4_NAX_DIAG_GX0`
 // (MLX's (column, tile) grid).
 //
@@ -66,8 +71,46 @@ public enum Qwen4ExpNAXGateUp {
         }
     }
 
-    // The schedule: build constants, never read from the environment. A
-    // diagnostic build overrides them with `-Xswiftc -D` flags (same bits).
+    /// Gate/up windows of at least this many prompt tokens use 128-row tiles
+    /// when opted in (`promptTokens * topK / experts >= 32` at A3B's 8-of-256
+    /// routing); narrower windows and the down projection keep
+    /// `options.tileRows`.
+    public static let wideGateUpMinimumPromptTokens = 1024
+
+    static let wideGateUpEnvironmentFlag = "DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128"
+
+    /// Opt-in: only an `on` word enables the wide schedule; unset or an off
+    /// word keeps the parent 64-row schedule.
+    static func wideGateUpEnabled(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment[wideGateUpEnvironmentFlag]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    static let wideGateUpEnabledByEnvironment = wideGateUpEnabled(
+        environment: ProcessInfo.processInfo.environment)
+
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var wideGateUpOverride: Bool?
+    static var wideGateUp: Bool { wideGateUpOverride ?? wideGateUpEnabledByEnvironment }
+
+    /// The gate/up schedule for a window of `promptTokens` prompt tokens.
+    public static func gateUpOptions(forPromptTokens promptTokens: Int, _ options: Options)
+        -> Options
+    {
+        guard wideGateUp, options.tileRows == 64, promptTokens >= wideGateUpMinimumPromptTokens
+        else {
+            return options
+        }
+        var wide = options
+        wide.tileRows = 128
+        return wide
+    }
+
+    // The base schedule constants are fixed at build time. A diagnostic build
+    // overrides them with `-Xswiftc -D` flags (same bits).
     #if QWEN4_NAX_DIAG_BM128
     static let buildTileRows = 128
     #else
