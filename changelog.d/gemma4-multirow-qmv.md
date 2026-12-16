@@ -15,9 +15,21 @@
 - `Tests/MLXLMTests/Kernel/Models/Gemma4MultiRowQMVTests.swift` covers switch
   parsing, guards, byte parity for linear/embedding/prefill frames across
   bits 4/8, groups 64/32, BF16/FP16 and M 2/3/4/8, and readiness fallback on a
-  broken or byte-different kernel. The M3 Ultra Python lab harness
-  (`scripts/gemma4_multirow_qmv_lab.py`, `--parity`: 252/252 bit-exact against
-  the pinned parent `qmv` source) measured 1.5–1.9x (4-bit) and 3.2–3.4x
-  (8-bit) at M=4/8 on the 262,144-row head; M5 parity/ABBA and Swift device
-  tests are unrun. See
+  broken or byte-different kernel.
+- `Tests/MLXLMTests/Kernel/Models/Gemma4MultiRowQMVProbeTests.swift` adds the
+  per-geometry probe suite: production readiness for all 8 `(bits, group,
+  dtype)` geometries with broken-kernel isolation; 192-case byte parity over
+  widths 256/2816/5376 and odd input-row tails 2/3/4/5/7/8/9/13; production
+  shapes `N=65,536` × `K=2,816`, `N=262,144` × `K=256`, and the 262,144 ×
+  2,816 LM head; decode linear/embedding and prefill frames across geometries;
+  guard-fallback cases (width, rows, dtype, shape, CPU device, custom stream,
+  nil biases, `globalScale` parity, subclass override); and real-environment
+  on/off rollback. `scripts/gemma4_multirow_qmv_geometry_probe.py` runs both
+  arms, verifies 389 receipt lines per arm and writes a JSON/Markdown receipt;
+  its `--self-test`/`--plan` are CPU-only. GPU device runs are unrun at this
+  commit.
+- The M3 Ultra Python lab harness (`scripts/gemma4_multirow_qmv_lab.py`,
+  `--parity`: 252/252 bit-exact against the pinned parent `qmv` source)
+  measured 1.5–1.9x (4-bit) and 3.2–3.4x (8-bit) at M=4/8 on the 262,144-row
+  head; M5 parity/ABBA and Swift device tests are unrun. See
   `docs/benchmarks/gemma4-multirow-qmv-2026-12-16/README.md`.
