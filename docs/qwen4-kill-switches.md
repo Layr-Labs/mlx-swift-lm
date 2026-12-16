@@ -394,11 +394,14 @@ The Qwen4 MoE prefill tensor-unit switches (BATCH, `Qwen4ExpNAXGateUp`):
 | `DARKBLOOM_QWEN4_MOE_NAX_ROWMAP` | on | off: gate/up reads the route sort's replicated token rows instead of the token rows through the sort map | `off` |
 | `DARKBLOOM_QWEN4_MOE_NAX_SWIGLU` | on | off: gate/up writes the `[rows, 2n]` product and the compiled `silu(gate) * up` runs as its own pass | `off` |
 | `DARKBLOOM_QWEN4_MOE_NAX_DOWN` | on | off: the down projection keeps MLX's sorted gather QMM | `off` |
+| `DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128` | off | on: gate/up windows of at least 1,024 prompt tokens use the compiled 128-row tile schedule; the down projection and narrower windows keep 64 rows; unset or off restores the parent 64-row schedule | `on` |
 | `DARKBLOOM_QWEN4_NAX_DEVICE_TESTS` | unset | `1`: a test process (XCTest loaded) may run the A3B MoE NAX kernels and their device tests; production processes ignore it | `exact 1` |
 
-The MoE NAX schedule and diagnostics are build-time, not environment, settings: 64-row tiles, single-buffered
-weight tiles and tiles on the grid's x in groups of 32, with the first-call self-check. A diagnostic build may
-pass `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles), `-DQWEN4_NAX_DIAG_DB` (double-buffered weight tiles),
+Without the opt-in switch, the MoE NAX schedule and diagnostics are build-time settings: 64-row tiles,
+single-buffered weight tiles and tiles on the grid's x in groups of 32, with the first-call self-check. The opt-in
+`DARKBLOOM_QWEN4_MOE_NAX_GATEUP_BM128` environment switch selects the compiled 128-row guard for wide gate/up
+windows; down and narrow windows keep 64 rows, and its off value restores the parent 64-row schedule. A
+diagnostic build may pass `-Xswiftc -DQWEN4_NAX_DIAG_BM128` (128-row tiles), `-DQWEN4_NAX_DIAG_DB` (double-buffered weight tiles),
 `-DQWEN4_NAX_DIAG_GX0` (MLX's grid), all with the same bits, `-DQWEN4_NAX_DIAG_CHECK_ALL` (every call compared
 with the stock graph) or `-DQWEN4_NAX_DIAG_SELFTEST` (the device self-test on the first MoE prefill call).
 
