@@ -42,7 +42,8 @@ final class T4MLXPrefixCacheBlockAlignmentTests: XCTestCase {
         XCTAssertEqual(Array(h3.prefix(1)), h1)
         XCTAssertEqual(
             h1[0],
-            hasher.blockHash(parent: nil, blockTokens: Array(turn1.prefix(blockSize)), blockIndex: 0))
+            hasher.blockHash(
+                parent: nil, blockTokens: Array(turn1.prefix(blockSize)), blockIndex: 0))
         XCTAssertEqual(
             h2[1],
             hasher.blockHash(
@@ -144,14 +145,16 @@ final class T4MLXPrefixCacheBlockAlignmentTests: XCTestCase {
         // A caller describing a different windowed layout never receives the
         // stored snapshot initialized into a windowed slot.
         if let callerWindowed = cache.lookup(
-            tokens: tokens, layerKinds: [t4mlxWindowedLayer(4), t4mlxFullLayer(), t4mlxSharedLayer(source: 0)])
+            tokens: tokens,
+            layerKinds: [t4mlxWindowedLayer(4), t4mlxFullLayer(), t4mlxSharedLayer(source: 0)])
         {
             XCTAssertNil(callerWindowed.prefix[0])
             cache.endAdoption(tokens: tokens, matched: callerWindowed.matched)
         }
 
         // Same token prefix under other scopes never resolves.
-        XCTAssertNotNil(cache.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantA")?.matched)
+        XCTAssertNotNil(
+            cache.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantA")?.matched)
         cache.endAdoption(tokens: tokens, matched: 3 * blockSize, cacheSalt: "tenantA")
         XCTAssertNil(cache.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantB"))
         XCTAssertNil(cache.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: ""))
@@ -165,8 +168,9 @@ final class T4MLXPrefixCacheBlockAlignmentTests: XCTestCase {
         XCTAssertNil(isolated.lookup(tokens: tokens, layerKinds: mixedKinds))
         XCTAssertNil(isolated.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantA"))
         XCTAssertNil(isolated.lookup(tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantC"))
-        guard let tenantB = isolated.lookup(
-            tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantB")
+        guard
+            let tenantB = isolated.lookup(
+                tokens: tokens, layerKinds: mixedKinds, cacheSalt: "tenantB")
         else {
             return XCTFail("donor scope must resolve")
         }
@@ -186,7 +190,11 @@ final class T4MLXPrefixCacheBlockAlignmentTests: XCTestCase {
         cache.donate(
             tokens: short, state: [T4MLXPositionKV(tokens: short), nil, nil],
             layerKinds: [t4mlxFullLayer(), t4mlxWindowedLayer(4), t4mlxSharedLayer(source: 0)])
-        XCTAssertEqual(cache.lookup(tokens: short, layerKinds: [t4mlxFullLayer(), t4mlxWindowedLayer(4), t4mlxSharedLayer(source: 0)])?.matched, blockSize)
+        XCTAssertEqual(
+            cache.lookup(
+                tokens: short,
+                layerKinds: [t4mlxFullLayer(), t4mlxWindowedLayer(4), t4mlxSharedLayer(source: 0)])?
+                .matched, blockSize)
     }
 
     func testPreSnapshotDonationUsesWholeBlocksAndSlicesTokenParity() {

@@ -30,11 +30,13 @@ final class T4MLXPrefixCacheGatedFeatureTests: XCTestCase {
         let chainedA = hasher.mediaChainHashes(tokens: tokens, mediaKey: mediaA)
         let chainedB = hasher.mediaChainHashes(tokens: tokens, mediaKey: mediaB)
         XCTAssertEqual(chainedA.count, 3)
-        XCTAssertEqual(Array(chainedA.prefix(1)), Array(plain.prefix(1)),
+        XCTAssertEqual(
+            Array(chainedA.prefix(1)), Array(plain.prefix(1)),
             "block 0 ends before the media token and must hash as v1 byte for byte")
         XCTAssertNotEqual(chainedA[1], plain[1])
         XCTAssertNotEqual(chainedA[1], chainedB[1])
-        XCTAssertNotEqual(chainedA[2], chainedB[2],
+        XCTAssertNotEqual(
+            chainedA[2], chainedB[2],
             "parent chaining binds every later block to the media identity")
 
         // Exact v2 byte layout for the first media-overlapping block.
@@ -74,12 +76,15 @@ final class T4MLXPrefixCacheGatedFeatureTests: XCTestCase {
 
     func testMediaBlockKeysFlagParsesConservatively() {
         XCTAssertFalse(CBv2BlockHasher.mediaBlockKeysEnabled(environment: [:]))
-        XCTAssertFalse(CBv2BlockHasher.mediaBlockKeysEnabled(
-            environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: "0"]))
-        XCTAssertTrue(CBv2BlockHasher.mediaBlockKeysEnabled(
-            environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: "1"]))
-        XCTAssertTrue(CBv2BlockHasher.mediaBlockKeysEnabled(
-            environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: " true "]))
+        XCTAssertFalse(
+            CBv2BlockHasher.mediaBlockKeysEnabled(
+                environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: "0"]))
+        XCTAssertTrue(
+            CBv2BlockHasher.mediaBlockKeysEnabled(
+                environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: "1"]))
+        XCTAssertTrue(
+            CBv2BlockHasher.mediaBlockKeysEnabled(
+                environment: [CBv2BlockHasher.mediaBlockKeysEnvironmentKey: " true "]))
     }
 
     // MARK: Paged resident media boundary
@@ -130,7 +135,8 @@ final class T4MLXPrefixCacheGatedFeatureTests: XCTestCase {
             backend.preparePrefixProbe(tokens: tokens, cacheSalt: "tenant", mediaKey: mediaA))
         let probeB = try XCTUnwrap(
             backend.preparePrefixProbe(tokens: tokens, cacheSalt: "tenant", mediaKey: mediaB))
-        XCTAssertEqual(Array(probeA.chainHashes.prefix(2)), Array(textProbe.chainHashes.prefix(2)),
+        XCTAssertEqual(
+            Array(probeA.chainHashes.prefix(2)), Array(textProbe.chainHashes.prefix(2)),
             "blocks ending at or before token 40 keep v1 hashes")
         XCTAssertNotEqual(probeA.chainHashes[2], textProbe.chainHashes[2])
         XCTAssertNotEqual(probeA.chainHashes[2], probeB.chainHashes[2])
@@ -138,10 +144,12 @@ final class T4MLXPrefixCacheGatedFeatureTests: XCTestCase {
         XCTAssertEqual(
             backend.publishResidentPrefixBlocks(
                 state: state, chainHashes: probeA.chainHashes, blockIndices: 0 ..< 4), 4)
-        XCTAssertEqual(backend.longestResidentPrefix(for: textProbe)?.matchedTokens, 32,
+        XCTAssertEqual(
+            backend.longestResidentPrefix(for: textProbe)?.matchedTokens, 32,
             "a text request sees only blocks strictly before the media span")
         XCTAssertEqual(backend.longestResidentPrefix(for: probeA)?.matchedTokens, 64)
-        XCTAssertEqual(backend.longestResidentPrefix(for: probeB)?.matchedTokens, 32,
+        XCTAssertEqual(
+            backend.longestResidentPrefix(for: probeB)?.matchedTokens, 32,
             "another image sees only the pre-media blocks, never media-bearing blocks")
     }
 
@@ -259,20 +267,24 @@ final class T4MLXPrefixCacheGatedFeatureTests: XCTestCase {
         XCTAssertFalse(memoryOnly.allowsSharedPrefixCache)
         XCTAssertFalse(
             memoryOnly.permitsHybridCheckpoint(
-                layerKinds: [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)],
+                layerKinds: [
+                    CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)
+                ],
                 causalMedia: true))
         let ordinary = CBv2Request(
             id: .init(2), promptTokens: [1, 2], maxTokens: 1, cacheSalt: "tenant")
         XCTAssertTrue(ordinary.allowsSharedPrefixCache)
         XCTAssertFalse(CBv2Request.requireTenantSaltEnabled(environment: [:]))
-        XCTAssertTrue(CBv2Request.requireTenantSaltEnabled(
-            environment: [CBv2Request.requireTenantSaltEnvironmentKey: "1"]))
+        XCTAssertTrue(
+            CBv2Request.requireTenantSaltEnabled(
+                environment: [CBv2Request.requireTenantSaltEnvironmentKey: "1"]))
     }
 
     func testSubBlockPromptEndCaptureIsGatedAndReusable() async throws {
         XCTAssertFalse(CBv2HybridPrefixCache.promptEndSubBlockEnabled(environment: [:]))
-        XCTAssertTrue(CBv2HybridPrefixCache.promptEndSubBlockEnabled(
-            environment: [CBv2HybridPrefixCache.promptEndSubBlockEnvironmentKey: "1"]))
+        XCTAssertTrue(
+            CBv2HybridPrefixCache.promptEndSubBlockEnabled(
+                environment: [CBv2HybridPrefixCache.promptEndSubBlockEnvironmentKey: "1"]))
         let bank = makeBank()
         let layers: [Int: CBv2RecurrentLayerState] = [
             0: .init(conv: MLXArray.zeros([1, 2, 2]), ssm: MLXArray.zeros([1, 1, 2, 2]))

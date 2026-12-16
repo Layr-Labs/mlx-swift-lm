@@ -105,6 +105,29 @@ final class T4MLXPrefixCacheZDRSnapshotTests: XCTestCase {
         XCTAssertEqual(secondCached.tokens, memoryOnlyDonor.tokens)
         await engine.shutdown()
     }
+
+    func testRequireTenantSaltOverrideDisablesNilSaltRequestInEngine() async throws {
+        CBv2PrefixFeatureFlags.resetTestingOverrides()
+        defer { CBv2PrefixFeatureFlags.resetTestingOverrides() }
+        let (engine, cache, _) = makeStack()
+        let prompt = makePromptTokens(length: 24, seed: 6464)
+        let warm = await cbv2SchedCollect(
+            try engine.submit(request(1, prompt: prompt, salt: nil)))
+        XCTAssertEqual(warm.finishReason, .length)
+        let donated = await cbv2SchedWait { cache.stats().entryCount >= 1 }
+        XCTAssertTrue(donated)
+        let before = cache.stats()
+
+        CBv2PrefixFeatureFlags.setTestingOverride(.requireTenantSalt, true)
+        let skipped = await cbv2SchedCollect(
+            try engine.submit(request(2, prompt: prompt, salt: nil)))
+        XCTAssertEqual(skipped.usage?.prefixCacheOutcome, .skippedPolicy)
+        XCTAssertEqual(skipped.usage?.prefixCacheHitTokens, 0)
+        XCTAssertEqual(skipped.tokens, warm.tokens)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(cache.stats(), before, "nil-salt request must not read or extend entries")
+        await engine.shutdown()
+    }
 }
 
 /// Recurrent L1 RAM bank, durable L2 complete-checkpoint store, and staged L2
@@ -185,7 +208,8 @@ final class T4MLXPrefixCacheZDRHybridCompleteTests: XCTestCase {
         XCTAssertEqual(cold.tokens, donor.tokens, "cache-off must not change greedy tokens")
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(store.saved.count, savedBefore, "memory_only must not publish durable")
-        XCTAssertEqual(engine.hybridPrefixCache?.stats, hybridBefore, "must not read/publish hybrid")
+        XCTAssertEqual(
+            engine.hybridPrefixCache?.stats, hybridBefore, "must not read/publish hybrid")
         let normalCandidate = engine.residentPrefixCandidate(
             for: CBv2Request(
                 id: .init(503), promptTokens: prompt, maxTokens: 2, cacheSalt: "tenant",
