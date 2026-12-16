@@ -494,8 +494,13 @@ struct CBv2PagedPrefixBlockCacheTests {
         #expect(backend.residentPrefixCacheStats?.blockCount == 2)
 
         // Process-wide release request retires idle cached segments cleanly.
+        weak var backing = backend.pool.group(backend.pool.groupKey(forLayer: 0))
+            .segments.values.first?.backing
+        #expect(backing != nil)
         CBv2RetainedKVSegments.requestRelease()
         backend.pool.releaseRetainedSegmentsIfRequested()
+        #expect(backing == nil)
+        #expect(backend.pool.retainedSegmentBytes == 0)
         #expect(backend.bytesWired == 0)
         #expect(backend.pool.retainedCachedPrefixSegmentBytes == 0)
         #expect(backend.residentPrefixCacheStats?.blockCount == 0)
@@ -518,6 +523,7 @@ struct CBv2PagedPrefixBlockCacheTests {
         shrinkable.updateBytesCapacity(0)
         shrinkable.pool.releaseRetainedSegmentsIfRequested()
         #expect(shrinkable.bytesWired == 0)
+        #expect(shrinkable.pool.retainedSegmentBytes == 0)
         #expect(shrinkable.pool.retainedCachedPrefixSegmentBytes == 0)
         #expect(shrinkable.residentPrefixCacheStats?.blockCount == 0)
 

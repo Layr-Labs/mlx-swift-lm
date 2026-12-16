@@ -884,7 +884,9 @@ public final class PagedKVPool {
                 max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes),
                 grantHeadroom)
         }
-        var retainable = max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes)
+        // Forced retirement must not turn cached backing into parked backing.
+        var retainable = allowCachedPrefixRetention
+            ? max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes) : 0
         var totalKeptCachedBytes = 0
         var dropped = false
         let isCached: ((PagedKVPageHandle) -> Bool)? =
@@ -957,10 +959,11 @@ public final class PagedKVPool {
             releaseRetainedSegments()
             return
         }
-        if retainedCachedPrefixSegmentBytes > 0, let grant = segmentGrant,
-            bytesMaterialized > grant.snapshot().bytes
+        if retainedCachedPrefixSegmentBytes > 0 || retainedSegmentBytes > 0,
+            let grant = segmentGrant,
+            bytesMaterialized > grant.snapshot().bytes - retainedSegmentBytes
         {
-            trimFreeSegments()
+            releaseRetainedSegments()
         }
     }
 
