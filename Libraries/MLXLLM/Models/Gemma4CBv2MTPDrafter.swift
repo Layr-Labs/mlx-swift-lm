@@ -54,22 +54,28 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
     private let rowWidthOverride: Bool?
+    private let columnsAsRowsOverride: Bool?
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
     public init(drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget) throws {
-        try self.init(drafter: drafter, target: target, commitsAcceptedPrefixPerRow: nil)
+        try self.init(
+            drafter: drafter, target: target, commitsAcceptedPrefixPerRow: nil,
+            batchesVerifyColumnsAsDecodeRows: nil)
     }
 
-    /// Tests inject the row-width choice instead of a process-wide override.
+    /// Tests inject the row-width and column-batching choices instead of a
+    /// process-wide override.
     init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
-        commitsAcceptedPrefixPerRow: Bool?
+        commitsAcceptedPrefixPerRow: Bool?,
+        batchesVerifyColumnsAsDecodeRows: Bool? = nil
     ) throws {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
         self.rowWidthOverride = commitsAcceptedPrefixPerRow
+        self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
     }
 
     // MARK: - CBv2MTPDrafter
@@ -90,6 +96,13 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     /// row's own accepted prefix instead of the common minimum width.
     public var commitsAcceptedPrefixPerRow: Bool {
         rowWidthOverride ?? Gemma4MTPRowWidths.enabled
+    }
+
+    /// `DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS`: the target's paged layers
+    /// attend a rectangular verify window's columns as independent decode rows
+    /// of one segmented dispatch instead of one dispatch per column.
+    public var batchesVerifyColumnsAsDecodeRows: Bool {
+        columnsAsRowsOverride ?? Gemma4MTPColumnsAsRows.enabled
     }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
@@ -132,7 +145,17 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
     ) -> (tokens: MLXArray, hidden: MLXArray) {
         let (logits, newHidden) = draftLogits(tokens: tokens, hidden: hidden, prepared: prepared)
-        return (logits.argMax(axis: -1).asType(.int32), newHidden)
+        return (Self.greedyNext(logits), newHidden)
+    }
+
+    /// `DARKBLOOM_GEMMA4_PARALLEL_ARGMAX`: take the draft chain's greedy
+    /// argmax through `CBv2ParallelArgMax.pick` (MLX's comparator, many
+    /// threadgroups per row) when enabled; the same tokens, or MLX's argMax.
+    static func greedyNext(_ logits: MLXArray) -> MLXArray {
+        if Gemma4ParallelArgMax.enabled, let picked = CBv2ParallelArgMax.pick(logits) {
+            return picked.tokens
+        }
+        return logits.argMax(axis: -1).asType(.int32)
     }
 
     /// Sampled rows propose the selection's keyed race over the draft logits;
@@ -142,7 +165,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         selection: CBv2MTPBlockProposalSelection
     ) -> (tokens: MLXArray, hidden: MLXArray) {
         let (logits, newHidden) = draftLogits(tokens: tokens, hidden: hidden, prepared: prepared)
-        let next = selection.propose(logits, step: step) ?? logits.argMax(axis: -1)
+        let next = selection.propose(logits, step: step) ?? Self.greedyNext(logits)
         return (next.asType(.int32), newHidden)
     }
 

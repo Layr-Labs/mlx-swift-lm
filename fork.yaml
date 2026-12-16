@@ -656,6 +656,7 @@ def:
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
             - "changelog.d/gemma4-cbv2-decode-scaling.md"
+            - "changelog.d/gemma4-cb-tuning.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
             - "Tests/MLXLMTests/Integration/Gemma/**"
             - "docs/benchmarks/gemma4-lossless-dispatch-2026-10-25/README.md"
