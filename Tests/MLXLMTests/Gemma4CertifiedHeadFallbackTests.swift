@@ -144,7 +144,8 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             let cache = model.newCache(parameters: nil)
             return Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
                 eval(model(prompt, cache: cache))
-                let request = offering
+                let request =
+                    offering
                     ? CBv2CertifiedTokenRequest(
                         vocabularySize: 64, greedy: [true], temperature: nil, noise: nil)
                     : nil
@@ -219,8 +220,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertEqual(forced.logits.shape, [1, 1, 512])
         expectSameBits(reference.logits, forced.logits)
         XCTAssertFalse(forced.request.isFulfilled)
-        XCTAssertEqual(forced.model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            forced.model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
         XCTAssertEqual(forced.model.certifiedHead.buildCount, 0)
         XCTAssertFalse(forced.model.certifiedHead.isBuilt)
     }
@@ -287,7 +290,8 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
                 model.cbv2SupportsCertifiedTokens
             })
 
-        func offered(_ request: CBv2CertifiedTokenRequest) -> (MLXArray, CBv2CertifiedTokenRequest) {
+        func offered(_ request: CBv2CertifiedTokenRequest) -> (MLXArray, CBv2CertifiedTokenRequest)
+        {
             let out = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
                 CBv2CertifiedTokenRequest.$current.withValue(request) {
                     model.applyLMHead(hidden)
@@ -304,8 +308,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         let (out1, request1) = offered(wrongVocabulary)
         XCTAssertFalse(request1.isFulfilled)
         expectSameBits(out1, full)
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
 
         // Wrong row count.
         model.certifiedTokenStats.reset()
@@ -314,8 +320,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         let (out2, request2) = offered(wrongRows)
         XCTAssertFalse(request2.isFulfilled)
         expectSameBits(out2, full)
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
 
         // A 2D prefill-crop hidden is never certified.
         model.certifiedTokenStats.reset()
@@ -335,8 +343,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         eval(flatOut)
         XCTAssertFalse(flatRequest.isFulfilled)
         expectSameBits(flatOut, flatFull)
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
         XCTAssertEqual(model.certifiedHead.buildCount, 0)
     }
 
@@ -396,8 +406,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertEqual(pickedTokens.asArray(Int32.self), referenceTokens)
         XCTAssertEqual(pickedFlags.asArray(Int32.self), referenceFlags)
         XCTAssertEqual(try XCTUnwrap(request.candidateCounts).shape, [2])
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 1, fallbacks: 0))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 1, fallbacks: 0))
     }
 
     /// The v1 head certifies one greedy row only: temperature-only races and
@@ -440,8 +452,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         eval(raceOut)
         XCTAssertFalse(raceRequest.isFulfilled)
         expectSameBits(raceOut, full(hidden1))
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
 
         // Two greedy rows.
         let base = MLXRandom.normal([2, 256], key: MLXRandom.key(1003)).asType(.bfloat16)
@@ -459,8 +473,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertFalse(batchRequest.isFulfilled)
         XCTAssertEqual(batchOut.shape, [2, 1, 512])
         expectSameBits(batchOut, full(hidden2))
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
 
         // A 2D prefill crop is never certified.
         model.certifiedTokenStats.reset()
@@ -476,8 +492,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertFalse(flatRequest.isFulfilled)
         XCTAssertEqual(flatOut.shape, [1, 512])
         expectSameBits(flatOut, full(flat))
-        XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-            offers: 1, certified: 0, fallbacks: 1))
+        XCTAssertEqual(
+            model.certifiedTokenStats.snapshot,
+            .init(
+                offers: 1, certified: 0, fallbacks: 1))
     }
 
     /// NaN and huge hidden rows are uncertified by the head's bounds; the
@@ -524,8 +542,10 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             XCTAssertFalse(request.isFulfilled, name)
             XCTAssertEqual(out.shape, [1, 1, 512], name)
             expectSameBits(out, full)
-            XCTAssertEqual(model.certifiedTokenStats.snapshot, .init(
-                offers: 1, certified: 0, fallbacks: 1), name)
+            XCTAssertEqual(
+                model.certifiedTokenStats.snapshot,
+                .init(
+                    offers: 1, certified: 0, fallbacks: 1), name)
         }
     }
 }

@@ -14,6 +14,11 @@
   or unsupported geometry declines the offer and runs the full projection.
   Temperature-only, mixed and multi-row (rows > 1) offers are declined in v1
   and keep the full projection, so all token streams equal the parent.
+- Prefill-phase steps are guarded at the offer source (decode phase only): a
+  one-token prompt or one-token final prompt chunk is decode-shaped but still
+  computes prompt tokens, so it never receives an offer (`EngineLoopV2`,
+  `CBv2CertifiedTokens`, `DefaultSamplerV2`, plus the model's
+  `request.decodePhase` check).
 - `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1` enables it; **unset or `0` (default)
   runs the parent path unchanged** with no head built, no proxy allocated and
   no kernel compiled. `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1` is the
@@ -40,3 +45,6 @@
   projection; 2/3 sampled hidden rows certified. M5 Ultra measurement through
   `benchmarks/gemma4-certified-lm-head.sh` is required before enabling; the
   switch stays off by default.
+- Provider LaunchAgent forwarding for `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` and
+  `DARKBLOOM_CERTIFIED_TOKENS` is owned by T3-CB-dinf (IMP-529) on the
+  d-inference side; `_FORCE_FALLBACK` is test-only and must not be forwarded.

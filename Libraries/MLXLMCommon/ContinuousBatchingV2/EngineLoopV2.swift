@@ -4613,8 +4613,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             deferredFills.run()
         }
         let historyRows = mtpOrdinaryHistoryRows(ids)
+        // Chained decode is a pure-decode plan fed by the previous step's sampled tokens.
         let certified = certifiedTokenRequest(
-            ids: ids, pendingSampledTokens: lazyTokens,
+            ids: ids, pendingSampledTokens: lazyTokens, allDecodePhase: true,
             otherLogitReaders: mtpHistoryNeedsFullLogits(historyRows))
         let (last, cacheInnerState, recurrent, hidden) = try CBv2CertifiedTokenRequest.$current
             .withValue(certified) {
@@ -4857,8 +4858,14 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
             let historyRows = mtpOrdinaryHistoryRows(decodeIDs)
             let frontierCapture = prefillFrontierCapture()
+            // One-token prompts and one-token final prompt chunks are
+            // decode-shaped but still prefill phase: never offer certification
+            // unless every row of the step feeds a generated (decode) token.
+            let allDecodePhase = decodeRows.allSatisfy {
+                $0.start >= $0.rec.request.promptTokens.count
+            }
             let certified = certifiedTokenRequest(
-                ids: decodeIDs, pendingSampledTokens: nil,
+                ids: decodeIDs, pendingSampledTokens: nil, allDecodePhase: allDecodePhase,
                 otherLogitReaders: mtpHistoryNeedsFullLogits(historyRows)
                     || (frontierCapture != nil
                         && decodeRows.contains { $0.start < $0.rec.request.promptTokens.count })
