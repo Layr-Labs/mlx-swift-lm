@@ -19,6 +19,26 @@ extension PagedKVBackend {
         }
     }
 
+    /// Default-off opt-in for one padded-quantum tail segment (`1` only).
+    public static let segmentTailEnvironmentKey = "DARKBLOOM_QWEN4_PAGED_SEGMENT_TAIL"
+
+    /// Exact gate for `.boundedQuantum`: qualified long-context A3B on M5 with
+    /// the 512 MiB segment target and the operator switch exactly `1`.
+    /// Everything else keeps the parent power-of-two layout byte for byte; a
+    /// `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64` rollback also restores it.
+    static func segmentTailPolicy(
+        modelType: String?, maxLength: Int, grant: Int, segmentSizeBytes: Int,
+        gpu: @autoclosure () -> String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> PagedKVSegmentTailPolicy {
+        guard let modelType, maxLength >= 32_768, grant >= 512 << 20,
+            segmentSizeBytes == 512 << 20,
+            Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu()),
+            environment[segmentTailEnvironmentKey] == "1"
+        else { return .powerOfTwo }
+        return .boundedQuantum
+    }
+
     /// The serving pool, built one way for every owner (the provider's engine
     /// and the cluster's stage hosts). The caller has already admitted this
     /// grant: the pool starts empty and follows it, with no second
@@ -38,7 +58,14 @@ extension PagedKVBackend {
         residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
         modelType: String? = nil
     ) throws -> PagedKVBackend {
-        try PagedKVBackend(
+        let effectiveModelType = quantization == nil ? modelType : nil
+        let target = segmentTarget(
+            modelType: effectiveModelType, maxLength: nominalMaxSequenceLength,
+            grant: admittedGrantBytes)
+        let tailPolicy = segmentTailPolicy(
+            modelType: effectiveModelType, maxLength: nominalMaxSequenceLength,
+            grant: admittedGrantBytes, segmentSizeBytes: target)
+        return try PagedKVBackend(
             layerKinds: layerKinds,
             config: PagedKVPoolConfig(
                 capacityBytes: admittedGrantBytes,
@@ -46,12 +73,11 @@ extension PagedKVBackend {
                 maxPrefillChunk: maxPrefillChunk,
                 nominalMaxSequenceLength: nominalMaxSequenceLength,
                 maxBufferLength: maxBufferLength,
-                segmentSizeBytes: segmentTarget(
-                    modelType: quantization == nil ? modelType : nil,
-                    maxLength: nominalMaxSequenceLength, grant: admittedGrantBytes),
+                segmentSizeBytes: target,
                 layerDTypes: layerDTypes,
                 quantization: quantization,
-                nativeLayerIndices: nativeLayerIndices),
+                nativeLayerIndices: nativeLayerIndices,
+                segmentTailPolicy: tailPolicy),
             slabCommitment: .atFirstAdmission,
             residentPrefixCache: residentPrefixCache)
     }

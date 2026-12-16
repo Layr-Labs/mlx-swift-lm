@@ -2,6 +2,16 @@ import Cmlx
 import Foundation
 import MLX
 
+/// How a fresh segment demand larger than one full segment is split into a
+/// tail segment. `.powerOfTwo` is the parent greedy binary decomposition (one
+/// segment per set bit). `.boundedQuantum` pads one tail segment to a multiple
+/// of `maximumUsablePages / 64` usable pages, so segment count is the minimum
+/// `ceil(needed / maximumUsablePages)` and tail class reuse stays bounded.
+public enum PagedKVSegmentTailPolicy: String, Sendable, Equatable {
+    case powerOfTwo
+    case boundedQuantum = "bounded-quantum-v1"
+}
+
 /// Stable address ranges, independent of a pool's current byte grant. Retired
 /// ranges are reused by size class; live pages never move when the grant grows.
 struct PagedKVSegmentLayout: Sendable {
@@ -10,12 +20,16 @@ struct PagedKVSegmentLayout: Sendable {
     let pageBytes: Int
     let maximumUsablePages: Int
     let maximumAddressPages: Int
+    let segmentTailPolicy: PagedKVSegmentTailPolicy
+    /// 0 for `.powerOfTwo`; otherwise the padded tail granularity in usable pages.
+    let tailQuantumPages: Int
     private(set) var ranges: [Range<Int>] = []
     private var segmentForPage: [Int32] = []
 
     init(
         pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int,
-        maximumAddressPages: Int = Int(Int32.max)
+        maximumAddressPages: Int = Int(Int32.max),
+        tailPolicy: PagedKVSegmentTailPolicy = .powerOfTwo
     ) throws {
         guard pageBytes > 0, targetBytes > 0, maximumBufferBytes > 0,
             maximumAddressPages >= 2, maximumAddressPages <= Int(Int32.max)
@@ -29,18 +43,37 @@ struct PagedKVSegmentLayout: Sendable {
         }
         self.pageBytes = pageBytes
         self.maximumAddressPages = maximumAddressPages
-        self.maximumUsablePages = Self.sizeClass(atMost: physical - 1)
+        self.segmentTailPolicy = tailPolicy
+        let usable = Self.sizeClass(atMost: physical - 1)
+        self.maximumUsablePages = usable
+        self.tailQuantumPages =
+            tailPolicy == .boundedQuantum ? max(1, usable / 64) : 0
     }
 
     /// Eager geometry used by diagnostics. Runtime pools start empty instead.
-    init(pageCount: Int, pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int) throws {
+    init(
+        pageCount: Int, pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int,
+        tailPolicy: PagedKVSegmentTailPolicy = .powerOfTwo
+    ) throws {
         try self.init(
             pageBytes: pageBytes, targetBytes: targetBytes,
-            maximumBufferBytes: maximumBufferBytes)
+            maximumBufferBytes: maximumBufferBytes, tailPolicy: tailPolicy)
         guard pageCount >= 2 else {
             throw CBv2KVError.backendIneligible(reason: "invalid paged segment page count")
         }
         var remaining = pageCount
+        if tailQuantumPages > 0, remaining >= maximumUsablePages + 1 {
+            while remaining >= maximumUsablePages + 1 {
+                try appendRange(usablePages: maximumUsablePages)
+                remaining -= maximumUsablePages + 1
+            }
+            if remaining >= tailQuantumPages + 1 {
+                let padded =
+                    min(maximumUsablePages, ((remaining - 1) / tailQuantumPages) * tailQuantumPages)
+                if padded > 0 { try appendRange(usablePages: padded) }
+            }
+            return
+        }
         while remaining >= 2 {
             let usable = Self.sizeClass(atMost: min(maximumUsablePages, remaining - 1))
             try appendRange(usablePages: usable)
@@ -53,31 +86,68 @@ struct PagedKVSegmentLayout: Sendable {
     var usablePageCount: Int { pageCount - segmentCount }
     var physicalBytes: Int { pageCount * pageBytes }
 
+    /// Padded usable pages of one bounded-quantum tail segment, or nil on
+    /// arithmetic overflow. Caller guarantees `remainder > 0`.
+    private func paddedTailPages(forRemainder remainder: Int) -> Int? {
+        let (rounded, addOverflow) = remainder.addingReportingOverflow(tailQuantumPages - 1)
+        guard !addOverflow else { return nil }
+        let multiples = rounded / tailQuantumPages
+        let (padded, multiplyOverflow) = multiples.multipliedReportingOverflow(
+            by: tailQuantumPages)
+        guard !multiplyOverflow else { return nil }
+        return min(maximumUsablePages, padded)
+    }
+
     /// Exact eager capacity arithmetic without building a grant-sized map.
     func usablePages(fittingPhysicalPages pages: Int) -> Int {
         guard pages >= 2 else { return 0 }
         let whole = pages / (maximumUsablePages + 1)
         var usable = whole * maximumUsablePages
-        var remainder = pages % (maximumUsablePages + 1)
-        while remainder >= 2 {
-            let count = Self.sizeClass(atMost: remainder - 1)
+        let remainder = pages % (maximumUsablePages + 1)
+        if tailQuantumPages > 0, pages >= maximumUsablePages + 1 {
+            if remainder >= tailQuantumPages + 1 {
+                let padded = ((remainder - 1) / tailQuantumPages) * tailQuantumPages
+                usable += min(maximumUsablePages, padded)
+            }
+            return usable
+        }
+        var remaining = remainder
+        while remaining >= 2 {
+            let count = Self.sizeClass(atMost: remaining - 1)
             usable += count
-            remainder -= count + 1
+            remaining -= count + 1
         }
         return usable
     }
 
     /// Exact bytes for a new batch of size-class segments, without building a
     /// page-address map. Each full class and each binary remainder class owns
-    /// one poison page. Used by submit/deadline probes before any allocation.
+    /// one poison page. Under `.boundedQuantum`, a demand beyond one full
+    /// segment owns one padded-quantum tail (charged at its padded range).
     func physicalBytes(addingUsablePages usable: Int) -> Int? {
         guard usable >= 0 else { return nil }
-        let segments =
-            usable / maximumUsablePages
-            + (usable % maximumUsablePages).nonzeroBitCount
-        let (pages, pageOverflow) = usable.addingReportingOverflow(segments)
+        if tailQuantumPages == 0 || usable <= maximumUsablePages {
+            let segments =
+                usable / maximumUsablePages
+                + (usable % maximumUsablePages).nonzeroBitCount
+            let (pages, pageOverflow) = usable.addingReportingOverflow(segments)
+            let (bytes, byteOverflow) = pages.multipliedReportingOverflow(by: pageBytes)
+            guard !pageOverflow, !byteOverflow, pages <= maximumAddressPages else { return nil }
+            return bytes
+        }
+        let whole = usable / maximumUsablePages
+        let remainder = usable % maximumUsablePages
+        var tailPages = 0
+        if remainder > 0 {
+            guard let padded = paddedTailPages(forRemainder: remainder) else { return nil }
+            tailPages = padded + 1
+        }
+        let (fullPages, fullOverflow) = whole.multipliedReportingOverflow(
+            by: maximumUsablePages + 1)
+        let (pages, pageOverflow) = fullPages.addingReportingOverflow(tailPages)
         let (bytes, byteOverflow) = pages.multipliedReportingOverflow(by: pageBytes)
-        guard !pageOverflow, !byteOverflow, pages <= maximumAddressPages else { return nil }
+        guard !fullOverflow, !pageOverflow, !byteOverflow, pages <= maximumAddressPages
+        else { return nil }
         return bytes
     }
 
@@ -94,7 +164,19 @@ struct PagedKVSegmentLayout: Sendable {
                 guard !overflow else { return nil }
                 total = product
             }
-            var remaining = usable % maximumUsablePages
+            let remainder = usable % maximumUsablePages
+            if tailQuantumPages > 0, usable > maximumUsablePages {
+                if remainder > 0 {
+                    guard let padded = paddedTailPages(forRemainder: remainder),
+                        let tail = try? allocationBytes(usablePages: padded)
+                    else { return nil }
+                    let (next, overflow) = total.addingReportingOverflow(tail)
+                    guard !overflow else { return nil }
+                    total = next
+                }
+                return total
+            }
+            var remaining = remainder
             while remaining > 0 {
                 let count = Self.sizeClass(atMost: remaining)
                 let (next, overflow) = total.addingReportingOverflow(
@@ -141,10 +223,8 @@ struct PagedKVSegmentLayout: Sendable {
         for index in ranges.indices.reversed() where !committed.contains(index) {
             reusable[ranges[index].count - 1, default: []].append(index)
         }
-        var needed = usablePages
         var selected: [Int] = []
-        while needed > 0 {
-            let usable = Self.sizeClass(atMost: min(maximumUsablePages, needed))
+        func select(_ usable: Int) throws {
             let index: Int
             if let available = reusable[usable]?.popLast() {
                 index = available
@@ -153,7 +233,24 @@ struct PagedKVSegmentLayout: Sendable {
                 try result.appendRange(usablePages: usable)
             }
             selected.append(index)
-            needed -= usable
+        }
+        if tailQuantumPages == 0 || usablePages <= maximumUsablePages {
+            var needed = usablePages
+            while needed > 0 {
+                let usable = Self.sizeClass(atMost: min(maximumUsablePages, needed))
+                try select(usable)
+                needed -= usable
+            }
+        } else {
+            let whole = usablePages / maximumUsablePages
+            let remainder = usablePages % maximumUsablePages
+            for _ in 0 ..< whole { try select(maximumUsablePages) }
+            if remainder > 0 {
+                guard let padded = paddedTailPages(forRemainder: remainder), padded > 0 else {
+                    throw CBv2KVError.backendIneligible(reason: "paged tail padding overflow")
+                }
+                try select(padded)
+            }
         }
         return (result, selected)
     }

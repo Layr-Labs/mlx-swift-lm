@@ -69,6 +69,10 @@ public struct PagedKVPoolConfig: Sendable {
     /// Explicit foundation opt-in. nil retains the fixed-slab reference.
     /// Segments grow under the same byte grant; this is not a total-pool cap.
     public var segmentSizeBytes: Int?
+    /// Fresh segment tail decomposition. `.powerOfTwo` keeps the parent
+    /// size-class layout byte for byte; `.boundedQuantum` opts into one tail
+    /// segment padded to a bounded quantum for demands beyond one full segment.
+    public var segmentTailPolicy: PagedKVSegmentTailPolicy
     /// Free segment backing kept evaluated across row release, in bytes. A
     /// retained buffer leaves the committed set exactly as a trim does (grant,
     /// floor and ledger coverage are released), so admission and headroom see
@@ -128,11 +132,13 @@ public struct PagedKVPoolConfig: Sendable {
         nativeLayerIndices: Set<Int> = [],
         retainedFreeSegmentBytes: Int = 0,
         retainedFreeSegmentIdleSeconds: Double = 30,
-        hostZeroedSegments: Bool = false
+        hostZeroedSegments: Bool = false,
+        segmentTailPolicy: PagedKVSegmentTailPolicy = .powerOfTwo
     ) {
         self.retainedFreeSegmentBytes = retainedFreeSegmentBytes
         self.retainedFreeSegmentIdleSeconds = retainedFreeSegmentIdleSeconds
         self.hostZeroedSegments = hostZeroedSegments
+        self.segmentTailPolicy = segmentTailPolicy
         self.pageSize = pageSize
         self.capacityBytes = capacityBytes
         self.dtype = dtype
@@ -475,7 +481,8 @@ public final class PagedKVPool {
                 let layout = try PagedKVSegmentLayout(
                     pageBytes: pageBytes, targetBytes: target,
                     maximumBufferBytes: config.maxBufferLength,
-                    maximumAddressPages: Int(Int32.max) / config.pageSize)
+                    maximumAddressPages: Int(Int32.max) / config.pageSize,
+                    tailPolicy: config.segmentTailPolicy)
                 groups[key] = PagedKVGroup(
                     key: key, pageCount: 0, pageSize: config.pageSize,
                     dtype: key.dtype, segmentLayout: layout, writeValidation: writeValidation)

@@ -99,6 +99,164 @@ extension UnitTests {
                 #expect(sizes.allSatisfy { $0 > 0 && ($0 & ($0 - 1)) == 0 && $0 <= needed })
             }
         }
+
+        @Test func segmentTailPolicyIsExactDefaultOffOptIn() {
+            let key = PagedKVBackend.segmentTailEnvironmentKey
+            func policy(
+                _ model: String? = "qwen4_moe_text", length: Int = 131_072,
+                gpu: String = "Apple M5 Ultra", grant: Int = 1 << 30,
+                segment: Int = 512 << 20, environment: [String: String]
+            ) -> PagedKVSegmentTailPolicy {
+                PagedKVBackend.segmentTailPolicy(
+                    modelType: model, maxLength: length, grant: grant,
+                    segmentSizeBytes: segment, gpu: gpu, environment: environment)
+            }
+            #expect(policy(environment: [:]) == .powerOfTwo)
+            #expect(policy(environment: [key: "1"]) == .boundedQuantum)
+            for value in ["0", "true", "yes", "512", " 1", "1 ", ""] {
+                #expect(policy(environment: [key: value]) == .powerOfTwo, "value \(value)")
+            }
+            #expect(policy("qwen4_moe", environment: [key: "1"]) == .boundedQuantum)
+            for model in [nil, "gemma4", "qwen3_5", "qwen4_exp", "qwen4_exp_text", "glm5"] {
+                #expect(policy(model, environment: [key: "1"]) == .powerOfTwo, "\(model ?? "nil")")
+            }
+            for gpu in ["Apple M4", "Apple M3 Ultra", "Apple M5 Pro", "Apple M5 Max"] {
+                let expected: PagedKVSegmentTailPolicy =
+                    ["Apple M5 Pro", "Apple M5 Max"].contains(gpu) ? .boundedQuantum : .powerOfTwo
+                #expect(policy(gpu: gpu, environment: [key: "1"]) == expected, gpu)
+            }
+            #expect(policy(length: 32_767, environment: [key: "1"]) == .powerOfTwo)
+            #expect(policy(length: 32_768, environment: [key: "1"]) == .boundedQuantum)
+            #expect(policy(grant: (512 << 20) - 1, environment: [key: "1"]) == .powerOfTwo)
+            #expect(policy(grant: 512 << 20, environment: [key: "1"]) == .boundedQuantum)
+            #expect(policy(segment: 64 << 20, environment: [key: "1"]) == .powerOfTwo)
+        }
+
+        @Test func boundedQuantumTailMinimizesSegmentsAndGatherPasses() throws {
+            let pageBytes = 32 << 10
+            let legacy = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: 512 << 20, maximumBufferBytes: 1 << 40)
+            let bounded = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: 512 << 20, maximumBufferBytes: 1 << 40,
+                tailPolicy: .boundedQuantum)
+            #expect(legacy.maximumUsablePages == 8_192 && bounded.maximumUsablePages == 8_192)
+            #expect(legacy.tailQuantumPages == 0 && bounded.tailQuantumPages == 128)
+            let cases: [(tokens: Int, legacy: Int, bounded: Int)] = [
+                (65_520, 15, 5), (65_521, 5, 5), (103_201, 18, 8),
+                (131_056, 20, 10), (196_592, 25, 15), (209_712, 27, 16),
+                (222_800, 26, 17), (222_822, 19, 18),
+            ]
+            for entry in cases {
+                let pages = 10 * ((entry.tokens + 15) / 16)
+                let old = try legacy.adding(usablePages: pages, excluding: [])
+                let new = try bounded.adding(usablePages: pages, excluding: [])
+                #expect(old.segmentIDs.count == entry.legacy, "L=\(entry.tokens) legacy")
+                #expect(new.segmentIDs.count == entry.bounded, "L=\(entry.tokens) bounded")
+                #expect(entry.bounded == (pages + 8_191) / 8_192, "L=\(entry.tokens) minimal")
+                for id in new.segmentIDs {
+                    let usable = new.layout.range(id).count - 1
+                    #expect(usable > 0 && usable <= 8_192 && usable % 128 == 0)
+                }
+                let usable = new.segmentIDs.reduce(0) {
+                    $0 + new.layout.range($1).count - 1
+                }
+                #expect(usable >= pages && usable < pages + 128)
+                #expect(
+                    PagedSelectedGather.bindingBatches(segmentIDs: new.segmentIDs).count
+                        == (entry.bounded + 16) / 17)
+            }
+            let legacyPasses = try legacy.adding(usablePages: 81_910, excluding: [])
+            let boundedPasses = try bounded.adding(usablePages: 81_910, excluding: [])
+            #expect(PagedSelectedGather.bindingBatches(segmentIDs: legacyPasses.segmentIDs).count == 2)
+            #expect(PagedSelectedGather.bindingBatches(segmentIDs: boundedPasses.segmentIDs).count == 1)
+
+            for needed in [1, 15, 16, 17, 64, 512, 1_024, 8_192] {
+                let old = try legacy.adding(usablePages: needed, excluding: [])
+                let new = try bounded.adding(usablePages: needed, excluding: [])
+                let oldSizes = old.segmentIDs.map { old.layout.range($0).count - 1 }
+                let newSizes = new.segmentIDs.map { new.layout.range($0).count - 1 }
+                #expect(oldSizes == newSizes, "small demand \(needed)")
+            }
+        }
+
+        @Test func boundedQuantumTailArithmeticChargesPaddedTailAndBoundsPeakMemory() throws {
+            let pageBytes = 1_024
+            let target = 1_025 * 1_024
+            let legacy = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30)
+            let bounded = try PagedKVSegmentLayout(
+                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30,
+                tailPolicy: .boundedQuantum)
+            let maximum = bounded.maximumUsablePages
+            let quantum = bounded.tailQuantumPages
+            #expect(maximum == 1_024 && quantum == 16)
+
+            for physicalPages in [2, 3, 15, 16, 17, 64, 1_024, 1_025, 1_026, 1_100, 2_049, 3_000] {
+                for layout in [legacy, bounded] {
+                    let eager = try PagedKVSegmentLayout(
+                        pageCount: physicalPages, pageBytes: pageBytes, targetBytes: target,
+                        maximumBufferBytes: 1 << 30,
+                        tailPolicy: layout.segmentTailPolicy)
+                    #expect(
+                        eager.usablePageCount == layout.usablePages(fittingPhysicalPages: physicalPages),
+                        "pages \(physicalPages) \(layout.segmentTailPolicy)")
+                    #expect(eager.pageCount <= physicalPages)
+                    #expect(eager.usablePages(fittingPhysicalPages: physicalPages) <= physicalPages)
+                }
+            }
+
+            let demands = [
+                1, 7, 16, 17, 64, 512, maximum, maximum + 1, maximum + quantum,
+                maximum + quantum + 1, 2 * maximum, 2 * maximum + 1, 3 * maximum + 37,
+                4 * maximum + 1, 4 * maximum + 16, 4 * maximum + 1_014,
+            ]
+            for demand in demands {
+                let old = try legacy.adding(usablePages: demand, excluding: [])
+                let new = try bounded.adding(usablePages: demand, excluding: [])
+                #expect(new.layout.physicalBytes == new.layout.pageCount * pageBytes)
+                #expect(new.layout.physicalBytes(addingUsablePages: demand) == new.layout.physicalBytes)
+                #expect(old.layout.physicalBytes(addingUsablePages: demand) == old.layout.physicalBytes)
+                let allocated = try new.segmentIDs.reduce(0) {
+                    $0 + (try new.layout.allocationBytes(forSegment: $1))
+                }
+                #expect(new.layout.allocationBytes(addingUsablePages: demand) == allocated)
+                let usable = new.segmentIDs.reduce(0) {
+                    $0 + new.layout.range($1).count - 1
+                }
+                #expect(usable >= demand)
+                if demand <= maximum {
+                    #expect(usable == demand)
+                } else {
+                    #expect(usable < demand + quantum)
+                    let slack = quantum == 0 ? 0 : quantum - 1
+                    #expect(
+                        new.layout.physicalBytes <= old.layout.physicalBytes + slack * pageBytes,
+                        "demand \(demand) peak overhead")
+                }
+            }
+
+            var growing = bounded
+            let cycle = [maximum + 1, 2 * maximum + 17, 16, maximum + quantum, 1, 3 * maximum + 1]
+            var highWater = 0
+            for _ in 0 ..< 8 {
+                for demand in cycle {
+                    let planned = try growing.adding(usablePages: demand, excluding: [])
+                    let usable = planned.segmentIDs.reduce(0) {
+                        $0 + planned.layout.range($1).count - 1
+                    }
+                    #expect(usable >= demand && usable < demand + quantum)
+                    growing = planned.layout
+                    highWater = max(highWater, growing.pageCount)
+                    #expect(growing.pageCount == highWater)
+                }
+            }
+            var config = PagedKVPoolConfig(
+                capacityBytes: 1 << 20, maxBufferLength: 1 << 20,
+                segmentSizeBytes: 1 << 20)
+            #expect(config.segmentTailPolicy == .powerOfTwo)
+            config.segmentTailPolicy = .boundedQuantum
+            #expect(config.segmentTailPolicy == .boundedQuantum)
+        }
     }
 }
 
