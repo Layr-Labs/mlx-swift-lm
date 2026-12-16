@@ -177,9 +177,10 @@ final class CBv2DeadlineShiftTests: XCTestCase {
                             grid: grid, hold: 2, first: 1,
                             second: 8, size: size, accept: false))
                     XCTAssertEqual(rejected.live, accepted.live + 6)
-                    XCTAssertEqual(accepted.forecast, rejected.live)
+                    XCTAssertGreaterThanOrEqual(accepted.forecast, rejected.live)
                     XCTAssertEqual(rejected.forecast, accepted.forecast)
-                    XCTAssertEqual(rejected.price, rejected.service, accuracy: 1e-10)
+                    XCTAssertGreaterThanOrEqual(rejected.price + 1e-10, rejected.service)
+                    XCTAssertEqual(rejected.price, accepted.price, accuracy: 1e-10)
                 }
             }
         }
@@ -198,12 +199,137 @@ final class CBv2DeadlineShiftTests: XCTestCase {
                         XCTAssertGreaterThanOrEqual(r.price + 1e-10, r.service)
                         if layers == 0, mode == .clamp || mode == .adaptive {
                             XCTAssertTrue(r.peerReserved)
-                            XCTAssertEqual(r.forecast, 2 * grid + 4 * hold)
+                            XCTAssertEqual(r.live, 2 * grid + 4 * hold)
                         }
                         if layers == 0, mode == .noPeer { XCTAssertFalse(r.peerReserved) }
                     }
                 }
             }
         }
+    }
+
+    func testEarlierPartialCellExposesTrailingPrompts() throws {
+        for grid in [2048, 4096] {
+            for gated in [false, true] {
+                for accept in [false, true] {
+                    try checkPartialCell(grid: grid, gated: gated, accept: accept)
+                }
+            }
+        }
+    }
+
+    private func checkPartialCell(grid: Int, gated: Bool, accept: Bool) throws {
+        var config = CBv2SchedulerConfig(
+            maxConcurrentRequests: 3, maxBatchedTokensPerStep: gated ? grid : 2 * grid,
+            prefillChunkSize: grid, maxConcurrentPartialPrefills: 1,
+            mixedStepPrefillTokenCap: gated ? nil : 256, maxWaiting: 16)
+        config.decodeStepsBetweenPrefillChunks = 2
+        let s = SchedulerV2(config: config)
+        s.fixedPrefillChunkGrid = grid
+        s.disarmsSoloStripe = true
+        s.projectsCheckpointGrid = true
+        func add(_ key: Int, _ length: Int, _ output: Int, priority: Int = 1) throws
+            -> CBv2RequestID
+        {
+            let id = CBv2RequestID(UInt64(key))
+            try s.enqueue(
+                CBv2Request(
+                    id: id, promptTokens: Array(repeating: 7, count: length),
+                    maxTokens: output, priority: priority))
+            return id
+        }
+        let first = try add(1, 10, gated ? 10 : 7)
+        let second = try add(2, 10, gated ? 7 : 4)
+        for _ in 0 ..< 2 {
+            _ = s.plan()
+            s.markPendingSamples(ids: [first, second])
+            for id in [first, second] { s.recordSampled(id: id, token: 4) }
+        }
+        let ceiling: (Int) -> Int = { $0 > (gated ? 1 : 3) ? 0 : 3 }
+        s.speculationDraftTokenUpperBound = 3
+        s.speculationDepthCeiling = ceiling
+        var depth = 0
+        s.speculationPlanner = { _ in depth }
+        let ahead =
+            gated
+            ? [(32, 1), (4, 16), (2, 1), (grid + 128, 2), (320, 3), (grid - 128, 1)]
+            : [(grid - 66, 1), (64, 2), (grid + 128, 1), (321, 2)]
+        for (index, pair) in ahead.enumerated() { _ = try add(index + 10, pair.0, pair.1) }
+        let trailing = gated ? [grid - 65, 16, 32] : [grid - 68]
+        let peers = try trailing.enumerated().map {
+            try add(60 + $0.offset, $0.element, 1, priority: 0)
+        }
+        let target = try add(90, 64, 8)
+        let row = try XCTUnwrap(s.record(for: target))
+        let tokens = s.firstTokenWorkProjection(for: target)
+        let shaped = s.firstTokenWorkProjection(for: target, mirrorsSpeculationDepth: true)
+        guard case .bounded(let work, let ops) = tokens, case .bounded(let batch, _) = shaped
+        else { return XCTFail("Expected a finite multi-cell forecast") }
+        for (peer, length) in zip(peers, trailing) {
+            let reserved = ops.reduce(0) { sum, op in
+                if case .reserve(let r) = op, r.id == peer { return sum + r.additionalTokens }
+                return sum
+            }
+            XCTAssertEqual(reserved, length)
+        }
+        // With all rows forced whole, both work and the KV ledger must match OFF.
+        s.mixedPrefillLayers = 2
+        for r in s.running + s.waiting { r.requiresWholePrefill = true }
+        XCTAssertEqual(tokens, s.firstTokenWorkProjection(for: target))
+        XCTAssertEqual(
+            shaped, s.firstTokenWorkProjection(for: target, mirrorsSpeculationDepth: true))
+        for r in s.running + s.waiting { r.requiresWholePrefill = false }
+        s.mixedPrefillLayers = 0
+        let policy = CBv2FirstTokenDeadlineAdmission(
+            deadline: ContinuousClock.now + .seconds(2.75),
+            conservativePrefillTokensPerSecond: Double(grid),
+            conservativeDecodeTokensPerSecond: Double(grid))
+        var decision = EngineLoopV2.priceFirstTokenWork(
+            work, request: row.request, reusedPrefix: false,
+            targetComputedTokens: 0, admission: policy, calibratedSeconds: nil, idle: false,
+            clock: .continuous)
+        XCTAssertFalse(
+            s.selectDeadlinePrefill(
+                for: row, start: 0, admission: policy, clock: .continuous,
+                work: &decision
+            ) {
+                XCTFail("OFF cannot retry with slicing")
+                return .unbounded(reason: .unsupportedScheduler)
+            })
+
+        let shape = CBv2DecodeRateShape(batchRows: 3, tokensPerStep: 1, stepWidth: gated ? 4 : 1)
+        var live = 0
+        var service = 0.0
+        for _ in 0 ..< 64 {
+            let remaining = s.running.filter { $0.generatedTokenCount > 0 }.map {
+                $0.request.maxTokens - $0.generatedTokenCount
+            }
+            depth = EngineLoopV2.mtpDepthWithinOutputBudget(
+                offeredDepth: ceiling(remaining.count), remainingTokens: remaining)
+            let plan = s.plan()
+            if !remaining.isEmpty { service += max(1, Double(depth + 1) / shape.stepWidth) / 8 }
+            for (id, n) in plan.assignments {
+                live += n
+                let r = try XCTUnwrap(s.record(for: id))
+                let prompt = r.generatedTokenCount == 0
+                if prompt { service += Double(n) / Double(grid) }
+                if id == target || r.numComputedTokens < r.request.promptTokens.count { continue }
+                let take = prompt || !accept || (gated && id == first) ? 1 : n
+                if !prompt && take < n { s.rollbackComputed(id: id, tokens: n - take) }
+                s.markPendingSamples(counts: [(id, take)])
+                for _ in 0 ..< take { s.recordSampled(id: id, token: 6) }
+                if r.generatedTokenCount >= r.request.maxTokens {
+                    s.finish(id: id, reason: .length)
+                }
+            }
+            if row.numComputedTokens == 64 { break }
+        }
+        XCTAssertEqual(row.numComputedTokens, 64)
+        if accept { XCTAssertEqual(live, 3 * grid + (gated ? 388 : 451)) }
+        XCTAssertGreaterThanOrEqual(work.scheduledTokens, live)
+        let price =
+            Double(batch.prefillTokens) / Double(grid)
+            + (try XCTUnwrap(batch.batchDecodeTokens(rate: shape))) / 8
+        XCTAssertGreaterThanOrEqual(price + 1e-10, service)
     }
 }

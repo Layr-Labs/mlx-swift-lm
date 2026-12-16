@@ -135,30 +135,8 @@ extension EngineLoopV2 {
         let fallbackDecode = weightedPhaseSeconds(
             tokens: decodeTokens,
             rate: policy.conservativeDecodeTokensPerSecond)
-        var fallbackSeconds = fallbackPrefill.flatMap { prefill in
+        let fallbackSeconds = fallbackPrefill.flatMap { prefill in
             fallbackDecode.map { prefill + $0 }
-        }
-        // Either the last cell waits or the decoder surrenders its deficit.
-        // Compare both costs at the actual phase rates, not a uniform token rate.
-        if let trade = work.terminalTradeoff, policy.nativeTargetPrefill == nil,
-            trade.width != nil || !policy.chargesDecodePerBatch,
-            let prefill = fallbackPrefill, let decode = fallbackDecode,
-            let withoutPeer = phaseSeconds(
-                tokens: work.prefillTokens - trade.prompt,
-                rate: policy.conservativePrefillTokensPerSecond)
-        {
-            var saved = Double(trade.deficit)
-            if let width = trade.width, let shape = policy.decodeRateShape, shape.isValid {
-                let full = max(1, Double(width) / shape.stepWidth)
-                let narrow = max(1, Double(width - trade.deficit) / shape.stepWidth)
-                saved = (full - narrow) * shape.tokensPerStep
-            }
-            if let narrow = weightedPhaseSeconds(
-                tokens: max(0, decodeTokens - saved),
-                rate: policy.conservativeDecodeTokensPerSecond)
-            {
-                fallbackSeconds = max(withoutPeer + decode, prefill + narrow)
-            }
         }
         guard let seconds = calibratedSeconds ?? fallbackSeconds else {
             // Classify only after both existing conversion paths failed.

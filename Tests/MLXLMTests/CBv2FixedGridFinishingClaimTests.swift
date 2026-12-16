@@ -131,8 +131,10 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         guard case .bounded(let head, _) = s.firstTokenWorkProjection(for: short.id),
             case .bounded(let displaced, _) = s.firstTokenWorkProjection(for: long.id)
         else { return XCTFail("Expected finite fixed-grid projections") }
-        XCTAssertEqual(head.scheduledSteps, 2)
-        XCTAssertEqual(head.prefillTokens, 256 + 100)
+        // Admission includes the long row's unvisited suffix even if the
+        // short row claims the next step in the actual schedule.
+        XCTAssertEqual(head.scheduledSteps, 4)
+        XCTAssertEqual(head.prefillTokens, 1_000 - 256 + 100)
         XCTAssertEqual(displaced.scheduledSteps, 4)
         XCTAssertEqual(displaced.prefillTokens, 1_000 - 256 + 100)
         XCTAssertNil(s.fixedGridFinishingClaimID)
@@ -141,8 +143,8 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         guard case .bounded(let armed, _) = s.firstTokenWorkProjection(for: short.id) else {
             return XCTFail("Expected the armed claim to fit")
         }
-        XCTAssertEqual(armed.scheduledSteps, 1)
-        XCTAssertEqual(armed.prefillTokens, 100)
+        XCTAssertEqual(armed.scheduledSteps, 3)
+        XCTAssertEqual(armed.prefillTokens, 1_000 - 512 + 100)
         XCTAssertEqual(s.fixedGridFinishingClaimID, short.id)
         XCTAssertTrue(s.finishingClaimsPassed.isEmpty)
         let steps = run(s, long: long.id, short: short.id)

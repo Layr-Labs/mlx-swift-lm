@@ -119,19 +119,21 @@ extension UnitTests {
             #expect(scheduler.waiting.map { $0.id } == [second.id])
         }
 
-        @Test func theProjectionMatchesThePlans() throws {
+        @Test func theProjectionCoversBothFinishingLanePlans() throws {
             for lane in [true, false] {
                 let scheduler = scheduler(lane: lane)
                 _ = try startLong(scheduler, prompt: 24)
                 let target = request(prompt: 3)
                 try scheduler.enqueue(target)
                 let projected = try work(scheduler.firstTokenWorkProjection(for: target.id))
-                if lane {
-                    #expect(projected.scheduledSteps == 1)
-                } else {
-                    #expect(projected.scheduledSteps > 1)
-                }
-                #expect(simulate(scheduler, until: target.id) == projected, "lane \(lane)")
+                let live = simulate(scheduler, until: target.id)
+                #expect(live.scheduledSteps == (lane ? 1 : 5))
+                #expect(live.prefillTokens == (lane ? 7 : 23))
+                // Both forecasts cover the five remaining chunks and the short prompt.
+                #expect(projected.scheduledSteps == 6)
+                #expect(projected.prefillTokens == 23)
+                #expect(projected.decodeSteps == [.init(rows: 7, width: 1): 6])
+                #expect(projected.scheduledTokens >= live.scheduledTokens)
             }
         }
 

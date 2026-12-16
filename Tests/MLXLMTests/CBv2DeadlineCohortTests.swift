@@ -220,7 +220,7 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
     }
 
-    func testSingleRemainingOutputCannotBuyDrafts() throws {
+    func testSingleRemainingOutputAndThreeWholePromptCells() throws {
         for grid in [2048, 4096] {
             for hold in [0, 2] {
                 for accept in [false, true] {
@@ -230,7 +230,9 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                             depth: depth, length: grid + 64, trailing: grid - 65
                         ) { live, forecast, _, _ in
                             XCTAssertEqual(live, 2 * grid)
-                            XCTAssertEqual(forecast, live)
+                            // The live decoder retires immediately. Admission bounds
+                            // each of the three cells and both gaps at full width.
+                            XCTAssertEqual(forecast, 2 * grid - 1 + (3 + 2 * hold) * 5 * 4)
                         }
                     }
                 }
@@ -320,7 +322,7 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
     }
 
-    func testHiddenWaiterChainsAndExactPeaks() throws {
+    func testWaiterChainsAndRetainedPeerPeaks() throws {
         for grid in [2048, 4096] {
             for hold in [0, 2] {
                 for widths in [[320, 62, 2], [381, 3], [320]] {
@@ -358,7 +360,8 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                     let target = try put(9, tight ? 64 : 321, tight ? 1 : 8)
                     guard case .bounded(let work, let ops) = s.firstTokenWorkProjection(for: target)
                     else { return XCTFail() }
-                    XCTAssertTrue(ledger.canGuarantee(projectedOperations: ops))
+                    // 395 fits the live narrow trace but not all retained peers.
+                    XCTAssertEqual(ledger.canGuarantee(projectedOperations: ops), !tight)
                     var cost = 0
                     for _ in 0 ..< (2 + hold) {
                         let plan = s.plan()
