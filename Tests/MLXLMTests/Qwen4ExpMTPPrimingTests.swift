@@ -414,7 +414,7 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
-                modelType: "qwen4_moe_text", override: nil) == 512)
+                modelType: "qwen4_moe_text", override: nil, shortPrime: true) == 512)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
                 modelType: "qwen4_moe_text", override: 4096) == 4096)
@@ -426,14 +426,37 @@ struct Qwen4ExpMTPPrimingTests {
                 modelType: "qwen4_exp_text", override: nil) == 0)
     }
 
+    @Test func checkpointPolicyRequiresExactA3BAndM5() {
+        for type in ["qwen4_moe", "qwen4_moe_text", "qwen4_moe_other", "qwen4_exp_text"] {
+            for gpu in ["Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                let enabled = gpu != "Apple M4" && ["qwen4_moe", "qwen4_moe_text"].contains(type)
+                let p = Qwen4CheckpointPolicy(modelType: type, gpu: gpu, environment: [:])
+                #expect([p.grid, p.dualTier, p.shortPrime, p.tailCodec, p.trim].allSatisfy { $0 == enabled })
+                let limit = Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                    modelType: type, override: nil, shortPrime: p.shortPrime)
+                #expect(limit == (enabled ? 512 : (type == "qwen4_exp_text" ? 0 : 4096)))
+            }
+        }
+        func off(_ key: String) -> Qwen4CheckpointPolicy {
+            .init(modelType: "qwen4_moe", gpu: "Apple M5", environment: ["DARKBLOOM_QWEN4_" + key: "0"])
+        }
+        #expect(!off("CHECKPOINT_GRID").grid)
+        #expect(!off("CHECKPOINT_DUAL_TIER").dualTier)
+        #expect(!off("MTP_SHORT_PRIME").shortPrime)
+        #expect(!off("MTP_TAIL_V2").tailCodec && !off("MTP_TAIL_V2").trim)
+        #expect(!off("MTP_TRIM_BACKLOG").trim && off("MTP_TRIM_BACKLOG").tailCodec)
+    }
+
     @Test func observeCommittedTargetTrimsColdBacklogPastPrimeLimit() throws {
-        let c = configuration()
+        var c = configuration()
+        c.modelType = "qwen4_moe_text"
         MLXRandom.seed(8422)
         let target = Qwen4ExpTextModel(c)
         let bounded = try Qwen4ExpInlineMTPAssistant(
             configuration: c, blockSize: 3, target: target,
             verificationMode: .rectangularExact, primeChunkTokens: 0,
-            skipColdPromptReplay: false, primeTokenLimit: 8)
+            skipColdPromptReplay: false, primeTokenLimit: 8,
+            checkpointGPU: "Apple M5", checkpointEnvironment: [:])
         let reference = try Qwen4ExpInlineMTPAssistant(
             configuration: c, blockSize: 3, target: target,
             verificationMode: .rectangularExact, primeChunkTokens: 0,

@@ -205,6 +205,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     private let primeChunkTokens: Int
     /// Newest trusted pairs a cold head replays (0 = whole history).
     let primeTokenLimit: Int
+    let checkpointPolicy: Qwen4CheckpointPolicy
     private let skipColdPromptReplay: Bool
     let skipUnprimedRestoredReplay: Bool
 
@@ -229,7 +230,9 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         verificationMode: CBv2MTPVerificationMode?,
         primeChunkTokens: Int? = nil,
         skipColdPromptReplay: Bool? = nil,
-        primeTokenLimit: Int? = nil
+        primeTokenLimit: Int? = nil,
+        checkpointGPU: String = Qwen4ExpInexactOptIn.gpuName,
+        checkpointEnvironment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) throws {
         precondition(
             Self.maximumChainedDraftTokens <= CBv2MTPConfig.testedMaxDraftTokens,
@@ -237,12 +240,16 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         self.mtp = try Qwen4ExpMTPModule(configuration)
         self.blockSize = blockSize
         self.target = target
+        let policy = Qwen4CheckpointPolicy(
+            modelType: target.configuration.modelType, gpu: checkpointGPU,
+            environment: checkpointEnvironment)
+        self.checkpointPolicy = policy
         self.primeTokenLimit = max(
             0,
             primeTokenLimit
                 ?? Self.resolvedPrimeTokens(
                     modelType: target.configuration.modelType,
-                    override: Self.primeTokensOverride))
+                    override: Self.primeTokensOverride, shortPrime: policy.shortPrime))
         self.primeChunkTokens = Qwen4ExpMTPPriming.validatedChunkTokens(
             primeChunkTokens ?? Qwen4ExpMTPPriming.environmentChunkTokens())
         let replayPolicy =
@@ -1975,7 +1982,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         let state = RequestState(
             owner: ObjectIdentifier(self), caches: caches,
-            coldPromptReplayEligible: skipUnprimedRestoredReplay && commonOffset == 0,
+            coldPromptReplayEligible: skipUnprimedRestoredReplay && commonOffset == 0
+                && (checkpointPolicy.tailCodec || snapshot.logicalInputBase == 0),
             contextCopy: usesContextCopy)
         state.backlogHidden = snapshot.backlogHidden
         state.backlogTokens = snapshot.backlogTokens
@@ -2057,7 +2065,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         }
         state.targetHiddenFrontier =
             observation.hidden[0..., (count - 1) ..< count, 0...]
-        trimColdBacklogIfNeeded(state, observationCount: count)
+        if checkpointPolicy.trim { trimColdBacklogIfNeeded(state, observationCount: count) }
     }
 
     /// Trims a cold (`cacheOffset == 0`) request's backlog past `primeTokenLimit`
@@ -2546,18 +2554,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
     /// skipped cold inputs exactly like the carry-only policy's. Bounds the
     /// head's one-time catch-up after a long prompt or a restored prefix (one
     /// head layer over the history, in `primeChunkTokens` chunks, delays the
-    /// first round). `0` replays the whole history. Unset: 512 for
-    /// `qwen4_moe` targets, whole history for Flash-Next. Read once.
+    /// first round). `0` replays the whole history. Read once.
     static let primeTokensOverride: Int? = {
         guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PRIME_TOKENS"],
             let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), value >= 0
         else { return nil }
         return value
     }()
-    static let qwen4MoEPrimeTokens = 512
-
-    static func resolvedPrimeTokens(modelType: String, override: Int?) -> Int {
-        override ?? (isMoETarget(modelType: modelType) ? qwen4MoEPrimeTokens : 0)
+    static func resolvedPrimeTokens(
+        modelType: String, override: Int?, shortPrime: Bool = false
+    ) -> Int {
+        override ?? (isMoETarget(modelType: modelType) ? (shortPrime ? 512 : 4096) : 0)
     }
 
     /// Oldest trusted pairs a cold head skips under the priming bound.

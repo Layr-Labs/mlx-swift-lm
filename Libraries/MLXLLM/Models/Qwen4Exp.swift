@@ -12,6 +12,29 @@ import MLXNN
 
 // MARK: - Configuration
 
+struct Qwen4CheckpointPolicy {
+    let grid: Bool
+    let dualTier: Bool
+    let tailCodec: Bool
+    let trim: Bool
+    let shortPrime: Bool
+
+    init(
+        modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        let qualified = Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+        func enabled(_ key: String) -> Bool {
+            qualified && Qwen4ExpInexactOptIn.isEnabled(key, environment: environment)
+        }
+        grid = enabled("DARKBLOOM_QWEN4_CHECKPOINT_GRID")
+        dualTier = enabled("DARKBLOOM_QWEN4_CHECKPOINT_DUAL_TIER")
+        tailCodec = enabled("DARKBLOOM_QWEN4_MTP_TAIL_V2")
+        trim = tailCodec && enabled("DARKBLOOM_QWEN4_MTP_TRIM_BACKLOG")
+        shortPrime = enabled("DARKBLOOM_QWEN4_MTP_SHORT_PRIME")
+    }
+}
+
 public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public var modelType: String = "qwen4_exp_text"
     public var hiddenSize: Int = 2560
@@ -311,10 +334,10 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
-        capabilities.authenticatesCheckpointGrid = capabilities.prefillPartitionIgnoresCompany
-            && Qwen4ExpInexactOptIn.qualified(modelType: modelType)
-            && Qwen4ExpInexactOptIn.isEnabled(
-                "DARKBLOOM_QWEN4_CHECKPOINT_GRID", environment: Qwen4ExpEnvironment.snapshot)
+        let checkpoints = Qwen4CheckpointPolicy(modelType: modelType)
+        capabilities.authenticatesCheckpointGrid =
+            capabilities.prefillPartitionIgnoresCompany && checkpoints.grid
+        capabilities.dualTierCheckpoints = checkpoints.dualTier
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
         capabilities.topKFirstDrawVocabulary =
             Qwen4ExpTopKFirstDraw.applies(modelType: modelType) ? vocabularySize : 0

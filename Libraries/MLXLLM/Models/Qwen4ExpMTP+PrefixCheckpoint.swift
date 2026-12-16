@@ -31,9 +31,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
     }
 
     /// Maximum trusted backlog pairs stored in a prefix checkpoint (0 = whole
-    /// history). Aligned to `primeTokenLimit` (`qwen4MoEPrimeTokens`, default
-    /// 512 on `qwen4_moe`, 8 MiB vs 3.13 GiB at 200K).
-    var prefixCheckpointTailLimit: Int { primeTokenLimit }
+    /// history). The v1 codec always needs the full shifted history.
+    var prefixCheckpointTailLimit: Int { checkpointPolicy.tailCodec ? primeTokenLimit : 0 }
 
     func prefixCheckpointTailCount(targetInputCount count: Int) -> Int {
         let available = count - 1
@@ -46,6 +45,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
     }
 
     public var prefixCheckpointCodecID: String {
+        guard checkpointPolicy.tailCodec else { return legacyV1PrefixCheckpointCodecID }
         let tail = prefixCheckpointTailLimit > 0 ? "\(prefixCheckpointTailLimit)" : "all"
         return "qwen4-hc-residual-tail-v2:\(prefixCheckpointGeometry.verification):\(tail)"
     }
@@ -92,6 +92,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
             let frontier = state.targetHiddenFrontier,
             let descriptors = prefixCheckpointTensorDescriptors(targetInputCount: count)
         else { return nil }
+        if !checkpointPolicy.tailCodec {
+            let arrays = [
+                concatenated(state.backlogHidden, axis: 1),
+                concatenated(state.backlogTokens, axis: 1), frontier,
+            ]
+            guard matches(arrays, descriptors: descriptors) else { return nil }
+            return PrefixCheckpoint(
+                owner: ObjectIdentifier(self), count: count,
+                arrays: arrays.map { MLX.where(MLXArray(true), $0, $0) })
+        }
         let tailCount = prefixCheckpointTailCount(targetInputCount: count)
         let backlogCount = state.backlogInputCount
         guard tailCount > 0, backlogCount >= tailCount else { return nil }

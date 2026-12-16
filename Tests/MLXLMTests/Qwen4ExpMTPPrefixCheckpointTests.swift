@@ -51,7 +51,8 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
         let assistant = try Qwen4ExpInlineMTPAssistant(
             configuration: args,
             blockSize: 3, target: target, verificationMode: .rectangularExact,
-            skipColdPromptReplay: skipColdPromptReplay, primeTokenLimit: primeTokenLimit)
+            skipColdPromptReplay: skipColdPromptReplay, primeTokenLimit: primeTokenLimit,
+            checkpointGPU: "Apple M5", checkpointEnvironment: [:])
         // Drain random initializer graphs before accumulating test forwards.
         eval(target.parameters(), assistant.parameters())
         return assistant

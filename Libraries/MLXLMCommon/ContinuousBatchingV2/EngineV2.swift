@@ -1209,7 +1209,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             capacity: admission,
             prefixCache: activePrefixCache,
             residentPrefixBackend: residentPrefixBackend,
-            hybridPrefixCache: self.hybridPrefixCache,
+            hybridPrefixCache: self.completePrefixCache == nil || modelCapabilities.dualTierCheckpoints
+                ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
             recurrentCheckpointChunkGrid: checkpointGrid
                 ?? (modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
@@ -1808,7 +1809,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     private func resolvePrefixLookup(for request: CBv2Request) -> CBv2PrefixLookup {
-        if let hybridPrefixCache, completePrefixCache != nil {
+        if modelCapabilities.dualTierCheckpoints, let hybridPrefixCache, completePrefixCache != nil {
             let resident = hybridPrefixLookup(for: request, cache: hybridPrefixCache)
             let durable = completeCheckpointLookup(for: request)
             if resident.adoption != nil, durable.adoption != nil {
@@ -1962,6 +1963,12 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 layerKinds: layerKinds,
                 causalMedia: modelCapabilities.supportsCausalMediaCheckpointReuse)
         {
+            if !modelCapabilities.dualTierCheckpoints {
+                return hybridPrefixCache.candidate(
+                    tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
+                    maximumChunkSize: max(
+                        schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0))
+            }
             return hybridPrefixCache.candidate(
                 tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
                 maximumChunkSize: max(

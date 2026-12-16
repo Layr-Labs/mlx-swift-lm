@@ -79,7 +79,11 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_D3_BUMP` | off for `qwen4_moe` (a fully accepted two-draft round does not raise the third draft's estimate), on for Flash-Next | `1` restores the bump; `0` removes it | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_COST_REFRESH` | on for `qwen4_moe`, off for Flash-Next | forces cost refresh; tokens unaffected | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_CHECKPOINT_GRID` | on for company-invariant A3B on M5 | `0`: parent untagged manifests and ordinary recurrent capture; fixed-grid scheduling still ignores demand hints | `off` | A3B |
-| `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` | 512 for `qwen4_moe`, whole history for Flash-Next | `n` ≥ 0 trusted pairs; `0` = the whole history | integer | set: every Qwen4 target |
+| `DARKBLOOM_QWEN4_CHECKPOINT_DUAL_TIER` | on for A3B on M5 | `0`: durable-only capture and lookup when both banks exist | `off` | A3B |
+| `DARKBLOOM_QWEN4_MTP_SHORT_PRIME` | on for A3B on M5 | `0`: parent 4,096 default; explicit prime count still wins | `off` | A3B |
+| `DARKBLOOM_QWEN4_MTP_TAIL_V2` | on for A3B on M5 | `0`: v1 full history codec and no live trim | `off` | A3B |
+| `DARKBLOOM_QWEN4_MTP_TRIM_BACKLOG` | on with v2 | `0`: retain full cold backlog until capture or replay | `off` | A3B |
+| `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` | 512 for qualified A3B, 4,096 for other MoE, whole history for Flash-Next | `n` ≥ 0 trusted pairs; `0` = the whole history | integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB` | a tiered head prefix for `qwen4_moe`, off for Flash-Next | `off`: the whole head; `n` ≥ 1024: one prefix (drafts only) | `off` or integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL` | on for `qwen4_moe` | off: a round's first draft step scores the whole head | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT` | 3 for `qwen4_moe`, 4 for Flash-Next | `1...5` draft tokens | integer | **also the Qwen 3.5/3.6 MTP** |

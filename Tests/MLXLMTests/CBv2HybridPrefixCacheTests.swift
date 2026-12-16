@@ -408,6 +408,13 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
     }
 
     func testEnginePrefersL1HybridRAMOverEqualL2SSDAndFallsBackWhenL2IsDeeper() async throws {
+        final class DualTierModel: CompleteCheckpointFixtureModel {
+            override var cbv2Capabilities: CBv2ModelCapabilities {
+                var result = super.cbv2Capabilities
+                result.dualTierCheckpoints = true
+                return result
+            }
+        }
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [
             CBv2LayerKind(
@@ -423,7 +430,7 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
             maximumBytes: 8 << 20, maximumEntries: 8, maximumCheckpointsPerRequest: 2,
             modelID: "tiny-qwen", promptContractID: "same-template", buildID: "same-build")
         let engine = EngineV2(
-            model: CompleteCheckpointFixtureModel(), layerKinds: kinds, backend: backend,
+            model: DualTierModel(), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
             schedulerConfig: scheduler, admissionConfig: .init(watermarkFraction: 0),
             hybridPrefixCache: hybridConfig, completePrefixCache: store)
