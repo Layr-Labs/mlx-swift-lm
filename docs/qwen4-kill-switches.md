@@ -86,6 +86,19 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_ROUND_LOG` | off | `1`: one stderr line per round with its token ids. **DEBUG-only**: a release build refuses it with one stderr line | `exact 1` | diagnostic |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE` (`_WARMUP` 8, `_INTERVAL` 16) | off | `1`: draft-step timing; `stages`: also synchronized per-stage samples | `1` / `stages` | diagnostic |
 
+## Gemma 4 and shared CBv2 decode scaling
+
+These switches are off unless set to an on word (`1`, `true`, `yes`, `on`);
+an unset variable runs the parent path.
+
+| switch | default | turning it on | accepts | reach |
+|---|---|---|---|---|
+| `DARKBLOOM_GEMMA4_CBV2_BATCH_DECODE_SCOPE` | off | runs ordinary CBv2 decode forwards (`[B,1]`, `B` 2 to 8) inside `Gemma4BatchDecodeScope`: every row keeps its singleton projection arithmetic and the rows share each dispatch. Unset creates no scope | `on` | Gemma 4 text model through `CBv2SteppableLanguageModelAdapter` |
+| `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS` | off | a multi-row Gemma 4 MTP round commits each row's own accepted prefix instead of the common minimum emitted width; target tokens are unchanged | `on` | `Gemma4CBv2MTPDrafter` |
+| `DARKBLOOM_GEMMA4_PARALLEL_ARGMAX` | off | Gemma 4's argmaxes and decode/verify non-finite flags use `CBv2ParallelArgMax` (the same tokens and flags) instead of MLX's single-threadgroup reductions | `on` | Gemma 4 `CBv2ModelCapabilities` |
+| `DARKBLOOM_GEMMA4_IDLE_WAKE` (`_LONG_BACKOFF`, `_COALESCE`) | off | `CBv2IdleWakeModel` for Gemma 4: enqueue kick and 25 ms idle recheck backoff; `_LONG_BACKOFF` adds the 200 ms stage from 1 s idle, `_COALESCE` adds the 0.4 ms quiet / 1.5 ms cap burst window. Scheduling only | `on` | Gemma 4 CBv2 engine |
+| `DARKBLOOM_CBV2_STEP_HOTPATH` | off | caches the immutable paged-pool group order, ordered groups and quantized-storage flag built at pool construction when the switch is on, and the `[vocab]` / `[parts]` int32 dimensions `CBv2ParallelArgMax` passes to its kernels; no arithmetic, scheduling or output change | `on` | every CBv2 model sharing the paged/argmax path |
+
 ## Decode and verify kernels
 
 Each fold or kernel reproduces the bits of the launches it replaces. Turning

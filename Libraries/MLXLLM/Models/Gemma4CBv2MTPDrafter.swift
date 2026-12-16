@@ -76,6 +76,10 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     public var supportsEarlyDraftSubmission: Bool { true }
 
+    /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: a multi-row round commits each
+    /// row's own accepted prefix instead of the common minimum width.
+    public var commitsAcceptedPrefixPerRow: Bool { Gemma4MTPRowWidths.enabled }
+
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")
         let positionOffset = Gemma4.PositionOffset.batch(
