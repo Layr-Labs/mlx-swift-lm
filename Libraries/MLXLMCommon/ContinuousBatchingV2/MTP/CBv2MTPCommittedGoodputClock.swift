@@ -30,13 +30,17 @@ struct CBv2MTPCommittedGoodputClock {
     ) -> Sample? {
         let rows = Set(rowIDs)
         let key = rowKey ?? CBv2MTPDepthController.decodeRowBucket(rows.count)
-        let eligible = measurement.costEligible && completedAtNanos > 0
+        let eligible =
+            measurement.costEligible && completedAtNanos > 0
             && isolatedWallTimeNanos > 0 && !rows.isEmpty
             && rows.count == rowIDs.count && committedTokens > 0
             && key == measurement.decision.decodeRowBucket
             && (measurement.actualDepth == 0 || !measurement.chained)
             && (measurement.seedOnly || measurement.actualDepth == measurement.decision.depth)
-        guard eligible else { reset(); return nil }
+        guard eligible else {
+            reset()
+            return nil
+        }
         let sameRows = rows == previousRows
         let interval: UInt64
         if sameRows, let previousNanos, completedAtNanos > previousNanos {
