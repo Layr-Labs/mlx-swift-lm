@@ -620,7 +620,7 @@ private let qwen4GatherQmmValueWrapper = """
 
     """
 
-private func qwen4GatherQMMHeader() -> String? {
+func qwen4GatherQMMHeader() -> String? {
     ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
         + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
         + qwen4GatherQmmValueWrapper

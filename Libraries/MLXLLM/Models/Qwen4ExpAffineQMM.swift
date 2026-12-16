@@ -592,7 +592,7 @@ private let qwen4QmmValueWrapper = """
 
     """
 
-private func qwen4AffineQMMHeader() -> String? {
+func qwen4AffineQMMHeader() -> String? {
     ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
         + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
         + qwen4QmmValueWrapper

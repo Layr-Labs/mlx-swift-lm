@@ -75,20 +75,22 @@ enum DiffusionGemmaSoftEmbedding {
 
     private static let kernel: MLXFast.MLXFastKernel? = {
         guard (try? Qwen4ExpMetalHeaders.validateResources()) != nil else { return nil }
-        let header =
-            ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
-            + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
-                + """
-
-                constant int diffusion_soft_K = 262144;
-                constant int diffusion_soft_N = 2816;
-                constant int diffusion_soft_M = 256;
-                """
         return MLXFast.metalKernel(
             name: "diffusion_soft_embedding_bm64",
             inputNames: ["w", "scales", "biases", "x"], outputNames: ["y"],
             source: source, header: header, ensureRowContiguous: true)
     }()
+
+    /// The clear helper, the embedded Qwen4 preambles and the tile's shape.
+    static let header =
+        ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
+        + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
+            + """
+
+            constant int diffusion_soft_K = 262144;
+            constant int diffusion_soft_N = 2816;
+            constant int diffusion_soft_M = 256;
+            """
 
     /// One 64-row tile of `qmm_n_impl` with its threadgroup arrays cleared after use.
     static let source = """
