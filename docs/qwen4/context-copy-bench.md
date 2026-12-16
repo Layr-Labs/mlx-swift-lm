@@ -71,8 +71,9 @@ These come from source review at the base above; none changes committed tokens.
   `controllerFallbacks` (including `context_copy`), `costInputs`,
   `totalRoundWallTimeNanos` and verification mode.
 - Adding `--runtime-concurrency 1` uses the single-request warmed path
-  (`RuntimeConcurrencyBenchmark.swift`): one identical warmup batch, then the
-  measured batch; per-row `generatedTokens`, `firstTokenMs`,
+  (`RuntimeConcurrencyBenchmark.swift`): one warmup batch on the same prompt
+  with a 32-token quota, then the measured batch; per-row `generatedTokens`,
+  `firstTokenMs`,
   `decodeTokensPerSecond` and `earlyTokenMs`. Its `mtpMetrics` are cumulative
   for that cell's engine, so they include the warmup batch.
 - The bench harness under `darkbloom-megaswarm/harness/bench/` covers ABBA,
@@ -296,7 +297,7 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 m5u-sandiego '
     --darkbloom-bin "$WORK/wt/dinf/provider-swift/.build/release/darkbloom" \
     --config "$WORK/lab-provider.toml" --model qwen4-35b-a3b \
     --max-tokens 256 --cycles 1 --mode concurrency --render-date 2026-12-16 \
-    --home "$WORK/home" --lock-file "$TMPDIR/darkbloom-gpu-bench.lock" \
+    --home "$WORK/home" --lock-file "${TMPDIR:-/tmp}/darkbloom-gpu-bench.lock" \
     --host-lock "$HOME/w6-mega/.host.lock" 2>&1 | tee "$WORK/logs/run.log"'
 ```
 

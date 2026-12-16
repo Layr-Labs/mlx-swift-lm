@@ -226,7 +226,7 @@ def build_env(args: argparse.Namespace, arm: str, extra_env: list[str]) -> dict[
     env = os.environ.copy()
     for key in SCRUBBED_KEYS:
         env.pop(key, None)
-    env.setdefault("MLX_ENABLE_TF32", "0")
+    env["MLX_ENABLE_TF32"] = "0"
     if arm == "off":
         env[SWITCH_KEY] = "0"
     elif arm == "on":
@@ -556,6 +556,16 @@ def compare_runs(records: list[dict[str, Any]]) -> dict[str, Any]:
                     "run_token": record["generated_tokens"][first_diff]
                     if first_diff < len(record["generated_tokens"])
                     else None,
+                }
+            )
+        if record["completion_tokens"] != baseline["completion_tokens"]:
+            mismatches.append(
+                {
+                    "arm": record["arm"],
+                    "cycle": record["cycle"],
+                    "position": record["position"],
+                    "completion_tokens": record["completion_tokens"],
+                    "baseline_completion_tokens": baseline["completion_tokens"],
                 }
             )
         if record["finish_reason"] != baseline["finish_reason"]:
