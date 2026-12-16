@@ -98,6 +98,8 @@ public struct CBv2DecodeRateShape: Sendable, Equatable {
 public struct CBv2DecodeStepShape: Sendable, Hashable {
     public let rows: Int
     public let width: Int
+    // The widest verify and the largest cohort need not coexist.
+    fileprivate var peakTokens: Int?
 
     public init(rows: Int, width: Int) {
         self.rows = rows
@@ -156,10 +158,16 @@ public struct CBv2FirstTokenScheduledWork: Sendable, Equatable {
         var total = 0.0
         for (step, count) in decodeSteps {
             guard step.rows > 0, step.width > 0, count >= 0 else { return nil }
-            total +=
-                Double(count) * shape.tokensPerStep
-                * max(1, Double(step.width) / shape.stepWidth)
-                * max(1, Double(step.rows) / shape.batchRows)
+            let width = Double(step.width) / shape.stepWidth
+            let rows = Double(step.rows) / shape.batchRows
+            if let peak = step.peakTokens {
+                // max(1,w) * max(1,b) = max(1,w,b,w*b). Maximize each term
+                // over reachable cohorts rather than multiplying unrelated maxima.
+                let area = Double(peak) / shape.stepWidth / shape.batchRows
+                total += Double(count) * shape.tokensPerStep * max(1, width, rows, area)
+            } else {
+                total += Double(count) * shape.tokensPerStep * max(1, width) * max(1, rows)
+            }
         }
         return total.isFinite ? total : nil
     }
@@ -263,6 +271,8 @@ struct CBv2ProjectedCapacityReservation: Sendable, Equatable {
 }
 
 enum CBv2ProjectedCapacityOperation: Sendable, Equatable {
+    // Check a mutually exclusive peak, then restore the complete ledger snapshot.
+    case beginAlternative, endAlternative
     case reserve(CBv2ProjectedCapacityReservation)
     /// Runtime's chained-decode fast path executes only when its conservative
     /// headroom probe succeeds. A failed optional reservation skips that
@@ -360,10 +370,8 @@ extension SchedulerV2 {
     /// a later disarm can conservatively remove one priced short boundary.
     ///
     /// `mirrorsSpeculationDepth` applies the live MTP plan's pure depth gates
-    /// (`speculationDepthCeiling`): no decode row is charged more than
-    /// `1 + ceiling`, so beyond the batch gate, or where the automatic
-    /// verification envelope leaves no depth, every decode row is charged its
-    /// one target token instead of the configured `1+k`.
+    /// (`speculationDepthCeiling`) to the initial cohort, then takes the
+    /// widest ceiling across possible smaller cohorts after sampling.
     ///
     /// The decode-only interleave (`decodeStepsBetweenPrefillChunks`) is
     /// replayed from the live owed count: every held step is charged as a
@@ -429,8 +437,9 @@ extension SchedulerV2 {
         }
 
         /// One step's decode rows advance together; record its shape once.
-        func chargeDecodeSteps(rows: Int, width: Int, steps: Int) -> Bool {
-            let shape = CBv2DecodeStepShape(rows: rows, width: width)
+        func chargeDecodeSteps(rows: Int, width: Int, steps: Int, peakTokens: Int? = nil) -> Bool {
+            var shape = CBv2DecodeStepShape(rows: rows, width: width)
+            shape.peakTokens = peakTokens
             guard rows > 0, width > 0, steps > 0,
                 let next = Self.projectionAdd(projectedDecodeSteps[shape, default: 0], steps)
             else {
@@ -540,6 +549,25 @@ extension SchedulerV2 {
                 }
                 prepaidSpacing = 0
             }
+            var peakTokens: Int?
+            if future, projectedSteps > 0, sliceTurns == 0, decodeRows > 1,
+                mirrorsSpeculationDepth, let ceiling = speculationDepthCeiling,
+                speculationPlanner != nil, let width = verifyWidth,
+                !snapshot.contains(where: {
+                    $0.request.multimodal != nil || ($0.id != id && $0.generatedTokenCount == 0)
+                }),
+                assignments.allSatisfy({ $0.decodeCount == 0 || $0.decodeCount == widestDecode }),
+                widestDecode > 1, ceiling(decodeRows) < widestDecode - 1
+            {
+                var peak = 0
+                for size in 1 ... decodeRows {
+                    let reachable = 1 + min(width - 1, max(0, ceiling(size)))
+                    guard let area = Self.projectionMultiply(size, reachable) else { return false }
+                    peak = max(peak, area)
+                }
+                decodeTokens = peak
+                peakTokens = peak
+            }
             guard !assignments.isEmpty,
                 let nextPrefill = Self.projectionAdd(
                     projectedPrefillTokens, prefillTokens),
@@ -550,7 +578,9 @@ extension SchedulerV2 {
                 return false
             }
             if decodeRows > 0 {
-                guard chargeDecodeSteps(rows: decodeRows, width: widestDecode, steps: steps)
+                guard
+                    chargeDecodeSteps(
+                        rows: decodeRows, width: widestDecode, steps: steps, peakTokens: peakTokens)
                 else { return false }
             }
             projectedPrefillTokens = nextPrefill
@@ -613,9 +643,28 @@ extension SchedulerV2 {
                         futureGrowth, max(0, launchedDecodeWidth - ceiling))
                 else { return .unbounded(reason: .projectionArithmetic) }
                 let width = max(ceiling, launchedDecodeWidth)
-                projectedCapacityOperations.removeAll {
-                    if case .release = $0 { return true }
-                    return false
+                // With a full decode cohort the sole cold waiter cannot own KV
+                // until at least one decoder retires. Any decoder could go first.
+                let waitsForSlot =
+                    running.count == config.maxConcurrentRequests
+                    && waiting.count == 1 && waiting.first?.id == id
+                    && !unmaterializedPrefixAdoption && waiting.first?.prefixReusePlan == nil
+                    && running.allSatisfy {
+                        !$0.isPaused && !$0.cancelRequested && $0.generatedTokenCount > 0
+                    }
+                let serial =
+                    running.isEmpty && inFlightAssignments.isEmpty
+                    && waiting.allSatisfy { $0.id == id || $0.request.maxTokens == 1 }
+                var targetPeak: [CBv2ProjectedCapacityOperation] = []
+                if !serial {
+                    projectedCapacityOperations.removeAll {
+                        if case .release = $0 { return true }
+                        if waitsForSlot, case .reserve(let r) = $0, r.id == id {
+                            targetPeak.append($0)
+                            return true
+                        }
+                        return false
+                    }
                 }
                 for rec in snapshot where rec.id != id && !rec.isPaused && !rec.cancelRequested {
                     let generated = max(1, rec.generatedTokenCount)
@@ -636,6 +685,14 @@ extension SchedulerV2 {
                             .reserve(
                                 .init(
                                     id: rec.id, additionalTokens: tokens, additionalBytes: bytes)))
+                    }
+                }
+                if waitsForSlot {
+                    for decoder in running {
+                        projectedCapacityOperations.append(.beginAlternative)
+                        projectedCapacityOperations.append(.release(decoder.id))
+                        projectedCapacityOperations += targetPeak
+                        projectedCapacityOperations.append(.endAlternative)
                     }
                 }
             }
@@ -701,7 +758,11 @@ extension SchedulerV2 {
             else {
                 return nil
             }
-            return max(0, ceiling(decodeRows))
+            guard decodeRows > 0 else { return 0 }
+            // Only the first cohort is fixed. A sample (including EOS) can
+            // retire a row before any subsequent verify, even during a hold.
+            let minimum = projectedSteps == 0 ? decodeRows : 1
+            return (minimum ... decodeRows).reduce(0) { max($0, ceiling($1)) }
         }
 
         if unmaterializedPrefixAdoption {
@@ -1425,7 +1486,6 @@ extension SchedulerV2 {
             // projection because the engine processes cancellation before its
             // next plan. Paused waiters are skipped but retain queue position.
             var waitingIndex = 0
-            var earlyWaiter: CBv2ProjectionRow?
             while budget > 0 || (claimGrid != nil && !gridUsed),
                 runningIDs.count < config.maxConcurrentRequests,
                 waitingIndex < waitingIDs.count
@@ -1469,22 +1529,7 @@ extension SchedulerV2 {
                     else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
-                    let proposed = count
                     count = gridCount(row, proposed: count, grid: grid)
-                    // Grid rounding can hide a finishing waiter that narrower
-                    // verifies would seat. It can decode before its projected turn.
-                    if count == 0, !slicing, proposed > 0,
-                        row.remainingKnownTokens <= admissionHeadroom,
-                        row.remainingKnownTokens <= chunkCap(for: waitingID),
-                        row.remainingKnownTokens - proposed
-                            <= assignments.reduce(
-                                0,
-                                {
-                                    $0 + max(0, $1.decodeCount - 1)
-                                })
-                    {
-                        earlyWaiter = row
-                    }
                 } else {
                     count = prefixClamp(row: &row, proposed: count)
                 }
@@ -1554,24 +1599,77 @@ extension SchedulerV2 {
                     return .unbounded(reason: .invalidPrefixReservation)
                 }
             }
+            let mayHaveRetired = projectedSteps > 0
             guard chargeStep(assignments, future: true) else {
                 return .unbounded(reason: .projectionArithmetic)
             }
-            if let peer = earlyWaiter {
-                // Test the alternate peak before any retirements. The ordinary
-                // trace still owns the waiter's eventual prompt reservation.
-                guard
-                    appendCapacityReservation(
-                        id: peer.id, start: peer.computedTokens,
-                        count: peer.remainingKnownTokens),
-                    appendCapacityUnreservation(
-                        id: peer.id, start: peer.computedTokens,
-                        count: peer.remainingKnownTokens)
-                else { return .unbounded(reason: .invalidPrefixReservation) }
-                if peer.id != id, peer.maxTokens > 1 {
+            // Revisit the entire hidden queue prefix, even at zero residual.
+            // Narrow verifies can expose several finishing prompts at once.
+            if let grid = claimGrid, !slicing, !promptWorkHeld, hasDecodeWork,
+                midPrefillAssigned == 0 || finishingPromptsMayPassPartialCap
+            {
+                let decodes = assignments.filter { $0.decodeCount > 0 }
+                let minimumWidth = mayHaveRetired ? 0 : 1
+                let slack = decodes.reduce(0) { $0 + $1.decodeCount - minimumWidth }
+                let finalStep = assignments.contains {
+                    $0.id == id && $0.count >= $0.knownTokensBeforeStep - $0.startComputedTokens
+                }
+                var extra = 0
+                var slots =
+                    config.maxConcurrentRequests - runningIDs.count
+                    + (mayHaveRetired ? decodes.count : 0)
+                var hidden: [(CBv2ProjectionRow, Int)] = []
+                for key in waitingIDs[waitingIndex...] {
+                    guard slots > 0 else { break }
+                    guard let peer = rows[key], !peer.isPaused else { continue }
+                    let room = min(budget + slack, prefillHeadroom()) - extra
+                    guard room > 0 else { break }
+                    var used = gridUsed
+                    let count = Self.fixedGridCount(
+                        start: peer.computedTokens, end: peer.promptTokens,
+                        proposed: min(room, chunkCap(for: key), peer.remainingKnownTokens),
+                        grid: grid, assigned: &used)
+                    guard count > 0 else { break }
+                    extra += count
+                    slots -= 1
+                    hidden.append((peer, count))
+                    if finalStep {
+                        guard let total = Self.projectionAdd(projectedPrefillTokens, count) else {
+                            return .unbounded(reason: .projectionArithmetic)
+                        }
+                        projectedPrefillTokens = total
+                    }
+                    if count < peer.remainingKnownTokens { break }
+                }
+                if !hidden.isEmpty {
+                    projectedCapacityOperations.append(.beginAlternative)
+                    // With one decoder the entire deficit must come from it.
+                    if decodes.count == 1, let decoder = decodes.first, extra > budget {
+                        let deficit = extra - budget
+                        guard
+                            appendCapacityUnreservation(
+                                id: decoder.id,
+                                start: decoder.startComputedTokens + decoder.count - deficit,
+                                count: deficit)
+                        else { return .unbounded(reason: .invalidPrefixReservation) }
+                    }
+                    for (peer, count) in hidden {
+                        guard
+                            appendCapacityReservation(
+                                id: peer.id, start: peer.computedTokens, count: count)
+                        else { return .unbounded(reason: .invalidPrefixReservation) }
+                    }
+                    projectedCapacityOperations.append(.endAlternative)
+                }
+                for (peer, count) in hidden
+                where !finalStep && peer.id != id && peer.maxTokens > 1
+                    && count == peer.remainingKnownTokens
+                {
                     // An early sample can arm the hold here and after each
                     // intervening waiter, even if the ceiling plan packs them.
-                    let gaps = waitingIDs[waitingIndex...].prefix { $0 != id }.count
+                    let gaps = waitingIDs[waitingIndex...].drop { $0 != peer.id }.prefix {
+                        $0 != id
+                    }.count
                     guard let width = verifyWidth,
                         let holds = Self.projectionMultiply(gaps, decodeStepsBetweenChunks),
                         let steps = Self.projectionAdd(1, holds),

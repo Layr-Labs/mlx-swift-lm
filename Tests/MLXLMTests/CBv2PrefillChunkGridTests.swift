@@ -124,6 +124,43 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(work.scheduledSteps, batches, file: file, line: line)
     }
 
+    func testOffCutoffsCoverLiveBatchOnBothGrids() throws {
+        for grid in [2048, 4096] {
+            for warm in [false, true] {
+                for company in [false, true] {
+                    for width in warm ? [127, 128] : [320, 321] {
+                        let s = scheduler(
+                            alignment: nil, budget: grid, chunk: grid, partialPrefills: 1,
+                            mixedCap: 256)
+                        s.fixedPrefillChunkGrid = grid
+                        s.disarmsSoloStripe = true
+                        s.projectsCheckpointGrid = warm
+                        if company { _ = try decodingRow(s) }
+                        let t = try enqueue(s, length: width + (warm ? grid : 0))
+                        if warm {
+                            let row = try XCTUnwrap(s.record(for: t.id))
+                            row.prefixReusePlan = try XCTUnwrap(
+                                CBv2PrefixReuseCapability.derive(
+                                    layerKinds: CBv2SchedFixtures.tinyLayerKinds(),
+                                    backend: .pagedFP16
+                                ).plan(matchedBoundary: grid))
+                            row.numComputedTokens = grid
+                        }
+                        guard
+                            case .bounded(let work, _) = s.firstTokenWorkProjection(
+                                for: t.id, unmaterializedPrefixAdoption: warm)
+                        else { return XCTFail() }
+                        let live = s.plan()
+                        XCTAssertEqual(tokens(live, t.id), width)
+                        XCTAssertEqual(work.prefillTokens, width)
+                        XCTAssertGreaterThanOrEqual(
+                            work.scheduledTokens, live.assignments.reduce(0) { $0 + $1.numTokens })
+                    }
+                }
+            }
+        }
+    }
+
     func testProjectionPricesLayerTurnsOnBothGrids() throws {
         for grid in [2_048, 4_096] {
             for authenticated in [false, true] {
@@ -211,7 +248,9 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         if layers > 0 && !short {
             XCTAssertTrue(s.canSlicePrefill(row, start: start, width: width, sharing: true))
             try assertCoversSlice(forecast, prefill: width + 64, width: 3)
-        } else if case .unbounded = forecast {
+        } else if case .bounded(let work, _) = forecast {
+            XCTAssertGreaterThanOrEqual(work.scheduledTokens, width + 65 + depth)
+        } else {
             XCTFail("the second waiter cannot suspend")
         }
     }
@@ -628,7 +667,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
 
     func testSlotWaitRetainsAcceptedDraftsThroughWholeFallback() throws {
         for grid in [2_048, 4_096] {
-            for capacity in [850, 1_200] {
+            for capacity in [850, 925, 1_024, 1_200] {
                 let (s, ledger) = pressureScheduler(grid: grid, tokens: capacity)
                 s.projectsCheckpointGrid = true
                 let slow = try enqueue(s, length: 10, maxTokens: 151)
@@ -651,7 +690,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                         else { return XCTFail("missing slot wait forecast") }
                         XCTAssertEqual(work.scheduledSteps, whole ? 152 : 171)
                         XCTAssertEqual(
-                            ledger.canGuarantee(projectedOperations: ops), capacity == 1_200)
+                            ledger.canGuarantee(projectedOperations: ops), capacity >= 1_024)
                     }
                 }
                 try check()
@@ -680,7 +719,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                         XCTAssertNotNil(s.record(for: survivor.id))
                     }
                 }
-                XCTAssertEqual(firstAssignment, capacity == 850 ? 203 : 151)
+                XCTAssertEqual(firstAssignment, capacity < 926 ? 203 : 151)
             }
         }
     }
@@ -736,14 +775,20 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
             for spacing in [0, 2] {
                 for warm in [false, true] {
                     for peer in [false, true] {
-                        try checkEarlyDecoder(grid: grid, spacing: spacing, warm: warm, peer: peer)
+                        for layers in [0, 2] {
+                            try checkEarlyDecoder(
+                                grid: grid, spacing: spacing, warm: warm, peer: peer, layers: layers
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    private func checkEarlyDecoder(grid: Int, spacing: Int, warm: Bool, peer: Bool) throws {
+    private func checkEarlyDecoder(grid: Int, spacing: Int, warm: Bool, peer: Bool, layers: Int)
+        throws
+    {
         for width in [warm ? 127 : 320, 321] {
             var config = CBv2SchedulerConfig(
                 maxConcurrentRequests: 4, maxBatchedTokensPerStep: 385,
@@ -752,7 +797,8 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
             let s = SchedulerV2(config: config)
             s.fixedPrefillChunkGrid = grid
             s.disarmsSoloStripe = true
-            s.mixedPrefillLayers = 2
+            s.mixedPrefillLayers = layers
+            s.projectsCheckpointGrid = true
             let decoder = try decodingRow(s, maxTokens: 2)
             s.speculationPlanner = { _ in 0 }
             s.speculationDraftTokenUpperBound = 3
@@ -777,11 +823,13 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                         for: target.id,
                         unmaterializedPrefixAdoption: warm, mirrorsSpeculationDepth: true)
                 else { return XCTFail("expected priced work") }
-                let turns = 1 + (peer ? 20 : 0) + (whole || width < 321 ? 1 : 20)
+                let turns =
+                    layers == 0
+                    ? (peer ? 3 : 2) : 1 + (peer ? 20 : 0) + (whole || width < 321 ? 1 : 20)
                 let live = turns + (turns - 1) * spacing
                 XCTAssertGreaterThanOrEqual(
                     try XCTUnwrap(work.batchDecodeTokens(rate: shape)), Double(live))
-                XCTAssertGreaterThanOrEqual(work.decodeTokens, live * 3 * 4)
+                XCTAssertGreaterThanOrEqual(work.decodeTokens, layers == 0 ? live : live * 3 * 4)
             }
             XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1, 320, 64])
             s.finish(id: decoder.id, reason: .length)
