@@ -171,12 +171,10 @@ extension UnitTests {
         }
 
         @Test func taskLocalKillSwitchesDisableTargets() {
-            let probeWeight = MLXArray.zeros([128, 128], dtype: .bfloat16)
             Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
                 #expect(!Inkling2DecodeSwitches.losslessCodecActive)
                 #expect(!Inkling2BytesProjection.active)
                 #expect(!Inkling2BytesProjection.projectionPairsEnabled)
-                #expect(Inkling2BytesProjection.coded(probeWeight) == nil)
             }
 
             Inkling2DecodeSwitches.$paged8Override.withValue(false) {

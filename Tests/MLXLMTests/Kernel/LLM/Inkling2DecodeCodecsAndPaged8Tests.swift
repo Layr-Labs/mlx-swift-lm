@@ -190,6 +190,7 @@ extension KernelTests {
                 // Kill switch / default-off: DARKBLOOM_INKLING2_LOSSLESS_CODEC=0 must bypass coded projection.
                 let rawSmall = try #require(
                     Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                        #expect(Inkling2BytesProjection.coded(w0) == nil)
                         #expect(
                             Inkling2BytesProjection.segmentedProduct(
                                 [x], smallSegments, outType: .bfloat16) == nil)
@@ -927,6 +928,79 @@ extension KernelTests {
                     Self.bitsEqual(fast, classic),
                     "Sliding-window .sequential paged8 l=\(l) (window=1024) must be bit-identical to classic (maxDiff=\(Self.maxAbsDiff(fast, classic)))"
                 )
+            }
+
+            // Part C (`DREL < 16` with `all_in == true`, e.g. `d_rel=4, rel_extent=24, qstart=22`):
+            // Ensures `page_qk_bias_tmax` keeps `simdgroup_multiply_accumulate` uniform across all
+            // 32 lanes when `kr >= DREL` lanes are inactive (preventing M2/paravirt MMA divergence).
+            for dtype in [DType.bfloat16, .float32] {
+                let dRel = 4
+                let relExtent = 24
+                let qh = 2
+                let kvh = 1
+                let hd = 64
+                let qstart = 22
+                let proj4 =
+                    (MLXRandom.normal([dRel, relExtent], key: MLXRandom.key(641)) * 0.25)
+                    .asType(dtype)
+                let kSlab =
+                    (MLXRandom.normal([4, kvh, 16, hd], key: MLXRandom.key(642)) * 0.25)
+                    .asType(dtype)
+                let vSlab =
+                    (MLXRandom.normal([4, kvh, 16, hd], key: MLXRandom.key(643)) * 0.25)
+                    .asType(dtype)
+                let tables4 = MLXArray([Int32(0), 1, 2, 3, 0, 0, 0, 0], [1, 8])
+                let fence4 = MLXArray.zeros([1], dtype: .int32)
+                for l in [1, 2, 5] {
+                    let q4 =
+                        (MLXRandom.normal([1, l, qh, hd], key: MLXRandom.key(UInt64(644 + l)))
+                        * 0.25).asType(dtype)
+                    let kn4 =
+                        (MLXRandom.normal([1, l, kvh, hd], key: MLXRandom.key(UInt64(654 + l)))
+                        * 0.25).asType(dtype)
+                    let vn4 =
+                        (MLXRandom.normal([1, l, kvh, hd], key: MLXRandom.key(UInt64(664 + l)))
+                        * 0.25).asType(dtype)
+                    let r4 =
+                        (MLXRandom.normal([1, l, qh, dRel], key: MLXRandom.key(UInt64(674 + l)))
+                        * 0.25).asType(dtype)
+                    let s4 =
+                        (MLXRandom.normal([1, l, qh], key: MLXRandom.key(UInt64(684 + l))) * 0.25)
+                        .asType(dtype)
+                    eval(proj4, kSlab, vSlab, tables4, fence4, q4, kn4, vn4, r4, s4)
+                    let rows4 = [
+                        Inkling2PagedAttention.Row(queryStart: qstart, base: 0, tableLength: 4)
+                    ]
+                    let cache4 = Inkling2PagedAttention.PagedKV(
+                        keys: kSlab, values: vSlab, tables: tables4, writeFence: fence4)
+                    for kernel in [
+                        Inkling2PagedAttention.Kernel.fused,
+                        Inkling2PagedAttention.Kernel.split,
+                        Inkling2PagedAttention.Kernel.sequential,
+                    ] {
+                        let classic4 = Inkling2DecodeSwitches.$paged8Override.withValue(false) {
+                            Inkling2PagedAttention.attend(
+                                queries: q4, newKeys: kn4, newValues: vn4, relativeStates: r4,
+                                proj: proj4, sinks: s4, cache: cache4, rows: rows4, window: 24,
+                                scale: 1.0 / Float(hd).squareRoot(), write: false,
+                                layout: .tokenMajor, kernel: kernel
+                            ).output
+                        }
+                        let paged84 = Inkling2DecodeSwitches.$paged8Override.withValue(true) {
+                            Inkling2PagedAttention.attend(
+                                queries: q4, newKeys: kn4, newValues: vn4, relativeStates: r4,
+                                proj: proj4, sinks: s4, cache: cache4, rows: rows4, window: 24,
+                                scale: 1.0 / Float(hd).squareRoot(), write: false,
+                                layout: .tokenMajor, kernel: kernel
+                            ).output
+                        }
+                        eval(classic4, paged84)
+                        #expect(
+                            Self.bitsEqual(paged84, classic4),
+                            "DREL=4 all_in paged8 (\(dtype), \(kernel), L=\(l)) must match classic bit-for-bit"
+                        )
+                    }
+                }
             }
         }
 

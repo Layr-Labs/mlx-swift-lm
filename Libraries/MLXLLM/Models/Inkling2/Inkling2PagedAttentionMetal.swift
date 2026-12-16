@@ -741,17 +741,17 @@ enum Inkling2PagedAttentionMetal {
                     const int kr = kc * 8 + fc.y;
                     const bool live = (DREL == 16) || (kr < DREL);
                     const device PT* pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
-                    if (all_in && (DREL == 16 || live)) {
+                    if (all_in) {
                         const int d0a = q0 - (kp0 + fc.x);
                         const int d0b = d0a - 8;
                         frag pfr0, pfr1;
-                        set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));
+                        set_frag(pfr0, live ? float(pr[d0a]) : 0.0f, live ? float(pr[d0a - 1]) : 0.0f);
                         simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
-                        set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));
+                        set_frag(pfr1, live ? float(pr[d0b]) : 0.0f, live ? float(pr[d0b - 1]) : 0.0f);
                         simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
                         if (has_second) {
                             frag pfr2;
-                            set_frag(pfr2, fc.x == 0 ? float(pr[d_extra]) : 0.0f, 0.0f);
+                            set_frag(pfr2, (live && fc.x == 0) ? float(pr[d_extra]) : 0.0f, 0.0f);
                             simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
                         }
                     } else {
@@ -2880,17 +2880,17 @@ enum Inkling2PagedAttentionMetal {
                     const int kr = kc * 8 + fc.y;
                     const bool live = (DREL == 16) || (kr < DREL);
                     const device PT* pr = proj + ((DREL == 16) ? kr : min(kr, DREL - 1)) * REL;
-                    if (all_in && (DREL == 16 || live)) {
+                    if (all_in) {
                         const int d0a = q0 - (kp0 + fc.x);
                         const int d0b = d0a - 8;
                         frag pfr0, pfr1;
-                        set_frag(pfr0, float(pr[d0a]), float(pr[d0a - 1]));
+                        set_frag(pfr0, live ? float(pr[d0a]) : 0.0f, live ? float(pr[d0a - 1]) : 0.0f);
                         simdgroup_multiply_accumulate(a0, rf, pfr0, a0);
-                        set_frag(pfr1, float(pr[d0b]), float(pr[d0b - 1]));
+                        set_frag(pfr1, live ? float(pr[d0b]) : 0.0f, live ? float(pr[d0b - 1]) : 0.0f);
                         simdgroup_multiply_accumulate(a1, rf, pfr1, a1);
                         if (has_second) {
                             frag pfr2;
-                            set_frag(pfr2, fc.x == 0 ? float(pr[d_extra]) : 0.0f, 0.0f);
+                            set_frag(pfr2, (live && fc.x == 0) ? float(pr[d_extra]) : 0.0f, 0.0f);
                             simdgroup_multiply_accumulate(a2, rf, pfr2, a2);
                         }
                     } else {
