@@ -18,7 +18,10 @@
   one-token prompt or one-token final prompt chunk is decode-shaped but still
   computes prompt tokens, so it never receives an offer (`EngineLoopV2`,
   `CBv2CertifiedTokens`, `DefaultSamplerV2`, plus the model's
-  `request.decodePhase` check).
+  `request.decodePhase` check). EngineV2 can still launch one optimistic
+  chained-decode successor before finalizing, which is pure decode and is
+  discarded at `maxTokens`; the tests record offers to assert only
+  decode-phase offers occur and the prefill step itself never offers.
 - `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1` enables it; **unset or `0` (default)
   runs the parent path unchanged** with no head built, no proxy allocated and
   no kernel compiled. `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1` is the
@@ -27,7 +30,11 @@
 - Scope: tied (`lmHead == nil`), non-tensor-parallel Gemma 4 models with a
   quantized 8-bit affine group-64 bf16 tied embedding, hidden width a multiple
   of 256, vocab multiple of 8 and softcap > 0; certified steps are
-  `rows == 1` greedy only. Top-k/top-p/min-p on sampled rows, penalties, logit
+  `rows == 1` greedy only. The production catalog
+  `gemma-4-26b-qat-4bit` checkpoint has a 4-bit group-64 tied embedding and is
+  explicitly unsupported in v1: gate on is an exact no-op there
+  (`certified_support == false`, no head build, no offers, zero certified
+  steps, parent-identical tokens). Top-k/top-p/min-p on sampled rows, penalties, logit
   bias, logprobs, token constraints, reasoning budgets, prefill, MTP
   verify/draft and vision prefill never take the offer and stay on the full
   projection; temperature-only and rows > 1 offers count a fallback and stay
