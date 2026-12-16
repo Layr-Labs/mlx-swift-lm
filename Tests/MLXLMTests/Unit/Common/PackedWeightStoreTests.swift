@@ -66,7 +66,7 @@ extension UnitTests {
             #expect(residencies[firstLazy...].allSatisfy { $0 == .lazy })
             #expect(
                 header.tensors[firstLazy].name
-                    == "model.layers.0.mlp.switch_mlp.gate_up_proj.weight")
+                    == "model.layers.0.mlp.switch_mlp.down_proj.scales")
 
             let file = try PackedWeightFile(url: url)
             #expect(file.header == header)
