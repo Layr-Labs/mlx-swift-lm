@@ -21,6 +21,16 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     /// whatever 256-token-aligned range ends land. Engine-queue owned, created with a request's
     /// first staged checkpoint and removed with its staged list.
     var retentions: [CBv2RequestID: CBv2CheckpointRetention] = [:]
+    /// Rolling terminal generated-token captures, newest last, kept beside
+    /// prompt retention so a terminal boundary never displaces a prompt
+    /// checkpoint. At most two: a refused deepest publication still leaves the
+    /// one below it eligible to write.
+    var terminalPositions: [CBv2RequestID: [Int]] = [:]
+    /// Test seam; production reads `CBv2TerminalGeneratedCheckpoint.enabled`.
+    var terminalGeneratedEnabledOverride: Bool?
+    var terminalGeneratedEnabled: Bool {
+        terminalGeneratedEnabledOverride ?? CBv2TerminalGeneratedCheckpoint.enabled
+    }
     /// Staged window copies share the slot's ordinary admission ceiling
     /// (`AdmissionV2.reserveTransient`). Over 1/16 of that capacity a donor
     /// gives up its first, then its fork target, and always keeps its rolling
@@ -147,6 +157,10 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         staged[requestID]?.isEmpty == false
     }
 
+    func hasTerminalCheckpoint(requestID: CBv2RequestID) -> Bool {
+        terminalPositions[requestID]?.isEmpty == false
+    }
+
     /// The retention verdicts for this request so far, or a fresh plan when
     /// nothing is staged yet. Read-only: state is stored at commit. `stride`
     /// is the historical stride, which names the fork target ahead of
@@ -192,7 +206,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         hintTokens: Int? = nil, resumedAt: Int = 0,
         nativeWork: CBv2NativeCompletePrefixWork? = nil,
-        prefix: CBv2CheckpointManifestPrefix? = nil
+        prefix: CBv2CheckpointManifestPrefix? = nil,
+        terminalGenerated: Bool = false
     ) -> [MLXArray] {
         guard codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
             !codec.historicalRecurrent, !isClosed,
@@ -273,6 +288,22 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
             let captured = CBv2CapturedCompleteCheckpoint(
                 checkpoint: checkpoint, reservation: reservation, captureWork: nativeWork)
             try nativeWork?.retain(arrays: checkpoint.evaluationRoots, owners: [captured])
+            if terminalGenerated {
+                var kept = terminalPositions[requestID] ?? []
+                var checkpoints = staged[requestID] ?? []
+                if kept.count >= 2 {
+                    let oldest = kept.removeFirst()
+                    if let index = checkpoints.firstIndex(where: { $0.position == oldest }) {
+                        let previous = checkpoints.remove(at: index)
+                        retireCaptured(previous, requestID: requestID)
+                    }
+                }
+                checkpoints.append(captured)
+                staged[requestID] = checkpoints
+                kept.append(position)
+                terminalPositions[requestID] = kept
+                return checkpoint.evaluationRoots
+            }
             var verdicts = self.retention(
                 requestID: requestID, stride: nil, hintTokens: hintTokens, resumedAt: resumedAt)
             let retired = Set(verdicts.commit(position))
@@ -301,6 +332,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         completion: @escaping @Sendable () -> Void
     ) -> Bool {
         retentions.removeValue(forKey: requestID)
+        terminalPositions.removeValue(forKey: requestID)
         guard let captures = staged.removeValue(forKey: requestID) else { return false }
         if let nativeWork {
             do {
@@ -341,6 +373,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         // a later request can diverge before that deeper endpoint.
         var captures = staged.removeValue(forKey: intent.requestID) ?? []
         retentions.removeValue(forKey: intent.requestID)
+        terminalPositions.removeValue(forKey: intent.requestID)
         captures.sort { ($0.position ?? 0) > ($1.position ?? 0) }
         if let nativeWork {
             do {
