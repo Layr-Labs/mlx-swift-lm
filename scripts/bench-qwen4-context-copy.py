@@ -9,13 +9,16 @@ path (`DARKBLOOM_QWEN4_MTP_CONTEXT_COPY=0`). Every arm runs the production CBv2
 slot with embedded MTP enabled.
 
 For each prompt the harness checks that the generated token IDs are identical
-across arms and repeats under greedy decoding (sampled runs preserve the target
-distribution, not token identity), validates model/backend/weight/runtime
-constancy, excludes failed cells from stats while keeping a partial summary,
-derives acceptance and timing metrics from the provider's JSON report, and
-writes raw reports plus a summary (JSON and Markdown) after scrubbing inherited
-DARKBLOOM_* variables. It also gates on a copy witness and records host/env
-pins. See docs/qwen4/context-copy-bench.md for the measurement protocol.
+across arms and repeats under .exact acceptance (the built-in default), for
+greedy and fixed-seed sampled rows alike: the target verifies drafts and the
+keyed sampler draws per output index. Only .typical acceptance is non-exact
+(greedy still exact; sampled rows not token-identical). The harness validates
+model/backend/weight/runtime constancy, excludes failed cells from stats while
+keeping a partial summary, derives acceptance/timing metrics and 95% bootstrap
+CIs, gates on a copy witness, scrubs inherited DARKBLOOM_* variables (including
+DARKBLOOM_MTP_ACCEPTANCE), and records host diagnostics, provenance pins and
+peak RSS. See docs/qwen4/context-copy-bench.md for the measurement protocol
+and statistical decision rule.
 
 The default command is:
 
@@ -28,8 +31,8 @@ metrics, no warmup batch) or --bench-cmd to substitute another invocation that
 prints one of the two provider JSON report schemas.
 
 `--self-test` exercises parsing, ABBA ordering, guard/env handling, run
-validation, parity and summary logic end to end against a stub benchmark
-command; it needs no model, GPU or provider build.
+validation, parity, bootstrap statistics and summary logic end to end against a
+stub benchmark command; it needs no model, GPU or provider build.
 """
 
 from __future__ import annotations
@@ -44,8 +47,10 @@ import io
 import json
 import os
 import platform
+import random
 import re
 import shlex
+import signal
 import shutil
 import statistics
 import subprocess
@@ -69,6 +74,9 @@ DEFAULT_MODEL = "qwen4-35b-a3b"
 DEFAULT_MAX_TOKENS = 256
 DEFAULT_TIMEOUT = 1800
 DEFAULT_LOCK_FILE = str(Path(tempfile.gettempdir()) / "darkbloom-gpu-bench.lock")
+BOOTSTRAP_RESAMPLES = 2000
+BOOTSTRAP_SEED = 20261216
+MIN_DECISION_PROMPTS_PER_STRATUM = 20
 
 
 class HarnessError(Exception):
@@ -105,6 +113,33 @@ def finite_number(value: Any) -> float | None:
     if isinstance(value, (int, float)) and value == value and abs(value) != float("inf"):
         return float(value)
     return None
+
+
+def percentile(sorted_values: list[float], fraction: float) -> float:
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    position = fraction * (len(sorted_values) - 1)
+    lower = int(position)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    weight = position - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
+def bootstrap_median_ci(
+    values: list[float],
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> list[float] | None:
+    clean = [float(value) for value in values if value is not None and value == value]
+    if len(clean) < 2:
+        return None
+    rng = random.Random(seed)
+    medians: list[float] = []
+    for _ in range(resamples):
+        sample = rng.choices(clean, k=len(clean))
+        medians.append(float(statistics.median(sample)))
+    medians.sort()
+    return [percentile(medians, 0.025), percentile(medians, 0.975)]
 
 
 def run_order(cycle: int) -> list[tuple[str, str]]:
@@ -515,6 +550,7 @@ def normalize_report(report: dict[str, Any]) -> dict[str, Any]:
             "e2e_tps": e2e_tps,
             "e2e_tps_source": "derived_from_ttft_and_decode_tps",
             "peak_mlx_memory_bytes": finite_number(report.get("peakMLXMemoryBytes")),
+            "peak_mlx_memory_bytes_source": "not_reported_by_runtime_concurrency_schema",
             "mtp_requested": bool(report.get("mtpRequested")),
             "mtp_active": bool(cell.get("mtpActive")),
             "mtp": mtp,
@@ -559,6 +595,7 @@ def normalize_report(report: dict[str, Any]) -> dict[str, Any]:
             "e2e_tps": e2e_tps,
             "e2e_tps_source": "measured_total_ms",
             "peak_mlx_memory_bytes": finite_number(report.get("peakMLXMemoryBytes")),
+            "peak_mlx_memory_bytes_source": "provider_runtime_generation_report",
             "mtp_requested": bool(report.get("mtpRequested")),
             "mtp_active": bool(report.get("mtpActive")),
             "mtp": mtp,
@@ -573,23 +610,55 @@ def normalize_report(report: dict[str, Any]) -> dict[str, Any]:
 # MARK: - Run loop
 
 
+def time_wrapper() -> list[str]:
+    candidate = "/usr/bin/time" if Path("/usr/bin/time").exists() else shutil.which("time")
+    if not candidate:
+        return []
+    flag = "-l" if sys.platform == "darwin" else "-v"
+    return [candidate, flag]
+
+
+def parse_peak_rss_bytes(stderr: str) -> int | None:
+    match = re.search(r"(?m)^\s*(\d+)\s+maximum resident set size", stderr)
+    if match:
+        return int(match.group(1))
+    match = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", stderr)
+    if match:
+        return int(match.group(1)) * 1024
+    match = re.search(r"(?m)^\s*(\d+)\s+peak memory footprint", stderr)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def run_bench(
     argv: list[str], env: dict[str, str], timeout: int, cwd: str | None
-) -> tuple[str, str, int]:
+) -> tuple[str, str, int, int | None]:
+    wrapped = time_wrapper() + argv
     try:
-        completed = subprocess.run(
-            argv,
+        process = subprocess.Popen(
+            wrapped,
             env=env,
             cwd=cwd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as error:
-        raise HarnessError(f"benchmark timed out after {timeout}s: {shlex.join(argv)}", EXIT_BENCH) from error
     except OSError as error:
         raise HarnessError(f"benchmark could not start: {error}", EXIT_BENCH) from error
-    return completed.stdout, completed.stderr, completed.returncode
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        process.communicate()
+        raise HarnessError(
+            f"benchmark timed out after {timeout}s: {shlex.join(argv)}", EXIT_BENCH
+        ) from error
+    return stdout or "", stderr or "", process.returncode, parse_peak_rss_bytes(stderr or "")
 
 
 def validate_run(record: dict[str, Any], expected_model: str, expected_backend: str) -> list[str]:
@@ -707,17 +776,20 @@ def aggregate_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
     records = [record for record in records if record.get("valid", False)]
 
     def summarize_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        decode_values = [r["decode_tps"] for r in subset if r["decode_tps"] is not None]
+        e2e_values = [r["e2e_tps"] for r in subset if r["e2e_tps"] is not None]
+        ttft_values = [r["ttft_ms"] for r in subset if r["ttft_ms"] is not None]
         return {
             "runs": len(subset),
-            "decode_tps_median": median(
-                [r["decode_tps"] for r in subset if r["decode_tps"] is not None]
-            ),
-            "e2e_tps_median": median(
-                [r["e2e_tps"] for r in subset if r["e2e_tps"] is not None]
-            ),
-            "ttft_ms_median": median(
-                [r["ttft_ms"] for r in subset if r["ttft_ms"] is not None]
-            ),
+            "decode_tps_median": median(decode_values),
+            "decode_tps_ci95": bootstrap_median_ci(decode_values),
+            "decode_tps_min": min(decode_values) if decode_values else None,
+            "decode_tps_max": max(decode_values) if decode_values else None,
+            "e2e_tps_median": median(e2e_values),
+            "e2e_tps_ci95": bootstrap_median_ci(e2e_values),
+            "ttft_ms_median": median(ttft_values),
+            "ttft_ms_min": min(ttft_values) if ttft_values else None,
+            "ttft_ms_max": max(ttft_values) if ttft_values else None,
             "total_ms_median": median(
                 [r["total_ms"] for r in subset if r["total_ms"] is not None]
             ),
@@ -794,6 +866,13 @@ def aggregate_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
                 key: median([ratio[key] for ratio in pairs.values() if key in ratio])
                 for key in ratio_keys
             },
+            "paired_ratio_median_ci95": {
+                key: bootstrap_median_ci([ratio[key] for ratio in pairs.values() if key in ratio])
+                for key in ratio_keys
+            },
+            "paired_prompt_count": {
+                key: sum(1 for ratio in pairs.values() if key in ratio) for key in ratio_keys
+            },
         }
     overall = {
         "runs": len(records),
@@ -803,6 +882,10 @@ def aggregate_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
         "paired_ratio_median": {
             key: median(values) for key, values in paired_ratios_all.items()
         },
+        "paired_ratio_median_ci95": {
+            key: bootstrap_median_ci(values) for key, values in paired_ratios_all.items()
+        },
+        "paired_prompt_count": {key: len(values) for key, values in paired_ratios_all.items()},
     }
     return {"strata": strata, "overall": overall}
 
@@ -822,9 +905,10 @@ def summary_markdown(summary: dict[str, Any]) -> str:
         f"- Weight aggregate SHA-256: `{summary['weight_hash']}`",
         f"- Mode: {summary['mode']}  max_tokens: {summary['max_tokens']}  cycles: {summary['cycles']}",
         f"- Arms: default = `{SWITCH_KEY}` unset; off = `{SWITCH_KEY}=0`",
-        f"- Token identity: **{summary['parity']}** across every arm and repeat",
+        f"- Token identity: **{summary['parity']}** across every arm and repeat under .exact acceptance "
+        "(greedy and fixed-seed sampled; inherited DARKBLOOM_MTP_ACCEPTANCE scrubbed)",
         "",
-        "| stratum | prompts | runs | decode TPS off | decode TPS default | paired ratio | TTFT ms off | TTFT ms default | accept off | accept default | copy rounds (default) | copy share (default) |",
+        "| stratum | prompts | runs | decode TPS off | decode TPS default | paired ratio [95% CI] | TTFT ms off | TTFT ms default | accept off | accept default | copy rounds (default) | copy share (default) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for stratum in sorted(summary["strata"]):
@@ -832,6 +916,10 @@ def summary_markdown(summary: dict[str, Any]) -> str:
         off = entry["arms"]["off"]
         on = entry["arms"]["default"]
         ratio = entry["paired_ratio_median"].get("decode_tps")
+        ratio_ci = (entry.get("paired_ratio_median_ci95") or {}).get("decode_tps")
+        ratio_text = format_metric(ratio, 3)
+        if ratio_ci:
+            ratio_text += f" [{format_metric(ratio_ci[0], 3)}, {format_metric(ratio_ci[1], 3)}]"
         lines.append(
             "| {stratum} | {prompts} | {runs} | {off_tps} | {on_tps} | {ratio} | {off_ttft} | {on_ttft} | {off_acc} | {on_acc} | {copy_total} | {copy_share} |".format(
                 stratum=stratum,
@@ -839,7 +927,7 @@ def summary_markdown(summary: dict[str, Any]) -> str:
                 runs=off["runs"] + on["runs"],
                 off_tps=format_metric(off["decode_tps_median"], 1),
                 on_tps=format_metric(on["decode_tps_median"], 1),
-                ratio=format_metric(ratio, 3),
+                ratio=ratio_text,
                 off_ttft=format_metric(off["ttft_ms_median"], 0),
                 on_ttft=format_metric(on["ttft_ms_median"], 0),
                 off_acc=format_metric(off["acceptance_rate_median"], 3),
@@ -852,20 +940,36 @@ def summary_markdown(summary: dict[str, Any]) -> str:
     off, on = overall["arms"]["off"], overall["arms"]["default"]
     manifest = summary.get("manifest", {})
     host = manifest.get("host") or {}
+    pins = manifest.get("pins") or {}
     witness = summary.get("copy_witness") or {}
+    statistics = summary.get("statistics") or {}
+    overall_ci = overall.get("paired_ratio_median_ci95") or {}
+    thermal = (host.get("thermal") or "").replace("\n", "; ")[:240] or None
     lines.extend(
         [
             "",
             f"- Host: {manifest.get('host', {}).get('nodename')} chip={host.get('chip')} "
             f"memory_bytes={host.get('memory_bytes')} os={host.get('os_version')} "
-            f"loadavg={host.get('loadavg')}",
+            f"loadavg={host.get('loadavg')} uptime={host.get('uptime')} "
+            f"disk_free_bytes={host.get('disk_free_bytes')} thermal={thermal}",
+            f"- Pins: script_repo_git_sha={pins.get('script_repo_git_sha')} "
+            f"source_repo_git_sha={pins.get('source_repo_git_sha')} "
+            f"weights_path={pins.get('weights_path')} metallib_sha256={pins.get('metallib_sha256')} "
+            f"binary_sha256={manifest.get('binary_sha256')} config_sha256={manifest.get('config_sha256')}",
             f"- Constancy: {json.dumps(summary.get('constancy') or {}, sort_keys=True)}",
-            f"- Paired ratios (default/off) median: decode TPS "
-            f"{format_metric(overall['paired_ratio_median']['decode_tps'])}, "
-            f"e2e TPS (derived in concurrency mode) {format_metric(overall['paired_ratio_median']['e2e_tps'])}, "
-            f"TTFT {format_metric(overall['paired_ratio_median']['ttft_ms'])}, "
-            f"acceptance {format_metric(overall['paired_ratio_median']['acceptance_rate'])}, "
-            f"committed/round {format_metric(overall['paired_ratio_median']['committed_per_round'])}",
+            f"- Paired ratios (default/off) median [95% CI]: decode TPS "
+            f"{format_metric(overall['paired_ratio_median']['decode_tps'])} {overall_ci.get('decode_tps')}, "
+            f"e2e TPS (derived in concurrency mode) {format_metric(overall['paired_ratio_median']['e2e_tps'])} {overall_ci.get('e2e_tps')}, "
+            f"TTFT {format_metric(overall['paired_ratio_median']['ttft_ms'])} {overall_ci.get('ttft_ms')}, "
+            f"acceptance {format_metric(overall['paired_ratio_median']['acceptance_rate'])} {overall_ci.get('acceptance_rate')}, "
+            f"committed/round {format_metric(overall['paired_ratio_median']['committed_per_round'])} {overall_ci.get('committed_per_round')}",
+            f"- Statistics: {statistics.get('bootstrap_resamples')} bootstrap resamples, seed "
+            f"{statistics.get('bootstrap_seed')}; decision_ready={statistics.get('decision_ready')} "
+            f"(requires >= {statistics.get('min_decision_prompts_per_stratum')} prompts per stratum; "
+            "pilot runs are directional only)",
+            f"- Memory: provider peakMLXMemoryBytes max={manifest.get('peak_mlx_memory_bytes_max')} "
+            "(runtime-generation report only; concurrency schema omits it), "
+            f"peak_rss_bytes max={manifest.get('peak_rss_bytes_max')} (/usr/bin/time)",
             f"- Overall acceptance rate median: off {format_metric(off['acceptance_rate_median'])}, "
             f"default {format_metric(on['acceptance_rate_median'])}; committed/round: "
             f"off {format_metric(off['committed_per_round_median'])}, "
@@ -881,9 +985,10 @@ def summary_markdown(summary: dict[str, Any]) -> str:
             "- Stats exclude invalid runs; invalid-run details are listed below. Provider benchmark "
             "runs with prefix cache disabled: these are cold-request numbers, and restored-prefix "
             "requests currently lose copy history (R1), so cold-only gain cannot justify default-on.",
-            "- PRIVACY: raw reports/, runs.jsonl, summary.json and logs/ contain generated token IDs, "
-            "raw generated text, provider prompt token IDs/text, and env values (--env). Keep them in "
-            "lab-private scratch; do not publish or pass secrets via --env.",
+            "- PRIVACY: raw reports/, runs.jsonl and logs/ contain generated token IDs, raw generated "
+            "text and provider prompt token IDs/text; env.json records --env values and metadata; "
+            "summary records omit generated/prompt tokens and text. Keep all output in lab-private "
+            "scratch; do not publish or pass secrets via --env.",
         ]
     )
     if summary.get("invalid_runs"):
@@ -914,7 +1019,7 @@ def sha256_optional(path_text: str | None) -> str | None:
         return None
 
 
-def host_snapshot() -> dict[str, Any]:
+def host_snapshot(anchor: Path | None = None) -> dict[str, Any]:
     info: dict[str, Any] = {
         "nodename": os.uname().nodename,
         "platform": platform.platform(),
@@ -928,13 +1033,56 @@ def host_snapshot() -> dict[str, Any]:
         ("chip", ["sysctl", "-n", "machdep.cpu.brand_string"]),
         ("memory_bytes", ["sysctl", "-n", "hw.memsize"]),
         ("os_version", ["sw_vers", "-productVersion"]),
+        ("uptime", ["uptime"]),
+        ("thermal", ["pmset", "-g", "therm"]),
     ):
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip()
+            completed = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            out = completed.stdout.strip()
             info[key] = out or None
         except (OSError, subprocess.SubprocessError):
             info[key] = None
+    disk_anchor = anchor or Path.cwd()
+    try:
+        usage = shutil.disk_usage(disk_anchor)
+        info["disk_anchor"] = str(disk_anchor)
+        info["disk_free_bytes"] = usage.free
+        info["disk_total_bytes"] = usage.total
+    except OSError:
+        info["disk_anchor"] = str(disk_anchor)
+        info["disk_free_bytes"] = None
+        info["disk_total_bytes"] = None
     return info
+
+
+def git_head_sha(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = completed.stdout.strip()
+    return sha if completed.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+
+def pins_snapshot(args: argparse.Namespace) -> dict[str, Any]:
+    script_repo = Path(__file__).resolve().parent.parent
+    source_repo = Path(args.source_repo).expanduser().resolve() if args.source_repo else None
+    weights_path = Path(args.weights_path).expanduser().resolve() if args.weights_path else None
+    metallib = Path(args.metallib).expanduser().resolve() if args.metallib else None
+    return {
+        "script_repo": str(script_repo),
+        "script_repo_git_sha": git_head_sha(script_repo),
+        "source_repo": str(source_repo) if source_repo else None,
+        "source_repo_git_sha": git_head_sha(source_repo),
+        "weights_path": str(weights_path) if weights_path else None,
+        "metallib": str(metallib) if metallib else None,
+        "metallib_sha256": sha256_optional(str(metallib)) if metallib else None,
+    }
 
 
 def run_measurement(args: argparse.Namespace) -> int:
@@ -971,7 +1119,9 @@ def run_measurement(args: argparse.Namespace) -> int:
                         load_before = list(os.getloadavg())
                     except OSError:
                         load_before = None
-                    stdout, stderr, code = run_bench(argv, env, args.timeout, args.cwd)
+                    stdout, stderr, code, peak_rss = run_bench(
+                        argv, env, args.timeout, args.cwd
+                    )
                     try:
                         load_after = list(os.getloadavg())
                     except OSError:
@@ -984,6 +1134,7 @@ def run_measurement(args: argparse.Namespace) -> int:
                     base_record = {
                         "loadavg_before": load_before,
                         "loadavg_after": load_after,
+                        "peak_rss_bytes": peak_rss,
                         "stratum": case.stratum,
                         "prompt_id": case.prompt_id,
                         "prompt_file": str(case.path),
@@ -1084,15 +1235,25 @@ def run_measurement(args: argparse.Namespace) -> int:
         invalid_runs.append("copy witness: " + reason)
 
     stats = aggregate_stats(records)
+    decision_ready = bool(stats["strata"]) and all(
+        entry["prompts"] >= MIN_DECISION_PROMPTS_PER_STRATUM
+        for entry in stats["strata"].values()
+    )
     first = parseable[0] if parseable else {}
     peak_memory = [
         record["peak_mlx_memory_bytes"]
         for record in valid_records
         if record.get("peak_mlx_memory_bytes") is not None
     ]
+    peak_rss = [
+        record["peak_rss_bytes"]
+        for record in valid_records
+        if record.get("peak_rss_bytes") is not None
+    ]
     manifest = {
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "host": host_snapshot(),
+        "host": host_snapshot(out_dir),
+        "pins": pins_snapshot(args),
         "guard": guard_status,
         "switch": SWITCH_KEY,
         "arms": {"default": "unset (on for qwen4_moe*)", "off": f"{SWITCH_KEY}=0"},
@@ -1114,6 +1275,7 @@ def run_measurement(args: argparse.Namespace) -> int:
         "config_sha256": sha256_optional(args.config),
         "script_sha256": sha256_optional(__file__),
         "peak_mlx_memory_bytes_max": max(peak_memory) if peak_memory else None,
+        "peak_rss_bytes_max": max(peak_rss) if peak_rss else None,
         "command_template": args.bench_cmd
         or shlex.join(default_bench_argv(args, Path("<prompt>"), render_date)),
     }
@@ -1132,6 +1294,13 @@ def run_measurement(args: argparse.Namespace) -> int:
         "invalid_runs": invalid_runs,
         "copy_witness": witness,
         "constancy": constancy,
+        "statistics": {
+            "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+            "bootstrap_seed": BOOTSTRAP_SEED,
+            "ci": "95% percentile bootstrap of prompt-level paired ratios / run-level medians",
+            "min_decision_prompts_per_stratum": MIN_DECISION_PROMPTS_PER_STRATUM,
+            "decision_ready": decision_ready,
+        },
         "strata": stats["strata"],
         "overall": stats["overall"],
         "manifest": manifest,
@@ -1179,6 +1348,9 @@ args = parser.parse_args()
 text = open(args.prompt_file, encoding="utf-8").read()
 seed = hashlib.sha256(text.encode()).hexdigest()
 arm = os.environ.get("DARKBLOOM_QWEN4_MTP_CONTEXT_COPY", "unset")
+if os.environ.get("STUB_SLEEP") == "1":
+    import time
+    time.sleep(10)
 if os.environ.get("STUB_FAIL") == "1" and arm == "0":
     print("stub failure", file=sys.stderr)
     sys.exit(7)
@@ -1335,6 +1507,9 @@ def self_test() -> int:
     expect(run_order(1) == [("off", "p0"), ("default", "p1"), ("default", "p2"), ("off", "p3")], "BAAB order")
     expect(median([1.0, 3.0, 2.0]) == 2.0, "median")
     expect(finite_number(float("nan")) is None, "NaN rejected")
+    expect(bootstrap_median_ci([1.0]) is None, "bootstrap CI requires n>=2")
+    ci = bootstrap_median_ci([1.0, 2.0, 3.0])
+    expect(ci is not None and ci[0] <= 2.0 <= ci[1], "bootstrap median CI contains median")
     cfg_args = build_parser().parse_args(["--config", "/tmp/x.toml"])
     cfg_argv = default_bench_argv(cfg_args, Path("/tmp/p.txt"), "2026-12-16")
     expect(
@@ -1400,9 +1575,18 @@ def self_test() -> int:
                "summary records omit generated tokens and text")
         manifest = json.loads((out / "env.json").read_text(encoding="utf-8"))
         expect(manifest["host"]["chip"] is not None or "platform" in manifest["host"], "host snapshot recorded")
+        expect("uptime" in manifest["host"] and "disk_free_bytes" in manifest["host"] and "thermal" in manifest["host"],
+               "host uptime/thermal/disk snapshot recorded")
         expect(len(manifest["script_sha256"]) == 64 and manifest["constancy"]["model_id"] == ["qwen4-35b-a3b"],
                "manifest pins script hash and constancy")
+        expect("pins" in manifest and "script_repo_git_sha" in manifest["pins"] and "weights_path" in manifest["pins"],
+               "provenance pins recorded")
         expect(manifest["env"]["forced_defaults"] == {"MLX_ENABLE_TF32": "0"}, "manifest records forced env defaults")
+        expect(summary["statistics"]["decision_ready"] is False, "pilot run marked not decision-ready")
+        expect("decode_tps" in summary["overall"]["paired_ratio_median_ci95"], "paired ratio CI recorded")
+        expect("decode_tps_ci95" in summary["overall"]["arms"]["default"], "arm median CI recorded")
+        if time_wrapper():
+            expect(concurrency_records[0]["peak_rss_bytes"] > 0, "peak RSS captured via time wrapper")
         valid_record = dict(concurrency_records[0])
         expect(validate_run(valid_record, "qwen4-35b-a3b", "paged") == [], "valid record passes validation")
         bad_model = dict(valid_record, model_id="other-model")
@@ -1445,6 +1629,14 @@ def self_test() -> int:
 
         code, out = run_case("bad-env", ["--env", f"{SWITCH_KEY}=1"])
         expect(code == EXIT_USAGE, "env cannot override switch arm")
+
+        held_lock = temp / "held.lock"
+        held_lock.write_text("held", encoding="utf-8")
+        code, out = run_case("host-locked", ["--host-lock", str(held_lock)])
+        expect(code == EXIT_GUARD, f"host lock exits 5 (got {code})")
+
+        code, out = run_case("timeout", ["--env", "STUB_SLEEP=1", "--timeout", "1"])
+        expect(code == EXIT_BENCH, f"benchmark timeout exits 6 (got {code})")
 
         code, out = run_case("no-copy", ["--env", "STUB_NO_COPY=1"])
         expect(code == EXIT_INVALID_RUN, f"zero copy witness exits 3 (got {code})")
@@ -1508,6 +1700,7 @@ def self_test() -> int:
         expect(rel_code == EXIT_OK, f"relative prompt works with --cwd (got {rel_code})")
         rel_record = json.loads((temp / "relative-out" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
         expect(Path(rel_record["prompt_file"]).is_absolute(), "prompt path resolved absolute before --cwd")
+        expect(sorted(path.name for path in rel_dir.iterdir()) == ["rel.txt"], "harness writes only under --out-dir")
 
     print(f"self-test OK: {len(checks)} checks passed")
     return EXIT_OK
@@ -1539,6 +1732,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--render-date", help="fixed template date YYYY-MM-DD (default: UTC today)")
     parser.add_argument("--darkbloom-bin", default="darkbloom", help="path to the companion provider binary")
     parser.add_argument("--config", help="provider TOML config path passed as -c")
+    parser.add_argument("--source-repo", help="companion provider checkout path (records its git HEAD)")
+    parser.add_argument("--weights-path", help="staged model snapshot path (recorded pin)")
+    parser.add_argument("--metallib", help="metallib path (records its SHA-256)")
     parser.add_argument("--bench-cmd", help="override command template; placeholders: {model} {max_tokens} "
                         "{prompt_file} {render_date} {mode} {darkbloom_bin} {config_args}")
     parser.add_argument("--env", action="append", default=[], help="extra env KEY=VALUE (repeatable)")

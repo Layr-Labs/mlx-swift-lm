@@ -9,8 +9,12 @@
   round and the `controllerFallbacks.context_copy` witness, validates
   model/backend/weight/runtime constancy, excludes failed cells from stats while
   keeping a partial summary, scrubs inherited `DARKBLOOM_*` incl. MTP controls,
-  and gates on a copy witness. `--self-test` exercises parsing, guard, env,
-  validation, parity and summary logic against a stub without a model or GPU.
+  gates on a copy witness, records host diagnostics (uptime/thermal/disk/load),
+  provenance pins (repo/weights/metallib) and peak RSS, and reports 95%
+  bootstrap CIs with a `decision_ready` flag. Token parity is enforced for
+  greedy and fixed-seed sampled rows under `.exact` acceptance (the default),
+  not just greedy. `--self-test` exercises parsing, guard, env, validation,
+  parity, statistics and summary logic against a stub without a model or GPU.
 - `docs/qwen4/context-copy-bench.md` records the current implementation and
   scope gate, existing telemetry gaps, the qualification protocol and runbook,
   and static risks (prefix-restore dropping copy history confirmed on the
