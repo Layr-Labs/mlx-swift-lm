@@ -22,6 +22,8 @@ enum Gemma4FusedNorms {
     /// A test or bench's own choice (nil: the environment's).
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+    /// Tests only: observes a model prepare() call before the gate check.
+    @TaskLocal static var prepareObserverForTesting: (@Sendable () -> Void)?
 
     /// GPU families where the kernels were checked against MLX's norm on
     /// real weights (M5). Others keep the unfused ops.

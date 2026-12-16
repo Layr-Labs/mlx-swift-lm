@@ -10,6 +10,11 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 @testable import MLXNN
+@testable import MLXVLM
+
+private final class KernelTuningGuardPrepareCounter: @unchecked Sendable {
+    var calls = 0
+}
 
 private enum KernelTuningGuardOracle {
     static func alias(_ x: MLXArray) -> MLXArray {
@@ -483,7 +488,7 @@ extension KernelTests {
             let configJSON = """
                 {
                   "model_type": "gemma4_text",
-                  "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
+                  "hidden_size": 192, "num_hidden_layers": 2, "intermediate_size": 384,
                   "num_attention_heads": 4, "head_dim": 16, "global_head_dim": 32,
                   "num_key_value_heads": 2, "num_global_key_value_heads": 1,
                   "num_kv_shared_layers": 0, "hidden_size_per_layer_input": 0,
@@ -500,14 +505,96 @@ extension KernelTests {
             let config = try JSONDecoder().decode(
                 Gemma4Configuration.self, from: Data(wrapped.utf8))
             let model = Gemma4Model(config)
-            try model.prepare()
-            try model.textModel.prepare()
+            let width = model.textModel.configuration.hiddenSize
+            #expect(width == 192)
             // The text model stays the only command-buffer limits provider.
             #expect(
                 !(model is CBv2DecodeCommandBufferLimitsProviding),
                 "wrapper limits stay off until gated by M5 evidence")
             #expect(
                 model.textModel is CBv2DecodeCommandBufferLimitsProviding)
+
+            let normDtype = try #require(
+                model.textModel.parameters().flattened().first {
+                    $0.0.hasSuffix(".norm.weight") && !$0.0.contains(".layers.")
+                }?.1.dtype)
+            let counter = KernelTuningGuardPrepareCounter()
+            let verified = KernelTuningGuardOracle.verifiedFusedNormsHost
+            if verified {
+                #expect(
+                    !KernelTuningGuardOracle.hasFusedNormsResult(width: width, dtype: normDtype))
+            }
+            let observer: @Sendable () -> Void = { counter.calls += 1 }
+            try Gemma4FusedNorms.$prepareObserverForTesting.withValue(observer) {
+                try Gemma4FusedNorms.$enabledOverride.withValue(true) {
+                    try model.prepare()
+                }
+            }
+            #expect(
+                counter.calls == 1, "wrapper prepare() must reach Gemma4TextModel.prepare()")
+            if verified {
+                #expect(
+                    KernelTuningGuardOracle.hasFusedNormsResult(width: width, dtype: normDtype),
+                    "prepare() must warm fused norms when the TaskLocal override enables them")
+            }
+        }
+
+        @Test("MLXVLM Gemma4 wrapper forwards prepare() to the text model")
+        func vlmWrapperForwardsPrepare() throws {
+            let json = """
+                {
+                  "model_type": "gemma4",
+                  "image_token_id": 100,
+                  "video_token_id": 101,
+                  "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": 64,
+                    "num_hidden_layers": 1,
+                    "intermediate_size": 128,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 32,
+                    "global_head_dim": 32,
+                    "vocab_size": 128,
+                    "vocab_size_per_layer_input": 0,
+                    "rms_norm_eps": 1e-6,
+                    "sliding_window": 16,
+                    "sliding_window_pattern": 1,
+                    "layer_types": ["full_attention"],
+                    "tie_word_embeddings": true,
+                    "hidden_size_per_layer_input": 0,
+                    "num_kv_shared_layers": 0,
+                    "use_double_wide_mlp": false,
+                    "enable_moe_block": false,
+                    "attention_k_eq_v": true
+                  },
+                  "vision_config": {
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": 8,
+                    "rms_norm_eps": 1e-6,
+                    "patch_size": 8,
+                    "position_embedding_size": 64,
+                    "default_output_length": 4,
+                    "pooling_kernel_size": 2
+                  }
+                }
+                """
+            let config = try JSONDecoder().decode(
+                MLXVLM.Gemma4Configuration.self, from: Data(json.utf8))
+            let model = MLXVLM.Gemma4(config)
+            let counter = KernelTuningGuardPrepareCounter()
+            let observer: @Sendable () -> Void = { counter.calls += 1 }
+            try Gemma4FusedNorms.$prepareObserverForTesting.withValue(observer) {
+                try model.prepare()
+            }
+            #expect(
+                counter.calls == 1, "VLM wrapper prepare() must reach Gemma4TextModel.prepare()")
+            #expect(model.textModel is CBv2DecodeCommandBufferLimitsProviding)
+            #expect(!(model is CBv2DecodeCommandBufferLimitsProviding))
         }
 
         @Test("masked embedder structured gather keeps [B,L,vocab] shape and min-1 sentinel")
