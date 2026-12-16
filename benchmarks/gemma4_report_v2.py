@@ -2,7 +2,7 @@
 """Report generator and receipt validator for the Gemma 4 certified LM-head v2 ABBA bench.
 
 Reads a JSONL file where each line is a `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON object
-(see benchmarks/gemma4-certified-lm-head-v2.sh and d/docs-proposal.md) augmented with
+(see benchmarks/gemma4-certified-lm-head-v2.sh and docs/engine-v2/gemma4-certified-head.md)
 `config`, `cell`, `order`, `repetition`, `label`, and `schema_version` (>= 2).
 Writes a markdown report and exits 1 if any eligibility/order/token-equality check fails.
 
@@ -70,7 +70,8 @@ def validate_cell(r, configs):
     if not isinstance(cfg, str) or not cfg:
         errors.append("missing config")
         return errors
-    if r.get("schema_version", 0) < 2:
+    sv = r.get("schema_version", 0)
+    if not _is_int(sv) or sv < 2:
         errors.append("schema_version must be >= 2")
     for field in REQUIRED_FIELDS:
         if field not in r:

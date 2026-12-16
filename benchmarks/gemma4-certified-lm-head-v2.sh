@@ -41,10 +41,11 @@
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_PROMPT_TOKENS=<int>
 #
 # The v2 test must load the model once, run `rows` concurrent decode requests through
-# EngineV2 + CBv2DefaultSampler (one greedy run at temperature 0 and one sampled run at
-# temperature 0.7 with fixed per-row seeds derived from BENCH_SEED, each maxTokens=steps)
-# and print one `GEMMA4_CERTIFIED_HEAD_RECEIPT {json}` line with schema_version=2 and the
-# per-row token arrays/per-run counters documented in d/docs-proposal.md.
+# EngineV2 + CBv2DefaultSampler (one greedy run at temperature 0 with maxTokens=steps and
+# one sampled run at temperature 0.7 with fixed per-row seeds derived from BENCH_SEED and
+# maxTokens=min(steps, 64)) and print one `GEMMA4_CERTIFIED_HEAD_RECEIPT {json}` line
+# with schema_version=2 and the per-row token arrays/per-run counters documented in
+# docs/engine-v2/gemma4-certified-head.md.
 #
 # Usage:
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=/path/to/gemma-4-26b-8bit \
@@ -311,7 +312,7 @@ run_real_cell() {
     local log="$TMPDIR/${rep}-${order}-${cfg}-${cell}.log"
     echo "  [rep $rep order $order] $cfg/$cell" >&2
     local cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
-        "$SWIFT_BIN" test -c release --build-system native --jobs 4 --disable-automatic-resolution
+        "$SWIFT_BIN" test --package-path "$ROOT" -c release --build-system native --jobs 4 --disable-automatic-resolution
         --filter "$FILTER")
     if ! "${cmd[@]}" "${EXTRA_ARGS[@]}" >"$log" 2>&1; then
         echo "error: cell $cfg/$cell failed; log follows:" >&2
@@ -391,7 +392,7 @@ def simulate(entry, bump=False):
         "label": f"{cfg}:{cell}", "rows": rows,
         "bench_temperature": temp, "multi_row": multi, "seed": seed,
         "prompt_tokens": int(env["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_PROMPT_TOKENS"]),
-        "steps": steps, "sampled_steps": steps,
+        "steps": steps, "sampled_steps": min(steps, 64),
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),

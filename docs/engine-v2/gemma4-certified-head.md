@@ -22,7 +22,7 @@ certified path behaves as v1 (single greedy row only).
 | switch | default | meaning | accepts |
 |---|---|---|---|
 | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` | off | `1` opts Gemma 4 into the certified seam (`cbv2SupportsCertifiedTokens`, lazy head build/warm at engine construction, certified decode steps) | `1`/`true`/`yes`/`on` (trimmed, case-insensitive); any other value, including unset, `0`, `false`, `off`, `no`, is off (`Gemma4CertifiedHeadGate.parse`) |
-| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` | off | with the parent gate on, permits certified decode steps with `2...min(8, device safe row limit)` rows; without it only `rows == 1` is certified | same truthy words |
+| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` | off | with the parent gate on, permits certified decode steps with `2...min(8, device safe row limit)` rows (row limit capped at 7 on aligned vocabularies 2048...8192); without it only `rows == 1` is certified | same truthy words |
 | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE` | off | with the parent gate on, permits temperature-only sampled rows (`greedy == false`) through the exact score-bound race proof using the sampler's own temperature divisor and noise tensor; without it sampled rows decline the offer | same truthy words |
 | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK` | off | test/benchmark switch: with the gate on, every offer is declined before the head runs, no head is built or warmed, and the full projection runs with the offer counted as a fallback | same truthy words; test-only |
 | `DARKBLOOM_CERTIFIED_TOKENS` | on | existing seam-wide switch: `0` disables `CBv2CertifiedTokenRequest` for every model | existing semantics |
@@ -69,11 +69,15 @@ runs unchanged:
   `maxRows` is 1 unless `_MULTI_ROW=1`, in which case it is at most
   `Gemma4CertifiedHead.maximumBatchRows = 8`. `safeBatchRows` reproduces MLX's
   `get_qmv_batch_limit` for this geometry and chip class (parsed from
-  `GPU.deviceInfo().architecture`) and returns 1 on an unknown chip, so a
-  multi-row step never leaves the vector-kernel row range where the full head's
-  arithmetic changes. The offer's row count and vocabulary must match and
+  `GPU.deviceInfo().architecture`) and returns 1 on an unknown chip, then caps
+  the result at 7 when `allowed >= 8`, `columns % 64 == 0`, `vocabulary % 64 == 0`
+  and `2048 <= vocabulary <= 8192`. At `M == 8`, an aligned output width of
+  2048...8192 rows is eligible for MLX's NAX split-K quantized matmul route, so
+  the cap keeps the exact stage on the full head's vector-kernel path. The
+  offer's hidden shape, dtype, row count, vocabulary and hidden width must match
+  (`Gemma4CertifiedHeadGate.supportsGeometry`), and
   `Gemma4BatchDecodeProjection.active` must be false
-  (`Gemma4CertifiedHeadGate.supportsGeometry`);
+  (`Gemma4TextModel.certifiedLogits`);
 - the step is entirely in the decode phase (`request.decodePhase`): the engine
   only offers when every row of the step feeds a generated token, so a
   one-token prompt or a one-token final prompt chunk (decode-shaped but still
@@ -84,10 +88,11 @@ runs unchanged:
 - every row is either greedy (`greedy[r] == true`) or temperature-only
   (`greedy[r] == false`); a sampled row requires `_TEMPERATURE=1`. For sampled
   rows the offer's `temperature` (when non-nil) must be float32 with one value
-  per row, finite and `> 0` (nil means divisor 1), and `noise` must be a
-  float32 `[rows, vocab]` tensor whose entries are finite and `> 0` (the
-  sampler's own `Exp(1)` noise). Mixed greedy/sampled rows are allowed when
-  every row's proof succeeds;
+  per row, finite and `>= 1e-5` (nil means divisor 1 for all rows), and
+  `noise` must be a float32 `[rows, vocab]` tensor whose entries are finite and
+  within `[2^-33, 2^24]` inclusive (the sampler's own `Exp(1)` noise). Every
+  noise entry is checked, including entries of greedy rows in a mixed offer.
+  Mixed greedy/sampled rows are allowed when every row's proof succeeds;
 - the head built successfully and warmed; a build failure is cached and every
   later step falls back.
 
@@ -170,7 +175,7 @@ rows.
    to full-logit bounds `L_{r,j} <= F_{r,j} <= U_{r,j}`.
 4. **Row scores.**
    - Greedy rows score on the full logit: `lo = L`, `hi = U`, margin 0.
-   - Temperature-only rows (`T_r > 0` divisor, `noise_{r,j} > 0` Exp(1))
+   - Temperature-only rows (`T_r >= 1e-5` divisor, `noise_{r,j}` in `[2^-33, 2^24]` Exp(1))
      score on `s_{r,j} = F_{r,j} / T_r - ln(noise_{r,j})`. The sampler's
      `argmax(softmax(F / T) / noise)` is the same ordering in exact
      arithmetic; the bounds map through the score arithmetic with Inkling2's
@@ -183,7 +188,7 @@ rows.
      Gemma softcap range `|F| <= softcap`, so `8*cap/T` is `240/T` at cap 30):
      it covers `fast::exp` (`(3 + 2|y|) ulp`), the softmax normalizer and
      three roundings, because the normalizer is never known.
-   - A non-finite temperature, noise, score or bound declines the whole step.
+   - A temperature below `1e-5`, a noise entry outside `[2^-33, 2^24]`, or a non-finite temperature, noise, score or bound declines the whole step.
 5. **Candidates and readbacks.** One host sync reads the upper-score bounds
    for all rows plus each row's `max_j sLo_{r,j}` and validity flags. Rows are
    candidates when `sHi_{r,j} >= bestLower_r - margin_r` (`margin_r = 0` for
@@ -191,9 +196,10 @@ rows.
    `excludedMax_r` is their largest `sHi`). The **union** of candidate rows
    across all rows is capped at `candidateCapacity` (default 65,536); exceeding
    the cap returns an uncertified selection rather than truncating the proof.
-   Candidates are padded to a multiple of 8 rows with a repeated index, and an
-   extra 8-row pad is added when the width is a multiple of 64 so the exact
-   stage never becomes eligible for MLX's NAX split-K route at `M >= 8`. The
+   Candidates are padded to a multiple of 8 rows with a repeated index; when that
+   multiple-of-8 padded width is a multiple of 64, an extra 8-row pad is added
+   (making the padded width `% 64 == 8`) so the exact stage at `M >= 8` with a
+   2048...8192-row width never becomes eligible for MLX's NAX split-K route. The
    selection has three synchronous host readbacks: (1) hidden norms and, for
    sampled steps, the temperature values; (2) the upper-score bounds, per-row
    best lower score and validity; (3) the gathered exact-stage arrays below.
@@ -243,7 +249,8 @@ softcap run unchanged.
 ## Limitations
 
 - **Rows and sampling limits.** v1 certified `rows == 1` greedy only. With
-  `_MULTI_ROW=1`, rows `2...min(8, safeBatchRows)` can certify; with
+  `_MULTI_ROW=1`, rows `2...min(8, safeBatchRows)` can certify (safeBatchRows
+  caps at 7 on aligned vocabularies 2048...8192); with
   `_TEMPERATURE=1`, temperature-only sampled rows (including mixed batches) can
   certify. A step with any unproven row, candidate-cap overflow, non-finite
   hidden/norm/noise/score, a tie, or a margin miss runs the full projection for

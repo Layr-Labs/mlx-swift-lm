@@ -54,7 +54,7 @@ def make_receipt(cfg_name, cell, order=1, repetition=1, steps=16, seed=1729):
         "seed": seed,
         "prompt_tokens": 64,
         "steps": steps,
-        "sampled_steps": steps,
+        "sampled_steps": min(steps, 64),
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),
@@ -173,7 +173,7 @@ META = {
     "steps": "128",
     "prompt_tokens": "64",
     "repeats": "1",
-    "filter": "Gemma4CertifiedHeadRealModelTests/testRealModelABBAReceiptV2",
+    "filter": "Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2",
     "dry_run": False,
 }
 
