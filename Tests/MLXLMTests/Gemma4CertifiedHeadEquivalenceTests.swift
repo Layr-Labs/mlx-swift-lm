@@ -5,6 +5,7 @@ import MLXHuggingFace
 import MLXLMCommon
 import MLXNN
 import MLXRandom
+import Tokenizers
 import XCTest
 
 @_spi(GemmaEncoder) @testable import MLXLLM
@@ -700,8 +701,8 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
             ("repetition", CBv2SamplingParams(temperature: 0.7, repetitionPenalty: 1.3, seed: 3)),
             ("frequency", CBv2SamplingParams(temperature: 0.7, frequencyPenalty: 0.5, seed: 3)),
             ("presence", CBv2SamplingParams(temperature: 0.7, presencePenalty: 0.5, seed: 3)),
-            ("bias", CBv2SamplingParams(temperature: 0.7, logitBias: [3: 2], seed: 3)),
-            ("logprobs", CBv2SamplingParams(temperature: 0.7, topLogprobs: 2, seed: 3)),
+            ("bias", CBv2SamplingParams(temperature: 0.7, seed: 3, logitBias: [3: 2])),
+            ("logprobs", CBv2SamplingParams(temperature: 0.7, seed: 3, topLogprobs: 2)),
         ]
         let greedy: [(String, CBv2SamplingParams)] = [
             ("greedy-bias", CBv2SamplingParams(temperature: 0, logitBias: [3: 2])),
