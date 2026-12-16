@@ -1113,18 +1113,15 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             let needsGrid =
                 (model as? any CBv2HistoricalAttentionCheckpointProviding)?
                 .cbv2RequiresHistoricalPrefillGrid == true
-            let guardedText =
-                needsGrid && schedulerConfig.maxConcurrentRequests == 1
-                && mtpDriver == nil && checkpointQuantization == nil
-                && pagedCheckpointConfig.quantization == nil
             let codec = CBv2CompleteCheckpointCodec(
                 identity: completePrefixCache.identity, layerKinds: layerKinds,
                 recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
                 assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
                 checkpointQuantization: checkpointQuantization,
-                historicalPrefillPolicy: guardedText
-                    ? .widthOneText(schedulerConfig)
-                    : (needsGrid ? .recompute : .ordinary))
+                historicalPrefillPolicy: .select(
+                    schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
+                    quantizedCheckpoint: checkpointQuantization != nil,
+                    quantizedPages: pagedCheckpointConfig.quantization != nil))
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)

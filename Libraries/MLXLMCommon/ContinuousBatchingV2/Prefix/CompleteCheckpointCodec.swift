@@ -27,6 +27,15 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         case fixed(Int)
         case recompute
 
+        static func select(
+            _ config: CBv2SchedulerConfig, needsGrid: Bool, hasMTP: Bool,
+            quantizedCheckpoint: Bool, quantizedPages: Bool
+        ) -> Self {
+            guard needsGrid else { return .ordinary }
+            guard !hasMTP, !quantizedCheckpoint, !quantizedPages else { return .recompute }
+            return widthOneText(config)
+        }
+
         static func widthOneText(_ config: CBv2SchedulerConfig) -> Self {
             // An optional stripe is selected anew every step. A younger waiter
             // can change even the first cold forward that a restore would skip.

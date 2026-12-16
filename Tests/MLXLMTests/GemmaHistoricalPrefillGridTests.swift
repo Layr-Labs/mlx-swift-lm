@@ -5,6 +5,28 @@ import Testing
 @testable import MLXLMCommon
 
 @Suite struct GemmaHistoricalPrefillGridTests {
+    @Test func engineRecomputesUnguardedGridSensitiveHistory() {
+        typealias Policy = CBv2CompleteCheckpointCodec.HistoricalPrefillPolicy
+        func policy(
+            grid: Bool = true, concurrency: Int = 1, mtp: Bool = false,
+            checkpoint: Bool = false, pages: Bool = false
+        ) -> Policy {
+            let config = CBv2SchedulerConfig(
+                maxConcurrentRequests: concurrency, maxBatchedTokensPerStep: 4096,
+                prefillChunkSize: 2048, soloPrefillStripeTokens: nil)
+            return Policy.select(
+                config, needsGrid: grid, hasMTP: mtp,
+                quantizedCheckpoint: checkpoint, quantizedPages: pages)
+        }
+        #expect(policy() == .fixed(2048))
+        #expect(policy(concurrency: 2) == .recompute)
+        #expect(policy(mtp: true) == .recompute)
+        #expect(policy(checkpoint: true) == .recompute)
+        #expect(policy(pages: true) == .recompute)
+        #expect(policy(grid: false) == .ordinary)
+        #expect(policy(grid: false, concurrency: 2, mtp: true, pages: true) == .ordinary)
+    }
+
     @Test func onlyFixedTextPartitionsCanSkipColdForwards() {
         typealias Policy = CBv2CompleteCheckpointCodec.HistoricalPrefillPolicy
         var config = CBv2SchedulerConfig()
