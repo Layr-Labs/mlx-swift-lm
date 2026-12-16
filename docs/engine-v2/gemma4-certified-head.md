@@ -378,6 +378,111 @@ switches are read cleanly:
 - `fallback-r1`: rows 1 greedy, gate on + `FORCE_FALLBACK=1` with sub-switches
   off.
 
+### v2 receipt schema
+
+Each real cell process prints one line:
+
+```text
+GEMMA4_CERTIFIED_HEAD_RECEIPT {json}
+```
+
+`benchmarks/gemma4-certified-lm-head-v2.sh` takes the last such line, strips
+the prefix, adds the shell fields below, and appends the object to its
+results JSONL. `benchmarks/gemma4_report_v2.py` reads that file plus a separate
+meta JSON. The tables below describe the fields emitted by
+`Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2`; `config`,
+`cell`, `label`, `order` and `repetition` are added by the shell, and the
+dry-run/self-test simulator mirrors the same schema.
+
+**Test-emitted receipt fields**
+
+| field | JSON type | meaning |
+|---|---|---|
+| `schema_version` | int | Receipt schema version; `2` for the v2 harness. |
+| `mode` | string | Bench cell mode from `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MODE`: `baseline`, `certified` or `fallback`; equals `cell`. |
+| `seed` | int | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_SEED` (default `1729`): synthetic prompt seed and base for per-row sampled seeds (`seed + row`). Added in `040b0c53`. |
+| `rows` | int | Concurrent decode rows: `1`, `2` or `4`; matches the config geometry. |
+| `bench_temperature` | bool | Config-level `BENCH_TEMPERATURE` flag (true for `temp-*` configs, including their baseline cells); not the in-process switch state. |
+| `multi_row` | bool | Config-level `BENCH_MULTI_ROW` flag (true for `greedy-r2`/`greedy-r4`/`temp-r4`, including their baseline cells); not the in-process switch state. |
+| `gate_enabled` | bool | In-process `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` gate state. |
+| `force_fallback` | bool | In-process `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK` state. |
+| `certified_support` | bool | `Gemma4TextModel.cbv2SupportsCertifiedTokens` (geometry and parent gate). |
+| `multi_row_enabled` | bool | In-process `_MULTI_ROW` sub-switch state. |
+| `temperature_enabled` | bool | In-process `_TEMPERATURE` sub-switch state. |
+| `prompt_tokens` | int | Synthetic prompt length. |
+| `steps` | int | Greedy run `maxTokens`. |
+| `sampled_steps` | int | Sampled run `maxTokens`: `min(steps, 64)`. |
+| `greedy_rows_tokens` | `[[int]]` | Per-row greedy token IDs; outer list length `rows`, each row non-empty and at most `steps` tokens (a run may stop early on EOS). |
+| `sampled_rows_tokens` | `[[int]]` | Per-row fixed-seed T=0.7 sampled token IDs; outer list length `rows`, each row non-empty and at most `sampled_steps` tokens. |
+| `greedy_rows_token_hashes` | `[string]` | Lowercase hex SHA-256 of each greedy row's little-endian `UInt32` token bytes; length `rows`. |
+| `sampled_rows_token_hashes` | `[string]` | Same hash for each sampled row; length `rows`. |
+| `greedy_token_count` | int | Sum of greedy row token counts. Added in `040b0c53`. |
+| `sampled_token_count` | int | Sum of sampled row token counts. Added in `040b0c53`. |
+| `greedy_decode_tps` | number | Greedy aggregate generated tokens per second of decode wall span. |
+| `greedy_per_row_decode_tps` | number | Greedy median per-row decode tokens per second. |
+| `greedy_decode_steps_per_second` | number | Greedy decode steps per second. |
+| `sampled_decode_tps` | number | Sampled run aggregate decode tokens per second. |
+| `sampled_per_row_decode_tps` | number | Sampled run median per-row decode tokens per second. |
+| `sampled_decode_steps_per_second` | number | Sampled run decode steps per second. |
+| `greedy_certified_steps` | int | Engine `certifiedTokenSteps` fulfilled during the greedy run. |
+| `greedy_certified_rows` | int | Engine `certifiedTokenRows` fulfilled during the greedy run. |
+| `sampled_certified_steps` | int | Engine certified steps during the sampled run (total minus greedy). |
+| `sampled_certified_rows` | int | Engine certified rows during the sampled run (total minus greedy). |
+| `greedy_offers` | int | Model certified-seam per-step offers counted during the greedy run. |
+| `greedy_certified` | int | Greedy offers fulfilled by the certified head (all-or-nothing per step). |
+| `greedy_fallbacks` | int | Greedy offers declined to the full projection. |
+| `sampled_offers` | int | Model certified-seam per-step offers counted during the sampled run. |
+| `sampled_certified` | int | Sampled offers fulfilled by the certified head. |
+| `sampled_fallbacks` | int | Sampled offers declined to the full projection. |
+| `certified_steps` | int | Cumulative engine certified steps across both runs. |
+| `certified_rows` | int | Cumulative engine certified rows across both runs. |
+| `offers` | int | Sum of greedy and sampled `offers`. |
+| `certified` | int | Sum of greedy and sampled `certified`. |
+| `fallbacks` | int | Sum of greedy and sampled `fallbacks`. |
+| `head_builds` | int | `certifiedHead.buildCount`: `0` for baseline/fallback cells, `1` for a certified cell. |
+| `head_built` | bool | `certifiedHead.isBuilt`. |
+| `mlx_peak_memory_bytes` | int | `MLX.Memory.peakMemory` from before `EngineV2` construction (head build/warm included) through the end of the sampled run; model load is excluded. |
+| `candidate_rows_last` | int | Exact-stage candidate rows of the most recent fulfilled certified step across both runs; not cleared between runs and not cleared by fallback steps (`0` if none). |
+| `candidate_rows_sum` | int | Sum of exact-stage candidate rows over all fulfilled certified steps in both runs. |
+
+**Shell-added receipt fields**
+
+| field | JSON type | meaning |
+|---|---|---|
+| `config` | string | Config name from `--configs` (`greedy-r1`, `greedy-r2`, `greedy-r4`, `temp-r1`, `temp-r4`, `fallback-r1`). |
+| `cell` | string | Cell mode (`baseline`, `certified` or `fallback`); equals the test's `mode` for a real receipt. |
+| `label` | string | `"{config}:{cell}"`. |
+| `order` | int | Mirrored ABBA position `1...4` within a repetition. |
+| `repetition` | int | Repetition number `1...repeats`. |
+
+**Field notes**
+
+- **Config geometry and treatment.** The canonical table lives in
+  `CONFIG_SPECS` in `benchmarks/gemma4_report_v2.py` and in `config_spec` in
+  the benchmark script: `greedy-r1` (rows 1, T 0, multi-row 0, treatment
+  `certified`), `greedy-r2` (2, 0, 1, `certified`), `greedy-r4` (4, 0, 1,
+  `certified`), `temp-r1` (1, 1, 0, `certified`), `temp-r4` (4, 1, 1,
+  `certified`), and `fallback-r1` (1, 0, 0, `fallback`). The parser rejects
+  unknown configs, geometry mismatches, disallowed cells and non-mirrored
+  ABBA order.
+- **Config flags versus runtime switches.** For baseline cells of temperature
+  or multi-row configs, `bench_temperature`/`multi_row` stay true (they
+  describe the config geometry passed in `BENCH_*`), while `gate_enabled`,
+  `multi_row_enabled` and `temperature_enabled` are false (the in-process
+  switches are off). For certified cells the sub-switch flags match the config;
+  for fallback cells `gate_enabled`, `force_fallback` and `certified_support`
+  are true and both sub-switches are false.
+- **JSON types.** The real test, simulator and parser fixtures emit JSON
+  booleans for all flag fields, JSON integers for row/step/seed/counters/peak/
+  memory/candidate fields, finite JSON numbers for the six timing fields, and
+  arrays for tokens and hashes. The parser checks these types, rejects non-finite
+  timings, enforces `sampled_steps == min(steps, 64)`, token lengths at most the
+  step budgets, token-count sums, required/non-negative counters, head build
+  counts, baseline/fallback zero counters and multi-row step coverage, and
+  rejects missing, wrong-typed or malformed fields through validation errors.
+  `greedy_rows_token_hashes`/`sampled_rows_token_hashes` and `head_built` are
+  informational.
+
 The v2 script/parser self-checks (`bash -n`, `python3
 benchmarks/test_gemma4_report_v2.py`, `--dry-run`, `--self-test`) validate the
 harness logic only; they are not measurements. The real cells invoke
