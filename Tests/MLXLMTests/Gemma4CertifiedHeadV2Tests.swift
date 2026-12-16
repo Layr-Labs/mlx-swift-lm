@@ -624,6 +624,10 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             Device.defaultDevice().deviceType == .gpu,
             "certified head kernels require the GPU")
         let mode = environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MODE"] ?? "certified"
+        guard mode == "baseline" || mode == "certified" || mode == "fallback" else {
+            XCTFail("unknown bench mode: \(mode)")
+            return
+        }
         let rows = Int(environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_ROWS"] ?? "") ?? 1
         let benchTemperature =
             environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_TEMPERATURE"] == "1"
@@ -667,9 +671,9 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             let prompt = gemma4V2SyntheticPrompt(
                 length: promptTokens, seed: seed, vocabSize: vocab)
             let harness = Gemma4V2RealHarness(textModel)
-            let engine = gemma4V2RealEngine(model: harness, layerKinds: kinds)
             textModel.certifiedTokenStats.reset()
             MLX.Memory.peakMemory = 0
+            let engine = gemma4V2RealEngine(model: harness, layerKinds: kinds)
             let greedyRequests = (0 ..< rows).map { index in
                 CBv2Request(
                     id: CBv2RequestID(UInt64(9001 + index)), promptTokens: prompt,
@@ -719,12 +723,23 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             if mode == "certified" {
                 XCTAssertGreaterThan(greedySteps, 0, "certified cell greedy must certify")
                 XCTAssertGreaterThan(greedySnapshot.certified, 0)
+                if rows > 1 {
+                    XCTAssertGreaterThan(
+                        greedyCertifiedRows, greedySteps,
+                        "multi-row greedy cell must certify multi-row steps")
+                }
                 if benchTemperature {
                     XCTAssertGreaterThan(
                         totalSteps - greedySteps, 0,
                         "temperature cell sampled run must certify")
-                    XCTAssertGreaterThan(
-                        totalRows - greedyCertifiedRows, 0)
+                    let sampledStepsCertified = totalSteps - greedySteps
+                    let sampledRowsCertified = totalRows - greedyCertifiedRows
+                    XCTAssertGreaterThan(sampledRowsCertified, 0)
+                    if rows > 1 {
+                        XCTAssertGreaterThan(
+                            sampledRowsCertified, sampledStepsCertified,
+                            "multi-row sampled cell must certify multi-row steps")
+                    }
                 } else {
                     XCTAssertEqual(
                         totalSteps - greedySteps, 0,
@@ -745,6 +760,7 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             let receipt: [String: Any] = [
                 "schema_version": 2,
                 "mode": mode,
+                "seed": Int(seed),
                 "rows": rows,
                 "bench_temperature": benchTemperature,
                 "multi_row": benchMultiRow,
@@ -760,6 +776,8 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
                 "sampled_rows_tokens": sampledTokens,
                 "greedy_rows_token_hashes": greedyTokens.map(gemma4V2TokenHash),
                 "sampled_rows_token_hashes": sampledTokens.map(gemma4V2TokenHash),
+                "greedy_token_count": greedyTokens.reduce(0) { $0 + $1.count },
+                "sampled_token_count": sampledTokens.reduce(0) { $0 + $1.count },
                 "greedy_decode_tps": greedyMetrics.aggregateTPS,
                 "greedy_per_row_decode_tps": greedyMetrics.perRowTPS,
                 "greedy_decode_steps_per_second": greedyMetrics.stepsPerSecond,
@@ -795,7 +813,9 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
 }
 
 /// Test-only wrapper forwarding the certified seam with per-run telemetry.
-private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenModel {
+private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenModel,
+    CBv2DecodeCommandBufferLimitsProviding, CBv2PackedPrefillSteppableModel
+{
     let model: Gemma4TextModel
     private let lock = NSLock()
     private var last = 0
@@ -816,6 +836,25 @@ private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenM
     }
     var cbv2CertifiedVocabularySize: Int { model.cbv2CertifiedVocabularySize }
     func cbv2WarmCertifiedTokens() { withGate { model.cbv2WarmCertifiedTokens() } }
+    var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.decodeCommandBufferLimits
+    }
+    var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.speculativeCommandBufferLimits
+    }
+    var supportsPackedPrefill: Bool { model.cbv2SupportsPackedPrefill }
+    var supportsPackedMultimodalPrefill: Bool { model.cbv2SupportsPackedMultimodalPrefill }
+
+    func prefill(
+        tokens: MLXArray, inputEmbeddings: MLXArray?, caches: [CBv2AttendingLayerCache],
+        requirement: CBv2PrefillRequirement
+    ) -> MLXArray {
+        withGate {
+            model.cbv2Prefill(
+                tokens, inputEmbedding: inputEmbeddings,
+                cache: caches.map { $0 as! any KVCache }, requirement: requirement)
+        }
+    }
 
     func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         let out = withGate {
@@ -837,7 +876,6 @@ private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenM
     func takeTelemetry() -> (last: Int, sum: Int) {
         lock.withLock {
             let snapshot = (last, sum)
-            last = 0
             sum = 0
             return snapshot
         }

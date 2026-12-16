@@ -170,6 +170,13 @@ def validate_cell(r, configs):
             errors.append("rows > 1 certified cell requires MULTI_ROW=1")
         if r["rows"] == 1 and r["multi_row_enabled"]:
             errors.append("rows == 1 must not set MULTI_ROW=1")
+        if r["rows"] > 1:
+            if r["greedy_certified_rows"] <= r["greedy_certified_steps"]:
+                errors.append("multi-row greedy cell certified no multi-row steps")
+            if r["bench_temperature"] and (
+                r["sampled_certified_rows"] <= r["sampled_certified_steps"]
+            ):
+                errors.append("multi-row sampled cell certified no multi-row steps")
     else:
         errors.append(f"unknown cell {cell!r}")
     return errors
