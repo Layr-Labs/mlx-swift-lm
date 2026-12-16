@@ -117,18 +117,25 @@ final class CBv2DeadlineCohortTests: XCTestCase {
             }
             precondition(step < 30)
         }
-        observe(
-            tokens, w.scheduledTokens,
-            Double(prefill) / Double(grid) + service,
-            Double(w.prefillTokens) / Double(grid)
-                + w.batchDecodeTokens(rate: shape)!)
+        let policy = CBv2FirstTokenDeadlineAdmission(
+            deadline: ContinuousClock.now + .seconds(60),
+            conservativePrefillTokensPerSecond: Double(grid), conservativeDecodeTokensPerSecond: 1,
+            decodeRateShape: shape)
+        let price = EngineLoopV2.priceFirstTokenWork(
+            w, request: s.record(for: target)!.request,
+            reusedPrefix: false, targetComputedTokens: 0, admission: policy, calibratedSeconds: nil,
+            idle: false, clock: .continuous)
+        guard case .bounded(_, let duration) = price else { fatalError("unbounded service") }
+        let seconds =
+            Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        observe(tokens, w.scheduledTokens, Double(prefill) / Double(grid) + service, seconds)
     }
 
     func testCohortSweep() throws {
         var cases = 0
         try sweep { live, forecast, shaped, price in
             XCTAssertGreaterThanOrEqual(forecast, live, "case \(cases)")
-            XCTAssertGreaterThanOrEqual(price, shaped, "case \(cases)")
+            XCTAssertGreaterThanOrEqual(price + 1e-10, shaped, "case \(cases)")
             cases += 1
         }
         XCTAssertEqual(cases, 2304)
@@ -138,58 +145,65 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         for grid in [2048, 4096] {
             for layers in [0, 2] {
                 for hold in [0, 2] {
-                    var config = CBv2SchedulerConfig(
-                        maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
-                        prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, maxWaiting: 16)
-                    config.decodeStepsBetweenPrefillChunks = hold
-                    let s = SchedulerV2(config: config)
-                    s.fixedPrefillChunkGrid = grid
-                    s.disarmsSoloStripe = true
-                    s.projectsCheckpointGrid = true
-                    s.mixedPrefillLayers = layers
-                    let ids = (1 ... 3).map { CBv2RequestID(UInt64($0)) }
-                    for key in ids {
+                    for canStop in [false, true] {
+                        var config = CBv2SchedulerConfig(
+                            maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
+                            prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, maxWaiting: 16)
+                        config.decodeStepsBetweenPrefillChunks = hold
+                        let s = SchedulerV2(config: config)
+                        s.fixedPrefillChunkGrid = grid
+                        s.disarmsSoloStripe = true
+                        s.projectsCheckpointGrid = true
+                        s.mixedPrefillLayers = layers
+                        let ids = (1 ... 3).map { CBv2RequestID(UInt64($0)) }
+                        for key in ids {
+                            try s.enqueue(
+                                CBv2Request(
+                                    id: key, promptTokens: Array(repeating: 3, count: 10),
+                                    maxTokens: key == ids.first ? 6 + 3 * hold : 200,
+                                    stopTokens: canStop ? [99] : []))
+                        }
+                        for _ in 0 ..< 2 {
+                            _ = s.plan()
+                            s.markPendingSamples(ids: ids)
+                            for key in ids { s.recordSampled(id: key, token: 4) }
+                        }
+                        s.speculationDepthCeiling = { min(3, 8 / max(1, $0) - 1) }
+                        s.speculationDraftTokenUpperBound = 3
+                        s.speculationPlanner = { [weak s] _ in s?.record(for: ids[0]) == nil ? 3 : 1
+                        }
+                        let target = CBv2RequestID(4)
                         try s.enqueue(
                             CBv2Request(
-                                id: key, promptTokens: Array(repeating: 3, count: 10),
-                                maxTokens: key == ids.first ? 6 + 3 * hold : 200))
+                                id: target, promptTokens: Array(repeating: 7, count: grid * 4),
+                                maxTokens: 8))
+                        let row = try XCTUnwrap(s.record(for: target))
+                        let clock = CBv2SchedFakeClock().clock
+                        let policy = CBv2FirstTokenDeadlineAdmission(
+                            deadline: clock.now() + .seconds(9 + 3 * hold),
+                            conservativePrefillTokensPerSecond: Double(grid),
+                            conservativeDecodeTokensPerSecond: 1,
+                            decodeRateShape: .init(batchRows: 3, tokensPerStep: 1, stepWidth: 2))
+                        func price() -> CBv2FirstTokenProjectedWork {
+                            guard
+                                case .bounded(let w, _) = s.firstTokenWorkProjection(
+                                    for: target, mirrorsSpeculationDepth: true)
+                            else { return .unbounded() }
+                            return EngineLoopV2.priceFirstTokenWork(
+                                w, request: row.request, reusedPrefix: false,
+                                targetComputedTokens: 0,
+                                admission: policy, calibratedSeconds: nil, idle: false, clock: clock
+                            )
+                        }
+                        var work = price()
+                        XCTAssertFalse(
+                            s.selectDeadlinePrefill(
+                                for: row, start: 0, admission: policy, clock: clock, work: &work,
+                                reproject: price))
+                        guard case .bounded(_, let duration) = work else { return XCTFail() }
+                        let expected = canStop ? (hold == 0 ? 11 : 23) : (hold == 0 ? 10 : 19)
+                        XCTAssertEqual(duration, .seconds(expected))
                     }
-                    for _ in 0 ..< 2 {
-                        _ = s.plan()
-                        s.markPendingSamples(ids: ids)
-                        for key in ids { s.recordSampled(id: key, token: 4) }
-                    }
-                    s.speculationDepthCeiling = { min(3, 8 / max(1, $0) - 1) }
-                    s.speculationDraftTokenUpperBound = 3
-                    s.speculationPlanner = { [weak s] _ in s?.record(for: ids[0]) == nil ? 3 : 1 }
-                    let target = CBv2RequestID(4)
-                    try s.enqueue(
-                        CBv2Request(
-                            id: target, promptTokens: Array(repeating: 7, count: grid * 4),
-                            maxTokens: 8))
-                    let row = try XCTUnwrap(s.record(for: target))
-                    let clock = CBv2SchedFakeClock().clock
-                    let policy = CBv2FirstTokenDeadlineAdmission(
-                        deadline: clock.now() + .seconds(9 + 3 * hold),
-                        conservativePrefillTokensPerSecond: Double(grid),
-                        conservativeDecodeTokensPerSecond: 1,
-                        decodeRateShape: .init(batchRows: 3, tokensPerStep: 1, stepWidth: 2))
-                    func price() -> CBv2FirstTokenProjectedWork {
-                        guard
-                            case .bounded(let w, _) = s.firstTokenWorkProjection(
-                                for: target, mirrorsSpeculationDepth: true)
-                        else { return .unbounded() }
-                        return EngineLoopV2.priceFirstTokenWork(
-                            w, request: row.request, reusedPrefix: false, targetComputedTokens: 0,
-                            admission: policy, calibratedSeconds: nil, idle: false, clock: clock)
-                    }
-                    var work = price()
-                    XCTAssertFalse(
-                        s.selectDeadlinePrefill(
-                            for: row, start: 0, admission: policy, clock: clock, work: &work,
-                            reproject: price))
-                    guard case .bounded(_, let duration) = work else { return XCTFail() }
-                    XCTAssertGreaterThanOrEqual(duration, .seconds(hold == 0 ? 10 : 19))
                 }
             }
         }

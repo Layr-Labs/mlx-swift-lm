@@ -133,6 +133,12 @@ public struct CBv2FirstTokenScheduledWork: Sendable, Equatable {
     /// not come from a scheduler projection (callers then keep the per-row
     /// `decodeTokens` charge).
     public let decodeSteps: [CBv2DecodeStepShape: Int]?
+    struct TerminalTradeoff: Sendable, Equatable {
+        let prompt: Int
+        let width: Int
+        let deficit: Int
+    }
+    fileprivate(set) var terminalTradeoff: TerminalTradeoff?
 
     public init(
         prefillTokens: Int,
@@ -173,7 +179,8 @@ public struct CBv2FirstTokenScheduledWork: Sendable, Equatable {
     }
 
     public var scheduledTokens: Int {
-        let (total, overflow) = prefillTokens.addingReportingOverflow(decodeTokens)
+        let discount = terminalTradeoff.map { min($0.prompt, $0.deficit) } ?? 0
+        let (total, overflow) = (prefillTokens - discount).addingReportingOverflow(decodeTokens)
         return overflow ? .max : total
     }
 }
@@ -419,6 +426,7 @@ extension SchedulerV2 {
         var projectedSteps = 0
         var projectedMixedSteps = 0
         var projectedDecodeSteps: [CBv2DecodeStepShape: Int] = [:]
+        var terminalTradeoff: CBv2FirstTokenScheduledWork.TerminalTradeoff?
         var projectedCapacityOperations: [CBv2ProjectedCapacityOperation] = []
         // The live count already settles the launched step's plan.
         var projectedDecodeOnlyStepsOwed = decodeOnlyStepsOwed
@@ -462,6 +470,19 @@ extension SchedulerV2 {
             ?? (speculationPlanner == nil ? 0 : CBv2MTPConfig.testedMaxDraftTokens)
         let verifyWidth = Self.projectionAdd(1, max(0, drafts))
         var launchedDecodeWidth = 0
+        // A fixed decoder set with no stop conditions cannot shrink until a
+        // row could have exhausted its output, even accepting every draft.
+        let fixedDecoders =
+            running.allSatisfy {
+                $0.generatedTokenCount > 0 && !$0.isPaused && !$0.cancelRequested
+                    && $0.request.stopTokens.isEmpty && $0.request.stopStrings.isEmpty
+                    && $0.request.tokenConstraint == nil && $0.request.reasoningBudget == nil
+            } && waiting.allSatisfy { $0.id == id || $0.request.maxTokens == 1 }
+        let earliestRetirement =
+            fixedDecoders
+            ? running.map { max(0, $0.request.maxTokens) - $0.generatedTokenCount }.min() ?? 0 : 0
+        var possibleProgress = 0
+        var cohortCanShrink: Bool { projectedSteps > 0 && possibleProgress >= earliestRetirement }
 
         // A sliced step prepays its decode-only spacing. Still simulate those
         // steps for cursor and capacity changes, but charge their time once.
@@ -550,12 +571,10 @@ extension SchedulerV2 {
                 prepaidSpacing = 0
             }
             var peakTokens: Int?
-            if future, projectedSteps > 0, sliceTurns == 0, decodeRows > 1,
+            if future, cohortCanShrink, sliceTurns == 0, decodeRows > 1,
                 mirrorsSpeculationDepth, let ceiling = speculationDepthCeiling,
                 speculationPlanner != nil, let width = verifyWidth,
-                !snapshot.contains(where: {
-                    $0.request.multimodal != nil || ($0.id != id && $0.generatedTokenCount == 0)
-                }),
+                !snapshot.contains(where: { $0.request.multimodal != nil }),
                 assignments.allSatisfy({ $0.decodeCount == 0 || $0.decodeCount == widestDecode }),
                 widestDecode > 1, ceiling(decodeRows) < widestDecode - 1
             {
@@ -585,6 +604,14 @@ extension SchedulerV2 {
             }
             projectedPrefillTokens = nextPrefill
             projectedDecodeTokens = nextDecode
+            if steps == 1, decodeRows == running.count, !cohortCanShrink,
+                !future
+                    || (verifyWidth ?? .max) <= config.maxBatchedTokensPerStep / max(1, decodeRows)
+            {
+                possibleProgress = Self.projectionAdd(possibleProgress, widestDecode) ?? .max
+            } else {
+                possibleProgress = .max
+            }
             projectedSteps = nextSteps
             if prefillTokens > 0, decodeTokens > 0 {
                 guard let nextMixed = Self.projectionAdd(projectedMixedSteps, max(1, sliceTurns))
@@ -598,6 +625,7 @@ extension SchedulerV2 {
 
         /// `steps` plain-decode steps, each advancing every one of `rows`.
         func chargeDecodeStretch(rows: Int, steps: Int) -> Bool {
+            possibleProgress = .max
             guard rows > 0, steps > 0,
                 let tokens = Self.projectionMultiply(rows, steps),
                 let nextDecode = Self.projectionAdd(projectedDecodeTokens, tokens),
@@ -696,14 +724,14 @@ extension SchedulerV2 {
                     }
                 }
             }
-            return .bounded(
-                work: CBv2FirstTokenScheduledWork(
-                    prefillTokens: projectedPrefillTokens,
-                    decodeTokens: projectedDecodeTokens,
-                    scheduledSteps: projectedSteps,
-                    mixedSteps: projectedMixedSteps,
-                    decodeSteps: projectedDecodeSteps),
-                capacityOperations: projectedCapacityOperations)
+            var work = CBv2FirstTokenScheduledWork(
+                prefillTokens: projectedPrefillTokens,
+                decodeTokens: projectedDecodeTokens,
+                scheduledSteps: projectedSteps,
+                mixedSteps: projectedMixedSteps,
+                decodeSteps: projectedDecodeSteps)
+            work.terminalTradeoff = terminalTradeoff
+            return .bounded(work: work, capacityOperations: projectedCapacityOperations)
         }
 
         for rec in snapshot {
@@ -759,9 +787,7 @@ extension SchedulerV2 {
                 return nil
             }
             guard decodeRows > 0 else { return 0 }
-            // Only the first cohort is fixed. A sample (including EOS) can
-            // retire a row before any subsequent verify, even during a hold.
-            let minimum = projectedSteps == 0 ? decodeRows : 1
+            let minimum = cohortCanShrink ? 1 : decodeRows
             return (minimum ... decodeRows).reduce(0) { max($0, ceiling($1)) }
         }
 
@@ -1599,7 +1625,7 @@ extension SchedulerV2 {
                     return .unbounded(reason: .invalidPrefixReservation)
                 }
             }
-            let mayHaveRetired = projectedSteps > 0
+            let mayHaveRetired = cohortCanShrink
             guard chargeStep(assignments, future: true) else {
                 return .unbounded(reason: .projectionArithmetic)
             }
@@ -1646,6 +1672,16 @@ extension SchedulerV2 {
                     // With one decoder the entire deficit must come from it.
                     if decodes.count == 1, let decoder = decodes.first, extra > budget {
                         let deficit = extra - budget
+                        if finalStep, !mayHaveRetired, hidden.count == 1, assignments.count == 2,
+                            running.count == 1, running.first?.id == decoder.id,
+                            hidden[0].1 == hidden[0].0.remainingKnownTokens,
+                            wholeCell(hidden[0].0, grid: grid), waitingIDs.count == 1,
+                            deficit < decoder.decodeCount
+                        {
+                            terminalTradeoff = .init(
+                                prompt: extra, width: decoder.decodeCount,
+                                deficit: deficit)
+                        }
                         guard
                             appendCapacityUnreservation(
                                 id: decoder.id,
