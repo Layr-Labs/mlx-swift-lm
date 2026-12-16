@@ -100,7 +100,8 @@ extension KernelTests {
                         let newAfter = Qwen4ExpQSASparseSplitVStageInvocation.snapshot()
                         #expect(newAfter.staged == newBefore.staged, "\(label) off")
                         #expect(newAfter.direct == newBefore.direct, "\(label) off")
-                        #expect(after.staged + after.direct == before.staged + before.direct + 1,
+                        #expect(
+                            after.staged + after.direct == before.staged + before.direct + 1,
                             "\(label) parent split expected")
                         return output
                     }
@@ -121,8 +122,10 @@ extension KernelTests {
                             let tag = "\(label) \(mode ?? "staged")"
                             #expect(after.staged == before.staged, "\(tag) parent staged")
                             #expect(after.direct == before.direct, "\(tag) parent direct")
-                            #expect(newAfter.staged - newBefore.staged == (direct ? 0 : 1), "\(tag)")
-                            #expect(newAfter.direct - newBefore.direct == (direct ? 1 : 0), "\(tag)")
+                            #expect(
+                                newAfter.staged - newBefore.staged == (direct ? 0 : 1), "\(tag)")
+                            #expect(
+                                newAfter.direct - newBefore.direct == (direct ? 1 : 0), "\(tag)")
                             return output
                         }
                         #expect(
@@ -143,9 +146,10 @@ extension KernelTests {
             ]) {
                 try Base.attend(w.queries16, w)
             }
-            #expect(Qwen4ExpQSASparseSplitVStage.enabled(environment: [
-                Qwen4ExpQSASparseSplitVStage.envFlag: "1"
-            ]))
+            #expect(
+                Qwen4ExpQSASparseSplitVStage.enabled(environment: [
+                    Qwen4ExpQSASparseSplitVStage.envFlag: "1"
+                ]))
             let output = try Support.withEnvironment([
                 Qwen4ExpQSASparseSplitVStage.envFlag: "1",
                 Qwen4ExpQSASparseSplit.envFlag: "0",
