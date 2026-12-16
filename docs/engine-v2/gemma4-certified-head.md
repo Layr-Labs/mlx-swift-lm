@@ -2,7 +2,8 @@
 
 `Gemma4CertifiedHead` uses the existing CBv2 certified-token seam
 (`Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2CertifiedTokens.swift`) for
-the tied 8-bit LM head of Gemma 4 (`gemma4_text` / `gemma4`). On an eligible
+the tied 8-bit LM head of Gemma 4 (`gemma4_text`, and the `gemma4` /
+`gemma4_unified` configs loaded through MLXLLM's `Gemma4Model`). On an eligible
 CBv2 decode step it bounds every vocabulary row through a compact 6-bit proxy
 of the embedding, computes exact logits for the proven candidate rows with the
 model's own packed 8-bit weight, and certifies the greedy token or the
@@ -14,18 +15,19 @@ projection.
 **Default: off.** `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` unset or false is the parent
 path byte-for-byte: no head is built, no proxy is allocated, no work is done on
 a request and no offer is taken. v2 adds two **default-off** sub-switches for
-multi-row decode steps and temperature-only sampled rows; with both off, only
-single-row greedy offers can certify (through the tightened v2 proof).
-With `_TEMPERATURE=1` alone, single-row sampled rows can certify; with
-`_MULTI_ROW=1` alone, multi-row greedy steps can certify.
+multi-row decode steps and temperature-only sampled rows; with both off (and
+the parent gate on) only single-row greedy offers can certify, using the
+tightened v2 proof path below. With `_TEMPERATURE=1` alone, single-row sampled
+offers can certify; with `_MULTI_ROW=1` alone, multi-row greedy offers can
+certify.
 
 ## Switches and rollback
 
 | switch | default | meaning | accepts |
 |---|---|---|---|
 | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` | off | `1` opts Gemma 4 into the certified seam (`cbv2SupportsCertifiedTokens`, lazy head build/warm at engine construction, certified decode steps) | `1`/`true`/`yes`/`on` (trimmed, case-insensitive); any other value, including unset, `0`, `false`, `off`, `no`, is off (`Gemma4CertifiedHeadGate.parse`) |
-| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` | off | with the parent gate on, permits certified decode steps with `2...min(8, device safe row limit)` rows (row limit capped at 7 on aligned vocabularies 2048...8192); without it only `rows == 1` is certified | same truthy words |
-| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE` | off | with the parent gate on, permits temperature-only sampled rows (`greedy == false`) through the exact score-bound race proof using the sampler's own temperature divisor and noise tensor; without it sampled rows decline the offer | same truthy words |
+| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` | off | with the parent gate on, permits rows `2...min(8, device safe row limit)` (row limit capped at 7 on aligned vocabularies 2048...8192); without it `rows > 1` offers decline, while `rows == 1` offers (greedy, or sampled with `_TEMPERATURE=1`) can still certify | same truthy words |
+| `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE` | off | with the parent gate on, permits temperature-only sampled rows (`greedy == false`), including mixed batches (rows > 1 also require `_MULTI_ROW=1`), through the exact score-bound race proof using the sampler's own temperature divisor and noise tensor; without it sampled rows decline the offer | same truthy words |
 | `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK` | off | test/benchmark switch: with the gate on, every offer is declined before the head runs, no head is built or warmed, and the full projection runs with the offer counted as a fallback | same truthy words; test-only |
 | `DARKBLOOM_CERTIFIED_TOKENS` | on | existing seam-wide switch: `0` disables `CBv2CertifiedTokenRequest` for every model | existing semantics |
 
@@ -42,12 +44,16 @@ reading `CBv2CertifiedTokenRequest` or touching the head, and
 `cbv2SupportsCertifiedTokens` is false so `EngineV2` never calls
 `cbv2WarmCertifiedTokens()` and never offers a step. The parent projection and
 softcap then run unchanged, with no head/proxy allocation and no kernel work.
-With the parent gate on and both `_MULTI_ROW` and `_TEMPERATURE` unset or
-`0`, multi-row and sampled offers decline before the head runs and return the
-unchanged full projection; single-row greedy offers still use the tightened v2
-proof (token and flag equality to the full projection is proven, not assumed
-bit-identical to v1 arithmetic). The forced-fallback switch is not a production
-rollback switch: it still claims seam support and counts offers/fallbacks.
+With the parent gate on but **both** `_MULTI_ROW` and `_TEMPERATURE` unset or
+`0`, only single-row greedy offers certify: rows > 1 and sampled offers decline
+before the head runs and return the unchanged full projection. Accepted
+single-row greedy offers still use the tightened v2 proof path (compiled
+softcap closure, finite `rMin/rMax` checks, packed readbacks, strict `1e-6`
+proof-backed comparison, exact-stage route guard/+8 pad), not the `90cc6e3f` v1
+arithmetic. With only `_TEMPERATURE=1` a `rows == 1` sampled offer certifies;
+with only `_MULTI_ROW=1` multi-row greedy offers certify. The forced-fallback
+switch is not a production rollback switch: it still claims seam support and
+counts offers/fallbacks.
 Certification changes no cache or checkpoint state; tokens and flags are
 identical either way.
 
@@ -68,19 +74,21 @@ runs unchanged:
 - `finalLogitSoftcapping` is finite and greater than zero (the head rejects
   non-positive softcap);
 - the step is a CBv2 decode-shaped bf16 hidden `[rows, 1, hiddenSize]` with
-  `1 <= rows <= rowLimit`, where `rowLimit = min(Gemma4CertifiedHeadGate.maxRows,
-  Gemma4CertifiedHead.safeBatchRows(columns: hiddenSize, vocabulary: vocab))`.
-  `maxRows` is 1 unless `_MULTI_ROW=1`, in which case it is at most
-  `Gemma4CertifiedHead.maximumBatchRows = 8`. `safeBatchRows` reproduces MLX's
-  `get_qmv_batch_limit` for this geometry and chip class (parsed from
-  `GPU.deviceInfo().architecture`) and returns 1 on an unknown chip, then caps
-  the result at 7 when `allowed >= 8`, `columns % 64 == 0`, `vocabulary % 64 == 0`
-  and `2048 <= vocabulary <= 8192`. At `M == 8`, an aligned output width of
+  `1 <= rows <= rowLimit`, where `rowLimit = maxRows` when `maxRows == 1`
+  (`supportsGeometry` skips the GPU geometry query while `_MULTI_ROW` is off)
+  and `rowLimit = min(Gemma4CertifiedHeadGate.maxRows,
+  Gemma4CertifiedHead.safeBatchRows(columns: hiddenSize, vocabulary: vocab))`
+  when `_MULTI_ROW=1`. `maxRows` is 1 unless `_MULTI_ROW=1`, in which case it
+  is at most `Gemma4CertifiedHead.maximumBatchRows = 8`. `safeBatchRows`
+  mirrors MLX's `get_qmv_batch_limit` for this geometry and chip class (using
+  `MLX_METAL_GPU_ARCH` when set, otherwise `GPU.deviceInfo().architecture`),
+  returns 1 on an unknown/unparseable chip or when the default device is not
+  the GPU, and caps the result at `min(maximumBatchRows, limit - 1)` and then
+  at 7 when `allowed >= 8`, `columns % 64 == 0`, `vocabulary % 64 == 0` and
+  `2048 <= vocabulary <= 8192`. At `M == 8`, an aligned output width of
   2048...8192 rows is eligible for MLX's NAX split-K quantized matmul route, so
   the cap keeps the exact stage on the full head's vector-kernel path.
-  `qmvVectorLimit` honors `MLX_METAL_GPU_ARCH` like MLX's device selector, and
-  `safeBatchRows` returns 1 when the default device is not the GPU.
-  `supportsGeometry` skips the GPU geometry query while `_MULTI_ROW` is off.
+  `qmvVectorLimit` honors `MLX_METAL_GPU_ARCH` like MLX's device selector.
   The offer's hidden shape, dtype, row count, vocabulary and hidden width must
   match (`Gemma4CertifiedHeadGate.supportsGeometry`), and
   `Gemma4BatchDecodeProjection.active` must be false
@@ -94,14 +102,17 @@ runs unchanged:
   `Gemma4TextModel.certifiedLogits`;
 - every row is either greedy (`greedy[r] == true`) or temperature-only
   (`greedy[r] == false`); a sampled row requires `_TEMPERATURE=1`. For sampled
-  rows the offer's `temperature` (when non-nil) must be float32 with one value
-  per row, finite and `>= 1e-5` (nil means divisor 1 for all rows), and
-  `noise` must be a float32 `[rows, vocab]` tensor whose entries are finite and
-  within `[2^-33, 2^24]` inclusive (the sampler's own `Exp(1)` noise). Every
-  noise entry is checked, including entries of greedy rows in a mixed offer.
-  Mixed greedy/sampled rows are allowed when every row's proof succeeds;
-- the head built successfully and warmed; a build failure is cached and every
-  later step falls back.
+  rows a non-nil `temperature` tensor must be float32 with one value per row
+  (dtype/size are checked even for greedy rows), and each sampled-row value
+  must be finite and `>= 1e-5` (nil means divisor 1 for all rows). `noise` must
+  be a float32 `[rows, vocab]` tensor whose entries are finite and within
+  `[2^-33, 2^24]` inclusive (the sampler's own `Exp(1)` noise). Every noise
+  entry is checked, including entries of greedy rows in a mixed offer. Mixed
+  greedy/sampled rows are allowed when every row's proof succeeds;
+- the head can be built successfully (production `EngineV2` calls
+  `cbv2WarmCertifiedTokens` at construction; direct model calls build lazily on
+  the first accepted offer); a build failure is cached and every later step
+  falls back.
 
 The sampler seam decides whether an offer exists at all:
 `DefaultSamplerV2.planCertifiedTokens` offers only when
@@ -122,7 +133,9 @@ logits, and the sampler must be `CBv2DefaultSampler`. `EngineV2.certifiedTokenSt
 and `EngineV2.certifiedTokenRows` count fulfilled steps and rows. The model
 keeps internal `offers` / `certified` / `fallbacks` counters and a head build
 count for tests, and `Gemma4CertifiedHead.statistics` records `selects`,
-`certified`, `fallbacks` and `lastCandidates`.
+`certified`, `fallbacks` and `lastCandidates` (head-local `lastCandidates`
+resets to 0 on an uncertified `select`; the receipt's `candidate_rows_last` is
+harness telemetry and is preserved across fallback steps and runs).
 
 **All-or-nothing per step.** `CBv2CertifiedTokenRequest.fulfill` takes tokens
 and flags for every row of the step, so the head certifies a step only when
@@ -130,9 +143,14 @@ and flags for every row of the step, so the head certifies a step only when
 validity or its margin, the whole step returns `certified: false` and the full
 projection runs for all rows. There is no partial-row fulfillment.
 
-`Gemma4Model` (the text `gemma4` factory wrapper) forwards the
-certified-token protocol to `Gemma4TextModel`; the VLM wrapper delegates its
-forward to the same `Gemma4TextModel.applyLMHead`.
+`Gemma4Model` (the MLXLLM factory wrapper registered for `gemma4` and
+`gemma4_unified`) forwards the certified-token protocol to `Gemma4TextModel`,
+and its `callAsFunction` delegates to `languageModel`, which reaches the same
+`Gemma4TextModel.applyLMHead` (its `sanitize` strips vision/audio/
+`vision_embedder` weights at load). The separate MLXVLM `Gemma4` and
+`Gemma4Unified` wrappers (registered for the same model types in
+`VLMModelFactory`) do not conform to `CBv2CertifiedTokenModel` in this tree, so
+EngineV2 never warms or offers certified tokens for them.
 
 ## Certification math
 
@@ -143,8 +161,10 @@ that weight; on a certified step it reads the proxy plus only the candidate
 rows.
 
 1. **Proxy and residual bounds.** At head construction
-   (`cbv2WarmCertifiedTokens`, once per model at engine construction, never on
-   a request) the packed embedding is dequantized in 4,096-row chunks and each
+   (`cbv2WarmCertifiedTokens`, which `EngineV2` calls once per model at engine
+   construction so no request pays for it; direct model/test calls outside
+   `EngineV2` can build on the first accepted offer) the packed embedding is
+   dequantized in 4,096-row chunks and each
    chunk is re-quantized to a 6-bit affine group-64 proxy (`MLX.quantized`,
    `Gemma4CertifiedHead.proxyBits = 6`), packed codes plus bf16 scales/biases
    (about 600 MB for the 26B head: 554 MB codes + 46 MB scales/biases,
@@ -158,8 +178,8 @@ rows.
    computed on the host from the dequantized full row `w_j` and proxy row `p_j`:
    `coef_j = ||w_j - p_j|| + 1e-3 ||w_j|| + 1e-3 ||p_j||` and `norm_j = ||w_j||`
    (each rounded up with a `1.001`/`1e-6` safety margin and `nextUp`).
-   `coef` (`[N]` float32, about 1 MB at 262,144 rows) and the host `norm_j`
-   array (about 1 MB) are both kept.
+   `coef` (`[N]` float32, 262,144 x 4 = 1,048,576 bytes, about 1 MB) and the
+   host `norm_j` array (`[N]` float32, about 1 MB) are kept, about 2 MB combined.
 2. **Softcap envelope.** The final-logit transform is tabulated over all
    65,536 bf16 bit patterns through `Inkling2CertifiedHead.Envelope` (reused
    without editing Inkling2), giving a table and monotone lower/upper
@@ -177,11 +197,12 @@ rows.
    (`quantizedMM` on `[R, 1, K]`, one proxy read for all rows) gives `a_{r,j}`
    and the engine's pre-softcap product `A_engine_{r,j}` is bounded per row by
    `|A_engine_{r,j} - a_{r,j}| <= (coef_j * ||h_r|| * 1.004 + 0.008 * |a_{r,j}| / (1 - 0.004)) * 1.001 + 1e-6`.
-   Endpoints `a +/- radius` are widened outward by
-   `pad = max(|rMin|, |rMax|) * 0.008 + 1e-6` (a relative safety margin, not a
-   single ulp), cast to bf16 and mapped through the envelope
-   (`lowerEnvelope[bits(rMin - pad)]`, `upperEnvelope[bits(rMax + pad)]`) to
-   full-logit bounds `L_{r,j} <= F_{r,j} <= U_{r,j}`.
+   Endpoints `a +/- radius` are widened outward by a conservative bf16 pad
+   (`pad = max(|rMin|, |rMax|) * 0.008 + 1e-6`, more than one bf16 ulp at some
+   binades, not literally one ulp), cast to bf16 (`rMin - pad`, `rMax + pad`),
+   and mapped through the envelope (`lowerEnvelope[bits(rMin - pad)]`,
+   `upperEnvelope[bits(rMax + pad)]`) to full-logit bounds
+   `L_{r,j} <= F_{r,j} <= U_{r,j}`.
 4. **Row scores.**
    - Greedy rows score on the full logit: `lo = L`, `hi = U`, margin 0.
    - Temperature-only rows (`T_r >= 1e-5` divisor, `noise_{r,j}` in `[2^-33, 2^24]` Exp(1))
@@ -280,10 +301,13 @@ softcap run unchanged.
 - **Exactness depends on the running MLX kernel arithmetic and softcap.**
   The exact stage uses the same `quantizedMM` affine 8-bit row layout as the
   full head and a slack margin rather than assuming bit equality across kernels;
-  the host containment check rejects any exacted candidate outside its stage-1
-  interval and falls the step back. The softcap envelope is built from the
+  the host containment check catches an envelope/arithmetic mismatch only for
+  the gathered candidates (excluded rows rely on their stage-1 `sHi`/envelope
+  bounds and are never re-exacted, so an excluded-row envelope mismatch would
+  not be detected by containment). The softcap envelope is built from the
   model's own compiled softcap closure when constructed by the model; direct
-  head construction uses the raw float32 body. Unknown geometry falls back.
+  head construction uses the raw float32 body. Unknown geometry, an unsupported
+  head, a failed build, or any failed proof check falls back.
 - **Bandwidth is not free.** The 6-bit proxy is read per certified step (about
   600 MB for the 26B head vs 784 MB for the 8-bit head) plus the gathered
   candidate rows (`take` copies about 3 KB per candidate, read again by the
@@ -297,12 +321,13 @@ softcap run unchanged.
 
 ## Measurement status
 
-- **Swift/GPU tests and real 26B checkpoint (v2): not yet measured in this
-  documentation pass.** The implementation and new tests/benchmark harness are
-  written and have passed static parse/format checks plus the Python/bash
-  harness self-tests; a compiled release build/test run on the assigned M5 lane
-  is still required (coordinated with T3-HW/T3-VERIFY). Do not treat static or
-  harness-self-test evidence as a test pass. M5 numbers must come from M5
+- **Swift/GPU tests and real 26B checkpoint (v2): not yet compiled or
+  measured.** Only static parse/lint and benchmark harness self-tests have run
+  for this branch; no completed full `MLXLLM` typecheck/build, XCTest, or
+  M5/GPU receipt exists yet. The new tests/benchmark harness are written;
+  running them on the assigned M5 lane requires the shared release build
+  (coordinated with T3-HW/T3-VERIFY). Do not treat static/parse or harness
+  self-test evidence as a build or test pass. M5 numbers must come from M5
   hardware.
 - **v1 M3 Ultra Python-MLX prototype (lab-labelled, not the compiled Swift
   path):** on an M3 Ultra with `mlx 0.32.0.dev`, synthetic `N=262144, K=2816`
@@ -319,11 +344,12 @@ softcap run unchanged.
 
 ## Equivalence tests
 
-- `Gemma4CertifiedHeadEquivalenceTests` (always-run tiny Gemma 4 fixture:
-  hidden 256, vocab 512, tied bf16 embedding quantized to affine 8-bit group 64):
-  old v1 single-row greedy certification and v1 fallback expectations (with the
-  parent gate on and both new sub-switches off, multi-row and sampled offers
-  still decline and return bit-identical full logits).
+- `Gemma4CertifiedHeadEquivalenceTests` (always-included, GPU-required tiny
+  Gemma 4 fixture; tests `XCTSkip` when no GPU: hidden 256, vocab 512, tied
+  bf16 embedding quantized to affine 8-bit group 64): old v1 single-row greedy
+  certification and v1 fallback expectations (with the parent gate on and both
+  new sub-switches off, multi-row and sampled offers still decline and return
+  bit-identical full logits).
 - `Gemma4CertifiedHeadFallbackTests`: gate parsing, default-off parent bits,
   forced-fallback logits bits, geometry predicates, adversarial hidden rows and
   the v1 single-row greedy selection.
@@ -343,20 +369,39 @@ softcap run unchanged.
     unchanged full logits.
   - `testMixedGreedyAndSampledRowsCertifyAndMatchReference` — mixed rows
     certify against the per-row reference; gate/sub-switch off falls back.
-  - `testInvalidTemperatureNoiseShapeAndCapacityFallBack` — T <= 0/NaN/inf,
-    zero noise, wrong noise shape and candidate-cap overflow decline.
+  - `testInvalidTemperatureNoiseShapeAndCapacityFallBack` — T = 0/-1/NaN/+inf,
+    a zero noise entry, wrong noise shape and candidate-cap overflow decline.
+    It does not test noise above 2^24 or a positive temperature below 1e-5
+    (the head rejects both).
   - `testEngineMultiRowGreedyAndTemperedRowsMatchParentTokens` —
     `EngineV2` + `CBv2DefaultSampler` streams for rows=4 greedy and rows=2
     T=0.7 fixed seeds match the parent and certify through the seam.
 - `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2` (opt-in):
-  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, `MLX_ENABLE_TF32=0`,
-  `DARKBLOOM_CERTIFIED_TOKENS=1`, `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B
-  8-bit dir>`, the parent/sub-switch gates (`DARKBLOOM_GEMMA4_CERTIFIED_HEAD`,
-  `..._MULTI_ROW`, `..._TEMPERATURE`, `..._FORCE_FALLBACK`) and the full
-  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*` cell environment exactly as
-  `benchmarks/gemma4-certified-lm-head-v2.sh` does (or use the script); it
-  prints one `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line for the ABBA report. The v1 `Gemma4CertifiedHeadRealModelTests` remain opt-in
-  for prompts/seeds parity and the v1 single-row receipt.
+  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`,
+  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B 8-bit dir>`, and the full
+  per-cell switch/bench environment the script sets (`DARKBLOOM_CERTIFIED_TOKENS=1`,
+  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=0|1`, `..._FORCE_FALLBACK=0|1`,
+  `..._MULTI_ROW=0|1`, `..._TEMPERATURE=0|1`, and all
+  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*` fields including `BENCH_MODE`).
+  For a manual run the test defaults `BENCH_MODE=certified`, `ROWS=1`,
+  `SEED=1729`, `STEPS=128`, `PROMPT_TOKENS=64`, but the in-process parent and
+  sub-switch env must match the mode (`baseline`: all off; `certified`: parent
+  on, force-fallback off, sub-switches equal `BENCH_TEMPERATURE`/
+  `BENCH_MULTI_ROW`; `fallback`: parent and force-fallback on, both
+  sub-switches off). It prints one `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line for
+  the ABBA report. The v1 `Gemma4CertifiedHeadRealModelTests` remain opt-in for
+  prompts/seeds parity and the v1 single-row receipt.
+- **Known guard test gaps at `495c10f6`.** No tests yet exercise the
+  exact-stage full/padded `qmvVectorLimit` route guard, the `supportsGeometry`
+  GPU-query skip when `_MULTI_ROW` is off, non-GPU/CPU single-row acceptance
+  (`supportsGeometry` skips `safeBatchRows` for `maxRows == 1`, so a rows == 1
+  greedy offer can still be accepted on a non-GPU default device), or malformed
+  `MLX_METAL_GPU_ARCH` parsing. The real-model v2 test asserts only non-empty
+  token rows, drops `finishReason`, does not assert exact token lengths, ignores
+  `BENCH_CONFIG`, and silently defaults malformed `BENCH_*` env values
+  (`Gemma4CertifiedHeadV2Tests.swift`); it does guard against `seed` overflow
+  after `495c10f6`, and the parser does not cross-check `prompt_tokens` against
+  meta.
 
 Commands for the tiny suites (one suite at a time, from the package root):
 
@@ -368,6 +413,9 @@ MLX_ENABLE_TF32=0 swift test --build-system native --jobs 4 --disable-automatic-
 MLX_ENABLE_TF32=0 swift test --build-system native --jobs 4 --disable-automatic-resolution \
   --filter 'Gemma4CertifiedHeadFallbackTests'
 ```
+
+These are debug-build commands; on the M5 lane run the release build with
+`-c release --skip-build` after building release.
 
 ## Benchmark protocol
 
@@ -400,9 +448,9 @@ results JSONL. `benchmarks/gemma4_report_v2.py` reads that file plus a separate
 meta JSON. The tables below describe the fields emitted by
 `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2`; `config`,
 `cell`, `label`, `order` and `repetition` are added by the shell. The
-dry-run/self-test simulator emits the same required validation fields and
-config geometry; the informational token hashes and `head_built` are emitted
-only by the real test.
+dry-run/self-test simulator emits the same required test-emitted fields plus
+the shell fields, but omits the informational `greedy_rows_token_hashes`,
+`sampled_rows_token_hashes` and `head_built` fields.
 
 **Test-emitted receipt fields**
 
@@ -478,31 +526,40 @@ only by the real test.
 - **Config flags versus runtime switches.** For baseline cells of temperature
   or multi-row configs, `bench_temperature`/`multi_row` stay true (they
   describe the config geometry passed in `BENCH_*`), while `gate_enabled`,
-  `multi_row_enabled` and `temperature_enabled` are false (the in-process
-  switches are off). For certified cells the sub-switch flags match the config;
-  for fallback cells `gate_enabled`, `force_fallback` and `certified_support`
-  are true and both sub-switches are false.
-- **JSON types.** The real test, simulator and parser fixtures emit JSON
-  booleans for all flag fields, JSON integers for row/step/seed/counters/peak/
-  memory/candidate fields, finite JSON numbers for the six timing fields, and
-  arrays for tokens and hashes. The parser checks these types, rejects non-finite
-  timings, enforces `sampled_steps == min(steps, 64)`, token lengths at most the
-  step budgets, token-count sums, required/non-negative counters, head build
-  counts, baseline/fallback zero counters and multi-row step coverage, and
-  rejects missing, wrong-typed or malformed fields through validation errors.
+  `force_fallback`, `certified_support`, `multi_row_enabled` and
+  `temperature_enabled` are false (the in-process switches are off). For
+  certified cells `gate_enabled` and `certified_support` are true,
+  `force_fallback` is false, and the sub-switch flags match the config; for
+  fallback cells `gate_enabled`, `force_fallback` and `certified_support` are
+  true and both sub-switches are false.
+- **JSON types and validation.** The real test, simulator and parser fixtures
+  emit JSON booleans for all flag fields, JSON integers for
+  row/step/seed/counters/peak/memory/candidate fields, finite non-negative JSON
+  numbers for the six timing fields, and arrays for tokens and hashes. The
+  parser checks these required fields/types, rejects non-finite or negative
+  timings, enforces `sampled_steps == min(steps, 64)`, token lengths at most
+  the step budgets, token-count sums, positive `prompt_tokens`/`steps` and
+  non-negative `seed`/counters, head build counts, baseline/fallback zero
+  counters, greedy+sampled totals, and multi-row step coverage. `validate_cell`
+  reports missing `REQUIRED_FIELDS` and wrong-typed fields as validation
+  errors, but `order`/`repetition`/`label` are not in `REQUIRED_FIELDS` and the
+  order/report path reads keys directly: missing `config`/`repetition` raises
+  `KeyError` in `validate_order`, and a missing `order` or `rows` can raise
+  `KeyError` while building the report instead of returning a clean FAIL;
+  `label` is not required, type-checked or used.
   `greedy_rows_token_hashes`/`sampled_rows_token_hashes` and `head_built` are
-  informational.
+  informational and not required/type-checked.
 
 The v2 script/parser self-checks (`bash -n`, `python3
 benchmarks/test_gemma4_report_v2.py`, `--dry-run`, `--self-test`) validate the
 harness logic only; they are not measurements. The real cells invoke
 `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2` and the
 report generator (`benchmarks/gemma4_report_v2.py`) enforces cell
-eligibility, mirrored ABBA order, per-row greedy and fixed-seed sampled token
-equality against each config's baseline, and medians/paired ratios. A run
-requires the 8-bit checkpoint (`gemma-4-26b-8bit` on m5u-sandiego; the 4-bit
-QAT cache is ineligible), an exclusive GPU lane, and the host lock on shared
-machines.
+eligibility, mirrored ABBA order, and per-row greedy and fixed-seed sampled
+token equality against the first baseline row per config, and prints medians
+and paired ratios. A run requires the 8-bit checkpoint
+(`gemma-4-26b-8bit` on m5u-sandiego; the 4-bit QAT cache is ineligible), an
+exclusive GPU lane, and the host lock on shared machines.
 
 ```sh
 DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=/path/to/gemma-4-26b-8bit \
