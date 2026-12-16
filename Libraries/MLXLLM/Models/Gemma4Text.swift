@@ -2527,6 +2527,14 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
+    /// Lifecycle hook (`LanguageModel.prepare()`): run the fused norm kernels'
+    /// readiness check before the first request when fused norms are enabled.
+    public func prepare() throws {
+        Gemma4FusedNorms.prepareObserverForTesting?()
+        guard Gemma4FusedNorms.isEnabled else { return }
+        _ = Gemma4FusedNorms.warmUp(width: config.hiddenSize, dtype: model.norm.weight.dtype)
+    }
+
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {

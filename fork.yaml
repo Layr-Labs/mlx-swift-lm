@@ -687,6 +687,12 @@ def:
             - "changelog.d/gemma4-drafter-quantized-masked-head.md"
             - "scripts/benchmark-gemma4-row-mapped-nax-group32.sh"
             - "Tests/MLXLMTests/Kernel/Models/Gemma4RowMappedNAXGroup32Tests.swift"
+            - "Libraries/MLXLLM/Models/Gemma4PrepareForwarding.swift"
+            - "Libraries/MLXVLM/Models/Gemma4PrepareForwarding.swift"
+            - "changelog.d/gemma4-kernel-tuning-guards.md"
+            - "docs/benchmarks/gemma4-kernel-tuning-2026-12-16/**"
+            - "scripts/benchmark-gemma4-kernel-tuning.sh"
+            - "Tests/MLXLMTests/Kernel/Models/Gemma4KernelTuningGuardTests.swift"
         - title: "AfMoE sliding-window mask"
           description: |
             Without a cache, the sliding-window layers of AfMoE get a causal mask with the window.
