@@ -98,6 +98,23 @@ extension Inkling2Model: CBv2MTPPolicyTopTwoProviding {
 }
 
 extension Inkling2DSparkDrafter {
+    /// `DARKBLOOM_INKLING2_MTP_MAX_DRAFT`: a positive draft cap for the loaded
+    /// serving drafter. Unset or non-positive keeps the parent value (nil: the
+    /// checkpoint's full block, clamped in the initializer). Read once per
+    /// process.
+    public static let mtpMaxDraftTokensKey = "DARKBLOOM_INKLING2_MTP_MAX_DRAFT"
+
+    static func mtpMaxDraftTokens(_ raw: String?) -> Int? {
+        FamilyInferenceTuning.positiveInteger(raw)
+    }
+
+    static func resolvedMTPMaxDraftTokens(environment: [String: String]) -> Int? {
+        mtpMaxDraftTokens(environment[mtpMaxDraftTokensKey])
+    }
+
+    static let configuredMTPMaxDraftTokens = resolvedMTPMaxDraftTokens(
+        environment: ProcessInfo.processInfo.environment)
+
     /// The checkpoint's drafter (`mtp.safetensors` beside `config.json`)
     /// bound to its loaded target. Verification is the target's row-exact
     /// window (decode steps and windows of at most 16 positions).
@@ -112,6 +129,7 @@ extension Inkling2DSparkDrafter {
         }
         return Inkling2DSparkDrafter(
             model: model, target: target,
+            maximumDraftTokens: configuredMTPMaxDraftTokens,
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
     }
