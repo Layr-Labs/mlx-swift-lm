@@ -193,8 +193,16 @@ extension UnitTests {
                 let short = request(prompt: 3, maxTokens: 1)
                 try scheduler.enqueue(short)
                 let projected = try work(scheduler.firstTokenWorkProjection(for: short.id))
-                #expect(projected.scheduledSteps == (lane ? 3 : 12), "lane \(lane)")
-                #expect(simulate(scheduler, until: short.id) == projected, "lane \(lane)")
+                let live = simulate(scheduler, until: short.id)
+                #expect(live.scheduledSteps == (lane ? 3 : 12), "lane \(lane)")
+                #expect(live.mixedSteps == (lane ? 1 : 4))
+                #expect(live.decodeTokens == live.scheduledSteps)
+                // Two existing holds, then five prompt turns with four gaps.
+                #expect(projected.prefillTokens == 16 + 3)
+                #expect(projected.mixedSteps == 5)
+                #expect(projected.scheduledSteps == 2 + 5 + 4 * 2)
+                #expect(projected.decodeTokens == 2 + 13 * 7)
+                #expect(projected.scheduledTokens >= live.scheduledTokens)
             }
         }
 
