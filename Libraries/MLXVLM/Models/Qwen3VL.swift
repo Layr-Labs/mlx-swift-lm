@@ -767,6 +767,48 @@ enum Qwen3VLVision {
 
             return proj(attended)
         }
+
+        func fastPathCallAsFunction(
+            _ x: MLXArray,
+            segments: [Int],
+            rotaryTable: Qwen35VisionFastPathRuntime.RotaryTable
+        ) -> MLXArray {
+            let sequenceLength = x.dim(0)
+
+            var qkvStates = qkv(x)
+            qkvStates = qkvStates.reshaped(sequenceLength, 3, numHeads, headDim)
+            qkvStates = qkvStates.transposed(1, 0, 2, 3)
+
+            let parts = split(qkvStates, parts: 3, axis: 0)
+            var queries = parts[0][0, 0..., 0..., 0...]
+            var keys = parts[1][0, 0..., 0..., 0...]
+            var values = parts[2][0, 0..., 0..., 0...]
+
+            queries = rotaryTable.apply(queries)
+            keys = rotaryTable.apply(keys)
+
+            queries = queries.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+            keys = keys.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+            values = values.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+
+            var attendedParts: [MLXArray] = []
+            for idx in 1 ..< segments.count {
+                let start = segments[idx - 1]
+                let end = segments[idx]
+                guard end > start else { continue }
+                attendedParts.append(
+                    Qwen3VLVision.ensureFusedSDPA(
+                        queries: queries[0..., 0..., start ..< end, 0...],
+                        keys: keys[0..., 0..., start ..< end, 0...],
+                        values: values[0..., 0..., start ..< end, 0...],
+                        scale: scale))
+            }
+            let attended = concatenated(attendedParts, axis: 2)
+                .transposed(0, 2, 1, 3)
+                .reshaped(sequenceLength, -1)
+
+            return proj(attended)
+        }
     }
 
     final class MLP: Module, UnaryLayer {
@@ -812,6 +854,20 @@ enum Qwen3VLVision {
             states = states + mlp(norm2(states))
             return states
         }
+
+        func fastPathCallAsFunction(
+            _ hiddenStates: MLXArray,
+            segments: [Int],
+            rotaryTable: Qwen35VisionFastPathRuntime.RotaryTable
+        ) -> MLXArray {
+            var states = hiddenStates
+            states =
+                states
+                + attention.fastPathCallAsFunction(
+                    norm1(states), segments: segments, rotaryTable: rotaryTable)
+            states = states + mlp(norm2(states))
+            return states
+        }
     }
 
     final class VisionModel: Module {
@@ -819,6 +875,7 @@ enum Qwen3VLVision {
         let config: Qwen3VLConfiguration.VisionConfiguration
         let spatialMergeSize: Int
         let numGridPerSide: Int
+        let fastPathEnabled: Bool
 
         @ModuleInfo(key: "patch_embed") var patchEmbed: PatchEmbed
         @ModuleInfo(key: "rotary_pos_emb") var rotaryEmbedding: VisionRotaryEmbedding
@@ -833,6 +890,8 @@ enum Qwen3VLVision {
             self.spatialMergeSize = config.spatialMergeSize
             self.numGridPerSide = Int(sqrt(Double(config.numPositionEmbeddings)))
             self.deepstackVisualIndexes = config.deepstackVisualIndexes
+            self.fastPathEnabled = Qwen35VisionFastPathRuntime.enabled(
+                forVisionModelType: config.modelType)
 
             _patchEmbed.wrappedValue = PatchEmbed(
                 patchSize: config.patchSize,
@@ -1064,7 +1123,120 @@ enum Qwen3VLVision {
                 value: MLXArray(0, dtype: cumSum.dtype))
         }
 
+        private func fastPathPositionalEmbeddings(
+            _ grids: [Qwen35VisionFastPath.Grid]
+        ) -> MLXArray {
+            let hiddenSize = config.hiddenSize
+            let tables = Qwen35VisionFastPath.cornerTables(
+                grids: grids, numGridPerSide: numGridPerSide)
+            guard !tables.indices[0].isEmpty else {
+                return MLXArray.zeros([0, hiddenSize], dtype: posEmbed.weight.dtype)
+            }
+
+            let indicesTensors = tables.indices.map { MLXArray($0) }
+            let weightsTensors = tables.weights.map {
+                MLXArray($0).asType(posEmbed.weight.dtype)
+            }
+
+            let totalPatches = indicesTensors[0].dim(0)
+            var patchPosEmbeds = MLXArray.zeros(
+                [totalPatches, hiddenSize], dtype: posEmbed.weight.dtype)
+
+            for cornerIdx in 0 ..< 4 {
+                let cornerEmbeds = posEmbed(indicesTensors[cornerIdx])
+                let weighted =
+                    cornerEmbeds * expandedDimensions(weightsTensors[cornerIdx], axis: -1)
+                patchPosEmbeds = patchPosEmbeds + weighted
+            }
+
+            var patchPosEmbedsSplit: [MLXArray] = []
+            var offset = 0
+
+            for size in tables.gridSizes {
+                let slice = patchPosEmbeds[offset ..< (offset + size), 0...]
+                patchPosEmbedsSplit.append(slice)
+                offset += size
+            }
+
+            var resultEmbeds: [MLXArray] = []
+            let merge = spatialMergeSize
+
+            for (gridIdx, grid) in grids.enumerated() {
+                let posEmbed = patchPosEmbedsSplit[gridIdx]
+                let h = grid.h
+                let w = grid.w
+                let t = grid.t
+
+                let featureDim = posEmbed.dim(-1)
+
+                var temporalEmbeds = tiled(posEmbed, repetitions: [t, 1])
+                temporalEmbeds = temporalEmbeds.reshaped(t, h, w, featureDim)
+                temporalEmbeds = temporalEmbeds.reshaped(
+                    t, h / merge, merge, w / merge, merge, featureDim)
+                temporalEmbeds = temporalEmbeds.transposed(0, 1, 3, 2, 4, 5)
+                temporalEmbeds = temporalEmbeds.reshaped(-1, featureDim)
+
+                resultEmbeds.append(temporalEmbeds)
+            }
+
+            return concatenated(resultEmbeds, axis: 0)
+        }
+
+        private func fastPathRotaryPositionEmbedding(
+            _ grids: [Qwen35VisionFastPath.Grid]
+        ) -> MLXArray {
+            guard let maxHW = grids.map({ max($0.h, $0.w) }).max(), maxHW > 0 else {
+                return MLXArray.zeros([1, 1], dtype: .float32)
+            }
+
+            let freqTable = rotaryEmbedding(sequenceLength: maxHW)
+            let halfDim = freqTable.dim(-1)
+            let coordinates = Qwen35VisionFastPath.rotaryCoordinates(
+                grids: grids, merge: spatialMergeSize)
+            guard !coordinates.h.isEmpty else {
+                return MLXArray.zeros([0, halfDim * 2], dtype: freqTable.dtype)
+            }
+
+            let hIndices = MLXArray(coordinates.h)
+            let wIndices = MLXArray(coordinates.w)
+            let hEmbeds = freqTable[hIndices, 0...]
+            let wEmbeds = freqTable[wIndices, 0...]
+            return concatenated([hEmbeds, wEmbeds], axis: -1)
+        }
+
+        private func fastPathForward(
+            _ pixelValues: MLXArray, gridTHW: [THW]
+        ) -> (MLXArray, [MLXArray]) {
+            var hiddenStates = patchEmbed(pixelValues)
+            let grids = gridTHW.map { Qwen35VisionFastPath.Grid(t: $0.t, h: $0.h, w: $0.w) }
+
+            let posEmbeds = fastPathPositionalEmbeddings(grids)
+            hiddenStates = hiddenStates + posEmbeds
+
+            let rotaryEmbeds = fastPathRotaryPositionEmbedding(grids)
+            let rotaryTable = Qwen35VisionFastPathRuntime.RotaryTable(freqs: rotaryEmbeds)
+            let segments = Qwen35VisionFastPath.segmentBoundaries(grids: grids)
+
+            var deepstackOutputs: [MLXArray] = []
+
+            for (index, block) in blocks.enumerated() {
+                hiddenStates = block.fastPathCallAsFunction(
+                    hiddenStates, segments: segments, rotaryTable: rotaryTable)
+                if let dsIndex = deepstackVisualIndexes.firstIndex(of: index) {
+                    let feature = deepstackMergers[dsIndex](hiddenStates)
+                    deepstackOutputs.append(feature)
+                }
+            }
+
+            hiddenStates = merger(hiddenStates)
+            return (hiddenStates, deepstackOutputs)
+        }
+
         func callAsFunction(_ pixelValues: MLXArray, gridTHW: [THW]) -> (MLXArray, [MLXArray]) {
+            if fastPathEnabled {
+                return fastPathForward(pixelValues, gridTHW: gridTHW)
+            }
+
             var hiddenStates = patchEmbed(pixelValues)
 
             let posEmbeds = positionalEmbeddings(gridTHW)

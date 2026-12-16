@@ -287,6 +287,7 @@ value does.
 |---|---|---|---|---|
 | `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK` | off | `on`: the fused GDN input projection's frozen check walks the layer's trainable parameters again, instead of reading each projection's `noGrad` set | `on` | **every Qwen 3.5/3.6 and Qwen4 GDN layer** |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT`, `_SERIAL`, `_DOUBLE_FORWARD`, `_SHORTLIST` | per family | read by both the Qwen 3.5/3.6 and the Qwen4 MTP assistants | integer / `on` | both families |
+| `DARKBLOOM_QWEN35_VISION_FAST_PATH` | off | `on`: the Qwen 3.5/3.6/3.8 vision tower builds its per-patch bilinear position corners, rotary coordinate indices and attention segment bounds on the host once per forward, and shares one cos/sin rotary table across blocks instead of recomputing the same MLX chain for Q and K in every block. Values, dtypes and op order are the parent expressions, so tower and deepstack outputs are bit-identical; off restores the parent tower byte for byte | `on` | `qwen3_5*`, `qwen3_6*`, `qwen3_8*` vision contracts on M3/M4/M5 GPU families (15/16/17); every other model, unknown/older chip family and unset/off value runs the parent tower |
 
 ## Changes without a switch
 

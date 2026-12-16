@@ -1,0 +1,122 @@
+{
+  "base": "70a1522f847e706f9e9bb7052df9cfe4f2cb2d48",
+  "cases": [
+    {
+      "attention_segments": 1,
+      "case": "single_image_1280_vision_tokens",
+      "grids": [
+        [
+          1,
+          80,
+          64
+        ]
+      ],
+      "merged_visual_tokens": 1280,
+      "patches": 5120,
+      "removed_host_table_graph_ops_modeled": 77,
+      "removed_rotary_bytes_f32": 390758400,
+      "removed_segment_device_syncs": 27,
+      "removed_segment_graph_ops": 4,
+      "removed_tile_launches": 106,
+      "removed_trig_launches": 106,
+      "unchanged_tower_gflops_modeled": 7573.5
+    },
+    {
+      "attention_segments": 4,
+      "case": "four_images_1280_vision_tokens_each",
+      "grids": [
+        [
+          1,
+          80,
+          64
+        ],
+        [
+          1,
+          80,
+          64
+        ],
+        [
+          1,
+          80,
+          64
+        ],
+        [
+          1,
+          80,
+          64
+        ]
+      ],
+      "merged_visual_tokens": 5120,
+      "patches": 20480,
+      "removed_host_table_graph_ops_modeled": 206,
+      "removed_rotary_bytes_f32": 1563033600,
+      "removed_segment_device_syncs": 27,
+      "removed_segment_graph_ops": 7,
+      "removed_tile_launches": 106,
+      "removed_trig_launches": 106,
+      "unchanged_tower_gflops_modeled": 69432.0
+    },
+    {
+      "attention_segments": 4,
+      "case": "video_512px_8_frames_single_block",
+      "grids": [
+        [
+          4,
+          32,
+          32
+        ]
+      ],
+      "merged_visual_tokens": 1024,
+      "patches": 4096,
+      "removed_host_table_graph_ops_modeled": 77,
+      "removed_rotary_bytes_f32": 312606720,
+      "removed_segment_device_syncs": 27,
+      "removed_segment_graph_ops": 4,
+      "removed_tile_launches": 106,
+      "removed_trig_launches": 106,
+      "unchanged_tower_gflops_modeled": 5537.0
+    },
+    {
+      "attention_segments": 5,
+      "case": "image_plus_video_mixed",
+      "grids": [
+        [
+          1,
+          80,
+          64
+        ],
+        [
+          4,
+          32,
+          32
+        ]
+      ],
+      "merged_visual_tokens": 2304,
+      "patches": 9216,
+      "removed_host_table_graph_ops_modeled": 120,
+      "removed_rotary_bytes_f32": 703365120,
+      "removed_segment_device_syncs": 27,
+      "removed_segment_graph_ops": 5,
+      "removed_tile_launches": 106,
+      "removed_trig_launches": 106,
+      "unchanged_tower_gflops_modeled": 18328.9
+    }
+  ],
+  "geometry": {
+    "depth": 27,
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "num_heads": 16,
+    "out_hidden_size": 4096,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2
+  },
+  "kind": "analytical-cpu-not-hardware",
+  "notes": [
+    "Removed rotary bytes are standalone f32 cos/sin and tiled-view traffic only; GEMM and attention arithmetic is unchanged.",
+    "removed_host_table_graph_ops_modeled is an expression-tree count, not a kernel trace.",
+    "No GPU or M5 timing was run; see README for the T3-HW lane command."
+  ],
+  "schema": "darkbloom.qwen35_vision_fast_path.estimator.v1"
+}
