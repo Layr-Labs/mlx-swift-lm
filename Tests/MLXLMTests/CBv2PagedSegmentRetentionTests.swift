@@ -7,6 +7,30 @@ import Testing
 
 @Suite("CBv2 paged segment retention", .serialized)
 struct CBv2PagedSegmentRetentionTests {
+    @Test func retentionSizingRespectsQualificationAndPeerHeadroom() {
+        func mib(
+            _ grant: Int, target: Int = 512, model: String = "qwen4_moe",
+            gpu: String = "Apple M5 Ultra", limit: String? = nil
+        ) -> Int {
+            var env: [String: String] = [:]
+            env["DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB"] = limit
+            return PagedKVPoolConfig.retentionAllowance(
+                admittedGrantBytes: grant << 20, segmentBytes: target << 20,
+                modelType: model, gpu: gpu, environment: env) >> 20
+        }
+        #expect(mib(512) == 128)
+        #expect(mib(1024) == 256)
+        #expect(mib(2048, model: "qwen4_moe_text") == 512)
+        #expect(mib(4096) == 512)
+        #expect(mib(32768) == 2048)
+        #expect(mib(2048, target: 64) == 256)
+        #expect(mib(2048, gpu: "Apple M4 Max") == 256)
+        #expect(mib(2048, model: "qwen4_exp") == 256)
+        #expect(mib(2048, limit: "0") == 256)
+        #expect(mib(2048, limit: "384") == 384)
+        #expect(mib(2048, limit: "99999") == 256)
+    }
+
     @Test func failedWrapReclaimsMappingWithOrWithoutDestructor() {
         for callsDestructor in [false, true] {
             var releases = 0

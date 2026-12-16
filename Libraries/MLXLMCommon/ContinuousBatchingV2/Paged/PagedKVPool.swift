@@ -48,6 +48,30 @@ public enum CBv2RetainedKVSegments {
 
 /// Configuration for a `PagedKVPool`.
 public struct PagedKVPoolConfig: Sendable {
+    /// Provider policy for retention-enabled pools. Pass the SDK-selected segment target.
+    /// Explicit `retainedFreeSegmentBytes` limits are never silently increased.
+    public static func retentionAllowance(
+        admittedGrantBytes: Int, segmentBytes: Int, modelType: String?
+    ) -> Int {
+        retentionAllowance(
+            admittedGrantBytes: admittedGrantBytes, segmentBytes: segmentBytes,
+            modelType: modelType, gpu: Qwen4ExpInexactOptIn.gpuName,
+            environment: Qwen4ExpEnvironment.snapshot)
+    }
+
+    static func retentionAllowance(
+        admittedGrantBytes: Int, segmentBytes: Int, modelType: String?,
+        gpu: @autoclosure () -> String, environment: [String: String]
+    ) -> Int {
+        let baseline = max(0, min(2 << 30, admittedGrantBytes / 8))
+        guard segmentBytes == 512 << 20, admittedGrantBytes >= segmentBytes,
+            let modelType, Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu()),
+            let mib = Int(environment["DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB"] ?? "512"),
+            (1 ... 512).contains(mib)
+        else { return baseline }
+        return max(baseline, min(mib << 20, admittedGrantBytes / 4))
+    }
+
     /// Tokens per page. Must divide the decode kernel's expectations; keep
     /// at `CBv2PagedDefaults.pageSize` unless benchmarks say otherwise.
     public var pageSize: Int

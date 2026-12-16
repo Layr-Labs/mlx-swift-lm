@@ -52,6 +52,17 @@ below claims the bits of the launches it replaces, pinned by kernel tests;
 the Flash-Next exactness gate (plain == MTP == reference) is their
 end-to-end check.
 
+## Idle segment sizing
+
+With retention enabled, providers call `PagedKVPoolConfig.retentionAllowance(admittedGrantBytes:segmentBytes:modelType:)`
+with the SDK-selected target. `DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB` (default `512`, range `1`–`512`)
+raises the per-pool allowance only for qualified A3B/M5 512 MiB pools, to at most the smaller
+of this target and one quarter of the grant. `=0` or invalid restores `min(2 GiB, grant/8)`;
+larger baseline allowances are never reduced. At 2 GiB a full 512 MiB fits; below that only
+smaller actual allocations fit. The uplift is at most 256 MiB per pool. Explicit SDK budgets
+still default to zero. Provider `DARKBLOOM_TTFT_SEGMENT_RETENTION=0` disables parking entirely.
+Parked bytes remain allocator-active until reuse, idle expiry or the next pressure hook.
+
 ## Exact multirow and batching
 
 | switch | default | turning it off restores | accepts | reach |
