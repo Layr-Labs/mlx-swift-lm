@@ -28,7 +28,7 @@ enum Gemma4RowMappedNAX {
             && ordinary
     }
 
-    private static func supported(_ bank: QuantizedSwitchLinear) -> Bool {
+    static func supported(_ bank: QuantizedSwitchLinear) -> Bool {
         ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedSwitchLinear.self)
             && !bank.training && bank.bias == nil
             && bank.mode == .affine && bank.bits == 4 && bank.groupSize == 64
@@ -38,7 +38,7 @@ enum Gemma4RowMappedNAX {
             && bank.biases?.shape == [128, 704, 44] && bank.biases?.dtype == .bfloat16
     }
 
-    private static func supportedGroup32(_ bank: QuantizedSwitchLinear) -> Bool {
+    static func supportedGroup32(_ bank: QuantizedSwitchLinear) -> Bool {
         ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedSwitchLinear.self)
             && !bank.training && bank.bias == nil
             && bank.mode == .affine && bank.bits == 4 && bank.groupSize == 32

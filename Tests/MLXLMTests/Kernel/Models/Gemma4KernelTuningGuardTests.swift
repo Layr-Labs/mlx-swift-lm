@@ -5,12 +5,11 @@
 import Cmlx
 import Foundation
 import MLX
-import MLXFast
-import MLXNN
 import Testing
 
 @testable import MLXLLM
 @testable import MLXLMCommon
+@testable import MLXNN
 
 private enum KernelTuningGuardOracle {
     static func alias(_ x: MLXArray) -> MLXArray {
@@ -47,10 +46,12 @@ private enum KernelTuningGuardOracle {
         )
     }
 
-    static func setParameter(_ module: Module, _ key: String, _ value: MLXArray) {
-        var params = ModuleParameters()
-        params[key] = .value(value)
-        module.update(parameters: params)
+    static func setGlobalScales(_ bank: QuantizedSwitchLinear, _ value: MLXArray) {
+        let info: ModuleInfo<MLXArray?>? =
+            Mirror(reflecting: bank).children
+            .first { $0.label == "_globalScales" }?.value as? ModuleInfo<MLXArray?>
+        precondition(info != nil, "QuantizedSwitchLinear has no global_scales module info")
+        info?.module = value
     }
 
     static func pairInputs() -> (x: MLXArray, indices: MLXArray) {
@@ -59,18 +60,6 @@ private enum KernelTuningGuardOracle {
         let indices = MLXArray(ids, [64, 8])
         eval(x, indices)
         return (x, indices)
-    }
-
-    static func substituteKernels(_ label: String) -> Gemma4RowMappedNAXKernel.Kernels {
-        let names = ["x", "w", "scales", "biases", "row_map", "offsets", "params"]
-        let kernels = ["g64", "g32"].map {
-            MLXFast.metalKernel(
-                name: "gemma4_tuning_guard_\(label)_\($0)",
-                inputNames: names, outputNames: ["y"], source: "")
-        }
-        return Gemma4RowMappedNAXKernel.Kernels(
-            offsets: Gemma4RowMappedNAXKernel.production.offsets,
-            projection: kernels[0], projectionGroup32: kernels[1], requiresNAX: false)
     }
 
     static func acceptsPair(
@@ -111,45 +100,46 @@ extension KernelTests {
         @Test("globalScales present rejects row-map gate/up and down banks")
         func globalScalesRejectedOnEligibleBanks() throws {
             try #require(Device.defaultDevice().deviceType == .gpu)
-            let kernels = KernelTuningGuardOracle.substituteKernels("global_scales")
-            let pair = KernelTuningGuardOracle.pairInputs()
             for groupSize in [64, 32] {
                 let group32 = groupSize == 32
                 let banks = try KernelTuningGuardOracle.gateUpDown(groupSize: groupSize)
+                func admitsGateUp(_ gate: QuantizedSwitchLinear, _ up: QuantizedSwitchLinear)
+                    -> Bool
+                {
+                    group32
+                        ? Gemma4RowMappedNAX.supportedGroup32(gate)
+                            && Gemma4RowMappedNAX.supportedGroup32(up)
+                        : Gemma4RowMappedNAX.supported(gate)
+                            && Gemma4RowMappedNAX.supported(up)
+                }
                 #expect(
                     Gemma4RowMappedNAX.supportsDownProjection(
-                        banks.down, groupSize32: groupSize == 32), "positive down \(groupSize)")
+                        banks.down, groupSize32: group32), "positive down \(groupSize)")
                 #expect(
-                    KernelTuningGuardOracle.acceptsPair(
-                        kernels, pair.x, pair.indices, gate: banks.gate, up: banks.up,
-                        groupSize32: group32), "positive gate/up \(groupSize)")
+                    admitsGateUp(banks.gate, banks.up), "positive gate/up \(groupSize)")
 
                 let scaled = MLXArray.ones([128], dtype: .float32)
                 eval(scaled)
                 let gate = try KernelTuningGuardOracle.child(
                     inputDims: 2816, outputDims: 704, groupSize: groupSize)
-                KernelTuningGuardOracle.setParameter(
-                    gate, "global_scales", KernelTuningGuardOracle.alias(scaled))
+                KernelTuningGuardOracle.setGlobalScales(
+                    gate, KernelTuningGuardOracle.alias(scaled))
                 eval(gate.globalScales!)
                 #expect(
-                    !KernelTuningGuardOracle.acceptsPair(
-                        kernels, pair.x, pair.indices, gate: gate, up: banks.up,
-                        groupSize32: group32), "gate globalScales \(groupSize)")
+                    !admitsGateUp(gate, banks.up), "gate globalScales \(groupSize)")
 
                 let up = try KernelTuningGuardOracle.child(
                     inputDims: 2816, outputDims: 704, groupSize: groupSize)
-                KernelTuningGuardOracle.setParameter(
-                    up, "global_scales", KernelTuningGuardOracle.alias(scaled))
+                KernelTuningGuardOracle.setGlobalScales(
+                    up, KernelTuningGuardOracle.alias(scaled))
                 eval(up.globalScales!)
                 #expect(
-                    !KernelTuningGuardOracle.acceptsPair(
-                        kernels, pair.x, pair.indices, gate: banks.gate, up: up,
-                        groupSize32: group32), "up globalScales \(groupSize)")
+                    !admitsGateUp(banks.gate, up), "up globalScales \(groupSize)")
 
                 let down = try KernelTuningGuardOracle.child(
                     inputDims: 704, outputDims: 2816, groupSize: groupSize)
-                KernelTuningGuardOracle.setParameter(
-                    down, "global_scales", KernelTuningGuardOracle.alias(scaled))
+                KernelTuningGuardOracle.setGlobalScales(
+                    down, KernelTuningGuardOracle.alias(scaled))
                 eval(down.globalScales!)
                 #expect(
                     !Gemma4RowMappedNAX.supportsDownProjection(down, groupSize32: group32),
