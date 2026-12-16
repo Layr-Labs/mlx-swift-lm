@@ -647,6 +647,12 @@ def:
             measured how MLX's prebuilt rope and softmax round; outputs keep their bits. The approximate-GELU
             products run as one kernel (`ExactGeGLU`, checked against `compiledGeGLU` on every bf16/f16 gate
             value), and the feed-forward tail forms the experts' weighted sum as `weightedExpertSum` does.
+            The default-off Gemma 4 certified LM-head path (`DARKBLOOM_GEMMA4_CERTIFIED_HEAD`, with
+            default-off `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` and
+            `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE` sub-switches) certifies greedy and
+            temperature-only decode rows through a 6-bit proxy plus exact 8-bit candidate projection;
+            it is scoped to affine 8-bit group-64 tied heads (production 4-bit qat is an ineligible
+            no-op) and is not a kernel or output-numeric change when off.
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
             - "changelog.d/gemma4-lattice-decode.md"
