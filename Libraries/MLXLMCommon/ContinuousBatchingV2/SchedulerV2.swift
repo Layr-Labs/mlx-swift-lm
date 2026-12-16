@@ -343,6 +343,11 @@ public final class SchedulerV2 {
     /// the fixed grid (`CBv2SchedulerConfig.finishingPromptsClaimUnderFixedGrid`):
     /// the next `plan()` admits it first and whole. One at a time.
     private(set) var fixedGridFinishingClaimID: CBv2RequestID?
+    /// Grid slices served per live request under fixed-grid prefill fair share
+    /// (`CBv2SchedulerConfig.fixedGridPrefillFairShare`), keyed by arrival
+    /// sequence so request-id reuse never inherits a prior row's count.
+    /// `rollback(_:)` reverses the count a rolled-back plan advanced.
+    private(set) var gridPrefillFairShareServed: [UInt64: Int] = [:]
     /// The claims each mid-prefill row has been passed by
     /// (`maxFinishingClaimsPerPartialPrefill`); pruned to live mid-prefill rows.
     /// `rollback(_:)` does not undo a count, so a rolled-back claim still
@@ -686,6 +691,79 @@ public final class SchedulerV2 {
             return prefillRowsAssigned < cap
         }
 
+        // Fixed-grid prefill fair share (opt-in, see
+        // `CBv2SchedulerConfig.fixedGridPrefillFairShare`). Rotates the step's
+        // prompt grid slice among live plain-text prompt rows by fewest
+        // slices served; each row still takes its own grid cell. Off: nothing
+        // below changes any plan or state.
+        if config.fixedGridPrefillFairShare {
+            let live = Set((running + waiting).map(\.arrivalSeq))
+            gridPrefillFairShareServed = gridPrefillFairShareServed.filter {
+                live.contains($0.key)
+            }
+        }
+        let fairShareOwner: (rec: CBv2ScheduledRequest, waiting: Bool)? = {
+            guard let grid = fixedGrid, grid > 0,
+                config.fixedGridPrefillFairShare, disarmsSoloStripe,
+                prefillChunkAlignment == nil,
+                stepTokenLimit > 0, grid >= stepTokenLimit,
+                !config.finishingPromptsClaimUnderFixedGrid,
+                deferredBlockRequestID == nil, fixedGridFinishingClaimID == nil,
+                !admissionHoldActive, decodeOnlyStepsOwed == 0,
+                !promptWorkHeld,
+                (prefillCap ?? 1) > 0,
+                config.maxConcurrentRequests > 0,
+                !(running + waiting).contains(where: \.cancelRequested)
+            else { return nil }
+            func isActivePromptRow(_ rec: CBv2ScheduledRequest) -> Bool {
+                !rec.isPaused && !rec.isDecodeReady && rec.remainingTokens > 1
+                    && rec.numComputedTokens < rec.request.promptTokens.count
+            }
+            func eligible(_ rec: CBv2ScheduledRequest) -> Bool {
+                rec.request.multimodal == nil && rec.multimodalBlocks.isEmpty
+                    && rec.prefixReusePlan == nil
+                    && rec.demandedCheckpointContinuation == nil
+                    && rec.request.prefixCheckpointTargetTokens == nil
+                    && !rec.canScheduleDemandedShortCheckpoint
+                    && rec.pendingSamples == 0 && rec.generatedTokenCount == 0
+                    && rec.preemptionCount == 0
+            }
+            var candidates: [(rec: CBv2ScheduledRequest, waiting: Bool)] = []
+            for rec in running where isActivePromptRow(rec) {
+                guard eligible(rec) else { return nil }
+                candidates.append((rec, false))
+            }
+            for rec in waiting where isActivePromptRow(rec) {
+                guard eligible(rec) else { return nil }
+                candidates.append((rec, true))
+            }
+            guard !candidates.isEmpty else { return nil }
+            candidates.sort {
+                let lhs = gridPrefillFairShareServed[$0.rec.arrivalSeq] ?? 0
+                let rhs = gridPrefillFairShareServed[$1.rec.arrivalSeq] ?? 0
+                if lhs != rhs { return lhs < rhs }
+                return $0.rec.arrivalSeq < $1.rec.arrivalSeq
+            }
+            for candidate in candidates {
+                if !candidate.waiting { return candidate }
+                guard running.count < config.maxConcurrentRequests else { continue }
+                let rec = candidate.rec
+                let start = rec.numComputedTokens
+                let promptEnd = rec.request.promptTokens.count
+                let cell = min(promptEnd, (start / grid + 1) * grid) - start
+                guard cell > 0 else { continue }
+                let tokens = rec.capacityTokensForChunk(start: start, count: cell)
+                if let capacity, !capacity.hasHeadroom(additionalTokens: tokens) {
+                    continue
+                }
+                return candidate
+            }
+            return nil
+        }()
+        let fairShareOwnerID = fairShareOwner?.rec.id
+        let fairShareOwnerIsWaiting = fairShareOwner?.waiting ?? false
+        var fairShareWaitingOrder: [CBv2RequestID]? = nil
+
         // 0. Starved block-sized chunk from the previous step: first claim on
         // this step's full budget (see `deferredBlockRequestID`). One-shot —
         // re-armed below if the row starves again.
@@ -783,6 +861,23 @@ public final class SchedulerV2 {
             else { return }
             fixedGridFinishingClaimID = rec.id
         }
+        if let owner = fairShareOwner {
+            if owner.waiting {
+                fairShareWaitingOrder = waiting.map(\.id)
+                if let wIdx = waiting.firstIndex(where: { $0.id == owner.rec.id }) {
+                    let rec = waiting.remove(at: wIdx)
+                    waiting.insert(rec, at: 0)
+                }
+            } else if let firstPrompt = running.firstIndex(where: { rec in
+                !rec.isDecodeReady && !rec.isPaused && !rec.cancelRequested
+                    && rec.remainingTokens > 0
+                    && rec.numComputedTokens < rec.request.promptTokens.count
+            }), let ownerIdx = running.firstIndex(where: { $0.id == owner.rec.id }),
+                ownerIdx != firstPrompt
+            {
+                running.insert(running.remove(at: ownerIdx), at: firstPrompt)
+            }
+        }
         // Grid: decode rows are planned first, after only the row holding
         // the claim; the running order is restored after the plan.
         let runningOrder: [ObjectIdentifier: Int]? =
@@ -812,6 +907,17 @@ public final class SchedulerV2 {
             // flip `isDecodeReady`, and the quota must charge what the row
             // WAS when it was scheduled.
             let isPrefillRow = !rec.isDecodeReady
+            if let ownerID = fairShareOwnerID {
+                if fairShareOwnerIsWaiting {
+                    // The waiting turn owner is admitted below; running prompt
+                    // rows wait this step. Decode rows before this point keep
+                    // the tokens the parent plan would give them.
+                    if isPrefillRow { break }
+                } else if isPrefillRow, rec.id != ownerID {
+                    idx += 1
+                    continue
+                }
+            }
             // Past the budget only a grid prompt row may still be visited (its
             // progress guarantee); every other row waits as before.
             if budget <= 0, !isPrefillRow || !gridApplies(to: rec) {
@@ -1043,6 +1149,7 @@ public final class SchedulerV2 {
                 running.count < config.maxConcurrentRequests,
                 wIdx < waiting.count
             {
+                if fairShareOwnerID != nil, !fairShareOwnerIsWaiting { break }
                 let rec = waiting[wIdx]
                 // Backpressure survives preemption: a paused row demoted
                 // back to waiting must NOT be re-admitted while its consumer
@@ -1199,9 +1306,18 @@ public final class SchedulerV2 {
                 assignmentIndex[rec.id] = assignments.count
                 assignments.append((id: rec.id, numTokens: chunk))
                 running.append(rec)
+                if fairShareOwnerIsWaiting { break }
             }
         }
 
+        if let fairShareWaitingOrder {
+            let order = Dictionary(
+                uniqueKeysWithValues: fairShareWaitingOrder.enumerated().map { ($1, $0) })
+            waiting = waiting.enumerated().sorted { lhs, rhs in
+                (order[lhs.element.id] ?? .max, lhs.offset)
+                    < (order[rhs.element.id] ?? .max, rhs.offset)
+            }.map(\.element)
+        }
         if let runningOrder {
             running = running.enumerated().sorted { a, b in
                 (runningOrder[ObjectIdentifier(a.element)] ?? .max, a.offset)
@@ -1244,6 +1360,12 @@ public final class SchedulerV2 {
                 else { return nil }
                 return assignment.id
             })
+        if let owner = fairShareOwner,
+            result.assignments.contains(where: { $0.id == owner.rec.id && $0.numTokens > 0 })
+        {
+            gridPrefillFairShareServed[owner.rec.arrivalSeq, default: 0] += 1
+            result.gridPrefillFairShareServedArrival = owner.rec.arrivalSeq
+        }
         return result
     }
 
@@ -1384,6 +1506,14 @@ public final class SchedulerV2 {
     /// and unreserved — nothing was marked pending yet).
     public func rollback(_ plan: CBv2StepPlan) {
         decodeOnlyStepsOwed = plan.decodeOnlyStepsOwedBefore
+        if let arrival = plan.gridPrefillFairShareServedArrival {
+            let remaining = max(0, (gridPrefillFairShareServed[arrival] ?? 1) - 1)
+            if remaining == 0 {
+                gridPrefillFairShareServed.removeValue(forKey: arrival)
+            } else {
+                gridPrefillFairShareServed[arrival] = remaining
+            }
+        }
         for (id, n) in plan.assignments {
             guard let rec = byID[id] else { continue }
             if let undo = plan.demandedCheckpointContinuationUndo[id] {

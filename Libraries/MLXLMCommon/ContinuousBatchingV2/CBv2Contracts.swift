@@ -811,6 +811,9 @@ public struct CBv2StepPlan: Sendable {
     /// The scheduler's decode-only step debt before this plan; rollback
     /// restores it.
     internal var decodeOnlyStepsOwedBefore = 0
+    /// Arrival sequence whose fixed-grid fair-share slice count this plan
+    /// advanced; rollback reverses it.
+    internal var gridPrefillFairShareServedArrival: UInt64? = nil
     public init(
         assignments: [(id: CBv2RequestID, numTokens: Int)] = [],
         preemptions: [CBv2RequestID] = [],
@@ -966,6 +969,26 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Opt-in fixed-grid prefill fair share (see `SchedulerV2`): on a
+    /// company-invariant fixed prefill grid (`fixedPrefillChunkGrid` with
+    /// `disarmsSoloStripe`, e.g. Qwen4-35B-A3B's) whose cell fills the step
+    /// token limit, rotate the step's prompt grid slice among all live
+    /// plain-text prompt rows (running mid-prefill rows and waiting prompts)
+    /// by fewest slices served, ties by arrival order. A prompt spanning
+    /// several cells interleaves whole grid cells with its peers instead of
+    /// waiting behind the earliest row's entire prompt. Each row still takes
+    /// its own company-invariant grid cell: prompt chunk geometry and per-row
+    /// arithmetic are unchanged. While armed, one prompt row receives prompt
+    /// work per plan (decode rows keep their tokens); a waiting row claims its
+    /// first cell directly on its turn. Multimodal, prefix-reuse,
+    /// demanded-checkpoint, pending-sample, paused, cancelled and preempted
+    /// rows, and plans with an armed block claim, finishing claim or admission
+    /// hold keep the parent path unchanged. Off unless
+    /// `DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE` is on; a host may also set it
+    /// here. The first-token deadline projection refuses to forecast under the
+    /// switch, so deadline-constrained submits fail closed.
+    public var fixedGridPrefillFairShare: Bool =
+        CBv2SchedulerConfig.envFixedGridPrefillFairShare
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1012,6 +1035,20 @@ public struct CBv2SchedulerConfig: Sendable {
 
     static func finishingPromptLaneOnGrid(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID"] else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE`: `1`, `true`, `yes` or `on`
+    /// (trimmed, any case) turns `fixedGridPrefillFairShare` on; unset or any
+    /// other value leaves it off. Read once per process.
+    public static let envFixedGridPrefillFairShare = gridPrefillFairShareOn(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func gridPrefillFairShareOn(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE"] else {
             return false
         }
         return ["1", "true", "yes", "on"].contains(
