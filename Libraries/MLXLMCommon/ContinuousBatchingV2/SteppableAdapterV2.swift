@@ -68,12 +68,6 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
     }
 }
 
-extension CBv2SteppableLanguageModelAdapter: CBv2WiredResidencyModel {
-    public var cbv2PrefersWiredWeightResidency: Bool {
-        (model as? any CBv2WiredResidencyModel)?.cbv2PrefersWiredWeightResidency ?? false
-    }
-}
-
 extension CBv2SteppableLanguageModelAdapter: CBv2PositionAxisProviding {
     public var cbv2PositionAxisCount: Int? {
         (model as? any CBv2PositionAxisProviding)?.cbv2PositionAxisCount

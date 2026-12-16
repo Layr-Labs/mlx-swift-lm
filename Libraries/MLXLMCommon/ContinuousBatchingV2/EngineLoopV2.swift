@@ -3565,12 +3565,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         let value = MiMoV26RectangularDenseAdmission.withBudget(denseBudget) {
             MiMoV26BlockBatchAttention.withBudget(phase == .prefill ? blockBatchBudget : nil) {
                 MiMoV26NAXKeyRangeNative.withContext(rangeContext) {
-                    CBv2StepperForward.$active.withValue(false) {
-                        CBv2StepperForward.$topKContext.withValue(nil) {
-                            CBv2ForwardShapeObservation.dispatch(
-                                step: buildingForwardShapes, phase: phase, body)
-                        }
-                    }
+                    CBv2ForwardShapeObservation.dispatch(
+                        step: buildingForwardShapes, phase: phase, body)
                 }
             }
         }

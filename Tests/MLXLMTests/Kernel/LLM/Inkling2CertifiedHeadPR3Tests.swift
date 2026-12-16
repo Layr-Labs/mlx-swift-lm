@@ -11,14 +11,16 @@ import Testing
 extension KernelTests {
 
     /// PR 3 Metal GPU verification suite:
-    /// 1. Exact BF16 tie-break, near-tie, and B=1/B=2 argmax parity for `Inkling2CertifiedHead`
-    ///    vs full BF16 `lmHead` (`MLX.matmul` + softcap), plus `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypass.
-    /// 2. Strict API-gate GPU tests proving `Inkling2StepperTopK` NEVER returns `-inf`-masked logits
-    ///    when `CBv2StepperForward.active == false`, `temperature > 0` / sampled, `logitBias != nil`,
-    ///    `penalties != nil`, `topLogprobs` / `needsProbabilities`, or `topK > 8`.
-    /// 3. `>= 96 GiB` RAM gate, `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`, GPU `0-ULP` parity, and `100%`
-    ///    eviction on `invalidateDecodeProjections()` and `deinit` for `prepareFirstVisit()` and
-    ///    `prepareSeedTable(_:)`.
+    /// 1. Exact BF16 tie-break, near-tie, and B=1...8 argmax parity for `Inkling2CertifiedHead`
+    ///    vs full BF16 `lmHead` (`softcap(rowProduct)`), covering `naxOverride = false` (always)
+    ///    and `naxOverride = true` (when NAX is available), unaligned `N % 32 != 0`, default-OFF
+    ///    NAX residency (`nax4dPack == nil`), strict `[B, 1, K]` decode-step guard, and
+    ///    `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypass.
+    /// 2. Default-OFF (`0 B`) + opt-in `>= 96 GiB` RAM gate, GPU `0-ULP` parity at production
+    ///    width `H = 2304` (exercising `Inkling2StageFusion.rmsNormCast` fused kernel via
+    ///    `target.dsparkNormedEmbedding`), and `100%` eviction on `invalidateDecodeProjections()`,
+    ///    `invalidateSeedTable()`, and `deinit`.
+    /// 3. NAX exact stage `SK == splitK(K) == 2` parity at `K = 2304`.
     @Suite(.serialized)
     struct Inkling2CertifiedHeadPR3Tests {
 
@@ -122,9 +124,9 @@ extension KernelTests {
             return dspark
         }
 
-        /// Exhaustive BF16 exact-tie, 1-ULP near-tie, and B=1/B=2 argmax parity between
+        /// Exhaustive BF16 exact-tie, 1-ULP near-tie, and B=1/B=2/B=4/B=8 argmax parity between
         /// `Inkling2CertifiedHead` (across fused tail-opt and warp-block modes) and full
-        /// BF16 `lmHead` (`MLX.matmul` + softcap).
+        /// BF16 `lmHead` (`softcap(rowProduct)`), plus default-OFF NAX residency check.
         @Test func certifiedHeadBF16TieBreakAndBatchParity() throws {
             let n = 4096
             let k = 512
@@ -147,6 +149,9 @@ extension KernelTests {
             eval(weight)
 
             let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+            if !Inkling2Env.isSet(Inkling2CertifiedHead.naxSwitchKey) {
+                #expect(head.nax4dPack == nil, "NAX sidecar must default OFF (0 B)")
+            }
 
             // Verify softcap envelope matches CPU FP32 reference across BF16 bit patterns
             // (explicit regression guard against #580's BF16 constant-buffer compiler bug).
@@ -238,9 +243,80 @@ extension KernelTests {
             }
         }
 
+        /// Tests `greedy()` against full `softcap(rowProduct)` with `naxOverride = false` (always)
+        /// and `naxOverride = true` (when `neuralAcceleratorsAvailable`, skipped off NAX), covering
+        /// exact-tie and 1-BF16-ULP near-tie rows, every batch size `R = 1...8`, and unaligned
+        /// vocabulary sizes `N % 32 != 0`.
+        @Test func greedyParityWithNaxOverrideFalseAndTrueOnNAX() throws {
+            let n = 517  // N % 32 == 5 != 0
+            let k = 256  // K % 256 == 0 (NAX-eligible width)
+            let cap: Float = 30
+
+            let base = (MLXRandom.normal([n, k], key: MLXRandom.key(777)) * Float(0.05)).asType(
+                .bfloat16)
+            var wBits = base.view(dtype: .uint16).asArray(UInt16.self)
+            // Exact tie between rows 7, 131, and n - 1 (516) -> lowest index 7 must win.
+            for dup in [131, n - 1] {
+                for j in 0 ..< k { wBits[dup * k + j] = wBits[7 * k + j] }
+            }
+            // 1-BF16-ULP near-tie between rows 200 and 201 -> row 201 must win.
+            for j in 0 ..< k { wBits[201 * k + j] = wBits[200 * k + j] }
+            let baseVal = Float(bitPattern: UInt32(wBits[200 * k]) << 16)
+            let posVal: Float = abs(baseVal) + 0.125
+            let posBits = UInt16(posVal.bitPattern >> 16)
+            wBits[200 * k] = posBits
+            wBits[201 * k] = posBits &+ 1
+            let weight = MLXArray(wBits, [n, k]).view(dtype: .bfloat16)
+            eval(weight)
+
+            let tieRow = (weight[7].asType(.float32) * Float(32)).reshaped(1, k).asType(.bfloat16)
+            var nearVec = weight[200].asType(.float32).asArray(Float.self)
+            nearVec[0] = 4.0
+            let nearRow = MLXArray(nearVec, [1, k]).asType(.bfloat16)
+            let randRows = MLXRandom.normal([6, k], key: MLXRandom.key(778)).asType(.bfloat16)
+            let allRows = concatenated([tieRow, nearRow, randRows], axis: 0)
+            eval(allRows)
+
+            let refExact = try #require(
+                Inkling2Kernels.rowProduct(allRows, transposedWeight: weight))
+            let refTokens = argMax(
+                Inkling2Math.softcap(refExact.asType(.float32), cap), axis: -1
+            ).asType(.int32).asArray(Int32.self)
+            #expect(refTokens[0] == 7, "exact tie must pick lowest index 7")
+            #expect(refTokens[1] == 201, "1-ULP near tie must pick row 201")
+
+            var modes: [Bool] = [false]
+            if Inkling2PagedAttention.neuralAcceleratorsAvailable {
+                modes.append(true)
+            }
+            for useNax in modes {
+                let head = try Inkling2CertifiedHead.$naxOverride.withValue(useNax) {
+                    try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+                }
+                if useNax {
+                    #expect(
+                        head.nax4dPack != nil,
+                        "NAX sidecar expected when naxOverride=true on M5")
+                } else {
+                    #expect(head.nax4dPack == nil, "NAX sidecar must be nil when naxOverride=false")
+                }
+                for r in 1 ... 8 {
+                    let slice = allRows[0 ..< r]
+                    let sel = head.greedy(slice)
+                    eval(sel.tokens, sel.nonFinite)
+                    #expect(
+                        sel.tokens.asArray(Int32.self) == Array(refTokens.prefix(r)),
+                        "greedy mismatch for useNax=\(useNax) R=\(r) N=\(n)")
+                    #expect(sel.nonFinite.asArray(Int32.self) == Array(repeating: 0, count: r))
+                }
+            }
+        }
+
         /// Proves `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypasses the certified head completely
-        /// (0 B sidecar built, full finite logits returned).
-        @Test func certifiedHeadKillSwitchBypassesAndAllocatesZeroBytes() throws {
+        /// (0 B sidecar built, full finite logits returned) AND that `certifiedLogits(_:)`
+        /// enforces the strict `[B, 1, K]` decode-step shape guard (rejecting `[1, 2, K]`
+        /// under a `rows == 2` offer).
+        @Test func certifiedHeadKillSwitchAndDecodeShapeGuard() throws {
             let model = try Self.makeSyntheticInkling2Model(vocabSize: 256, hiddenSize: 256)
             let hidden = MLXRandom.normal([1, 1, 256], key: MLXRandom.key(11)).asType(.bfloat16)
             eval(hidden)
@@ -263,345 +339,211 @@ extension KernelTests {
                 let vals = out.asArray(Float.self)
                 #expect(vals.allSatisfy { $0.isFinite })
             }
-        }
 
-        /// Proves `Inkling2StepperTopK` NEVER returns `-inf`-masked logits when called from
-        /// `EngineLoopV2` serving (`active == false`), sampling (`isSampled`), `logitBias`,
-        /// `penalties`, `topLogprobs` (`needsProbabilities`), `topK > 8`, or kill switch = 0;
-        /// and proves exact top-8 parity when explicitly eligible.
-        @Test func stepperTopKStrictAPIGateReturnsFullFiniteLogitsWhenIneligible() throws {
-            let vocab = 512
-            let hiddenSize = 256
-            let model = try Self.makeSyntheticInkling2Model(
-                vocabSize: vocab, hiddenSize: hiddenSize)
-            let hidden = MLXRandom.normal([1, 1, hiddenSize], key: MLXRandom.key(77)).asType(
+            // Strict [B, 1, K] decode-step guard: [1, 2, K] must NOT fulfill a rows==2 decode offer.
+            let nonDecodeHidden = MLXRandom.normal([1, 2, 256], key: MLXRandom.key(12)).asType(
                 .bfloat16)
-            eval(hidden)
-
-            let refLogits = CBv2StepperForward.$active.withValue(false) {
-                CBv2StepperForward.$topKContext.withValue(nil) {
-                    Inkling2RowExact.$active.withValue(true) {
-                        model.logits(hidden)
-                    }
-                }
-            }
-            eval(refLogits)
-            let refArray = refLogits.reshaped(vocab).asArray(Float.self)
-            #expect(refArray.count == vocab)
-            #expect(refArray.allSatisfy { $0.isFinite })
-
-            let ineligibleCases: [(String, Bool?, CBv2StepperTopKContext?)] = [
-                ("serving default active=false", false, nil),
-                (
-                    "serving active=false even with valid ctx", false,
-                    CBv2StepperTopKContext(topK: 8)
-                ),
-                ("unset active=nil", nil, CBv2StepperTopKContext(topK: 8)),
-                ("missing context", true, nil),
-                (
-                    "sampled / temperature > 0", true,
-                    CBv2StepperTopKContext(topK: 8, isSampled: true)
-                ),
-                (
-                    "topLogprobs / needsProbabilities", true,
-                    CBv2StepperTopKContext(topK: 8, needsProbabilities: true)
-                ),
-                (
-                    "grammar / structured constraints", true,
-                    CBv2StepperTopKContext(topK: 8, hasConstraints: true)
-                ),
-                ("logitBias != nil", true, CBv2StepperTopKContext(topK: 8, logitBias: [0: 1.0])),
-                (
-                    "penalties != nil", true,
-                    CBv2StepperTopKContext(
-                        topK: 8, penalties: CBv2SamplingParams(repetitionPenalty: 1.15))
-                ),
-                ("topK == 9 (> 8)", true, CBv2StepperTopKContext(topK: 9)),
-                ("topK == 16 (> 8)", true, CBv2StepperTopKContext(topK: 16)),
-                ("topK == 0", true, CBv2StepperTopKContext(topK: 0)),
-            ]
-
-            for (label, active, ctx) in ineligibleCases {
-                let got = CBv2StepperForward.$active.withValue(active) {
-                    CBv2StepperForward.$topKContext.withValue(ctx) {
-                        Inkling2RowExact.$active.withValue(true) {
-                            model.logits(hidden)
-                        }
-                    }
-                }
-                eval(got)
-                let arr = got.reshaped(vocab).asArray(Float.self)
-                #expect(arr.allSatisfy { $0.isFinite }, "\(label): must NEVER contain -inf")
-                #expect(arr == refArray, "\(label): must match full logits exactly")
-            }
-
-            let killSwitchOut = Inkling2StepperTopK.$enabledOverride.withValue(false) {
-                CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
-                    Inkling2RowExact.$active.withValue(true) {
-                        model.logits(hidden)
-                    }
-                }
-            }
-            eval(killSwitchOut)
-            #expect(killSwitchOut.reshaped(vocab).asArray(Float.self) == refArray)
-
-            let sparse = CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
-                Inkling2RowExact.$active.withValue(true) {
-                    model.logits(hidden)
-                }
-            }
-            eval(sparse)
-            #expect(sparse.shape == [1, 1, vocab])
-            let sparseArr = sparse.reshaped(vocab).asArray(Float.self)
-            let finiteIndices = sparseArr.indices.filter { sparseArr[$0].isFinite }
-            #expect(
-                sparseArr.contains { $0 == -.infinity }, "eligible path must emit sparse -inf mask")
-            #expect(finiteIndices.count >= 8 && finiteIndices.count < vocab)
-
-            let expectedTop8 = refArray.enumerated()
-                .sorted {
-                    $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
-                }
-                .prefix(8)
-                .map(\.offset)
-            let sparseTop8 = sparseArr.enumerated()
-                .sorted {
-                    $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
-                }
-                .prefix(8)
-                .map(\.offset)
-            #expect(sparseTop8 == expectedTop8)
-            for idx in finiteIndices {
-                #expect(
-                    sparseArr[idx].bitPattern == refArray[idx].bitPattern,
-                    "candidate logit mismatch at idx \(idx)")
-            }
-        }
-
-        /// Proves `Inkling2StepperTopK` matches `Inkling2Kernels.rowProduct` (`Inkling2RowExact`)
-        /// bit-for-bit (`0-ULP`) at production hidden width `K = 2304`, including exact ties,
-        /// 1-ULP near-ties, and high-cancellation near-midpoint BF16 inputs.
-        @Test func stepperTopKProductionWidthK2304BitExactParity() throws {
-            let n = 1024
-            let k = 2304
-            let cap: Float = 30
-
-            // Construct high-cancellation weights where reduction order differences flip BF16 ULP.
-            let base = (MLXRandom.normal([n, k], key: MLXRandom.key(2304)) * Float(1.5)).asType(
+            let decodeHidden = MLXRandom.normal([2, 1, 256], key: MLXRandom.key(13)).asType(
                 .bfloat16)
-            var wBits = base.view(dtype: .uint16).asArray(UInt16.self)
-            // Exact top ties across rows 3 == 19 == 511 and 1-ULP near-tie at row 42 vs 43.
-            for dup in [19, 511] {
-                for j in 0 ..< k { wBits[dup * k + j] = wBits[3 * k + j] }
-            }
-            for j in 0 ..< k { wBits[43 * k + j] = wBits[42 * k + j] }
-            let baseVal = Float(bitPattern: UInt32(wBits[42 * k]) << 16)
-            let posBits = UInt16((abs(baseVal) + 0.25).bitPattern >> 16)
-            wBits[42 * k] = posBits
-            wBits[43 * k] = posBits &+ 1
-            let weight = MLXArray(wBits, [n, k]).view(dtype: .bfloat16)
-            eval(weight)
+            eval(nonDecodeHidden, decodeHidden)
 
-            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
-
-            // Test 4 distinct hidden vectors: high-cancellation normal, exact-tie probe, near-tie
-            // probe, and alternating large/tiny magnitude vector stressing FP32 accumulation order.
-            var alt = [Float](repeating: 0, count: k)
-            for j in 0 ..< k {
-                alt[j] =
-                    (j % 4 == 0)
-                    ? 16.0 : ((j % 4 == 1) ? -16.0 : ((j % 2 == 0) ? 0.0625 : -0.03125))
-            }
-            let probes: [MLXArray] = [
-                (MLXRandom.normal([1, 1, k], key: MLXRandom.key(888)) * Float(2.0)).asType(
-                    .bfloat16),
-                (weight[3].asType(.float32) * Float(0.5)).reshaped(1, 1, k).asType(.bfloat16),
-                (weight[42].asType(.float32) * Float(0.5)).reshaped(1, 1, k).asType(.bfloat16),
-                MLXArray(alt, [1, 1, k]).asType(.bfloat16),
-            ]
-            for (probeIdx, hidden) in probes.enumerated() {
-                eval(hidden)
-                let refExact =
-                    Inkling2Kernels.rowProduct(hidden.reshaped(1, k), transposedWeight: weight)
-                    ?? MLX.matmul(hidden.reshaped(1, k), weight.transposed())
-                let refLogits = Inkling2Math.softcap(refExact.asType(.float32), cap)
-                let sparse = CBv2StepperForward.withTopK(CBv2StepperTopKContext(topK: 8)) {
-                    Inkling2StepperTopK.logits(head: head, hidden: hidden)
-                }
-                let sparseArr = try #require(sparse)
-                eval(refLogits, sparseArr)
-
-                let refVals = refLogits.reshaped(n).asArray(Float.self)
-                let gotVals = sparseArr.reshaped(n).asArray(Float.self)
-                let finiteIndices = gotVals.indices.filter { gotVals[$0].isFinite }
-                #expect(finiteIndices.count >= 8, "probe \(probeIdx)")
-
-                let expectedTop8 = refVals.enumerated()
-                    .sorted {
-                        $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
+            Inkling2Model.$certifiedHeadOverride.withValue(true) {
+                let rejectedReq = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)
+                let fullOut = CBv2CertifiedTokenRequest.$current.withValue(rejectedReq) {
+                    Inkling2RowExact.$active.withValue(true) {
+                        model.logits(nonDecodeHidden)
                     }
-                    .prefix(8)
-                    .map(\.offset)
-                let gotTop8 = gotVals.enumerated()
-                    .sorted {
-                        $0.element != $1.element ? $0.element > $1.element : $0.offset < $1.offset
-                    }
-                    .prefix(8)
-                    .map(\.offset)
-                #expect(gotTop8 == expectedTop8, "probe \(probeIdx) top-8 order mismatch")
-
-                for idx in finiteIndices {
-                    #expect(
-                        gotVals[idx].bitPattern == refVals[idx].bitPattern,
-                        "probe \(probeIdx) 0-ULP mismatch at vocab \(idx)")
                 }
+                eval(fullOut)
+                #expect(!rejectedReq.isFulfilled, "[1, 2, K] must not fulfill decode-step offer")
+                #expect(fullOut.shape == [1, 2, 256])
+
+                let acceptedReq = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)
+                let placeholder = CBv2CertifiedTokenRequest.$current.withValue(acceptedReq) {
+                    Inkling2RowExact.$active.withValue(true) {
+                        model.logits(decodeHidden)
+                    }
+                }
+                eval(placeholder)
+                #expect(acceptedReq.isFulfilled, "[2, 1, K] decode step must fulfill offer")
+                #expect(placeholder.shape == [2, 1, 1])
             }
         }
 
         /// Proves Layer-0 vocabulary precompute (`prepareFirstVisit()` & `prepareSeedTable(_:)`)
-        /// auto-skips on `< 96 GiB` hosts (`0 B`), respects `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`
-        /// (`0 B`), matches live compute `0-ULP` when enabled on `>= 96 GiB`, and evicts `100%`
-        /// on `invalidateDecodeProjections()` and `deinit`.
-        @Test func layer0PrecomputeRamGateParityAndCleanTeardown() throws {
+        /// defaults OFF (`0 B`) even on `>= 96 GiB` hosts, respects the `< 96 GiB` physical-memory
+        /// floor even when opted in, matches live compute `0-ULP` at production width `H = 2304`
+        /// (exercising `Inkling2StageFusion.rmsNormCast` fused kernel via
+        /// `target.dsparkNormedEmbedding`), and evicts `100%` on `invalidateDecodeProjections()`,
+        /// `invalidateSeedTable()`, and `deinit`.
+        @Test func layer0PrecomputeDefaultOffRamGateParityAtH2304AndCleanTeardown() throws {
             let gib: UInt64 = 1024 * 1024 * 1024
-            let vocab = 128
-            let hiddenSize = 512
+            let vocab = 64
+            // Production width: exercises Inkling2StageFusion.rmsNormCast fused kernel.
+            let hiddenSize = 2304
 
-            let model = try Self.makeSyntheticInkling2Model(
-                vocabSize: vocab, hiddenSize: hiddenSize,
-                attentionHeads: 24, kvHeads: 4, headDim: 128)
+            let model = try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                try Self.makeSyntheticInkling2Model(
+                    vocabSize: vocab, hiddenSize: hiddenSize,
+                    attentionHeads: 24, kvHeads: 4, headDim: 128)
+            }
             let dspark = try Self.makeSyntheticDSparkModel(
                 vocabSize: vocab, hiddenSize: hiddenSize)
             let embedParams = model.dsparkEmbeddingParameters
+            let normedEmbed: (MLXArray) -> MLXArray = { model.dsparkNormedEmbedding($0) }
 
-            // 1. Simulated < 96 GiB host -> auto-skip, 0 B allocated.
-            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(64 * gib) {
-                model.model.prepareFirstVisit()
-                dspark.prepareSeedTable(embedParams)
-                #expect(!model.model.isFirstVisitTablePopulated)
-                #expect(model.model.firstVisitResidentBytes == 0)
-                #expect(!dspark.isSeedTablePopulated)
-                #expect(dspark.seedTableResidentBytes == 0)
-            }
-
-            // 2. Kill switch DARKBLOOM_INKLING2_L0_PRECOMPUTE=0 on 128 GiB host -> 0 B allocated.
-            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                Inkling2Layer0Precompute.$enabledOverride.withValue(false) {
-                    model.model.prepareFirstVisit()
-                    dspark.prepareSeedTable(embedParams)
-                    #expect(!model.model.isFirstVisitTablePopulated)
-                    #expect(model.model.firstVisitResidentBytes == 0)
-                    #expect(!dspark.isSeedTablePopulated)
-                    #expect(dspark.seedTableResidentBytes == 0)
+            // 1. Default OFF even on simulated 128 GiB host (when env unset) -> 0 B allocated.
+            if !Inkling2Env.isSet(Inkling2Layer0Precompute.masterSwitchKey) {
+                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                        model.model.prepareFirstVisit()
+                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                        #expect(!model.model.isFirstVisitTablePopulated)
+                        #expect(model.model.firstVisitResidentBytes == 0)
+                        #expect(!dspark.isSeedTablePopulated)
+                        #expect(dspark.seedTableResidentBytes == 0)
+                    }
                 }
             }
 
-            // 3. Enabled on >= 96 GiB host -> populates both tables with GPU 0-ULP parity.
-            Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
-                    model.model.prepareFirstVisit()
-                    dspark.prepareSeedTable(embedParams)
-
-                    #expect(model.model.isFirstVisitTablePopulated)
-                    #expect(model.model.firstVisitResidentBytes > 0)
-                    #expect(dspark.isSeedTablePopulated)
-                    #expect(
-                        dspark.seedTableResidentBytes
-                            == (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2)
-
-                    let ids = MLXArray([Int32(0), Int32(7), Int32(vocab - 1)]).reshaped(1, 3)
-                    let fv = Inkling2RowExact.$active.withValue(true) {
-                        model.model.firstVisit(ids)
+            // 2. Simulated < 96 GiB host even with explicit opt-in -> 0 B allocated.
+            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(64 * gib) {
+                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
+                        model.model.prepareFirstVisit()
+                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                        #expect(!model.model.isFirstVisitTablePopulated)
+                        #expect(model.model.firstVisitResidentBytes == 0)
+                        #expect(!dspark.isSeedTablePopulated)
+                        #expect(dspark.seedTableResidentBytes == 0)
                     }
-                    #expect(fv != nil)
-                    if let fv {
-                        let refEmbed = model.model.embed(ids)
-                        let layer0 = model.model.layers[0]
-                        let refNormed = MLXFast.rmsNorm(
-                            refEmbed.reshaped(3, hiddenSize).asType(.float32),
-                            weight: layer0.inputNorm!.weight.asType(.float32),
-                            eps: layer0.attention.eps
-                        ).asType(.bfloat16)
-                        let attn0 = layer0.attention
-                        let refQ =
-                            Inkling2Kernels.rowProduct(
-                                refNormed, transposedWeight: attn0.queryProjection.weight)
-                            ?? attn0.queryProjection(refNormed)
-                        let qDim = attn0.queryProjection.weight.dim(0)
-                        let fvQ = fv.products[0..., 0 ..< qDim]
-                        eval(refEmbed, fv.hidden, fv.products, refQ, fvQ)
-                        #expect(
-                            (refEmbed.view(dtype: .uint16) .== fv.hidden.view(dtype: .uint16))
-                                .all().item(Bool.self))
-                        // Verify precomputed Layer-0 Q products stay within 0–1 BF16 ULP of
-                        // standalone rowProduct (exact 0-ULP against live segmentedProduct is
-                        // additionally enforced at prepareFirstVisit() install time).
-                        let qDiff = abs(fvQ.asType(.float32) - refQ.asType(.float32)).max()
-                            .item(Float.self)
-                        #expect(qDiff < 0.05, "fv.products Q mismatch: \(qDiff)")
+                }
+            }
+
+            // 3. Explicit disable on 128 GiB host -> 0 B allocated.
+            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                    Inkling2Layer0Precompute.$enabledOverride.withValue(false) {
+                        model.model.prepareFirstVisit()
+                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                        #expect(!model.model.isFirstVisitTablePopulated)
+                        #expect(model.model.firstVisitResidentBytes == 0)
+                        #expect(!dspark.isSeedTablePopulated)
+                        #expect(dspark.seedTableResidentBytes == 0)
                     }
+                }
+            }
 
-                    let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
-                    let hit = dspark.seedQKV(
-                        seedTokens: seedIds, block: dspark.configuration.blockSize,
-                        embed: embedParams)
-                    #expect(hit != nil)
-                    if let hit {
-                        let anchors = model.dsparkNormedEmbedding(seedIds.reshaped(2, 1))
-                            .reshaped(2, hiddenSize)
-                        let masks = broadcast(
-                            dspark.maskEmbedding.reshaped(1, 1, hiddenSize),
-                            to: [2, dspark.configuration.blockSize - 1, hiddenSize])
-                        let x = concatenated(
-                            [anchors.reshaped(2, 1, hiddenSize), masks], axis: 1)
-                        let h = MLXFast.rmsNorm(
-                            x.asType(.float32),
-                            weight: dspark.layers[0].inputNorm.weight.asType(.float32),
-                            eps: dspark.eps
-                        ).asType(.bfloat16)
-                        let attn = dspark.layers[0].attention
-                        let refQ =
-                            (Inkling2Kernels.rowProduct(
-                                h, transposedWeight: attn.qProj.weight) ?? attn.qProj(h))
-                            .reshaped(2, dspark.configuration.blockSize, 4, 64)
-                        let refK =
-                            (Inkling2Kernels.rowProduct(
-                                h, transposedWeight: attn.kProj.weight) ?? attn.kProj(h))
-                            .reshaped(2, dspark.configuration.blockSize, 2, 64)
-                        let refV =
-                            (Inkling2Kernels.rowProduct(
-                                h, transposedWeight: attn.vProj.weight) ?? attn.vProj(h))
-                            .reshaped(2, dspark.configuration.blockSize, 2, 64)
-                            .transposed(0, 2, 1, 3)
-                        eval(refQ, refK, refV, hit.q, hit.k, hit.v)
-                        #expect(
-                            (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16)).all()
-                                .item(Bool.self))
-                        #expect(
-                            (refK.view(dtype: .uint16) .== hit.k.view(dtype: .uint16)).all()
-                                .item(Bool.self))
-                        #expect(
-                            (refV.view(dtype: .uint16) .== hit.v.view(dtype: .uint16)).all()
-                                .item(Bool.self))
+            // 4. Opted in on >= 96 GiB host at H = 2304 -> populates both tables with GPU 0-ULP parity.
+            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
+                        model.model.prepareFirstVisit()
+                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
 
-                        // Prove end-to-end 0-ULP parity between seeded blockHidden and live
-                        // blockHidden (seedTokens: nil) across all layers.
-                        let ctxK = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
-                        let ctxV = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
-                        let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = [
-                            (ctxK, ctxV, nil), (ctxK, ctxV, nil),
-                        ]
-                        let outSeeded = dspark.blockHidden(
-                            anchors: anchors, positions: [0, 0], contexts: contexts,
-                            seedTokens: seedIds, embedParameters: embedParams)
-                        let outLive = dspark.blockHidden(
-                            anchors: anchors, positions: [0, 0], contexts: contexts,
-                            seedTokens: nil, embedParameters: nil)
-                        eval(outSeeded, outLive)
+                        #expect(model.model.isFirstVisitTablePopulated)
+                        #expect(model.model.firstVisitResidentBytes > 0)
+                        #expect(dspark.isSeedTablePopulated)
                         #expect(
-                            (outSeeded.view(dtype: .uint16) .== outLive.view(dtype: .uint16))
-                                .all().item(Bool.self),
-                            "DSpark blockHidden seeded vs live fallback must match 0-ULP")
+                            dspark.seedTableResidentBytes
+                                == (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2)
+
+                        let ids = MLXArray([Int32(0), Int32(7), Int32(vocab - 1)]).reshaped(1, 3)
+                        let fv = Inkling2RowExact.$active.withValue(true) {
+                            model.model.firstVisit(ids)
+                        }
+                        #expect(fv != nil)
+                        if let fv {
+                            let refEmbed = model.model.embed(ids)
+                            let layer0 = model.model.layers[0]
+                            let refNormed = MLXFast.rmsNorm(
+                                refEmbed.reshaped(3, hiddenSize).asType(.float32),
+                                weight: layer0.inputNorm!.weight.asType(.float32),
+                                eps: layer0.attention.eps
+                            ).asType(.bfloat16)
+                            let attn0 = layer0.attention
+                            let refQ =
+                                Inkling2Kernels.rowProduct(
+                                    refNormed, transposedWeight: attn0.queryProjection.weight)
+                                ?? attn0.queryProjection(refNormed)
+                            let qDim = attn0.queryProjection.weight.dim(0)
+                            let fvQ = fv.products[0..., 0 ..< qDim]
+                            eval(refEmbed, fv.hidden, fv.products, refQ, fvQ)
+                            #expect(
+                                (refEmbed.view(dtype: .uint16) .== fv.hidden.view(dtype: .uint16))
+                                    .all().item(Bool.self))
+                            let qDiff = abs(fvQ.asType(.float32) - refQ.asType(.float32)).max()
+                                .item(Float.self)
+                            #expect(qDiff < 0.05, "fv.products Q mismatch: \(qDiff)")
+                        }
+
+                        let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
+                        let hit = dspark.seedQKV(
+                            seedTokens: seedIds, block: dspark.configuration.blockSize,
+                            embed: embedParams)
+                        #expect(hit != nil)
+                        if let hit {
+                            // Anchors go through target.dsparkNormedEmbedding -> Inkling2StageFusion.rmsNormCast
+                            // (fused Metal kernel at H = 2304).
+                            let anchors = model.dsparkNormedEmbedding(seedIds.reshaped(2, 1))
+                                .reshaped(2, hiddenSize)
+                            let masks = broadcast(
+                                dspark.maskEmbedding.reshaped(1, 1, hiddenSize),
+                                to: [2, dspark.configuration.blockSize - 1, hiddenSize])
+                            let x = concatenated(
+                                [anchors.reshaped(2, 1, hiddenSize), masks], axis: 1)
+                            let h = MLXFast.rmsNorm(
+                                x.asType(.float32),
+                                weight: dspark.layers[0].inputNorm.weight.asType(.float32),
+                                eps: dspark.eps
+                            ).asType(.bfloat16)
+                            let attn = dspark.layers[0].attention
+                            let refQ =
+                                (Inkling2Kernels.rowProduct(
+                                    h, transposedWeight: attn.qProj.weight) ?? attn.qProj(h))
+                                .reshaped(2, dspark.configuration.blockSize, 4, 64)
+                            let refK =
+                                (Inkling2Kernels.rowProduct(
+                                    h, transposedWeight: attn.kProj.weight) ?? attn.kProj(h))
+                                .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                            let refV =
+                                (Inkling2Kernels.rowProduct(
+                                    h, transposedWeight: attn.vProj.weight) ?? attn.vProj(h))
+                                .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                                .transposed(0, 2, 1, 3)
+                            eval(refQ, refK, refV, hit.q, hit.k, hit.v)
+                            #expect(
+                                (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16)).all()
+                                    .item(Bool.self))
+                            #expect(
+                                (refK.view(dtype: .uint16) .== hit.k.view(dtype: .uint16)).all()
+                                    .item(Bool.self))
+                            #expect(
+                                (refV.view(dtype: .uint16) .== hit.v.view(dtype: .uint16)).all()
+                                    .item(Bool.self))
+
+                            // Prove end-to-end 0-ULP parity between seeded blockHidden and live
+                            // blockHidden built from target.dsparkNormedEmbedding at H = 2304.
+                            let ctxK = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                            let ctxV = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                            let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = [
+                                (ctxK, ctxV, nil), (ctxK, ctxV, nil),
+                            ]
+                            let outSeeded = dspark.blockHidden(
+                                anchors: anchors, positions: [0, 0], contexts: contexts,
+                                seedTokens: seedIds, embedParameters: embedParams)
+                            let outLive = dspark.blockHidden(
+                                anchors: anchors, positions: [0, 0], contexts: contexts,
+                                seedTokens: nil, embedParameters: nil)
+                            eval(outSeeded, outLive)
+                            #expect(
+                                (outSeeded.view(dtype: .uint16) .== outLive.view(dtype: .uint16))
+                                    .all().item(Bool.self),
+                                "DSpark blockHidden seeded vs live fallback at H=2304 must match 0-ULP"
+                            )
+                        }
                     }
                 }
             }
@@ -609,7 +551,7 @@ extension KernelTests {
             _ = model.certifiedHeadIfSupported()
             #expect(model.certifiedHead.isPopulated)
 
-            // 4. Explicit eviction on invalidateDecodeProjections() and invalidateSeedTable().
+            // 5. Explicit eviction on invalidateDecodeProjections() and invalidateSeedTable().
             model.invalidateDecodeProjections()
             dspark.invalidateSeedTable()
             #expect(!model.model.isFirstVisitTablePopulated)
@@ -618,22 +560,30 @@ extension KernelTests {
             #expect(!dspark.isSeedTablePopulated)
             #expect(dspark.seedTableResidentBytes == 0)
 
-            // 5. Clean deinit teardown (no reference cycles retaining tables).
+            // 6. Clean deinit teardown (no reference cycles retaining tables).
             weak var weakModel: Inkling2Model?
             weak var weakDSpark: Inkling2DSparkModel?
             try {
-                let scopedModel = try Self.makeSyntheticInkling2Model(
-                    vocabSize: vocab, hiddenSize: hiddenSize,
-                    attentionHeads: 24, kvHeads: 4, headDim: 128)
+                let scopedModel = try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(
+                    true
+                ) {
+                    try Self.makeSyntheticInkling2Model(
+                        vocabSize: vocab, hiddenSize: hiddenSize,
+                        attentionHeads: 24, kvHeads: 4, headDim: 128)
+                }
                 let scopedDSpark = try Self.makeSyntheticDSparkModel(
                     vocabSize: vocab, hiddenSize: hiddenSize)
                 weakModel = scopedModel
                 weakDSpark = scopedDSpark
-                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
-                        scopedModel.model.prepareFirstVisit()
-                        scopedDSpark.prepareSeedTable(scopedModel.dsparkEmbeddingParameters)
-                        _ = scopedModel.certifiedHeadIfSupported()
+                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
+                        Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
+                            scopedModel.model.prepareFirstVisit()
+                            scopedDSpark.prepareSeedTable(
+                                scopedModel.dsparkEmbeddingParameters,
+                                normedEmbedding: { scopedModel.dsparkNormedEmbedding($0) })
+                            _ = scopedModel.certifiedHeadIfSupported()
+                        }
                     }
                 }
                 #expect(scopedModel.model.isFirstVisitTablePopulated)
@@ -714,10 +664,7 @@ extension KernelTests {
             #expect(fastSel.tokens.asArray(Int32.self) == [1, 2])
             #expect(fastSel.nonFinite.asArray(Int32.self) == [0, 0])
 
-            // 2. Test union-list `flushExact` path (`meta[40 + r] == 1`, `meta[80] == 4 <= 24`).
-            // Candidates [0, 1, 5, 2, 6] on row 0 (with row 0 using [0, 1]) and row 1 ([5, 2, 6]):
-            // Use row 0 alone on [0, 1] -> must pick 1 (proves flushExact uses SK == 2),
-            // and 2-row batch on [0, 1, 5, 2, 6] -> row 0 picks 6 (+0.75+1ULP > 0.5 > 0.0), row 1 picks 6.
+            // 2. Test union-list `flushExact` path (`meta[40 + r] == 1`, `meta[80] == 2` / `5 <= 24`).
             var union0 = [UInt32](repeating: 0, count: n)
             union0[0] = 0
             union0[1] = 1

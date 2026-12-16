@@ -877,16 +877,14 @@ def:
             `DARKBLOOM_INKLING2_PAGED8=0`, `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0`,
             `DARKBLOOM_INKLING2_ROUTER_MMA_BURST=0`), and full codec + LUT cache eviction on
             `invalidateDecodeProjections()` / `deinit`. Certified unembedding uses LM16-g32 int4 +
-            warp-blocked/int8 + fused Stage 1/1.5/2/3 kernels (`<= 24 KB` non-NAX TG cap) and an
-            M5-gated deterministic 4-SG NAX `H256 + 4D-SignSym` Stage 1 (`DARKBLOOM_INKLING2_CERTIFIED_HEAD=0`,
-            `DARKBLOOM_INKLING2_CERTIFIED_NAX=0`). `Inkling2StepperTopK` is fail-closed behind
-            `CBv2StepperForward.active == true` and `CBv2StepperTopKContext` (`topK <= 8`, no
-            sampling/probabilities/constraints/bias/penalties; `EngineLoopV2` binds `active = false`).
-            Layer-0 vocabulary precompute (`prepareFirstVisit()` + DSpark `prepareSeedTable(_:)`)
-            is RAM-gated to `>= 96 GiB` hosts (`DARKBLOOM_INKLING2_L0_PRECOMPUTE=0`, GPU `0-ULP`
-            self-checked, evicted on `invalidateDecodeProjections()`/`deinit`), and `EngineV2` raises
-            Metal's wired residency strictly below `recommendedMaxWorkingSetSize` only for opting-in
-            `CBv2WiredResidencyModel` targets (`DARKBLOOM_INKLING2_WIRED_RESIDENCY=0`). The image processor refuses a request of more than 64 images before it decodes
+            warp-blocked/int8 + fused Stage 1/1.5/2/3 kernels (`<= 24 KB` non-NAX TG cap verified
+            directly from live MSL declarations) and an opt-in M5-gated deterministic 4-SG NAX
+            `H256 + 4D-SignSym` Stage 1 (`DARKBLOOM_INKLING2_CERTIFIED_NAX=1`, default OFF;
+            `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` disables the certified head). Layer-0 vocabulary
+            precompute (`prepareFirstVisit()` + DSpark `prepareSeedTable(_:)`) is default OFF
+            (opt-in `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1`, RAM-gated to `>= 96 GiB` hosts, GPU `0-ULP`
+            self-checked against `target.dsparkNormedEmbedding`, and evicted on
+            `invalidateDecodeProjections()` / `deinit`). The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own

@@ -35,14 +35,15 @@ public final class Inkling2FullSequenceState: Inkling2StepState {
 /// under the key `visitCount`.
 public typealias Inkling2CapturedHidden = [Int: MLXArray]
 
-/// RAM gate and kill-switch policy for Layer-0 vocabulary precompute tables:
+/// RAM gate and opt-in switch policy for Layer-0 vocabulary precompute tables:
 /// - `Inkling2TextModel.prepareFirstVisit()`: `[V, H]` normed embeddings + `[V, N]` Layer-0
 ///   attention projections (`4,383,931,392 B` / `4.083 GiB` at `V = 201,024, H = 2,304, N = 8,600`).
 /// - `Inkling2DSparkModel.prepareSeedTable(_:)`: `[V + 1, QKV]` Layer-0 DSpark seed+mask QKV
 ///   (`2,058,496,000 B` / `1.917 GiB` at `V = 201,024, QKV = 5,120`).
 ///
-/// Auto-enabled ONLY on hosts with `physicalMemory >= 96 GiB` (`96 * 1024^3 B`); default OFF on
-/// `< 96 GiB` hosts. `DARKBLOOM_INKLING2_L0_PRECOMPUTE=0` disables both tables (`0 B` allocated).
+/// Default OFF (`0 B` allocated) until `d-inference` budgets the 6.000 GiB residency in
+/// `SlotSizingSnapshot`. Opt-in via `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1`, still gated to hosts
+/// with `physicalMemory >= 96 GiB` (`96 * 1024^3 B`).
 public enum Inkling2Layer0Precompute {
     public static let minimumPhysicalMemoryBytes: UInt64 = 96 * 1024 * 1024 * 1024
     static let masterSwitchKey = "DARKBLOOM_INKLING2_L0_PRECOMPUTE"
@@ -52,34 +53,54 @@ public enum Inkling2Layer0Precompute {
     @TaskLocal static var enabledOverride: Bool? = nil
     @TaskLocal static var physicalMemoryOverride: UInt64? = nil
 
-    static let enabledFromEnvironment: Bool = Inkling2DecodeSwitches.envFlag(masterSwitchKey)
-    static let firstVisitEnabledFromEnvironment: Bool = Inkling2DecodeSwitches.envFlag(
-        firstVisitSwitchKey)
-    static let seedTableEnabledFromEnvironment: Bool = Inkling2DecodeSwitches.envFlag(
-        seedTableSwitchKey)
+    enum Table {
+        case firstVisit
+        case seedTable
 
-    static func shouldEnable(
-        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        tableSwitchKey: String? = nil
-    ) -> Bool {
-        guard physicalMemory >= minimumPhysicalMemoryBytes else { return false }
-        guard Inkling2DecodeSwitches.envFlag(masterSwitchKey, environment: environment) else {
-            return false
-        }
-        if let tableSwitchKey {
-            guard Inkling2DecodeSwitches.envFlag(tableSwitchKey, environment: environment) else {
-                return false
+        var switchKey: String {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitSwitchKey
+            case .seedTable: Inkling2Layer0Precompute.seedTableSwitchKey
             }
         }
-        return true
+
+        var enabledFromEnvironment: Bool {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitEnabledFromEnvironment
+            case .seedTable: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment
+            }
+        }
     }
 
-    static func isActive(tableEnabled: Bool = true) -> Bool {
-        let mem = physicalMemoryOverride ?? ProcessInfo.processInfo.physicalMemory
+    static let enabledFromEnvironment: Bool = Inkling2Env.bool(
+        masterSwitchKey, default: false)
+    static let firstVisitEnabledFromEnvironment: Bool = Inkling2Env.bool(
+        firstVisitSwitchKey, default: true)
+    static let seedTableEnabledFromEnvironment: Bool = Inkling2Env.bool(
+        seedTableSwitchKey, default: true)
+
+    /// Single gate evaluated by both production (`prepareFirstVisit`, `firstVisit`,
+    /// `prepareSeedTable`, `seedQKV`) and unit tests.
+    static func isActive(
+        table: Table? = nil,
+        physicalMemory: UInt64? = nil,
+        environment: [String: String]? = nil
+    ) -> Bool {
+        let mem =
+            physicalMemory ?? physicalMemoryOverride ?? ProcessInfo.processInfo.physicalMemory
         guard mem >= minimumPhysicalMemoryBytes else { return false }
-        let master = enabledOverride ?? enabledFromEnvironment
-        return master && tableEnabled
+        let master: Bool
+        if let environment {
+            master = Inkling2Env.bool(masterSwitchKey, default: false, environment: environment)
+        } else {
+            master = enabledOverride ?? enabledFromEnvironment
+        }
+        guard master else { return false }
+        guard let table else { return true }
+        if let environment {
+            return Inkling2Env.bool(table.switchKey, default: true, environment: environment)
+        }
+        return table.enabledFromEnvironment
     }
 
     /// Checks device working-set and max-buffer headroom before materializing a table of `bytes`.
@@ -281,8 +302,7 @@ public final class Inkling2TextModel: Module {
     var firstVisitResidentBytes: Int { _prepared.firstVisit?.residentBytes ?? 0 }
 
     private var canUseFirstVisit: Bool {
-        Inkling2Layer0Precompute.isActive(
-            tableEnabled: Inkling2Layer0Precompute.firstVisitEnabledFromEnvironment)
+        Inkling2Layer0Precompute.isActive(table: .firstVisit)
             && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
             && Inkling2Kernels.fusedLayerActive && Inkling2Kernels.narrowOperands
             && Inkling2BytesProjection.projectionPairsEnabled
@@ -300,9 +320,9 @@ public final class Inkling2TextModel: Module {
 
     /// Precomputes Layer-0 normed embeddings `[V, H]` and attention projections `[V, N]`
     /// (bf16; `4,383,931,392 B` / `4.083 GiB` at `V = 201,024, H = 2,304, N = 8,600`).
-    /// Strictly gated to hosts with `physicalMemory >= 96 GiB` and `DARKBLOOM_INKLING2_L0_PRECOMPUTE != 0`,
-    /// verified bit-exact (`0-ULP`) on GPU before installation, and evicted on
-    /// `invalidateDecodeProjections()` and `deinit`.
+    /// Opt-in via `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1` (default OFF) on hosts with
+    /// `physicalMemory >= 96 GiB`, verified bit-exact (`0-ULP`) on GPU before installation,
+    /// and evicted on `invalidateDecodeProjections()` and `deinit`.
     func prepareFirstVisit() {
         let v = embedding.weight.dim(0)
         let h = configuration.hiddenSize
@@ -675,15 +695,6 @@ public final class Inkling2Model: Module, LLMModel {
     /// FP32 softcapped logits for normed hidden states.
     public func logits(_ hidden: MLXArray) -> MLXArray {
         if let placeholder = certifiedLogits(hidden) { return placeholder }
-        if Inkling2StepperTopK.isEligible(),
-            hidden.ndim == 3, hidden.dim(0) * hidden.dim(1) == 1,
-            hidden.dtype == .bfloat16, Inkling2RowExact.active, Inkling2Kernels.active,
-            lmHead.weight.dim(1) == hidden.dim(2),
-            let head = certifiedHeadIfSupported(),
-            let sparse = Inkling2StepperTopK.logits(head: head, hidden: hidden)
-        {
-            return sparse
-        }
         if !Inkling2RowExact.active, invariantPrefillBlockRows == nil,
             let coded = Inkling2BytesProjection.prefillGemv(hidden, lmHead.weight)
         {

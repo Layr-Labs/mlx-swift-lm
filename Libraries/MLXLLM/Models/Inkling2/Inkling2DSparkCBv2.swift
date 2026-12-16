@@ -118,7 +118,9 @@ extension Inkling2DSparkDrafter {
             requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
             commitsAcceptedPrefixPerRow: true)
         target.model.prepareFirstVisit()
-        model.prepareSeedTable(target.dsparkEmbeddingParameters)
+        model.prepareSeedTable(
+            target.dsparkEmbeddingParameters,
+            normedEmbedding: { target.dsparkNormedEmbedding($0) })
         return drafter
     }
 }

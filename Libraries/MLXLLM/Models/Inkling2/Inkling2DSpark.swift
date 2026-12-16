@@ -485,16 +485,19 @@ public final class Inkling2DSparkModel: Module {
 
     /// Precomputes Layer-0 seed + mask QKV projections `[V + 1, qDim + kDim + vDim]` in `dtype`
     /// (`2,058,496,000 B` / `1.917 GiB` at `V = 201,024, QKV = 5,120`, bf16).
-    /// Strictly gated to hosts with `physicalMemory >= 96 GiB` and `DARKBLOOM_INKLING2_L0_PRECOMPUTE != 0`,
-    /// verified bit-exact (`0-ULP`) on GPU before installation, and evicted on
-    /// `invalidateSeedTable()`, `prepareDerivedWeights()`, `update(parameters:...)`, and `deinit`.
+    /// Opt-in via `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1` (default OFF) on hosts with
+    /// `physicalMemory >= 96 GiB`, verified bit-exact (`0-ULP`) on GPU against live
+    /// `blockHidden` built from `normedEmbedding` (`target.dsparkNormedEmbedding`) before
+    /// installation, and evicted on `invalidateSeedTable()`, `prepareDerivedWeights()`,
+    /// `update(parameters:...)`, and `deinit`.
     public func prepareSeedTable(
-        _ embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?, chunk: Int = 16384
+        _ embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?,
+        normedEmbedding: ((MLXArray) -> MLXArray)? = nil,
+        chunk: Int = 16384
     ) {
         let c = configuration
         guard
-            Inkling2Layer0Precompute.isActive(
-                tableEnabled: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment),
+            Inkling2Layer0Precompute.isActive(table: .seedTable),
             seedTable == nil, !layers.isEmpty,
             let ep = embed, ep.weight.ndim == 2, ep.weight.dim(1) == c.hiddenSize,
             ep.weight.dtype == .bfloat16, dtype == .bfloat16,
@@ -526,8 +529,14 @@ public final class Inkling2DSparkModel: Module {
         chunks.reserveCapacity((v + step - 1) / step + 1)
         for start in stride(from: 0, to: v, by: step) {
             let end = min(start + step, v)
-            let emb = inkling2DSparkRMS(ep.weight[start ..< end], ep.normWeight, eps: ep.eps)
-                .asType(dtype)
+            let emb: MLXArray
+            if let normedEmbedding {
+                let ids = MLXArray((start ..< end).map { Int32($0) }).reshaped(1, end - start)
+                emb = normedEmbedding(ids).reshaped(end - start, c.hiddenSize).asType(dtype)
+            } else {
+                emb = inkling2DSparkRMS(ep.weight[start ..< end], ep.normWeight, eps: ep.eps)
+                    .asType(dtype)
+            }
             let h = inkling2DSparkRMS(emb, normW, eps: eps).asType(dtype)
             let (q, k, vv) = projectLayer0QKVRowExact(h)
             let packed = concatenated([q, k, vv], axis: -1)
@@ -544,22 +553,42 @@ public final class Inkling2DSparkModel: Module {
         let rows = concatenated(chunks, axis: 0)
         eval(rows)
 
-        // Load-time 0-ULP GPU self-check across boundary token ids and mask row.
+        // Load-time 0-ULP GPU self-check: compare seeded `blockHidden` against live
+        // `blockHidden` whose anchors come from `target.dsparkNormedEmbedding`
+        // (`Inkling2StageFusion.rmsNormCast`, which takes the fused kernel at H = 2304).
         let probeIds = Array(Set([0, min(7, v - 1), v - 1])).sorted()
         let probe = MLXArray(probeIds.map { Int32($0) })
-        let refEmb = inkling2DSparkRMS(ep.weight[probe], ep.normWeight, eps: ep.eps).asType(dtype)
-        let refRows = concatenated(
-            [refEmb, maskEmbedding.reshaped(1, c.hiddenSize).asType(dtype)], axis: 0)
-        let refH = inkling2DSparkRMS(refRows, normW, eps: eps).asType(dtype)
-        let (rq, rk, rv) = projectLayer0QKVRowExact(refH)
-        let refPacked = concatenated([rq, rk, rv], axis: -1)
-        let gatherIdx = MLXArray((probeIds + [v]).map { Int32($0) })
-        let hitPacked = rows[gatherIdx]
-        let exact = (refPacked.view(dtype: .uint16) .== hitPacked.view(dtype: .uint16)).all()
-        eval(exact)
-        guard exact.item(Bool.self) else { return }
+        let probeBatch = probeIds.count
+        let refAnchors: MLXArray
+        if let normedEmbedding {
+            refAnchors = normedEmbedding(probe.reshaped(probeBatch, 1))
+                .reshaped(probeBatch, c.hiddenSize)
+                .asType(dtype)
+        } else {
+            refAnchors = inkling2DSparkRMS(ep.weight[probe], ep.normWeight, eps: ep.eps)
+                .asType(dtype)
+        }
+        let emptyK = MLXArray.zeros(
+            [probeBatch, c.numKeyValueHeads, 0, c.headDim], dtype: dtype)
+        let emptyV = MLXArray.zeros(
+            [probeBatch, c.numKeyValueHeads, 0, c.headDim], dtype: dtype)
+        let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = Array(
+            repeating: (emptyK, emptyV, nil), count: layers.count)
+        let positions = Array(repeating: 0, count: probeBatch)
 
+        let liveBlock = blockHidden(
+            anchors: refAnchors, positions: positions, contexts: contexts,
+            seedTokens: nil, embedParameters: nil)
         seedTable = (key, rows, qDim, kDim, vDim, totalBytes)
+        let seededBlock = blockHidden(
+            anchors: refAnchors, positions: positions, contexts: contexts,
+            seedTokens: probe, embedParameters: ep)
+        let exact = (liveBlock.view(dtype: .uint16) .== seededBlock.view(dtype: .uint16)).all()
+        eval(exact)
+        guard exact.item(Bool.self) else {
+            seedTable = nil
+            return
+        }
     }
 
     func seedQKV(
@@ -567,8 +596,7 @@ public final class Inkling2DSparkModel: Module {
         embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?
     ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
         guard
-            Inkling2Layer0Precompute.isActive(
-                tableEnabled: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment),
+            Inkling2Layer0Precompute.isActive(table: .seedTable),
             let table = seedTable, let ep = embed,
             table.key.matches(seedSources(ep), eps: [ep.eps, eps])
         else { return nil }

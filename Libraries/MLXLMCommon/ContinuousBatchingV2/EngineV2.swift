@@ -7,7 +7,6 @@
 // ids per the contract); the engine thread only ever does graph-build +
 // asyncEval. Cancellation drops the row at the next step boundary, O(1).
 
-import Cmlx
 import CryptoKit
 import Foundation
 import MLX
@@ -305,57 +304,6 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// keeps the row-and-context bound.
     public let glm5NextAdmittedBytesPerContextToken: Int?
 
-    private static let wiredLimitLock = NSLock()
-    nonisolated(unsafe) private static var wiredLimitApplied = false
-
-    /// Default upper ceiling for opt-in Metal wired weight residency (`64 GiB`).
-    static let wiredResidencyCeilingBytes: UInt64 = 64 * 1024 * 1024 * 1024
-
-    /// True only when `model` explicitly opts into Metal wired weight residency.
-    /// All sibling models default to `false` and are unaffected.
-    static func shouldApplyWiredResidency(for model: any CBv2SteppableModel) -> Bool {
-        (model as? any CBv2WiredResidencyModel)?.cbv2PrefersWiredWeightResidency == true
-    }
-
-    /// Computes a Metal wired residency limit strictly below
-    /// `maxRecommendedWorkingSetSize`, capped at `min(ceiling, floor(80% * maxRec), activeMemory)`.
-    /// Returns `nil` when no positive strictly-below-cap limit exists.
-    static func computeWiredResidencyLimit(
-        maxRecommendedWorkingSetSize maxRec: UInt64,
-        activeMemory: UInt64,
-        ceiling: UInt64 = wiredResidencyCeilingBytes
-    ) -> UInt64? {
-        guard maxRec > 1, activeMemory > 0 else { return nil }
-        let fraction = min(UInt64(Double(maxRec) * 0.80), maxRec - 1)
-        let desired = min(min(ceiling, fraction), activeMemory)
-        guard desired > 0, desired < maxRec else { return nil }
-        return desired
-    }
-
-    /// Raises Metal's wired residency budget once per process for opt-in models so
-    /// loaded weights stay resident across steps without page-in stalls. Strictly
-    /// below `maxRecommendedWorkingSetSize`, never lowers a higher limit already
-    /// installed, and leaves `Memory.clearCache()` able to drain cached buffers.
-    private static func ensureMetalWiredResidency() {
-        wiredLimitLock.lock()
-        defer { wiredLimitLock.unlock() }
-        guard !wiredLimitApplied else { return }
-        wiredLimitApplied = true
-        guard Device.defaultDevice().deviceType == .gpu else { return }
-        let maxRec = UInt64(GPU.deviceInfo().maxRecommendedWorkingSetSize)
-        let active = UInt64(max(0, Memory.activeMemory))
-        guard
-            let desired = computeWiredResidencyLimit(
-                maxRecommendedWorkingSetSize: maxRec, activeMemory: active)
-        else { return }
-        var previous: size_t = 0
-        let status = mlx_set_wired_limit(&previous, size_t(desired))
-        if status == 0 && previous > size_t(desired) {
-            var ignored: size_t = 0
-            _ = mlx_set_wired_limit(&ignored, previous)
-        }
-    }
-
     public init(
         model: CBv2SteppableModel,
         layerKinds: [CBv2LayerKind],
@@ -381,9 +329,6 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         reasoningBudgetsEnabled: Bool = CBv2ReasoningBudget.enabled(),
         glm5NextAdmittedBytesPerContextToken: Int? = nil
     ) {
-        if Self.shouldApplyWiredResidency(for: model) {
-            Self.ensureMetalWiredResidency()
-        }
         self.glm5NextAdmittedBytesPerContextToken = glm5NextAdmittedBytesPerContextToken
         // Explicit SDK scheduler choices stay unchanged unless the native
         // factory requests this optional default profile. Commit a wider copy
