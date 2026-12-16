@@ -121,6 +121,7 @@ public struct MLXOpenAIService: Sendable {
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
+        let responseFormat = generationRequest.responseFormat
         let stream = try await engine.streamChatCompletion(request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
@@ -131,6 +132,7 @@ public struct MLXOpenAIService: Sendable {
                 var usage: OpenAIUsage?
                 var finishReason = "stop"
                 var nextToolCallIndex = 0
+                var structuredText: String? = responseFormat?.requiresJSONOutput == true ? "" : nil
                 var logprobs = ChatLogprobsBuffer()
                 // Engine delta index -> wire index, and calls not yet completed.
                 var streamedToolCallIndices: [Int: Int] = [:]
@@ -163,6 +165,7 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
+                        structuredText?.append(parsed.content)
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         continuation.yield(
@@ -282,6 +285,11 @@ public struct MLXOpenAIService: Sendable {
 
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
+                    }
+                    if let structuredText {
+                        try Self.validateChatText(
+                            structuredText, for: responseFormat, hasToolCalls: nextToolCallIndex > 0,
+                            finishReason: finishReason)
                     }
 
                     continuation.yield(
@@ -549,6 +557,17 @@ public struct MLXOpenAIService: Sendable {
         return output
     }
 
+    private static func validateChatText(
+        _ text: String, for format: OpenAIResponseFormat?, hasToolCalls: Bool, finishReason: String
+    ) throws {
+        do {
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                text, for: format, hasToolCalls: hasToolCalls)
+        } catch is MLXOpenAIServiceError where finishReason == "length" {
+            throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
+        }
+    }
+
     private func chatCompletionResponse(
         request: OpenAIChatCompletionRequest,
         output: CollectedChatOutput
@@ -560,25 +579,12 @@ public struct MLXOpenAIService: Sendable {
                 reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
             : ReasoningParser(format: request.reasoningParser ?? defaultReasoningParser ?? .none)
                 .parse(output.content)
-        let content: String
-        if output.toolCalls.isEmpty {
-            do {
-                content = try OpenAIResponseFormatSupport.normalizedContent(
-                    parsed.content,
-                    for: request.responseFormat
-                )
-            } catch is MLXOpenAIServiceError where output.finishReason == "length" {
-                // The generation ended at max_tokens before the answer was
-                // complete (or before it began); its content is not a
-                // malformed answer, so the caller is told what ended it.
-                throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
-            }
-        } else {
-            content = parsed.content
-        }
+        try Self.validateChatText(
+            parsed.content, for: request.responseFormat, hasToolCalls: !output.toolCalls.isEmpty,
+            finishReason: output.finishReason)
         let message = OpenAIChatMessage(
             role: .assistant,
-            content: .text(content),
+            content: .text(parsed.content),
             toolCalls: output.toolCalls.isEmpty ? nil : output.toolCalls,
             reasoningContent: parsed.reasoningContent
         )
@@ -638,28 +644,10 @@ public struct MLXOpenAIService: Sendable {
 
         let incomplete =
             ["length", "content_filter"].contains(output.finishReason)
-        if output.toolCalls.isEmpty, !incomplete {
-            let normalized = try OpenAIResponseFormatSupport.normalizedContent(
-                outputText,
-                for: request.chatCompletionRequest.responseFormat
-            )
-            if normalized != outputText {
-                outputText = normalized
-                var assigned = false
-                for index in outputItems.indices where outputItems[index].type == "message" {
-                    let text = assigned ? "" : normalized
-                    if var parts = outputItems[index].content, !parts.isEmpty {
-                        parts[0].text = text
-                        outputItems[index].content = parts
-                    } else {
-                        outputItems[index].content = [.init(text: text, annotations: [])]
-                    }
-                    assigned = true
-                }
-                if !assigned {
-                    outputItems.append(.message(id: idProvider("msg"), text: normalized))
-                }
-            }
+        if !incomplete {
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                outputText, for: request.chatCompletionRequest.responseFormat,
+                hasToolCalls: !output.toolCalls.isEmpty)
         }
         // The item holding the text the budget cut is `incomplete`, as streamed (`ResponsesIncompleteItem`).
         if incomplete, ResponsesIncompleteItem.isEnabled {

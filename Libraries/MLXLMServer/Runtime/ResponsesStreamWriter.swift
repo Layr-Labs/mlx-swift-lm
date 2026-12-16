@@ -73,18 +73,9 @@ struct ResponsesStreamWriter {
 
     mutating func finish() throws -> OpenAIResponse {
         let incomplete = ["length", "content_filter"].contains(finishReason)
-        if !incomplete, toolCallCount == 0 || !response.outputText.isEmpty,
-            let responseFormat, responseFormat.requiresJSONOutput
-        {
-            // Deltas have already reached the client. Only collected output can be repaired.
-            let normalized = try OpenAIResponseFormatSupport.normalizedContent(
-                response.outputText, for: responseFormat)
-            guard normalized == response.outputText.trimmingCharacters(
-                in: CharacterSet(charactersIn: " \t\r\n"))
-            else {
-                throw MLXOpenAIServiceError.invalidResponseFormatOutput(
-                    "streamed output was not a single JSON value")
-            }
+        if !incomplete {
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                response.outputText, for: responseFormat, hasToolCalls: toolCallCount > 0)
         }
         // The item open when the budget ran out was cut (`ResponsesIncompleteItem`).
         try closeItem(

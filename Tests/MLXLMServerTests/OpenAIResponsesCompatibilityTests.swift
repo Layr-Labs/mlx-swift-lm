@@ -362,53 +362,80 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(failed.error?.code == "tool_noncompliance")
     }
 
-    @Test func streamedJSONCannotRecoverOrStoreExtraText() async throws {
+    @Test(arguments: [false, true])
+    func structuredAssistantTextIsCheckedOnAllFourPaths(withCall: Bool) async throws {
+        let object = #"{"city":"San Francisco"}"#
         for format in [
             OpenAIResponseTextFormat(type: .jsonObject),
-            .init(type: .jsonSchema, name: "city", schema: .object(["type": .string("object")])),
+            .init(type: .jsonSchema, name: "city", schema: .object([
+                "type": .string("object"), "required": .array([.string("city")]),
+            ])),
         ] {
             let request = OpenAIResponseRequest(
-                model: "qwen4-test", input: .text("return json"), stream: true,
-                text: .init(format: format))
-            let object = #"{"city":"San Francisco"}"#
-            for (first, last) in [("```json\n" + object, "\n```"), (object, " trailing junk")] {
-                let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-                    .content(first), .content(last), .info(info(prompt: 4, output: 4)),
-                ]))
-                let frames = try await collect(service.streamResponseFrames(request: request))
+                model: "qwen4-test", input: .text("return json"), text: .init(format: format))
+            var streaming = request
+            streaming.stream = true
+            for (text, valid) in [
+                (" \n" + object + "\t", true), ("```json\n" + object + "\n```", false),
+                (object + " trailing junk", false), ("Here: " + object, false),
+                ("{}", format.type == .jsonObject), ("", withCall),
+            ] {
+                var script: [MLXServerGenerationEvent] = [
+                    .parsed(.init(content: String(text.prefix(1)), reasoningContent: "not JSON")),
+                    .parsed(.init(content: String(text.dropFirst()), reasoningContent: nil)),
+                ]
+                if withCall {
+                    script.append(.toolCall(.init(function: .init(name: "record", arguments: [:]))))
+                }
+                script.append(.info(info(prompt: 4, output: 4)))
+                let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: script))
+                let chat = request.chatCompletionRequest
+                if valid {
+                    let completion = try await service.createChatCompletion(request: chat)
+                    #expect(completion.choices.first?.message.content == .text(text))
+                    let response = try await service.createResponse(request: request)
+                    #expect(response.status == .completed && response.outputText == text)
+                } else {
+                    await #expect(throws: MLXOpenAIServiceError.self) {
+                        try await service.createChatCompletion(request: chat)
+                    }
+                    await #expect(throws: MLXOpenAIServiceError.self) {
+                        try await service.createResponse(request: request)
+                    }
+                }
+
+                let chunks = try await collect(service.streamChatCompletionFrames(
+                    request: streaming.chatCompletionRequest, frameGenerationErrors: true))
+                #expect((chunks.last == ServerSentEventEncoder.done) == valid)
+                let chatEvents = try decode(chunks.filter { $0 != ServerSentEventEncoder.done })
+                let finishes = chatEvents.compactMap {
+                    ($0["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String
+                }
+                #expect(finishes == [valid ? (withCall ? "tool_calls" : "stop") : "error"])
+                #expect((chatEvents.last?["error"] != nil) == !valid)
+
+                let frames = try await collect(service.streamResponseFrames(request: streaming))
                 let events = try decode(frames)
-                #expect(events.last?["type"] as? String == "response.failed")
-                #expect(!frames.joined().contains("response.completed"))
-                let failed = try finalResponse(events)
-                await #expect(throws: MLXOpenAIServiceError.responseNotFound(failed.id)) {
-                    try await service.retrieveResponse(id: failed.id)
+                let result = try finalResponse(events)
+                if valid {
+                    #expect(result.status == .completed && result.outputText == text)
+                    #expect(try await service.retrieveResponse(id: result.id) == result)
+                } else {
+                    #expect(events.last?["type"] as? String == "response.failed")
+                    #expect(!frames.joined().contains("response.completed"))
+                    await #expect(throws: MLXOpenAIServiceError.responseNotFound(result.id)) {
+                        try await service.retrieveResponse(id: result.id)
+                    }
                 }
             }
-            let valid = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-                .content(" \n" + object + "\t"), .info(info(prompt: 4, output: 4)),
-            ]))
-            let frames = try await collect(valid.streamResponseFrames(request: request))
-            let result = try finalResponse(decode(frames))
-            #expect(result.status == .completed)
-            #expect(try await valid.retrieveResponse(id: result.id) == result)
         }
     }
 
-    @Test func responsesTextFormatNormalizesCollectedOutputAndKeepsIncompleteAndCalls() async throws
+    @Test func responsesTextFormatKeepsIncompleteAndCalls() async throws
     {
         let request = OpenAIResponseRequest(
             model: "qwen4-test", input: .text("return json"),
             text: .init(format: .init(type: .jsonObject)))
-        let fenced = MLXOpenAIService(
-            engine: ResponsesScriptedEngine(events: [
-                .content("```json\n{\"city\":\"San Francisco\"}\n```"),
-                .info(info(prompt: 4, output: 4)),
-            ]))
-        let response = try await fenced.createResponse(request: request)
-        #expect(response.status == .completed)
-        #expect(response.outputText == #"{"city":"San Francisco"}"#)
-        #expect(response.output.first?.content?.first?.text == #"{"city":"San Francisco"}"#)
-
         let cut = MLXOpenAIService(
             engine: ResponsesScriptedEngine(events: [
                 .content("{\"city\":\"San"),

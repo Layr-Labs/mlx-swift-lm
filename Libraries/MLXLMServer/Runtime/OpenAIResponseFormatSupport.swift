@@ -32,11 +32,27 @@ public enum OpenAIResponseFormatSupport {
 
         let decoded = try decodeJSONCandidate(
             from: content, rootMustBeObject: responseFormat.type == .jsonObject)
+        try validate(decoded.value, for: responseFormat)
+        return decoded.text
+    }
+
+    /// Validate the assistant channel as delivered, without extracting a JSON substring.
+    static func validateAssistantText(
+        _ text: String, for format: OpenAIResponseFormat?, hasToolCalls: Bool
+    ) throws {
+        guard let format, format.requiresJSONOutput, !hasToolCalls || !text.isEmpty else { return }
+        guard let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else {
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput("model output was not valid JSON")
+        }
+        try validate(value, for: format)
+    }
+
+    private static func validate(_ value: JSONValue, for responseFormat: OpenAIResponseFormat) throws {
         switch responseFormat.type {
         case .text:
-            return content
+            return
         case .jsonObject:
-            guard case .object = decoded.value else {
+            guard case .object = value else {
                 throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                     "response_format json_object requires a JSON object"
                 )
@@ -47,10 +63,8 @@ public enum OpenAIResponseFormatSupport {
                     "response_format json_schema requires a json_schema payload"
                 )
             }
-            try JSONSchemaSubsetValidator.validate(decoded.value, schema: schema.schema)
+            try JSONSchemaSubsetValidator.validate(value, schema: schema.schema)
         }
-
-        return decoded.text
     }
 
     private static func instruction(for responseFormat: OpenAIResponseFormat) throws -> String {

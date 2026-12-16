@@ -13,15 +13,8 @@ extension UnitTests {
     /// chunks cut at any scalar, including inside think markers, combining
     /// sequences and emoji ZWJ sequences.
     ///
-    /// Two differences are kept by decision, on the collected path only (the
-    /// provider's local API; OpenRouter traffic is streamed), and are pinned
-    /// exactly:
-    /// - SDK-P2: the one-shot think-tag `ReasoningParser` trims content and
-    ///   reasoning (`trimmedForReasoning`), e.g. the line feeds after `</think>`;
-    /// - SDK-P1: a `response_format` JSON answer is then normalized and checked
-    ///   (`OpenAIResponseFormatSupport.normalizedContent`: trimmed, unfenced, the
-    ///   first balanced value), a repair for unconstrained models; what it
-    ///   refuses is an error.
+    /// The one-shot think-tag parser trims content and reasoning. Both paths
+    /// must reject malformed structured answers, including fenced objects.
     @Suite("Chat completions: streamed frames add up to the collected response")
     struct ChatStreamParityFuzzTests {
         struct Unsupported: Error {}
@@ -195,16 +188,15 @@ extension UnitTests {
             let service = MLXOpenAIService(engine: ScriptEngine(events: s.events, failure: nil))
             var frames: [String] = []
             for try await frame in try await service.streamChatCompletionFrames(
-                request: request(s, stream: true))
+                request: request(s, stream: true), frameGenerationErrors: true)
             {
                 frames.append(frame)
             }
-            #expect(
-                frames.last == ServerSentEventEncoder.done,
-                "seed \(s.seed): [DONE] closes the stream")
+            let done = frames.last == ServerSentEventEncoder.done
+            if done { frames.removeLast() }
             var served = Served()
             var finishes: [String] = []
-            for (index, frame) in frames.dropLast().enumerated() {
+            for (index, frame) in frames.enumerated() {
                 #expect(
                     frame.hasPrefix("data: ") && frame.hasSuffix("\n\n"),
                     "seed \(s.seed): frame \(index) framing")
@@ -219,13 +211,15 @@ extension UnitTests {
                 }
                 if let usage = object["usage"] as? [String: Any] {
                     #expect(served.promptTokens == nil, "seed \(s.seed): one usage object")
-                    #expect(index == frames.count - 2, "seed \(s.seed): usage rides the last frame")
+                    #expect(index == frames.count - 1, "seed \(s.seed): usage rides the last frame")
                     served.promptTokens = usage["prompt_tokens"] as? Int
                     served.completionTokens = usage["completion_tokens"] as? Int
                 }
             }
             #expect(finishes.count == 1, "seed \(s.seed): one finish_reason, got \(finishes)")
             served.finish = finishes.last
+            served.failed = served.finish == "error"
+            #expect(done == !served.failed)
             return served
         }
 
@@ -236,7 +230,10 @@ extension UnitTests {
             let s = Self.scenario(seed)
             let plain = try await Self.collected(s)
             let stream = try await Self.streamed(s)
-            #expect(stream.finish == s.stopReason)
+            let invalid = s.format != nil
+                && !((try? JSONSerialization.jsonObject(with: Data(s.answer.utf8))) is [String: Any])
+            #expect(stream.finish == (invalid ? "error" : s.stopReason))
+            #expect(plain.failed == invalid)
             if s.includeUsage {
                 #expect(stream.promptTokens == 5 && stream.completionTokens == 9)
             } else {
@@ -248,27 +245,8 @@ extension UnitTests {
                 trims ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
             }
             let trimmedContent = collectedText(stream.content)
-            if let format = try Self.request(s, stream: false).responseFormat,
-                format.requiresJSONOutput
-            {
-                // SDK-P1 (by decision): the collected answer is the normalized stream, or refused.
-                if let normalized = try? OpenAIResponseFormatSupport.normalizedContent(
-                    trimmedContent, for: format)
-                {
-                    #expect(
-                        !plain.failed && plain.content == normalized,
-                        "seed \(s.seed): \(plain.content.debugDescription)")
-                } else {
-                    #expect(
-                        plain.failed,
-                        "seed \(s.seed): the collected path refuses what it cannot normalize")
-                }
-            } else {
-                #expect(!plain.failed)
-                // SDK-P2 (by decision): the collected path trims.
-                #expect(plain.content == trimmedContent, "seed \(s.seed): content")
-            }
             if !plain.failed {
+                #expect(plain.content == trimmedContent, "seed \(s.seed): content")
                 #expect(plain.finish == stream.finish)
                 #expect(
                     plain.reasoning == collectedText(stream.reasoning), "seed \(s.seed): reasoning")
