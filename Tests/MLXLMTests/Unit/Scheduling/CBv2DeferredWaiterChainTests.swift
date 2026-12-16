@@ -79,6 +79,9 @@ extension UnitTests {
                     }
                 }
             }
+            #expect(!offTrace.isEmpty)
+            #expect(offTrace.count == onTrace.count)
+            #expect(!off.hasWork && !on.hasWork, "scheduler pair must drain within 200 steps")
             return (offTrace, onTrace, divergentChain)
         }
 
@@ -199,6 +202,47 @@ extension UnitTests {
             #expect(scheduler.chainCandidateIDs() == nil)
             let plan = scheduler.plan()
             #expect(plan.preemptions.contains(CBv2RequestID(2)))
+        }
+
+        @Test func cancelPendingHeadWaiterDefersAdmission() throws {
+            let off = Self.scheduler(chainPast: false)
+            let on = Self.scheduler(chainPast: true)
+            for scheduler in [off, on] {
+                try Self.decodeReady(scheduler, Self.request(1, prompt: 4))
+                try scheduler.enqueue(Self.request(2, prompt: 48))
+                scheduler.requestCancel(CBv2RequestID(2))
+            }
+            #expect(off.chainCandidateIDs() == nil)
+            #expect(on.chainCandidateIDs() == [CBv2RequestID(1)])
+            let offPlan = off.plan()
+            let onPlan = on.plan()
+            #expect(offPlan.assignments.map(\.id) == [CBv2RequestID(1)])
+            #expect(onPlan.assignments.map(\.id) == [CBv2RequestID(1)])
+            #expect(onPlan.preemptions.isEmpty)
+            #expect(on.waiting.map(\.id) == [CBv2RequestID(2)])
+        }
+
+        @Test func decodeRowsFillingStepBudgetChainPastWaiter() throws {
+            let off = Self.scheduler(chainPast: false, budget: 2, maxConcurrent: 8)
+            let on = Self.scheduler(chainPast: true, budget: 2, maxConcurrent: 8)
+            for scheduler in [off, on] {
+                let first = Self.request(1, prompt: 1, maxTokens: 3)
+                let second = Self.request(2, prompt: 1, maxTokens: 3)
+                try scheduler.enqueue(first)
+                Self.confirm(scheduler, scheduler.plan())
+                try scheduler.enqueue(second)
+                let step = scheduler.plan()
+                #expect(step.assignments.map(\.id) == [first.id, second.id])
+                Self.confirm(scheduler, step)
+                #expect(scheduler.record(for: first.id)?.isDecodeReady == true)
+                #expect(scheduler.record(for: second.id)?.isDecodeReady == true)
+                try scheduler.enqueue(Self.request(3, prompt: 8, maxTokens: 2))
+            }
+            #expect(off.chainCandidateIDs() == nil)
+            #expect(on.chainCandidateIDs() == [CBv2RequestID(1), CBv2RequestID(2)])
+            let traces = Self.runBoth(off, on)
+            #expect(traces.off == traces.on)
+            #expect(traces.divergentChain > 0)
         }
     }
 }
