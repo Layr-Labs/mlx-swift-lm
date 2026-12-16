@@ -1150,6 +1150,22 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return copies
     }
 
+    struct RectangularCopyPlan {
+        private var remaining: [PagedKVPageHandle: Int] = [:]
+        private(set) var copies = 0
+
+        mutating func needsCopy(_ source: PagedKVPageHandle, references: Int?) throws -> Bool {
+            guard let count = remaining[source] ?? references, count > 0 else {
+                throw PagedImmutableSnapshotError.stale
+            }
+            // Only the final writer with no outside reader can keep the original.
+            remaining[source] = count - 1
+            if count == 1 { return false }
+            copies += 1
+            return true
+        }
+    }
+
     /// Copy shared pages before publishing any replacement or advancing a cursor.
     static func stageRectangularWrites(
         _ rows: [PagedSequenceKV], columns: Int, beforeReservation: ((Int) throws -> Void)?
@@ -1162,11 +1178,26 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         else { throw PagedImmutableSnapshotError.ineligible }
         var staged: [(PagedSequenceKV, ImmutablePageCopy, Int32)] = []
         let group = pool.group(first.groupKey)
+        var plan = RectangularCopyPlan()
+        var copies: [Int: [ImmutablePageCopy]] = [:]
+        for (index, row) in rows.enumerated() {
+            guard row.pool === pool, row.groupKey == first.groupKey else {
+                throw PagedImmutableSnapshotError.ineligible
+            }
+            for copy in try row.immutableCopiesForWrite(count: columns) {
+                if try plan.needsCopy(copy.source, references: pool.refCount(for: copy.source)) {
+                    copies[index, default: []].append(copy)
+                }
+            }
+        }
+        guard plan.copies == 0 || plan.copies <= group.freeList.count else {
+            throw PagedImmutableSnapshotError.ineligible
+        }
         let fence = group.writeFence
         do {
             for (index, row) in rows.enumerated() {
                 try beforeReservation?(index)
-                for copy in try row.immutableCopiesForWrite(count: columns) {
+                for copy in copies[index] ?? [] {
                     let page = try pool.cloneImmutablePage(
                         copy.source, initializedTokens: copy.initializedTokens)
                     staged.append((row, copy, page))
