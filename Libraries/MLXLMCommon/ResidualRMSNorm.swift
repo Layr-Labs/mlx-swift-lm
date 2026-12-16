@@ -20,7 +20,22 @@ import MLXNN
 public enum ResidualRMSNorm {
     /// GPU families measured byte-equal to MLX's unfused cast, add and
     /// RMSNorm (M3 Ultra: 15, M5 Max: 17). Others keep the unfused ops.
-    public static let verifiedFamilies: Set<Int> = [15, 17]
+    public static let measuredFamilies: Set<Int> = [15, 17]
+    /// Hardware-gated M4 (GPU family 16) enablement. `applegpu_g16*` is not
+    /// byte-parity qualified yet; `DARKBLOOM_RESIDUAL_RMS_NORM_M4=1` opts a
+    /// qualified M4 into family 16 for the parity suites and staged rollout.
+    /// Unset or any other value keeps M4 on the unfused ops.
+    public static let m4OptInKey = "DARKBLOOM_RESIDUAL_RMS_NORM_M4"
+    public static let m4OptIn: Bool =
+        ProcessInfo.processInfo.environment[m4OptInKey] == "1"
+    public static func families(environment: [String: String]) -> Set<Int> {
+        environment[m4OptInKey] == "1" ? measuredFamilies.union([16]) : measuredFamilies
+    }
+    private static let resolvedFamilies: Set<Int> =
+        m4OptIn ? measuredFamilies.union([16]) : measuredFamilies
+    /// Alias kept for consumers: measured families plus family 16 when the
+    /// explicit M4 opt-in is set.
+    public static var verifiedFamilies: Set<Int> { resolvedFamilies }
 
     /// Diagnostic only: `DARKBLOOM_RESIDUAL_RMS_NORM=0` keeps the unfused ops.
     public static let enabledByEnvironment: Bool =

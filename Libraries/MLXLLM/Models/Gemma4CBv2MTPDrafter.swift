@@ -107,9 +107,28 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     /// across the verify columns); sliding-window layers fall through to
     /// `attendColumnsAsDecodeRows` (one segmented decode dispatch for all
     /// `B * L` columns instead of `L` serial dispatches).
-    public var prefersBatchedRectangularAttention: Bool { rectangularVerify }
+    public var prefersBatchedRectangularAttention: Bool {
+        rectangularVerify || Self.batchedAttention
+    }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool { rectangularVerify }
+
+    /// Opt in with `DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION=1/true/yes/on`:
+    /// paged full-attention layers (head dim 512, GQA 8) verify a rectangular
+    /// window with one multi-query pass (`PagedMTPBatchedColumns`) instead of one
+    /// decode dispatch per column. This does not change sliding-window layers.
+    static let batchedAttentionKey = "DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION"
+    static let batchedAttention: Bool = batchedAttentionOptIn(
+        environment: ProcessInfo.processInfo.environment)
+    static func batchedAttentionOptIn(environment: [String: String]) -> Bool {
+        // The Wave 4 master selects its qualified route or rolls all routes back.
+        guard environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] == nil else { return false }
+        guard
+            let raw = environment[batchedAttentionKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")
