@@ -2,7 +2,6 @@
 
 import Foundation
 import MLX
-import MLXNN
 import Testing
 
 @testable import MLXLLM
@@ -12,14 +11,15 @@ extension UnitTests {
 
     /// Production default-OFF SDK safety switches, bounded intra-request prompt suffix matching,
     /// `<= 24 KB` non-NAX Metal threadgroup ceilings parsed from live MSL, shortlist bitmap
-    /// integrity, `update(parameters:)` invalidation, and sibling-model fail-closed gating for
-    /// PR 4 (DSpark tree drafting, sibling verification, and post-verify overlap).
+    /// integrity, and sibling-model fail-closed gating for PR 4 (DSpark tree drafting, sibling
+    /// verification, and post-verify overlap; 100% pure Swift — zero MLX/Metal runtime calls so
+    /// UnitTests runs without `mlx.metallib` staged).
     @Suite(.serialized)
     struct Inkling2DSparkTreeAndOverlapSwitchesTests {
 
         private final class DummySiblingSteppableModel: CBv2SteppableModel, @unchecked Sendable {
             func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
-                MLXArray.zeros([1, 1, 1], dtype: .float32)
+                fatalError("unused in unit test")
             }
         }
 
@@ -33,15 +33,12 @@ extension UnitTests {
             let mtpCaptureLayers: CBv2MTPCaptureLayers? = .init(full: 0, sliding: 0)
             var mtpTargetIdentity: ObjectIdentifier? { ObjectIdentifier(self) }
             func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
-                MLXArray.zeros([1, 1, 1], dtype: .float32)
+                fatalError("unused in unit test")
             }
             func forwardWithHidden(tokens: MLXArray, caches: [CBv2AttendingLayerCache])
                 -> (logits: MLXArray, lastHidden: MLXArray)
             {
-                (
-                    MLXArray.zeros([1, 1, 1], dtype: .float32),
-                    MLXArray.zeros([1, 1, 1], dtype: .float32)
-                )
+                fatalError("unused in unit test")
             }
         }
 
@@ -265,7 +262,6 @@ extension UnitTests {
             #expect(Inkling2DSparkModel.dsparkNaxMlpKey == "DARKBLOOM_INKLING2_DSPARK_NAX_MLP")
             if !Inkling2Env.isSet(Inkling2DSparkModel.dsparkNaxMlpKey) {
                 #expect(!Inkling2DSparkModel.dsparkNaxMlpEnabledFromEnvironment)
-                #expect(!Inkling2DSparkModel.dsparkNaxMlpActive)
             }
             #expect(Inkling2DSparkModel.sdpaDirectKVKey == "DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT")
             if !Inkling2Env.isSet(Inkling2DSparkModel.sdpaDirectKVKey) {
@@ -459,31 +455,6 @@ extension UnitTests {
             let prefix = Inkling2DSparkShortlist.listedTokens(below: 128)
             #expect(!prefix.isEmpty)
             #expect(prefix.allSatisfy { $0 < 128 })
-        }
-
-        /// P1-4: `Inkling2DSparkModel.update(parameters:)` MUST invalidate derived weights
-        /// (`fuseAlpha`, `ropeFrequencies`, `derivedLayers`, `rnnStateQ8`, `rnnContextQ8`,
-        /// `kvCtxAll*`, `seedTable`, `shortlistTouchWeights`, `launchCache`) so updated
-        /// parameters are never served stale.
-        @Test func dsparkUpdateParametersInvalidatesDerivedWeights() throws {
-            let configuration = Inkling2DSparkConfiguration(
-                hiddenSize: 64, numHiddenLayers: 2, numAttentionHeads: 2, numKeyValueHeads: 1,
-                headDim: 32, intermediateSize: 64, localLayerIds: [0], slidingWindowSize: 16,
-                blockSize: 8, markovRank: 16, targetLayerIds: [1, 4], vocabularySize: 60,
-                paddedVocabularySize: 64, finalLogitSoftcapping: 30, targetLayerVisits: 4)
-            try configuration.validate()
-            let model = Inkling2DSparkModel(configuration)
-            model.prepareDerivedWeights()
-            #expect(model.fuseAlpha != nil)
-            #expect(model.ropeFrequencies != nil)
-
-            let updatedFuse = MLXArray.zeros(model.fuseWeight.shape, dtype: model.fuseWeight.dtype)
-            _ = try model.update(
-                parameters: ModuleParameters.unflattened([("fuse_weight", updatedFuse)]),
-                verify: .none)
-            #expect(model.fuseAlpha == nil)
-            #expect(model.ropeFrequencies == nil)
-            #expect(!model.isSeedTablePopulated)
         }
     }
 }
