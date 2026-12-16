@@ -212,7 +212,7 @@ final class CBv2IdleWakeTests: XCTestCase {
     /// The backoff: over ~1 s of true idle the live recheck fires ~100 times in
     /// its first 100 ms (1 ms), then every 25 ms, instead of ~1,000 times.
     func testIdleRechecksBackOff() async throws {
-        let engine = try engine(kicks: true, idleInterval: 0.001)
+        let engine = try engine(kicks: true, idleInterval: 0.001, longBackoff: false)
         try await Task.sleep(nanoseconds: 300_000_000)
         let before = engine.loopForTesting.idleRecheckFireCountForTesting
         try await Task.sleep(nanoseconds: 1_000_000_000)
