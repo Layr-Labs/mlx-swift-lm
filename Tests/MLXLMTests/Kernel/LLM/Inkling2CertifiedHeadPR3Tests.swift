@@ -148,10 +148,11 @@ extension KernelTests {
             let weight = MLXArray(wBits, [n, k]).view(dtype: .bfloat16)
             eval(weight)
 
-            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
-            if !Inkling2Env.isSet(Inkling2CertifiedHead.naxSwitchKey) {
-                #expect(head.nax4dPack == nil, "NAX sidecar must default OFF (0 B)")
+            let head = try Inkling2CertifiedHead.$naxOverride.withValue(false) {
+                try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
             }
+            #expect(!Inkling2CertifiedHead.parseNaxEnabled(environment: [:]))
+            #expect(head.nax4dPack == nil, "NAX sidecar must default OFF (0 B)")
 
             // Verify softcap envelope matches CPU FP32 reference across BF16 bit patterns
             // (explicit regression guard against #580's BF16 constant-buffer compiler bug).
@@ -372,6 +373,22 @@ extension KernelTests {
             }
         }
 
+        private static func withLayer0Scope<T>(
+            physicalMemory: UInt64, enabled: Bool, firstVisit: Bool = true, seedTable: Bool = true,
+            _ body: () throws -> T
+        ) rethrows -> T {
+            try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                try Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(physicalMemory) {
+                    try Inkling2Layer0Precompute.$enabledOverride.withValue(enabled) {
+                        try Inkling2Layer0Precompute.$firstVisitOverride.withValue(firstVisit) {
+                            try Inkling2Layer0Precompute.$seedTableOverride.withValue(
+                                seedTable, operation: body)
+                        }
+                    }
+                }
+            }
+        }
+
         /// Proves Layer-0 vocabulary precompute (`prepareFirstVisit()` & `prepareSeedTable(_:)`)
         /// defaults OFF (`0 B`) even on `>= 96 GiB` hosts, respects the `< 96 GiB` physical-memory
         /// floor even when opted in, matches live compute `0-ULP` at production width `H = 2304`
@@ -394,162 +411,190 @@ extension KernelTests {
             let embedParams = model.dsparkEmbeddingParameters
             let normedEmbed: (MLXArray) -> MLXArray = { model.dsparkNormedEmbedding($0) }
 
-            // 1. Default OFF even on simulated 128 GiB host (when env unset) -> 0 B allocated.
-            if !Inkling2Env.isSet(Inkling2Layer0Precompute.masterSwitchKey) {
-                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                    Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                        model.model.prepareFirstVisit()
-                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
-                        #expect(!model.model.isFirstVisitTablePopulated)
-                        #expect(model.model.firstVisitResidentBytes == 0)
-                        #expect(!dspark.isSeedTablePopulated)
-                        #expect(dspark.seedTableResidentBytes == 0)
-                    }
-                }
+            // 1. Default OFF even on simulated 128 GiB host -> 0 B allocated, and DSpark
+            // blockHidden stays on the unmodified baseline qProj/kProj/vProj compute path.
+            #expect(
+                !Inkling2Layer0Precompute.isActive(
+                    table: .firstVisit, physicalMemory: 128 * gib, environment: [:]))
+            #expect(
+                !Inkling2Layer0Precompute.isActive(
+                    table: .seedTable, physicalMemory: 128 * gib, environment: [:]))
+            Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: false) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                #expect(!model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes == 0)
+                #expect(!dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == 0)
             }
 
             // 2. Simulated < 96 GiB host even with explicit opt-in -> 0 B allocated.
-            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(64 * gib) {
-                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
-                        model.model.prepareFirstVisit()
-                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
-                        #expect(!model.model.isFirstVisitTablePopulated)
-                        #expect(model.model.firstVisitResidentBytes == 0)
-                        #expect(!dspark.isSeedTablePopulated)
-                        #expect(dspark.seedTableResidentBytes == 0)
-                    }
-                }
+            Self.withLayer0Scope(physicalMemory: 64 * gib, enabled: true) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                #expect(!model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes == 0)
+                #expect(!dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == 0)
             }
 
             // 3. Explicit disable on 128 GiB host -> 0 B allocated.
-            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                    Inkling2Layer0Precompute.$enabledOverride.withValue(false) {
-                        model.model.prepareFirstVisit()
-                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
-                        #expect(!model.model.isFirstVisitTablePopulated)
-                        #expect(model.model.firstVisitResidentBytes == 0)
-                        #expect(!dspark.isSeedTablePopulated)
-                        #expect(dspark.seedTableResidentBytes == 0)
-                    }
-                }
+            Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: false) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+                #expect(!model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes == 0)
+                #expect(!dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == 0)
             }
 
             // 4. Opted in on >= 96 GiB host at H = 2304 -> populates both tables with GPU 0-ULP parity.
-            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                    Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
-                        model.model.prepareFirstVisit()
-                        dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
+            let expectedSeedBytes = (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2
+            try Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: true) {
+                model.model.prepareFirstVisit()
+                dspark.prepareSeedTable(embedParams, normedEmbedding: normedEmbed)
 
-                        #expect(model.model.isFirstVisitTablePopulated)
-                        #expect(model.model.firstVisitResidentBytes > 0)
-                        #expect(dspark.isSeedTablePopulated)
-                        #expect(
-                            dspark.seedTableResidentBytes
-                                == (vocab + 1) * (4 * 64 + 2 * 64 + 2 * 64) * 2)
+                #expect(model.model.isFirstVisitTablePopulated)
+                #expect(model.model.firstVisitResidentBytes > 0)
+                #expect(dspark.isSeedTablePopulated)
+                #expect(dspark.seedTableResidentBytes == expectedSeedBytes)
 
-                        let ids = MLXArray([Int32(0), Int32(7), Int32(vocab - 1)]).reshaped(1, 3)
-                        let fv = Inkling2RowExact.$active.withValue(true) {
-                            model.model.firstVisit(ids)
-                        }
-                        #expect(fv != nil)
-                        if let fv {
-                            let refEmbed = model.model.embed(ids)
-                            let layer0 = model.model.layers[0]
-                            let refNormed = MLXFast.rmsNorm(
-                                refEmbed.reshaped(3, hiddenSize).asType(.float32),
-                                weight: layer0.inputNorm!.weight.asType(.float32),
-                                eps: layer0.attention.eps
-                            ).asType(.bfloat16)
-                            let attn0 = layer0.attention
-                            let refQ =
-                                Inkling2Kernels.rowProduct(
-                                    refNormed, transposedWeight: attn0.queryProjection.weight)
-                                ?? attn0.queryProjection(refNormed)
-                            let qDim = attn0.queryProjection.weight.dim(0)
-                            let fvQ = fv.products[0..., 0 ..< qDim]
-                            eval(refEmbed, fv.hidden, fv.products, refQ, fvQ)
-                            #expect(
-                                (refEmbed.view(dtype: .uint16) .== fv.hidden.view(dtype: .uint16))
-                                    .all().item(Bool.self))
-                            let qDiff = abs(fvQ.asType(.float32) - refQ.asType(.float32)).max()
-                                .item(Float.self)
-                            #expect(qDiff < 0.05, "fv.products Q mismatch: \(qDiff)")
-                        }
+                let ids = MLXArray([Int32(0), Int32(7), Int32(vocab - 1)]).reshaped(1, 3)
+                // Off-RowExact step must never read the first-visit table.
+                #expect(
+                    Inkling2RowExact.$active.withValue(false) {
+                        model.model.firstVisit(ids)
+                    } == nil)
+                let fv = Inkling2RowExact.$active.withValue(true) {
+                    model.model.firstVisit(ids)
+                }
+                let fvUnwrapped = try #require(fv)
+                let refEmbed = model.model.embed(ids)
+                let layer0 = model.model.layers[0]
+                let attn0 = layer0.attention
+                // Exact live Layer-0 fused decode path (rowMix + segmentedProduct):
+                // must match fv.hidden and ALL 6 concatenated slices of fv.products
+                // (Q, rel, sink, outputGate, K, V) 0-ULP bit-for-bit.
+                let xNormed = Inkling2Kernels.rowMix(
+                    partial: refEmbed.reshaped(3, hiddenSize), convolved: nil,
+                    blocks: [], queries: nil, norms: [layer0.inputNorm!.weight],
+                    gates: false, messages: nil, msg0: 0,
+                    eps: layer0.attention.eps, dtype: .bfloat16, rows: 3,
+                    hidden: hiddenSize)[0].reshaped(3, hiddenSize)
+                let weights: [(String, MLXArray)] = [
+                    ("Q", attn0.queryProjection.weight),
+                    ("rel", attn0.relativeLinear.weight),
+                    ("sink", attn0.sinkProjection.weight),
+                    ("gate", attn0.outputGate.weight),
+                    ("K", attn0.keyProjection.weight),
+                    ("V", attn0.valueProjection.weight),
+                ]
+                let segments = weights.map { Inkling2Kernels.Segment(input: 0, weight: $0.1) }
+                let spec = try #require(
+                    Inkling2Kernels.PreparedSegments(
+                        segments, k: hiddenSize, dtype: .bfloat16))
+                let liveProducts = Inkling2Kernels.segmentedProduct(
+                    [xNormed], prepared: spec, dtype: .bfloat16, rows: 3,
+                    outType: .bfloat16, tryCoded: false)
+                eval(refEmbed, fvUnwrapped.hidden, fvUnwrapped.products, liveProducts)
+                #expect(
+                    (refEmbed.view(dtype: .uint16) .== fvUnwrapped.hidden.view(dtype: .uint16))
+                        .all().item(Bool.self),
+                    "fv.hidden must match embed(ids) 0-ULP")
+                #expect(
+                    (liveProducts.view(dtype: .uint16) .== fvUnwrapped.products.view(dtype: .uint16))
+                        .all().item(Bool.self),
+                    "fv.products must match live fused Layer-0 projection 0-ULP across all 6 slices"
+                )
+                // Independently verify all 6 slices (Q, rel, sink, gate, K, V)
+                // against standalone rowProduct(xNormed, W_slice).
+                var offset = 0
+                for (label, w) in weights {
+                    let width = w.dim(0)
+                    let fvSlice = fvUnwrapped.products[0..., offset ..< (offset + width)]
+                    let refSlice =
+                        Inkling2Kernels.rowProduct(xNormed, transposedWeight: w)
+                        ?? MLX.matmul(xNormed, w.T)
+                    eval(fvSlice, refSlice)
+                    let maxDiff = abs(fvSlice.asType(.float32) - refSlice.asType(.float32))
+                        .max().item(Float.self)
+                    #expect(
+                        maxDiff < 1e-2,
+                        "fv.products slice \(label) mismatch vs rowProduct: \(maxDiff)")
+                    offset += width
+                }
+                #expect(offset == fvUnwrapped.products.dim(1))
 
-                        let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
-                        let hit = dspark.seedQKV(
-                            seedTokens: seedIds, block: dspark.configuration.blockSize,
-                            embed: embedParams)
-                        #expect(hit != nil)
-                        if let hit {
-                            // Anchors go through target.dsparkNormedEmbedding -> Inkling2StageFusion.rmsNormCast
-                            // (fused Metal kernel at H = 2304).
-                            let anchors = model.dsparkNormedEmbedding(seedIds.reshaped(2, 1))
-                                .reshaped(2, hiddenSize)
-                            let masks = broadcast(
-                                dspark.maskEmbedding.reshaped(1, 1, hiddenSize),
-                                to: [2, dspark.configuration.blockSize - 1, hiddenSize])
-                            let x = concatenated(
-                                [anchors.reshaped(2, 1, hiddenSize), masks], axis: 1)
-                            let h = MLXFast.rmsNorm(
-                                x.asType(.float32),
-                                weight: dspark.layers[0].inputNorm.weight.asType(.float32),
-                                eps: dspark.eps
-                            ).asType(.bfloat16)
-                            let attn = dspark.layers[0].attention
-                            let refQ =
-                                (Inkling2Kernels.rowProduct(
-                                    h, transposedWeight: attn.qProj.weight) ?? attn.qProj(h))
-                                .reshaped(2, dspark.configuration.blockSize, 4, 64)
-                            let refK =
-                                (Inkling2Kernels.rowProduct(
-                                    h, transposedWeight: attn.kProj.weight) ?? attn.kProj(h))
-                                .reshaped(2, dspark.configuration.blockSize, 2, 64)
-                            let refV =
-                                (Inkling2Kernels.rowProduct(
-                                    h, transposedWeight: attn.vProj.weight) ?? attn.vProj(h))
-                                .reshaped(2, dspark.configuration.blockSize, 2, 64)
-                                .transposed(0, 2, 1, 3)
-                            eval(refQ, refK, refV, hit.q, hit.k, hit.v)
-                            #expect(
-                                (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16)).all()
-                                    .item(Bool.self))
-                            #expect(
-                                (refK.view(dtype: .uint16) .== hit.k.view(dtype: .uint16)).all()
-                                    .item(Bool.self))
-                            #expect(
-                                (refV.view(dtype: .uint16) .== hit.v.view(dtype: .uint16)).all()
-                                    .item(Bool.self))
+                let seedIds = MLXArray([Int32(3), Int32(vocab - 1)])
+                let hit = dspark.seedQKV(
+                    seedTokens: seedIds, block: dspark.configuration.blockSize,
+                    embed: embedParams)
+                #expect(hit != nil)
+                if let hit {
+                    // Anchors go through target.dsparkNormedEmbedding -> Inkling2StageFusion.rmsNormCast
+                    // (fused Metal kernel at H = 2304).
+                    let anchors = model.dsparkNormedEmbedding(seedIds.reshaped(2, 1))
+                        .reshaped(2, hiddenSize)
+                    let masks = broadcast(
+                        dspark.maskEmbedding.reshaped(1, 1, hiddenSize),
+                        to: [2, dspark.configuration.blockSize - 1, hiddenSize])
+                    let x = concatenated(
+                        [anchors.reshaped(2, 1, hiddenSize), masks], axis: 1)
+                    let h = MLXFast.rmsNorm(
+                        x.asType(.float32),
+                        weight: dspark.layers[0].inputNorm.weight.asType(.float32),
+                        eps: dspark.eps
+                    ).asType(.bfloat16)
+                    let attn = dspark.layers[0].attention
+                    let refQ =
+                        (Inkling2Kernels.rowProduct(h, transposedWeight: attn.qProj.weight)
+                        ?? attn.qProj(h))
+                        .reshaped(2, dspark.configuration.blockSize, 4, 64)
+                    let refK =
+                        (Inkling2Kernels.rowProduct(h, transposedWeight: attn.kProj.weight)
+                        ?? attn.kProj(h))
+                        .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                    let refV =
+                        (Inkling2Kernels.rowProduct(h, transposedWeight: attn.vProj.weight)
+                        ?? attn.vProj(h))
+                        .reshaped(2, dspark.configuration.blockSize, 2, 64)
+                        .transposed(0, 2, 1, 3)
+                    eval(refQ, refK, refV, hit.q, hit.k, hit.v)
+                    #expect(
+                        (refQ.view(dtype: .uint16) .== hit.q.view(dtype: .uint16))
+                            .all().item(Bool.self))
+                    #expect(
+                        (refK.view(dtype: .uint16) .== hit.k.view(dtype: .uint16))
+                            .all().item(Bool.self))
+                    #expect(
+                        (refV.view(dtype: .uint16) .== hit.v.view(dtype: .uint16))
+                            .all().item(Bool.self))
 
-                            // Prove end-to-end 0-ULP parity between seeded blockHidden and live
-                            // blockHidden built from target.dsparkNormedEmbedding at H = 2304.
-                            let ctxK = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
-                            let ctxV = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
-                            let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = [
-                                (ctxK, ctxV, nil), (ctxK, ctxV, nil),
-                            ]
-                            let outSeeded = dspark.blockHidden(
-                                anchors: anchors, positions: [0, 0], contexts: contexts,
-                                seedTokens: seedIds, embedParameters: embedParams)
-                            let outLive = dspark.blockHidden(
-                                anchors: anchors, positions: [0, 0], contexts: contexts,
-                                seedTokens: nil, embedParameters: nil)
-                            eval(outSeeded, outLive)
-                            #expect(
-                                (outSeeded.view(dtype: .uint16) .== outLive.view(dtype: .uint16))
-                                    .all().item(Bool.self),
-                                "DSpark blockHidden seeded vs live fallback at H=2304 must match 0-ULP"
-                            )
-                        }
-                    }
+                    // Prove end-to-end 0-ULP parity between seeded blockHidden and
+                    // live blockHidden built from target.dsparkNormedEmbedding at H = 2304.
+                    let ctxK = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                    let ctxV = MLXArray.zeros([2, 2, 0, 64], dtype: .bfloat16)
+                    let contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)] = [
+                        (ctxK, ctxV, nil), (ctxK, ctxV, nil),
+                    ]
+                    let outSeeded = dspark.blockHidden(
+                        anchors: anchors, positions: [0, 0], contexts: contexts,
+                        seedTokens: seedIds, embedParameters: embedParams)
+                    let outLive = dspark.blockHidden(
+                        anchors: anchors, positions: [0, 0], contexts: contexts,
+                        seedTokens: nil, embedParameters: nil)
+                    eval(outSeeded, outLive)
+                    #expect(
+                        (outSeeded.view(dtype: .uint16) .== outLive.view(dtype: .uint16))
+                            .all().item(Bool.self),
+                        "DSpark blockHidden seeded vs live fallback at H=2304 must match 0-ULP")
                 }
             }
 
-            _ = model.certifiedHeadIfSupported()
-            #expect(model.certifiedHead.isPopulated)
+            Inkling2Model.$certifiedHeadOverride.withValue(true) {
+                _ = model.certifiedHeadIfSupported()
+                #expect(model.certifiedHead.isPopulated)
+            }
 
             // 5. Explicit eviction on invalidateDecodeProjections() and invalidateSeedTable().
             model.invalidateDecodeProjections()
@@ -575,15 +620,13 @@ extension KernelTests {
                     vocabSize: vocab, hiddenSize: hiddenSize)
                 weakModel = scopedModel
                 weakDSpark = scopedDSpark
-                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                    Inkling2Layer0Precompute.$physicalMemoryOverride.withValue(128 * gib) {
-                        Inkling2Layer0Precompute.$enabledOverride.withValue(true) {
-                            scopedModel.model.prepareFirstVisit()
-                            scopedDSpark.prepareSeedTable(
-                                scopedModel.dsparkEmbeddingParameters,
-                                normedEmbedding: { scopedModel.dsparkNormedEmbedding($0) })
-                            _ = scopedModel.certifiedHeadIfSupported()
-                        }
+                Self.withLayer0Scope(physicalMemory: 128 * gib, enabled: true) {
+                    Inkling2Model.$certifiedHeadOverride.withValue(true) {
+                        scopedModel.model.prepareFirstVisit()
+                        scopedDSpark.prepareSeedTable(
+                            scopedModel.dsparkEmbeddingParameters,
+                            normedEmbedding: { scopedModel.dsparkNormedEmbedding($0) })
+                        _ = scopedModel.certifiedHeadIfSupported()
                     }
                 }
                 #expect(scopedModel.model.isFirstVisitTablePopulated)
@@ -634,72 +677,109 @@ extension KernelTests {
             let hidden = MLXArray(x, [2, k]).asType(.bfloat16)
             eval(weight, hidden)
 
-            let head = try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
-            let refExact = try #require(
-                Inkling2Kernels.rowProduct(hidden, transposedWeight: weight))
-            let refLogits = Inkling2Math.softcap(refExact.asType(.float32), cap)
-            eval(refLogits)
-            let refRow0 = refLogits[0].asArray(Float.self)
-            #expect(refRow0[0] == 0.0, "SK=2 rowProduct must absorb +1.0 into 2^24")
-            #expect(refRow0[1] > refRow0[0], "row 1 (+0.5) must strictly beat row 0 (0.0)")
+            var modes: [Bool] = [false]
+            if Inkling2PagedAttention.neuralAcceleratorsAvailable {
+                modes.append(true)
+            }
+            for useNax in modes {
+                let head = try Inkling2CertifiedHead.$naxOverride.withValue(useNax) {
+                    try Inkling2CertifiedHead(weight: weight) { Inkling2Math.softcap($0, cap) }
+                }
+                if useNax {
+                    #expect(head.nax4dPack != nil)
+                    let fullNax = head.greedy(hidden)
+                    eval(fullNax.tokens, fullNax.nonFinite)
+                    #expect(fullNax.tokens.asArray(Int32.self) == [6, 6])
+                    #expect(fullNax.nonFinite.asArray(Int32.self) == [0, 0])
+                } else {
+                    #expect(head.nax4dPack == nil)
+                }
+                let refExact = try #require(
+                    Inkling2Kernels.rowProduct(hidden, transposedWeight: weight))
+                let refLogits = Inkling2Math.softcap(refExact.asType(.float32), cap)
+                eval(refLogits)
+                let refRow0 = refLogits[0].asArray(Float.self)
+                #expect(refRow0[0] == 0.0, "SK=2 rowProduct must absorb +1.0 into 2^24")
+                #expect(refRow0[1] > refRow0[0], "row 1 (+0.5) must strictly beat row 0 (0.0)")
 
-            // 1. Test `ink2_nax_eval8` per-row fast path (`meta[40 + r] == 0`, `meta[32 + r] > 0`).
-            // Row 0 candidates: [0, 1] -> must pick 1 (proves SK == 2, not SK == 4).
-            // Row 1 candidates: [5, 2] -> exact tie, must pick lowest index 2.
-            var rc1 = [UInt32](repeating: 0, count: 8 * 512)
-            rc1[0 * 512 + 0] = 0
-            rc1[0 * 512 + 1] = 1
-            rc1[1 * 512 + 0] = 5
-            rc1[1 * 512 + 1] = 2
-            var metaFast = [UInt32](repeating: 0, count: 256)
-            metaFast[66] = 1  // disable speculative early exit
-            metaFast[32 + 0] = 2  // 2 candidates for row 0
-            metaFast[32 + 1] = 2  // 2 candidates for row 1
-            let fastSel = head.runNaxExactStageForTesting(
-                hidden,
-                rowCand1: MLXArray(rc1, [8, 512]),
-                unionList: MLXArray([UInt32](repeating: 0, count: n)),
-                meta: MLXArray(metaFast))
-            eval(fastSel.tokens, fastSel.nonFinite)
-            #expect(fastSel.tokens.asArray(Int32.self) == [1, 2])
-            #expect(fastSel.nonFinite.asArray(Int32.self) == [0, 0])
+                // 1. Test `ink2_nax_eval8` per-row fast path (`meta[40 + r] == 0`, `meta[32 + r] > 0`).
+                // Row 0 candidates: [0, 1] -> must pick 1 (proves SK == 2, not SK == 4).
+                // Row 1 candidates: [5, 2] -> exact tie, must pick lowest index 2.
+                var rc1 = [UInt32](repeating: 0, count: 8 * 512)
+                rc1[0 * 512 + 0] = 0
+                rc1[0 * 512 + 1] = 1
+                rc1[1 * 512 + 0] = 5
+                rc1[1 * 512 + 1] = 2
+                var metaFast = [UInt32](repeating: 0, count: 256)
+                metaFast[66] = 1  // disable speculative early exit
+                metaFast[32 + 0] = 2  // 2 candidates for row 0
+                metaFast[32 + 1] = 2  // 2 candidates for row 1
+                let fastSel = head.runNaxExactStageForTesting(
+                    hidden,
+                    rowCand1: MLXArray(rc1, [8, 512]),
+                    unionList: MLXArray([UInt32](repeating: 0, count: n)),
+                    meta: MLXArray(metaFast))
+                eval(fastSel.tokens, fastSel.nonFinite)
+                #expect(fastSel.tokens.asArray(Int32.self) == [1, 2])
+                #expect(fastSel.nonFinite.asArray(Int32.self) == [0, 0])
 
-            // 2. Test union-list `flushExact` path (`meta[40 + r] == 1`, `meta[80] == 2` / `5 <= 24`).
-            var union0 = [UInt32](repeating: 0, count: n)
-            union0[0] = 0
-            union0[1] = 1
-            var metaUnion0 = [UInt32](repeating: 0, count: 256)
-            metaUnion0[66] = 1
-            metaUnion0[40 + 0] = 1
-            metaUnion0[80] = 2
-            let unionSel0 = head.runNaxExactStageForTesting(
-                hidden[0 ..< 1],
-                rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
-                unionList: MLXArray(union0),
-                meta: MLXArray(metaUnion0))
-            eval(unionSel0.tokens, unionSel0.nonFinite)
-            #expect(unionSel0.tokens.asArray(Int32.self) == [1])
-            #expect(unionSel0.nonFinite.asArray(Int32.self) == [0])
+                // 2. Test union-list `flushExact` path (`meta[40 + r] == 1`, `meta[80] <= 24`).
+                var union0 = [UInt32](repeating: 0, count: n)
+                union0[0] = 0
+                union0[1] = 1
+                var metaUnion0 = [UInt32](repeating: 0, count: 256)
+                metaUnion0[66] = 1
+                metaUnion0[40 + 0] = 1
+                metaUnion0[80] = 2
+                let unionSel0 = head.runNaxExactStageForTesting(
+                    hidden[0 ..< 1],
+                    rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
+                    unionList: MLXArray(union0),
+                    meta: MLXArray(metaUnion0))
+                eval(unionSel0.tokens, unionSel0.nonFinite)
+                #expect(unionSel0.tokens.asArray(Int32.self) == [1])
+                #expect(unionSel0.nonFinite.asArray(Int32.self) == [0])
 
-            var unionBatch = [UInt32](repeating: 0, count: n)
-            unionBatch[0] = 0
-            unionBatch[1] = 1
-            unionBatch[2] = 5
-            unionBatch[3] = 2
-            unionBatch[4] = 6
-            var metaUnionBatch = [UInt32](repeating: 0, count: 256)
-            metaUnionBatch[66] = 1
-            metaUnionBatch[40 + 0] = 1
-            metaUnionBatch[40 + 1] = 1
-            metaUnionBatch[80] = 5
-            let unionSelBatch = head.runNaxExactStageForTesting(
-                hidden,
-                rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
-                unionList: MLXArray(unionBatch),
-                meta: MLXArray(metaUnionBatch))
-            eval(unionSelBatch.tokens, unionSelBatch.nonFinite)
-            #expect(unionSelBatch.tokens.asArray(Int32.self) == [6, 6])
-            #expect(unionSelBatch.nonFinite.asArray(Int32.self) == [0, 0])
+                var unionBatch = [UInt32](repeating: 0, count: n)
+                unionBatch[0] = 0
+                unionBatch[1] = 1
+                unionBatch[2] = 5
+                unionBatch[3] = 2
+                unionBatch[4] = 6
+                var metaUnionBatch = [UInt32](repeating: 0, count: 256)
+                metaUnionBatch[66] = 1
+                metaUnionBatch[40 + 0] = 1
+                metaUnionBatch[40 + 1] = 1
+                metaUnionBatch[80] = 5
+                let unionSelBatch = head.runNaxExactStageForTesting(
+                    hidden,
+                    rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
+                    unionList: MLXArray(unionBatch),
+                    meta: MLXArray(metaUnionBatch))
+                eval(unionSelBatch.tokens, unionSelBatch.nonFinite)
+                #expect(unionSelBatch.tokens.asArray(Int32.self) == [6, 6])
+                #expect(unionSelBatch.nonFinite.asArray(Int32.self) == [0, 0])
+
+                // 3. Test union-list Stage 2.5 + Stage 3 (`total == 32 > 24`, `useS2 = true`),
+                // exercising `codes4 -> xMeta[:, 4] -> s3Buf -> flushExact` with real upper norms.
+                var unionS2 = [UInt32](repeating: 0, count: n)
+                for idx in 0 ..< 32 {
+                    unionS2[idx] = UInt32(idx)
+                }
+                var metaUnionS2 = [UInt32](repeating: 0, count: 256)
+                metaUnionS2[66] = 1
+                metaUnionS2[40 + 0] = 1
+                metaUnionS2[40 + 1] = 1
+                metaUnionS2[80] = 32
+                let unionSelS2 = head.runNaxExactStageForTesting(
+                    hidden,
+                    rowCand1: MLXArray([UInt32](repeating: 0, count: 8 * 512), [8, 512]),
+                    unionList: MLXArray(unionS2),
+                    meta: MLXArray(metaUnionS2))
+                eval(unionSelS2.tokens, unionSelS2.nonFinite)
+                #expect(unionSelS2.tokens.asArray(Int32.self) == [6, 6])
+                #expect(unionSelS2.nonFinite.asArray(Int32.self) == [0, 0])
+            }
         }
     }
 }

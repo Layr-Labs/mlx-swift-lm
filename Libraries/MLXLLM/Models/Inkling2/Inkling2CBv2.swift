@@ -543,7 +543,10 @@ extension Inkling2Model {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         capture: Set<Int> = [], capturesPositions: Bool = false, lastRowOnly: Bool = false
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
-        let first = capturesPositions && inputEmbedding == nil ? model.firstVisit(tokens) : nil
+        let first =
+            capturesPositions && inputEmbedding == nil
+            ? model.firstVisit(tokens.dtype == .int32 ? tokens : tokens.asType(.int32))
+            : nil
         let embeddings = inputEmbedding ?? first?.hidden ?? model.embed(tokens)
         Inkling2Diagnostics.step(
             self, Inkling2PrefillStep.active ? "prefill" : "forward", embeddings.dim(1))

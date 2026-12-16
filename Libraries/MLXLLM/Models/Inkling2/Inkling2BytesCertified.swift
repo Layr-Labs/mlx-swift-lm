@@ -63,13 +63,27 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     /// Concurrent SLC pre-touch (MB) of `nax4dPack` during `prepH256SeedNaxKernel`
-    /// (`DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB`, default `4`, 0-ULP).
-    static let naxSlcTouchMB: Int = parseIntSwitch(
-        "DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB", default: 4, valid: { $0 >= 0 })
+    /// (`DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB`, default `4`, `0...256`; 0-ULP).
+    static func parseNaxSlcTouchMB(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        parseIntSwitch(
+            "DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB", default: 4,
+            valid: { (0 ... 256).contains($0) }, environment: environment)
+    }
+
+    static let naxSlcTouchMB: Int = parseNaxSlcTouchMB()
 
     /// NAX Stage-1 `rowCand1` overflow threshold (`DARKBLOOM_INKLING2_CERT_RC1_CAP`, default `512`, `0...512`; 0-ULP).
-    static let naxRc1Cap: Int = parseIntSwitch(
-        "DARKBLOOM_INKLING2_CERT_RC1_CAP", default: 512, valid: { (0 ... 512).contains($0) })
+    static func parseNaxRc1Cap(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        parseIntSwitch(
+            "DARKBLOOM_INKLING2_CERT_RC1_CAP", default: 512,
+            valid: { (0 ... 512).contains($0) }, environment: environment)
+    }
+
+    static let naxRc1Cap: Int = parseNaxRc1Cap()
 
     private final class NonNAXKernelSourceRegistry: @unchecked Sendable {
         private let lock = NSLock()
@@ -81,6 +95,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
         func source(for name: String) -> String? {
             lock.withLock { sources[name] }
+        }
+
+        var registeredNames: Set<String> {
+            lock.withLock { Set(sources.keys) }
         }
     }
 
@@ -110,8 +128,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Parses every `threadgroup <type> <decls>;` array declaration in a Metal kernel `source`
     /// string and sums its worst-case byte footprint under `constants`.
-    /// Pointer locals (`threadgroup float* ...`) are skipped; any unrecognized type or expression
-    /// triggers a precondition failure so ceiling tests cannot silently miss new allocations.
+    /// Comments and pointer locals (`threadgroup float* ...`) are skipped; any unrecognized type or
+    /// expression triggers a precondition failure so ceiling tests cannot silently miss allocations.
     static func threadgroupBytes(inKernelSource source: String, constants: [String: Int]) -> Int {
         let typeSizes: [String: Int] = [
             "uchar": 1, "char": 1,
@@ -120,34 +138,73 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "ulong": 8, "long": 8, "half4": 8, "float2": 8, "uint2": 8,
             "float4": 16, "uint4": 16,
         ]
+        // Strip /* ... */ block comments and // line comments before parsing declarations.
+        var stripped = source
+        if let blockRe = try? NSRegularExpression(
+            pattern: #"/\*[\s\S]*?\*/|//[^\n]*"#, options: [])
+        {
+            let range = NSRange(location: 0, length: (stripped as NSString).length)
+            stripped = blockRe.stringByReplacingMatches(
+                in: stripped, options: [], range: range, withTemplate: " ")
+        }
         func evalExpr(_ raw: String) -> Int {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmed.hasPrefix("("), trimmed.hasSuffix(")") {
+                var depth = 0
+                var enclosesAll = true
+                for (offset, ch) in trimmed.enumerated() {
+                    if ch == "(" { depth += 1 } else if ch == ")" { depth -= 1 }
+                    if depth == 0 && offset < trimmed.count - 1 {
+                        enclosesAll = false
+                        break
+                    }
+                }
+                guard enclosesAll else { break }
+                trimmed = String(trimmed.dropFirst().dropLast())
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             if let qIdx = trimmed.firstIndex(of: "?"), let cIdx = trimmed.firstIndex(of: ":") {
                 let cond = evalExpr(String(trimmed[..<qIdx]))
                 let tBranch = evalExpr(String(trimmed[trimmed.index(after: qIdx) ..< cIdx]))
                 let fBranch = evalExpr(String(trimmed[trimmed.index(after: cIdx)...]))
                 return cond != 0 ? tBranch : fBranch
             }
-            var product = 1
-            for part in trimmed.split(separator: "*") {
-                let token = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let literal = Int(token) {
-                    product *= literal
-                } else if let value = constants[token] {
-                    product *= value
-                } else {
-                    preconditionFailure("Unrecognized threadgroup dimension token '\(token)'")
+            // Split on top-level + / - first, then * / /.
+            var depth = 0
+            for idx in trimmed.indices.reversed() {
+                let ch = trimmed[idx]
+                if ch == ")" { depth += 1 } else if ch == "(" { depth -= 1 }
+                if depth == 0, idx > trimmed.startIndex, ch == "+" || ch == "-" {
+                    let lhs = evalExpr(String(trimmed[..<idx]))
+                    let rhs = evalExpr(String(trimmed[trimmed.index(after: idx)...]))
+                    return ch == "+" ? lhs + rhs : lhs - rhs
                 }
             }
-            return product
+            for idx in trimmed.indices.reversed() {
+                let ch = trimmed[idx]
+                if ch == ")" { depth += 1 } else if ch == "(" { depth -= 1 }
+                if depth == 0, idx > trimmed.startIndex, ch == "*" || ch == "/" {
+                    let lhs = evalExpr(String(trimmed[..<idx]))
+                    let rhs = evalExpr(String(trimmed[trimmed.index(after: idx)...]))
+                    return ch == "*" ? lhs * rhs : lhs / rhs
+                }
+            }
+            if let literal = Int(trimmed) {
+                return literal
+            }
+            if let value = constants[trimmed] {
+                return value
+            }
+            preconditionFailure("Unrecognized threadgroup dimension token '\(trimmed)'")
         }
-        let pattern = #"threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s+([^;*][^;]*);"#
+        let pattern =
+            #"\bthreadgroup\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+([^;*][^;]*);"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
             preconditionFailure("Invalid threadgroup regex")
         }
-        let nsSource = source as NSString
+        let nsSource = stripped as NSString
         let matches = regex.matches(
-            in: source, range: NSRange(location: 0, length: nsSource.length))
+            in: stripped, range: NSRange(location: 0, length: nsSource.length))
         var total = 0
         for match in matches {
             let typeName = nsSource.substring(with: match.range(at: 1))
@@ -160,7 +217,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             for decl in declList.split(separator: ",") {
                 let item = decl.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard item.contains("[") else { continue }
+                guard !item.hasPrefix("*"), item.contains("[") else { continue }
                 var elements = 1
                 var cursor = item.startIndex
                 while let open = item[cursor...].firstIndex(of: "["),
@@ -176,9 +233,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return total
     }
 
-    /// Exact worst-case threadgroup memory (bytes) parsed directly from every non-NAX Metal
-    /// kernel source registered in `Inkling2CertifiedHead`:
-    /// - `proxyGemvMulti`: runs for `R <= 5` (checked conservatively at `R_CONST = 8`, `BM = 8`)
+    /// Exact worst-case threadgroup memory (bytes) parsed directly from EVERY non-NAX Metal
+    /// kernel source registered in `Inkling2CertifiedHead` (all 23 non-NAX kernels):
+    /// - `proxyGemvMulti` / `proxyGemvMultiTouch`: runs for `R <= 5` (checked conservatively at `R_CONST = 8`, `BM = 8`)
     /// - `proxyTile`: runs for `R <= 64` (`RB <= 2`, checked conservatively at `RB = 8`, `SK = 4`, `NSG = 4`, `TAU_MODE = 1`)
     /// - `stage2Fused`: runs for `R <= 64` (`RB <= 8`, hardcoded `SK = 4`)
     /// - `exactKernel` / `exactSelect` / `exactTau` / `exactTauFast` / `adaptiveExactSelect`: `RB <= 8`, `SK <= 8`
@@ -187,16 +244,24 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     static func nonNAXKernelThreadgroupBytes() -> [String: Int] {
         // Ensure every non-NAX kernel static is initialized and registered with its live MSL source.
         _ = (
-            upperNormKernel, proxyGemvMultiKernel, proxyKernel, compactFastU4Kernel,
+            upperNormKernel, upperNormTauKernel, upperNormTauStateKernel,
+            proxyGemvMultiKernel, proxyGemvMultiTouchKernel, proxyKernel,
+            compactFastKernel, compactFastU4Kernel, compactKernel,
             proxyTileKernel, exactTauKernel, exactTauFastKernel, fusedExactTauCompactKernel,
             stage2FusedKernel, exactKernel, exactSelectKernel, adaptiveExactSelectKernel,
-            selectKernel, racePartialKernel
+            selectKernel, selectCountsKernel, scoreKernel, racePartialKernel,
+            raceFinalKernel, maskKernel
         )
         let specs: [(name: String, constants: [String: Int])] = [
             ("inkling2_certified_upper_norm", [:]),
+            ("inkling2_certified_upper_norm_tau", [:]),
+            ("inkling2_certified_upper_norm_tau_state", [:]),
             ("inkling2_certified_proxy_gemv_multi", ["BM": 8, "R_CONST": 8]),
+            ("inkling2_certified_proxy_gemv_multi_touch", ["BM": 8, "R_CONST": 8]),
             ("inkling2_certified_proxy", ["BM": 8]),
+            ("inkling2_certified_compact_fast", [:]),
             ("inkling2_certified_compact_fast_u4", [:]),
+            ("inkling2_certified_compact", [:]),
             (
                 "inkling2_certified_proxy_tile",
                 ["TAU_MODE": 1, "NSG": 4, "RB": 8, "SK": 4]
@@ -209,8 +274,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ("inkling2_certified_exact_select", ["SK": 8, "RB": 8]),
             ("inkling2_certified_adaptive_exact_select", ["SK": 8]),
             ("inkling2_certified_select", [:]),
+            ("inkling2_certified_select_counts", [:]),
+            ("inkling2_certified_scores", [:]),
             ("inkling2_certified_race_partial", [:]),
+            ("inkling2_certified_race_final", [:]),
+            ("inkling2_certified_mask", [:]),
         ]
+        let registered = nonNAXKernelRegistry.registeredNames
+        let audited = Set(specs.map(\.name))
+        precondition(
+            audited == registered,
+            "nonNAXKernelThreadgroupBytes spec mismatch: missing=\(registered.subtracting(audited)) extra=\(audited.subtracting(registered))"
+        )
         var result: [String: Int] = [:]
         for spec in specs {
             guard let source = nonNAXKernelRegistry.source(for: spec.name) else {
@@ -412,8 +487,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         var bound8 = [Float](repeating: 0, count: n)
         // Proxy sums: own FMA chains (RNE). Exact sums: MMA accumulation, budgeted at 4 ulp-halves.
         let terms = Double(k + 64)
-        let gammaProxy = terms * 0x1p-22 / (1 - terms * 0x1p-22)
-        let gammaExact = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        let gamma = terms * 0x1p-22 / (1 - terms * 0x1p-22)
+        let gammaProxy = gamma
+        let gammaExact = gamma
         codes4.withUnsafeMutableBufferPointer { c4 in
             scales4.withUnsafeMutableBufferPointer { s4 in
                 rowScale4.withUnsafeMutableBufferPointer { rs4 in
@@ -1037,7 +1113,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         source: upperNormBody, header: certifiedHeader)
 
     /// Fused `upperNorm` + GPU-zeroed `tauBits[192]` for `greedyDetailed` (zero host alloc/upload).
-    private static let upperNormTauKernel = MLXFast.metalKernel(
+    private static let upperNormTauKernel = nonNAXMetalKernel(
         name: "inkling2_certified_upper_norm_tau", inputNames: ["x", "liveRows"],
         outputNames: ["out", "tauBits"],
         source:
@@ -1045,7 +1121,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             + upperNormBody,
         header: certifiedHeader)
 
-    private static let upperNormTauStateKernel = MLXFast.metalKernel(
+    private static let upperNormTauStateKernel = nonNAXMetalKernel(
         name: "inkling2_certified_upper_norm_tau_state", inputNames: ["x", "liveRows"],
         outputNames: ["out", "tauBits", "state"],
         source: """
@@ -1220,7 +1296,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// Zero-fill-free compaction for `greedyDetailed`: mutates pre-zeroed `counts[COUNT_IDX]`
     /// directly (eliminating 1.61 MB `list`+`count` `fill_gpu` dispatches/round) and vectorizes
     /// Stage-1 `ushort4` reads (4× fewer threadgroups).
-    private static let compactFastKernel = MLXFast.metalKernel(
+    private static let compactFastKernel = nonNAXMetalKernel(
         name: "inkling2_certified_compact_fast",
         inputNames: ["hi", "tau", "inList", "counts", "liveRows"],
         outputNames: ["list"],
@@ -1367,7 +1443,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Appends every row with `hi[r, idx] >= tau[r]` (or `uint(hi16) >= minHb[r]` when `HI16`) for
     /// some live row `r < lr` to `list` (any order). Supports float32/uint32 `tau`, `HI16`, and `HAS_LIVE_ROWS`.
-    private static let compactKernel = MLXFast.metalKernel(
+    private static let compactKernel = nonNAXMetalKernel(
         name: "inkling2_certified_compact",
         inputNames: ["hi", "tau", "inList", "inCount", "liveRows"],
         outputNames: ["list", "count"],
@@ -1832,31 +1908,74 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Single-pass LM16 int4/int8 DSpark base unembed (`V = 1...4`, coalesced `TM = 4, BM = 4` FP16 LUT, 0 B spill;
     /// `DARKBLOOM_INKLING2_CERTIFIED_LM16_P2=0/1`, default on).
-    private static let certifiedLm16P2: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_CERTIFIED_LM16_P2", default: true)
-    private static let certifiedBM: Int = parseIntSwitch(
-        "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8, valid: { $0 == 4 || $0 == 8 })
+    static func parseCertifiedLm16P2(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_CERTIFIED_LM16_P2", default: true, environment: environment)
+    }
+
+    private static let certifiedLm16P2: Bool = parseCertifiedLm16P2()
+
+    static func parseCertifiedBM(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        parseIntSwitch(
+            "DARKBLOOM_INKLING2_CERTIFIED_BM", default: 8,
+            valid: { $0 == 4 || $0 == 8 }, environment: environment)
+    }
+
+    private static let certifiedBM: Int = parseCertifiedBM()
+
     /// Contiguous `[N/4, K/256, 128]` codes + `[N/4, K/256]` `uint4` scales warp-blocked LM16 layout
     /// (`DARKBLOOM_INKLING2_LM16_WARPBLK=0/1`, default on; 0-ULP).
-    private static let lm16WarpBlkEnabled: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_LM16_WARPBLK", default: true)
+    static func parseLm16WarpBlkEnabled(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool("DARKBLOOM_INKLING2_LM16_WARPBLK", default: true, environment: environment)
+    }
+
+    private static let lm16WarpBlkEnabled: Bool = parseLm16WarpBlkEnabled()
     @TaskLocal static var lm16WarpBlkOverride: Bool? = nil
     static var lm16WarpBlkActive: Bool { lm16WarpBlkOverride ?? lm16WarpBlkEnabled }
-    private static let lm16SlcTouch: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_LM16_SLC_TOUCH", default: false)
 
-    /// `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (bitmask, default `6`: `fusedExactTauCompact` + `PRE_SEED`; override `0/1/2/6`).
-    static let certTailOpt: Int = parseIntSwitch(
-        "DARKBLOOM_INKLING2_CERT_TAIL_OPT", default: 6, valid: { $0 >= 0 })
+    static func parseLm16SlcTouch(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_LM16_SLC_TOUCH", default: false, environment: environment)
+    }
+
+    private static let lm16SlcTouch: Bool = parseLm16SlcTouch()
+
+    /// `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (bitmask, default `6`, `0...7`: `fusedExactTauCompact` + `PRE_SEED`; override `0/1/2/6`).
+    static func parseCertTailOpt(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        parseIntSwitch(
+            "DARKBLOOM_INKLING2_CERT_TAIL_OPT", default: 6,
+            valid: { (0 ... 7).contains($0) }, environment: environment)
+    }
+
+    static let certTailOpt: Int = parseCertTailOpt()
     @TaskLocal static var certTailOptOverride: Int? = nil
     static var certTailOptActive: Int { certTailOptOverride ?? certTailOpt }
+
     /// `0-ULP` certified `adaptiveExactSelect` slim-GPR bitmask (`DARKBLOOM_INKLING2_CERT_OPT`, default `2`: `UNR=2`, `88->61 GPR`).
-    private static let certOptEnv: Int = parseIntSwitch(
-        "DARKBLOOM_INKLING2_CERT_OPT", default: 2, valid: { (0 ... 7).contains($0) })
+    static func parseCertOpt(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        parseIntSwitch(
+            "DARKBLOOM_INKLING2_CERT_OPT", default: 2,
+            valid: { (0 ... 7).contains($0) }, environment: environment)
+    }
+
+    private static let certOptEnv: Int = parseCertOpt()
     @TaskLocal static var certOptOverride: Int? = nil
     static var certOpt: Int { certOptOverride ?? certOptEnv }
 
     private static let selectBody = """
+        static_assert(THREADS > 0 && THREADS <= 256 && (THREADS % 32) == 0, "selectBody assumes <= 8 simdgroups");
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, total = count[COUNT_IDX];
         if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { token[r] = 0; flag[r] = 0; } return; } }
         float best = -INFINITY; uint index = 0xFFFFFFFFu, firstNaN = 0xFFFFFFFFu;
@@ -1999,9 +2118,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         inputNames: ["x", "w", "norm", "table", "upper", "tauBits", "hi", "state", "liveRows"],
         outputNames: ["tauOut", "list1"],
         source: """
+            static_assert(SK > 0 && SK <= 8 && (8 % SK) == 0, "fusedExactTauCompact requires SK dividing 8");
             const uint tg = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-            const int R = int(x_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
+            const int R = int(x_shape[0]), lr = min(HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R, 8);
             constexpr int PAR_R = 8 / SK;
             const int slot = int(sg) / SK, ks = int(sg) % SK, qid = int(lane) / 4;
             const int fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
@@ -2748,7 +2868,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         mutableInputs: ["state"])
 
     /// Greedy variant that also mirrors `count[0..1]` into `countsOut` (kills `concatenated` dispatch).
-    private static let selectCountsKernel = MLXFast.metalKernel(
+    private static let selectCountsKernel = nonNAXMetalKernel(
         name: "inkling2_certified_select_counts",
         inputNames: ["logits", "table", "list", "count", "liveRows"],
         outputNames: ["token", "flag", "countsOut"],
@@ -2984,8 +3104,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         inputNames: ["x", "w", "wBar", "table", "upper", "draftTokens", "liveRows", "disableL2R"],
         outputNames: ["xHalf", "xMeta", "meta"],
         source: """
+            static_assert(K > 0 && K <= 4096 && (K % 256) == 0, "prepH256SeedNax requires K <= 4096 multiple of 256");
+            static_assert(SK > 0 && SK <= 8, "prepH256SeedNax requires SK in 1...8");
             const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-            const int R=int(x_shape[0]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
+            const int R=int(x_shape[0]), lr=min(HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R,8);
             const bool isSib=(disableL2R[0]!=0);
             const int kdRaw=HAS_DRAFT?int(draftTokens_shape[0]):0, kd=isSib?min(kdRaw,1):kdRaw;
             if (r==0u && ((tid>=68u&&tid<72u)||(tid>=80u&&tid<84u)||tid>=116u)) meta[tid]=0u;
@@ -3117,8 +3239,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         inputNames: ["x", "w", "xMeta", "table", "upper", "meta", "hi4", "liveRows"],
         outputNames: ["unionList", "tauDep"],
         source: """
+            static_assert(SK > 0 && SK <= 8 && (8 % SK) == 0, "fusedExactTauCompactNax requires SK dividing 8");
             const uint tg=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
-            const int R=int(x_shape[0]), lr0=HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R;
+            const int R=int(x_shape[0]), lr0=min(HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R,8);
             const uint depZ=ink2_dep_zero(hi4[0]);
             int lr=lr0;
             if ((meta[66u]|depZ)==0u) {
@@ -3601,20 +3724,45 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     /// Runs `adaptiveFastSelectNaxKernel` directly with caller-supplied candidate lists so tests
-    /// can verify both `ink2_nax_eval8` (per-row `rowCand1` fast path) and union-list `flushExact`
-    /// parity against `Inkling2Kernels.rowProduct` without requiring M5 NAX Stage 1 hardware.
+    /// can verify both `ink2_nax_eval8` (per-row `rowCand1` fast path) and union-list Stage 2.5 /
+    /// Stage 3 `flushExact` parity against `Inkling2Kernels.rowProduct` without requiring M5 NAX
+    /// Stage 1 hardware. Populates real `upperNorm(hidden)` in `xMeta[:, 4]` unless caller supplies
+    /// an explicit `[8, 8]` `xMeta`.
     func runNaxExactStageForTesting(
         _ hidden: MLXArray,
         rowCand1: MLXArray,
         unionList: MLXArray,
-        meta: MLXArray
+        meta: MLXArray,
+        xMeta: MLXArray? = nil
     ) -> Selection {
+        precondition(
+            hidden.ndim == 2 && hidden.dim(1) == columns && hidden.dtype == .bfloat16
+                && (1 ... 8).contains(hidden.dim(0)),
+            "adaptiveFastSelectNaxKernel requires bf16 [1...8, K]")
+        precondition(rowCand1.shape == [8, 512], "rowCand1 must be [8, 512]")
+        precondition(meta.dim(0) >= 256, "meta must hold at least 256 uint32 entries")
         let r = hidden.dim(0)
         let s3TGs = 256
         let s3SK = Self.naxExactStageSplitK(columns)
+        precondition(
+            s3SK > 0 && s3SK <= 8 && 8 % s3SK == 0,
+            "adaptiveFastSelectNaxKernel requires SK dividing 8")
         let rcS2 = r <= 4 ? r : 8
         let tauDep = MLXArray([UInt32(0)])
-        let xMeta = MLXArray.zeros([8, 8], dtype: .float32)
+        let resolvedXMeta: MLXArray
+        if let xMeta {
+            precondition(
+                xMeta.shape == [8, 8] && xMeta.dtype == .float32,
+                "xMeta must be [8, 8] f32")
+            resolvedXMeta = xMeta
+        } else {
+            let norms = Self.upperNorm(hidden).asArray(Float.self)
+            var xm = [Float](repeating: 0, count: 8 * 8)
+            for row in 0 ..< r {
+                xm[row * 8 + 4] = norms[row]
+            }
+            resolvedXMeta = MLXArray(xm, [8, 8])
+        }
         let picked = Self.launchCache.launch(
             LaunchKey(
                 kind: 26, a: r, b: columns, c: rows, d: (s3TGs << 8) | (rcS2 << 4) | (s3SK << 1))
@@ -3628,7 +3776,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 outputShapes: [[r], [r], [2]], outputDTypes: [.int32, .int32, .uint32])
         }([
             hidden, weight, softcapTable, rowCand1, unionList, tauDep, meta,
-            codes4, scales4, rowMeta4, xMeta, upperEnvelope, Self.emptyI32,
+            codes4, scales4, rowMeta4, resolvedXMeta, upperEnvelope, Self.emptyI32,
         ])
         return Selection(tokens: picked[0], nonFinite: picked[1], candidateCounts: picked[2])
     }
@@ -3641,6 +3789,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         let r = hidden.dim(0)
         let sk = Inkling2Kernels.splitK(columns)
+        precondition(
+            (1 ... 8).contains(r) && columns <= 4096 && columns % 256 == 0,
+            "greedyNax requires R in 1...8 and K <= 4096 multiple of 256")
+        precondition(sk > 0 && sk <= 8 && 8 % sk == 0, "greedyNax requires SK dividing 8")
         let prepTGs = 8
         let prep = Self.launchCache.launch(
             LaunchKey(kind: 20, a: r, b: columns, c: rows, d: (sk << 4) | (prepTGs << 8))
@@ -3812,8 +3964,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// dependent read (lanes probe the next five levels' nodes, the path is walked by shuffle)
     /// instead of one thread per row reading sixteen probes in a chain inside the row loop. Same
     /// probes on the path, same result: same bits. 0 = the record's serial search.
-    static let tauSpeculativeSearch: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_TAU_SPEC_SEARCH", default: true)
+    static func parseTauSpeculativeSearch(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_TAU_SPEC_SEARCH", default: true, environment: environment)
+    }
+
+    static let tauSpeculativeSearch: Bool = parseTauSpeculativeSearch()
 
     private func fusedExactTauCompact(
         _ hidden: MLXArray, norm: MLXArray, tauBits: MLXArray, hi4: MLXArray, state: MLXArray,
@@ -3821,6 +3979,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     ) -> (tauOut: MLXArray, list1: MLXArray) {
         let r = hidden.dim(0)
         let sk = Inkling2Kernels.splitK(columns)
+        precondition((1 ... 8).contains(r), "fusedExactTauCompact requires R in 1...8")
+        precondition(
+            sk > 0 && sk <= 8 && 8 % sk == 0, "fusedExactTauCompact requires SK dividing 8")
         let hasLR = liveRows != nil
         let tgCount = min(64, max(1, (rows + 2047) / 2048))
         let out = Self.launchCache.launch(
@@ -4233,12 +4394,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Tests only: every temperature-only row takes the full-vocabulary fallback
     /// (`DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK=1`).
-    static let forceRaceFallback: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK", default: false)
+    static func parseForceRaceFallback(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_CERTIFIED_FORCE_FALLBACK", default: false, environment: environment)
+    }
+
+    static let forceRaceFallback: Bool = parseForceRaceFallback()
 
     /// Score bounds `F / T - ln(noise)` from F bounds, widened for the float error of this
     /// arithmetic and of the engine's own `F / T` (an upper bound of -inf stays -inf).
-    private static let scoreKernel = MLXFast.metalKernel(
+    private static let scoreKernel = nonNAXMetalKernel(
         name: "inkling2_certified_scores",
         inputNames: ["lo", "hi", "divisor", "noise"],
         outputNames: ["slo", "shi"],
@@ -4336,7 +4503,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     /// is certified when no score or bound was NaN, the best score and the row's hidden norm are
     /// finite, and the best beats the runner-up and every other row's upper bound by the margin.
     /// Equal best scores leave the runner-up equal to the best, so ties are never certified.
-    private static let raceFinalKernel = MLXFast.metalKernel(
+    private static let raceFinalKernel = nonNAXMetalKernel(
         name: "inkling2_certified_race_final",
         inputNames: ["pb1", "pi1", "pb2", "pout", "pbad", "margin", "norm"],
         outputNames: ["best", "certified"],
@@ -4370,7 +4537,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """)
 
     /// Marks the listed rows (`[N]` uint32, 1 = listed).
-    private static let maskKernel = MLXFast.metalKernel(
+    private static let maskKernel = nonNAXMetalKernel(
         name: "inkling2_certified_mask",
         inputNames: ["list", "count"],
         outputNames: ["mask"],
@@ -4718,13 +4885,25 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     }
 
     /// Largest decode batch that takes the certified path (`DARKBLOOM_INKLING2_CERTIFIED_ROWS`).
-    static let certifiedRowLimit: Int =
-        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_ROWS").map { max(0, min($0, 64)) } ?? 8
+    static func parseCertifiedRowLimit(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_ROWS", environment: environment)
+            .map { max(0, min($0, 64)) } ?? 8
+    }
+
+    static let certifiedRowLimit: Int = parseCertifiedRowLimit()
 
     /// Largest step with temperature-only rows that takes the certified path
     /// (`DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS`).
-    static let certifiedRaceRowLimit: Int =
-        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS").map { max(0, min($0, 64)) } ?? 8
+    static func parseCertifiedRaceRowLimit(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int {
+        Inkling2Env.int("DARKBLOOM_INKLING2_CERTIFIED_RACE_ROWS", environment: environment)
+            .map { max(0, min($0, 64)) } ?? 8
+    }
+
+    static let certifiedRaceRowLimit: Int = parseCertifiedRaceRowLimit()
 
     public var cbv2SupportsCertifiedTokens: Bool { Self.certifiedEnabled }
 

@@ -51,6 +51,8 @@ public enum Inkling2Layer0Precompute {
     static let seedTableSwitchKey = "DARKBLOOM_INKLING2_DSPARK_SEED_TABLE"
 
     @TaskLocal static var enabledOverride: Bool? = nil
+    @TaskLocal static var firstVisitOverride: Bool? = nil
+    @TaskLocal static var seedTableOverride: Bool? = nil
     @TaskLocal static var physicalMemoryOverride: UInt64? = nil
 
     enum Table {
@@ -68,6 +70,13 @@ public enum Inkling2Layer0Precompute {
             switch self {
             case .firstVisit: Inkling2Layer0Precompute.firstVisitEnabledFromEnvironment
             case .seedTable: Inkling2Layer0Precompute.seedTableEnabledFromEnvironment
+            }
+        }
+
+        var override: Bool? {
+            switch self {
+            case .firstVisit: Inkling2Layer0Precompute.firstVisitOverride
+            case .seedTable: Inkling2Layer0Precompute.seedTableOverride
             }
         }
     }
@@ -100,21 +109,25 @@ public enum Inkling2Layer0Precompute {
         if let environment {
             return Inkling2Env.bool(table.switchKey, default: true, environment: environment)
         }
-        return table.enabledFromEnvironment
+        return table.override ?? table.enabledFromEnvironment
     }
 
-    /// Checks device working-set and max-buffer headroom before materializing a table of `bytes`.
-    static func hasDeviceHeadroom(bytes: Int, largestBuffer: Int) -> Bool {
+    /// Checks device working-set and max-buffer headroom before materializing a table of `bytes`
+    /// retained bytes and `peakBytes` transient build peak (defaults to `bytes`).
+    static func hasDeviceHeadroom(
+        bytes: Int, peakBytes: Int? = nil, largestBuffer: Int
+    ) -> Bool {
+        let requiredPeak = max(bytes, peakBytes ?? bytes)
         guard bytes > 0, largestBuffer > 0, Device.defaultDevice().deviceType == .gpu else {
             return false
         }
         let gpu = GPU.deviceInfo()
         let recommended = Int(clamping: gpu.maxRecommendedWorkingSetSize)
-        let after = Memory.activeMemory + bytes
+        let afterPeak = Memory.activeMemory + requiredPeak
         let wireCap = min(64 << 30, Int(Double(recommended) * 0.80))
         return gpu.maxBufferSize >= largestBuffer
-            && after <= wireCap
-            && after + (16 << 30) <= min(recommended, Memory.memoryLimit)
+            && afterPeak <= wireCap
+            && afterPeak + (16 << 30) <= min(recommended, Memory.memoryLimit)
     }
 }
 
@@ -301,12 +314,22 @@ public final class Inkling2TextModel: Module {
     var isFirstVisitTablePopulated: Bool { _prepared.firstVisit != nil }
     var firstVisitResidentBytes: Int { _prepared.firstVisit?.residentBytes ?? 0 }
 
-    private var canUseFirstVisit: Bool {
+    /// Persistent / load-time prerequisites for materializing the Layer-0 first-visit table.
+    /// (`Inkling2RowExact.active` is a per-step `@TaskLocal` bound to `true` by `Inkling2CBv2`
+    /// during decode/verify steps and `false` at model-load time, so load-time preparation checks
+    /// persistent switches while per-step lookup checks `canUseFirstVisit`.)
+    private var canPrepareFirstVisit: Bool {
         Inkling2Layer0Precompute.isActive(table: .firstVisit)
-            && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
             && Inkling2Kernels.fusedLayerActive && Inkling2Kernels.narrowOperands
             && Inkling2BytesProjection.projectionPairsEnabled
             && Inkling2StageFusion.active && Inkling2StageFusion.rmsNormCastFuseEnabled
+            && [3, 4].contains { Inkling2BytesProjection.pairedRows($0) }
+    }
+
+    private var canUseFirstVisit: Bool {
+        canPrepareFirstVisit
+            && Inkling2RowExact.active
+            && !Inkling2PrefillStep.active && Inkling2Diagnostics.section == nil
     }
 
     private func firstVisitSources(_ layer: Inkling2DecoderLayer) -> [MLXArray] {
@@ -326,7 +349,8 @@ public final class Inkling2TextModel: Module {
     func prepareFirstVisit() {
         let v = embedding.weight.dim(0)
         let h = configuration.hiddenSize
-        guard canUseFirstVisit, v > 0, h > 0, h % 32 == 0,
+        guard canPrepareFirstVisit, !Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+            v > 0, h > 0, h % 32 == 0,
             configuration.loop.coreStart > 0,
             embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,
             embeddingNorm.weight.shape == [h], embeddingNorm.weight.strides[0] == 1,
@@ -343,9 +367,12 @@ public final class Inkling2TextModel: Module {
         guard n > 0, n % 8 == 0 else { return }
         let totalBytes = v * (n + h) * 2
         let largestBuffer = v * n * 2
+        // Transient build peak holds `embeddings` [V, H], `rowMix` output `x` [V, H], and
+        // `projected` [V, N] simultaneously after `eval(embeddings)` releases the raw lookup.
+        let peakBytes = totalBytes + v * h * 2
         guard
             Inkling2Layer0Precompute.hasDeviceHeadroom(
-                bytes: totalBytes, largestBuffer: largestBuffer),
+                bytes: totalBytes, peakBytes: peakBytes, largestBuffer: largestBuffer),
             let key = Inkling2BytesProjection.ActivationKey(
                 firstVisitSources(layer), eps: [embeddingNorm.eps, layer.attention.eps])
         else { return }
@@ -353,6 +380,7 @@ public final class Inkling2TextModel: Module {
         // Use the row-exact decode MMA with the same split-K as live decode, even at
         // vocabulary size. A prefill GEMM would change the reduction order.
         let embeddings = embed(MLXArray(0 ..< v).asType(.int32).reshaped(1, v))
+        eval(embeddings)
         let x = Inkling2Kernels.rowMix(
             partial: embeddings.reshaped(v, h), convolved: nil, blocks: [], queries: nil,
             norms: prep.inputNorms, gates: false, messages: nil, msg0: 0,
@@ -360,7 +388,7 @@ public final class Inkling2TextModel: Module {
             epsParams: prep.epsParams)[0].reshaped(v, h)
         let projected = Inkling2Kernels.segmentedProduct(
             [x], prepared: spec, dtype: .bfloat16, rows: v, outType: .bfloat16, tryCoded: false)
-        eval(embeddings, projected)
+        eval(projected)
 
         let hV4 = h / 8
         let nV4 = n / 8
@@ -400,7 +428,7 @@ public final class Inkling2TextModel: Module {
     }
 
     func firstVisit(_ ids: MLXArray) -> (hidden: MLXArray, products: MLXArray)? {
-        guard canUseFirstVisit, Inkling2RowExact.active, ids.dtype == .int32,
+        guard canUseFirstVisit, ids.dtype == .int32,
             ids.ndim == 2, ids.dim(0) == 1, Inkling2BytesProjection.pairedRows(ids.dim(1)),
             let table = _prepared.firstVisit, let layer = layers.first,
             layer.attentionInput == nil, layer.inputNorm != nil,

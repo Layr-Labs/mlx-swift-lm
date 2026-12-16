@@ -319,11 +319,11 @@ public final class Inkling2DSparkModel: Module {
     private var rnnStateWeight: MLXArray?
     private var rnnContextWeight: MLXArray?
     private var rnnBias: MLXArray?
-    private var seedTable:
-        (
-            key: Inkling2BytesProjection.ActivationKey, rows: MLXArray, qDim: Int, kDim: Int,
-            vDim: Int, residentBytes: Int
-        )?
+    private typealias SeedTable = (
+        key: Inkling2BytesProjection.ActivationKey, rows: MLXArray, qDim: Int, kDim: Int,
+        vDim: Int, residentBytes: Int
+    )
+    private var seedTable: SeedTable?
 
     public init(_ configuration: Inkling2DSparkConfiguration) {
         self.configuration = configuration
@@ -517,9 +517,11 @@ public final class Inkling2DSparkModel: Module {
         let qkvDim = qDim + kDim + vDim
         guard v > 0, qkvDim > 0 else { return }
         let totalBytes = (v + 1) * qkvDim * 2
+        // Concatenating all chunks into `rows` holds both the chunks and the output table live.
+        let peakBytes = totalBytes * 2
         guard
             Inkling2Layer0Precompute.hasDeviceHeadroom(
-                bytes: totalBytes, largestBuffer: totalBytes),
+                bytes: totalBytes, peakBytes: peakBytes, largestBuffer: totalBytes),
             let key = Inkling2BytesProjection.ActivationKey(seedSources(ep), eps: [ep.eps, eps])
         else { return }
 
@@ -576,28 +578,34 @@ public final class Inkling2DSparkModel: Module {
             repeating: (emptyK, emptyV, nil), count: layers.count)
         let positions = Array(repeating: 0, count: probeBatch)
 
-        let liveBlock = blockHidden(
+        let candidate: SeedTable = (key, rows, qDim, kDim, vDim, totalBytes)
+        let liveBlock = blockHiddenImpl(
             anchors: refAnchors, positions: positions, contexts: contexts,
-            seedTokens: nil, embedParameters: nil)
-        seedTable = (key, rows, qDim, kDim, vDim, totalBytes)
-        let seededBlock = blockHidden(
+            seedTokens: nil, embedParameters: nil, seedTableOverride: nil)
+        let seededBlock = blockHiddenImpl(
             anchors: refAnchors, positions: positions, contexts: contexts,
-            seedTokens: probe, embedParameters: ep)
+            seedTokens: probe, embedParameters: ep, seedTableOverride: candidate)
         let exact = (liveBlock.view(dtype: .uint16) .== seededBlock.view(dtype: .uint16)).all()
         eval(exact)
-        guard exact.item(Bool.self) else {
-            seedTable = nil
-            return
-        }
+        guard exact.item(Bool.self) else { return }
+        seedTable = candidate
     }
 
     func seedQKV(
         seedTokens: MLXArray, block: Int,
         embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?
     ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
+        seedQKVImpl(seedTokens: seedTokens, block: block, embed: embed, tableOverride: nil)
+    }
+
+    private func seedQKVImpl(
+        seedTokens: MLXArray, block: Int,
+        embed: (weight: MLXArray, normWeight: MLXArray, eps: Float)?,
+        tableOverride: SeedTable?
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray)? {
         guard
             Inkling2Layer0Precompute.isActive(table: .seedTable),
-            let table = seedTable, let ep = embed,
+            let table = tableOverride ?? seedTable, let ep = embed,
             table.key.matches(seedSources(ep), eps: [ep.eps, eps])
         else { return nil }
         let c = configuration
@@ -630,6 +638,18 @@ public final class Inkling2DSparkModel: Module {
         seedTokens: MLXArray? = nil,
         embedParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)? = nil
     ) -> MLXArray {
+        blockHiddenImpl(
+            anchors: anchors, positions: positions, contexts: contexts,
+            seedTokens: seedTokens, embedParameters: embedParameters, seedTableOverride: nil)
+    }
+
+    private func blockHiddenImpl(
+        anchors: MLXArray, positions: [Int],
+        contexts: [(keys: MLXArray, values: MLXArray, mask: MLXArray?)],
+        seedTokens: MLXArray?,
+        embedParameters: (weight: MLXArray, normWeight: MLXArray, eps: Float)?,
+        seedTableOverride: SeedTable?
+    ) -> MLXArray {
         let c = configuration
         let batch = anchors.dim(0)
         let block = c.blockSize
@@ -640,7 +660,9 @@ public final class Inkling2DSparkModel: Module {
             [anchors.reshaped(batch, 1, c.hiddenSize).asType(dtype), masks], axis: 1)
         var residual = x
         let seeded0 = seedTokens.flatMap {
-            seedQKV(seedTokens: $0, block: block, embed: embedParameters)
+            seedQKVImpl(
+                seedTokens: $0, block: block, embed: embedParameters,
+                tableOverride: seedTableOverride)
         }
         var h =
             seeded0 != nil
@@ -659,6 +681,7 @@ public final class Inkling2DSparkModel: Module {
             if index == 0, let s0 = seeded0 {
                 (q, k, v) = s0
             } else if index == 0,
+                Inkling2Layer0Precompute.isActive(table: .seedTable),
                 dtype == .bfloat16,
                 attention.qProj.bias == nil, attention.kProj.bias == nil,
                 attention.vProj.bias == nil

@@ -1,19 +1,21 @@
 ### Inkling 2 Mini: Certified LM head and opt-in RAM-gated Layer-0 precompute
 
 - Ports PR 3 from the frozen challenge winner (`ff3ebdaa`, stacked on `#598` @
-  `e1527e09`, excluding PR 4 sibling verify / PromptSAM / DSpark Q4-VQ-shortlist
+  `27b90890`, excluding PR 4 sibling verify / PromptSAM / DSpark Q4-VQ-shortlist
   / `Inkling2RowSkip` / `pendingMTPPostFinalize`, static pools, and all
   `EngineLoopV2*.swift` / `EngineV2.swift` / `CBv2Contracts.swift` /
   `Paged/*` / sibling-model files):
   - **Certified branch-and-bound LM head (`Inkling2BytesCertified.swift`)**:
     - Upgrades the certified unembedding to LM16-g32 int4 + non-NAX warp-block +
       int8 + fused Stage 1/1.5/2/3 kernels (`<= 24,576 B` non-NAX threadgroup
-      memory across every M1–M4 kernel, parsed directly from the live MSL
+      memory across all 23 non-NAX kernels, parsed directly from the live MSL
       `threadgroup` declarations) and an opt-in M5-gated deterministic 4-SG NAX
       `H256 + 4D-SignSym` Stage 1 (`naxSg4TgLutStage1Kernel`, no wall-clock
       startup trials or dead SIMT/signed variants).
-    - All environment reads route through PR 1's unified `Inkling2Env` parser
-      (whitespace-trimmed `0`/`false`/`off`/`no` vs `1`/`true`/`on`/`yes`).
+    - All `MLXLLM/Models/Inkling2/` environment reads route through PR 1's
+      unified `Inkling2Env` parser (whitespace-trimmed `0`/`false`/`off`/`no` vs
+      `1`/`true`/`on`/`yes`); `CBv2CertifiedTokens.swift` in `MLXLMCommon` uses
+      matching whitespace-trimmed parsing for `DARKBLOOM_CERTIFIED_TOKENS`.
     - Complete switch table (one canonical `DARKBLOOM_*` name per switch):
       - `DARKBLOOM_INKLING2_CERTIFIED_HEAD` (bool, default ON; legacy
         `DARKBLOOM_INKLING2_CERTIFIED` also disables when `0`): disables the
@@ -37,13 +39,13 @@
         tests only): forces full-vocabulary fallback on temperature-only rows.
       - `DARKBLOOM_INKLING2_CERTIFIED_BM` (int, default `8`, valid `4` or `8`):
         simdgroups per threadgroup in `proxyGemvMultiKernel`.
-      - `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (int bitmask, default `6`, `>= 0`:
+      - `DARKBLOOM_INKLING2_CERT_TAIL_OPT` (int bitmask, default `6`, `0...7`:
         bit 0 = `compactFastU4`, bit 1 = `fusedExactTauCompact`, bit 2 =
         `PRE_SEED`; `"0"` disables).
       - `DARKBLOOM_INKLING2_CERT_OPT` (int bitmask, default `2`, `0...7`:
         bit 1 selects `SLIM_UNR` in `adaptiveExactSelectKernel`; `"0"`
         disables).
-      - `DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB` (int, default `4`, `>= 0`):
+      - `DARKBLOOM_INKLING2_NAX_SLC_TOUCH_MB` (int, default `4`, `0...256`):
         concurrent SLC pre-touch (MB) of `nax4dPack` when NAX is opted in.
       - `DARKBLOOM_INKLING2_CERT_RC1_CAP` (int, default `512`, `0...512`):
         NAX Stage-1 `rowCand1` overflow threshold.
