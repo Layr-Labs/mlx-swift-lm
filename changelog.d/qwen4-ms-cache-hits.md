@@ -21,8 +21,9 @@
   trims cold backlogs past the limit during `observeCommittedTarget` (draining
   detached slices through `historyMaintenanceTargets`), versions prefix
   checkpoints to persist only the newest `min(count - 1, tailLimit)` pairs
-  (8 MiB vs 3.13 GiB at 200K) with backward-compatible v1 restore, and avoids
-  redundant full-history compaction copies.
+  (8 MiB vs 3.13 GiB at 200K). Changing the codec ID (including the tail
+  limit) invalidates SSD reuse. Upgrade from 0.10.26 v1 and rollback from v2
+  both prefill cold; no legacy tensors are staged or migrated.
 - **Warm-suffix QSA fast path**: `Qwen4ExpPrefillMirror.admits` refuses mirror
   arming on single/final warm-hit suffix chunks with no live mirror, and
   `Qwen4ExpCompactQSA.attend` tiles short warm-hit suffixes (`L` in `7...64` at

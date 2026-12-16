@@ -14,7 +14,7 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
 
     func fixture(
         modelType: String, primeTokenLimit: Int?, maxPositionEmbeddings: Int = 128,
-        skipColdPromptReplay: Bool? = nil
+        skipColdPromptReplay: Bool? = nil, checkpointGPU: String = "Apple M5"
     ) throws -> Qwen4ExpInlineMTPAssistant {
         var args = Qwen4ExpTextConfiguration()
         args.modelType = modelType
@@ -52,7 +52,7 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
             configuration: args,
             blockSize: 3, target: target, verificationMode: .rectangularExact,
             skipColdPromptReplay: skipColdPromptReplay, primeTokenLimit: primeTokenLimit,
-            checkpointGPU: "Apple M5", checkpointEnvironment: [:])
+            checkpointGPU: checkpointGPU, checkpointEnvironment: [:])
         // Drain random initializer graphs before accumulating test forwards.
         eval(target.parameters(), assistant.parameters())
         return assistant
@@ -328,59 +328,5 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
         assistant.releaseRequestState(donor)
         other.releaseRequestState(warm)
         other.releaseRequestState(cold)
-    }
-
-    @Test func v2AssistantRestoresLegacyV1FullHistoryCheckpointsBitIdentically() throws {
-        let v1Producer = try fixture(
-            modelType: "qwen4_exp_text", primeTokenLimit: 0, skipColdPromptReplay: false)
-        let v2Consumer = try fixture(
-            modelType: "qwen4_moe_text", primeTokenLimit: 8, skipColdPromptReplay: false)
-        v2Consumer.update(parameters: v1Producer.parameters())
-        eval(v2Consumer.parameters())
-
-        let full = observation(range: 0 ..< 24)
-        let prefixTokens = (0 ..< 24).map { $0 % 64 }
-        let donor = v1Producer.makeRequestState()
-        v1Producer.observeCommittedTarget(full, requestState: donor)
-        let v1Checkpoint = try #require(
-            v1Producer.capturePrefixCheckpoint(requestState: donor, targetInputCount: 24))
-        let v1Arrays = try #require(v1Producer.encodePrefixCheckpoint(v1Checkpoint))
-        eval(v1Arrays)
-        #expect(v1Arrays[0].shape == [1, 23, 64])
-        #expect(v1Arrays[1].shape == [1, 23])
-
-        // v2 consumer decodes legacy v1 full-history tensors, retaining only its 8-token tail.
-        let decoded = try #require(
-            v2Consumer.decodePrefixCheckpoint(tensors: v1Arrays, prefixTokens: prefixTokens))
-        let trimmed = try #require(v2Consumer.encodePrefixCheckpoint(decoded))
-        #expect(try trimmed[0].evaluatedBufferInfo() != nil)
-        #expect(try trimmed[1].evaluatedBufferInfo() != nil)
-        #expect(trimmed[0].shape == [1, 8, 64])
-        #expect(trimmed[1].shape == [1, 8])
-        #expect(trimmed[2].shape == [1, 1, 64])
-
-        // Mismatched v1 token or lazy tensor must be refused.
-        var badEarly = prefixTokens
-        badEarly[1] = (badEarly[1] + 1) % 64
-        #expect(v2Consumer.decodePrefixCheckpoint(tensors: v1Arrays, prefixTokens: badEarly) == nil)
-        let lazyV1 = MLX.where(MLXArray(true), v1Arrays[1], v1Arrays[1])
-        #expect(
-            v2Consumer.decodePrefixCheckpoint(
-                tensors: [v1Arrays[0], lazyV1, v1Arrays[2]], prefixTokens: prefixTokens) == nil)
-
-        let warm = try #require(v2Consumer.restorePrefixCheckpoint(decoded))
-        let cold = v2Consumer.makeRequestState()
-        v2Consumer.observeCommittedTarget(full, requestState: cold)
-        #expect(warm.committedInputCount == 23 && cold.committedInputCount == 23)
-        let carry = full.hidden[0..., 23 ..< 24, 0...]
-        let expected = draft(v2Consumer, cold, seed: 30, carry: carry)
-        let actual = draft(v2Consumer, warm, seed: 30, carry: carry)
-        #expect(actual.tokens == expected.tokens && actual.hidden == expected.hidden)
-
-        v1Producer.releaseRequestState(donor)
-        v2Consumer.discardRound(requestState: warm)
-        v2Consumer.discardRound(requestState: cold)
-        v2Consumer.releaseRequestState(warm)
-        v2Consumer.releaseRequestState(cold)
     }
 }

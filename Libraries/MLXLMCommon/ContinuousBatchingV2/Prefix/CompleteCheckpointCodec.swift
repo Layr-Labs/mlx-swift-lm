@@ -365,10 +365,8 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             manifest.mediaTargetOnly == request.usesTargetOnlyMediaCheckpoint,
             manifest.position < request.promptTokens.count,
             manifest.prefixTokens.elementsEqual(request.promptTokens.prefix(manifest.position)),
-            // Every adopter resumes at the manifest position under ordinary
-            // chunking (`completeCheckpointLookup`); the recorded `chunkSize`
-            // is provenance and position alignment, never a stride this
-            // engine must be able to schedule.
+            // Codec changes are cold misses in both directions, even when a
+            // short prefix gives the old and new codecs identical shapes.
             manifest.assistantCodecID
                 == (manifest.mediaTargetOnly ? nil : assistant?.prefixCheckpointCodecID),
             manifest.attentionLayers

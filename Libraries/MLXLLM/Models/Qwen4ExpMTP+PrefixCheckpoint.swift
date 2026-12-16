@@ -67,12 +67,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
         return checkpointTensorDescriptors(targetInputCount: count, pairCount: tailCount)
     }
 
-    func v1PrefixCheckpointTensorDescriptors(targetInputCount count: Int)
-        -> [CBv2CheckpointTensorDescriptor]?
-    {
-        checkpointTensorDescriptors(targetInputCount: count, pairCount: count - 1)
-    }
-
     private func checkpointTensorDescriptors(targetInputCount count: Int, pairCount: Int)
         -> [CBv2CheckpointTensorDescriptor]?
     {
@@ -185,26 +179,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPPrefixCheckpointCoding {
             // Artifact, numerical profile, template and tenant identities are
             // checked by the enclosing authenticated complete-checkpoint import.
             return PrefixCheckpoint(owner: ObjectIdentifier(self), count: count, arrays: tensors)
-        }
-        // Backward-compatible restore for v1 full-history checkpoints: validate
-        // all `count - 1` evaluated tokens, then retain only the newest
-        // `tailCount` pairs so bounded v2 assistants never pin full v1 history.
-        if prefixCheckpointTailLimit > 0, count - 1 > tailCount,
-            let v1Descriptors = v1PrefixCheckpointTensorDescriptors(targetInputCount: count),
-            matches(tensors, descriptors: v1Descriptors),
-            tokensMatch(tensors[1], expectedTokens: prefixTokens.dropFirst())
-        {
-            let drop = (count - 1) - tailCount
-            let slicedHidden = tensors[0][0..., drop..., 0...]
-            let slicedTokens = tensors[1][0..., drop...]
-            let trimmedHidden = MLX.where(MLXArray(true), slicedHidden, slicedHidden)
-            let trimmedTokens = MLX.where(MLXArray(true), slicedTokens, slicedTokens)
-            // Materialize the compact tail immediately so the full v1 tensors
-            // release instead of staying pinned behind lazy slice/where nodes.
-            eval(trimmedHidden, trimmedTokens)
-            return PrefixCheckpoint(
-                owner: ObjectIdentifier(self), count: count,
-                arrays: [trimmedHidden, trimmedTokens, tensors[2]])
         }
         return nil
     }

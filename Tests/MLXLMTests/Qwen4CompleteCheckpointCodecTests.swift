@@ -37,7 +37,19 @@ final class Qwen4CompleteCheckpointCodecTests: XCTestCase {
         }
     }
 
-    private func exerciseBoundedV2MTPTail(paged: Bool) throws -> AdmissionV2 {
+    func testV1UpgradeAndV2RollbackRejectForeignManifestsBeforeStaging() throws {
+        for legacy in [true, false] {
+            for limit in [8, 512] {
+                let admission = try exerciseBoundedV2MTPTail(
+                    paged: false, legacy: legacy, limit: limit)
+                XCTAssertEqual(admission.bytesReserved, 0)
+            }
+        }
+    }
+
+    private func exerciseBoundedV2MTPTail(
+        paged: Bool, legacy: Bool = false, limit: Int = 8
+    ) throws -> AdmissionV2 {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [
             CBv2LayerKind(
@@ -70,8 +82,12 @@ final class Qwen4CompleteCheckpointCodecTests: XCTestCase {
             modelAggregateHash: "synthetic-qwen4-mtp",
             promptContractID: "template", buildID: "qsa-mtp-v2-test",
             numericsFingerprint: "native-bf16")
-        let assistant = try Qwen4ExpMTPPrefixCheckpointTests().fixture(
-            modelType: "qwen4_moe_text", primeTokenLimit: 8, skipColdPromptReplay: false)
+        func makeAssistant(v1: Bool) throws -> Qwen4ExpInlineMTPAssistant {
+            try Qwen4ExpMTPPrefixCheckpointTests().fixture(
+                modelType: "qwen4_moe_text", primeTokenLimit: v1 ? 4096 : limit,
+                skipColdPromptReplay: false, checkpointGPU: v1 ? "Apple M4" : "Apple M5")
+        }
+        let assistant = try makeAssistant(v1: legacy)
         let donorState = assistant.makeRequestState()
         let tokens = (0 ..< (chunk + 3)).map { 1 + ($0 % 60) }
         let prefixTokens = Array(tokens.prefix(chunk))
@@ -126,12 +142,28 @@ final class Qwen4CompleteCheckpointCodecTests: XCTestCase {
             checkpoint: checkpoint, kv: [(kv, kv, chunk + 3)],
             tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt)
         XCTAssertEqual(source.manifest.assistantCodecID, assistant.prefixCheckpointCodecID)
-        XCTAssertTrue(
-            source.manifest.assistantCodecID?.hasPrefix("qwen4-hc-residual-tail-v2:") == true)
+        XCTAssertEqual(
+            source.manifest.assistantCodecID,
+            legacy ? "qwen4-hc-residual-history-v1:rectangular_exact"
+                : "qwen4-hc-residual-tail-v2:rectangular_exact:\(limit)")
         let assistantHidden = try XCTUnwrap(
             source.manifest.tensors.first { $0.role == .assistantHidden })
         XCTAssertEqual(
-            assistantHidden.shape, [1, 8, 64], "v2 manifest stores bounded 8-token tail")
+            assistantHidden.shape, [1, legacy ? chunk - 1 : min(chunk - 1, limit), 64])
+        let persisted = try JSONDecoder().decode(
+            CBv2CompleteCheckpointManifest.self, from: JSONEncoder().encode(source.manifest))
+        let other = CBv2CompleteCheckpointCodec(
+            identity: identity, layerKinds: kinds, recurrentSpec: spec, kvDTypes: [.bfloat16],
+            assistant: try makeAssistant(v1: !legacy), admission: admission,
+            qwen4Geometries: [geometry])
+        XCTAssertNoThrow(try donor.plan(manifest: persisted, request: request))
+        let before = admission.bytesReserved
+        XCTAssertThrowsError(try other.plan(manifest: persisted, request: request)) { error in
+            guard case CBv2CompleteCheckpointError.incompatibleCheckpoint = error else {
+                return XCTFail("unexpected import failure: \(error)")
+            }
+        }
+        XCTAssertEqual(admission.bytesReserved, before)
 
         let manifest = CBv2CompleteCheckpointManifest(
             identity: identity, position: chunk, chunkSize: chunk,
