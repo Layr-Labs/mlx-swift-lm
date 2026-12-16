@@ -159,20 +159,24 @@ extension UnitTests {
             }
             #expect(otherThreadID != mainID)
 
-            let expected = "data: {\"a\":\"1/2\",\"b\":2}\n\n"
-            try await withThrowingTaskGroup(of: String.self) { group in
-                for _ in 0 ..< 16 {
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                for index in 0 ..< 1_024 {
                     group.addTask {
                         struct Payload: Encodable {
-                            let b = 2
-                            let a = "1/2"
+                            let b: Int
+                            let a: String
                         }
-                        return try ServerSentEventEncoder.encode(Payload())
+                        let value = Payload(b: index, a: "https://example.org/δ/\(index)\n")
+                        let cached = try ServerSentEventEncoder.encode(value)
+                        let fresh = try ServerSentEventEncoder.encode(value, encoder: .openAIServer)
+                        return cached.utf8.elementsEqual(fresh.utf8)
                     }
                 }
-                for try await frame in group {
-                    #expect(frame == expected)
+                var matches = 0
+                for try await equal in group {
+                    if equal { matches += 1 }
                 }
+                #expect(matches == 1_024)
             }
         }
 
