@@ -173,11 +173,18 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
-    static let denseRows: Bool = {
+    static let denseRowsByEnvironment: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
+    #if DEBUG
+    /// Tests only (nil: the environment's choice).
+    nonisolated(unsafe) static var denseRowsForTesting: Bool?
+    static var denseRows: Bool { denseRowsForTesting ?? denseRowsByEnvironment }
+    #else
+    static var denseRows: Bool { denseRowsByEnvironment }
+    #endif
 
     /// A batch with rows past the QSA budget still attends its dense rows
     /// together (`Qwen4ExpAttention.attendRowsSplit`: a bank over those rows)
@@ -196,6 +203,48 @@ public enum Qwen4ExpMultirow {
     /// local: the engine runs the forward on its own queue.
     nonisolated(unsafe) static var mixedDenseRowsForTesting: Bool?
     static var mixedDenseRows: Bool { mixedDenseRowsForTesting ?? mixedDenseRowsByEnvironment }
+
+    /// Positioned decode rows with the dense rows. A request with media in
+    /// its prompt decodes with positions; in the canonical text form `[B, 1]`
+    /// (`DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` on) such a row attends with
+    /// the dense rows (`Qwen4ExpAttention.attendRowsDense`, and the split's
+    /// subset) and keeps its own one-row rotary (`mrope` at its text
+    /// position) and index positions; every text row keeps its values.
+    /// Positions stay rotary inputs and stored values: every slot, range and
+    /// page still comes from the row's cache offset. Off unless
+    /// `DARKBLOOM_QWEN4_POSITIONED_DENSE_ROWS` is an on word (`1`, `true`,
+    /// `yes`, `on`); read once. Inert where the dense rows are off.
+    static let positionedDenseRowsKey = "DARKBLOOM_QWEN4_POSITIONED_DENSE_ROWS"
+    static let positionedDenseRowsByEnvironment: Bool = positionedDenseRowsEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    static func positionedDenseRowsEnabled(environment: [String: String]) -> Bool {
+        let raw = environment[positionedDenseRowsKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+    /// Tests only (nil: the environment's choice).
+    nonisolated(unsafe) static var positionedDenseRowsForTesting: Bool?
+    static var positionedDenseRows: Bool {
+        positionedDenseRowsForTesting ?? positionedDenseRowsByEnvironment
+    }
+
+    /// A positioned row the dense rows take: a decode row (`length` 1) whose
+    /// slice of the step's positions is the canonical text form `[1, 1]`
+    /// (`Qwen4ExpBatchedQSA.positions`), with the switch on. Broadcast
+    /// planes and verify windows keep the per-row path.
+    static func densePositionedRow(_ rowPositions: MLXArray, length: Int) -> Bool {
+        positionedDenseRows && length == 1 && rowPositions.ndim == 2
+            && rowPositions.shape == [1, 1]
+    }
+    #if DEBUG
+    /// Tests only: each dense rows call's rows (cache offsets and positioned
+    /// flags) with the step's positions, before any state changes.
+    nonisolated(unsafe) static var denseRowsObserverForTesting:
+        ((_ offsets: [Int], _ positioned: [Bool], _ positionIds: MLXArray?) -> Void)?
+    /// Tests only, a negative control: every positioned dense row takes
+    /// row 0's rotated queries (a cross-row coupling the gates must catch).
+    nonisolated(unsafe) static var rotationControlForTesting = false
+    #endif
 
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
@@ -225,6 +274,13 @@ final class Qwen4ExpIndexRowBatch {
     private var positions: MLXArray?
     private var owners: [ObjectIdentifier] = []
     private var handed: [(keys: MLXArray, positions: MLXArray)] = []
+    #if DEBUG
+    /// Tests only: every append's write slots, with the rows' cache offsets,
+    /// the window length and the bank capacity (each row's region is
+    /// `row × capacity ..< (row + 1) × capacity`).
+    nonisolated(unsafe) static var slotsObserverForTesting:
+        ((_ slots: [Int32], _ offsets: [Int], _ length: Int, _ capacity: Int) -> Void)?
+    #endif
 
     /// Append `rawKeys` `[B, L, D]` and text `positions` `[B, L]` at each row's
     /// `offsets[row]` with `updateIndexer`'s frontier rules. False (nothing
@@ -305,6 +361,9 @@ final class Qwen4ExpIndexRowBatch {
                 slots.append(Int32(row * capacity + offsets[row] + column))
             }
         }
+        #if DEBUG
+        Self.slotsObserverForTesting?(slots, offsets, length, capacity)
+        #endif
         let index = MLXArray(slots)
         var flatKeys = bankKeys.reshaped(rows * capacity, width)
         flatKeys[index] = rawKeys.reshaped(rows * length, width)
@@ -368,6 +427,47 @@ enum Qwen4ExpBatchedQSA {
             positions.ndim == 3 && positions.shape == [3, batch, length],
             "Qwen4 batched positions must retain a distinct request axis")
         return positions[0..., row ..< row + 1, 0...]
+    }
+}
+
+/// The path one exact multirow QSA call took.
+enum Qwen4ExpQSAPath: Equatable { case dense, split, perRow }
+
+/// Step profiler only (`CBV2_STEP_PROFILE`): one exact multirow QSA call's
+/// path and, off the dense path, why the dense rows declined. It records
+/// counts and the call's host build time under fixed phase names, and
+/// nothing about any row: no tokens, lengths, positions or identifiers.
+/// Built only while the profiler is on.
+struct Qwen4ExpQSAPathProfile: Equatable {
+    /// Some row carries positions.
+    var positioned = false
+    /// Some positioned row is one the dense rows do not take.
+    var positionedRefused = false
+    /// Some row's window is past the QSA budget.
+    var overBudget = false
+
+    func record(_ path: Qwen4ExpQSAPath, seconds: Double) {
+        switch path {
+        case .dense:
+            CBv2StepProfiler.record("v2.qwen4.qsa.dense", seconds: seconds)
+            if positioned {
+                CBv2StepProfiler.record("v2.qwen4.qsa.dense.positioned", seconds: 0)
+            }
+        case .split:
+            CBv2StepProfiler.record("v2.qwen4.qsa.split", seconds: seconds)
+            if positioned && !positionedRefused {
+                CBv2StepProfiler.record("v2.qwen4.qsa.split.positioned", seconds: 0)
+            }
+        case .perRow:
+            CBv2StepProfiler.record("v2.qwen4.qsa.per_row", seconds: seconds)
+        }
+        guard path != .dense else { return }
+        if positionedRefused {
+            CBv2StepProfiler.record("v2.qwen4.qsa.declined.positioned", seconds: 0)
+        }
+        if overBudget {
+            CBv2StepProfiler.record("v2.qwen4.qsa.declined.budget", seconds: 0)
+        }
     }
 }
 

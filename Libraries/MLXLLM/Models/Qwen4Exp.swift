@@ -1253,6 +1253,18 @@ final class Qwen4ExpAttention: Module {
                 batchedSparseRows && L == 1 && maximumBatchRows == Qwen4ExpMultirow.maximumRows
                 ? Qwen4ExpBatchedSparseQSA.Collector(
                     rows: B, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
+            // Step profiler only: this call's path, read before any row advances.
+            let pathProfile =
+                CBv2StepProfiler.enabled
+                ? multirowPathProfile(views: scope.caches, positionIds: positionIds, length: L)
+                : nil
+            let pathStart = pathProfile == nil ? 0 : CFAbsoluteTimeGetCurrent()
+            var path = Qwen4ExpQSAPath.perRow
+            defer {
+                if let pathProfile {
+                    pathProfile.record(path, seconds: CFAbsoluteTimeGetCurrent() - pathStart)
+                }
+            }
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache,
                 views: scope.caches, positionIds: positionIds, indexProjection: indexProjection,
@@ -1260,6 +1272,7 @@ final class Qwen4ExpAttention: Module {
             {
                 rows = dense.rows
                 bankAttended = dense.bankAttended
+                path = .dense
             } else if let split = attendRowsSplit(
                 x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
                 positionIds: positionIds, indexProjection: indexProjection,
@@ -1268,6 +1281,7 @@ final class Qwen4ExpAttention: Module {
                 // The bank itself attended no row: its offsets advance once in
                 // `scope.finish` below.
                 rows = split
+                path = .split
             } else {
                 for row in 0 ..< B {
                     let slice = row ..< row + 1
@@ -1326,10 +1340,16 @@ final class Qwen4ExpAttention: Module {
         let L = x.dim(1)
         var offsets: [Int] = []
         offsets.reserveCapacity(B)
+        var positioned: [Bool] = []
+        positioned.reserveCapacity(B)
         for (row, view) in views.enumerated() {
             // Text rows keep the offset-based rotary path (no explicit planes).
+            // A positioned decode row joins them only in the canonical text
+            // form (`Qwen4ExpMultirow.densePositionedRow`).
+            let rowPositions = Qwen4ExpBatchedQSA.positions(
+                positionIds, row: row, batch: B, length: L)
             guard
-                Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
+                rowPositions.map({ Qwen4ExpMultirow.densePositionedRow($0, length: L) }) ?? true,
                 let offset = (view as? KVCache)?.offset,
                 !Qwen4ExpGatheredQSA.decodeCrossesBudget(
                     offset: offset, compressRatio: indexer.compressRatio,
@@ -1339,18 +1359,46 @@ final class Qwen4ExpAttention: Module {
                 view.qwen4ValidateProjectedKV(keys: keys, values: values)
             else { return nil }
             offsets.append(offset)
+            positioned.append(rowPositions != nil)
         }
+        #if DEBUG
+        Qwen4ExpMultirow.denseRowsObserverForTesting?(offsets, positioned, positionIds)
+        #endif
         let rowOffsets = bank.positionOffsets + 0
         // `roped`: the q/k kernel already applied each row's rotary.
-        let rotatedQueries = roped ? queries : rope(queries, offset: rowOffsets)
-        let rotatedKeys = roped ? keys : rope(keys, offset: rowOffsets)
+        var rotatedQueries = roped ? queries : rope(queries, offset: rowOffsets)
+        var rotatedKeys = roped ? keys : rope(keys, offset: rowOffsets)
         var ramps: [Int32] = []
         ramps.reserveCapacity(B * L)
         for offset in offsets {
             for position in offset ..< offset + L { ramps.append(Int32(position)) }
         }
-        let window = indexerWindow(
-            projected: indexProjection, positions: MLXArray(ramps, [B, L]))
+        var windowPositions = MLXArray(ramps, [B, L])
+        if let positionIds, positioned.contains(true) {
+            // A positioned row's own one-row rotary and index positions
+            // (`attendProjected`, `updateIndexer`): `mrope` at its text
+            // position, which the step's `[B, 1]` positions hold. Each op is
+            // elementwise per row and the selects take every row from its
+            // own path, so each row keeps its one-row values; a text row's
+            // rotary and ramp are unchanged. Positions are values here, never
+            // addresses: slots and ranges come from the cache offsets.
+            let (mropeQueries, mropeKeys) = mrope.apply(
+                queries: queries, keys: keys, positionIds: positionIds)
+            let pick = MLXArray(positioned)
+            rotatedQueries = which(pick.reshaped(B, 1, 1, 1), mropeQueries, rotatedQueries)
+            rotatedKeys = which(pick.reshaped(B, 1, 1, 1), mropeKeys, rotatedKeys)
+            #if DEBUG
+            if Qwen4ExpMultirow.rotationControlForTesting {
+                // Tests only (a negative control): row 0's queries to every
+                // positioned row.
+                rotatedQueries = which(
+                    pick.reshaped(B, 1, 1, 1), mropeQueries[0 ..< 1], rotatedQueries)
+            }
+            #endif
+            windowPositions = which(
+                pick.reshaped(B, 1), positionIds.asType(windowPositions.dtype), windowPositions)
+        }
+        let window = indexerWindow(projected: indexProjection, positions: windowPositions)
         // A paged bank attends every row in one call (its rows share one K/V
         // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
         // views then only carry each row's index side-state.
@@ -1441,6 +1489,35 @@ final class Qwen4ExpAttention: Module {
             Qwen4ExpBatchedSparseQSA.Pending(collector: sparseRows, row: row), operation: body)
     }
 
+    /// `Qwen4ExpQSAPathProfile` of one multirow call, read before any row
+    /// advances (step profiler only).
+    private func multirowPathProfile(
+        views: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
+        positionIds: MLXArray?, length L: Int
+    ) -> Qwen4ExpQSAPathProfile {
+        let B = views.count
+        var profile = Qwen4ExpQSAPathProfile()
+        for (row, view) in views.enumerated() {
+            if let rowPositions = Qwen4ExpBatchedQSA.positions(
+                positionIds, row: row, batch: B, length: L)
+            {
+                profile.positioned = true
+                if !Qwen4ExpMultirow.densePositionedRow(rowPositions, length: L) {
+                    profile.positionedRefused = true
+                }
+            }
+            if let offset = (view as? KVCache)?.offset,
+                Qwen4ExpGatheredQSA.decodeCrossesBudget(
+                    offset: offset, compressRatio: indexer.compressRatio,
+                    tokenBudget: indexer.tokenBudget)
+                    || (L > 1 && offset + L > indexer.tokenBudget)
+            {
+                profile.overBudget = true
+            }
+        }
+        return profile
+    }
+
     private func harvestBankRows(
         _ views: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache]
     ) {
@@ -1479,10 +1556,14 @@ final class Qwen4ExpAttention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
         // `attendRowsDense`'s per-row conditions. Its text rows keep
-        // offset-based rotary, so the subset call takes no position planes.
+        // offset-based rotary; a positioned row it takes brings its text
+        // position, and the subset call binds the subset's own rows.
         var dense: [Int] = []
+        var densePositioned: [Bool] = []
         for (row, view) in scope.caches.enumerated() {
-            if Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
+            let rowPositions = Qwen4ExpBatchedQSA.positions(
+                positionIds, row: row, batch: B, length: L)
+            if rowPositions.map({ Qwen4ExpMultirow.densePositionedRow($0, length: L) }) ?? true,
                 let offset = (view as? KVCache)?.offset,
                 !Qwen4ExpGatheredQSA.decodeCrossesBudget(
                     offset: offset, compressRatio: indexer.compressRatio,
@@ -1491,6 +1572,7 @@ final class Qwen4ExpAttention: Module {
                 view.qwen4ValidateProjectedKV(keys: keys, values: values)
             {
                 dense.append(row)
+                densePositioned.append(rowPositions != nil)
             }
         }
         guard dense.count >= 2, dense.count < B else {
@@ -1502,11 +1584,20 @@ final class Qwen4ExpAttention: Module {
             return nil
         }
         let pick = MLXArray(dense.map { Int32($0) })
-        guard
-            let together = attendRowsDense(
+        // Without a positioned row the subset call is today's (no positions).
+        let subsetPositions = densePositioned.contains(true) ? positionIds?[pick] : nil
+        let attendSubset = {
+            self.attendRowsDense(
                 x[pick], queries: queries[pick], keys: keys[pick], values: values[pick],
-                bank: subset, views: dense.map { scope.caches[$0] }, positionIds: nil,
+                bank: subset, views: dense.map { scope.caches[$0] },
+                positionIds: subsetPositions,
                 indexProjection: indexProjection[pick], roped: roped)
+        }
+        guard
+            let together =
+                subsetPositions == nil
+                ? attendSubset()
+                : CBv2Qwen4PositionScope.withExplicitRows(densePositioned, operation: attendSubset)
         else {
             Qwen4ExpMixedDenseRowsInvocation.record(.denseDeclined)
             return nil
