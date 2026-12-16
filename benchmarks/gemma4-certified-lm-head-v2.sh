@@ -312,28 +312,34 @@ RESULTS="$TMPDIR/results.jsonl"
 : > "$RESULTS"
 : > "$TMPDIR/plan.jsonl"
 
-run_real_cell() {
-    local cfg="$1" cell="$2" order="$3" rep="$4"
-    local log="$TMPDIR/${rep}-${order}-${cfg}-${cell}.log"
-    echo "  [rep $rep order $order] $cfg/$cell" >&2
-    local cmd
+build_cell_cmd() {
+    CELL_CMD=()
     if [[ -n "${DARKBLOOM_XCTEST_BIN:-}" || -n "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
         if [[ ! -x "${DARKBLOOM_XCTEST_BIN:-}" || ! -d "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
             echo "error: DARKBLOOM_XCTEST_BIN must be an executable and DARKBLOOM_XCTEST_BUNDLE a bundle directory" >&2
             exit 2
         fi
-        cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
+        CELL_CMD=(env "${CELL_ENV[@]}"
             "$DARKBLOOM_XCTEST_BIN" -XCTest "$FILTER" "$DARKBLOOM_XCTEST_BUNDLE")
     else
-        cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
+        CELL_CMD=(env "${CELL_ENV[@]}"
             "$SWIFT_BIN" test --package-path "$ROOT" -c release --build-system native --jobs 4 --disable-automatic-resolution
             --filter "$FILTER")
+        if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+            CELL_CMD+=("${EXTRA_ARGS[@]}")
+        fi
     fi
-    local extra=()
-    if [[ -z "${DARKBLOOM_XCTEST_BIN:-}" && -z "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
-        extra=("${EXTRA_ARGS[@]}")
+    if [[ ${#SWIFT_PREFIX[@]} -gt 0 ]]; then
+        CELL_CMD=("${SWIFT_PREFIX[@]}" "${CELL_CMD[@]}")
     fi
-    if ! "${cmd[@]}" "${extra[@]}" >"$log" 2>&1; then
+}
+
+run_real_cell() {
+    local cfg="$1" cell="$2" order="$3" rep="$4"
+    local log="$TMPDIR/${rep}-${order}-${cfg}-${cell}.log"
+    echo "  [rep $rep order $order] $cfg/$cell" >&2
+    build_cell_cmd
+    if ! "${CELL_CMD[@]}" >"$log" 2>&1; then
         echo "error: cell $cfg/$cell failed; log follows:" >&2
         tail -80 "$log" >&2
         exit 1
@@ -347,6 +353,34 @@ run_real_cell() {
         | sed 's/^GEMMA4_CERTIFIED_HEAD_RECEIPT //' \
         | python3 -c "import json,sys; r=json.load(sys.stdin); r.update({'config':sys.argv[1],'cell':sys.argv[2],'label':sys.argv[1]+':'+sys.argv[2],'order':int(sys.argv[3]),'repetition':int(sys.argv[4])}); print(json.dumps(r, sort_keys=True))" \
             "$cfg" "$cell" "$order" "$rep" >> "$RESULTS"
+}
+
+self_test_real_cell_arrays() {
+    local st_dir="$TMPDIR/real-cell-selftest"
+    mkdir -p "$st_dir/bundle"
+    local fake_xctest="$st_dir/fake-xctest"
+    local fake_swift="$st_dir/fake-swift"
+    printf '%s\n' '#!/bin/bash' "printf '%s\\n' 'GEMMA4_CERTIFIED_HEAD_RECEIPT {\"schema_version\":2,\"selftest\":true}'" > "$fake_xctest"
+    printf '%s\n' '#!/bin/bash' "printf '%s\\n' 'GEMMA4_CERTIFIED_HEAD_RECEIPT {\"schema_version\":2,\"selftest\":true}'" > "$fake_swift"
+    chmod +x "$fake_xctest" "$fake_swift"
+    local TMPDIR="$st_dir"
+    local RESULTS="$st_dir/results.jsonl"
+    local SWIFT_PREFIX=()
+    local EXTRA_ARGS=()
+    local CELL_ENV=("DARKBLOOM_SELFTEST=1")
+    local DARKBLOOM_XCTEST_BIN="$fake_xctest"
+    local DARKBLOOM_XCTEST_BUNDLE="$st_dir/bundle"
+    run_real_cell "selftest" "baseline" 1 1
+    DARKBLOOM_XCTEST_BIN=""
+    DARKBLOOM_XCTEST_BUNDLE=""
+    local SWIFT_BIN="$fake_swift"
+    local ROOT="$st_dir"
+    run_real_cell "selftest" "baseline" 2 1
+    if [[ "$(wc -l < "$RESULTS" | tr -d ' ')" != "2" ]]; then
+        echo "error: self-test real-cell command builder did not record both paths" >&2
+        exit 1
+    fi
+    echo "self-test: real-cell command builder empty-array paths PASS" >&2
 }
 
 for rep in $(seq 1 "$REPEATS"); do
@@ -520,6 +554,7 @@ if [[ "$DRY_RUN" == 1 || "$SELF_TEST" == 1 ]]; then
     echo "dry-run: one-token mutation correctly FAILED" >&2
     grep -E '^\*\*PASS\*\*|^> \*\*DRY RUN|^# ' "$OUT" >&2 || true
     if [[ "$SELF_TEST" == 1 ]]; then
+        self_test_real_cell_arrays
         echo "SELF-TEST PASS" >&2
     else
         echo "DRY-RUN PASS (simulated receipts, not a measurement)" >&2
