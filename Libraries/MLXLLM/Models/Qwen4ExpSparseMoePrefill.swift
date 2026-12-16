@@ -104,14 +104,12 @@ enum Qwen4ExpSparseMoePrefill {
                 down: (banks.down.weight, banks.down.scales, banks.down.biases), hidden: hidden)
         }
 
-        // Router: dense bf16 gate, precise softmax, top-8, normalized scores
-        // (the stock route for more than 16 rows).
+        // Router: dense bf16 gate, then the opt-in fused precise softmax and
+        // top-8, else the stock route.
         let route = P.substage(
             "moe.router",
-            {
-                let probabilities = MLX.softmax(block.gate(x), axis: -1, precise: true)
-                return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
-            }, arrays: { [$0.expertIDs, $0.routeScores] })
+            { Qwen4ExpPrefillRouter.route(block.gate(x)) },
+            arrays: { [$0.expertIDs, $0.routeScores] })
         let flatX = x.reshaped([-1, x.dim(-1)])
         let flatIndices = route.expertIDs.reshaped([-1, 8])
         let weights = route.routeScores.reshaped([-1, 8]).asType(x.dtype)
