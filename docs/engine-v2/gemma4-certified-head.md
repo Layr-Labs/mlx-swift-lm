@@ -366,19 +366,60 @@ softcap run unchanged.
 
 ## Measurement status
 
-- **Swift/GPU tests and real 26B checkpoint (v2): build/test/bench still
-  unrun.** This branch now includes T3-LM's IMP-527 fix head (`daf0e9ea`) and
-  the inherited M5 gate-on test-expectation failures are addressed by that
-  fix (chained-successor offers and solo-row batch splits are expected; 4-bit
-  is documented/asserted ineligible). Static parse/lint, parser self-tests and
-  harness `--self-test` pass, but no completed full `MLXLLM` release build,
-  XCTest suite run or M5 ABBA receipt exists yet for the current head; the
-  corrected `-Xswiftc -enable-testing` job is waiting for the shared M5 lane.
-  Do not treat static/parse or harness self-test evidence as a build or test
-  pass. T3-HW's 07:14Z debug 8-bit receipt on `15bfec0b` (4.42 vs 19.27 greedy
-  TPS with exact token parity) is inherited debug-lab context, not this
-  branch's release measurement; no speedup is claimed until a release ABBA
-  receipt runs. M5 numbers must come from M5 hardware.
+- **M5 release build, XCTest and minimal real-model ABBA at `d769bc99`:
+  PASS validity/equality, negative speed result (contended, single
+  repetition).** This branch includes T3-LM's IMP-527 fix head (`daf0e9ea`);
+  the inherited gate-on test-expectation failures are fixed by that merge
+  without weakening assertions.
+  - **Build:** `swift build -c release --build-system native --build-tests
+    --jobs 4 --disable-automatic-resolution -Xswiftc -enable-testing` + Xcode
+    toolchain flags at `d769bc998c9cefef17fed34c0f47184aa593bd57` completed
+    `BUILD_RC=0` (2026-12-16T10:06:51Z -> 11:16:15Z, `Build complete!
+    4157.21s`; log `~/o1-lm/results/build-tests-d769bc99....log`). Staged
+    `mlx.metallib` SHA-256
+    `49145a2c8e5c0951e13d3bb8cb327f96eddcb707e308f573b35148fd1a9f962a`
+    matched for both release bin and test bundle.
+  - **Release XCTest** via direct Xcode `xctest -XCTest <suite> <bundle>`
+    (the host's `swift test --enable-xctest` cannot query xcrun; pre-existing
+    CLT issue), gate envs unset, `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`,
+    `MLX_ENABLE_TF32=0`, `taskpolicy -b nice -n 19`: V2Tests 11/11,
+    EquivalenceTests gate-on 12/12, EquivalenceTests no-env 12/12,
+    FallbackTests 6/6; 0 failures, 0 skips, all RC=0 (logs
+    `~/o1-lm/results/tests-*-d769bc99.log`; runner log
+    `~/o1-lm/logs/o1-lm-run-tests-direct-d769`, `OVERALL=0`).
+  - **Minimal real 26B 8-bit ABBA** (`MODE=minimal`, 12 cells:
+    `greedy-r2,temp-r1,fallback-r1`, repeats=1, steps/prompt=64) on M5 Ultra
+    80 GPU cores / 256 GB, macOS 27.2.1, Swift 6.4, commit `d769bc99` (0
+    dirty), 8-bit snapshot weights manifest SHA
+    `b73c7855fa5a41e4c6ac056b22480f9e3bad8faba3d4544277da2b2da58f7449`,
+    metallib `49145a2c...`, load `2.98 1.66 1.34`, resident oMLX so
+    **contended** (`--allow-busy`). Report
+    [`benchmarks/reports/gemma4-certified-lm-head-v2-20261216T151329Z.md`](../../benchmarks/reports/gemma4-certified-lm-head-v2-20261216T151329Z.md).
+    Validator: **PASS** 12 cells satisfy receipt contract, eligibility and
+    mirrored ABBA order; **PASS** greedy and fixed-seed sampled tokens are
+    identical to each config's baseline across all 12 cells. Receipt fields
+    include `embedding_quantized=true`, `embedding_bits=8`,
+    `embedding_group_size=64`, `head_geometry_supported=true`.
+  - **Paired medians vs baseline (greedy agg TPS / sampled agg TPS / mean
+    peak delta):** `greedy-r2` certified `91.51` vs baseline `122.85`
+    (ratio **0.745**; per-row 45.76 vs 61.44), sampled `119.36` vs `120.99`
+    (0.986), peak `26.20` vs `25.55` GiB (**+0.65**), certified steps/rows
+    57/114, offers/certified/fallback 128/57/71; `temp-r1` certified
+    `51.19` vs baseline `71.56` (ratio **0.715**), sampled `51.62` vs `71.75`
+    (0.720), peak `26.09` vs `25.33` GiB (**+0.76**), steps/rows 115/115,
+    offers/certified/fallback 128/115/13, sampled certified 57; `fallback-r1`
+    greedy `72.06` vs `72.55` (0.994), sampled ratio 1.006. The certified
+    path is materially slower and uses more peak memory on this M5 release
+    path; **no speedup is claimed**, all switches stay **default OFF**, and
+    production `gemma-4-26b-qat-4bit` remains an unsupported no-op (no
+    benefit). This is a single-repetition contended lab result; treat as
+    provisional.
+  - Harness fixes found by the real runs are on the branch: `2cda036a`
+    (Bash 3.2 empty-array guard for real-cell commands plus both paths in
+    `--self-test`) and `d769bc99` (real-model test KV admission budget raised
+    to 4 GiB; Gemma 4 26B's 25 sliding-window layers allocate a 1024-token
+    ring, ~207.5 MiB per row, so the previous 256 MiB serialized rows and
+    failed the multi-row assertion).
 - **v1 M3 Ultra Python-MLX prototype (lab-labelled, not the compiled Swift
   path):** on an M3 Ultra with `mlx 0.32.0.dev`, synthetic `N=262144, K=2816`
   affine 8-bit group-64 weights, one bf16 hidden row: full 8-bit head product
@@ -471,10 +512,11 @@ softcap run unchanged.
 - The real harness defers candidate-count telemetry readback to a post-run
   `takeTelemetry()` pass, so timed certified forwards pay no extra host sync
   that baseline/fallback cells do not.
-- **Still unrun on M5/GPU for the current head:** release build, tiny suite
-  runs and the real 8-bit ABBA matrix are pending the shared M5 lane; no M5
-  number is claimed here. The parser does not cross-check `prompt_tokens`
-  against meta.
+- **M5/GPU status at `d769bc99`:** release build, the three tiny suites and
+  the minimal real 8-bit ABBA matrix completed as recorded under Measurement
+  status. The 7-config 2-repeat full matrix (`greedy-r1`, `greedy-r4`,
+  `greedy-r8`, `temp-r4` included) has not been run. The parser does not
+  cross-check `prompt_tokens` against meta.
 
 Commands for the tiny suites (one suite at a time, from the package root):
 
@@ -665,13 +707,14 @@ DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=/path/to/gemma-4-26b-8bit \
 ### M5 measurement plan
 
 Only M5 hardware may be labelled M5. Run from a release build on the pushed
-branch head (which now includes IMP-527 `daf0e9ea`) with the exact weights,
+branch head (which includes IMP-527 `daf0e9ea`) with the exact weights,
 `/tmp`/local SSD model directory and the shared host lock (one heavy/GPU job
 per Mac; never stop oMLX or a live provider). Record the report under
 `benchmarks/reports/`; include the host chip, weights manifest SHA-256,
 commit SHA, load/pins, and whether the resident provider made the run contended
-(`--allow-busy` labels it contended). Until such a report is recorded, no TPS
-gain is claimed and all switches stay off by default. The same harness can be
-pointed at the production 4-bit directory as an expected-ineligible no-op check
-(receipt shows bits 4 / support false / zero offers / baseline-identical
+(`--allow-busy` labels it contended). The recorded minimal report above shows
+certified ratios below 1.0 (0.745 on `greedy-r2`, 0.715 on `temp-r1`), so no
+TPS gain is claimed and all switches stay off by default. The same harness can
+be pointed at the production 4-bit directory as an expected-ineligible no-op
+check (receipt shows bits 4 / support false / zero offers / baseline-identical
 tokens); that check does not change the no-benefit scope statement.

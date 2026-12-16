@@ -63,6 +63,18 @@
   `benchmarks/test_gemma4_report_v2.py` (22 unit tests: complete
   `configs x repeats` ABBA matrices, required matrix keys without KeyError,
   same-repetition baseline equality, expected-ineligible 4-bit no-op,
-  embedding geometry consistency, legacy single-row fallback). M5 release
-  build/tests/bench and measurements are still pending the shared lane; all
-  switches stay off by default and no speedup is claimed.
+  embedding geometry consistency, legacy single-row fallback). The real-cell
+  command builder guards empty Bash 3.2 arrays on both direct-xctest and
+  swift-test paths (covered by `--self-test`); the real-model test harness
+  raises its lazy KV admission budget to 4 GiB so Gemma 4 26B's 25
+  sliding-window rings fit multi-row cells.
+- M5 release verification at `d769bc99` (contended, minimal 12-cell ABBA,
+  one repetition): release build and direct-xctest suites pass (V2Tests 11,
+  Equivalence 12 gate-on and 12 no-env, Fallback 6; 0 failures/skips);
+  validator PASS 12 cells and token-identical outputs. The certified path
+  measured slower than baseline on M5 Ultra: `greedy-r2` median greedy agg
+  TPS 91.51 vs 122.85 (0.745x), `temp-r1` 51.19 vs 71.56 (0.715x),
+  `fallback-r1` 72.06 vs 72.55 (0.994x); peak memory +0.65/+0.76 GiB. Report
+  `benchmarks/reports/gemma4-certified-lm-head-v2-20261216T151329Z.md`. No
+  speedup is claimed; all switches stay off by default and production
+  `gemma-4-26b-qat-4bit` remains ineligible/no-op.
