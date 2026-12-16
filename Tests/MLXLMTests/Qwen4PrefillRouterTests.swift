@@ -100,16 +100,13 @@ struct Qwen4PrefillRouterTests {
                     "constant rows=\(rows)",
                     MLXArray.zeros([1, rows, 256], dtype: .bfloat16)
                 ))
-            let experts = MLXArray([Int32(0), 1, 248, 249, 250, 251, 254, 255])
-            let present = sum(
-                (MLXArray((0 ..< 256).map { Int32($0) }).reshaped(1, 256)
-                    .== experts.reshaped(8, 1))
-                    .asType(.float32), axis: 0)
-            let pattern = present * 3 + (1 - present) * -2
+            var boundary = [Float](repeating: -2, count: 256)
+            for expert in [0, 1, 248, 249, 250, 251, 254, 255] { boundary[expert] = 3 }
+            let pattern = MLXArray(boundary).reshaped(1, 1, 256)
             cases.append(
                 (
                     "boundary ties rows=\(rows)",
-                    broadcast(pattern.reshaped(1, 1, 256), to: [1, rows, 256]).asType(.bfloat16)
+                    broadcast(pattern, to: [1, rows, 256]).asType(.bfloat16)
                 ))
         }
         Qwen4ExpFusedRouter.resetPrefillCallCount()
