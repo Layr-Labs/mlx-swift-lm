@@ -131,7 +131,7 @@ struct CBv2PagedEligibilityTests {
             "bulk-write body must allocate no threadgroup memory")
         // RSTRIDE in the .metal impl mirrors mergeRecordMetaFloats.
         #expect(
-            try PagedAttentionResources.loadSourceForCurrentProcess()
+            PagedAttentionResources.source
                 .contains("RSTRIDE = D + 2"))
     }
 

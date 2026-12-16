@@ -131,11 +131,12 @@ let package = Package(
                 "README.md"
             ],
             resources: [
-                // CBv2 paged-attention MSL source, JIT-compiled at runtime
-                // via MLXFast.metalKernel (NOT compiled by SwiftPM).
+                // The paged-attention and native Qwen4 Metal sources. The
+                // runtime compiles the copies embedded in the binary
+                // (EmbeddedMetalSources.swift, scripts/embed-metal-sources.py);
+                // these text copies ship for reference and release checks.
+                // SwiftPM must not compile them.
                 .copy("ContinuousBatchingV2/Paged/pagedattention.metal"),
-                // Exact MLX preambles used by native Qwen4 JIT kernels.
-                // Copy as text; SwiftPM must not compile these header fragments.
                 .copy("Resources/Qwen4Metal"),
             ]
         ),
