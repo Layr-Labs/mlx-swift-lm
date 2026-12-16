@@ -1,4 +1,4 @@
-// Certified-exact greedy token selection over Gemma 4's tied affine quantized
+// Certified-exact token selection over Gemma 4's tied affine quantized
 // LM head without reading the full 8-bit weight matrix.
 //
 // Design (all standard MLX ops, no custom Metal kernels):
@@ -15,36 +15,46 @@
 //      - `norm_j = ||w_j||` (float32, kept on the host for margins).
 //    No dense bf16 weight copy is retained.
 //
-// 2. At select time for a single decode row (`hidden` [1, K] bf16):
+// 2. At select time for one or more decode rows (`hidden` [R, K] bf16, R <= 8
+//    and below the MLX qmv row limit for this chip):
 //      a = quantizedMM(hidden, proxy)            (6-bit proxy logits, bf16)
 //      M_j = ((coef_j * ||h|| + 0.004 * |a_j|) / (1 - 0.004)) * 1.001 + 1e-6
 //    bounds the engine's pre-softcap full-head product:
 //      |A_engine_j - a_j| <= M_j.
-//    Endpoints a_j +/- M_j are widened by one bf16 ulp and mapped through the
+//    Endpoints a_j +/- M_j are widened outward and mapped through the
 //    monotone lower/upper softcap envelopes (`Inkling2CertifiedHead.Envelope`)
-//    to full-logit bounds L_j <= F_j <= U_j.
+//    to full-logit bounds L_j <= F_j <= U_j. Greedy rows score on `F`; a
+//    temperature-only sampled row (`greedy == false`) scores on
+//    `s = F / T - ln(noise)`, the log of the sampler's `softmax(F / T) / noise`
+//    race, with the score-interval widening used by Inkling2's certified race.
 //
-// 3. Candidates: every row with U_j >= max_k L_k; rows below that proven lower
-//    bound cannot be the maximum. The list is scanned on the host from the two
-//    bound vectors (one sync); the worst-case candidate count is capped, and
-//    exceeding the cap returns an uncertified selection.
+// 3. Candidates per row: every row with `sHi >= bestLower - margin` (greedy
+//    rows have margin 0 and `sHi` is the envelope upper bound; sampled rows add
+//    the log-score margin covering exp/softmax/division rounding). Rows below
+//    that proven lower bound cannot win. The union of candidates across rows
+//    is capped at `candidateCapacity`; exceeding the cap returns an uncertified
+//    selection rather than truncating the proof.
 //
 // 4. Exact stage: the original packed 8-bit weight/scales/biases rows of the
-//    candidates are gathered (`take`, padded to a multiple of 8 rows) and
-//    multiplied by `quantizedMM` in the same M=1, bf16 affine 8-bit, N % 8 == 0
-//    layout as the full head's `affine_qmv_fast` (the Metal `qmv_fast_impl`
-//    row reduction depends only on the row and hidden vector, not on N).
-//    Candidate rows are mapped through the exact softcap table, and the winner
-//    must beat both the second-best candidate and the largest upper bound of
-//    every excluded row by a strict safety margin. Ties and any uncertainty
-//    return an uncertified selection so the caller runs the full product.
+//    candidate union are gathered once (`take`, padded to a multiple of 8
+//    rows) and multiplied by `quantizedMM` with the same row count R, hidden
+//    layout and affine 8-bit group-64 bf16 layout as the full head, so each
+//    (row, vocab row) runs the same kernel template and row reduction. Every
+//    candidate's exact logit must lie in its stage-1 interval, every value and
+//    bound must be finite, and each row's winner must beat its runner-up and
+//    the largest excluded upper bound by its slack/margin. Same-row ties,
+//    near-ties, uncertainty or unsupported geometry return an uncertified
+//    selection so the caller runs the full projection for the whole step.
 //
-// 5. Only single-row greedy requests are certified in v1 (`greedy == [true]`,
-//    rows == 1). Temperature-only race requests, multi-row batches, untied or
-//    plain heads, other quantizations and `softcap <= 0` return an uncertified
-//    selection; the caller must then run the full projection.
+// 5. v1-compatible default: when the optional multi-row / temperature gates
+//    are off, only single-row greedy requests are certified (`greedy ==
+//    [true]`, rows == 1); the model's gate checks those flags before calling
+//    here. This file accepts the shapes the model offers and validates every
+//    numerical precondition itself.
 //
-// Gate: the feature switch `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` (default off) and
+// Gate: `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` (default off),
+// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW` and
+// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE` (default off) and
 // `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK` live in `Gemma4Text.swift`
 // (`Gemma4CertifiedHeadGate`); the head is only constructed when the gate is
 // on, so gate-off never runs any of this code.
@@ -56,14 +66,15 @@ import MLXNN
 
 public final class Gemma4CertifiedHead: @unchecked Sendable {
     public struct Selection {
-        /// `[1]` int32 token (only meaningful when `certified` is true).
+        /// `[rows]` int32 tokens (only meaningful when `certified` is true).
         public let tokens: MLXArray
-        /// `[1]` int32: exact engine non-finite flag (0 when certified).
+        /// `[rows]` int32: exact engine non-finite flag (zeros when certified).
         public let nonFinite: MLXArray
-        /// `[2]` uint32: [rows exacted, rows re-bounded]; zeros when uncertified.
+        /// `[2]` uint32: [distinct candidate rows exacted, padded rows]; zeros
+        /// when uncertified.
         public let candidateCounts: MLXArray
-        /// True only when the token is proven equal to the full product's
-        /// greedy token. When false the caller must run the full projection.
+        /// True only when every row's token is proven equal to the full
+        /// product's draw. When false the caller must run the full projection.
         public let certified: Bool
 
         public init(
@@ -90,6 +101,10 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     /// Default cap on proven candidates exacted in one step; above this the
     /// step falls back to the full product.
     public static let defaultCandidateCapacity = 65_536
+    /// Largest decode batch the certified seam can certify (T3-F's batch
+    /// decode range). The effective limit is also capped by the device's MLX
+    /// qmv row limit for this head geometry; unknown chips stay at one row.
+    public static let maximumBatchRows = 8
 
     /// Generous fp32 accumulation/dequantization coefficient for the engine's
     /// affine qmv product and for the proxy product (K + 64 ulps of 2^-22,
@@ -97,10 +112,23 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     public static let gammaEngine: Float = 1e-3
     public static let gammaProxy: Float = 1e-3
 
+    /// Log-score margin used by Inkling2's certified race: covers `fast::exp`
+    /// (`(3 + 2|y|) ulp`) and the product/division/score roundings for
+    /// `|y| <= 2 * softcap / T`, plus the 1e-3 log-unit safety floor.
+    static func raceMargin(temperature: Double, softcap: Double) -> Double {
+        guard temperature.isFinite, temperature > 0, softcap.isFinite, softcap > 0 else {
+            return .nan
+        }
+        return 1e-3 + 4 * 0x1p-23 * (3 + 8 * softcap / temperature)
+    }
+
     public let vocabularySize: Int
     public let columns: Int
     public let candidateCapacity: Int
     public let softcap: Float
+    /// Maximum rows this head certifies on the current device (1 on an
+    /// unknown chip or geometry, otherwise up to `maximumBatchRows` below the
+    /// MLX qmv batch limit for this hidden/vocabulary geometry).
     public let rows: Int
 
     private let quantizedWeight: MLXArray
@@ -110,7 +138,6 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     private let proxyScales: MLXArray
     private let proxyBiases: MLXArray
     private let boundCoefficient: MLXArray
-    private let weightNorm: MLXArray
     private let weightNormHost: [Float]
     public let softcapEnvelope: Inkling2CertifiedHead.Envelope
     private let softcapTable: MLXArray
@@ -142,18 +169,84 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         }
     }
 
+    /// MLX's `get_qmv_batch_limit` for transposed `quantizedMM(x, w)` with
+    /// these hidden/vocabulary dimensions (`Libraries/.../metal/quantized.cpp`).
+    /// The full head's 2D-weight product runs the vector kernels while
+    /// `M < limit`; `M >= limit` switches to the matrix-multiply kernels, whose
+    /// arithmetic differs. Unknown architectures return 1 so multi-row fails
+    /// closed and single-row remains available.
+    static func qmvVectorLimit(columns: Int, vocabulary: Int) -> Int {
+        let architecture = GPU.deviceInfo().architecture
+        guard architecture.hasPrefix("applegpu_g") else { return 1 }
+        let suffix = architecture.dropFirst("applegpu_g".count)
+        var digitText = ""
+        var deviceClass: Character?
+        for character in suffix {
+            if deviceClass == nil, character.isNumber {
+                digitText.append(character)
+            } else if deviceClass == nil {
+                deviceClass = character
+                break
+            }
+        }
+        guard let generation = Int(digitText), let deviceClass, deviceClass.isLetter else {
+            return 1
+        }
+        let d = columns
+        let o = vocabulary
+        if generation >= 17 && deviceClass != "d" {
+            if d <= 2048 && o <= 2048 { return 33 }
+            if d <= 4096 && o <= 4096 { return 25 }
+            return 13
+        }
+        if generation >= 15 && deviceClass != "d" {
+            if d <= 2048 && o <= 2048 { return 13 }
+            if d <= 4096 && o <= 4096 { return 15 }
+            return 13
+        }
+        if generation >= 13 {
+            if deviceClass == "d" {
+                if d <= 2048 && o <= 2048 { return 32 }
+                if d <= 4096 && o <= 4096 { return 18 }
+                return 12
+            }
+            if d <= 2048 && o <= 2048 { return 14 }
+            if d <= 4096 && o <= 4096 { return 10 }
+            return (generation == 13 && deviceClass == "s") ? 7 : 6
+        }
+        if deviceClass == "d" {
+            if d <= 2048 && o <= 2048 { return 32 }
+            if d <= 4096 && o <= 4096 { return 18 }
+            return 12
+        }
+        if d <= 2048 && o <= 2048 { return 18 }
+        if d <= 4096 && o <= 4096 { return 12 }
+        return 10
+    }
+
+    /// Rows that keep the full head's 2D-weight product on the vector kernels
+    /// (`M < qmvVectorLimit`): never above 8; unknown chips stay at 1.
+    static func safeBatchRows(columns: Int, vocabulary: Int) -> Int {
+        let limit = qmvVectorLimit(columns: columns, vocabulary: vocabulary)
+        guard limit > 2 else { return 1 }
+        return min(Gemma4CertifiedHead.maximumBatchRows, limit - 1)
+    }
+
     /// `embedding`: the tied Gemma 4 head. Only an exact affine 8-bit
     /// group-64 `QuantizedEmbedding` with bf16 scales/biases and packed uint32
     /// weight is supported; anything else throws so the caller stays on the
     /// full projection. `softcap`: `final_logit_softcapping`; must be > 0 in
     /// v1 (0 / disabled is rejected). `candidateCapacity`: cap on proven
-    /// candidates exacted per step.
+    /// candidates exacted per step. `softcapTransform`: the engine's own
+    /// softcap closure on a bf16 grid; when nil the raw float32
+    /// `tanh(x / cap) * cap` is tabulated (direct-head tests).
     ///
     /// Builds the 6-bit proxy and bound constants over vocabulary chunks; the
     /// model's full weight arrays are read but not duplicated.
     public init(
         embedding: Embedding, softcap: Float,
-        candidateCapacity: Int = Gemma4CertifiedHead.defaultCandidateCapacity
+        candidateCapacity: Int = Gemma4CertifiedHead.defaultCandidateCapacity,
+        softcapTransform: ((MLXArray) -> MLXArray)? = nil
     ) throws {
         guard softcap.isFinite, softcap > 0 else {
             throw Inkling2Bytes.Failure.unsupported("certified head requires softcap > 0")
@@ -185,19 +278,28 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
 
         self.vocabularySize = vocab
         self.columns = k
-        self.rows = 1
+        self.rows = Gemma4CertifiedHead.safeBatchRows(columns: k, vocabulary: vocab)
         self.softcap = softcap
         self.quantizedWeight = packed.weight
         self.quantizedScales = packed.scales
         self.quantizedBiases = biases
         self.candidateCapacity = max(8, min(vocab, candidateCapacity))
 
-        // Softcap envelope on all 65,536 bf16 patterns (GPU-evaluated).
+        // Softcap envelope on all 65,536 bf16 patterns (GPU-evaluated). The
+        // model passes its compiled engine transform so the envelope bounds the
+        // exact function the full projection applies; direct head construction
+        // uses the raw float32 body.
         let cap = softcap
-        let envelope = Inkling2CertifiedHead.Envelope { grid in
-            let x = grid.asType(.float32)
-            return tanh(x / cap) * cap
+        let transform: (MLXArray) -> MLXArray
+        if let softcapTransform {
+            transform = softcapTransform
+        } else {
+            transform = { grid in
+                let x = grid.asType(.float32)
+                return tanh(x / cap) * cap
+            }
         }
+        let envelope = Inkling2CertifiedHead.Envelope(transform)
         self.softcapEnvelope = envelope
         self.softcapTable = envelope.table
         self.lowerEnvelope = envelope.lower
@@ -274,50 +376,48 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         let concatenatedScales = concatenated(proxyScalesChunks, axis: 0)
         let concatenatedBiases = concatenated(proxyBiasesChunks, axis: 0)
         let coefArray = MLXArray(coefValues)
-        let normArray = MLXArray(normValues)
-        eval(
-            concatenatedWeight, concatenatedScales, concatenatedBiases,
-            coefArray, normArray)
+        eval(concatenatedWeight, concatenatedScales, concatenatedBiases, coefArray)
         self.proxyWeight = concatenatedWeight
         self.proxyScales = concatenatedScales
         self.proxyBiases = concatenatedBiases
         self.boundCoefficient = coefArray
-        self.weightNorm = normArray
         self.weightNormHost = normValues
     }
 
-    private func uncertified() -> Selection {
+    private func uncertified(rows: Int) -> Selection {
+        let count = max(1, rows)
         statsLock.withLock {
             _selects += 1
             _fallbacks += 1
             _lastCandidates = 0
         }
         return Selection(
-            tokens: MLXArray.zeros([1], dtype: .int32),
-            nonFinite: MLXArray.zeros([1], dtype: .int32),
+            tokens: MLXArray.zeros([count], dtype: .int32),
+            nonFinite: MLXArray.zeros([count], dtype: .int32),
             candidateCounts: MLXArray.zeros([2], dtype: .uint32),
             certified: false)
     }
 
-    private func certifiedSelection(token: Int, exacted: Int) -> Selection {
+    private func certifiedSelection(tokens: [Int32], exacted: Int, padded: Int) -> Selection {
         statsLock.withLock {
             _selects += 1
             _certified += 1
             _lastCandidates = exacted
         }
         return Selection(
-            tokens: MLXArray([Int32(token)]),
-            nonFinite: MLXArray([Int32(0)]),
-            candidateCounts: MLXArray([UInt32(exacted), UInt32(0)]),
+            tokens: MLXArray(tokens),
+            nonFinite: MLXArray.zeros([tokens.count], dtype: .int32),
+            candidateCounts: MLXArray([UInt32(exacted), UInt32(padded)]),
             certified: true)
     }
 
-    /// Overflow-safe upper bound of `||h||_2`, +inf for non-finite or >1e30
-    /// elements (which forces the caller onto the full product).
+    /// Overflow-safe upper bound of `||h||_2` per row, +inf for non-finite or
+    /// >1e30 elements (which forces the caller onto the full product).
     static func upperNorm(_ hidden: MLXArray) -> MLXArray {
         let h = hidden.asType(.float32)
+        let rowCount = h.dim(0)
         let peak = abs(h).max(axis: -1)
-        let scale = which(peak .> 0, peak, MLXArray(Float(1)))
+        let scale = which(peak .> 0, peak, MLXArray.ones([rowCount], dtype: .float32))
         let norm =
             scale * sqrt(sum(square(h / scale.expandedDimensions(axis: -1)), axis: -1))
             * Float(1.001)
@@ -325,150 +425,305 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         return which(bad, MLXArray(Float.infinity), norm)
     }
 
-    /// Greedy selection for one decode row. `hidden`: `[1, K]` bf16.
-    /// Any unsupported geometry, non-finite hidden, race row, or unproven
-    /// margin returns `Selection(certified: false)`.
+    /// Certifies every row of one decode step. `hidden`: `[R, K]` bf16,
+    /// `1 <= R <= rows`; `greedy`: one flag per row; sampled rows read the
+    /// sampler's own `[R, 1]` temperature divisor (nil means 1) and `[R, V]`
+    /// Exp(1) noise (`noise` may be nil only when every row is greedy). Any
+    /// unsupported geometry, non-finite value, invalid temperature/noise, cap
+    /// overflow or unproven margin returns `Selection(certified: false)` for
+    /// the whole step so the caller runs the full projection unchanged.
     public func select(
         _ hidden: MLXArray, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?
     ) -> Selection {
-        guard hidden.ndim == 2, hidden.dim(0) == 1, hidden.dim(1) == columns,
-            hidden.dtype == .bfloat16, greedy.count == 1, greedy[0]
+        let rowCount = greedy.count
+        guard rowCount >= 1, rowCount <= rows,
+            hidden.ndim == 2, hidden.dim(0) == rowCount, hidden.dim(1) == columns,
+            hidden.dtype == .bfloat16
         else {
-            return uncertified()
+            return uncertified(rows: rowCount)
         }
 
+        let sampled = greedy.contains(false)
+        let noiseArray: MLXArray?
+        if sampled {
+            guard let noise else { return uncertified(rows: rowCount) }
+            guard noise.dtype == .float32, noise.ndim == 2,
+                noise.dim(0) == rowCount, noise.dim(1) == vocabularySize
+            else {
+                return uncertified(rows: rowCount)
+            }
+            noiseArray = noise
+        } else {
+            noiseArray = nil
+        }
+        if let temperature {
+            guard temperature.dtype == .float32, temperature.size == rowCount else {
+                return uncertified(rows: rowCount)
+            }
+        }
+
+        // Row norms (and the sampler's divisor for sampled rows) in one sync.
         let normArr = Self.upperNorm(hidden)
-        let normHost = normArr.reshaped([1]).asArray(Float.self)
-        guard let hnorm = normHost.first, hnorm.isFinite, hnorm >= 0 else {
-            return uncertified()
+        let temperatureValues: [Float]
+        let normValues: [Float]
+        if sampled, let temperature {
+            let tempFlat = temperature.reshaped([rowCount])
+            let host = concatenated([normArr, tempFlat], axis: 0).asArray(Float.self)
+            guard host.count == 2 * rowCount else { return uncertified(rows: rowCount) }
+            normValues = Array(host[0 ..< rowCount])
+            temperatureValues = Array(host[rowCount ..< 2 * rowCount])
+        } else {
+            let host = normArr.asArray(Float.self)
+            guard host.count == rowCount else { return uncertified(rows: rowCount) }
+            normValues = host
+            temperatureValues = [Float](repeating: 1, count: rowCount)
+        }
+        for r in 0 ..< rowCount {
+            guard normValues[r].isFinite, normValues[r] >= 0 else {
+                return uncertified(rows: rowCount)
+            }
+            if !greedy[r] {
+                let t = temperatureValues[r]
+                guard t.isFinite, t > 0,
+                    Self.raceMargin(temperature: Double(t), softcap: Double(softcap)).isFinite
+                else {
+                    return uncertified(rows: rowCount)
+                }
+            }
         }
 
-        let hidden3D = hidden.reshaped([1, 1, columns])
+        // Stage 1: proxy logits and full-logit interval bounds for every row.
+        let hidden3D = hidden.reshaped([rowCount, 1, columns])
         let proxyBits = Gemma4CertifiedHead.proxyBits
-
-        // Stage 1: proxy logits and full-logit interval bounds.
         let proxyRaw = quantizedMM(
             hidden3D, proxyWeight, scales: proxyScales, biases: proxyBiases,
             transpose: true, groupSize: 64, bits: proxyBits, mode: .affine)
-        let a = proxyRaw.reshaped([vocabularySize]).asType(.float32)
-        let coef = boundCoefficient
-        // Two bf16 roundings (the engine's full product and the proxy
-        // product) plus the fp32 accumulations: with r = 2^-8 per rounding,
-        // |A_engine - a| <= coef*||h||*(1 + r) + 2r*|a|/(1 - r). Use r' = 0.004.
+        let a = proxyRaw.reshaped([rowCount, vocabularySize]).asType(.float32)
+        let normColumn = MLXArray(normValues).reshaped([rowCount, 1])
+        let coefRow = boundCoefficient.expandedDimensions(axis: 0)
         let radius =
-            (coef * hnorm * Float(1.004) + Float(0.008) * abs(a) / Float(1 - 0.004))
+            (coefRow * normColumn * Float(1.004) + Float(0.008) * abs(a) / Float(1 - 0.004))
             * Float(1.001) + Float(1e-6)
         let rMin = a - radius
         let rMax = a + radius
-        // One extra bf16 ulp outward on both endpoints.
         let pad = maximum(abs(rMin), abs(rMax)) * Float(0.008) + Float(1e-6)
-        let rMinW = rMin - pad
-        let rMaxW = rMax + pad
-        let loBits = rMinW.asType(.bfloat16).view(dtype: .uint16).asType(.int32)
-        let hiBits = rMaxW.asType(.bfloat16).view(dtype: .uint16).asType(.int32)
+        let loBits = (rMin - pad).asType(.bfloat16).view(dtype: .uint16).asType(.int32)
+        let hiBits = (rMax + pad).asType(.bfloat16).view(dtype: .uint16).asType(.int32)
         let lower = lowerEnvelope[loBits]
         let upper = upperEnvelope[hiBits]
 
-        // One host sync for both bound vectors.
-        let boundHost = concatenated(
-            [upper.reshaped([vocabularySize]), lower.reshaped([vocabularySize])], axis: 0
+        // Score bounds: greedy rows score on F; sampled rows score on
+        // F / T - ln(noise) with Inkling2's score-kernel widening.
+        var scoreLo = lower
+        var scoreHi = upper
+        var logNoise: MLXArray?
+        if sampled, let noiseArray {
+            let ln = log(noiseArray)
+            logNoise = ln
+            let divisor = MLXArray(temperatureValues).reshaped([rowCount, 1])
+            let aDiv = lower / divisor
+            let bDiv = upper / divisor
+            let raceLo =
+                (aDiv - ln)
+                - (abs(aDiv) + abs(ln)) * Float(1e-5) - Float(1e-6)
+            let raceHiRaw =
+                (bDiv - ln)
+                + (abs(bDiv) + abs(ln)) * Float(1e-5) + Float(1e-6)
+            let negativeInfinity = MLXArray(-Float.infinity)
+            let raceHi = which(bDiv .== negativeInfinity, negativeInfinity, raceHiRaw)
+            let greedyMask = MLXArray(greedy).reshaped([rowCount, 1])
+            scoreLo = which(greedyMask, lower, raceLo)
+            scoreHi = which(greedyMask, upper, raceHi)
+        }
+
+        // Read the upper-score bounds, per-row best lower score and validity
+        // in one sync.
+        let bestLoArr = scoreLo.max(axis: -1)
+        let badArr: MLXArray
+        if sampled, let noiseArray {
+            let badScores = logicalOr(
+                logicalOr(isNaN(scoreLo), isNaN(scoreHi)),
+                logicalOr(isInf(scoreLo), isInf(scoreHi)))
+            let badNoise = logicalOr(
+                logicalOr(isNaN(noiseArray), isInf(noiseArray)),
+                logicalNot(noiseArray .> Float(0)))
+            badArr = logicalOr(any(badScores, axis: -1), any(badNoise, axis: -1))
+        } else {
+            let badScores = logicalOr(
+                logicalOr(isNaN(scoreLo), isNaN(scoreHi)),
+                logicalOr(isInf(scoreLo), isInf(scoreHi)))
+            badArr = any(badScores, axis: -1)
+        }
+        let boundCount = rowCount * vocabularySize
+        let scorePacked = concatenated(
+            [
+                scoreHi.reshaped([-1]), bestLoArr, badArr.asType(.float32),
+            ], axis: 0
         ).asArray(Float.self)
-        guard boundHost.count == 2 * vocabularySize else { return uncertified() }
-        var upperHost = [Float](repeating: 0, count: vocabularySize)
-        var lowerHost = [Float](repeating: 0, count: vocabularySize)
-        var bestLower = -Float.infinity
-        for j in 0 ..< vocabularySize {
-            let u = boundHost[j]
-            let l = boundHost[vocabularySize + j]
-            guard u.isFinite, l.isFinite else { return uncertified() }
-            upperHost[j] = u
-            lowerHost[j] = l
-            if l > bestLower { bestLower = l }
+        guard scorePacked.count == boundCount + 2 * rowCount else {
+            return uncertified(rows: rowCount)
         }
-        guard bestLower.isFinite else { return uncertified() }
+        let scoreHiHost = Array(scorePacked[0 ..< boundCount])
+        var bestLowerHost = [Double](repeating: 0, count: rowCount)
+        for r in 0 ..< rowCount {
+            let value = scorePacked[boundCount + r]
+            let bad = scorePacked[boundCount + rowCount + r]
+            guard value.isFinite, bad == 0 else { return uncertified(rows: rowCount) }
+            bestLowerHost[r] = Double(value)
+        }
 
-        // Proven candidates: every row whose upper bound reaches the best
-        // proven lower bound. Excluded rows are all at or below `excludedMax`.
-        var ids: [Int32] = []
-        var excludedMax = -Float.infinity
-        ids.reserveCapacity(min(vocabularySize, candidateCapacity))
-        for j in 0 ..< vocabularySize {
-            if upperHost[j] >= bestLower {
-                guard ids.count < candidateCapacity else { return uncertified() }
-                ids.append(Int32(j))
-            } else if upperHost[j] > excludedMax {
-                excludedMax = upperHost[j]
+        // Proven candidates per row, union cap, excluded upper bounds.
+        var margins = [Double](repeating: 0, count: rowCount)
+        for r in 0 ..< rowCount where !greedy[r] {
+            let margin = Self.raceMargin(
+                temperature: Double(temperatureValues[r]), softcap: Double(softcap))
+            guard margin.isFinite else { return uncertified(rows: rowCount) }
+            margins[r] = margin
+        }
+        var perRowIds: [[Int32]] = []
+        perRowIds.reserveCapacity(rowCount)
+        var excludedMax = [Double](repeating: -Double.infinity, count: rowCount)
+        var unionIndex = [Int32: Int]()
+        for r in 0 ..< rowCount {
+            let threshold = bestLowerHost[r] - margins[r]
+            var ids: [Int32] = []
+            var excluded = -Double.infinity
+            let base = r * vocabularySize
+            for j in 0 ..< vocabularySize {
+                let hi = Double(scoreHiHost[base + j])
+                guard hi.isFinite else { return uncertified(rows: rowCount) }
+                if hi >= threshold {
+                    let id = Int32(j)
+                    ids.append(id)
+                    if unionIndex[id] == nil {
+                        guard unionIndex.count < candidateCapacity else {
+                            return uncertified(rows: rowCount)
+                        }
+                        unionIndex[id] = unionIndex.count
+                    }
+                } else if hi > excluded {
+                    excluded = hi
+                }
             }
+            guard !ids.isEmpty else { return uncertified(rows: rowCount) }
+            perRowIds.append(ids)
+            excludedMax[r] = excluded
         }
-        guard !ids.isEmpty else { return uncertified() }
-        let actualCount = ids.count
-        // Pad to a multiple of 8 so the gathered product keeps the full head's
-        // `affine_qmv_fast` kernel template (N % 8 == 0).
-        while ids.count % 8 != 0 { ids.append(ids[0]) }
-        let idArray = MLXArray(ids)
+        let unionIds = unionIndex.keys.sorted()
+        let actualUnion = unionIds.count
+        var position = [Int32: Int](minimumCapacity: unionIds.count)
+        for (index, id) in unionIds.enumerated() { position[id] = index }
+        var paddedIds = unionIds
+        while paddedIds.count % 8 != 0 { paddedIds.append(unionIds[0]) }
+        let paddedCount = paddedIds.count
+        let idArray = MLXArray(paddedIds)
 
-        // Exact stage: gather the original packed 8-bit rows and run the same
-        // affine bf16 quantizedMM (M=1, N multiple of 8 -> qmv_fast family).
+        // Exact stage: the same M = rowCount layout as the full head, over the
+        // gathered original packed 8-bit rows, padded to a multiple of 8.
         let wExact = take(quantizedWeight, idArray, axis: 0)
         let sExact = take(quantizedScales, idArray, axis: 0)
         let bExact = take(quantizedBiases, idArray, axis: 0)
         let exactRaw = quantizedMM(
             hidden3D, wExact, scales: sExact, biases: bExact,
             transpose: true, groupSize: 64, bits: 8, mode: .affine)
-        let exactBf = exactRaw.reshaped([ids.count])
-        let exactBits = exactBf.view(dtype: .uint16).asType(.int32)
+        let exactBits = exactRaw.reshaped([rowCount, paddedCount])
+            .view(dtype: .uint16).asType(.int32)
         let exactLogit = softcapTable[exactBits]
-        let valHost = exactLogit.asArray(Float.self)
-        guard valHost.count == ids.count else { return uncertified() }
+        let lowerGathered = take(lower, idArray, axis: 1)
+        let upperGathered = take(upper, idArray, axis: 1)
+        var gathered: [MLXArray] = [exactLogit, lowerGathered, upperGathered]
+        if let logNoise {
+            gathered.append(take(logNoise, idArray, axis: 1))
+        }
+        let packedHost = concatenated(gathered, axis: 0).asArray(Float.self)
+        let plane = paddedCount
+        let parts = gathered.count
+        guard packedHost.count == parts * rowCount * plane else {
+            return uncertified(rows: rowCount)
+        }
+        let lowerOffset = rowCount * plane
+        let upperOffset = 2 * rowCount * plane
+        let logNoiseOffset = 3 * rowCount * plane
 
-        // Winner: highest exact logit; ties go to the lowest vocabulary index.
-        var win = 0
-        var best = valHost[0]
-        for j in 1 ..< actualCount {
-            let v = valHost[j]
-            guard v.isFinite else { return uncertified() }
-            if v > best || (v == best && ids[j] < ids[win]) {
-                best = v
-                win = j
+        var tokens = [Int32](repeating: 0, count: rowCount)
+        for r in 0 ..< rowCount {
+            let ids = perRowIds[r]
+            let hn = Double(normValues[r])
+            let t = greedy[r] ? 1.0 : Double(temperatureValues[r])
+            let margin = margins[r]
+            var scores = [Double](repeating: 0, count: ids.count)
+            var logWidens = [Double](repeating: 0, count: ids.count)
+            var bestIndex = -1
+            var bestKey = -Double.infinity
+            let rowBase = r * plane
+            for (k, id) in ids.enumerated() {
+                let pos = position[id]!
+                let flat = rowBase + pos
+                let exactValue = Double(packedHost[flat])
+                guard exactValue.isFinite else { return uncertified(rows: rowCount) }
+                let lowerValue = Double(packedHost[lowerOffset + flat])
+                let upperValue = Double(packedHost[upperOffset + flat])
+                let tol = 1e-4 + 0.002 * max(abs(exactValue), 1.0)
+                guard lowerValue.isFinite, upperValue.isFinite,
+                    exactValue >= lowerValue - tol, exactValue <= upperValue + tol
+                else {
+                    return uncertified(rows: rowCount)
+                }
+                let key: Double
+                if greedy[r] {
+                    key = exactValue
+                } else {
+                    let ln = Double(packedHost[logNoiseOffset + flat])
+                    guard ln.isFinite else { return uncertified(rows: rowCount) }
+                    key = exactValue / t - ln
+                    logWidens[k] = (abs(exactValue / t) + abs(ln)) * 1e-5 + 1e-6
+                }
+                guard key.isFinite else { return uncertified(rows: rowCount) }
+                scores[k] = key
+                if bestIndex < 0 || key > bestKey
+                    || (key == bestKey && id < ids[bestIndex])
+                {
+                    bestKey = key
+                    bestIndex = k
+                }
             }
-        }
-        guard best.isFinite else { return uncertified() }
-
-        // Containment sanity check: the exact candidate logit must lie inside
-        // its stage-1 interval; otherwise arithmetic or softcap does not match
-        // the envelope and the step falls back.
-        for j in 0 ..< actualCount {
-            let idx = Int(ids[j])
-            let v = valHost[j]
-            guard v.isFinite else { return uncertified() }
-            let tol = Float(1e-4) + Float(0.002) * max(abs(v), Float(1))
-            if v < lowerHost[idx] - tol || v > upperHost[idx] + tol {
-                return uncertified()
+            guard bestIndex >= 0 else { return uncertified(rows: rowCount) }
+            let winnerId = ids[bestIndex]
+            let winnerSlack =
+                1e-4 * Double(weightNormHost[Int(winnerId)]) * hn + 1e-5
+            let winnerLower =
+                greedy[r]
+                ? bestKey - winnerSlack
+                : bestKey - winnerSlack / t - logWidens[bestIndex]
+            var competitor = excludedMax[r]
+            for (k, id) in ids.enumerated() where k != bestIndex {
+                let slack = 1e-4 * Double(weightNormHost[Int(id)]) * hn + 1e-5
+                let exactUpper =
+                    greedy[r]
+                    ? scores[k] + slack
+                    : scores[k] + slack / t + logWidens[k]
+                let stageUpper = Double(scoreHiHost[r * vocabularySize + Int(id)])
+                let upperBound = min(exactUpper, stageUpper)
+                guard upperBound.isFinite else { return uncertified(rows: rowCount) }
+                if upperBound > competitor { competitor = upperBound }
             }
+            let required = greedy[r] ? 1e-6 : margin
+            if competitor.isFinite {
+                guard winnerLower - competitor > required else {
+                    return uncertified(rows: rowCount)
+                }
+            } else if competitor.isNaN {
+                return uncertified(rows: rowCount)
+            }
+            tokens[r] = winnerId
         }
-
-        // Safety margins in full-logit units.
-        let slackWin = Float(1e-4) * weightNormHost[Int(ids[win])] * hnorm + Float(1e-5)
-        let softMargin = Float(0.001) * max(abs(best), Float(1)) + Float(1e-4)
-        let winnerLower = best - slackWin
-        var competitor = excludedMax
-        for j in 0 ..< actualCount where j != win {
-            let slackJ = Float(1e-4) * weightNormHost[Int(ids[j])] * hnorm + Float(1e-5)
-            let bound = valHost[j] + slackJ
-            guard bound.isFinite else { return uncertified() }
-            if bound > competitor { competitor = bound }
-        }
-        if competitor.isFinite {
-            guard winnerLower - competitor > softMargin else { return uncertified() }
-        } else if competitor.isNaN {
-            return uncertified()
-        }
-        return certifiedSelection(token: Int(ids[win]), exacted: actualCount)
+        return certifiedSelection(tokens: tokens, exacted: actualUnion, padded: paddedCount)
     }
 
-    /// Compiles/loads every fixed-shape kernel this head uses with one greedy
-    /// selection on a deterministic row. Does no work unless the head was
-    /// constructed (gate on).
+    /// Compiles/loads the fixed-shape kernels this head uses with deterministic
+    /// selections on row 0's own dequantized weight. Multi-row and sampled
+    /// shapes warm only when their gates are on. Does no work unless the head
+    /// was constructed (gate on).
     public func warm() {
         let already = warmLock.withLock { () -> Bool in
             if _warmed { return true }
@@ -487,6 +742,38 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         let hidden = w0.asType(.bfloat16).reshaped([1, columns])
         let greedySel = select(hidden, greedy: [true], temperature: nil, noise: nil)
         eval(greedySel.tokens, greedySel.nonFinite, greedySel.candidateCounts)
+        if rows > 1 && Gemma4CertifiedHeadGate.multiRowEnabled {
+            let warmRows = min(2, rows)
+            let hidden2 = concatenated(
+                Array(repeating: hidden, count: warmRows), axis: 0)
+            let batchSel = select(
+                hidden2, greedy: Array(repeating: true, count: warmRows),
+                temperature: nil, noise: nil)
+            eval(batchSel.tokens, batchSel.nonFinite, batchSel.candidateCounts)
+        }
+        if Gemma4CertifiedHeadGate.temperatureEnabled {
+            let warmRows = cumulativeWarmRaceRows()
+            if warmRows > 0 {
+                let hiddenRace = concatenated(
+                    Array(repeating: hidden, count: warmRows), axis: 0)
+                let temperature = MLXArray(
+                    Array(repeating: Float(1), count: warmRows)
+                ).reshaped([warmRows, 1])
+                let noise = MLXArray.ones(
+                    [warmRows, vocabularySize], dtype: .float32)
+                let raceSel = select(
+                    hiddenRace, greedy: Array(repeating: false, count: warmRows),
+                    temperature: temperature, noise: noise)
+                eval(raceSel.tokens, raceSel.nonFinite, raceSel.candidateCounts)
+            }
+        }
         resetStatistics()
+    }
+
+    private func cumulativeWarmRaceRows() -> Int {
+        if rows > 1 && Gemma4CertifiedHeadGate.multiRowEnabled {
+            return min(2, rows)
+        }
+        return 1
     }
 }

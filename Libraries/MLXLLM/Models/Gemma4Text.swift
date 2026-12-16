@@ -2939,15 +2939,27 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 /// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1` opts Gemma 4 into the CBv2
 /// certified-token seam (`CBv2CertifiedTokenModel`). Unset or false keeps every
 /// step on the unchanged full projection: no head is built, no certified
-/// kernel compiles and no offer is taken. `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1`
-/// makes every offer fall back to the full projection (tests).
+/// kernel compiles and no offer is taken.
+///
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW=1` (default off) extends
+/// certification from one greedy row to multi-row decode steps (up to the
+/// device's safe MLX qmv row limit, at most 8 rows).
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE=1` (default off) extends it to
+/// temperature-only sampled rows (the sampler's `softmax(F/T)/noise` race),
+/// certified through exact log-score bounds. With either option off, the
+/// corresponding offers fall back to the unchanged full projection.
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1` makes every offer fall
+/// back to the full projection (tests).
 enum Gemma4CertifiedHeadGate {
     static let environmentKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD"
     static let forceFallbackKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK"
-    /// Largest decode batch the head certifies. The v1 head certifies only a
-    /// single greedy row (`Gemma4CertifiedHead.select` returns an uncertified
-    /// selection for other rows and for temperature-only races).
-    static let maxRows = 1
+    static let multiRowKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW"
+    static let temperatureKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE"
+    /// Largest decode batch the head may certify when the multi-row option is
+    /// on. Without it (default) only a single greedy row is certified.
+    static var maxRows: Int {
+        multiRowEnabled ? Gemma4CertifiedHead.maximumBatchRows : 1
+    }
 
     static func parse(_ raw: String?) -> Bool {
         guard let raw else { return false }
@@ -2958,13 +2970,21 @@ enum Gemma4CertifiedHeadGate {
         ProcessInfo.processInfo.environment[environmentKey])
     static let forceFallbackInProcess: Bool = parse(
         ProcessInfo.processInfo.environment[forceFallbackKey])
+    static let multiRowInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[multiRowKey])
+    static let temperatureInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[temperatureKey])
 
     /// Tests only: override the process environment for one task.
     @TaskLocal static var enabledOverride: Bool?
     @TaskLocal static var forceFallbackOverride: Bool?
+    @TaskLocal static var multiRowOverride: Bool?
+    @TaskLocal static var temperatureOverride: Bool?
 
     static var enabled: Bool { enabledOverride ?? enabledInProcess }
     static var forceFallback: Bool { forceFallbackOverride ?? forceFallbackInProcess }
+    static var multiRowEnabled: Bool { multiRowOverride ?? multiRowInProcess }
+    static var temperatureEnabled: Bool { temperatureOverride ?? temperatureInProcess }
 
     /// Shape/dtype/row/vocabulary preconditions for a placeholder
     /// `[rows, 1, 1]` to stand for the full `[rows, 1, vocabularySize]`
@@ -2973,9 +2993,13 @@ enum Gemma4CertifiedHeadGate {
         shape: [Int], dtype: DType, requestRows: Int, requestVocabularySize: Int,
         vocabularySize: Int, hiddenSize: Int
     ) -> Bool {
+        let rowLimit = min(
+            maxRows,
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: hiddenSize, vocabulary: vocabularySize))
         guard shape.count == 3, shape[0] == requestRows, shape[1] == 1,
-            shape[2] == hiddenSize, (1 ... maxRows).contains(requestRows),
-            (1 ... maxRows).contains(shape[0]), hiddenSize > 0, vocabularySize > 0,
+            shape[2] == hiddenSize, (1 ... rowLimit).contains(requestRows),
+            (1 ... rowLimit).contains(shape[0]), hiddenSize > 0, vocabularySize > 0,
             requestVocabularySize == vocabularySize, dtype == .bfloat16
         else { return false }
         return true
@@ -3093,8 +3117,12 @@ extension Gemma4TextModel: CBv2CertifiedTokenModel {
     }
 
     func makeCertifiedHead() throws -> Gemma4CertifiedHead {
-        try Gemma4CertifiedHead(
-            embedding: model.embedTokens, softcap: config.finalLogitSoftcapping)
+        let cap = config.finalLogitSoftcapping
+        return try Gemma4CertifiedHead(
+            embedding: model.embedTokens, softcap: cap,
+            softcapTransform: { grid in
+                gemma4CompiledLogitSoftcap(grid, MLXArray(cap))
+            })
     }
 
     /// Placeholder logits when this decode forward's offer is fulfilled from
@@ -3104,10 +3132,12 @@ extension Gemma4TextModel: CBv2CertifiedTokenModel {
             return nil
         }
         certifiedTokenStats.noteOffer()
+        let sampled = request.greedy.contains(false)
         guard !Gemma4CertifiedHeadGate.forceFallback,
             !Gemma4BatchDecodeProjection.active,
             request.decodePhase,
-            request.greedy == [true],
+            !request.greedy.isEmpty, request.greedy.count == request.rows,
+            !sampled || Gemma4CertifiedHeadGate.temperatureEnabled,
             Gemma4CertifiedHeadGate.supportsGeometry(
                 shape: hidden.shape, dtype: hidden.dtype, requestRows: request.rows,
                 requestVocabularySize: request.vocabularySize,
