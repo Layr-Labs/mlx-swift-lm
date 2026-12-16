@@ -1411,6 +1411,15 @@ final class CBv2MTPRoundDriver {
         metricsLock.unlock()
     }
 
+    /// One positive-depth plan kept mixed under
+    /// `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS`: carry-ready rows verified
+    /// while carry-missing rows seeded beside them.
+    func recordMixedCarryCohortPlan() {
+        metricsLock.lock()
+        metrics.mixedCarryCohortPlans += 1
+        metricsLock.unlock()
+    }
+
     func recordRound(
         drafted: Int, accepted: Int, emitted: Int
     ) {

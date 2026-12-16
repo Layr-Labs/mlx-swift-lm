@@ -1,0 +1,48 @@
+import Testing
+
+@testable import MLXLMCommon
+
+extension UnitTests {
+    /// `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` is an explicit opt-in: only the
+    /// four on words enable it, and only a genuinely mixed plan (at least one
+    /// carry-ready row and one carry-missing row) keeps its positive depth
+    /// instead of forcing a synchronized seed.
+    struct CBv2MTPMixedCarryRoundsTests {
+        @Test(arguments: ["1", "true", "TRUE", " yes ", "on", "On\n"] as [String])
+        func onWordsEnableMixedCarryRounds(_ raw: String) {
+            #expect(CBv2MTPMixedCarryRounds.parse(raw))
+        }
+
+        @Test(
+            arguments: [nil, "", " ", "0", "false", "no", "off", "2", "enable", "yes!"]
+                as [String?])
+        func otherValuesKeepTheParentSynchronizedSeed(_ raw: String?) {
+            #expect(!CBv2MTPMixedCarryRounds.parse(raw))
+        }
+
+        @Test func mixedPlanRequiresBothCarryStates() {
+            #expect(
+                CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: true, carryReadyRows: 1, carryMissingRows: 1))
+            #expect(
+                CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: true, carryReadyRows: 2, carryMissingRows: 1))
+            #expect(
+                !CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: true, carryReadyRows: 0, carryMissingRows: 2))
+            #expect(
+                !CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: true, carryReadyRows: 2, carryMissingRows: 0))
+            #expect(
+                !CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: false, carryReadyRows: 1, carryMissingRows: 1))
+        }
+
+        @Test func configDefaultsToTheProcessSwitch() {
+            #expect(CBv2EngineLoopConfig().mtpMixedCarryRounds == nil)
+            #expect(
+                CBv2MTPMixedCarryRounds.environmentKey
+                    == "DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS")
+        }
+    }
+}

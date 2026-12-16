@@ -59,6 +59,7 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
     let advanceHiddenPerDraft: Bool
     let ordinaryDecodeHistory: Bool
     let committedObservationFence: Bool
+    let speculativeBatch: Int?
     private(set) var states: [QwenMTPFixtureState] = []
     private(set) var created = 0
     private(set) var released = 0
@@ -74,7 +75,8 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
         targetPrefix: Bool = false, maxDraft: Int? = 1,
         advanceHiddenPerDraft: Bool = false,
         ordinaryDecodeHistory: Bool = false,
-        committedObservationFence: Bool = false
+        committedObservationFence: Bool = false,
+        speculativeBatch: Int? = 1
     ) {
         self.targetIdentity = ObjectIdentifier(target)
         self.correctionOffset = correctionOffset
@@ -84,12 +86,13 @@ private final class QwenMTPFixtureDrafter: CBv2MTPPrefixCheckpointDrafter {
         self.advanceHiddenPerDraft = advanceHiddenPerDraft
         self.ordinaryDecodeHistory = ordinaryDecodeHistory
         self.committedObservationFence = committedObservationFence
+        self.speculativeBatch = speculativeBatch
     }
 
     var mtpTargetIdentity: ObjectIdentifier? { targetIdentity }
     var requiredVerificationMode: CBv2MTPVerificationMode? { verification }
     var maximumDraftTokens: Int? { maxDraft }
-    var maximumSpeculativeBatch: Int? { 1 }
+    var maximumSpeculativeBatch: Int? { speculativeBatch }
     var supportsTargetPrefixAcceptance: Bool { targetPrefix }
     var supportsOrdinaryDecodeHistory: Bool { ordinaryDecodeHistory }
     var supportsDepthZeroChaining: Bool { ordinaryDecodeHistory }
@@ -810,7 +813,9 @@ struct CBv2QwenMTPIntegrationTests {
         advanceHiddenPerDraft: Bool = false,
         sampler: (any CBv2StepSampler)? = nil,
         qwen4Positions: Bool = false,
-        ordinaryDecodeHistory: Bool = false
+        ordinaryDecodeHistory: Bool = false,
+        speculativeBatch: Int? = 1,
+        loopConfig: CBv2EngineLoopConfig = .init()
     ) -> (EngineV2, QwenMTPFixtureDrafter, QwenMTPFixtureModel) {
         let model = QwenMTPFixtureModel(
             captureWindows: captureWindows, spreadLogits: spreadLogits,
@@ -820,7 +825,8 @@ struct CBv2QwenMTPIntegrationTests {
             verification: verification, targetPrefix: targetPrefix,
             maxDraft: maxDraft,
             advanceHiddenPerDraft: advanceHiddenPerDraft,
-            ordinaryDecodeHistory: ordinaryDecodeHistory)
+            ordinaryDecodeHistory: ordinaryDecodeHistory,
+            speculativeBatch: speculativeBatch)
         let kinds = [
             CBv2LayerKind(
                 attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1,
@@ -836,6 +842,7 @@ struct CBv2QwenMTPIntegrationTests {
                 schedulerConfig: .init(
                     maxConcurrentRequests: 2, maxBatchedTokensPerStep: 32,
                     prefillChunkSize: 8, maxWaiting: 4),
+                loopConfig: loopConfig,
                 admissionConfig: .init(watermarkFraction: 0),
                 mtpDrafter: enabled ? drafter : nil,
                 mtpConfig: mtpConfig
@@ -2359,6 +2366,67 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(try observed.takeLogitDiagnosticSnapshot() == nil)
         await observed.shutdown()
         #expect(drafter.released == drafter.created)
+    }
+
+    @Test("mixed carry rows: a joining row seeds beside an incumbent's round")
+    func mixedCarryRowsSeedBesideIncumbentRound() async throws {
+        let prompts = [[2, 4, 6], [1, 3, 5, 7, 9]]
+        let maxTokens = [24, 6]
+        var expected: [[Int]] = []
+        for (index, prompt) in prompts.enumerated() {
+            let (baseline, _, _) = engine(correctionOffset: 0, enabled: false)
+            expected.append(
+                await cbv2SchedCollect(
+                    try baseline.submit(
+                        CBv2Request(
+                            id: CBv2RequestID(UInt64(1360 + index)), promptTokens: prompt,
+                            sampling: .init(temperature: 0), maxTokens: maxTokens[index]))
+                ).tokens)
+            await baseline.shutdown()
+        }
+
+        for mixed in [false, true] {
+            let config = CBv2MTPConfig(
+                enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 2,
+                fixedDraftTokens: 2, verificationMode: .rectangular,
+                maxAutomaticRectangularTokens: 8, ordinaryDecodeHistory: false,
+                prefillCarry: false)
+            var loopConfig = CBv2EngineLoopConfig()
+            loopConfig.mtpMixedCarryRounds = mixed
+            let (mtp, drafter, _) = engine(
+                correctionOffset: 0, mtpConfig: config, captureWindows: true,
+                verification: .rectangular, maxDraft: 2,
+                speculativeBatch: 2, loopConfig: loopConfig)
+            let loop = mtp.loopForTesting
+            let first = try loop.onEngineQueueSync {
+                loop.suspendStepExecutionAtCountForTesting = 3
+                return try mtp.submit(
+                    CBv2Request(
+                        id: CBv2RequestID(1360), promptTokens: prompts[0],
+                        sampling: .init(temperature: 0), maxTokens: maxTokens[0]))
+            }
+            try await waitUntilSuspended(mtp, at: 3)
+            let second = try loop.onEngineQueueSync {
+                defer { loop.suspendStepExecutionAtCountForTesting = nil }
+                return try mtp.submit(
+                    CBv2Request(
+                        id: CBv2RequestID(1361), promptTokens: prompts[1],
+                        sampling: .init(temperature: 0), maxTokens: maxTokens[1]))
+            }
+            let results = [await cbv2SchedCollect(first), await cbv2SchedCollect(second)]
+            let metrics = try #require(mtp.mtpMetricsSnapshot())
+            await mtp.shutdown()
+
+            #expect(results.map(\.tokens) == expected)
+            #expect(metrics.rounds > 0)
+            #expect(drafter.released == drafter.created)
+            if mixed {
+                #expect(metrics.mixedCarryCohortPlans >= 1)
+            } else {
+                #expect(metrics.mixedCarryCohortPlans == 0)
+                #expect((metrics.controllerFallbacks["synchronized_seed"] ?? 0) >= 1)
+            }
+        }
     }
 
 }

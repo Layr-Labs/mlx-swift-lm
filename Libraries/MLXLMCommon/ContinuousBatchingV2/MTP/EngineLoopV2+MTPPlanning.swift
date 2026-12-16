@@ -496,14 +496,28 @@ extension EngineLoopV2 {
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
         }
-        if mtp.planDepth > 0,
-            eligibleRows.contains(where: { !mtp.hasValidCarry(for: $0) })
-        {
-            // Seeding is step-global. Keep existing persistent histories
-            // resident and perform one ordinary hidden-returning target step
-            // for every eligible row rather than destroying their carries.
-            mtp.forceSynchronizedSeed()
-            mtp.recordControllerFallback("synchronized_seed")
+        if mtp.planDepth > 0 {
+            let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
+            let carryReadyRows = eligibleRows.count - carryMissingRows
+            if carryMissingRows > 0 {
+                // Seeding is step-global by default. Keep existing persistent
+                // histories resident and perform one ordinary
+                // hidden-returning target step for every eligible row rather
+                // than destroying their carries. The opt-in keeps the selected
+                // depth for a genuinely mixed plan: carry-ready rows verify
+                // their round while carry-missing rows seed beside them.
+                let mixedCarryRounds =
+                    config.mtpMixedCarryRounds ?? CBv2MTPMixedCarryRounds.envEnabled
+                if CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: mixedCarryRounds, carryReadyRows: carryReadyRows,
+                    carryMissingRows: carryMissingRows)
+                {
+                    mtp.recordMixedCarryCohortPlan()
+                } else {
+                    mtp.forceSynchronizedSeed()
+                    mtp.recordControllerFallback("synchronized_seed")
+                }
+            }
         }
 
         for rec in rows {

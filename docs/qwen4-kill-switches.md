@@ -200,6 +200,7 @@ value does.
 | `DARKBLOOM_QWEN4_MTP_CHAINED_BASELINE` | on | off: a cohort's plain step is priced by the isolated probe, not its chained commit cadence | `off` |
 | `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS` | 5 on A3B (`qwen4_moe`) and Flash-Next | `n` > 0: cohorts of `n` or more rows decode plain (`4` restores the earlier c4-off cap; `2` keeps MTP solo-only); `0`: cohorts draft at every size | integer |
 | `DARKBLOOM_CBV2_MTP_COLD_REFRESH` | on | off: the cold-outlier cost refresh is off (`CBv2MTPRawCostEstimator.refreshesColdOutliers`); tokens unaffected | `off` (every CBv2 drafter) |
+| `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` | off | an `on` word: a positive-depth plan holding both carry-ready rows and rows that must seed keeps its depth — carry-ready rows verify their round while carry-missing rows seed beside them (a delayed arrival or restored-prefix row seeding while incumbents verify), counted in `CBv2MTPMetrics.mixedCarryCohortPlans`; unset, `0`, `false`, `no` or `off` restores the parent synchronized seed step byte for byte | `on` (every CBv2 MTP drafter) |
 
 ### Earlier kernels (Flash-Next stack, also the A3B path)
 
