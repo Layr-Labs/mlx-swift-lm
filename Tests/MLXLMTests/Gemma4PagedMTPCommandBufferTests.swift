@@ -199,10 +199,12 @@ struct Gemma4PagedMTPCommandBufferTests {
     }
 
     /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: two concurrent rows of different
-    /// prompt lengths run rectangular verify rounds together. Each row commits
-    /// its own accepted prefix instead of the common minimum width, and the
-    /// tokens match the common-width run.
-    @Test func perRowWidthsKeepCommonWidthTokensAndReportSplits() async throws {
+    /// prompt lengths run rectangular verify rounds together with the per-row
+    /// commit path enabled and keep the common-width run's tokens. This tiny
+    /// random fixture usually accepts or rejects both rows together, so a real
+    /// width split is proved deterministically in
+    /// `Gemma4MTPRowWidthSplitTests`.
+    @Test func perRowWidthsKeepCommonWidthTokens() async throws {
         MLXRandom.seed(0x6E46)
         let target = Gemma4TextModel(try targetConfig())
         let drafter = try Gemma4AssistantDraftModel(config: drafterConfig())
@@ -231,7 +233,6 @@ struct Gemma4PagedMTPCommandBufferTests {
             outputs[perRow] = [a.tokens, b.tokens]
         }
         #expect(splits[false] == 0)
-        #expect((splits[true] ?? 0) > 0, "no multi-row round split widths")
         #expect(outputs[true] == outputs[false])
     }
 }

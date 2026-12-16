@@ -58,7 +58,10 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
     public init(drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget) throws {
-        try self.init(drafter: drafter, target: target, commitsAcceptedPrefixPerRow: nil)
+        try drafter.bind(target: target)
+        self.drafter = drafter
+        self.target = target
+        self.rowWidthOverride = nil
     }
 
     /// Tests inject the row-width choice instead of a process-wide override.

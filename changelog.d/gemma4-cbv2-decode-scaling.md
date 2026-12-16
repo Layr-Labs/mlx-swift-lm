@@ -7,8 +7,10 @@
   parent path with no scope created.
 - `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS=1` lets a multi-row Gemma 4 MTP
   verification round commit each row's own accepted prefix instead of cutting
-  every row to the shortest row's emitted count. Target tokens are unchanged;
-  unset keeps the common width.
+  every row to the shortest row's emitted count. Unset keeps the common width.
+  Gemma 4 rectangular verify is not proven row-exact against plain decode, so
+  keep this off at B>1 until a row-exact verify projection scope is GPU-qualified;
+  the token oracle is the common-width rectangular verify run.
 - `Gemma4Model` forwards the batch-decode frame, capability and idle-wake
   conformances to its `textModel`, so `gemma4`/`gemma4_unified` LLM models
   share the switches; test-only overrides are task-scoped.
