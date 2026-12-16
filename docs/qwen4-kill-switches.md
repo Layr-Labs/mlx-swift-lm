@@ -281,6 +281,12 @@ value does.
 | `DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS`, `DARKBLOOM_QWEN4_LAYER_ASYNC_DIAGNOSTICS`, `DARKBLOOM_QWEN4_PAGED_SELECTED_GATHER_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_PAGED_SELECTED_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_PARALLEL_SCORES_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL_DIAGNOSTICS`, `DARKBLOOM_QWEN4_QSA_STRIDED_KV_DIAGNOSTICS` | `1`: log a numeric witness of the path (no prompt, token or tensor content) | `exact 1` |
 | `DARKBLOOM_QWEN4_ALLOW_INEXACT` | not in the SDK (legacy Swift `-D` build flag; see the M5 A3B prefill switches) | build flag |
 
+## Shared CBv2 engine-loop switch
+
+| switch | default | flipping it | accepts | reach |
+|---|---|---|---|---|
+| `DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE` | off | an `on` word: equal-length prompt rows share one packed rectangular `[B, chunk]` forward even when only some reach their prompt frontier and sample this step; the sampling rows are sliced out to the sampler and the non-sampling rows keep their trunk and KV writes, with the same tokens and per-row bits as solo forwards. Off restores the parent `(length, samples)` grouping. `CBv2EngineLoopConfig.packedPrefillMixesSamples` sets it per engine. | `on` | every CBv2 model whose prompt forward packs (`Gemma 4`, `Qwen 3.5`) |
+
 ## Shared with the Qwen 3.5/3.6 family
 
 | switch | default | flipping it | accepts | reach |

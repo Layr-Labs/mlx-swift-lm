@@ -165,6 +165,10 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
+            Opt-in `packedPrefillMixesSamples` (`DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE`,
+            default off) packs equal-length prompt chunks into one rectangular forward even when
+            only some rows sample this step; the sampling rows are sliced out and the rest keep
+            their trunk and KV writes. Off restores the parent `(length, samples)` grouping.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -173,6 +177,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-packed-prefill-mixed-sample.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
