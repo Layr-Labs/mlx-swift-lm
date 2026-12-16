@@ -977,13 +977,17 @@ public struct CBv2SchedulerConfig: Sendable {
     /// instead (`SchedulerV2.mixedFinishingClaim`), ahead of the continuing
     /// mid-prefill row for at most
     /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` steps per mid-prefill
-    /// row, beside one reserved token for every decode row. Its chunk is the
-    /// exact cut the mixed plan that deferred it computed, so chunk geometry
-    /// and per-row arithmetic are unchanged. Pure-prefill plans (no decode
-    /// rows) keep the parent path unchanged; multimodal rows, prefix-reuse
-    /// plans, demanded-checkpoint cuts and fixed-grid models keep the parent
-    /// path. Off unless `DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK` is on;
-    /// a host may also set it here.
+    /// row, beside one reserved token for every decode row (widened to
+    /// `decodeRows * (1 + speculationDraftTokenUpperBound)` when a speculation
+    /// planner is set; the claim is dropped when that bound is unavailable).
+    /// Its chunk is the exact cut the mixed plan that deferred it computed, so
+    /// chunk geometry and per-row arithmetic are unchanged. Pure-prefill plans
+    /// (no decode rows) keep the parent path unchanged and drop any armed
+    /// claim; multimodal rows, prefix-reuse plans, demanded-checkpoint cuts or
+    /// continuations, and fixed-grid models keep the parent path. Off unless
+    /// `DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK` is on; a host may also
+    /// set it here. The first-token deadline projection refuses to forecast
+    /// under the switch, so deadline-constrained submits fail closed.
     public var mixedStepSinglePromptChunk: Bool =
         CBv2SchedulerConfig.envMixedStepSinglePromptChunk
     /// Max queue depth before rejecting with capacity error.

@@ -349,6 +349,9 @@ public final class SchedulerV2 {
     /// claim preserves its chunk geometry. One at a time.
     struct MixedFinishingClaim: Equatable {
         let id: CBv2RequestID
+        /// Keys request-ID reuse: a new request with the claimed row's finished
+        /// id never inherits its claim.
+        let arrivalSeq: UInt64
         let startComputedTokens: Int
         let tokens: Int
     }
@@ -472,8 +475,9 @@ public final class SchedulerV2 {
         }
         if let claim = mixedFinishingClaim {
             let live = (running + waiting).contains {
-                $0.id == claim.id && $0.numComputedTokens == claim.startComputedTokens
-                    && !$0.cancelRequested
+                $0.id == claim.id && $0.arrivalSeq == claim.arrivalSeq
+                    && $0.numComputedTokens == claim.startComputedTokens
+                    && !$0.cancelRequested && !$0.isPaused
             }
             if !live { mixedFinishingClaim = nil }
         }
@@ -682,6 +686,11 @@ public final class SchedulerV2 {
         let hasDecodeRows = running.contains { rec in
             !rec.isPaused && !rec.cancelRequested && rec.isDecodeReady
         }
+        if !hasDecodeRows {
+            // A pure-prefill plan keeps the parent path even when the last
+            // decode row drained between arming a claim and this step.
+            mixedFinishingClaim = nil
+        }
         let prefillCap: Int? = {
             guard let cap = mixedStepPrefillTokenCap else { return nil }
             return hasDecodeRows ? max(0, cap) : nil
@@ -828,7 +837,8 @@ public final class SchedulerV2 {
                     < Self.maxFinishingClaimsPerPartialPrefill
             else { return nil }
             return MixedFinishingClaim(
-                id: head.id, startComputedTokens: head.numComputedTokens,
+                id: head.id, arrivalSeq: head.arrivalSeq,
+                startComputedTokens: head.numComputedTokens,
                 tokens: head.remainingTokens)
         }()
         if let priority = mixedPriorityClaim { mixedFinishingClaim = priority }
@@ -840,8 +850,8 @@ public final class SchedulerV2 {
         // step. One-shot; dropped when the row left the queue, moved its
         // cursor or no longer fits.
         var mixedOwnStepClaimID: CBv2RequestID? = nil
-        if let claim = mixedFinishingClaim, deferredAdmittedID == nil,
-            deferredRunningID == nil, !admissionHoldActive
+        if let claim = mixedFinishingClaim, hasDecodeRows,
+            deferredAdmittedID == nil, deferredRunningID == nil, !admissionHoldActive
         {
             mixedFinishingClaim = nil
             let decodeRows = running.filter {
@@ -935,7 +945,8 @@ public final class SchedulerV2 {
                 rec.pendingSamples == 0, rec.generatedTokenCount == 0,
                 !rec.isPaused, !rec.cancelRequested,
                 rec.request.multimodal == nil, rec.multimodalBlocks.isEmpty,
-                rec.prefixReusePlan == nil
+                rec.prefixReusePlan == nil,
+                rec.demandedCheckpointContinuation == nil
             else { return }
             let passed = running.filter {
                 $0.id != rec.id && !$0.isDecodeReady && !$0.isPaused
@@ -948,7 +959,8 @@ public final class SchedulerV2 {
                 })
             else { return }
             mixedFinishingClaim = MixedFinishingClaim(
-                id: rec.id, startComputedTokens: rec.numComputedTokens, tokens: chunk)
+                id: rec.id, arrivalSeq: rec.arrivalSeq,
+                startComputedTokens: rec.numComputedTokens, tokens: chunk)
         }
         // Grid: decode rows are planned first, after only the row holding
         // the claim; the running order is restored after the plan.
@@ -1076,7 +1088,7 @@ public final class SchedulerV2 {
             // chunk does not fit the remaining allowance is never trimmed, so
             // its cut is the one it would get with the whole allowance.
             if isPrefillRow, let allowance = mixedPromptChunkAllowance,
-                rec.id != deferredRunningID, !claimStep,
+                rec.id != deferredRunningID,
                 let cut = mixedSingleChunkPromptCut(rec, proposed: n, gridCell: gridCell)
             {
                 if prefillTokensAssigned + cut > allowance {
@@ -1308,7 +1320,7 @@ public final class SchedulerV2 {
                 // the step's remaining prompt allowance. A finishing prompt
                 // that would have been admitted beside a prompt chunk instead
                 // captures its cut and claims its own step.
-                if let allowance = mixedPromptChunkAllowance, !claimStep,
+                if let allowance = mixedPromptChunkAllowance,
                     let cut = mixedSingleChunkPromptCut(rec, proposed: chunk, gridCell: gridCell),
                     prefillTokensAssigned + cut > allowance
                 {
@@ -1499,8 +1511,8 @@ public final class SchedulerV2 {
             proposed > 0, rec.numComputedTokens < rec.request.promptTokens.count,
             gridCell == nil,
             rec.request.multimodal == nil, rec.multimodalBlocks.isEmpty,
-            rec.prefixReusePlan == nil, rec.pendingSamples == 0,
-            rec.generatedTokenCount == 0
+            rec.prefixReusePlan == nil, rec.demandedCheckpointContinuation == nil,
+            rec.pendingSamples == 0, rec.generatedTokenCount == 0
         else { return nil }
         let range = config.demandedCheckpointRange(
             promptTokens: rec.request.promptTokens.count,
@@ -1539,10 +1551,11 @@ public final class SchedulerV2 {
         guard config.mixedStepSinglePromptChunk,
             !rec.isPaused, !rec.cancelRequested, rec.pendingSamples == 0,
             rec.generatedTokenCount == 0,
+            rec.arrivalSeq == claim.arrivalSeq,
             rec.numComputedTokens == claim.startComputedTokens,
             chunk > 0, chunk <= rec.remainingTokens,
             rec.remainingTokens - chunk <= 1,
-            waitingIndex == nil || rec.status == .waiting,
+            waitingIndex == nil || rec.status == .waiting || rec.status == .preempted,
             waitingIndex == nil || running.count < config.maxConcurrentRequests,
             waitingIndex != nil || rec.status == .running,
             chunk + max(0, decodeReserve) <= budget
@@ -1767,6 +1780,7 @@ public final class SchedulerV2 {
     /// Remove a request in any state. Returns the record for usage reporting.
     @discardableResult
     public func finish(id: CBv2RequestID, reason: CBv2FinishReason) -> CBv2ScheduledRequest? {
+        if mixedFinishingClaim?.id == id { mixedFinishingClaim = nil }
         guard let rec = byID.removeValue(forKey: id) else { return nil }
         if rec.status == .running { admissionHeld = false }
         running.removeAll { $0 === rec }
@@ -1787,10 +1801,14 @@ public final class SchedulerV2 {
     /// step boundary (O(1)); `plan()` never assigns to a marked row.
     public func requestCancel(_ id: CBv2RequestID) {
         byID[id]?.cancelRequested = true
+        if mixedFinishingClaim?.id == id { mixedFinishingClaim = nil }
     }
 
     /// Backpressure: retain the slot, skip scheduling until resumed.
-    public func pause(_ id: CBv2RequestID) { byID[id]?.isPaused = true }
+    public func pause(_ id: CBv2RequestID) {
+        byID[id]?.isPaused = true
+        if mixedFinishingClaim?.id == id { mixedFinishingClaim = nil }
+    }
     public func resume(_ id: CBv2RequestID) { byID[id]?.isPaused = false }
 
     // MARK: Chained-decode eligibility
