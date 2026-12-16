@@ -8,8 +8,9 @@
   longest chunk does (at least 4,096 rows); head-dim 256 attention on NAX GPUs
   fuses from 16 queries. A prompt cut on multiples of 128 then has the same bits
   for every chunk, so a prefix restored at such a position continues a cold run
-  bit for bit and checkpoints need no canonical prefill grid. The qualification
-  covers 128-aligned partitions; one-row products and short NAX tails (under 16
+  bit for bit; no separate canonical turn-continuation prefill grid is carried
+  beyond the scheduler's enforced 128-token cut grid. The qualification covers
+  128-aligned partitions; one-row products and short NAX tails (under 16
   tokens; 9-15 query chunks stay composed) remain outside the scope.
 - Off by default. The switch key starts with `DARKBLOOM_CBV2_` so the
   provider's complete-checkpoint `numericsFingerprint` filter includes it;
@@ -27,7 +28,9 @@
   prompt (`prefill`) forwards, including drafter prompt forwards, are inside it.
 - While the scope is on, the scheduler trims every non-final prompt cut to the
   128-token grid (running, waiting and deferred paths; final prompt tails are
-  allowed; multimodal block rows keep block snapping), and checkpoint geometry
+  allowed; multimodal block rows keep block snapping — this exception is not
+  code-gated, so block-bearing prompts are unqualified and must be excluded from
+  scoped traffic), and checkpoint geometry
   rejects recurrent capture boundaries off the grid (including the
   `position % chunkSize == 0` clause) in both normal and chunk-grid branches,
   through durable and resident capture validation. Configured chunk sizes, solo

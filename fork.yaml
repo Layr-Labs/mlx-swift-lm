@@ -184,7 +184,10 @@ def:
             `CBv2AttentionV1.mlxFusesCausalAttention` follows the scope). Paged prompt attention
             already blocks queries in 128s from the chunk start, so a prompt then has the same
             bits however it is cut on multiples of 128, and a prefix restored at such a position
-            continues a cold run bit for bit without a canonical prefill grid. Qualified:
+            continues a cold run bit for bit; no separate canonical prefill grid is carried beyond
+            the scheduler's enforced 128-token cut grid (the multimodal block-snapping exception is
+            not code-gated, so block-bearing prompts are unqualified and excluded from scoped
+            traffic). Qualified:
             architecture-wide dense `Qwen35Model` / `Qwen35TextModel` with `numExperts == 0` (all
             dense Qwen 3.5-family sizes/configs; only 9B and 27B measured, per-model census
             required before production enablement); MoE, Prism Hadamard, Gemma 4 and Qwen 4 return

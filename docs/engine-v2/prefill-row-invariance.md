@@ -20,8 +20,9 @@ Layr-Labs/mlx-swift#78 on Layr-Labs/mlx#71):
 Paged prompt attention already blocks queries in 128s from the chunk start, so
 a prompt cut on multiples of 128 then has the same bits for every chunk, and a
 prefix restored at such a position continues a cold run bit for bit. The
-canonical prefill grid of the earlier turn-continuation stack is not needed and
-is not carried here. The one-row/short-tail exceptions are listed under
+scheduler enforces that 128-token cut grid when the scope is on, so the earlier
+turn-continuation stack's separate canonical prefill grid is not needed and is
+not carried here. The one-row/short-tail exceptions are listed under
 [Not qualified or unmeasured](#not-qualified-or-unmeasured).
 
 ## Switch and rollback
@@ -30,7 +31,7 @@ is not carried here. The one-row/short-tail exceptions are listed under
 |---|---|
 | Environment switch | `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE` (`1/on/true/yes` on for qualified families; `0/off/false/no` off; anything else keeps `defaultOn`) |
 | Default | Off (`defaultOn` is empty; `qualified` = `[.qwen35Dense]`) |
-| Rollback | Unset or `0`: the scope never opens (`prefillRowInvarianceRows == 0`), forward routes and scheduler configuration are unchanged, and no scope precheck or warm-up runs. The environment read and the engine-init `engineRows` validity check still run, and the reference build still depends on the draft pins below; rollback does not remove the dependency pin. |
+| Rollback | Unset or `0`: the scope never opens (`prefillRowInvarianceRows == 0`), forward routes and scheduler configuration are unchanged, and no scope precheck or warm-up runs. The environment read and the engine-init `enabled(family, environment:)` gate still run; `validChunkConfiguration` is evaluated only after the switch is on and returns 0 rows before that check when off. The reference build still depends on the draft pins below; rollback does not remove the dependency pin. |
 | Scope | Architecture-wide dense Qwen 3.5 text models only: every `Qwen35Model` / `Qwen35TextModel` with `numExperts == 0` (any dense Qwen 3.5-family size/config) returns `.qwen35Dense`. Only 9B and 27B were measured, so a census per model file is required before production enablement. `Qwen35MoEModel`, `PrismHadamardQwen35TextModel`, Gemma 4, Qwen 4 and every other model return no family and run the parent path unchanged. |
 | Identity | The key starts with `DARKBLOOM_CBV2_`, so the provider's complete-checkpoint `numericsFingerprint` filter includes the environment flip. `CBv2PrefillRowInvariance.identityAdditionalNumerics(rows:)` gives the provider the `additionalNumerics` fragment that also encodes the engine's `rows` (which depends on the scheduler chunk/stripe configuration, not only the environment switch). `cacheIdentityToken(rows:)` is the matching token (`prefill-row-invariance=off` or `prefill-row-invariance=v1:rows=N`). `EngineV2` appends the token to the in-memory hybrid prefix cache `buildID` via `scopedHybridConfig(_:rows:)` (exact token match, so `rows=4096` is not treated as present inside `rows=40960`). That hybrid `buildID` is metadata/provenance only: `CBv2HybridPrefixCache` is process-local per engine and does not key lookups by `buildID`. Complete-checkpoint identity is provider-owned (see below). |
 
@@ -69,12 +70,15 @@ When the scope is on, `EngineV2` (and `EngineLoopV2` itself) sets
 (128). `SchedulerV2.alignedPromptCut` trims every non-final prompt cut in the
 running, waiting-admission, and deferred-row paths down to the largest multiple
 of 128 before the proposed end. A final chunk that ends at the prompt end is
-left untrimmed, and rows carrying multimodal blocks keep their block snapping
-(block-bearing prompts are outside this qualified text scope). A prompt row
-whose aligned cut would be zero waits for a step with enough budget/quota; it
-does not arm the multimodal starvation claim or take an off-grid cut. Reservation
-shrink-to-plain-chunk fallbacks are aligned because the validated configured
-chunk is a multiple of 128.
+left untrimmed, and rows carrying multimodal blocks keep their block snapping.
+That multimodal exception is **not code-gated**: the family gate is per model
+architecture (dense Qwen 3.5 text), so block-bearing/multimodal prompts were not
+censused and must be excluded from scoped traffic until a gate/probe qualifies
+them; if one runs under the scope, its block-snapped cuts can still be off-grid
+and differ on non-NAX GPUs. A prompt row whose aligned cut would be zero waits
+for a step with enough budget/quota; it does not arm the multimodal starvation
+claim or take an off-grid cut. Reservation shrink-to-plain-chunk fallbacks are
+aligned because the validated configured chunk is a multiple of 128.
 
 ### Fail-closed configuration guards
 
@@ -87,8 +91,8 @@ returns 0) unless every scheduler input that can shorten a cut permits positive
 - positive `soloPrefillStripeMediaCeiling` and
   `bidirectionalMediaPrefillChunkCeiling` values must be multiples of 128;
 - `maxBatchedTokensPerStep` must be at least `128 + 8 * maxConcurrentRequests`
-  (a conservative per-decode-row reserve covering one token plus the largest
-  accepted MTP draft window of five, rounded up);
+  (a conservative per-decode-row reserve covering one token plus
+  `CBv2MTPConfig.testedMaxDraftTokens` = 7 draft tokens, rounded up to 8);
 - `mixedStepPrefillTokenCap` (configured or supplied through the provider's
   `DARKBLOOM_CBV2_MIXED_PREFILL_CAP` environment fallback) must be unset or at
   least 128.

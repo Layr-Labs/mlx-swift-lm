@@ -107,7 +107,7 @@ public enum CBv2PrefillRowInvariance {
     }
 
     /// Conservative step-budget reserve per concurrently running decode row
-    /// (one token plus the largest accepted MTP draft window of five, rounded up)
+    /// (one token plus `CBv2MTPConfig.testedMaxDraftTokens`, 7, rounded up to 8)
     /// so a prompt row can always reach the next aligned cut beside decodes.
     static let decodeBudgetReservePerRow = 8
 
