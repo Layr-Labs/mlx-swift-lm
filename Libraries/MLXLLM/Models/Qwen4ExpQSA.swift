@@ -111,12 +111,14 @@ public enum Qwen4ExpTextPositions {
             return positionIds
         }
         if positionIds.ndim == 3, positionIds.dim(0) == 3,
-            positionIds.dim(1) == 1 || positionIds.dim(1) == length,
-            positionIds.dim(2) == length
+            positionIds.dim(1) == 1, positionIds.dim(2) == length
         {
             let first = positionIds[0]
             let plane = first.ndim == 2 ? first[0, 0...] : first
             let row = plane.reshaped([1, length])
+            if let scope = CBv2Qwen4PositionTextScope.current, scope.length == length {
+                return scope.isText ? row : nil
+            }
             let same1 = all(equal(positionIds[1].reshaped([1, length]), row)).item(Bool.self)
             let same2 = all(equal(positionIds[2].reshaped([1, length]), row)).item(Bool.self)
             return same1 && same2 ? row : nil
