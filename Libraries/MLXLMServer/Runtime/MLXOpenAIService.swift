@@ -348,7 +348,9 @@ public struct MLXOpenAIService: Sendable {
         let stream = try await engine.streamChatCompletion(request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var writer = ResponsesStreamWriter(request: request, idProvider: idProvider)
+                var writer = ResponsesStreamWriter(
+                    request: request, responseFormat: generationRequest.responseFormat,
+                    idProvider: idProvider)
                 var parser = StreamingReasoningParser(
                     format: request.reasoning?.parser ?? defaultReasoningParser ?? .none)
                 do {
@@ -407,7 +409,7 @@ public struct MLXOpenAIService: Sendable {
         await metrics.recordResponseRequest()
         do {
             let output = try await collectChatOutput(request: request.chatCompletionRequest)
-            let response = responseObject(request: request, output: output)
+            let response = try responseObject(request: request, output: output)
             if request.store != false {
                 await responseStore.save(response)
             }
@@ -595,7 +597,7 @@ public struct MLXOpenAIService: Sendable {
     private func responseObject(
         request: OpenAIResponseRequest,
         output: CollectedChatOutput
-    ) -> OpenAIResponse {
+    ) throws -> OpenAIResponse {
         let parsed =
             output.hasNativeChannels
             ? ParsedReasoning(
@@ -634,6 +636,29 @@ public struct MLXOpenAIService: Sendable {
 
         let incomplete =
             ["length", "content_filter"].contains(output.finishReason)
+        if output.toolCalls.isEmpty, !incomplete {
+            let normalized = try OpenAIResponseFormatSupport.normalizedContent(
+                outputText,
+                for: request.chatCompletionRequest.responseFormat
+            )
+            if normalized != outputText {
+                outputText = normalized
+                var assigned = false
+                for index in outputItems.indices where outputItems[index].type == "message" {
+                    let text = assigned ? "" : normalized
+                    if var parts = outputItems[index].content, !parts.isEmpty {
+                        parts[0].text = text
+                        outputItems[index].content = parts
+                    } else {
+                        outputItems[index].content = [.init(text: text, annotations: [])]
+                    }
+                    assigned = true
+                }
+                if !assigned {
+                    outputItems.append(.message(id: idProvider("msg"), text: normalized))
+                }
+            }
+        }
         // The item holding the text the budget cut is `incomplete`, as streamed (`ResponsesIncompleteItem`).
         if incomplete, ResponsesIncompleteItem.isEnabled {
             let cutType: String? =

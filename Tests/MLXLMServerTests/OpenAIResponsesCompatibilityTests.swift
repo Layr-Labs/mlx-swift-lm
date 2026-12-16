@@ -2,8 +2,9 @@ import Foundation
 import Hummingbird
 import HummingbirdTesting
 import MLXLMCommon
-@testable import MLXLMServer
 import Testing
+
+@testable import MLXLMServer
 
 @Suite("Responses wire format and tool history")
 struct OpenAIResponsesCompatibilityTests {
@@ -15,11 +16,23 @@ struct OpenAIResponsesCompatibilityTests {
             "tool_choice": ["type": "function", "name": "record"],
             "input": [
                 ["role": "user", "content": [["type": "input_text", "text": "record this"]]],
-                ["type": "function_call", "call_id": "call_a", "name": "record", "arguments": arguments],
-                ["type": "function_call", "call_id": "call_b", "name": "record", "arguments": "{}"],
+                [
+                    "type": "function_call", "call_id": "call_a", "name": "record",
+                    "arguments": arguments,
+                ],
+                [
+                    "type": "function_call", "call_id": "call_b", "name": "record",
+                    "arguments": "{}",
+                ],
                 ["type": "function_call_output", "call_id": "call_a", "output": "first result"],
-                ["type": "function_call_output", "call_id": "call_b", "output": [["type": "input_text", "text": "second result"]]],
-                ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "recorded"]]],
+                [
+                    "type": "function_call_output", "call_id": "call_b",
+                    "output": [["type": "input_text", "text": "second result"]],
+                ],
+                [
+                    "type": "message", "role": "assistant",
+                    "content": [["type": "output_text", "text": "recorded"]],
+                ],
             ],
         ])
         let request = try JSONDecoder().decode(OpenAIResponseRequest.self, from: data)
@@ -34,12 +47,14 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(chat.messages[2].role == .tool && chat.messages[2].toolCallID == "call_a")
         #expect(chat.messages[3].textContent == "second result")
         #expect(chat.messages[4].textContent == "recorded")
-        let decoded = try JSONDecoder().decode(OpenAIResponseRequest.self, from: JSONEncoder().encode(request))
+        let decoded = try JSONDecoder().decode(
+            OpenAIResponseRequest.self, from: JSONEncoder().encode(request))
         #expect(decoded == request)
     }
 
     @Test func chatShapedHistoryStillDecodesAndUnknownItemsFail() throws {
-        let legacy = #"{"model":"m","input":[{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"record","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"ok"}]}"#
+        let legacy =
+            #"{"model":"m","input":[{"role":"assistant","content":"","tool_calls":[{"id":"c","type":"function","function":{"name":"record","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"ok"}]}"#
         let request = try JSONDecoder().decode(OpenAIResponseRequest.self, from: Data(legacy.utf8))
         #expect(request.chatCompletionRequest.messages[0].toolCalls?.first?.id == "c")
         for item in [
@@ -49,24 +64,32 @@ struct OpenAIResponsesCompatibilityTests {
             #"{"type":"unknown","role":"user","content":"do not silently drop"}"#,
         ] {
             let data = Data("{\"model\":\"m\",\"input\":[\(item)]}".utf8)
-            #expect(throws: DecodingError.self) { try JSONDecoder().decode(OpenAIResponseRequest.self, from: data) }
+            #expect(throws: DecodingError.self) {
+                try JSONDecoder().decode(OpenAIResponseRequest.self, from: data)
+            }
         }
     }
 
     @Test func nonReasoningToolStreamsResponsesEventsAndStoresSameFinalObject() async throws {
         let value = #"literal "quotes" \ and <think>data</think> 雪"#
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .toolCall(.init(function: .init(name: "record", arguments: ["text": .string(value)]))),
-            .info(info(prompt: 41, output: 12)),
-        ]))
-        let request = OpenAIResponseRequest(model: "qwen4-test", input: .text("record"),
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .toolCall(
+                    .init(function: .init(name: "record", arguments: ["text": .string(value)]))),
+                .info(info(prompt: 41, output: 12)),
+            ]))
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("record"),
             reasoning: .init(effort: "none"), stream: true)
         let frames = try await collect(service.streamResponseFrames(request: request))
         let events = try decode(frames)
         let types = events.compactMap { $0["type"] as? String }
-        #expect(types == ["response.created", "response.in_progress", "response.output_item.added",
-            "response.function_call_arguments.delta", "response.function_call_arguments.done",
-            "response.output_item.done", "response.completed"])
+        #expect(
+            types == [
+                "response.created", "response.in_progress", "response.output_item.added",
+                "response.function_call_arguments.delta", "response.function_call_arguments.done",
+                "response.output_item.done", "response.completed",
+            ])
         #expect(events.compactMap { $0["sequence_number"] as? Int } == Array(events.indices))
         #expect(!frames.joined().contains("chat.completion.chunk"))
         #expect(!frames.joined().contains("[DONE]"))
@@ -74,7 +97,10 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(response.output.map(\.type) == ["function_call"])
         let call = try #require(response.output.first)
         let args = try #require(call.arguments)
-        #expect(try JSONDecoder().decode([String: String].self, from: Data(args.utf8)) == ["text": value])
+        #expect(
+            try JSONDecoder().decode([String: String].self, from: Data(args.utf8)) == [
+                "text": value
+            ])
         #expect(response.usage?.inputTokens == 41 && response.usage?.outputTokens == 12)
         #expect(try await service.retrieveResponse(id: response.id) == response)
         #expect(events[2]["output_index"] as? Int == 0)
@@ -87,8 +113,10 @@ struct OpenAIResponsesCompatibilityTests {
             .parsed(.init(content: "literal <think>visible</think>", reasoningContent: nil)),
             .info(info(prompt: 10, output: 4)),
         ]
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: source), defaultReasoningParser: .qwen3)
-        let request = OpenAIResponseRequest(model: "qwen4-test", input: .text("hello"), stream: true, store: false)
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: source), defaultReasoningParser: .qwen3)
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("hello"), stream: true, store: false)
         let events = try decode(await collect(service.streamResponseFrames(request: request)))
         let streamed = try finalResponse(events)
         let collected = try await service.createResponse(request: request)
@@ -97,7 +125,8 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(streamed.output.first?.summary == collected.output.first?.summary)
         #expect(streamed.output.last?.content == collected.output.last?.content)
         #expect(streamed.outputText == "literal <think>visible</think>")
-        #expect(events.contains { $0["type"] as? String == "response.reasoning_summary_text.delta" })
+        #expect(
+            events.contains { $0["type"] as? String == "response.reasoning_summary_text.delta" })
         #expect(events.contains { $0["type"] as? String == "response.output_text.delta" })
         await #expect(throws: MLXOpenAIServiceError.responseNotFound(streamed.id)) {
             try await service.retrieveResponse(id: streamed.id)
@@ -105,11 +134,13 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     @Test func lengthIsIncompleteInStreamingAndCollection() async throws {
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .parsed(.init(content: "partial", reasoningContent: nil)),
-            .info(info(prompt: 7, output: 1, stop: "length")),
-        ]))
-        let request = OpenAIResponseRequest(model: "qwen4-test", input: .text("hello"), stream: true)
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .parsed(.init(content: "partial", reasoningContent: nil)),
+                .info(info(prompt: 7, output: 1, stop: "length")),
+            ]))
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("hello"), stream: true)
         let events = try decode(await collect(service.streamResponseFrames(request: request)))
         let streamed = try finalResponse(events)
         let collected = try await service.createResponse(request: request)
@@ -124,9 +155,12 @@ struct OpenAIResponsesCompatibilityTests {
     @Test func nativeNonReasoningTextIsDeliveredBeforeGenerationFinishes() async throws {
         let (source, upstream) = AsyncThrowingStream<MLXServerGenerationEvent, Error>.makeStream()
         defer { upstream.finish() }
-        let service = MLXOpenAIService(engine: ResponsesHeldEngine(source: source), defaultReasoningParser: .qwen3)
-        let frames = try await service.streamResponseFrames(request: .init(model: "m", input: .text("hi"),
-            reasoning: .init(effort: "none"), stream: true))
+        let service = MLXOpenAIService(
+            engine: ResponsesHeldEngine(source: source), defaultReasoningParser: .qwen3)
+        let frames = try await service.streamResponseFrames(
+            request: .init(
+                model: "m", input: .text("hi"),
+                reasoning: .init(effort: "none"), stream: true))
         upstream.yield(.parsed(.init(content: "hello", reasoningContent: nil)))
         let observed = await withTaskGroup(of: Bool.self) { group in
             group.addTask {
@@ -134,10 +168,13 @@ struct OpenAIResponsesCompatibilityTests {
                     for try await frame in frames {
                         if frame.hasPrefix("event: response.output_text.delta\n") { return true }
                     }
-                } catch { }
+                } catch {}
                 return false
             }
-            group.addTask { try? await Task.sleep(for: .seconds(2)); return false }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
             let observed = await group.next() ?? false
             group.cancelAll()
             return observed
@@ -146,13 +183,17 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     @Test func splitReasoningThenParallelToolsHasStableOrderedItems() async throws {
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .content("<thi"), .content("nk>think once</think>"),
-            .toolCall(.init(function: .init(name: "a", arguments: [:]))),
-            .toolCall(.init(function: .init(name: "b", arguments: [:]))),
-            .info(info(prompt: 5, output: 3)),
-        ]), defaultReasoningParser: .qwen3)
-        let events = try decode(await collect(service.streamResponseFrames(request: .init(model: "m", input: .text("hi"), stream: true))))
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .content("<thi"), .content("nk>think once</think>"),
+                .toolCall(.init(function: .init(name: "a", arguments: [:]))),
+                .toolCall(.init(function: .init(name: "b", arguments: [:]))),
+                .info(info(prompt: 5, output: 3)),
+            ]), defaultReasoningParser: .qwen3)
+        let events = try decode(
+            await collect(
+                service.streamResponseFrames(
+                    request: .init(model: "m", input: .text("hi"), stream: true))))
         let response = try finalResponse(events)
         #expect(response.output.map(\.type) == ["reasoning", "function_call", "function_call"])
         #expect(response.output.first?.summary?.first?.text == "think once")
@@ -178,23 +219,27 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(messages.first?.reasoningContent == "think once")
         #expect(messages.first?.toolCalls?.map(\.id) == response.output.compactMap(\.callID))
         #expect(messages.first?.toolCalls?.map(\.function.name) == ["a", "b"])
-        #expect(messages.filter { $0.role == .tool }.map(\.toolCallID)
-            == response.output.compactMap(\.callID))
+        #expect(
+            messages.filter { $0.role == .tool }.map(\.toolCallID)
+                == response.output.compactMap(\.callID))
     }
 
     @Test func cancelledResponseConsumptionTerminatesTheUpstreamStream() async throws {
         let (source, upstream) = AsyncThrowingStream<MLXServerGenerationEvent, Error>.makeStream()
         let (terminations, notify) = AsyncStream<Bool>.makeStream()
         upstream.onTermination = { reason in
-            if case .cancelled = reason { notify.yield(true) }
-            else { notify.yield(false) }
+            if case .cancelled = reason { notify.yield(true) } else { notify.yield(false) }
             notify.finish()
         }
-        defer { upstream.finish(); notify.finish() }
+        defer {
+            upstream.finish()
+            notify.finish()
+        }
         let service = MLXOpenAIService(engine: ResponsesHeldEngine(source: source))
-        let frames = try await service.streamResponseFrames(request: .init(model: "m", input: .text("hi"), stream: true))
+        let frames = try await service.streamResponseFrames(
+            request: .init(model: "m", input: .text("hi"), stream: true))
         let consumer = Task {
-            do { for try await _ in frames { } } catch { }
+            do { for try await _ in frames {} } catch {}
         }
         upstream.yield(.parsed(.init(content: "first", reasoningContent: nil)))
         consumer.cancel()
@@ -204,19 +249,26 @@ struct OpenAIResponsesCompatibilityTests {
                 for await cancelled in terminations { return cancelled }
                 return false
             }
-            group.addTask { try? await Task.sleep(for: .seconds(2)); return false }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
             let observed = await group.next() ?? false
             group.cancelAll()
             return observed
         }
-        #expect(cancelled, "consumer cancellation must reach the engine stream's termination handler")
+        #expect(
+            cancelled, "consumer cancellation must reach the engine stream's termination handler")
     }
 
     @Test func generationFailureHasFailedTerminalAndNoSuccessOrPrivateErrorText() async throws {
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .parsed(.init(content: "partial", reasoningContent: nil))
-        ], failure: true))
-        let request = OpenAIResponseRequest(model: "qwen4-test", input: .text("hello"), stream: true)
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(
+                events: [
+                    .parsed(.init(content: "partial", reasoningContent: nil))
+                ], failure: true))
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("hello"), stream: true)
         let frames = try await collect(service.streamResponseFrames(request: request))
         let events = try decode(frames)
         #expect(events.last?["type"] as? String == "response.failed")
@@ -230,11 +282,13 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     @Test func parallelCallViolationDoesNotFinishSuccessfully() async throws {
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .toolCall(.init(function: .init(name: "a", arguments: [:]))),
-            .toolCall(.init(function: .init(name: "b", arguments: [:]))),
-        ]))
-        let request = OpenAIResponseRequest(model: "qwen4-test", input: .text("hello"), parallelToolCalls: false, stream: true)
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .toolCall(.init(function: .init(name: "a", arguments: [:]))),
+                .toolCall(.init(function: .init(name: "b", arguments: [:]))),
+            ]))
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("hello"), parallelToolCalls: false, stream: true)
         let events = try decode(await collect(service.streamResponseFrames(request: request)))
         let response = try finalResponse(events)
         #expect(response.status == .failed)
@@ -243,34 +297,112 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     @Test func responseRouteUsesResponsesEventsWhileChatRouteKeepsChatEvents() async throws {
-        let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-            .parsed(.init(content: "hello", reasoningContent: nil)), .info(info(prompt: 3, output: 1)),
-        ]))
-        let app = MLXServerApplication.buildApplication(service: service, host: "127.0.0.1", port: 8080)
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .parsed(.init(content: "hello", reasoningContent: nil)),
+                .info(info(prompt: 3, output: 1)),
+            ]))
+        let app = MLXServerApplication.buildApplication(
+            service: service, host: "127.0.0.1", port: 8080)
         try await app.test(.router) { client in
-            try await client.execute(uri: "/v1/responses", method: .post,
+            try await client.execute(
+                uri: "/v1/responses", method: .post,
                 headers: [.contentType: "application/json"],
-                body: ByteBuffer(string: #"{"model":"m","input":"hi","stream":true,"reasoning":{"effort":"none"}}"#)) { response in
-                    #expect(response.status == .ok)
-                    let body = String(buffer: response.body)
-                    #expect(body.contains("event: response.output_text.delta"))
-                    #expect(body.contains("event: response.completed"))
-                    #expect(!body.contains("chat.completion.chunk"))
-                }
-            try await client.execute(uri: "/v1/chat/completions", method: .post,
+                body: ByteBuffer(
+                    string:
+                        #"{"model":"m","input":"hi","stream":true,"reasoning":{"effort":"none"}}"#)
+            ) { response in
+                #expect(response.status == .ok)
+                let body = String(buffer: response.body)
+                #expect(body.contains("event: response.output_text.delta"))
+                #expect(body.contains("event: response.completed"))
+                #expect(!body.contains("chat.completion.chunk"))
+            }
+            try await client.execute(
+                uri: "/v1/chat/completions", method: .post,
                 headers: [.contentType: "application/json"],
-                body: ByteBuffer(string: #"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}"#)) { response in
-                    #expect(response.status == .ok)
-                    let body = String(buffer: response.body)
-                    #expect(body.contains("chat.completion.chunk"))
-                    #expect(body.contains("data: [DONE]"))
-                    #expect(!body.contains("event: response."))
-                }
+                body: ByteBuffer(
+                    string:
+                        #"{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}"#)
+            ) { response in
+                #expect(response.status == .ok)
+                let body = String(buffer: response.body)
+                #expect(body.contains("chat.completion.chunk"))
+                #expect(body.contains("data: [DONE]"))
+                #expect(!body.contains("event: response."))
+            }
         }
     }
 
+    @Test func responsesTextFormatRejectsNonConformingCollectedAndStreamedOutput() async throws {
+        let malformed: [MLXServerGenerationEvent] = [
+            .content("not json"),
+            .info(info(prompt: 4, output: 2)),
+        ]
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("return json"),
+            text: .init(format: .init(type: .jsonObject)))
+        let collected = MLXOpenAIService(engine: ResponsesScriptedEngine(events: malformed))
+        await #expect(
+            throws: MLXOpenAIServiceError.invalidResponseFormatOutput(
+                "model output was not valid JSON")
+        ) {
+            try await collected.createResponse(request: request)
+        }
+
+        var streamRequest = request
+        streamRequest.stream = true
+        let streamed = MLXOpenAIService(engine: ResponsesScriptedEngine(events: malformed))
+        let frames = try await collect(streamed.streamResponseFrames(request: streamRequest))
+        let events = try decode(frames)
+        #expect(events.last?["type"] as? String == "response.failed")
+        #expect(!frames.joined().contains("response.completed"))
+        let failed = try finalResponse(events)
+        #expect(failed.status == .failed)
+        #expect(failed.error?.code == "tool_noncompliance")
+    }
+
+    @Test func responsesTextFormatNormalizesCollectedOutputAndKeepsIncompleteAndCalls() async throws
+    {
+        let request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("return json"),
+            text: .init(format: .init(type: .jsonObject)))
+        let fenced = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .content("```json\n{\"city\":\"San Francisco\"}\n```"),
+                .info(info(prompt: 4, output: 4)),
+            ]))
+        let response = try await fenced.createResponse(request: request)
+        #expect(response.status == .completed)
+        #expect(response.outputText == #"{"city":"San Francisco"}"#)
+        #expect(response.output.first?.content?.first?.text == #"{"city":"San Francisco"}"#)
+
+        let cut = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .content("{\"city\":\"San"),
+                .info(info(prompt: 4, output: 2, stop: "length")),
+            ]))
+        let incomplete = try await cut.createResponse(request: request)
+        #expect(incomplete.status == .incomplete)
+        #expect(incomplete.incompleteDetails?.reason == "max_output_tokens")
+        #expect(incomplete.outputText == "{\"city\":\"San")
+
+        let calls = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .toolCall(
+                    .init(function: .init(name: "record", arguments: ["city": .string("SF")]))),
+                .info(info(prompt: 4, output: 3)),
+            ]))
+        let toolResponse = try await calls.createResponse(request: request)
+        #expect(toolResponse.status == .completed)
+        #expect(toolResponse.output.map(\.type) == ["function_call"])
+        #expect(toolResponse.outputText.isEmpty)
+    }
+
     private func info(prompt: Int, output: Int, stop: String = "stop") -> ServerGenerationInfo {
-        .init(promptTokens: prompt, completionTokens: output, promptTime: 0.1, generationTime: 0.1, stopReason: stop)
+        .init(
+            promptTokens: prompt, completionTokens: output, promptTime: 0.1, generationTime: 0.1,
+            stopReason: stop)
     }
 
     private func collect(_ stream: AsyncThrowingStream<String, Error>) async throws -> [String] {
@@ -282,13 +414,15 @@ struct OpenAIResponsesCompatibilityTests {
     private func decode(_ frames: [String]) throws -> [[String: Any]] {
         try frames.map { frame in
             let line = try #require(frame.split(separator: "\n").first { $0.hasPrefix("data: ") })
-            return try #require(JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            return try #require(
+                JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
         }
     }
 
     private func finalResponse(_ events: [[String: Any]]) throws -> OpenAIResponse {
         let object = try #require(events.last?["response"] as? [String: Any])
-        return try JSONDecoder().decode(OpenAIResponse.self, from: JSONSerialization.data(withJSONObject: object))
+        return try JSONDecoder().decode(
+            OpenAIResponse.self, from: JSONSerialization.data(withJSONObject: object))
     }
 }
 
@@ -296,24 +430,41 @@ private struct ResponsesScriptedEngine: MLXServerEngine {
     var events: [MLXServerGenerationEvent]
     var failure = false
     func availableModels() async throws -> [MLXServerModel] { [.init(id: "qwen4-test")] }
-    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> {
+    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
+    {
         AsyncThrowingStream { continuation in
             for event in events { continuation.yield(event) }
-            if failure { continuation.finish(throwing: FixtureFailure()) }
-            else { continuation.finish() }
+            if failure {
+                continuation.finish(throwing: FixtureFailure())
+            } else {
+                continuation.finish()
+            }
         }
     }
     func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse { .init(tokens: []) }
-    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse { .init(text: "") }
-    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse { .init(tokens: []) }
-    private struct FixtureFailure: Error, CustomStringConvertible { var description: String { "private-fixture-error" } }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        .init(text: "")
+    }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        .init(tokens: [])
+    }
+    private struct FixtureFailure: Error, CustomStringConvertible {
+        var description: String { "private-fixture-error" }
+    }
 }
 
 private struct ResponsesHeldEngine: MLXServerEngine {
     let source: AsyncThrowingStream<MLXServerGenerationEvent, Error>
     func availableModels() async throws -> [MLXServerModel] { [] }
-    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws -> AsyncThrowingStream<MLXServerGenerationEvent, Error> { source }
+    func streamChatCompletion(request: OpenAIChatCompletionRequest) async throws
+        -> AsyncThrowingStream<MLXServerGenerationEvent, Error>
+    { source }
     func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse { .init(tokens: []) }
-    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse { .init(text: "") }
-    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse { .init(tokens: []) }
+    func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
+        .init(text: "")
+    }
+    func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
+        .init(tokens: [])
+    }
 }
