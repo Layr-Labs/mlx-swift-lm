@@ -625,6 +625,9 @@ def:
             affine4 Gemma prefill, preserving whole-graph fallbacks and original reduction arithmetic.
             If Metal rejects one of its kernels, the route logs once and keeps the core path.
             Its report separates exact native-state evidence from two-order cold HTTP timing.
+            Setting `DARKBLOOM_GEMMA4_NAX_GROUP32=1` extends that route to affine4 group-32 expert banks
+            with a separate group-32 kernel; unset or `0` keeps the parent group-64 behavior unchanged and
+            no M5 measurements are claimed yet (`docs/benchmarks/gemma4-row-mapped-nax-group32-2026-12-16/`).
             The compiled feed-forward also takes QAT-lattice expert banks (4 bits in groups of 32), and MTP
             rounds of decode and verification rows commit by operation count like plain decode steps
             (`DARKBLOOM_GEMMA4_MTP_COMMAND_BUFFERS=0` restores MLX's defaults for them); outputs keep their bits.
@@ -664,6 +667,11 @@ def:
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4CheckpointRowMapProductionTests.swift"
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4RowMapCheckpointStateTests.swift"
             - "docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/**"
+            - "docs/benchmarks/gemma4-row-mapped-nax-group32-2026-12-16/**"
+            - "changelog.d/gemma4-row-mapped-nax-group32.md"
+            - "changelog.d/gemma4-drafter-quantized-masked-head.md"
+            - "scripts/benchmark-gemma4-row-mapped-nax-group32.sh"
+            - "Tests/MLXLMTests/Kernel/Models/Gemma4RowMappedNAXGroup32Tests.swift"
         - title: "AfMoE sliding-window mask"
           description: |
             Without a cache, the sliding-window layers of AfMoE get a causal mask with the window.
