@@ -446,7 +446,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
             params.count == b && requestIDs.count == b && stepBases.count == b,
             "MTP proposal row metadata mismatch")
         let x = logits.reshaped([b, vocab]).asType(.float32)
-        let mode = SamplerV2.argMaxTokens(x, parallel: parallelArgMax)
+        let mode = argMax(x, axis: -1).asType(.int32)
         guard params.contains(where: { $0.temperature >= LogitsPipelineV2.greedyEpsilon }) else {
             return mode.reshaped([b, 1])
         }
@@ -484,7 +484,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         let scaled = temps.allSatisfy { $0 == 1 } ? x : x / MLXArray(temps).reshaped([b, 1])
         let probs = softmax(scaled, axis: -1)
         let noise = sampler.verifyExponentialNoise(rows: noiseRows, vocab: vocab)
-        var proposals = SamplerV2.argMaxTokens(probs / noise, parallel: parallelArgMax)
+        var proposals = argMax(probs / noise, axis: -1).asType(.int32)
         if anyFilter {
             // The winner's place in the descending order: the tokens strictly
             // more probable than it, and their mass.

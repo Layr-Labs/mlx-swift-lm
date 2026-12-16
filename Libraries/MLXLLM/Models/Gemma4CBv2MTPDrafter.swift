@@ -58,7 +58,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
-    public init(drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget) throws {
+    public convenience init(drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget) throws {
         try self.init(
             drafter: drafter, target: target, commitsAcceptedPrefixPerRow: nil,
             batchesVerifyColumnsAsDecodeRows: nil)

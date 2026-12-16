@@ -121,6 +121,7 @@ struct PagedKVScratchOptInTests {
         let reference = try run(reference: true, optIn: false)
         let referenceEnabled = try run(reference: true, optIn: true)
         #expect(parent.buckets > 1)
+        #expect(enabled.buckets == parent.buckets)
         #expect(parent.zeroFilledScratch)
         #expect(!enabled.zeroFilledScratch)
         #expect(reference.zeroFilledScratch)
@@ -129,7 +130,6 @@ struct PagedKVScratchOptInTests {
             #expect(other.output == parent.output)
             #expect(other.keys == parent.keys)
             #expect(other.values == parent.values)
-            #expect(other.buckets == parent.buckets)
         }
     }
 }

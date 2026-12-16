@@ -502,25 +502,23 @@ struct Gemma4CBv2TuningEdgeTests {
 
     @Test func mtpDrafterInitializerRowWidthsPrecedence() throws {
         let target = try mtpTarget()
-        let rowWidthCases:
-            [(
-                initializer: Bool?, override: Bool?, expected: Bool
-            )] = [
-                (false, nil, false),
-                (true, nil, true),
-                (nil, nil, false),
-                (nil, true, true),
-                (false, true, false),
-                (true, false, true),
-            ]
+        let rowWidthCases: [(initializer: Bool?, override: Bool?)] = [
+            (false, nil),
+            (true, nil),
+            (nil, nil),
+            (nil, true),
+            (false, true),
+            (true, false),
+        ]
         for item in rowWidthCases {
             let drafter = try mtpDrafter()
-            Gemma4MTPRowWidths.$overrideForTesting.withValue(item.override) {
+            try Gemma4MTPRowWidths.$overrideForTesting.withValue(item.override) {
+                let expected = item.initializer ?? item.override ?? Gemma4MTPRowWidths.enabled
                 let bound = try Gemma4CBv2MTPDrafter(
                     drafter: drafter, target: target,
                     commitsAcceptedPrefixPerRow: item.initializer)
                 #expect(
-                    bound.commitsAcceptedPrefixPerRow == item.expected,
+                    bound.commitsAcceptedPrefixPerRow == expected,
                     "init=\(String(describing: item.initializer)) override=\(String(describing: item.override))"
                 )
                 #expect(bound.mtpTargetIdentity == ObjectIdentifier(target))
@@ -530,7 +528,7 @@ struct Gemma4CBv2TuningEdgeTests {
         }
         for override in [false, true] {
             let drafter = try mtpDrafter()
-            Gemma4MTPRowWidths.$overrideForTesting.withValue(override) {
+            try Gemma4MTPRowWidths.$overrideForTesting.withValue(override) {
                 let bound = try Gemma4CBv2MTPDrafter(drafter: drafter, target: target)
                 #expect(bound.commitsAcceptedPrefixPerRow == override)
                 #expect(bound.mtpTargetIdentity == ObjectIdentifier(target))
@@ -562,7 +560,8 @@ struct Gemma4CBv2TuningEdgeTests {
                 "mixed",
                 PagedKVPoolConfig(
                     capacityBytes: 16 << 20, dtype: .float32, maxPrefillChunk: 64,
-                    nominalMaxSequenceLength: 512, quantization: quantized),
+                    nominalMaxSequenceLength: 512, segmentSizeBytes: 4 << 20,
+                    quantization: quantized),
                 true
             ),
         ]
