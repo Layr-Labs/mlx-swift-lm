@@ -1967,19 +1967,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 layerKinds: layerKinds,
                 causalMedia: modelCapabilities.supportsCausalMediaCheckpointReuse)
         {
-            if !modelCapabilities.dualTierCheckpoints {
-                return hybridPrefixCache.candidate(
-                    tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
-                    maximumChunkSize: max(
-                        schedulerConfig.prefillChunkSize,
-                        schedulerConfig.soloPrefillStripeTokens ?? 0))
-            }
             return hybridPrefixCache.candidate(
-                tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
+                for: request,
                 maximumChunkSize: max(
                     schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0),
-                mediaIdentity: request.hybridPrefixIdentity,
-                mediaTargetOnly: request.usesTargetOnlyMediaCheckpoint)
+                dualTier: modelCapabilities.dualTierCheckpoints)
         }
         guard let residentPrefixBackend,
             let probe = makeResidentPrefixProbe(for: request),

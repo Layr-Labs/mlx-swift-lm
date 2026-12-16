@@ -219,8 +219,18 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     }
 
     func candidate(
+        for request: CBv2Request, maximumChunkSize: Int, dualTier: Bool
+    ) -> CBv2ResidentPrefixCandidate? {
+        candidate(
+            tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
+            maximumChunkSize: maximumChunkSize,
+            expectedMedia: dualTier
+                ? (request.hybridPrefixIdentity, request.usesTargetOnlyMediaCheckpoint) : nil)
+    }
+
+    func candidate(
         tokens: [Int], cacheSalt: String?, maximumChunkSize: Int,
-        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
+        expectedMedia: (identity: CBv2HybridPrefixIdentity?, targetOnly: Bool)? = nil
     )
         -> CBv2ResidentPrefixCandidate?
     {
@@ -234,9 +244,11 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             if match.values.contains(where: { endpoint in
                 guard let entry = entries[endpoint.entry] else { return false }
                 let checkpoint = entry.checkpoints[endpoint.checkpoint]
-                return checkpoint.chunkSize <= maximumChunkSize
-                    && checkpoint.mediaIdentity == mediaIdentity
-                    && checkpoint.mediaTargetOnly == mediaTargetOnly
+                guard checkpoint.chunkSize <= maximumChunkSize else { return false }
+                // The legacy probe already scopes media by the identity-bound salt.
+                guard let expectedMedia else { return true }
+                return checkpoint.mediaIdentity == expectedMedia.identity
+                    && checkpoint.mediaTargetOnly == expectedMedia.targetOnly
             }) {
                 return .init(matchedTokens: match.position, prefillTokensSaved: match.position)
             }

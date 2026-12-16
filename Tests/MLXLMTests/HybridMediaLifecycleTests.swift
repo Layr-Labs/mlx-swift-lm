@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import XCTest
+@testable import MLXLLM
 @testable import MLXLMCommon
 
 /// Extends the existing exact resident-cache lifecycle fixture with the prior
@@ -36,6 +37,22 @@ final class HybridMediaLifecycleTests: XCTestCase {
                 cacheSalt: request.checkpointCacheSalt,
                 kv: [(keys: row, values: row, offset: 12)], backingBytes: row.nbytes * 2) { done.resume() }
         }
+        for type in ["nemotron_super", "qwen4_moe_text"] {
+            let policy = Qwen4CheckpointPolicy(
+                modelType: type, gpu: "Apple M5",
+                environment: type == "nemotron_super" ? [:] : ["DARKBLOOM_QWEN4_CHECKPOINT_DUAL_TIER": "0"])
+            XCTAssertFalse(policy.dualTier)
+            XCTAssertEqual(cache.candidate(for: request, maximumChunkSize: 4,
+                dualTier: policy.dualTier)?.matchedTokens, 4)
+        }
+        XCTAssertNil(cache.candidate(for: request, maximumChunkSize: 4, dualTier: true))
+        XCTAssertEqual(cache.candidate(tokens: request.promptTokens,
+            cacheSalt: request.checkpointCacheSalt, maximumChunkSize: 4,
+            expectedMedia: (media, true))?.matchedTokens, 4)
+        XCTAssertNil(cache.candidate(tokens: request.promptTokens,
+            cacheSalt: request.checkpointCacheSalt, maximumChunkSize: 4, expectedMedia: (nil, false)))
+        XCTAssertNil(cache.candidate(tokens: request.promptTokens,
+            cacheSalt: other.checkpointCacheSalt, maximumChunkSize: 4))
         XCTAssertNil(cache.lookup(tokens: request.promptTokens, cacheSalt: other.checkpointCacheSalt, maximumChunkSize: 4))
         let hit = try XCTUnwrap(cache.lookup(tokens: request.promptTokens,
             cacheSalt: request.checkpointCacheSalt, maximumChunkSize: 4))
