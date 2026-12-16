@@ -1,6 +1,10 @@
 import Foundation
 import MLX
 
+package protocol CBv2CheckpointHostHistoryRestoring {
+    func restoreHostHistory(_ prefix: ArraySlice<Int>, requestState: any CBv2MTPRequestState)
+}
+
 extension EngineLoopV2 {
     func captureRecurrentCheckpoints(_ step: CBv2InFlightStep) {
         guard hybridPrefixCache != nil || completeCheckpointCapture != nil else { return }
@@ -158,6 +162,7 @@ extension EngineLoopV2 {
                 available: max(0, backend.bytesCapacity - backend.bytesReserved - existing))
         }
         if let mtp, mtp.tracksPersistentHistory, !checkpoint.mediaTargetOnly {
+            let position = checkpoint.position
             guard let checkpoint = checkpoint.assistant,
                 let drafter = mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter,
                 let assistant = drafter.restorePrefixCheckpoint(checkpoint)
@@ -184,6 +189,10 @@ extension EngineLoopV2 {
                     throw CBv2KVError.backendIneligible(
                         reason: "restored assistant prefix does not match the prompt")
                 }
+            }
+            // Both tiers have authenticated these tokens. Replay before any suffix observation.
+            if let observer = drafter as? any CBv2CheckpointHostHistoryRestoring {
+                observer.restoreHostHistory(request.promptTokens.prefix(position), requestState: assistant)
             }
             mtp.restoreAssistantState(assistant, for: requestID)
         } else if checkpoint.assistant != nil {

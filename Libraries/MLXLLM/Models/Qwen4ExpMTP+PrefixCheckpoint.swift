@@ -2,6 +2,15 @@ import Cmlx
 import MLX
 import MLXLMCommon
 
+extension Qwen4ExpInlineMTPAssistant: CBv2CheckpointHostHistoryRestoring {
+    package func restoreHostHistory(
+        _ prefix: ArraySlice<Int>, requestState: any CBv2MTPRequestState
+    ) {
+        guard checkpointPolicy.restoreHostHistory else { return }
+        observeCommittedHostTokens(prefix, startingAt: 0, requestState: requestState)
+    }
+}
+
 /// A prefill checkpoint preserves the exact pre-mixer HC residual history.
 /// It is not Qwen3.5's normalized hidden state, and never contains speculative
 /// head KV. Fresh mutable QSA head caches are created for each restore.

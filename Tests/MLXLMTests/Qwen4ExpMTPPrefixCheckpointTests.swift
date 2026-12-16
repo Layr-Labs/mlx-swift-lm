@@ -220,6 +220,28 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
         return .init(tokens: tokens, hidden: hidden)
     }
 
+    @Test func restoredHostHistoryBridgesTheFirstSuffixObservation() throws {
+        let assistant = try fixture(modelType: "qwen4_moe_text", primeTokenLimit: 8)
+        let donor = assistant.makeRequestState()
+        assistant.observeCommittedTarget(observation(range: 63 ..< 87), requestState: donor)
+        let checkpoint = try #require(assistant.capturePrefixCheckpoint(
+            requestState: donor, targetInputCount: 24))
+        let restored = try #require(assistant.restorePrefixCheckpoint(checkpoint)
+            as? Qwen4ExpInlineMTPAssistant.RequestState)
+        defer {
+            assistant.releaseRequestState(restored)
+            assistant.releaseRequestState(donor)
+        }
+        let prefix = [63] + Array(0 ... 22)
+        assistant.restoreHostHistory(prefix[...], requestState: restored)
+        assistant.observeCommittedHostTokens(prefix[1 ... 12], startingAt: 24, requestState: restored)
+        #expect(restored.maximumHostToken == 63)
+        if assistant.usesContextCopy {
+            #expect(restored.contextCopy?.count == 36)
+            #expect(restored.contextCopy?.propose(limit: 3) == [12, 13, 14])
+        }
+    }
+
     @Test func v2BoundedTailCheckpointCapsSizeAndMatchesColdDraft() throws {
         // Default qwen4_moe codec caps tail descriptors to 512 tokens
         // (8 MiB at A3B's 8192 bf16 width vs 3.13 GiB full history at 200K).

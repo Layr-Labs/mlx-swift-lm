@@ -18,6 +18,7 @@ struct Qwen4CheckpointPolicy {
     let tailCodec: Bool
     let trim: Bool
     let shortPrime: Bool
+    let restoreHostHistory: Bool
 
     init(
         modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
@@ -32,6 +33,7 @@ struct Qwen4CheckpointPolicy {
         tailCodec = enabled("DARKBLOOM_QWEN4_MTP_TAIL_V2")
         trim = tailCodec && enabled("DARKBLOOM_QWEN4_MTP_TRIM_BACKLOG")
         shortPrime = enabled("DARKBLOOM_QWEN4_MTP_SHORT_PRIME")
+        restoreHostHistory = enabled("DARKBLOOM_QWEN4_MTP_RESTORE_HOST")
     }
 }
 
