@@ -34,7 +34,13 @@ package final class CBv2PrefillLayerSlice {
         roots += [residual.0, residual.1, residual.2]
         roots += recurrent
         // A seed-only neighbor won't collect the prompt's later write fence or sidecars.
-        roots += EngineLoopV2.cacheEvaluationRoots(caches)
+        for cache in caches {
+            if let paged = cache as? PagedLayerCache {
+                roots += paged.innerState(suspendedPrefill: true)
+            } else if let kv = cache as? KVCache {
+                roots += kv.innerState()
+            }
+        }
     }
 }
 

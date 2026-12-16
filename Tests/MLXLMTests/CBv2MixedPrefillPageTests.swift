@@ -30,6 +30,11 @@ struct CBv2MixedPrefillPageTests {
             if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1",
             "Run the allocator check alone"))
     func cancelledQSASliceReleasesStorageAndReusesPagesWithoutVerify() throws {
+        try checkLifetime(indexV2: true)
+        try checkLifetime(indexV2: false)
+    }
+
+    private func checkLifetime(indexV2: Bool) throws {
         let (backend, admission) = try nativeFixture()
         let scheduler = SchedulerV2(config: .init())
         let request = CBv2SchedFixtures.request(
@@ -59,11 +64,19 @@ struct CBv2MixedPrefillPageTests {
                 roots.append(decoded)
                 cache.setRows([row])
                 cache.configureQwen4Cache(
-                    .init(modelType: "qwen4_moe", gpu: "Apple M5 Ultra", environment: [:]))
+                    .init(
+                        modelType: "qwen4_moe", gpu: "Apple M5 Ultra",
+                        environment: indexV2 ? [:] : [Qwen4CachePolicy.indexFlag: "0"]))
+                #expect(cache.qwen4IndexCapacityV2 == indexV2)
                 let keys = MLXArray.ones([1, 1, 16, 64], dtype: .bfloat16) * (pass + 1)
                 _ = cache.updateKVAndAdvanceOffsets(keys: keys, values: keys)
                 let sidecar = keys.reshaped([1, 16, 64]) + 1
+                let positions = MLXArray(0 ..< 16).reshaped([1, 16]) + pass
+                let pooled = sidecar[0..., 0 ..< 4, 0...] + 1
                 cache.qwen4IndexKeys = sidecar
+                cache.qwen4IndexPositionIds = positions
+                cache.qwen4PooledIndexKeys = pooled
+                let ordinary = cache.innerState()
                 let fence = backend.pool.group(row.groupKey).writeFence
                 #expect(!roots.contains { $0 === fence })
                 let slice = CBv2PrefillLayerSlice(width: 16)
@@ -73,7 +86,10 @@ struct CBv2MixedPrefillPageTests {
                 slice.appendSubmissionRoots(
                     (seed, seed, seed), recurrent: [], caches: [cache], to: &roots)
                 #expect(roots.contains { $0 === fence })
-                #expect(roots.contains { $0 === sidecar })
+                for root in [sidecar, positions, pooled] {
+                    #expect(ordinary.contains { $0 === root } == indexV2)
+                    #expect(roots.filter { $0 === root }.count == 1)
+                }
                 asyncEval(roots)
                 #expect(decoded[0, 0, 0, 0].item(Float.self) == 1)
                 StreamOrDevice.default.stream.synchronize()

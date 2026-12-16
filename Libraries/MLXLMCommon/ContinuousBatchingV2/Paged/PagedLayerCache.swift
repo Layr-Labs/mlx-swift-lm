@@ -2461,6 +2461,10 @@ extension PagedLayerCache: KVCache {
     /// lazy fence can retain source/segment arrays after the row is retired.
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
+        innerState(suspendedPrefill: false)
+    }
+
+    func innerState(suspendedPrefill: Bool) -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
         guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
             return [cachedPositionOffsets]
@@ -2476,7 +2480,8 @@ extension PagedLayerCache: KVCache {
         }
         if pagedRows.count > 1 {
             arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
-        } else if qwen4IndexCapacityV2 {
+        } else if qwen4IndexCapacityV2 || suspendedPrefill {
+            // Dense prompt attention can leave the index unused when a slice yields.
             let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
                 $0
             }

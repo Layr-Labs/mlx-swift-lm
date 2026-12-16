@@ -3982,10 +3982,6 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// of unevaluated graph — the DAR-325 bug class (legacy `BatchKVCache`
     /// had exactly this). Empty for caches that vend no inner state (mocks).
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
-        Self.cacheEvaluationRoots(caches)
-    }
-
-    static func cacheEvaluationRoots(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
         caches.flatMap { ($0 as? KVCache)?.innerState() ?? [] }
     }
 
