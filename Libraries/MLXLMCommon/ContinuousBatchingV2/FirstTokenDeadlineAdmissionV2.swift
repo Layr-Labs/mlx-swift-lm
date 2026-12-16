@@ -478,11 +478,14 @@ extension SchedulerV2 {
                     && $0.request.stopTokens.isEmpty && $0.request.stopStrings.isEmpty
                     && $0.request.tokenConstraint == nil && $0.request.reasoningBudget == nil
             } && waiting.allSatisfy { $0.id == id || $0.request.maxTokens == 1 }
-        let earliestRetirement =
+        let outputBudgets =
             fixedDecoders
-            ? running.map { max(0, $0.request.maxTokens) - $0.generatedTokenCount }.min() ?? 0 : 0
+            ? running.map { max(0, $0.request.maxTokens) - $0.generatedTokenCount } : []
         var possibleProgress = 0
-        var cohortCanShrink: Bool { projectedSteps > 0 && possibleProgress >= earliestRetirement }
+        func minimumSurvivors(_ rows: Int) -> Int {
+            guard projectedSteps > 0 else { return rows }
+            return min(rows, outputBudgets.reduce(0) { $0 + ($1 > possibleProgress ? 1 : 0) })
+        }
 
         // A sliced step prepays its decode-only spacing. Still simulate those
         // steps for cursor and capacity changes, but charge their time once.
@@ -571,7 +574,7 @@ extension SchedulerV2 {
                 prepaidSpacing = 0
             }
             var peakTokens: Int?
-            if future, cohortCanShrink, sliceTurns == 0, decodeRows > 1,
+            if future, sliceTurns == 0, decodeRows > 1,
                 mirrorsSpeculationDepth, let ceiling = speculationDepthCeiling,
                 speculationPlanner != nil, let width = verifyWidth,
                 !snapshot.contains(where: { $0.request.multimodal != nil }),
@@ -579,7 +582,7 @@ extension SchedulerV2 {
                 widestDecode > 1, ceiling(decodeRows) < widestDecode - 1
             {
                 var peak = 0
-                for size in 1 ... decodeRows {
+                for size in max(1, minimumSurvivors(decodeRows)) ... decodeRows {
                     let reachable = 1 + min(width - 1, max(0, ceiling(size)))
                     guard let area = Self.projectionMultiply(size, reachable) else { return false }
                     peak = max(peak, area)
@@ -604,11 +607,15 @@ extension SchedulerV2 {
             }
             projectedPrefillTokens = nextPrefill
             projectedDecodeTokens = nextDecode
-            if steps == 1, decodeRows == running.count, !cohortCanShrink,
+            if steps == 1, decodeRows == running.count, minimumSurvivors(decodeRows) == decodeRows,
                 !future
                     || (verifyWidth ?? .max) <= config.maxBatchedTokensPerStep / max(1, decodeRows)
             {
                 possibleProgress = Self.projectionAdd(possibleProgress, widestDecode) ?? .max
+            } else if let width = verifyWidth,
+                let growth = Self.projectionMultiply(steps, max(width, widestDecode))
+            {
+                possibleProgress = Self.projectionAdd(possibleProgress, growth) ?? .max
             } else {
                 possibleProgress = .max
             }
@@ -787,7 +794,7 @@ extension SchedulerV2 {
                 return nil
             }
             guard decodeRows > 0 else { return 0 }
-            let minimum = cohortCanShrink ? 1 : decodeRows
+            let minimum = max(1, minimumSurvivors(decodeRows))
             return (minimum ... decodeRows).reduce(0) { max($0, ceiling($1)) }
         }
 
@@ -1625,7 +1632,7 @@ extension SchedulerV2 {
                     return .unbounded(reason: .invalidPrefixReservation)
                 }
             }
-            let mayHaveRetired = cohortCanShrink
+            let survivors = minimumSurvivors(decodeReadyRows)
             guard chargeStep(assignments, future: true) else {
                 return .unbounded(reason: .projectionArithmetic)
             }
@@ -1635,15 +1642,15 @@ extension SchedulerV2 {
                 midPrefillAssigned == 0 || finishingPromptsMayPassPartialCap
             {
                 let decodes = assignments.filter { $0.decodeCount > 0 }
-                let minimumWidth = mayHaveRetired ? 0 : 1
-                let slack = decodes.reduce(0) { $0 + $1.decodeCount - minimumWidth }
+                let retired = min(decodes.count, decodeReadyRows - survivors)
+                let slack = decodes.reduce(retired) { $0 + $1.decodeCount - 1 }
                 let finalStep = assignments.contains {
                     $0.id == id && $0.count >= $0.knownTokensBeforeStep - $0.startComputedTokens
                 }
                 var extra = 0
                 var slots =
                     config.maxConcurrentRequests - runningIDs.count
-                    + (mayHaveRetired ? decodes.count : 0)
+                    + retired
                 var hidden: [(CBv2ProjectionRow, Int)] = []
                 for key in waitingIDs[waitingIndex...] {
                     guard slots > 0 else { break }
@@ -1672,8 +1679,9 @@ extension SchedulerV2 {
                     // With one decoder the entire deficit must come from it.
                     if decodes.count == 1, let decoder = decodes.first, extra > budget {
                         let deficit = extra - budget
-                        if finalStep, !mayHaveRetired, hidden.count == 1, assignments.count == 2,
-                            running.count == 1, running.first?.id == decoder.id,
+                        if finalStep, hidden.count == 1, assignments.count == 2,
+                            projectedSteps == 1 || fixedDecoders,
+                            running.contains(where: { $0.id == decoder.id }),
                             hidden[0].1 == hidden[0].0.remainingKnownTokens,
                             wholeCell(hidden[0].0, grid: grid), waitingIDs.count == 1,
                             deficit < decoder.decodeCount

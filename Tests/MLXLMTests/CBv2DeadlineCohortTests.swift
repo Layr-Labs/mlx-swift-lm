@@ -209,6 +209,20 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
     }
 
+    func testThreeLongSurvivorsCannotReachTwoRowWidth() throws {
+        for grid in [2048, 4096] {
+            for hold in [0, 2] {
+                try simulate(
+                    grid: grid, batch: 4, hold: hold, accept: true, limit: 3,
+                    depth: 3, length: grid + 64, trailing: 0
+                ) { tokens, forecast, live, price in
+                    XCTAssertEqual(forecast, tokens)
+                    XCTAssertEqual(price, live, accuracy: 1e-10)
+                }
+            }
+        }
+    }
+
     func testHiddenWaiterChainsAndExactPeaks() throws {
         for grid in [2048, 4096] {
             for hold in [0, 2] {
