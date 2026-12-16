@@ -404,6 +404,7 @@ struct OpenAIResponsesCompatibilityTests {
     @Test(arguments: [false, true])
     func structuredAssistantTextIsCheckedOnAllFourPaths(withCall: Bool) async throws {
         let object = #"{"city":"San Francisco"}"#
+        let deep = String(repeating: "[", count: 64) + "1" + String(repeating: "]", count: 64)
         for format in [
             OpenAIResponseTextFormat(type: .jsonObject),
             .init(type: .jsonSchema, name: "city", schema: .object([
@@ -418,6 +419,15 @@ struct OpenAIResponsesCompatibilityTests {
                 (" \n" + object + "\t", true), ("```json\n" + object + "\n```", false),
                 (object + " trailing junk", false), ("Here: " + object, false),
                 ("{}", format.type == .jsonObject), ("", withCall),
+                (#"{"city":1,}"#, false), (#"{"city":[1,]}"#, false),
+                ("{\"city\":[{\"x\":1, \r\n}]}", false), ("{\"city\":[[1,\t ]]}", false),
+                (#"{"city":/* comment */1}"#, false), ("// comment\n" + object, false),
+                (#"{"city":NaN}"#, false), (#"{"city":Infinity}"#, false),
+                (#"{"city":-Infinity}"#, false), ("{'city':1}", false), ("{city:1}", false),
+                ("\u{FEFF}" + object, false),
+                ("{\"city\":\(deep)}", true), (#"{"city":[-1.25e+2,3E-7]}"#, true),
+                (#"{"city":"\u96EA\uD83D\uDE00"}"#, true),
+                (#"{"city":[1,"\",} ,] \\ // /* */"]}"#, true),
             ] {
                 var script: [MLXServerGenerationEvent] = [
                     .parsed(.init(content: String(text.prefix(1)), reasoningContent: "not JSON")),

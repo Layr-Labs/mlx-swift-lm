@@ -41,10 +41,42 @@ public enum OpenAIResponseFormatSupport {
         _ text: String, for format: OpenAIResponseFormat?, hasToolCalls: Bool
     ) throws {
         guard let format, format.requiresJSONOutput, !hasToolCalls || !text.isEmpty else { return }
-        guard let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else {
+        guard hasStrictJSONDelimiters(text),
+            let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        else {
             throw MLXOpenAIServiceError.invalidResponseFormatOutput("model output was not valid JSON")
         }
         try validate(value, for: format)
+    }
+
+    /// Foundation accepts trailing commas and a leading BOM. Reject both on the
+    /// wire (RFC 8259 §8.1); leave the rest of the grammar to JSONDecoder.
+    private static func hasStrictJSONDelimiters(_ text: String) -> Bool {
+        var quoted = false
+        var escaped = false
+        var afterComma = false
+        for scalar in text.unicodeScalars {
+            if quoted {
+                if escaped {
+                    escaped = false
+                } else if scalar == "\\" {
+                    escaped = true
+                } else if scalar == "\"" {
+                    quoted = false
+                }
+                continue
+            }
+            switch scalar {
+            case " ", "\t", "\r", "\n": continue
+            case "\u{FEFF}", "\0": return false
+            case "\"": quoted = true
+            case "}", "]":
+                if afterComma { return false }
+            default: break
+            }
+            afterComma = scalar == ","
+        }
+        return true
     }
 
     private static func validate(_ value: JSONValue, for responseFormat: OpenAIResponseFormat) throws {
