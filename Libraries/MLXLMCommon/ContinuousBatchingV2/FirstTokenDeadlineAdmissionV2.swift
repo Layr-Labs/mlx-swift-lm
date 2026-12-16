@@ -1289,6 +1289,7 @@ extension SchedulerV2 {
             let promptWorkHeld = hasDecodeWork && projectedDecodeOnlyStepsOwed > 0
             var promptRowsAssigned = 0
             let speculationLimit = speculationDepthLimit(decodeRows: decodeReadyRows)
+            var projectedVerifyRows = 0
             let prefillCap = hasDecodeWork ? mixedStepPrefillTokenCap.map { max(0, $0) } : nil
 
             func prefillHeadroom() -> Int {
@@ -1456,12 +1457,8 @@ extension SchedulerV2 {
                         return .unbounded(reason: .prefixGeometryBlocked)
                     }
                 } else {
-                    // The live MTP planner mutates controller/round state and
-                    // cannot be called from this pure projection. Charge its
-                    // configured 1+k ceiling (at most the tested width), with
-                    // the scheduler's exact plain-decode fallback when that
-                    // width does not fit the remaining step budget. A mirrored
-                    // depth gate can only lower the ceiling, to zero at most.
+                    // A narrower live offer can fit where the ceiling falls back
+                    // to plain decode. That fallback is not a service bound.
                     if speculationPlanner != nil, speculationLimit != 0 {
                         guard let upperBound = speculationDraftTokenUpperBound else {
                             return .unbounded(reason: .speculationBoundMissing)
@@ -1478,7 +1475,11 @@ extension SchedulerV2 {
                             speculationDepthCeiling == nil
                             ? speculativeWidth
                             : min(speculativeWidth, max(1, row.maxTokens - row.generatedTokens))
-                        count = width <= budget ? width : 1
+                        guard width <= budget else {
+                            return .unbounded(reason: .unsupportedScheduler)
+                        }
+                        count = width
+                        projectedVerifyRows += 1
                     } else {
                         count = 1
                     }
@@ -1516,6 +1517,11 @@ extension SchedulerV2 {
                         midPrefillAssigned += 1
                     }
                 }
+            }
+
+            // Exact exhaustion can end the pass before the next width check.
+            if projectedVerifyRows > 0, projectedVerifyRows < decodeReadyRows {
+                return .unbounded(reason: .unsupportedScheduler)
             }
 
             // A running partial can consume the entire budget or final slot.
