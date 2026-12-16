@@ -32,12 +32,18 @@ final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
             "DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL": "1",
         ]) {
             for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
-                XCTAssertEqual(config.cbv2Capabilities(gpu: gpu).mixedPrefillLayers, 2)
+                XCTAssertEqual(
+                    config.cbv2Capabilities(gpu: gpu).mixedPrefillLayers,
+                    Qwen4ExpTextConfiguration.defaultM5MixedPrefillLayers)
             }
             XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 0)
             XCTAssertEqual(config.cbv2Capabilities(gpu: "").mixedPrefillLayers, 0)
-            Qwen4ExpKernelSupport.withEnvironment([key: "0"]) {
-                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, 0)
+            for value in ["0", "-1", "40", "invalid", "2", "39"] {
+                Qwen4ExpKernelSupport.withEnvironment([key: value]) {
+                    let expected = ["2": 2, "39": 39][value] ?? 0
+                    XCTAssertEqual(
+                        config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, expected)
+                }
             }
             Qwen4ExpKernelSupport.withEnvironment([key: "3"]) {
                 XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 3)

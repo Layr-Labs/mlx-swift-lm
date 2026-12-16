@@ -257,6 +257,62 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
+    func testWholeGridAccountsForEarlyDecoderWithoutSlicing() throws {
+        for grid in [2_048, 4_096] {
+            for depth in 0 ... 2 {
+                let s = scheduler(
+                    alignment: nil, budget: 385 + depth, chunk: grid, partialPrefills: 1)
+                s.fixedPrefillChunkGrid = grid
+                s.disarmsSoloStripe = true
+                s.projectsCheckpointGrid = true
+                let decoder = try decodingRow(s, maxTokens: 2)
+                s.speculationPlanner = { _ in depth }
+                s.speculationDraftTokenUpperBound = 3
+                let first = try enqueue(s, length: 320, maxTokens: 1)
+                let middle = try enqueue(s, length: 64, maxTokens: 100)
+                let target = try enqueue(s, length: 321)
+                guard case .bounded(let work, let ops) = s.firstTokenWorkProjection(for: target.id)
+                else { return XCTFail("expected whole-cell projection") }
+                XCTAssertEqual(work.prefillTokens, 705)
+                XCTAssertGreaterThanOrEqual(work.decodeTokens, 2 * (1 + depth))
+                XCTAssertEqual(work.scheduledSteps, 3)
+                XCTAssertTrue(
+                    ops.prefix {
+                        if case .release = $0 { return false }
+                        return true
+                    }.contains {
+                        if case .reserve(let r) = $0 {
+                            return r.id == middle.id && r.additionalTokens == 64
+                        }
+                        return false
+                    })
+                XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1 + depth, 320, 64])
+                s.finish(id: decoder.id, reason: .length)
+                s.finish(id: first.id, reason: .length)
+                s.markPendingSamples(ids: [middle.id])
+                s.recordSampled(id: middle.id, token: 4)
+                XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1 + depth, 321])
+                let row = try XCTUnwrap(s.record(for: target.id))
+                XCTAssertFalse(s.canSlicePrefill(row, start: 0, width: 321, sharing: true))
+                let clock = CBv2SchedFakeClock()
+                let policy = CBv2FirstTokenDeadlineAdmission(
+                    deadline: clock.clock.now() + .seconds(1),
+                    conservativePrefillTokensPerSecond: 1, conservativeDecodeTokensPerSecond: 1)
+                var price = CBv2FirstTokenProjectedWork.bounded(
+                    work: work, serviceDuration: .seconds(2))
+                XCTAssertFalse(
+                    s.selectDeadlinePrefill(
+                        for: row, start: 0, admission: policy,
+                        clock: clock.clock, work: &price
+                    ) {
+                        XCTFail("unexpected fallback")
+                        return .unbounded(reason: .unsupportedScheduler)
+                    })
+                XCTAssertFalse(row.requiresWholePrefill || row.timing.deadlineWholePrefill)
+            }
+        }
+    }
+
     func testIdleColdDeadlineDependsOnSlicingAndWidth() throws {
         for grid in [2_048, 4_096] {
             for layers in [0, 2] {

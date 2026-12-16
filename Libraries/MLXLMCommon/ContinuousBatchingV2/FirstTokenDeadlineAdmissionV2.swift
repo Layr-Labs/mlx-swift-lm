@@ -1418,6 +1418,7 @@ extension SchedulerV2 {
             // projection because the engine processes cancellation before its
             // next plan. Paused waiters are skipped but retain queue position.
             var waitingIndex = 0
+            var earlyWaiter: CBv2ProjectionRow?
             while budget > 0 || (claimGrid != nil && !gridUsed),
                 runningIDs.count < config.maxConcurrentRequests,
                 waitingIndex < waitingIDs.count
@@ -1461,7 +1462,22 @@ extension SchedulerV2 {
                     else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
+                    let proposed = count
                     count = gridCount(row, proposed: count, grid: grid)
+                    // Grid rounding can hide a finishing waiter that narrower
+                    // verifies would seat. It can decode before its projected turn.
+                    if count == 0, !slicing, proposed > 0,
+                        row.remainingKnownTokens <= admissionHeadroom,
+                        row.remainingKnownTokens <= chunkCap(for: waitingID),
+                        row.remainingKnownTokens - proposed
+                            <= assignments.reduce(
+                                0,
+                                {
+                                    $0 + max(0, $1.decodeCount - 1)
+                                })
+                    {
+                        earlyWaiter = row
+                    }
                 } else {
                     count = prefixClamp(row: &row, proposed: count)
                 }
@@ -1533,6 +1549,35 @@ extension SchedulerV2 {
             }
             guard chargeStep(assignments, future: true) else {
                 return .unbounded(reason: .projectionArithmetic)
+            }
+            if let peer = earlyWaiter {
+                // Test the alternate peak before any retirements. The ordinary
+                // trace still owns the waiter's eventual prompt reservation.
+                guard
+                    appendCapacityReservation(
+                        id: peer.id, start: peer.computedTokens,
+                        count: peer.remainingKnownTokens),
+                    appendCapacityUnreservation(
+                        id: peer.id, start: peer.computedTokens,
+                        count: peer.remainingKnownTokens)
+                else { return .unbounded(reason: .invalidPrefixReservation) }
+                if peer.id != id, peer.maxTokens > 1 {
+                    // An early sample can arm the hold here and after each
+                    // intervening waiter, even if the ceiling plan packs them.
+                    let gaps = waitingIDs[waitingIndex...].prefix { $0 != id }.count
+                    guard let width = verifyWidth,
+                        let holds = Self.projectionMultiply(gaps, decodeStepsBetweenChunks),
+                        let steps = Self.projectionAdd(1, holds),
+                        let tokens = Self.projectionMultiply(width, steps),
+                        let total = Self.projectionAdd(projectedDecodeTokens, tokens),
+                        let elapsed = Self.projectionAdd(projectedSteps, steps),
+                        chargeDecodeSteps(rows: 1, width: width, steps: steps),
+                        appendCapacityReservation(
+                            id: peer.id, start: peer.promptTokens, count: tokens)
+                    else { return .unbounded(reason: .projectionArithmetic) }
+                    projectedDecodeTokens = total
+                    projectedSteps = elapsed
+                }
             }
             settleInterleave(hasDecodeRows: hasDecodeWork, promptRows: promptRowsAssigned)
 

@@ -317,6 +317,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         return CBv2RecurrentStateSpec(layers: layers)
     }
 
+    static let defaultM5MixedPrefillLayers = 0
+
     var isQwen4A3B: Bool {
         (modelType == "qwen4_moe_text" || modelType == "qwen4_moe")
             && hiddenSize == 2048 && hiddenLayers == CBv2PrefillLayerSlice.a3bLayerCount
@@ -353,9 +355,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.dualTierCheckpoints = checkpoints.dualTier
         if capabilities.prefillPartitionIgnoresCompany, isQwen4A3B {
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
-            let defaultLayers =
-                Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu) ? 2 : 0
-            let layers = raw.flatMap(Int.init) ?? defaultLayers
+            let qualified = Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+            let layers = raw.map { Int($0) ?? 0 } ?? (qualified ? Self.defaultM5MixedPrefillLayers : 0)
             capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
         }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
