@@ -4,6 +4,7 @@
 
 - [Complete-prefix checkpoint retention](../../docs/prefix-checkpoint-retention.md) -- captured frontier roles, byte ownership, actual-range continuation and focused validation
 - [Runtime KV quantization](../../docs/runtime-kv-quantization.md) -- optional packed attention, native execution with compressed checkpoints, exact recent state and transfer ownership
+- [Shared copy-on-write radix prefix cache](../../docs/shared-kv-radix-prefix-cache.md) -- opt-in owned page pins, geometry-bound canonical chunks, zero-copy fork/adoption, leaf-first LRU eviction and qualification plan
 - [Porting and implementing models](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/porting)
 - [MLXLLMCommon](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon) -- common API for LLM and VLM
 - [MLXLLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxllm) -- large language model example implementations
