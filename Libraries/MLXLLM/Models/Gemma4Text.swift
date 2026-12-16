@@ -2993,10 +2993,13 @@ enum Gemma4CertifiedHeadGate {
         shape: [Int], dtype: DType, requestRows: Int, requestVocabularySize: Int,
         vocabularySize: Int, hiddenSize: Int
     ) -> Bool {
-        let rowLimit = min(
-            maxRows,
-            Gemma4CertifiedHead.safeBatchRows(
-                columns: hiddenSize, vocabulary: vocabularySize))
+        let rowLimit =
+            maxRows > 1
+            ? min(
+                maxRows,
+                Gemma4CertifiedHead.safeBatchRows(
+                    columns: hiddenSize, vocabulary: vocabularySize))
+            : maxRows
         guard shape.count == 3, shape[0] == requestRows, shape[1] == 1,
             shape[2] == hiddenSize, (1 ... rowLimit).contains(requestRows),
             (1 ... rowLimit).contains(shape[0]), hiddenSize > 0, vocabularySize > 0,

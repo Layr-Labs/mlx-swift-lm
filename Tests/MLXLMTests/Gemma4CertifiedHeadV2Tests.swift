@@ -447,8 +447,9 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         let tiny = try Gemma4CertifiedHead(
             embedding: embedding, softcap: 30, candidateCapacity: 8,
             softcapTransform: nil)
+        let zeroHidden = MLXArray.zeros(hidden1.shape, dtype: .bfloat16)
         let selection = tiny.select(
-            hidden1[0..., 0, 0...], greedy: [true], temperature: nil, noise: nil)
+            zeroHidden[0..., 0, 0...], greedy: [true], temperature: nil, noise: nil)
         XCTAssertFalse(selection.certified)
         XCTAssertGreaterThanOrEqual(tiny.statistics.fallbacks, 1)
     }

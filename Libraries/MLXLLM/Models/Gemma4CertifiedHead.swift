@@ -228,6 +228,7 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     /// Rows that keep the full head's 2D-weight product on the vector kernels
     /// (`M < qmvVectorLimit`): never above 8; unknown chips stay at 1.
     static func safeBatchRows(columns: Int, vocabulary: Int) -> Int {
+        guard Device.defaultDevice().deviceType == .gpu else { return 1 }
         let limit = qmvVectorLimit(columns: columns, vocabulary: vocabulary)
         guard limit > 2 else { return 1 }
         var allowed = min(Gemma4CertifiedHead.maximumBatchRows, limit - 1)
@@ -637,6 +638,12 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
             for _ in 0 ..< 8 { paddedIds.append(unionIds[0]) }
         }
         let paddedCount = paddedIds.count
+        guard rowCount < Self.qmvVectorLimit(columns: columns, vocabulary: vocabularySize),
+            rowCount < Self.qmvVectorLimit(columns: columns, vocabulary: paddedCount),
+            paddedCount % 64 != 0
+        else {
+            return uncertified(rows: rowCount)
+        }
         let idArray = MLXArray(paddedIds)
 
         // Exact stage: the same M = rowCount layout as the full head, over the
