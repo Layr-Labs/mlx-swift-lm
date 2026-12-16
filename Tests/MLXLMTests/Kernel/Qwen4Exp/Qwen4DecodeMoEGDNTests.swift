@@ -662,7 +662,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// segment edges), and that a test process without the device opt-in never
     /// runs it.
     func testQwen4MoENAXSelfTestCasesAndGate() throws {
-        XCTAssertEqual(Qwen4ExpNAXGateUp.selfTestCases.count, 10)
+        XCTAssertEqual(Qwen4ExpNAXGateUp.selfTestCases.count, 12)
         XCTAssertEqual(
             Qwen4ExpNAXGateUp.selfTestSchedules.last, Qwen4ExpNAXGateUp.Options.production)
         for testCase in Qwen4ExpNAXGateUp.selfTestCases {
@@ -701,7 +701,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         let result = Qwen4ExpNAXGateUp.selfTest(
             gateUp: (banks.gateUp.weight, banks.gateUp.scales, banks.gateUp.biases),
             down: (banks.down.weight, banks.down.scales, banks.down.biases), hidden: 512)
-        XCTAssertEqual(result.comparisons, 10 * 6 * 5)
+        XCTAssertEqual(result.comparisons, 12 * 6 * 5)
         XCTAssertEqual(result.failures, 0)
     }
 
