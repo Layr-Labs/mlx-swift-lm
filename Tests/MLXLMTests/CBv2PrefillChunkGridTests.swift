@@ -185,6 +185,82 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
+    func testEarlyWaiterCanBecomeADecoderOnTheNextTurn() throws {
+        for grid in [2_048, 4_096] {
+            for depth in 0 ... 2 {
+                for middleLimit in [1, 100] {
+                    for width in [320, 321] {
+                        let s = scheduler(
+                            alignment: nil, budget: 385 + depth, chunk: grid, partialPrefills: 1)
+                        s.fixedPrefillChunkGrid = grid
+                        s.disarmsSoloStripe = true
+                        s.projectsCheckpointGrid = true
+                        s.mixedPrefillLayers = 2
+                        let decoder = try decodingRow(s, maxTokens: 2)
+                        s.speculationPlanner = { _ in depth }
+                        s.speculationDraftTokenUpperBound = 3
+                        let first = try enqueue(s, length: 320, maxTokens: 1)
+                        let middle = try enqueue(s, length: 64, maxTokens: middleLimit)
+                        let target = try enqueue(s, length: width)
+                        let forecast = s.firstTokenWorkProjection(for: target.id)
+
+                        XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1 + depth, 320, 64])
+                        s.finish(id: decoder.id, reason: .length)
+                        s.finish(id: first.id, reason: .length)
+                        s.markPendingSamples(ids: [middle.id])
+                        s.recordSampled(id: middle.id, token: 4)
+                        if middleLimit == 1 { s.finish(id: middle.id, reason: .length) }
+                        XCTAssertEqual(
+                            s.plan().assignments.map(\.numTokens),
+                            middleLimit == 1 ? [width] : [1 + depth, width])
+                        if width == 321 {
+                            XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                        } else if case .unbounded = forecast {
+                            XCTFail("all three prompts fit the unsliced budget")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testIdleColdDeadlineDependsOnSlicingAndWidth() throws {
+        for grid in [2_048, 4_096] {
+            for layers in [0, 2] {
+                for width in [320, 321, grid + 1] {
+                    let s = scheduler(alignment: nil, budget: grid, chunk: grid, partialPrefills: 1)
+                    s.fixedPrefillChunkGrid = grid
+                    s.disarmsSoloStripe = true
+                    s.projectsCheckpointGrid = true
+                    s.mixedPrefillLayers = layers
+                    let target = try enqueue(s, length: width)
+                    let forecast = s.firstTokenWorkProjection(for: target.id)
+                    if layers > 0 && width > 320 {
+                        XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                    } else if case .unbounded = forecast {
+                        XCTFail("unsliced work should remain priceable")
+                    }
+                }
+            }
+        }
+    }
+
+    func testShortDeadlineCannotIgnoreRunnableSliceEligiblePeer() throws {
+        let s = scheduler(alignment: nil, budget: 2_048, chunk: 2_048, partialPrefills: 1)
+        s.fixedPrefillChunkGrid = 2_048
+        s.disarmsSoloStripe = true
+        s.mixedPrefillLayers = 2
+        let peer = try enqueue(s, length: 321)
+        let target = try enqueue(s, length: 64)
+        XCTAssertEqual(
+            s.firstTokenWorkProjection(for: target.id),
+            .unbounded(reason: .unsupportedScheduler))
+        s.finish(id: peer.id, reason: .length)
+        guard case .bounded = s.firstTokenWorkProjection(for: target.id) else {
+            return XCTFail("retired work must no longer block the short request")
+        }
+    }
+
     func testWarmPreviewChargesOnlyTheSuffixAndRejectsOnlyPossibleSlices() throws {
         for grid in [2_048, 4_096] {
             for authenticated in [false, true] {
@@ -231,12 +307,16 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         func forecast() -> CBv2FirstTokenWorkProjection {
             s.firstTokenWorkProjection(for: request.id, unmaterializedPrefixAdoption: true)
         }
-        if layers > 0, let decoder, width == 128 {
+        if layers > 0, width == 128 {
             XCTAssertEqual(forecast(), .unbounded(reason: .unsupportedScheduler))
-            s.finish(id: decoder.id, reason: .length)
+            if let decoder {
+                s.finish(id: decoder.id, reason: .length)
+                XCTAssertEqual(forecast(), .unbounded(reason: .unsupportedScheduler))
+            }
+            return
         }
         guard case .bounded(let work, let operations) = forecast() else {
-            return XCTFail("idle and unsliced warm cells must remain admissible")
+            return XCTFail("unsliced warm cells must remain admissible")
         }
         XCTAssertEqual(work.prefillTokens, width)
         XCTAssertEqual(work.scheduledSteps, 1)
