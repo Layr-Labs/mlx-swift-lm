@@ -1034,6 +1034,8 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
             let certifiedEngine = gemma4RealEngine(
                 model: certifiedHarness, layerKinds: kinds)
             textModel.certifiedTokenStats.reset()
+            // Both engines use the same request IDs: CBv2DefaultSampler keys a
+            // fixed-seed sample on (seed, requestID, step).
             for (promptIndex, prompt) in prompts.enumerated() {
                 for (samplingIndex, params) in sampling.enumerated() {
                     let parent = try await gemma4RunSingle(
@@ -1041,7 +1043,7 @@ final class Gemma4CertifiedHeadRealModelTests: XCTestCase {
                         tokens: prompt, sampling: params, maxTokens: 16)
                     let certified = try await gemma4RunSingle(
                         engine: certifiedEngine,
-                        id: UInt64(2000 + promptIndex * 10 + samplingIndex), tokens: prompt,
+                        id: UInt64(1000 + promptIndex * 10 + samplingIndex), tokens: prompt,
                         sampling: params, maxTokens: 16)
                     XCTAssertEqual(
                         certified.tokens, parent.tokens,
