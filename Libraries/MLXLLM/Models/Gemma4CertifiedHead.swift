@@ -290,6 +290,21 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         2 * gammaValue(columns: columns) * weightNorm * hiddenNorm
     }
 
+    /// Exact-stage route guard: the gathered product must stay on the vector
+    /// kernels for both the full vocabulary and the padded gathered width, and
+    /// the padded width must stay off the 64-row NAX split-K route.
+    static func exactStageRouteAllowed(
+        rowCount: Int, columns: Int, vocabulary: Int, paddedCount: Int,
+        architecture: String
+    ) -> Bool {
+        rowCount
+            < qmvVectorLimit(columns: columns, vocabulary: vocabulary, architecture: architecture)
+            && rowCount
+                < qmvVectorLimit(
+                    columns: columns, vocabulary: paddedCount, architecture: architecture)
+            && paddedCount % 64 != 0
+    }
+
     /// `embedding`: the tied Gemma 4 head. Only an exact affine 8-bit
     /// group-64 `QuantizedEmbedding` with bf16 scales/biases and packed uint32
     /// weight is supported; anything else throws so the caller stays on the
@@ -694,9 +709,10 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
             for _ in 0 ..< 8 { paddedIds.append(unionIds[0]) }
         }
         let paddedCount = paddedIds.count
-        guard rowCount < Self.qmvVectorLimit(columns: columns, vocabulary: vocabularySize),
-            rowCount < Self.qmvVectorLimit(columns: columns, vocabulary: paddedCount),
-            paddedCount % 64 != 0
+        guard
+            Self.exactStageRouteAllowed(
+                rowCount: rowCount, columns: columns, vocabulary: vocabularySize,
+                paddedCount: paddedCount, architecture: Self.cachedArchitecture)
         else {
             return uncertified(rows: rowCount)
         }

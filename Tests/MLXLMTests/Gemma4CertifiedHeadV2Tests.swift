@@ -311,6 +311,29 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
             Gemma4CertifiedHead.safeBatchRows(
                 columns: 2816, vocabulary: 262_144, architecture: "applegpu_g15s", isGPU: false),
             1)
+        // Forced-env route mismatch: the odd architecture is gen 13 class s
+        // (limit 7), so eight rows are rejected while six rows are allowed;
+        // a normal gen 17 architecture allows eight rows for the same geometry.
+        XCTAssertFalse(
+            Gemma4CertifiedHead.exactStageRouteAllowed(
+                rowCount: 8, columns: 2816, vocabulary: 262_144, paddedCount: 520,
+                architecture: "applegpu_g17d13s"))
+        XCTAssertTrue(
+            Gemma4CertifiedHead.exactStageRouteAllowed(
+                rowCount: 6, columns: 2816, vocabulary: 262_144, paddedCount: 520,
+                architecture: "applegpu_g17d13s"))
+        XCTAssertTrue(
+            Gemma4CertifiedHead.exactStageRouteAllowed(
+                rowCount: 8, columns: 2816, vocabulary: 262_144, paddedCount: 520,
+                architecture: "applegpu_g17s"))
+        XCTAssertFalse(
+            Gemma4CertifiedHead.exactStageRouteAllowed(
+                rowCount: 1, columns: 2816, vocabulary: 262_144, paddedCount: 64,
+                architecture: "applegpu_g17s"), "multiple-of-64 padded width is rejected")
+        XCTAssertFalse(
+            Gemma4CertifiedHead.exactStageRouteAllowed(
+                rowCount: 2, columns: 2816, vocabulary: 262_144, paddedCount: 520,
+                architecture: "unknown"), "unknown architecture keeps only single row available")
         XCTAssertEqual(Gemma4CertifiedHead.gammaValue(columns: 2816).isFinite, true)
         XCTAssertLessThan(Gemma4CertifiedHead.gammaValue(columns: 2816), 1e-3)
         XCTAssertGreaterThan(Gemma4CertifiedHead.gammaValue(columns: 5376), 1e-3)
