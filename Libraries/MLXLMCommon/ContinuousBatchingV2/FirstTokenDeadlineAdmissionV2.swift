@@ -135,7 +135,7 @@ public struct CBv2FirstTokenScheduledWork: Sendable, Equatable {
     public let decodeSteps: [CBv2DecodeStepShape: Int]?
     struct TerminalTradeoff: Sendable, Equatable {
         let prompt: Int
-        let width: Int
+        let width: Int?
         let deficit: Int
     }
     fileprivate(set) var terminalTradeoff: TerminalTradeoff?
@@ -427,6 +427,12 @@ extension SchedulerV2 {
         var projectedMixedSteps = 0
         var projectedDecodeSteps: [CBv2DecodeStepShape: Int] = [:]
         var terminalTradeoff: CBv2FirstTokenScheduledWork.TerminalTradeoff?
+        // A waiter that fits beside a narrower verify may already be done when
+        // the ceiling trace seats it. Keep its minimum decode cost reduction.
+        var earlyFinishes: [CBv2RequestID: Int] = [:]
+        // A prompt that finishes early can join the following decode batches
+        // until the ceiling trace catches up to its prompt assignment.
+        var earlyDecoders: [CBv2RequestID: (remaining: Int, deficit: Int)] = [:]
         var projectedCapacityOperations: [CBv2ProjectedCapacityOperation] = []
         // The live count already settles the launched step's plan.
         var projectedDecodeOnlyStepsOwed = decodeOnlyStepsOwed
@@ -589,6 +595,28 @@ extension SchedulerV2 {
                 }
                 decodeTokens = peak
                 peakTokens = peak
+            }
+            if future, !earlyDecoders.isEmpty {
+                guard let width = verifyWidth else { return false }
+                for (key, early) in earlyDecoders {
+                    let remaining = early.remaining
+                    let count = min(width, remaining)
+                    // Either the row waits or the previous verify surrendered
+                    // this much work. Apply that saving only once.
+                    let additional = max(0, count - early.deficit)
+                    guard let total = Self.projectionAdd(decodeTokens, additional) else {
+                        return false
+                    }
+                    decodeTokens = total
+                    widestDecode = max(widestDecode, count)
+                    decodeRows += 1
+                    peakTokens = nil
+                    if assignments.contains(where: { $0.id == key }) || remaining == 1 {
+                        earlyDecoders.removeValue(forKey: key)
+                    } else {
+                        earlyDecoders[key] = (remaining - 1, 0)
+                    }
+                }
             }
             guard !assignments.isEmpty,
                 let nextPrefill = Self.projectionAdd(
@@ -1016,7 +1044,11 @@ extension SchedulerV2 {
             }
             // The optional successor can be skipped. Its cost allowance
             // cannot discharge mandatory decode spacing in a claim forecast.
-            if claimGrid != nil && projectedDecodeOnlyStepsOwed > 0 { return false }
+            if claimGrid != nil && config.finishingPromptsClaimUnderFixedGrid
+                && projectedDecodeOnlyStepsOwed > 0
+            {
+                return false
+            }
 
             for runningID in activeDecodeIDs {
                 guard let row = rows[runningID],
@@ -1031,7 +1063,7 @@ extension SchedulerV2 {
             guard chargeDecodeStretch(rows: activeDecodeIDs.count, steps: 1) else {
                 return false
             }
-            settleInterleave(hasDecodeRows: true, promptRows: 0)
+            if claimGrid == nil { settleInterleave(hasDecodeRows: true, promptRows: 0) }
             return true
         }
 
@@ -1649,7 +1681,8 @@ extension SchedulerV2 {
             }
             // Revisit the entire hidden queue prefix, even at zero residual.
             // Narrow verifies can expose several finishing prompts at once.
-            if let grid = claimGrid, !slicing, !promptWorkHeld, hasDecodeWork,
+            if let grid = claimGrid, !slicing, !promptWorkHeld,
+                hasDecodeWork || !earlyFinishes.isEmpty,
                 midPrefillAssigned == 0 || finishingPromptsMayPassPartialCap
             {
                 let decodes = assignments.filter { $0.decodeCount > 0 }
@@ -1658,19 +1691,27 @@ extension SchedulerV2 {
                 let finalStep = assignments.contains {
                     $0.id == id && $0.count >= $0.knownTokensBeforeStep - $0.startComputedTokens
                 }
+                let shifted = assignments.filter {
+                    $0.prefillCount > 0 && earlyFinishes[$0.id] != nil
+                }
+                let freed = shifted.reduce(0) { $0 + $1.prefillCount }
+                let headroom =
+                    prefillCap.map { max(0, $0 - (prefillTokensAssigned - freed)) } ?? .max
+                let shiftedCost = shifted.compactMap { earlyFinishes.removeValue(forKey: $0.id) }
+                    .min()
                 var extra = 0
                 var slots =
                     config.maxConcurrentRequests - runningIDs.count
-                    + retired
+                    + retired + shifted.count
                 var hidden: [(CBv2ProjectionRow, Int)] = []
+                var used = gridUsed && prefillTokensAssigned > freed
                 for key in waitingIDs[waitingIndex...] {
                     guard slots > 0 else { break }
                     guard let peer = rows[key], !peer.isPaused else { continue }
                     // Retiring the last decoder also removes the mixed-step quota.
                     let room =
-                        min(budget + slack, survivors == 0 ? .max : prefillHeadroom()) - extra
+                        min(budget + freed + slack, survivors == 0 ? .max : headroom) - extra
                     guard room > 0 else { break }
-                    var used = gridUsed
                     let count = Self.fixedGridCount(
                         start: peer.computedTokens, end: peer.promptTokens,
                         proposed: min(room, chunkCap(for: key), peer.remainingKnownTokens),
@@ -1679,6 +1720,11 @@ extension SchedulerV2 {
                     extra += count
                     slots -= 1
                     hidden.append((peer, count))
+                    if !finalStep, peer.id != id, count == peer.remainingKnownTokens {
+                        // Only a later grid cell must fit the residual budget.
+                        let cost = gridUsed ? min(shiftedCost ?? .max, max(0, extra - budget)) : 0
+                        earlyFinishes[key] = min(earlyFinishes[key] ?? .max, cost)
+                    }
                     if finalStep {
                         guard let total = Self.projectionAdd(projectedPrefillTokens, count) else {
                             return .unbounded(reason: .projectionArithmetic)
@@ -1689,8 +1735,22 @@ extension SchedulerV2 {
                 }
                 if !hidden.isEmpty {
                     projectedCapacityOperations.append(.beginAlternative)
+                    if finalStep, let shiftedCost, shiftedCost > 0, hidden.count == 1,
+                        extra > budget, wholeCell(hidden[0].0, grid: grid),
+                        hidden[0].1 == hidden[0].0.remainingKnownTokens, waitingIDs.count == 1,
+                        shifted.allSatisfy({ rows[$0.id]?.maxTokens == 1 })
+                    {
+                        // The peer needs room either now or on a previous step.
+                        // A narrower batch need not save any shaped service.
+                        let required = extra - budget
+                        let stillNeeded = max(0, required - freed)
+                        terminalTradeoff = .init(
+                            prompt: extra, width: nil,
+                            deficit: stillNeeded + min(shiftedCost, required - stillNeeded))
+                    }
                     // With one decoder the entire deficit must come from it.
-                    if decodes.count == 1, let decoder = decodes.first, extra > budget,
+                    if shifted.isEmpty, decodes.count == 1, let decoder = decodes.first,
+                        extra > budget,
                         extra <= prefillHeadroom()
                     {
                         let deficit = extra - budget
@@ -1712,8 +1772,20 @@ extension SchedulerV2 {
                                 count: deficit)
                         else { return .unbounded(reason: .invalidPrefixReservation) }
                     }
-                    var mixedRoom = prefillHeadroom()
+                    var mixedRoom = headroom
+                    var prefix = 0
+                    var unshiftedSlots = config.maxConcurrentRequests - runningIDs.count + retired
+                    var releasedEarlier = false
                     for (peer, count) in hidden {
+                        prefix += count
+                        unshiftedSlots -= 1
+                        if !releasedEarlier, shifted.count == 1, let earlier = shifted.first,
+                            rows[earlier.id]?.maxTokens == 1,
+                            prefix > budget + slack || unshiftedSlots < 0
+                        {
+                            projectedCapacityOperations.append(.release(earlier.id))
+                            releasedEarlier = true
+                        }
                         // Check the mixed prefix before releasing the decoders for
                         // the first cell that fits only in a prompt-only plan.
                         if count > mixedRoom {
@@ -1739,6 +1811,43 @@ extension SchedulerV2 {
                     let gaps = waitingIDs[waitingIndex...].drop { $0 != peer.id }.prefix {
                         $0 != id
                     }.count
+                    // If the next prompt turn is guaranteed to seat both the
+                    // waiter and the target, its early decode shares the holds.
+                    if gaps == 1, waitingIDs[waitingIndex] == peer.id, let target = rows[id],
+                        wholeCell(target, grid: grid),
+                        let throughHolds = Self.projectionAdd(
+                            projectedSteps, decodeStepsBetweenChunks),
+                        prefillCap == nil, promptRowsAssigned > 0,
+                        runningIDs.count + 2 <= config.maxConcurrentRequests,
+                        let width = verifyWidth,
+                        width <= (baseBudget - count - target.remainingKnownTokens)
+                            / max(1, runningIDs.count),
+                        assignments.allSatisfy({
+                            $0.decodeCount > 0
+                                || $0.count >= $0.knownTokensBeforeStep - $0.startComputedTokens
+                        }),
+                        decodes.contains(where: { decoder in
+                            guard let rec = record(for: decoder.id) else { return false }
+                            return rec.request.stopTokens.isEmpty && rec.request.stopStrings.isEmpty
+                                && rec.request.tokenConstraint == nil
+                                && rec.request.reasoningBudget == nil
+                                && (rec.request.maxTokens - rec.generatedTokenCount) / width
+                                    > throughHolds
+                        })
+                    {
+                        let deficit =
+                            projectedSteps == 1 && hidden.count == 1
+                            ? earlyFinishes[peer.id] ?? 0 : 0
+                        earlyDecoders[peer.id] = (peer.maxTokens - 1, deficit)
+                        guard
+                            let growth = Self.projectionMultiply(
+                                width, 1 + decodeStepsBetweenChunks),
+                            appendCapacityReservation(
+                                id: peer.id, start: peer.promptTokens,
+                                count: min(growth, peer.maxTokens - 1))
+                        else { return .unbounded(reason: .projectionArithmetic) }
+                        continue
+                    }
                     guard let width = verifyWidth,
                         let holds = Self.projectionMultiply(gaps, decodeStepsBetweenChunks),
                         let steps = Self.projectionAdd(1, holds),

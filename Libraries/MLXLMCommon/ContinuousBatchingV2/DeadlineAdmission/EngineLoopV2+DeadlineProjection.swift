@@ -141,15 +141,16 @@ extension EngineLoopV2 {
         // Either the last cell waits or the decoder surrenders its deficit.
         // Compare both costs at the actual phase rates, not a uniform token rate.
         if let trade = work.terminalTradeoff, policy.nativeTargetPrefill == nil,
+            trade.width != nil || !policy.chargesDecodePerBatch,
             let prefill = fallbackPrefill, let decode = fallbackDecode,
             let withoutPeer = phaseSeconds(
                 tokens: work.prefillTokens - trade.prompt,
                 rate: policy.conservativePrefillTokensPerSecond)
         {
             var saved = Double(trade.deficit)
-            if let shape = policy.decodeRateShape, shape.isValid {
-                let full = max(1, Double(trade.width) / shape.stepWidth)
-                let narrow = max(1, Double(trade.width - trade.deficit) / shape.stepWidth)
+            if let width = trade.width, let shape = policy.decodeRateShape, shape.isValid {
+                let full = max(1, Double(width) / shape.stepWidth)
+                let narrow = max(1, Double(width - trade.deficit) / shape.stepWidth)
                 saved = (full - narrow) * shape.tokensPerStep
             }
             if let narrow = weightedPhaseSeconds(
