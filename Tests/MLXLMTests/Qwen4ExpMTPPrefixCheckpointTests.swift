@@ -199,7 +199,9 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
                 committedTargetHidden: MLXArray.zeros([1, 0, 64], dtype: .bfloat16))
         }
         let primed = try assistant.snapshotRequestState(donor)
-        #expect(primed.cacheLayers[0].offset == 1 && primed.logicalInputBase == 3)
+        let carryOnly = Qwen4ExpMTPPriming.skipsColdPromptReplay()
+        #expect(primed.cacheLayers[0].offset == (carryOnly ? 1 : 4))
+        #expect(primed.logicalInputBase == (carryOnly ? 3 : 0))
         #expect(primed.committedInputCount == 4)
         let resumed = try assistant.restoreRequestState(from: primed)
         let next = draft(assistant, donor, seed: 6)
