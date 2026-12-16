@@ -461,7 +461,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         XCTAssertTrue(row.requiresWholePrefill)
         XCTAssertFalse(try XCTUnwrap(s.record(for: peer.id)).requiresWholePrefill)
         guard case .bounded(let selected, _) = work else { return XCTFail("missing fallback") }
-        XCTAssertEqual(selected.decodeTokens, 100)
+        XCTAssertEqual(selected.decodeTokens, 105)  // 20 peer turns and one whole target
         clock.advance(seconds: 1)
         XCTAssertFalse(fits())
     }
@@ -568,6 +568,117 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         s.speculationPlanner = { _ in 0 }
         s.speculationDraftTokenUpperBound = 3
         return (s, ledger)
+    }
+
+    func testGuaranteeCoversDecoderGrowthUntilCellCompletion() throws {
+        for grid in [2_048, 4_096] {
+            for tokens in [340, 512] {
+                let (s, ledger) = pressureScheduler(grid: grid, tokens: tokens)
+                _ = try decodingRow(s, maxTokens: 100)
+                let target = try enqueue(s, length: 321)
+                let row = try XCTUnwrap(s.record(for: target.id))
+                for whole in [false, true] {
+                    row.requiresWholePrefill = whole
+                    guard
+                        case .bounded(let work, let ops) = s.firstTokenWorkProjection(
+                            for: target.id)
+                    else { return XCTFail("expected priced work") }
+                    XCTAssertEqual(work.decodeTokens, whole ? 4 : 80)
+                    XCTAssertEqual(
+                        ledger.canGuarantee(projectedOperations: ops), whole || tokens == 512)
+                }
+            }
+        }
+    }
+
+    func testNarrowVerifyCanSeatSlicedPeerAfterExemptTarget() throws {
+        for grid in [2_048, 4_096] {
+            let s = scheduler(alignment: nil, budget: 386, chunk: grid, partialPrefills: 1)
+            s.fixedPrefillChunkGrid = grid
+            s.disarmsSoloStripe = true
+            s.mixedPrefillLayers = 2
+            _ = try decodingRow(s)
+            s.speculationPlanner = { _ in 0 }
+            s.speculationDraftTokenUpperBound = 3
+            let target = try enqueue(s, length: 64)
+            let peer = try enqueue(s, length: 321)
+            let forecast = s.firstTokenWorkProjection(for: target.id)
+            try assertCoversSlice(forecast, prefill: 385, width: 4)
+            guard case .bounded(_, let ops) = forecast else { return XCTFail("missing forecast") }
+            XCTAssertTrue(
+                ops.contains {
+                    if case .reserve(let r) = $0 {
+                        return r.id == peer.id && r.additionalTokens == 321
+                    }
+                    return false
+                })
+            XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1, 64, 321])
+        }
+    }
+
+    func testEarlyDecoderSpacingCoversSlicedWholeAndExemptTargets() throws {
+        for grid in [2_048, 4_096] {
+            for spacing in [0, 2] {
+                for warm in [false, true] {
+                    for peer in [false, true] {
+                        try checkEarlyDecoder(grid: grid, spacing: spacing, warm: warm, peer: peer)
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkEarlyDecoder(grid: Int, spacing: Int, warm: Bool, peer: Bool) throws {
+        for width in [warm ? 127 : 320, 321] {
+            var config = CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 385,
+                prefillChunkSize: grid, maxConcurrentPartialPrefills: 1)
+            config.decodeStepsBetweenPrefillChunks = spacing
+            let s = SchedulerV2(config: config)
+            s.fixedPrefillChunkGrid = grid
+            s.disarmsSoloStripe = true
+            s.mixedPrefillLayers = 2
+            let decoder = try decodingRow(s, maxTokens: 2)
+            s.speculationPlanner = { _ in 0 }
+            s.speculationDraftTokenUpperBound = 3
+            let first = try enqueue(s, length: 320, maxTokens: 1)
+            let early = try enqueue(s, length: 64, maxTokens: 500)
+            if peer { try enqueue(s, length: 321, maxTokens: 1) }
+            let start = warm ? grid : 0
+            let target = try enqueue(s, length: start + width)
+            let row = try XCTUnwrap(s.record(for: target.id))
+            if warm {
+                row.prefixReusePlan = try XCTUnwrap(
+                    CBv2PrefixReuseCapability.derive(
+                        layerKinds: CBv2SchedFixtures.tinyLayerKinds(), backend: .pagedFP16
+                    ).plan(matchedBoundary: grid))
+                row.numComputedTokens = grid
+            }
+            let shape = CBv2DecodeRateShape(batchRows: 3, tokensPerStep: 1, stepWidth: 4)
+            for whole in [false, true] {
+                row.requiresWholePrefill = whole
+                guard
+                    case .bounded(let work, _) = s.firstTokenWorkProjection(
+                        for: target.id,
+                        unmaterializedPrefixAdoption: warm, mirrorsSpeculationDepth: true)
+                else { return XCTFail("expected priced work") }
+                let turns = 1 + (peer ? 20 : 0) + (whole || width < 321 ? 1 : 20)
+                let live = turns + (turns - 1) * spacing
+                XCTAssertGreaterThanOrEqual(
+                    try XCTUnwrap(work.batchDecodeTokens(rate: shape)), Double(live))
+                XCTAssertGreaterThanOrEqual(work.decodeTokens, live * 3 * 4)
+            }
+            XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1, 320, 64])
+            s.finish(id: decoder.id, reason: .length)
+            s.finish(id: first.id, reason: .length)
+            s.markPendingSamples(ids: [early.id])
+            s.recordSampled(id: early.id, token: 4)
+            for _ in 0 ..< spacing {
+                let hold = s.plan()
+                XCTAssertEqual(hold.assignments.map(\.id), [early.id])
+                CBv2SchedSim.confirm(s, plan: hold)
+            }
+        }
     }
 
     func testPressureOnTurnTenCannotEvictSuspendedCell() throws {

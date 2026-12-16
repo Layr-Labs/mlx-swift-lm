@@ -440,6 +440,20 @@ extension SchedulerV2 {
             return true
         }
 
+        let slicing = mixedPrefillLayers > 0 && config.maxConcurrentRequests > 1
+        let snapshot = running + waiting
+        let hasPeerPrompt =
+            slicing
+            && snapshot.contains {
+                $0.id != id && !$0.isPaused && !$0.cancelRequested
+                    && $0.numComputedTokens < $0.request.promptTokens.count
+            }
+        let drafts =
+            speculationDraftTokenUpperBound
+            ?? (speculationPlanner == nil ? 0 : CBv2MTPConfig.testedMaxDraftTokens)
+        let verifyWidth = Self.projectionAdd(1, max(0, drafts))
+        var cadenceSteps = 0
+
         // A sliced step prepays its decode-only spacing. Still simulate those
         // steps for cursor and capacity changes, but charge their time once.
         var prepaidSpacing = 0
@@ -468,15 +482,31 @@ extension SchedulerV2 {
                         assignment.count >= assignment.knownTokensBeforeStep
                         - assignment.startComputedTokens
                 }
-                if future, mixedPrefillLayers > 0, config.maxConcurrentRequests > 1,
-                    assignment.prefillCount > 1,
-                    let rec = record(for: assignment.id),
-                    canSlicePrefill(
-                        rec, start: assignment.startComputedTokens,
-                        width: assignment.prefillCount, sharing: true)
+                if future, slicing, assignment.prefillCount > 0,
+                    let rec = record(for: assignment.id)
                 {
+                    // Narrower live verifies can separate packed prompts or turn
+                    // an earlier waiter into a decoder before a whole cell.
+                    let start = assignment.startComputedTokens
+                    let width = assignment.prefillCount
+                    let grid = max(1, fixedPrefillChunkGrid ?? width)
+                    let first = min(width, grid - start % grid)
+                    let remaining = width - first
                     let turns = 1 + (CBv2PrefillLayerSlice.a3bLayerCount - 1) / mixedPrefillLayers
-                    guard let total = Self.projectionAdd(sliceTurns, turns) else { return false }
+                    func cost(_ offset: Int, _ count: Int) -> Int {
+                        guard count > 0 else { return 0 }
+                        return canSlicePrefill(rec, start: offset, width: count, sharing: true)
+                            ? turns : (hasPeerPrompt ? 1 : 0)
+                    }
+                    // Bound both a grouped assignment and its individual grid cells.
+                    guard
+                        let middle = Self.projectionMultiply(
+                            remaining / grid, cost(start + first, grid)),
+                        let edges = Self.projectionAdd(
+                            cost(start, first), cost(start + first, remaining % grid)),
+                        let split = Self.projectionAdd(middle, edges),
+                        let total = Self.projectionAdd(sliceTurns, max(split, cost(start, width)))
+                    else { return false }
                     sliceTurns = total
                 }
                 if assignment.decodeCount > 0 {
@@ -489,16 +519,15 @@ extension SchedulerV2 {
                 // Any turn may share with a full verify cohort, even on an idle
                 // slot. Replace this step's predicted decode, don't add it twice.
                 decodeRows = config.maxConcurrentRequests - 1
-                let drafts =
-                    speculationDraftTokenUpperBound
-                    ?? (speculationPlanner == nil ? 0 : CBv2MTPConfig.testedMaxDraftTokens)
-                guard let width = Self.projectionAdd(1, max(0, drafts)),
+                guard let width = verifyWidth,
                     let holds = Self.projectionMultiply(
                         sliceTurns - (samplesTarget ? 1 : 0), decodeStepsBetweenChunks),
                     let total = Self.projectionAdd(sliceTurns, holds),
+                    let cumulative = Self.projectionAdd(cadenceSteps, total),
                     let perStep = Self.projectionMultiply(decodeRows, width),
                     let tokens = Self.projectionMultiply(perStep, total)
                 else { return false }
+                cadenceSteps = cumulative
                 widestDecode = width
                 steps = total
                 decodeTokens = tokens
@@ -553,8 +582,57 @@ extension SchedulerV2 {
             return true
         }
 
+        var rows: [CBv2RequestID: CBv2ProjectionRow] = [:]
         func boundedProjection() -> CBv2FirstTokenWorkProjection {
-            .bounded(
+            // A smaller live draft can also seat a peer the ceiling plan never
+            // visits. Price its remaining cells without predicting queue order.
+            if hasPeerPrompt {
+                for rec in snapshot where rec.id != id && !rec.isPaused && !rec.cancelRequested {
+                    guard let peer = rows[rec.id], peer.computedTokens < peer.promptTokens else {
+                        continue
+                    }
+                    let count = peer.promptTokens - peer.computedTokens
+                    let held =
+                        peer.computedTokens == rec.numComputedTokens
+                        ? rec.prefillSlice?.width ?? 0 : 0
+                    guard
+                        let assignment = projectionAssignment(id: rec.id, count: count, row: peer),
+                        chargeStep([assignment], future: true),
+                        held <= count,
+                        held == count
+                            || appendCapacityReservation(
+                                id: rec.id, start: peer.computedTokens + held, count: count - held)
+                    else { return .unbounded(reason: .projectionArithmetic) }
+                }
+            }
+            if cadenceSteps > 0 {
+                // Hold the snapshot through the peak. Each potential decoder
+                // can retain every verify, up to its output budget plus scratch.
+                guard let width = verifyWidth,
+                    let growth = Self.projectionMultiply(cadenceSteps, width)
+                else { return .unbounded(reason: .projectionArithmetic) }
+                projectedCapacityOperations.removeAll {
+                    if case .release = $0 { return true }
+                    return false
+                }
+                for rec in snapshot where rec.id != id && !rec.isPaused && !rec.cancelRequested {
+                    let generated = max(1, rec.generatedTokenCount)
+                    guard rec.request.maxTokens > generated else { continue }
+                    let remaining = rec.request.maxTokens - generated
+                    let count = min(growth, Self.projectionAdd(remaining, width - 1) ?? Int.max)
+                    let start = rec.request.promptTokens.count
+                    let tokens = rec.capacityTokensForChunk(start: start, count: count)
+                    let bytes =
+                        rec.prefixReusePlan?.capacityBytesForChunk(start: start, count: count) ?? 0
+                    if tokens > 0 || bytes > 0 {
+                        projectedCapacityOperations.append(
+                            .reserve(
+                                .init(
+                                    id: rec.id, additionalTokens: tokens, additionalBytes: bytes)))
+                    }
+                }
+            }
+            return .bounded(
                 work: CBv2FirstTokenScheduledWork(
                     prefillTokens: projectedPrefillTokens,
                     decodeTokens: projectedDecodeTokens,
@@ -564,8 +642,7 @@ extension SchedulerV2 {
                 capacityOperations: projectedCapacityOperations)
         }
 
-        var rows: [CBv2RequestID: CBv2ProjectionRow] = [:]
-        for rec in running + waiting {
+        for rec in snapshot {
             let assigned = inFlightByID[rec.id, default: 0]
             guard rec.numComputedTokens >= assigned else {
                 return .unbounded(reason: .inconsistentTokenCursor)
