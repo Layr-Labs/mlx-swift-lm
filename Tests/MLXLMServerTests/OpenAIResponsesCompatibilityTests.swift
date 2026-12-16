@@ -362,6 +362,38 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(failed.error?.code == "tool_noncompliance")
     }
 
+    @Test func streamedJSONCannotRecoverOrStoreExtraText() async throws {
+        for format in [
+            OpenAIResponseTextFormat(type: .jsonObject),
+            .init(type: .jsonSchema, name: "city", schema: .object(["type": .string("object")])),
+        ] {
+            let request = OpenAIResponseRequest(
+                model: "qwen4-test", input: .text("return json"), stream: true,
+                text: .init(format: format))
+            let object = #"{"city":"San Francisco"}"#
+            for (first, last) in [("```json\n" + object, "\n```"), (object, " trailing junk")] {
+                let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
+                    .content(first), .content(last), .info(info(prompt: 4, output: 4)),
+                ]))
+                let frames = try await collect(service.streamResponseFrames(request: request))
+                let events = try decode(frames)
+                #expect(events.last?["type"] as? String == "response.failed")
+                #expect(!frames.joined().contains("response.completed"))
+                let failed = try finalResponse(events)
+                await #expect(throws: MLXOpenAIServiceError.responseNotFound(failed.id)) {
+                    try await service.retrieveResponse(id: failed.id)
+                }
+            }
+            let valid = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
+                .content(" \n" + object + "\t"), .info(info(prompt: 4, output: 4)),
+            ]))
+            let frames = try await collect(valid.streamResponseFrames(request: request))
+            let result = try finalResponse(decode(frames))
+            #expect(result.status == .completed)
+            #expect(try await valid.retrieveResponse(id: result.id) == result)
+        }
+    }
+
     @Test func responsesTextFormatNormalizesCollectedOutputAndKeepsIncompleteAndCalls() async throws
     {
         let request = OpenAIResponseRequest(

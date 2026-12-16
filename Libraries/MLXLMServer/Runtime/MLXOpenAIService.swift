@@ -393,7 +393,9 @@ public struct MLXOpenAIService: Sendable {
                     }
                     do {
                         let response = try writer.fail(error)
-                        if request.store != false { await responseStore.save(response) }
+                        if request.store != false, generationRequest.responseFormat?.requiresJSONOutput != true {
+                            await responseStore.save(response)
+                        }
                         for frame in writer.takeFrames() { continuation.yield(frame) }
                         continuation.finish()
                     } catch {
