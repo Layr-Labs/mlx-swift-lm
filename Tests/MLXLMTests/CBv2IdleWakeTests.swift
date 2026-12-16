@@ -209,8 +209,9 @@ final class CBv2IdleWakeTests: XCTestCase {
         XCTAssertEqual(results[0], results[1])
     }
 
-    /// The backoff: over ~1 s of true idle the live recheck fires ~100 times in
-    /// its first 100 ms (1 ms), then every 25 ms, instead of ~1,000 times.
+    /// The 25 ms backoff stage (long backoff off): after the first 100 ms of
+    /// true idle the live recheck fires about 40 times a second instead of
+    /// every 1 ms (~1,000).
     func testIdleRechecksBackOff() async throws {
         let engine = try engine(kicks: true, idleInterval: 0.001, longBackoff: false)
         try await Task.sleep(nanoseconds: 300_000_000)
@@ -219,6 +220,35 @@ final class CBv2IdleWakeTests: XCTestCase {
         let fires = engine.loopForTesting.idleRecheckFireCountForTesting - before
         XCTAssertGreaterThan(fires, 20)
         XCTAssertLessThan(fires, 80, "\(fires) rechecks in 1 s of backed-off idle")
+        await engine.shutdown()
+    }
+
+    /// The stage thresholds in the default configuration: 100 ms of true idle
+    /// enters the 25 ms stage and 1 s enters the 200 ms long-backoff stage.
+    func testIdleRecheckBackoffThresholds() {
+        XCTAssertEqual(EngineLoopV2.idleWakeBackoffAfterNanos, 100_000_000)
+        XCTAssertEqual(EngineLoopV2.idleWakeBackoffSeconds, 0.025)
+        XCTAssertEqual(EngineLoopV2.idleWakeLongBackoffAfterNanos, 1_000_000_000)
+        XCTAssertEqual(EngineLoopV2.idleWakeLongBackoffSeconds, 0.2)
+    }
+
+    /// With the default long backoff, the 25 ms stage holds through the first
+    /// second of true idle (an 800 ms window ending near 1 s fires ~32 times),
+    /// and the 200 ms stage takes over after 1 s.
+    func testDefaultLongBackoffStartsAfterOneSecond() async throws {
+        let engine = try engine(kicks: true, idleInterval: 0.001)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let before = engine.loopForTesting.idleRecheckFireCountForTesting
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let early = engine.loopForTesting.idleRecheckFireCountForTesting - before
+        XCTAssertGreaterThan(early, 10)
+        XCTAssertLessThan(early, 60)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let after = engine.loopForTesting.idleRecheckFireCountForTesting
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let late = engine.loopForTesting.idleRecheckFireCountForTesting - after
+        XCTAssertGreaterThanOrEqual(late, 2)
+        XCTAssertLessThanOrEqual(late, 8, "\(late) rechecks in 800 ms after 1 s idle")
         await engine.shutdown()
     }
 
