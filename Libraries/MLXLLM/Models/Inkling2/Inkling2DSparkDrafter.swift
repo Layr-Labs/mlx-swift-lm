@@ -1045,6 +1045,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     /// Rounds drafted with a coupled selection (tests).
     var coupledRoundCountForTesting = 0
+    var postVerifySpeculationCountForTesting = 0
+    var postVerifySpeculationAdoptedCountForTesting = 0
 
     private func draftBlock(
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
@@ -1083,6 +1085,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 matched = true
             }
             if matched {
+                postVerifySpeculationAdoptedCountForTesting += 1
                 s.speculation = nil
                 s.rowCount = nil
                 s.siblingFlag = nil
@@ -1584,7 +1587,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
                 let curSib =
                     ((k == 2 || (k == 3 && Inkling2SiblingVerify.k3Enabled))
-                        && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive)
+                        && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+                        && Inkling2DecodeSwitches.paged8Active)
                     ? s.siblingFlag : nil
                 let s0 = start - contiguous.basePositions[0]
                 let s1 = start - contiguous.basePositions[1]
@@ -1614,6 +1618,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                     verifyDepth: k, blockDepth: depth, startWritten: start, ids: ids,
                     rowCount: nextRowCount, siblingFlag: nextSiblingFlag, sibAware: curSib != nil,
                     projectedKV: nil, nextContiguousKeys: kBufs, nextContiguousValues: vBufs)
+                postVerifySpeculationCountForTesting += 1
                 var roots: [MLXArray] = [ids]
                 roots.append(contentsOf: fused.metas)
                 if let nextRowCount { roots.append(nextRowCount) }
@@ -1659,6 +1664,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
                 rowCount: nextRowCount,
                 siblingFlag: nextSiblingFlag, sibAware: false,
                 projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
+            postVerifySpeculationCountForTesting += 1
             var roots: [MLXArray] = [ids]
             roots.append(contentsOf: nextKeys)
             roots.append(contentsOf: nextValues)
@@ -1708,6 +1714,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             rowCount: nextRowCount,
             siblingFlag: nextSiblingFlag, sibAware: false,
             projectedKV: projectedKV, nextContiguousKeys: nil, nextContiguousValues: nil)
+        postVerifySpeculationCountForTesting += 1
         var roots: [MLXArray] = [ids]
         for kv in projectedKV { roots.append(contentsOf: [kv.keys, kv.values]) }
         if let nextRowCount { roots.append(nextRowCount) }
@@ -1780,6 +1787,7 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             projectedKV: nil, nextContiguousKeys: nextKeys, nextContiguousValues: nextValues)
         spec.afterLookup = true
         s.speculation = spec
+        postVerifySpeculationCountForTesting += 1
         var roots: [MLXArray] = [ids]
         roots.append(contentsOf: nextKeys)
         roots.append(contentsOf: nextValues)
@@ -1835,7 +1843,10 @@ extension Inkling2DSparkDrafter: CBv2MTPVerificationRowLimitProvider {
 
 extension Inkling2DSparkDrafter: CBv2MTPSiblingFlagProvider {
     public func verificationSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray? {
-        guard Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive else { return nil }
+        guard
+            Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+                && Inkling2DecodeSwitches.paged8Active
+        else { return nil }
         return state(requestState).siblingFlag
     }
 
@@ -1864,6 +1875,7 @@ extension Inkling2DSparkDrafter: CBv2MTPExternalDraftBypassing {
         {
             contiguous.installSpeculated(
                 keys: nextKeys, values: nextValues, advanceBy: accepted + 1)
+            postVerifySpeculationAdoptedCountForTesting += 1
             s.speculation = nil
             s.rowCount = nil
             s.siblingFlag = nil

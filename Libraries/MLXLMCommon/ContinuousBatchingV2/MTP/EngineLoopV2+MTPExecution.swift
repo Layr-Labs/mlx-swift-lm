@@ -1477,6 +1477,9 @@ extension EngineLoopV2 {
             verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
             !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling),
             verifyRows[0].rec.request.sampling.logitBias.isEmpty,
+            rowMetadata[0].storageRows.allSatisfy({
+                $0.supportsSiblingVerification(appending: k + 1)
+            }),
             let state = rowMetadata[0].assistantState,
             let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider
         {
@@ -1498,8 +1501,14 @@ extension EngineLoopV2 {
             CBv2StepProfiler.record(
                 "v2.mtp.verify.build", seconds: CFAbsoluteTimeGetCurrent() - verifyStart)
         }
+        if siblingFlag != nil {
+            precondition(
+                target.shortlist == nil && target.accept == nil,
+                "CBv2 MTP sibling verification cannot combine siblingFlag with shortlist/typical-accept packets"
+            )
+        }
         let acceptancePacket: MLXArray
-        let hasSiblingFlag = siblingFlag != nil && target.shortlist == nil && target.accept == nil
+        let hasSiblingFlag = siblingFlag != nil
         if target.shortlist == nil, target.accept == nil, let flags = target.nonFinite,
             draftIDs.ndim == 2, draftIDs.dtype == .int32,
             target.scores.ndim == 1, target.scores.dtype == .int32,

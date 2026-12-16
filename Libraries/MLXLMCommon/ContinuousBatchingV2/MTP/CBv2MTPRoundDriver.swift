@@ -1046,12 +1046,11 @@ final class CBv2MTPRoundDriver {
     }
 
     /// Single-row DSpark burst depth streak (`DARKBLOOM_INKLING2_BURST_STREAK`,
-    /// default `3`). A zero threshold holds learned proposals at 2; a negative
-    /// threshold disables burst depth.
-    private static let burstThreshold: Int = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_BURST_STREAK"]
-        return raw.flatMap(Int.init) ?? 3
-    }()
+    /// default `-1` = OFF for SDK safety). Setting `0` holds learned proposals
+    /// at 2; a positive threshold `N` (e.g. `3`) promotes depth 2 -> 3 after
+    /// `N` consecutive accepted rounds.
+    private static let burstThreshold: Int =
+        CBv2MTPEnv.int("DARKBLOOM_INKLING2_BURST_STREAK") ?? -1
 
     var usesBurstDepth: Bool {
         Self.burstThreshold >= 0 && CBv2MTPFastAdaptiveConfig.envAdaptiveDepth == nil

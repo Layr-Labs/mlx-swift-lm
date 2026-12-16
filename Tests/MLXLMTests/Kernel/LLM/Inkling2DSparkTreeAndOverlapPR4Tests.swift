@@ -91,7 +91,7 @@ extension KernelTests {
             let visits = [1, 5, 8, 10]
             let configuration = Inkling2DSparkConfiguration(
                 hiddenSize: 128, numHiddenLayers: 3, numAttentionHeads: 2, numKeyValueHeads: 1,
-                headDim: 64, intermediateSize: 64, localLayerIds: [0, 2], slidingWindowSize: 16,
+                headDim: 64, intermediateSize: 64, localLayerIds: [0, 2], slidingWindowSize: 64,
                 blockSize: 8, markovRank: 16, targetLayerIds: visits, vocabularySize: 60,
                 paddedVocabularySize: 64, finalLogitSoftcapping: 30, targetLayerVisits: 10)
             try configuration.validate()
@@ -131,7 +131,8 @@ extension KernelTests {
                 admissionConfig: .init(watermarkFraction: 0),
                 mtpDrafter: drafter,
                 mtpConfig: drafter == nil
-                    ? .init() : Inkling2DSparkDrafter.defaultMTPConfig(adaptive: false))
+                    ? .init()
+                    : Inkling2DSparkDrafter.defaultMTPConfig(maxDraftTokens: 3, adaptive: false))
         }
 
         /// Propagates Inkling2 `@TaskLocal` switch overrides onto `EngineLoopV2.engineQueue`
@@ -143,6 +144,8 @@ extension KernelTests {
             dsparkVQ: Bool? = nil,
             dsparkQ4: Bool? = nil,
             overlap: Bool? = nil,
+            postVerifySpec: Bool? = nil,
+            paged8: Bool? = nil,
             promptSAM: Bool? = nil,
             partitionTarget: Int? = nil,
             _ body: () async throws -> T
@@ -153,7 +156,13 @@ extension KernelTests {
                         Inkling2DSparkShortlist.$enabledOverride.withValue(shortlist) {
                             Inkling2CertifiedHead.$dsparkVQOverride.withValue(dsparkVQ) {
                                 Inkling2CertifiedHead.$dsparkQ4Override.withValue(dsparkQ4) {
-                                    step()
+                                    Inkling2DecodeSwitches.$paged8Override.withValue(paged8) {
+                                        Inkling2DSparkDrafter.$postVerifySpecOverride.withValue(
+                                            postVerifySpec
+                                        ) {
+                                            step()
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -161,24 +170,37 @@ extension KernelTests {
                 }
             }
             return try await CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlap) {
-                try await CBv2PromptSAM.$enabledOverride.withValue(promptSAM) {
-                    try await PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
-                        partitionTarget
-                    ) {
-                        try await Inkling2SiblingVerify.$enabledOverride.withValue(siblingVerify) {
-                            try await Inkling2RowSkip.$enabledOverride.withValue(rowSkip) {
-                                try await Inkling2DSparkShortlist.$enabledOverride.withValue(
-                                    shortlist
+                try await EngineLoopV2.$mtpPostVerifySpeculationOverride.withValue(postVerifySpec) {
+                    try await CBv2PromptSAM.$enabledOverride.withValue(promptSAM) {
+                        try await PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
+                            partitionTarget
+                        ) {
+                            try await Inkling2DecodeSwitches.$paged8Override.withValue(paged8) {
+                                try await Inkling2DSparkDrafter.$postVerifySpecOverride.withValue(
+                                    postVerifySpec
                                 ) {
-                                    try await Inkling2CertifiedHead.$dsparkVQOverride.withValue(
-                                        dsparkVQ
+                                    try await Inkling2SiblingVerify.$enabledOverride.withValue(
+                                        siblingVerify
                                     ) {
-                                        try await Inkling2CertifiedHead.$dsparkQ4Override.withValue(
-                                            dsparkQ4
+                                        try await Inkling2RowSkip.$enabledOverride.withValue(
+                                            rowSkip
                                         ) {
-                                            try await EngineLoopV2.$stepTaskLocalScopeForTesting
-                                                .withValue(scope) {
-                                                    try await body()
+                                            try await Inkling2DSparkShortlist.$enabledOverride
+                                                .withValue(shortlist) {
+                                                    try await Inkling2CertifiedHead
+                                                        .$dsparkVQOverride
+                                                        .withValue(dsparkVQ) {
+                                                            try await Inkling2CertifiedHead
+                                                                .$dsparkQ4Override.withValue(
+                                                                    dsparkQ4
+                                                                ) {
+                                                                    try await EngineLoopV2
+                                                                        .$stepTaskLocalScopeForTesting
+                                                                        .withValue(scope) {
+                                                                            try await body()
+                                                                        }
+                                                                }
+                                                        }
                                                 }
                                         }
                                     }
@@ -740,6 +762,16 @@ extension KernelTests {
                     #expect(!model.supportsDynamicTreeVerify(rows: 4))
                 }
             }
+            // DARKBLOOM_INKLING2_PAGED8=0 -> classic kernels ignore rowInfo[7] -> MUST fail closed.
+            PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(0) {
+                Inkling2SiblingVerify.$enabledOverride.withValue(true) {
+                    Inkling2DecodeSwitches.$paged8Override.withValue(false) {
+                        #expect(!model.supportsDynamicTreeVerify(rows: 3))
+                        #expect(!model.supportsDynamicTreeVerify(rows: 4))
+                        #expect(!adapter.supportsDynamicTreeVerify(rows: 3))
+                    }
+                }
+            }
         }
 
         @Test(arguments: [
@@ -851,17 +883,28 @@ extension KernelTests {
                 try Self.makeEngine(target, drafter: nil, rows: 4), prompts: promptsB4,
                 tokens: tokens)
 
-            // Overlap ON at B=1, B=2, B=4 matches drafter-off baseline bit-exact.
-            let onB1 = try await Self.withInkling2TaskLocals(overlap: true) {
+            // Overlap ON + DSpark device-outcome speculation ON at B=1 matches drafter-off
+            // baseline bit-exact and actually exercises DSpark post-verify speculation.
+            let drafterB1 = try Self.makeSyntheticDSparkDrafter(target: target)
+            let onB1 = try await Self.withInkling2TaskLocals(
+                overlap: true, postVerifySpec: true
+            ) {
                 try await Self.runRequests(
-                    try Self.makeEngine(
-                        target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
-                        rows: 1),
+                    try Self.makeEngine(target, drafter: drafterB1, rows: 1),
                     prompts: promptsB1, tokens: tokens)
             }
             #expect(onB1 == baseB1, "B=1 overlap ON must equal drafter-off baseline")
+            #expect(
+                drafterB1.postVerifySpeculationCountForTesting > 0,
+                "POST_VERIFY_OVERLAP=1 + DSPARK_POST_VERIFY_SPEC=1 must exercise DSpark speculation"
+            )
+            #expect(
+                drafterB1.postVerifySpeculationAdoptedCountForTesting > 0,
+                "DSpark post-verify speculation must be confirmed and adopted on subsequent rounds")
 
-            let onB2 = try await Self.withInkling2TaskLocals(overlap: true) {
+            let onB2 = try await Self.withInkling2TaskLocals(
+                overlap: true, postVerifySpec: true
+            ) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -870,7 +913,9 @@ extension KernelTests {
             }
             #expect(onB2 == baseB2, "B=2 overlap ON must equal drafter-off baseline")
 
-            let onB4 = try await Self.withInkling2TaskLocals(overlap: true) {
+            let onB4 = try await Self.withInkling2TaskLocals(
+                overlap: true, postVerifySpec: true
+            ) {
                 try await Self.runRequests(
                     try Self.makeEngine(
                         target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
@@ -880,18 +925,20 @@ extension KernelTests {
             #expect(onB4 == baseB4, "B=4 overlap ON must equal drafter-off baseline")
 
             // Rollback matrix: every PR 4 rollback switch OFF preserves exact baseline output.
-            let offOverlap = try await Self.withInkling2TaskLocals(overlap: false) {
+            let drafterOff = try Self.makeSyntheticDSparkDrafter(target: target)
+            let offOverlap = try await Self.withInkling2TaskLocals(
+                overlap: false, postVerifySpec: false
+            ) {
                 try await Self.runRequests(
-                    try Self.makeEngine(
-                        target, drafter: try Self.makeSyntheticDSparkDrafter(target: target),
-                        rows: 2),
+                    try Self.makeEngine(target, drafter: drafterOff, rows: 2),
                     prompts: promptsB2, tokens: tokens)
             }
             #expect(offOverlap == baseB2, "POST_VERIFY_OVERLAP=0 must equal baseline")
+            #expect(drafterOff.postVerifySpeculationCountForTesting == 0)
 
             let offAll = try await Self.withInkling2TaskLocals(
                 siblingVerify: false, rowSkip: false, shortlist: false, dsparkVQ: false,
-                overlap: false, promptSAM: false
+                overlap: false, postVerifySpec: false, promptSAM: false
             ) {
                 try await Self.runRequests(
                     try Self.makeEngine(
@@ -1801,6 +1848,303 @@ extension KernelTests {
                     }
                 }
             }
+        }
+
+        // MARK: 6. PR #600 review regressions (paged8/bucketed fail-closed, gauges, overlap/defer)
+
+        /// Blocker 1: Real `Inkling2Model` sibling verification MUST fail closed cleanly (exact
+        /// baseline parity, no wrong-context KV promotion, no attention trap) both when
+        /// `DARKBLOOM_INKLING2_PAGED8=0` (`paged8Override = false`) and when a row spans > 16
+        /// segments so `PagedLayerCache` dispatches `.segmentBuckets` (classic psub 1/2 kernels).
+        @Test func realInkling2ModelSiblingVerificationFailsClosedOnPaged8OffAndForcedBucketing()
+            async throws
+        {
+            let target = try Self.makeSyntheticInkling2Target(dtype: .bfloat16)
+            let vocab = target.configuration.text.vocabularySize
+            let maxTokens = 8
+
+            // Case A: DARKBLOOM_INKLING2_PAGED8=0 -> classic kernels ignore rowInfo[7] -> sibling
+            // gate fails closed cleanly with exact baseline parity.
+            let shortPrompt = [2, 7, 13, 19, 5, 11, 17, 23, 3, 9]
+            let baselineShort = try await Self.withInkling2TaskLocals(
+                paged8: false, partitionTarget: 0
+            ) {
+                try await Self.runRequests(
+                    try Self.makeEngine(target, drafter: nil, rows: 1),
+                    prompts: [shortPrompt], tokens: maxTokens)[0]
+            }
+
+            for (depth, forkMode) in [(2, Int32(1)), (3, Int32(2))] {
+                func runPaged8Off(siblingEnabled: Bool) async throws -> (
+                    tokens: [Int], accepted: Int
+                ) {
+                    try await Self.withInkling2TaskLocals(
+                        siblingVerify: siblingEnabled, paged8: false, partitionTarget: 0
+                    ) {
+                        let adapter = CBv2SteppableLanguageModelAdapter(target)
+                        let drafter = ForcedInkling2SiblingDrafter(
+                            target: target, baseline: baselineShort, vocab: vocab,
+                            depth: depth, forkMode: forkMode)
+                        let kinds = target.cbv2LayerKinds
+                        let types = Array(repeating: DType.bfloat16, count: kinds.count)
+                        let paged = try PagedKVBackend(
+                            layerKinds: kinds,
+                            config: .init(
+                                capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 64,
+                                nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                                layerDTypes: types))
+                        let storage = paged.makeLayerCaches()
+                        let caches = target.newCacheV2 { index, _ in storage[index] }
+                        let engine = EngineV2(
+                            model: adapter, layerKinds: kinds, backend: paged,
+                            cacheProvider: CBv2LayerCacheBank(caches: caches),
+                            sampler: CBv2GreedySampler(),
+                            schedulerConfig: .init(
+                                maxConcurrentRequests: 2, maxBatchedTokensPerStep: 128,
+                                prefillChunkSize: 64, maxWaiting: 4, enablePrefixCache: false),
+                            admissionConfig: .init(watermarkFraction: 0),
+                            mtpDrafter: drafter,
+                            mtpConfig: CBv2MTPConfig(
+                                enabled: true, maxDraftTokens: depth, maxSpeculativeBatch: 2,
+                                fixedDraftTokens: depth, verificationMode: .rectangularExact))
+                        let stream = try engine.submit(
+                            .init(
+                                id: .init(1), promptTokens: shortPrompt,
+                                sampling: .init(temperature: 0), maxTokens: maxTokens,
+                                prefixCacheEnabled: false))
+                        let result = try await cbv2CollectFinished(
+                            stream, timeoutSeconds: 60, expectedTokens: maxTokens)
+                        return (result.tokens, engine.mtpMetricsSnapshot()?.acceptedTokens ?? 0)
+                    }
+                }
+                let gated = try await runPaged8Off(siblingEnabled: true)
+                let control = try await runPaged8Off(siblingEnabled: false)
+                #expect(
+                    gated.tokens == baselineShort,
+                    "paged8=false depth=\(depth) fork=\(forkMode) must match baseline")
+                #expect(control.tokens == baselineShort)
+                #expect(
+                    gated.accepted == control.accepted,
+                    "paged8=false must disable sibling verification cleanly (\(gated.accepted) vs \(control.accepted))"
+                )
+            }
+
+            // Case B: Forced `.segmentBuckets` (> 16 segments).
+            // For synthetic target (headDim=64, kvHeads=2, bfloat16, pageSize=16), one page is
+            // 2 * 2 * 16 * 64 * 2 = 8,192 B. Using segmentSizeBytes = 8,192 puts 1 page (16 tokens)
+            // per segment, so a 272-token prompt spans 17 segments (> modelAttentionMaximumBindings=16),
+            // guaranteeing `.segmentBuckets` on full-attention verification steps.
+            let longPrompt = (0 ..< 272).map { 1 + (($0 * 7 + 3) % (vocab - 2)) }
+            let kinds = target.cbv2LayerKinds
+            let types = Array(repeating: DType.bfloat16, count: kinds.count)
+            func makeBucketedEngine(drafter: (any CBv2MTPDrafter)?, depth: Int) throws -> EngineV2 {
+                let paged = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: .init(
+                        capacityBytes: 8 << 20, dtype: .bfloat16, maxPrefillChunk: 128,
+                        nominalMaxSequenceLength: 512, segmentSizeBytes: 8_192,
+                        layerDTypes: types))
+                let storage = paged.makeLayerCaches()
+                let caches = target.newCacheV2 { index, _ in storage[index] }
+                return EngineV2(
+                    model: CBv2SteppableLanguageModelAdapter(target), layerKinds: kinds,
+                    backend: paged, cacheProvider: CBv2LayerCacheBank(caches: caches),
+                    sampler: CBv2GreedySampler(),
+                    schedulerConfig: .init(
+                        maxConcurrentRequests: 2, maxBatchedTokensPerStep: 256,
+                        prefillChunkSize: 128, maxWaiting: 4, enablePrefixCache: false),
+                    admissionConfig: .init(watermarkFraction: 0),
+                    mtpDrafter: drafter,
+                    mtpConfig: drafter == nil
+                        ? .init()
+                        : CBv2MTPConfig(
+                            enabled: true, maxDraftTokens: depth, maxSpeculativeBatch: 2,
+                            fixedDraftTokens: depth, verificationMode: .rectangularExact))
+            }
+
+            let baselineBucketed = try await Self.withInkling2TaskLocals(
+                paged8: true, partitionTarget: 0
+            ) {
+                try await Self.runRequests(
+                    try makeBucketedEngine(drafter: nil, depth: 0),
+                    prompts: [longPrompt], tokens: maxTokens)[0]
+            }
+
+            func runBucketed(siblingEnabled: Bool) async throws -> (
+                tokens: [Int], accepted: Int, buckets: Int
+            ) {
+                PagedLayerCache.modelAttentionCounters.reset()
+                return try await Self.withInkling2TaskLocals(
+                    siblingVerify: siblingEnabled, paged8: true, partitionTarget: 0
+                ) {
+                    let drafter = ForcedInkling2SiblingDrafter(
+                        target: target, baseline: baselineBucketed, vocab: vocab,
+                        depth: 2, forkMode: 1)
+                    let engine = try makeBucketedEngine(drafter: drafter, depth: 2)
+                    let stream = try engine.submit(
+                        .init(
+                            id: .init(1), promptTokens: longPrompt,
+                            sampling: .init(temperature: 0), maxTokens: maxTokens,
+                            prefixCacheEnabled: false))
+                    let result = try await cbv2CollectFinished(
+                        stream, timeoutSeconds: 60, expectedTokens: maxTokens)
+                    let buckets = PagedLayerCache.modelAttentionCounters.snapshot.buckets
+                    return (
+                        result.tokens, engine.mtpMetricsSnapshot()?.acceptedTokens ?? 0, buckets
+                    )
+                }
+            }
+
+            let bucketedOn = try await runBucketed(siblingEnabled: true)
+            let bucketedOff = try await runBucketed(siblingEnabled: false)
+            #expect(
+                bucketedOn.buckets > 0,
+                "Test must exercise .segmentBuckets on full-attention verification steps")
+            #expect(
+                bucketedOn.tokens == baselineBucketed,
+                "Bucketed sibling-enabled run must match baseline bit-exact")
+            #expect(bucketedOff.tokens == baselineBucketed)
+            #expect(
+                bucketedOn.accepted == bucketedOff.accepted,
+                "Bucketed rows (>16 segments) must fail closed for sibling verification (\(bucketedOn.accepted) vs \(bucketedOff.accepted))"
+            )
+        }
+
+        /// Blocker 2: Single-stream MTP verify steps with default switches MUST publish live
+        /// `capacity()` gauges on every step (KV usage, active tokens, and monotonic `stepsExecuted`
+        /// must not freeze during single-stream generation).
+        @Test func singleStreamMTPVerifyPublishesCapacityGaugesWithDefaultSwitches() async throws {
+            let target = try Self.makeSyntheticInkling2Target(dtype: .bfloat16)
+            let drafter = try Self.makeSyntheticDSparkDrafter(target: target)
+            let prompt = [2, 7, 13, 19, 5, 11, 17, 23, 3, 9]
+            let maxTokens = 16
+
+            let snapshots: [CBv2CapacitySnapshot] = try await Self.withInkling2TaskLocals(
+                overlap: false, postVerifySpec: false
+            ) {
+                let engine = try Self.makeEngine(target, drafter: drafter, rows: 1)
+                let stream = try engine.submit(
+                    .init(
+                        id: .init(1), promptTokens: prompt, sampling: .init(temperature: 0),
+                        maxTokens: maxTokens, prefixCacheEnabled: false))
+                var observed: [CBv2CapacitySnapshot] = []
+                var generated = 0
+                for try await event in stream {
+                    switch event {
+                    case .delta(_, let tokens, _):
+                        generated += tokens.count
+                        observed.append(engine.capacity())
+                    case .finished:
+                        observed.append(engine.capacity())
+                    }
+                }
+                #expect(generated == maxTokens)
+                return observed
+            }
+
+            let stepCounts = Set(snapshots.map(\.stepsExecuted))
+            #expect(
+                stepCounts.count >= 2,
+                "capacity().stepsExecuted must advance across single-stream MTP verify steps (saw \(stepCounts))"
+            )
+            #expect(
+                snapshots.contains { $0.kvBytesInUse > 0 && $0.activeTokens > 0 },
+                "capacity() must publish live non-zero KV and active-token gauges mid-generation")
+        }
+
+        /// Must-fix 1 & 2:
+        /// - On non-native engines (`nativeShutdownState == nil`), step-exit `defer` flush MUST
+        ///   execute `pendingMTPPostFinalize` (delivering `emitCommittedTokens` / bookkeeping)
+        ///   instead of discarding it via `!nativeCommitHeld`.
+        /// - Under `POST_VERIFY_OVERLAP=1`, a preempted row's lease (`phase == .prefill`,
+        ///   `lastComputedTokens == 0`) MUST NOT be overwritten by a deferred `refreshProgressLease`
+        ///   back into `.decode` at the stale frontier.
+        @Test func postVerifyOverlapDeferredFlushSurvivesNonNativeDeferAndPreservesPreemptedLease()
+            throws
+        {
+            final class MinimalSteppableModel: CBv2SteppableModel, @unchecked Sendable {
+                func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+                    MLXArray.zeros([tokens.dim(0), tokens.dim(1), 8], dtype: .float32)
+                }
+            }
+
+            let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)]
+            let scheduler = SchedulerV2(config: CBv2SchedulerConfig())
+            let loop = EngineLoopV2(
+                model: MinimalSteppableModel(),
+                layerKinds: kinds,
+                backend: CBv2SchedMockBackend(),
+                cacheProvider: CBv2SchedMockCacheProvider(layerKinds: kinds),
+                sampler: CBv2GreedySampler(),
+                detokenizerFactory: CBv2NullDetokenizerFactory(),
+                scheduler: scheduler,
+                capacity: nil,
+                config: CBv2EngineLoopConfig(),
+                gauges: CBv2EngineGauges(kvBytesCapacity: 1 << 20))
+
+            // 1. Non-native step-exit defer executes pending post-finalize work (never discards
+            //    `emitCommittedTokens`), while explicit `clearOnly: true` discards cleanly.
+            var emitted = 0
+            loop.pendingMTPPostFinalize = { emitted += 1 }
+            loop.flushPendingMTPPostFinalizeOnStepExit(nativeCommitHeld: false)
+            #expect(emitted == 1, "Non-native step defer must run pendingMTPPostFinalize")
+            #expect(loop.pendingMTPPostFinalize == nil)
+
+            loop.pendingMTPPostFinalize = { emitted += 1 }
+            loop.flushPendingMTPPostFinalize(clearOnly: true)
+            #expect(emitted == 1, "Explicit clearOnly: true must discard without running")
+            #expect(loop.pendingMTPPostFinalize == nil)
+
+            // 2. Preempted row lease preservation: when a row is preempted (`markPreempted` +
+            //    removed from running / kvStates), a deferred `refreshProgressLease` queued under
+            //    POST_VERIFY_OVERLAP must never undo `markPreempted` or re-arm a short `.decode`
+            //    lease at the stale computed watermark.
+            let id = CBv2RequestID(42)
+            let t0 = ContinuousClock().now
+            let t6 = t0.advanced(by: .seconds(6))
+            let t50 = t0.advanced(by: .seconds(50))
+            let t60 = t0.advanced(by: .seconds(60))
+            let t85 = t0.advanced(by: .seconds(85))
+            var lease = CBv2RequestLeaseState(
+                now: t0,
+                admissionLease: 5,
+                prefillLease: 30,
+                decodeLease: 5,
+                backpressureLease: 5,
+                safety: .seconds(120),
+                computedTokens: 0,
+                generatedTokens: 0)
+            lease.markAdmitted(now: t0)
+            lease.recordProgress(now: t0, computedTokens: 1000, generatedTokens: 8)
+            #expect(lease.expiredCause(now: t6, isRunning: true, isPaused: false) == .decodeStall)
+            loop.leasesByID[id] = lease
+
+            var deferredRefreshed = false
+            loop.pendingMTPPostFinalize = {
+                if loop.kvStates[id] != nil
+                    && scheduler.running.contains(where: { $0.id == id })
+                {
+                    deferredRefreshed = true
+                    loop.refreshProgressLease(
+                        id: id, promptTokens: 992, computedTokens: 1000, generatedTokens: 9,
+                        now: t50)
+                }
+            }
+            // Preempt the row (`markPreempted` rewinds watermark to 0 and arms 30s `.prefill`).
+            loop.leasesByID[id]?.markPreempted(now: t50)
+            loop.flushPendingMTPPostFinalize()
+
+            var finalLease = try #require(loop.leasesByID[id])
+            #expect(!deferredRefreshed, "Preempted row must not run deferred refreshProgressLease")
+            // Past the 5s decode lease (t60 = t50 + 10s), a healthy re-prefill must NOT stall.
+            #expect(
+                finalLease.expiredCause(now: t60, isRunning: true, isPaused: false) == nil,
+                "Preempted row must retain its 30s prefill lease rather than a 5s decode lease")
+            // A re-prefill chunk BELOW the old 1000 watermark must refresh the prefill lease.
+            finalLease.recordProgress(now: t60, computedTokens: 256, generatedTokens: 8)
+            #expect(
+                finalLease.expiredCause(now: t85, isRunning: true, isPaused: false) == nil,
+                "Re-prefill chunk below old watermark must refresh the rewound prefill lease")
         }
     }
 }

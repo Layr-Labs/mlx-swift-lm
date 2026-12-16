@@ -732,12 +732,16 @@ extension EngineLoopV2 {
                             wallNanos: readbackDone >= wallStarted
                                 ? readbackDone - wallStarted : nil)
                         releaseMTPHistoryEvents(historyArrays)
-                        refreshProgressLease(
-                            id: id,
-                            promptTokens: promptTokens,
-                            computedTokens: confirmedComputed,
-                            generatedTokens: confirmedGenerated,
-                            now: config.clock.now())
+                        if kvStates[id] != nil
+                            && scheduler.running.contains(where: { $0.id == id })
+                        {
+                            refreshProgressLease(
+                                id: id,
+                                promptTokens: promptTokens,
+                                computedTokens: confirmedComputed,
+                                generatedTokens: confirmedGenerated,
+                                now: config.clock.now())
+                        }
                     }
                     let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
                     if Self.mtpPrebuildEnabled && !mtp.usesMarginalPolicy {

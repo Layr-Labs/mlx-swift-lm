@@ -502,7 +502,29 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
     /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
     /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
+    public func supportsSiblingVerification(appending tokens: Int) -> Bool {
+        guard groupKey.quantization == nil else { return false }
+        let group = pool.group(groupKey)
+        guard let layout = group.segmentLayout else { return true }
+        let pageSize = pool.config.pageSize
+        let nextPages = (absoluteOffset + max(0, tokens) + pageSize - 1) / pageSize
+        let extraPages = max(0, nextPages - table.count)
+        var segmentIDs = Set<Int>()
+        segmentIDs.reserveCapacity(PagedLayerCache.modelAttentionMaximumBindings + 1)
+        for page in table {
+            segmentIDs.insert(layout.segmentIndex(page: page))
+            if segmentIDs.count > PagedLayerCache.modelAttentionMaximumBindings {
+                return false
+            }
+        }
+        return segmentIDs.count + extraPages <= PagedLayerCache.modelAttentionMaximumBindings
+    }
+
     public func promoteSiblingBranch(span: Int) {
+        precondition(
+            groupKey.quantization == nil,
+            "[PagedSequenceKV] promoteSiblingBranch(span:) is not supported on quantized KV groups (native recent buffer would be left stale)"
+        )
         let srcPos = absoluteOffset - 1
         let dstPos = absoluteOffset - 1 - span
         precondition(

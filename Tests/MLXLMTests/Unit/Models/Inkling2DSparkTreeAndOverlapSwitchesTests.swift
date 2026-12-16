@@ -267,6 +267,16 @@ extension UnitTests {
             if !Inkling2Env.isSet(Inkling2DSparkModel.sdpaDirectKVKey) {
                 #expect(!Inkling2DSparkModel.sdpaDirectKVEnabled)
             }
+            if !Inkling2Env.isSet("DARKBLOOM_INKLING2_BURST_STREAK") {
+                let target = DummyMTPTarget()
+                let burstConfig = CBv2MTPConfig(
+                    enabled: true, maxDraftTokens: 3, maxSpeculativeBatch: 1,
+                    fixedDraftTokens: 3, verificationMode: .rectangularExact,
+                    acceptance: .exact)
+                let driver = CBv2MTPRoundDriver.build(
+                    model: target, drafter: DummyDrafter(target: target), config: burstConfig)
+                #expect(driver?.usesBurstDepth == false)
+            }
         }
 
         @Test func promptSuffixIndexMatchesRecencyBoundsAndIsolatesRequests() throws {

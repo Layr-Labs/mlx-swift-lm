@@ -814,6 +814,7 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 extension Inkling2Model: CBv2MTPDynamicTreeVerifying {
     public func supportsDynamicTreeVerify(rows: Int) -> Bool {
         (rows == 3 || rows == 4) && Inkling2SiblingVerify.enabled
+            && Inkling2DecodeSwitches.paged8Active
             && PagedAttentionKernel.partitionTargetThreadgroups == 0
     }
 }

@@ -1288,6 +1288,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         work()
     }
 
+    func flushPendingMTPPostFinalizeOnStepExit(nativeCommitHeld: Bool) {
+        flushPendingMTPPostFinalize(clearOnly: nativeShutdownState != nil && !nativeCommitHeld)
+    }
+
     /// Telemetry / test hooks.
     // Engine-queue-only. Opt-in observation, never a stream/device override.
     private var reportedFirstCheckedForwardStream = false
@@ -3338,7 +3342,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         guard acquireNativeCommit() else { return }
         defer {
-            flushPendingMTPPostFinalize(clearOnly: !nativeCommitHeld)
+            flushPendingMTPPostFinalizeOnStepExit(nativeCommitHeld: nativeCommitHeld)
             releaseNativeCommit()
         }
         processCancellations(now: stepNow)
@@ -3516,6 +3520,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // LAST lease transition of the preemption instant so the fresh
         // prefill window and zeroed watermark survive into the re-prefill.
         if !leasePreemptionsPendingFinalize.isEmpty {
+            flushPendingMTPPostFinalize()
             for id in leasePreemptionsPendingFinalize {
                 resetResidentPrefixPublication(id)
                 if var lease = leasesByID[id] {
@@ -3569,6 +3574,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
         if !plan.preemptions.isEmpty {
+            flushPendingMTPPostFinalize()
             handlePreemptions(plan.preemptions, now: stepNow)
         }
         guard !plan.assignments.isEmpty else {
@@ -3625,13 +3631,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         flushPendingMTPPostFinalize()
         attachMTPMeasurement(measurement, to: inFlight, chained: false)
         stepCount += 1
-        let skipIntermediateGauges =
-            nativeShutdownState == nil && !draining
-            && inFlight?.mtpRound?.verify != nil
-            && scheduler.runningCount == 1 && scheduler.waitingCount == 0
-        if !skipIntermediateGauges {
-            publishGauges()
-        }
+        publishGauges()
         if nativeSegmentReleaseBackoff {
             // A lone row waits for an issued GLM pool's release: retry shortly.
             nativeSegmentReleaseBackoff = false
