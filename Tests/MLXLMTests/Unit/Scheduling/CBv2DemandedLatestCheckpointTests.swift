@@ -239,6 +239,7 @@ extension UnitTests {
 
         @Test func invariantGridRejectsOffGridDonorsAndForks() throws {
             var policy = config()
+            policy.nearEndCheckpointOnGrid = false
             policy.demandedCheckpointPartitionIncludesLongPrompts = true
             for grid in [2_048, 4_096] {
                 for company in [false, true] {
@@ -261,6 +262,116 @@ extension UnitTests {
                     range: 1_280 ..< grid, cap: grid, promptLength: grid + 1, packed: false,
                     chunkGrid: grid)
                 #expect(!short && !aligned && !geometry.isArmed)
+            }
+        }
+
+        private func fixedGridScheduler(latest: Bool = true) -> SchedulerV2 {
+            var value = CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 4_096, prefillChunkSize: 512,
+                soloPrefillStripeTokens: 4_096, maxConcurrentPartialPrefills: 1,
+                enablePrefixCache: true)
+            value.demandedLatestCheckpointMinimumTokens = latest ? 1_024 : nil
+            value.nearEndCheckpointOnGrid = true
+            value.finishingPromptsClaimUnderFixedGrid = false
+            let scheduler = SchedulerV2(config: value)
+            scheduler.fixedPrefillChunkGrid = 4_096
+            scheduler.disarmsSoloStripe = true
+            return scheduler
+        }
+
+        @Test func cutDoesNotAuthorizeOffGridCapture() throws {
+            let key = "DARKBLOOM_QWEN4_NEAR_END_CHECKPOINT"
+            #expect(!CBv2SchedulerConfig.nearEndCheckpointEnabled(environment: [:]))
+            #expect(!CBv2SchedulerConfig.nearEndCheckpointEnabled(environment: [key: "0"]))
+            #expect(CBv2SchedulerConfig.nearEndCheckpointEnabled(environment: [key: " YES "]))
+            let scheduler = fixedGridScheduler()
+            scheduler.projectsCheckpointGrid = true
+            let request = donor(32, prompt: 4_096, hint: nil)
+            try scheduler.enqueue(request)
+            let step = scheduler.plan()
+            let width = try #require(step.assignments.first?.numTokens)
+            #expect(width == 3_840)
+            #expect(step.demandedShortCheckpointRows.contains(request.id))
+            var proof = CBv2RecurrentCheckpointGeometry()
+            let acceptsCut = proof.record(
+                range: 0 ..< width, cap: 4_096, promptLength: 4_096, packed: false,
+                chunkGrid: 4_096)
+            #expect(!acceptsCut && !proof.isArmed)
+        }
+
+        private func fixedGridRanges(
+            latest: Bool = true, request: CBv2Request
+        ) throws -> [Int] {
+            let scheduler = fixedGridScheduler(latest: latest)
+            let record = try scheduler.enqueue(request)
+            var ranges: [Int] = []
+            while record.numComputedTokens < request.promptTokens.count, ranges.count < 64 {
+                let plan = scheduler.plan()
+                if let count = plan.assignments.first(where: { $0.id == request.id })?.numTokens {
+                    ranges.append(count)
+                }
+            }
+            #expect(record.numComputedTokens == request.promptTokens.count)
+            return ranges
+        }
+
+        /// Qwen4's fixed 4,096 grid takes the near-prompt-end boundary only
+        /// when configured: the cell crossing it ends there, cells before it
+        /// stay whole and the tail keeps the ordinary grid rule.
+        @Test func fixedGridNearEndCutEndsTheCellCrossingIt() throws {
+            let cases: [(prompt: Int, latest: Bool, ranges: [Int])] = [
+                (4_096, true, [3_840, 256]),
+                (3_700, true, [3_584, 116]),
+                (8_192, true, [4_096, 3_840, 256]),
+                (15_000, true, [4_096, 4_096, 4_096, 2_560, 152]),
+                (15_000, false, [4_096, 4_096, 4_096, 2_712]),
+                (4_096, false, [4_096]),
+            ]
+            for (index, item) in cases.enumerated() {
+                let ranges = try fixedGridRanges(
+                    latest: item.latest,
+                    request: donor(UInt64(21 + index), prompt: item.prompt, hint: nil))
+                #expect(ranges == item.ranges, "prompt \(item.prompt), latest \(item.latest)")
+            }
+        }
+
+        @Test func fixedGridNearEndCutMarksOnlyItsRangeForCapture() throws {
+            let scheduler = fixedGridScheduler()
+            let request = donor(27, prompt: 15_000, hint: nil)
+            let record = try scheduler.enqueue(request)
+            var markedEnds: [Int] = []
+            for _ in 0 ..< 16 where record.numComputedTokens < request.promptTokens.count {
+                if scheduler.plan().demandedShortCheckpointRows.contains(request.id) {
+                    markedEnds.append(record.numComputedTokens)
+                }
+            }
+            #expect(record.numComputedTokens == request.promptTokens.count)
+            #expect(markedEnds == [14_848])
+        }
+
+        @Test func fixedGridNearEndCutHonorsWriteDemandAndFloor() throws {
+            let hinted = try fixedGridRanges(request: donor(28, prompt: 15_000, hint: 512))
+            #expect(hinted == [4_096, 4_096, 4_096, 2_712])
+            let below = try fixedGridRanges(request: donor(29, prompt: 1_088, hint: nil))
+            #expect(below == [1_088])
+            let cut = try fixedGridRanges(request: donor(30, prompt: 1_200, hint: nil))
+            #expect(cut == [1_024, 176])
+        }
+
+        /// The first-token projection charges the fixed grid's extra cut step.
+        @Test func fixedGridDeadlineProjectionCountsTheCutRange() throws {
+            for latest in [false, true] {
+                let scheduler = fixedGridScheduler(latest: latest)
+                let request = donor(31, prompt: 15_000, hint: nil)
+                try scheduler.enqueue(request)
+                guard
+                    case .bounded(let work, _) = scheduler.firstTokenWorkProjection(for: request.id)
+                else {
+                    Issue.record("fixed-grid text-work projection must be bounded")
+                    return
+                }
+                #expect(work.prefillTokens == 15_000)
+                #expect(work.scheduledSteps == (latest ? 5 : 4))
             }
         }
     }

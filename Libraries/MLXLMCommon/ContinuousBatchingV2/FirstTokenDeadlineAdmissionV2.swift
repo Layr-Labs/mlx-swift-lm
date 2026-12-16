@@ -812,7 +812,9 @@ extension SchedulerV2 {
         var runningIDs = running.map(\.id)
         var waitingIDs = waiting.map(\.id)
         let claimGrid =
-            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid || canShare)
+            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid
+                || canShare
+                || (config.nearEndCheckpointOnGrid && config.demandedLatestCheckpointMinimumTokens != nil))
                 && disarmsSoloStripe
                 && prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
@@ -842,12 +844,23 @@ extension SchedulerV2 {
             else { return .unbounded(reason: .unsupportedScheduler) }
         }
 
+        func gridCut(_ row: CBv2ProjectionRow, proposed: Int) -> Int? {
+            config.demandedLatestCheckpointCut(
+                promptTokens: row.promptTokens, hintTokens: row.checkpointTargetTokens,
+                computedTokens: row.computedTokens, proposed: proposed,
+                requestAllowsCheckpoint: row.requestAllowsCheckpoint)
+        }
+
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
-            // Warm rows may run normally but cannot take a finishing claim.
-            row.prefixReusePlan == nil
-                && Self.fitsFixedGridCell(
-                    start: row.computedTokens, end: row.promptTokens,
-                    remaining: row.knownTokens - row.computedTokens, grid: grid)
+            let remaining = row.knownTokens - row.computedTokens
+            guard Self.fitsFixedGridCell(
+                start: row.computedTokens, end: row.promptTokens, remaining: remaining, grid: grid),
+                gridCut(row, proposed: remaining) == nil
+            else { return false }
+            return row.prefixReusePlan == nil
+                || (config.finishingPromptsClaimUnderFixedGrid
+                    && Self.reuseAllowsWholeCell(
+                        row.prefixReusePlan, start: row.computedTokens, remaining: remaining))
         }
 
         func midPrompt(_ key: CBv2RequestID) -> Bool {
@@ -1340,9 +1353,10 @@ extension SchedulerV2 {
             // The first grid row may exceed residual budget. Later rows
             // must fit a boundary or the entire prompt tail.
             func gridCount(_ row: CBv2ProjectionRow, proposed: Int, grid: Int) -> Int {
-                Self.fixedGridCount(
+                let count = Self.fixedGridCount(
                     start: row.computedTokens, end: row.promptTokens, proposed: proposed,
                     grid: grid, assigned: &gridUsed)
+                return gridCut(row, proposed: count) ?? count
             }
 
             func armHead(_ key: CBv2RequestID) {
@@ -1358,11 +1372,8 @@ extension SchedulerV2 {
             }
 
             if let grid = claimGrid, claim != nil {
-                // A speculative width can change which rows fit after the
-                // reserve. Never forecast that order from an upper bound.
-                guard !hasDecodeWork || speculationPlanner == nil || speculationLimit == 0 else {
-                    return .unbounded(reason: .unsupportedScheduler)
-                }
+                // The opt-in claim reserves its whole prompt before pricing
+                // live verifies. Refuse if any decoder cannot take its turn.
                 if let key = claim, !promptWorkHeld {
                     claim = nil
                     if let index = waitingIDs.firstIndex(of: key), var row = rows[key],

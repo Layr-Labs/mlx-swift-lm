@@ -110,7 +110,9 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 | `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES` | off | `1`: copied-draft rounds count as depth-cost samples again (the behaviour before they were excluded) | `on` | Qwen4 targets with context copy |
 | `DARKBLOOM_QWEN4_MTP_D3_BUMP` | off for `qwen4_moe` (a fully accepted two-draft round does not raise the third draft's estimate), on for Flash-Next | `1` restores the bump; `0` removes it | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_COST_REFRESH` | on for `qwen4_moe`, off for Flash-Next | forces cost refresh; tokens unaffected | `tri` | set: every Qwen4 target |
-| `DARKBLOOM_QWEN4_CHECKPOINT_GRID` | on for company-invariant A3B on M5 | `0`: parent untagged manifests and ordinary recurrent capture; fixed-grid scheduling still ignores demand hints | `off` | A3B |
+| `DARKBLOOM_QWEN4_CHECKPOINT_GRID` | on for company-invariant A3B on M5 | `0`: parent untagged manifests and ordinary recurrent capture | `off` | A3B |
+| `DARKBLOOM_QWEN4_NEAR_END_CHECKPOINT` | off | `1` plus a configured demand floor ends the crossing cell at the near-end boundary. A cut grants no grid proof: off-grid donors are not stored under authenticated capture. `0` restores whole cells. | `off` | A3B |
+| `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID` | off | `1` permits a whole-cell claim, including a warm remainder that survives its reuse clamp. Claims pay reuse bytes and projected verify work. `0` restores ordinary queue order. | `off` | company-invariant grid |
 | `DARKBLOOM_QWEN4_CHECKPOINT_DUAL_TIER` | on for A3B on M5 | `0`: durable-only capture and lookup when both banks exist | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_RESTORE_HOST` | on for A3B on M5 | `0`: parent empty host vocabulary and context-copy history at adoption | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_SHORT_PRIME` | on for A3B on M5 | `0`: parent 4,096 default; explicit prime count still wins | `off` | A3B |

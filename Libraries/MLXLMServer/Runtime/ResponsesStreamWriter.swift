@@ -5,6 +5,7 @@ import MLXLMCommon
 /// parse tool arguments or run a second reasoning parser on native channels.
 struct ResponsesStreamWriter {
     private let request: OpenAIResponseRequest
+    private let responseFormat: OpenAIResponseFormat?
     private let idProvider: @Sendable (String) -> String
     private var response: OpenAIResponse
     private var openItem: OpenAIResponseOutputItem?
@@ -13,8 +14,13 @@ struct ResponsesStreamWriter {
     private var toolCallCount = 0
     private var finishReason = "stop"
 
-    init(request: OpenAIResponseRequest, idProvider: @escaping @Sendable (String) -> String) {
+    init(
+        request: OpenAIResponseRequest,
+        responseFormat: OpenAIResponseFormat?,
+        idProvider: @escaping @Sendable (String) -> String
+    ) {
         self.request = request
+        self.responseFormat = responseFormat
         self.idProvider = idProvider
         response = .init(
             id: idProvider("resp"), status: .inProgress,
@@ -67,6 +73,10 @@ struct ResponsesStreamWriter {
 
     mutating func finish() throws -> OpenAIResponse {
         let incomplete = ["length", "content_filter"].contains(finishReason)
+        if toolCallCount == 0, !incomplete {
+            _ = try OpenAIResponseFormatSupport.normalizedContent(
+                response.outputText, for: responseFormat)
+        }
         // The item open when the budget ran out was cut (`ResponsesIncompleteItem`).
         try closeItem(
             status: incomplete && ResponsesIncompleteItem.isEnabled ? .incomplete : .completed)

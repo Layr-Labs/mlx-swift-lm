@@ -106,6 +106,19 @@ extension CBv2SchedulerConfig {
                 soloStripeTokens: stripe))
     }
 
+    /// Only the cell crossing the near-end boundary changes. This never
+    /// authorizes capture or restore of an off-grid checkpoint.
+    func demandedLatestCheckpointCut(
+        promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
+        requestAllowsCheckpoint: Bool
+    ) -> Int? {
+        guard nearEndCheckpointOnGrid else { return nil }
+        return demandedLatestCheckpointRange(
+            promptTokens: promptTokens, hintTokens: hintTokens,
+            computedTokens: computedTokens, proposed: proposed,
+            requestAllowsCheckpoint: requestAllowsCheckpoint)?.count
+    }
+
     /// The end-of-prompt partition (`demandedLatestCheckpointMinimumTokens`).
     /// Nil without write demand: a hint below the floor marks a fleet-novel prompt.
     private func demandedLatestCheckpointRange(
