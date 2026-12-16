@@ -194,21 +194,36 @@ enum Qwen4ExpNativeIndexer: Sendable {
     }
 
     /// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
+    /// `DARKBLOOM_QWEN4_QSA_TOPK_COMPACT_DESC=1` sends legacy-order rows to
+    /// `Qwen4ExpTopKCompactDesc.kernel` (same bits and descending order).
     static func topKIndices(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
-        guard topKEnabled(), !isTopKDisabled else { return nil }
+        let environment = Qwen4ExpEnvironment.snapshot
+        guard topKEnabled(environment: environment), !isTopKDisabled else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
         else { return nil }
         let rows = scores.dim(1)
         let cols = scores.dim(2)
         guard rows >= 1, cols >= topK else { return nil }
-        let kernel =
-            v2
-            ? (compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel)
-            : (compactTopKEnabled() ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel)
+        let compact = compactTopKEnabled(environment: environment)
+        let kernel: MLXFast.MLXFastKernel
+        let threads: Int
+        if Qwen4ExpTopKCompactDesc.applies(
+            columns: cols, v2: v2, compact: compact, environment: environment)
+        {
+            Qwen4ExpTopKCompactDescInvocation.record()
+            kernel = Qwen4ExpTopKCompactDesc.kernel
+            threads = Qwen4ExpTopKCompactDesc.threads
+        } else if v2 {
+            kernel = compact ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
+            threads = topKThreads
+        } else {
+            kernel = compact ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel
+            threads = topKThreads
+        }
         let output = kernel(
             [scores],
-            grid: (topKThreads * rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
+            grid: (threads * rows, 1, 1),
+            threadGroup: (threads, 1, 1),
             outputShapes: [[1, rows, topK]],
             outputDTypes: [.uint32])[0]
         if !isTopKProven {
@@ -662,15 +677,11 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
     ensureRowContiguous: true
 )
 
-/// `qwen4IndexerTopKKernel` with coalesced stride-1 3-pass 11-bit radix
-/// (`shift = 21, 10, 0`) and in-threadgroup ascending bitonic sort
-/// (`compactTopKEnabled`): the exact same threshold, `(key desc, index desc)`
-/// tie rule, selected set, and ascending uint32 output order.
-private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices_compact_v2",
-    inputNames: ["scores"],
-    outputNames: ["indices"],
-    source: """
+/// Coalesced stride-1 3-pass 11-bit radix top-512 source, shared by
+/// `qwen4IndexerTopKCompactKernel` (ascending block IDs) and the opt-in
+/// legacy-order `Qwen4ExpTopKCompactDesc.kernel` (descending block IDs).
+enum Qwen4ExpIndexerTopKSources {
+    static let compactV2 = """
             constexpr int TOPK = 512;
             constexpr int THREADS = 256;
             constexpr uint kSimdgroups = THREADS / 32;
@@ -846,8 +857,21 @@ private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
             device uint* row_out = indices + size_t(row) * size_t(TOPK);
             row_out[tid] = sel_idx[tid];
             row_out[tid + uint(THREADS)] = sel_idx[tid + uint(THREADS)];
-        """,
-    header: qwen4IndexerScoreHeader + qwen4TopKCompactHeader,
+        """
+
+    static let compactV2Header = qwen4IndexerScoreHeader + qwen4TopKCompactHeader
+}
+
+/// `qwen4IndexerTopKKernel` with coalesced stride-1 3-pass 11-bit radix
+/// (`shift = 21, 10, 0`) and in-threadgroup ascending bitonic sort
+/// (`compactTopKEnabled`): the exact same threshold, `(key desc, index desc)`
+/// tie rule, selected set, and ascending uint32 output order.
+private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_topk_indices_compact_v2",
+    inputNames: ["scores"],
+    outputNames: ["indices"],
+    source: Qwen4ExpIndexerTopKSources.compactV2,
+    header: Qwen4ExpIndexerTopKSources.compactV2Header,
     ensureRowContiguous: true
 )
 
