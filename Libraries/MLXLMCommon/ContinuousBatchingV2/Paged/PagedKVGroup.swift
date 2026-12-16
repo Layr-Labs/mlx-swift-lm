@@ -361,8 +361,9 @@ final class PagedKVGroup {
         guard imported.segmentIDs.count == sourceIDs.count else {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
         }
-        var pageMap: [Int32: Int32] = [:]
         var importedBytes = 0
+        var pairs: [(old: Range<Int>, new: Range<Int>)] = []
+        pairs.reserveCapacity(sourceIDs.count)
         for (old, new) in zip(sourceIDs, imported.segmentIDs) {
             let oldRange = source.layout.range(old)
             let newRange = imported.layout.range(new)
@@ -370,9 +371,36 @@ final class PagedKVGroup {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
             importedBytes += source.segments[old]!.allocatedBytes
-            for (oldPage, newPage) in zip(oldRange.dropFirst(), newRange.dropFirst()) {
-                pageMap[Int32(oldPage)] = Int32(newPage)
+            pairs.append((oldRange, newRange))
+        }
+        // Fast path: source.pages is emitted in ascending segment/page order by
+        // PagedCheckpointStorage. Validate and rebase it in one linear pass
+        // without a full [Int32: Int32] page map; malformed or out-of-order
+        // manifests fall back to the exact dictionary validation below.
+        var rebased: [Int32]? = nil
+        if !pairs.isEmpty || source.pages.isEmpty {
+            var mapped: [Int32] = []
+            mapped.reserveCapacity(source.pages.count)
+            var pairIndex = 0
+            var valid = true
+            for page in source.pages {
+                let old = Int(page)
+                while pairIndex < pairs.count && old >= pairs[pairIndex].old.upperBound {
+                    pairIndex += 1
+                }
+                guard pairIndex < pairs.count else {
+                    valid = false
+                    break
+                }
+                let pair = pairs[pairIndex]
+                guard old > pair.old.lowerBound, old < pair.old.upperBound else {
+                    valid = false
+                    break
+                }
+                mapped.append(
+                    Int32(old - pair.old.lowerBound + pair.new.lowerBound))
             }
+            if valid { rebased = mapped }
         }
         let (promised, overflow) = pagesReserved.addingReportingOverflow(additionalReservedPages)
         guard !overflow else { throw CBv2CompleteCheckpointError.invalidManifest }
@@ -386,16 +414,30 @@ final class PagedKVGroup {
             guard !overflow else { throw CBv2CompleteCheckpointError.invalidManifest }
             physical = next
         }
-        return ImportPlan(
-            layout: grown.layout, importedIDs: imported.segmentIDs, sourceIDs: sourceIDs,
-            growthIDs: grown.segmentIDs, physicalBytes: physical,
-            additionalReservedPages: additionalReservedPages,
-            pages: try source.pages.map {
+        let pages: [Int32]
+        if let rebased {
+            pages = rebased
+        } else {
+            var pageMap: [Int32: Int32] = [:]
+            for pair in pairs {
+                for (oldPage, newPage) in zip(
+                    pair.old.dropFirst(), pair.new.dropFirst())
+                {
+                    pageMap[Int32(oldPage)] = Int32(newPage)
+                }
+            }
+            pages = try source.pages.map {
                 guard let page = pageMap[$0] else {
                     throw CBv2CompleteCheckpointError.invalidManifest
                 }
                 return page
-            })
+            }
+        }
+        return ImportPlan(
+            layout: grown.layout, importedIDs: imported.segmentIDs, sourceIDs: sourceIDs,
+            growthIDs: grown.segmentIDs, physicalBytes: physical,
+            additionalReservedPages: additionalReservedPages,
+            pages: pages)
     }
 
     /// All replacement dictionaries, tables and free queues are prepared

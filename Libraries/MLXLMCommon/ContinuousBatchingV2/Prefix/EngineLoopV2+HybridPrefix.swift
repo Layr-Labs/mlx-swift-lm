@@ -167,9 +167,9 @@ extension EngineLoopV2 {
         }
         if let mtp, mtp.tracksPersistentHistory, !checkpoint.mediaTargetOnly {
             let position = checkpoint.position
-            guard let checkpoint = checkpoint.assistant,
+            guard let assistantCheckpoint = checkpoint.assistant,
                 let drafter = mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter,
-                let assistant = drafter.restorePrefixCheckpoint(checkpoint)
+                let assistant = drafter.restorePrefixCheckpoint(assistantCheckpoint)
             else {
                 try recurrent.release()
                 throw CBv2KVError.backendIneligible(
@@ -195,9 +195,13 @@ extension EngineLoopV2 {
                 }
             }
             // Both tiers have authenticated these tokens. Replay before any suffix observation.
-            if let observer = drafter as? any CBv2CheckpointHostHistoryRestoring {
-                observer.restoreHostHistory(
-                    request.promptTokens.prefix(position), requestState: assistant)
+            if assistantCheckpoint.targetInputCount == position, request.promptTokens.count >= position {
+                let prefix = request.promptTokens.prefix(position)
+                if let observer = drafter as? any CBv2CheckpointHostHistoryRestoring {
+                    observer.restoreHostHistory(prefix, requestState: assistant)
+                } else {
+                    drafter.observeCommittedHostTokens(prefix, startingAt: 0, requestState: assistant)
+                }
             }
             mtp.restoreAssistantState(assistant, for: requestID)
         } else if checkpoint.assistant != nil {
