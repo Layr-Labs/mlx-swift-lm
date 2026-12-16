@@ -117,10 +117,10 @@ runs unchanged:
 The sampler seam decides whether an offer exists at all:
 `DefaultSamplerV2.planCertifiedTokens` offers only when
 `LogitsPipelineV2.appliesOnlyTemperature` is true and `masksLogits` is false.
-Top-k (on a sampled row), top-p, min-p, logit bias,
-repetition/frequency/presence penalties, logprobs, token constraints and
-reasoning budgets therefore never reach the model; they keep plain sampling
-and count zero offers. Prefill-phase steps (including one-token prompts and
+Top-k, top-p and min-p on sampled rows (greedy rows ignore these), logit
+bias, repetition/frequency/presence penalties, logprobs, token constraints
+and reasoning budgets therefore never reach the model; they keep plain
+sampling and count zero offers. Prefill-phase steps (including one-token prompts and
 one-token final prompt chunks), vision prefill, MTP verify/draft,
 `forwardForMTP` and the assistant drafter are never bound to an offer and stay
 on the full projection. Hidden rows that are non-finite, larger than `1e30` in
@@ -470,8 +470,8 @@ the shell fields, but omits the informational `greedy_rows_token_hashes`,
 | `prompt_tokens` | int | Synthetic prompt length. |
 | `steps` | int | Greedy run `maxTokens`. |
 | `sampled_steps` | int | Sampled run `maxTokens`: `min(steps, 64)`. |
-| `greedy_rows_tokens` | `[[int]]` | Per-row greedy token IDs; outer list length `rows`, each row non-empty and at most `steps` tokens (a run may stop early on EOS). |
-| `sampled_rows_tokens` | `[[int]]` | Per-row fixed-seed T=0.7 sampled token IDs; outer list length `rows`, each row non-empty and at most `sampled_steps` tokens. |
+| `greedy_rows_tokens` | `[[int]]` | Per-row greedy token IDs; outer list length `rows`, each row non-empty and at most `steps` tokens (current requests set no stop tokens/strings and run to `steps`). |
+| `sampled_rows_tokens` | `[[int]]` | Per-row fixed-seed T=0.7 sampled token IDs; outer list length `rows`, each row non-empty and at most `sampled_steps` tokens (current requests run to `sampled_steps`). |
 | `greedy_rows_token_hashes` | `[string]` | Lowercase hex SHA-256 of each greedy row's little-endian `UInt32` token bytes; length `rows`. |
 | `sampled_rows_token_hashes` | `[string]` | Same hash for each sampled row; length `rows`. |
 | `greedy_token_count` | int | Sum of greedy row token counts. Added in `040b0c53`. |
@@ -535,7 +535,8 @@ the shell fields, but omits the informational `greedy_rows_token_hashes`,
 - **JSON types and validation.** The real test, simulator and parser fixtures
   emit JSON booleans for all flag fields, JSON integers for
   row/step/seed/counters/peak/memory/candidate fields, finite non-negative JSON
-  numbers for the six timing fields, and arrays for tokens and hashes. The
+  numbers for the six timing fields, and arrays for tokens (the real test also
+  emits the token-hash arrays). The
   parser checks these required fields/types, rejects non-finite or negative
   timings, enforces `sampled_steps == min(steps, 64)`, token lengths at most
   the step budgets, token-count sums, positive `prompt_tokens`/`steps` and
@@ -548,7 +549,8 @@ the shell fields, but omits the informational `greedy_rows_token_hashes`,
   `KeyError` while building the report instead of returning a clean FAIL;
   `label` is not required, type-checked or used.
   `greedy_rows_token_hashes`/`sampled_rows_token_hashes` and `head_built` are
-  informational and not required/type-checked.
+  real-test-only informational fields, omitted by the simulator/fixtures and not
+  required/type-checked.
 
 The v2 script/parser self-checks (`bash -n`, `python3
 benchmarks/test_gemma4_report_v2.py`, `--dry-run`, `--self-test`) validate the

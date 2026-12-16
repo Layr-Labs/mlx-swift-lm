@@ -263,6 +263,11 @@ class ParserTests(unittest.TestCase):
         target2["fallbacks"] -= 1
         _, errors2, _ = rep.build_report(rows2, META)
         self.assertTrue(any("offers == fallbacks" in e for e in errors2))
+        rows3 = make_matrix()
+        target3 = next(r for r in rows3 if r["cell"] == "fallback")
+        target3["greedy_certified_steps"] = 1
+        _, errors3, _ = rep.build_report(rows3, META)
+        self.assertTrue(any("fallback cell greedy_certified_steps must be 0" in e for e in errors3))
 
     def test_non_mirrored_order_rejected(self):
         rows = make_matrix()

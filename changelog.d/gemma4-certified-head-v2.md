@@ -5,7 +5,7 @@
   sub-switches: `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW=1` certifies greedy
   decode steps with `2...min(8, safeBatchRows)` rows (`safeBatchRows` mirrors
   MLX's `get_qmv_batch_limit` using `MLX_METAL_GPU_ARCH`/device architecture,
-  caps at `limit - 1` and at 7 on aligned vocabularies 2048...8192, and returns
+  caps at `min(8, limit - 1)` and at 7 on aligned vocabularies 2048...8192, and returns
   1 on unknown chips or a non-GPU default device); sampled rows still require
   `_TEMPERATURE=1`. `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE=1` certifies
   temperature-only sampled rows and mixed greedy/sampled batches through exact

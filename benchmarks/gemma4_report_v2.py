@@ -208,6 +208,12 @@ def validate_cell(r, configs):
             errors.append("fallback cell must have gate on, force-fallback on, support true")
         if r["certified_steps"] != 0 or r["certified_rows"] != 0 or r["certified"] != 0:
             errors.append("fallback cell certified a step or row")
+        for key in (
+            "greedy_certified_steps", "greedy_certified_rows",
+            "sampled_certified_steps", "sampled_certified_rows",
+        ):
+            if r[key] != 0:
+                errors.append(f"fallback cell {key} must be 0")
         if r["head_builds"] != 0:
             errors.append("fallback cell built a certified head")
         if r["offers"] <= 0 or r["offers"] != r["fallbacks"]:
