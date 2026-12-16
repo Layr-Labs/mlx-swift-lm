@@ -414,6 +414,14 @@ def:
         and hold partial ones by Unicode scalar, so a prepend or combining mark next to one no longer
         hides it (`DARKBLOOM_TOOL_PARSER_FIXES`; `ReasoningEventEmitterUnicodeEdgeTests`,
         `StopStringFilterUnicodeEdgeTests`).
+        Opt-in memory-mapped weight loading (`DARKBLOOM_MMAP_WEIGHTS`, off by default) adds
+        `MappedSafetensorsIndex.swift` and `MappedWeightLoading.swift`, with `loadModelCheckpoint(urls:isRead:)`
+        taking the mapped path only when the switch is on. The index validates safetensors headers, dtypes and
+        byte ranges against the file size and merges read tensors into page-aligned ranges; the loader maps each
+        range privately, builds zero-copy MLX views, parks ownerless mappings in a bounded LRU for warm re-entry,
+        and returns nil so the stock loader owns errors for malformed, empty or oversized files. Unit tests cover
+        the pure parser and kernel tests cover stock/mapped parity and reuse; `docs/mapped-weight-loading.md`
+        documents the contract.
       globs:
         - "Libraries/MLXLMCommon/*.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
@@ -428,6 +436,8 @@ def:
         - "Tests/MLXLMTests/PromptCacheChunkedMambaTests.swift"
         - "Tests/MLXLMTests/PromptCacheValidationTests.swift"
         - "Libraries/MLXLMCommon/Documentation.docc/*"
+        - "docs/mapped-weight-loading.md"
+        - "changelog.d/co-resident-mapped-weight-loading.md"
     - title: "Muse Glimmer: Onyx frames and ATEM tool calls"
       description: |
         Upstream reads Muse Glimmer output strictly (`OnyxStreamAdapter`, `ATEMToolCallParser`): one invoke
