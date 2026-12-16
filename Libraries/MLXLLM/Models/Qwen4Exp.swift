@@ -311,6 +311,10 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
+        capabilities.authenticatesCheckpointGrid = capabilities.prefillPartitionIgnoresCompany
+            && Qwen4ExpInexactOptIn.qualified(modelType: modelType)
+            && Qwen4ExpInexactOptIn.isEnabled(
+                "DARKBLOOM_QWEN4_CHECKPOINT_GRID", environment: Qwen4ExpEnvironment.snapshot)
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
         capabilities.topKFirstDrawVocabulary =
             Qwen4ExpTopKFirstDraw.applies(modelType: modelType) ? vocabularySize : 0

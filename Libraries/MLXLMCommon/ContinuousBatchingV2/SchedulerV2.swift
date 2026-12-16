@@ -293,9 +293,8 @@ public final class SchedulerV2 {
     public var fixedPrefillChunkGrid: Int?
     /// Set with `fixedPrefillChunkGrid` for models whose prompt partition must
     /// not depend on company (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`):
-    /// no solo stripe arms, every text prompt row takes its company-invariant
-    /// grid cell (the grid is the stripe a lone request took), and demanded
-    /// prompt-end / fork-target checkpoint cuts apply to that invariant cell.
+    /// no solo stripe arms, and every text prompt row may take a whole grid
+    /// chunk (the grid is the stripe a lone request took).
     public var disarmsSoloStripe = false
 
     /// The model's prefill grid (`CBv2ModelCapabilities.prefillChunkAlignment`),
@@ -529,6 +528,26 @@ public final class SchedulerV2 {
             rec.plannedPrefillChunkSize = cap
             return cap
         }
+        var demandedShortCheckpointPositions: [CBv2RequestID: Int] = [:]
+        var demandedCheckpointRanges: [CBv2RequestID: CBv2DemandedCheckpointRange] = [:]
+        func demandedCheckpointChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int {
+            if fixedPrefillChunkGrid != nil, rec.multimodalBlocks.isEmpty { return proposed }
+            let range = config.demandedCheckpointRange(
+                promptTokens: rec.request.promptTokens.count,
+                hintTokens: rec.request.prefixCheckpointTargetTokens,
+                computedTokens: rec.numComputedTokens, proposed: proposed,
+                armedSoloStripeTokens: soloStripe?.id == rec.id ? soloStripe?.tokens : nil,
+                hasPrefixReuse: rec.prefixReusePlan != nil,
+                requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint,
+                continuation: rec.demandedCheckpointContinuation)
+            if rec.demandedCheckpointContinuation != nil || range.continuation != nil {
+                demandedCheckpointRanges[rec.id] = range
+            }
+            if range.count < proposed {
+                demandedShortCheckpointPositions[rec.id] = rec.numComputedTokens + range.count
+            }
+            return range.count
+        }
         // Fixed chunk grid (`fixedPrefillChunkGrid`, suppressed when the
         // model-enforced `prefillChunkAlignment` grid owns the step): whether
         // a prompt row already got a grid chunk this step, and the
@@ -538,60 +557,15 @@ public final class SchedulerV2 {
             prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil }
             : nil
-        let companyInvariantGrid: Int? = disarmsSoloStripe ? fixedGrid : nil
         var gridChunkAssigned = false
         func gridApplies(to rec: CBv2ScheduledRequest) -> Bool {
             guard fixedGrid != nil, rec.multimodalBlocks.isEmpty else { return false }
             return rec.numComputedTokens < rec.request.promptTokens.count
         }
-        var demandedShortCheckpointPositions: [CBv2RequestID: Int] = [:]
-        var demandedCheckpointRanges: [CBv2RequestID: CBv2DemandedCheckpointRange] = [:]
-        func demandedCheckpointChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int {
-            if fixedPrefillChunkGrid != nil, !disarmsSoloStripe, rec.multimodalBlocks.isEmpty {
-                return proposed
-            }
-            let effectiveStripe =
-                soloStripe?.id == rec.id ? soloStripe?.tokens : companyInvariantGrid
-            let latestMinimumGain =
-                companyInvariantGrid != nil ? CBv2SchedulerConfig.demandedBoundaryAlignment : nil
-            let range = config.demandedCheckpointRange(
-                promptTokens: rec.request.promptTokens.count,
-                hintTokens: rec.request.prefixCheckpointTargetTokens,
-                computedTokens: rec.numComputedTokens, proposed: proposed,
-                armedSoloStripeTokens: effectiveStripe,
-                hasPrefixReuse: rec.prefixReusePlan != nil,
-                requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint,
-                continuation: rec.demandedCheckpointContinuation,
-                latestMinimumGainTokens: latestMinimumGain)
-            if rec.demandedCheckpointContinuation != nil || range.continuation != nil {
-                demandedCheckpointRanges[rec.id] = range
-            }
-            if range.count < proposed {
-                demandedShortCheckpointPositions[rec.id] = rec.numComputedTokens + range.count
-            }
-            return range.count
-        }
         func gridChunk(for rec: CBv2ScheduledRequest, proposed: Int) -> Int? {
             guard gridApplies(to: rec), let grid = fixedGrid else { return nil }
             let start = rec.numComputedTokens
             let promptEnd = rec.request.promptTokens.count
-            if disarmsSoloStripe {
-                // Company-invariant grid: resolve the row's grid cell
-                // independently of decode company, then apply demanded
-                // checkpoint cuts to that invariant cell so prompt-end and
-                // fork-target boundaries stay identical alone and in company.
-                let cellEnd = min(promptEnd, (start / grid + 1) * grid)
-                let cell = cellEnd - start
-                let cut = demandedCheckpointChunk(for: rec, proposed: cell)
-                let snapped = rec.snappedChunkTokens(
-                    start: start, proposed: cut, budget: max(proposed, cut))
-                guard snapped > 0 else { return 0 }
-                if snapped <= proposed || !gridChunkAssigned {
-                    gridChunkAssigned = true
-                    return snapped
-                }
-                return 0
-            }
             var chunk: Int
             if start + proposed >= promptEnd {
                 chunk = promptEnd - start
@@ -769,8 +743,7 @@ public final class SchedulerV2 {
             // leaves the claimed and the passed rows' tokens unchanged by design.
             guard config.finishingPromptsClaimUnderFixedGrid, disarmsSoloStripe,
                 let grid = fixedGrid,
-                !claimStep, fixedGridFinishingClaimID == nil,
-                finishesInSingleCell(rec, grid: grid)
+                !claimStep, fixedGridFinishingClaimID == nil, Self.claimsWholeCell(rec, grid: grid)
             else { return }
             let midPrefill = running.filter {
                 !$0.isDecodeReady && !$0.isPaused && !$0.cancelRequested && $0.numComputedTokens > 0
@@ -902,25 +875,14 @@ public final class SchedulerV2 {
             // block cannot fit this step's remaining budget — skip the row
             // and arm the starvation guard so the NEXT step schedules it
             // first (earlier rows would otherwise starve it indefinitely).
-            if isPrefillRow, disarmsSoloStripe,
-                let gridded = gridChunk(for: rec, proposed: max(0, n))
-            {
+            if gridCell == nil { n = demandedCheckpointChunk(for: rec, proposed: n) }
+            n = rec.snappedChunkTokens(start: rec.numComputedTokens, proposed: n, budget: budget)
+            if isPrefillRow, let gridded = gridChunk(for: rec, proposed: max(0, n)) {
                 guard gridded > 0 else {
                     idx += 1
                     continue
                 }
                 n = gridded
-            } else {
-                if gridCell == nil { n = demandedCheckpointChunk(for: rec, proposed: n) }
-                n = rec.snappedChunkTokens(
-                    start: rec.numComputedTokens, proposed: n, budget: budget)
-                if isPrefillRow, let gridded = gridChunk(for: rec, proposed: max(0, n)) {
-                    guard gridded > 0 else {
-                        idx += 1
-                        continue
-                    }
-                    n = gridded
-                }
             }
             if n <= 0 {
                 if deferredBlockRequestID == nil { deferredBlockRequestID = rec.id }
@@ -1117,23 +1079,13 @@ public final class SchedulerV2 {
                 // remaining budget cannot cover the request's first block —
                 // stop admitting (FCFS: younger waiters must not jump a
                 // block-bearing elder).
-                if disarmsSoloStripe,
-                    let gridded = gridChunk(for: rec, proposed: max(0, chunk))
-                {
+                if gridCell == nil { chunk = demandedCheckpointChunk(for: rec, proposed: chunk) }
+                chunk = rec.snappedChunkTokens(
+                    start: rec.numComputedTokens, proposed: chunk, budget: budget)
+                if let gridded = gridChunk(for: rec, proposed: max(0, chunk)) {
                     // FCFS: a waiter whose grid chunk does not fit ends the pass.
                     guard gridded > 0 else { break }
                     chunk = gridded
-                } else {
-                    if gridCell == nil {
-                        chunk = demandedCheckpointChunk(for: rec, proposed: chunk)
-                    }
-                    chunk = rec.snappedChunkTokens(
-                        start: rec.numComputedTokens, proposed: chunk, budget: budget)
-                    if let gridded = gridChunk(for: rec, proposed: max(0, chunk)) {
-                        // FCFS: a waiter whose grid chunk does not fit ends the pass.
-                        guard gridded > 0 else { break }
-                        chunk = gridded
-                    }
                 }
                 guard chunk > 0 else {
                     // Same starvation guard as the running path: a head-of-
@@ -1259,22 +1211,6 @@ public final class SchedulerV2 {
             && start < end && rec.remainingTokens == end - start && start / grid == (end - 1) / grid
     }
 
-    /// Whether a one-cell text prompt keeps its whole remainder uncut under
-    /// the company-invariant grid (so a finishing claim preserves the exact
-    /// partition it takes alone).
-    private func finishesInSingleCell(_ rec: CBv2ScheduledRequest, grid: Int) -> Bool {
-        guard Self.claimsWholeCell(rec, grid: grid) else { return false }
-        let range = config.demandedCheckpointRange(
-            promptTokens: rec.request.promptTokens.count,
-            hintTokens: rec.request.prefixCheckpointTargetTokens,
-            computedTokens: rec.numComputedTokens, proposed: rec.remainingTokens,
-            armedSoloStripeTokens: grid, hasPrefixReuse: false,
-            requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint,
-            continuation: rec.demandedCheckpointContinuation,
-            latestMinimumGainTokens: CBv2SchedulerConfig.demandedBoundaryAlignment)
-        return range.count == rec.remainingTokens
-    }
-
     /// Admits the fixed-grid finishing claim's row whole: its remainder, which
     /// lies in one grid cell, in this step. Nil (the row stays waiting) when it
     /// no longer qualifies, does not fit the budget, or capacity refuses it.
@@ -1286,7 +1222,7 @@ public final class SchedulerV2 {
     ) -> CBv2RequestID? {
         let rec = waiting[wIdx]
         guard !rec.isPaused, !rec.cancelRequested, running.count < config.maxConcurrentRequests,
-            finishesInSingleCell(rec, grid: grid)
+            Self.claimsWholeCell(rec, grid: grid)
         else { return nil }
         let chunk = rec.remainingTokens
         guard chunk + max(0, decodeReserve) <= budget else { return nil }

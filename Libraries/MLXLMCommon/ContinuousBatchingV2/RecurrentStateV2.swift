@@ -43,6 +43,7 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     /// a request alone took), else the plain chunk, and disarms the solo
     /// stripe so a lone request is cut on the same grid. Default false.
     public var prefillPartitionIgnoresCompany = false
+    package var authenticatesCheckpointGrid = false
     /// The sampler's argmaxes (sampled draws, greedy rows beside sampled ones,
     /// MTP verify windows) and the decode step's non-finite flags run through
     /// `CBv2ParallelArgMax` (MLX's `ArgMax` comparator and the same flag, on

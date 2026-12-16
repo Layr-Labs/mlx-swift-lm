@@ -965,6 +965,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             log.info(
                 "CBv2 mixed-step prefill cap: \(cap, privacy: .public) tokens")
         }
+        // Prove every range through the checkpoint, including inherited ranges.
+        let checkpointGrid = modelCapabilities.authenticatesCheckpointGrid
+            ? scheduler.fixedPrefillChunkGrid : nil
         let fullRecurrentCheckpointEligible =
             modelCapabilities.supportsRecurrentCheckpointReuse
             && (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil
@@ -1041,7 +1044,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 checkpointQuantization: checkpointQuantization,
                 qwen4Geometries: qwen4Geometries,
                 nativePagedBinding: nativePagedPrefixBinding,
-                glm5NextBackend: backend as? PagedKVBackend)
+                glm5NextBackend: backend as? PagedKVBackend,
+                historicalPrefillPolicy: checkpointGrid.map { .fixed($0) } ?? .ordinary)
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
@@ -1207,9 +1211,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             residentPrefixBackend: residentPrefixBackend,
             hybridPrefixCache: self.hybridPrefixCache,
             completeCheckpointCapture: self.completeCheckpointCapture,
-            recurrentCheckpointChunkGrid: modelCapabilities
-                .alignsRecurrentCheckpointsToPrefillChunks
-                ? schedulerConfig.prefillChunkSize : nil,
+            recurrentCheckpointChunkGrid: checkpointGrid
+                ?? (modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                    ? schedulerConfig.prefillChunkSize : nil),
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
             nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,

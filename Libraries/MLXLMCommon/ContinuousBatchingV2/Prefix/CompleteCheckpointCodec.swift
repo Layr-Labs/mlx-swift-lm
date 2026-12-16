@@ -442,7 +442,7 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         guard sources.count == descriptors.count,
             zip(sources, descriptors).allSatisfy({ $0.0.matches($0.1) })
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
-        let manifest = CBv2CompleteCheckpointManifest(
+        var manifest = CBv2CompleteCheckpointManifest(
             schemaVersion: CBv2CompleteCheckpointManifest.currentSchemaVersion, identity: identity,
             backendLayout: backendLayout, position: checkpoint.position,
             chunkSize: checkpoint.chunkSize,
@@ -454,6 +454,7 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             metadata: .init(
                 tokens: Array(tokens.prefix(checkpoint.position)), tensors: descriptors,
                 permit: metadataPermit))
+        manifest.historicalPrefillGrid = historicalPrefillGrid
         _ = try manifest.validateStructure()
         return .init(
             manifest: manifest, sources: sources,
