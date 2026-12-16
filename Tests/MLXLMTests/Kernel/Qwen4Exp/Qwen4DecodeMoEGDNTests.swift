@@ -678,9 +678,16 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 "every expert four rows",
             ])
         XCTAssertEqual(Set(labels).count, labels.count, "duplicate self-test case names")
-        XCTAssertEqual(Qwen4ExpNAXGateUp.selfTestSchedules.count, 6)
         XCTAssertEqual(
-            Qwen4ExpNAXGateUp.selfTestSchedules.last, Qwen4ExpNAXGateUp.Options.production)
+            Qwen4ExpNAXGateUp.selfTestSchedules,
+            [
+                Qwen4ExpNAXGateUp.Options(),
+                Qwen4ExpNAXGateUp.Options(tileRows: 128),
+                Qwen4ExpNAXGateUp.Options(doubleBuffer: true),
+                Qwen4ExpNAXGateUp.Options(gridX: 32),
+                Qwen4ExpNAXGateUp.Options(tileRows: 128, doubleBuffer: true, gridX: 32),
+                Qwen4ExpNAXGateUp.Options.production,
+            ])
         for testCase in Qwen4ExpNAXGateUp.selfTestCases {
             if case .segments(let name, let segments) = testCase {
                 let experts = segments.map(\.0)
