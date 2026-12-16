@@ -112,8 +112,10 @@ extension KernelTests {
         /// (`N = 128` router and `N = 4608` message-gate) match the un-tiled
         /// reference kernel bit-for-bit under the device's TG budget.
         @Test func exactFP32ProductionShapesMatchUntiledReference() {
-            for (n, dtype) in [(128, DType.bfloat16), (128, DType.float32), (4608, DType.bfloat16)]
-            {
+            for (n, dtype) in [
+                (128, DType.bfloat16), (128, DType.float32),
+                (4608, DType.bfloat16), (4608, DType.float32),
+            ] {
                 let x = (MLXRandom.normal([65, 2304], key: MLXRandom.key(UInt64(n))) * 0.25)
                     .asType(dtype)
                 let w = (MLXRandom.normal([n, 2304], key: MLXRandom.key(UInt64(n + 1))) * 0.03)
@@ -315,7 +317,7 @@ extension KernelTests {
                         let y =
                             Inkling2Fused.active
                             ? Inkling2Fused.messageGateTail(hSlice, mSlice, f: fl, g: gl)
-                            : sigmoid(fl) * hSlice + sigmoid(gl) * mSlice
+                            : (1 - tanh(fl)) * hSlice + tanh(gl) * mSlice
                         return norms[idx](y).asType(dtype)
                     }
                 }
@@ -580,6 +582,51 @@ extension KernelTests {
             model.model.invalidateDecodeProjections()
             #expect(!Inkling2ExactFP32.hasCachedExactWeight(fused))
             #expect(firstGate.fusedWeight == nil)
+        }
+
+        /// Verifies P1-1: disabling `Inkling2ExactFP32`, `exactRouterActive`, or
+        /// `exactWeightCacheActive` skips warming/populating `ExactWeightCache`
+        /// during `prepare()` and `Inkling2ExactFP32.matmul(...)`.
+        @Test func exactWeightCacheKillSwitchSkipsPopulationOnPrepareAndMatmul() throws {
+            let model = try Inkling2ModelTests.makeModel(seed: 29)
+            defer { model.model.invalidateDecodeProjections() }
+
+            try Inkling2PrefillSwitches.$exactRouterOverride.withValue(false) {
+                try Inkling2ExactFP32.$exactWeightCacheOverride.withValue(false) {
+                    try model.prepare()
+                }
+            }
+            for layer in model.model.layers {
+                #expect(!Inkling2ExactFP32.hasCachedExactWeight(layer.mlp.router.weight))
+                if let controllers = layer.controllers {
+                    for gate in controllers.gates {
+                        #expect(!Inkling2ExactFP32.hasCachedExactWeight(gate.forget))
+                        #expect(!Inkling2ExactFP32.hasCachedExactWeight(gate.gain))
+                        if let fused = gate.fusedWeight {
+                            #expect(!Inkling2ExactFP32.hasCachedExactWeight(fused))
+                        }
+                    }
+                }
+            }
+
+            let x = (MLXRandom.normal([16, 128], key: MLXRandom.key(311)) * 0.25).asType(.bfloat16)
+            let w = (MLXRandom.normal([64, 128], key: MLXRandom.key(312)) * 0.05).asType(.bfloat16)
+            eval(x, w)
+            defer { Inkling2ExactFP32.invalidate(weights: [w]) }
+
+            let noCache = Inkling2ExactFP32.$exactWeightCacheOverride.withValue(false) {
+                Inkling2ExactFP32.matmul(x, transposedWeight: w)
+            }
+            eval(noCache)
+            #expect(!Inkling2ExactFP32.hasCachedExactWeight(w))
+
+            let offSwitch = Inkling2ExactFP32.$override.withValue(false) {
+                Inkling2ExactFP32.matmul(x, transposedWeight: w)
+            }
+            eval(offSwitch)
+            #expect(!Inkling2ExactFP32.hasCachedExactWeight(w))
+            let maxDiff = abs(offSwitch - noCache).max().item(Float.self)
+            #expect(maxDiff <= 1e-4, "offSwitch vs noCache maxDiff=\(maxDiff)")
         }
 
         /// Real GPU coverage for `B > 1` (`B = 2`) and short / non-tile-multiple

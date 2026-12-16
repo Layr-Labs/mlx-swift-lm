@@ -61,11 +61,13 @@ public final class Inkling2TextModel: Module {
     deinit {
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
+        Inkling2StageFusion.invalidateSigmoidTable()
     }
 
     func invalidateDecodeProjections() {
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
+        Inkling2StageFusion.invalidateSigmoidTable()
         for layer in layers { layer.invalidatePreparedState() }
     }
 
@@ -357,12 +359,18 @@ public final class Inkling2Model: Module, LLMModel {
     /// message gates per layer (`Inkling2DecoderLayer.prepareForInference`),
     /// plus exact BF16 router/gate weight copies and M5 NAX MoE prefill warmup.
     public func prepare() throws {
+        let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
+        let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive
         for layer in model.layers {
             layer.prepareForInference()
-            Inkling2ExactFP32.warmRouterWeight(layer.mlp.router.weight)
-            for gate in layer.controllers?.gates ?? [] {
-                _ = Inkling2ExactFP32.exactWeight(gate.forget)
-                _ = Inkling2ExactFP32.exactWeight(gate.gain)
+            if warmRouter {
+                Inkling2ExactFP32.warmRouterWeight(layer.mlp.router.weight)
+            }
+            if warmGateWeights {
+                for gate in layer.controllers?.gates ?? [] {
+                    _ = Inkling2ExactFP32.exactWeight(gate.forget)
+                    _ = Inkling2ExactFP32.exactWeight(gate.gain)
+                }
             }
         }
         if Inkling2MoEPrefill.active {

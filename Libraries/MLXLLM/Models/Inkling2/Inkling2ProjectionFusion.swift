@@ -525,7 +525,11 @@ enum Inkling2ProjectionFusion {
                         int tt=t0+lane, pv=(TAU==3)?int(pos[tt*pos_strides[1]]):int(pos[b*pos_strides[0]+tt*pos_strides[1]]);
                         myTau=pf_lscale(pv, as_type<float>(FLR), as_type<float>(ALP));
                     }
-                    float4 sv=pf_f4(*(const device vec<S,4>*)(qs+head*128+first));
+                    int64_t qsb=head*qs_strides[0]+first*qs_strides[1], qss1=qs_strides[1];
+                    vec<S,4> qsv=(qss1==1&&((qsb&3)==0)&&((reinterpret_cast<ulong>(qs)&(sizeof(vec<S,4>)-1ul))==0ul))
+                        ? *(const device vec<S,4>*)(qs+qsb)
+                        : vec<S,4>(qs[qsb],qs[qsb+qss1],qs[qsb+2*qss1],qs[qsb+3*qss1]);
+                    float4 sv=pf_f4(qsv);
                     int64_t qBase=int64_t(b)*qx_strides[0]+head*128+first, qxs1=qx_strides[1];
                     bool vecQX=((qBase&3)==0)&&((qxs1&3)==0)&&((reinterpret_cast<ulong>(qx)&(sizeof(vec<T,4>)-1ul))==0ul);
                     for (int k=0;k<nTok;++k) {
@@ -540,9 +544,13 @@ enum Inkling2ProjectionFusion {
                         sy[(int64_t(b)*L+t)*HQ+head]=sx[int64_t(b)*sx_strides[0]+int64_t(t)*sx_strides[1]+head];
                         int64_t rBase=int64_t(b)*rx_strides[0]+int64_t(t)*rx_strides[1]+head*16;
                         bool vecRX=((rBase&3)==0)&&((reinterpret_cast<ulong>(rx)&(sizeof(vec<T,4>)-1ul))==0ul);
-                        const device S* rsp=rs+head*16; float4 rv[4]; float tot=0.0f;
+                        int64_t rsb=head*rs_strides[0], rss1=rs_strides[1];
+                        bool vecRS=(rss1==1&&((rsb&3)==0)&&((reinterpret_cast<ulong>(rs)&(sizeof(vec<S,4>)-1ul))==0ul));
+                        float4 rv[4]; float tot=0.0f;
                         _Pragma("clang loop unroll(full)") for (int g=0;g<4;++g) {
-                            float4 v=pf_f4(pf_ld4(rx+rBase+g*4, vecRX))*pf_f4(*(const device vec<S,4>*)(rsp+g*4));
+                            vec<S,4> rsv=vecRS ? *(const device vec<S,4>*)(rs+rsb+g*4)
+                                : vec<S,4>(rs[rsb+(g*4+0)*rss1],rs[rsb+(g*4+1)*rss1],rs[rsb+(g*4+2)*rss1],rs[rsb+(g*4+3)*rss1]);
+                            float4 v=pf_f4(pf_ld4(rx+rBase+g*4, vecRX))*pf_f4(rsv);
                             rv[g]=v; tot=(v.x*v.x)+tot; tot=(v.y*v.y)+tot; tot=(v.z*v.z)+tot; tot=(v.w*v.w)+tot;
                         }
                         float f=pf_clip(tot, as_type<float>(RTHR), as_type<float>(CEPS));

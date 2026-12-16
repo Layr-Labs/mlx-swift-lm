@@ -64,8 +64,13 @@ enum Inkling2PrefillSwitches {
             GPU.CommandBufferLimits(operations: 0, megabytes: 0), body)
     }
 
+    /// Test hook overriding `isNAXAvailable` for deterministic non-NAX unit testing on any host.
+    @TaskLocal static var isNAXAvailableOverride: Bool? = nil
+
     /// True iff the GPU exposes Metal 4 neural accelerators (Apple Silicon M5 / G17+).
-    static var isNAXAvailable: Bool { Inkling2PagedAttention.neuralAcceleratorsAvailable }
+    static var isNAXAvailable: Bool {
+        isNAXAvailableOverride ?? Inkling2PagedAttention.neuralAcceleratorsAvailable
+    }
 
     /// Master kill switch (`DARKBLOOM_INKLING2_NAX_PREFILL=0`) disabling all Metal 4 NAX
     /// prefill kernels (`Inkling2MoEPrefill`, `Inkling2PrefillGEMM`, certified NAX router).
@@ -122,11 +127,13 @@ enum Inkling2PrefillGEMM {
     /// bitwise-checked against it on synthetic input and timed once per shape on G17s.
     static let w14GroupedAltEnabled: Bool = envFlag(
         "DARKBLOOM_INKLING2_W14_GROUPED_ALT", default: true)
-    /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when `pp_64x64_2x2` is active
-    /// (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
-    static let alignNPadStep: Int =
-        (all64Enabled && !envFastConfig.forced
-            && envFlag("DARKBLOOM_INKLING2_PF_ALIGN64", default: true)) ? 64 : 128
+    /// N-padding alignment step for `Inkling2Attention.concatPadded`: `64` when M5 NAX `pp_64x64_2x2`
+    /// is active (`DARKBLOOM_INKLING2_PF_ALIGN64=0` keeps `128`), saving 64 wasted zero-padded rows on QKV projections.
+    private static let align64Enabled: Bool = envFlag(
+        "DARKBLOOM_INKLING2_PF_ALIGN64", default: true)
+    static var alignNPadStep: Int {
+        (fastActive && all64Enabled && !envFastConfig.forced && align64Enabled) ? 64 : 128
+    }
     private static var kvSplitActive: Bool { kvSplitEnabled }
     private static let logEnabled: Bool = envFlag(
         "DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_LOG", default: false)
@@ -151,12 +158,14 @@ enum Inkling2PrefillGEMM {
     }
 
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray? {
-        guard covers(x, transposedWeight: w) else { return nil }
+        guard covers(x, transposedWeight: w),
+            !(envFastConfig.forced && envFastConfig.config == nil)
+        else { return nil }
         let shape = x.shape
         let k = shape.last!
         let rows = x.size / k
         let n = w.dim(0)
-        return runFast(x.reshaped(rows, k), weight: w, config: pp64x128)
+        return runFast(x.reshaped(rows, k), weight: w, config: envFastConfig.config ?? pp64x128)
             .reshaped(Array(shape.dropLast()) + [n])
     }
 
@@ -201,11 +210,7 @@ enum Inkling2PrefillGEMM {
     static let fastCandidates: [FastConfig] = [pp32x128, pp64x64, pp64x128]
 
     private static let envFastConfig: (forced: Bool, config: FastConfig?) = {
-        guard
-            let raw = Inkling2Env.firstRaw([
-                "DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG",
-                "DARKBLOOM_INKLING2_PREFILL_GEMM_MODE",
-            ])
+        guard let raw = Inkling2Env.raw("DARKBLOOM_INKLING2_PREFILL_FAST_GEMM_CFG")
         else { return (false, nil) }
         if raw.lowercased() == "mlx" { return (true, nil) }
         if let hit = fastCandidates.first(where: { $0.name == raw }) { return (true, hit) }
@@ -304,6 +309,7 @@ enum Inkling2PrefillGEMM {
             let chosen: FastConfig
         }
         private let lock = NSLock()
+        private let warmupLock = NSLock()
         private var cache: [ShapeKey: Resolution?] = [:]
 
         func resolve(m: Int, weight w: MLXArray, dtype: DType) -> FastConfig? {
@@ -323,10 +329,10 @@ enum Inkling2PrefillGEMM {
                 && Inkling2PrefillGEMM.all64Enabled && !Inkling2PrefillGEMM.envFastConfig.forced
             let key = ShapeKey(n: w.dim(0), k: w.dim(1), dtype: dtype, aligned: aligned)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, aligned: aligned)
-            return lock.withLock {
-                if let existing = cache[key] { return existing }
-                cache[key] = chosen
+            return warmupLock.withLock {
+                if let hit = lock.withLock({ cache[key] }) { return hit }
+                let chosen = verifyAndWarm(m: m, weight: w, dtype: dtype, aligned: aligned)
+                lock.withLock { cache[key] = chosen }
                 return chosen
             }
         }
@@ -337,7 +343,8 @@ enum Inkling2PrefillGEMM {
             let n = w.dim(0)
             let k = w.dim(1)
             let max512 = max(512, n)
-            let benchM = (k < 3 * max512) ? 512 : m
+            let rawBenchM = (k < 3 * max512) ? 512 : m
+            let benchM = aligned ? rawBenchM : (rawBenchM % 64 == 0 ? rawBenchM + 1 : rawBenchM)
             let candidate: FastConfig? =
                 Inkling2PrefillGEMM.envFastConfig.forced
                 ? Inkling2PrefillGEMM.envFastConfig.config
@@ -372,7 +379,6 @@ enum Inkling2PrefillGEMM {
                 eval(out, ref)
                 ok = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
             }
-            defer { Memory.clearCache() }
             guard ok else { return nil }
             guard aligned, n >= 96, benchM % 64 == 0,
                 GPU.deviceInfo().architecture.hasSuffix("17s"),
@@ -550,6 +556,8 @@ enum Inkling2PrefillGEMM {
         }
     }
 
+    private static let grouped3WarmupLock = NSLock()
+
     /// Once per shape: alternate grouped loops must match the original launch bit for bit on all
     /// three outputs (synthetic activations, real weights), then win interleaved timing trials.
     private static func grouped3Variant(
@@ -560,11 +568,11 @@ enum Inkling2PrefillGEMM {
         }
         let shape = Grouped3Shape(m: m, nq: nq, nk: nk, nv: nv, k: k)
         if let hit = grouped3PickLock.withLock({ grouped3Picks[shape] }) { return hit }
-        let picked = selectGrouped3(
-            m: m, nq: nq, nk: nk, nv: nv, k: k, qw: qw, wK: wK, wV: wV)
-        return grouped3PickLock.withLock {
-            if let existing = grouped3Picks[shape] { return existing }
-            grouped3Picks[shape] = picked
+        return grouped3WarmupLock.withLock {
+            if let hit = grouped3PickLock.withLock({ grouped3Picks[shape] }) { return hit }
+            let picked = selectGrouped3(
+                m: m, nq: nq, nk: nk, nv: nv, k: k, qw: qw, wK: wK, wV: wV)
+            grouped3PickLock.withLock { grouped3Picks[shape] = picked }
             return picked
         }
     }
@@ -578,7 +586,6 @@ enum Inkling2PrefillGEMM {
         }
         let inputs = [synth(0.4), synth(1.3), synth(2.2), qw, wK, wV]
         eval(inputs)
-        defer { Memory.clearCache() }
         func run(_ variant: Int) -> [MLXArray] {
             grouped3Launch(m: m, nq: nq, nk: nk, nv: nv, k: k, variant: variant)(inputs)
         }
@@ -742,29 +749,31 @@ enum Inkling2PrefillGEMM {
 
     private final class SplitResolver: @unchecked Sendable {
         private let lock = NSLock()
+        private let warmupLock = NSLock()
         private var cache: [SplitKey: Bool] = [:]
         func ok(m: Int, weight w: MLXArray, dtype: DType, partitions np: Int) -> Bool {
             let key = SplitKey(m: m, n: w.dim(0), k: w.dim(1), np: np, dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let n = key.n
-            let k = key.k
-            let xSynth = sin(
-                (MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) - Float(0.4)
-            )
-            .asType(dtype).reshaped(m, k)
-            eval(xSynth, w)
-            let out = Inkling2PrefillGEMM.runSplit(xSynth, weight: w, partitions: np)
-            let ref = MLX.matmul(xSynth, w.T)
-            eval(out, ref)
-            let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
-            if Inkling2PrefillGEMM.logEnabled || !good {
-                fputs(
-                    "[prefill-gemm] splitk \(m)x\(n)x\(k) np=\(np) parity=\(good ? "ok" : "fallback")\n",
-                    stderr)
-            }
-            Memory.clearCache()
-            return lock.withLock {
-                cache[key] = good
+            return warmupLock.withLock {
+                if let hit = lock.withLock({ cache[key] }) { return hit }
+                let n = key.n
+                let k = key.k
+                let xSynth = sin(
+                    (MLXArray(0 ..< (m * k)).asType(.float32) * Float(0.0017)) - Float(0.4)
+                )
+                .asType(dtype).reshaped(m, k)
+                eval(xSynth, w)
+                let out = Inkling2PrefillGEMM.runSplit(xSynth, weight: w, partitions: np)
+                let ref = MLX.matmul(xSynth, w.T)
+                eval(out, ref)
+                let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(
+                    Bool.self)
+                if Inkling2PrefillGEMM.logEnabled || !good {
+                    fputs(
+                        "[prefill-gemm] splitk \(m)x\(n)x\(k) np=\(np) parity=\(good ? "ok" : "fallback")\n",
+                        stderr)
+                }
+                lock.withLock { cache[key] = good }
                 return good
             }
         }
@@ -802,6 +811,7 @@ enum Inkling2PrefillGEMM {
     }
     private final class Gate3Resolver: @unchecked Sendable {
         private let lock = NSLock()
+        private let warmupLock = NSLock()
         private var cache: [Gate3VerifyKey: Bool] = [:]
         func ok(m: Int, n: Int, k: Int, dtype: DType, w0: MLXArray, w1: MLXArray, w2: MLXArray)
             -> Bool
@@ -809,26 +819,34 @@ enum Inkling2PrefillGEMM {
             let alignM = (m % 32 == 0)
             let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let vm = alignM ? 64 : 65
-            let x0 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+            return warmupLock.withLock {
+                if let hit = lock.withLock({ cache[key] }) { return hit }
+                let vm = alignM ? 64 : 65
+                let x0 = sin(
+                    (MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4)
+                )
                 .asType(dtype).reshaped(vm, k)
-            let x1 = cos((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0013)) + Float(0.2))
+                let x1 = cos(
+                    (MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0013)) + Float(0.2)
+                )
                 .asType(dtype).reshaped(vm, k)
-            let x2 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0011)) + Float(0.5))
+                let x2 = sin(
+                    (MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0011)) + Float(0.5)
+                )
                 .asType(dtype).reshaped(vm, k)
-            eval(x0, x1, x2, w0, w1, w2)
-            let out = Inkling2PrefillGEMM.runGate3(x0, x1, x2, w0, w1, w2)
-            let r0 = MLX.matmul(x0, w0.T)
-            let r1 = MLX.matmul(x1, w1.T)
-            let r2 = MLX.matmul(x2, w2.T)
-            eval(out[0], out[1], out[2], r0, r1, r2)
-            let good =
-                (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
-                && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
-                && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(Bool.self)
-            Memory.clearCache()
-            return lock.withLock {
-                cache[key] = good
+                eval(x0, x1, x2, w0, w1, w2)
+                let out = Inkling2PrefillGEMM.runGate3(x0, x1, x2, w0, w1, w2)
+                let r0 = MLX.matmul(x0, w0.T)
+                let r1 = MLX.matmul(x1, w1.T)
+                let r2 = MLX.matmul(x2, w2.T)
+                eval(out[0], out[1], out[2], r0, r1, r2)
+                let good =
+                    (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                    && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(
+                        Bool.self)
+                    && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(
+                        Bool.self)
+                lock.withLock { cache[key] = good }
                 return good
             }
         }
@@ -920,6 +938,7 @@ enum Inkling2PrefillGEMM {
     private static let gate3SharedLaunches = Gate3LaunchCache()
     private final class Gate3SharedResolver: @unchecked Sendable {
         private let lock = NSLock()
+        private let warmupLock = NSLock()
         private var cache: [Gate3VerifyKey: Bool] = [:]
         func ok(m: Int, n: Int, k: Int, dtype: DType, w0: MLXArray, w1: MLXArray, w2: MLXArray)
             -> Bool
@@ -927,29 +946,39 @@ enum Inkling2PrefillGEMM {
             let alignM = (m % 32 == 0)
             let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let vm = alignM ? 64 : 65
-            let h = k / 2
-            let rh = sin((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0017)) - Float(0.4))
+            return warmupLock.withLock {
+                if let hit = lock.withLock({ cache[key] }) { return hit }
+                let vm = alignM ? 64 : 65
+                let h = k / 2
+                let rh = sin(
+                    (MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0017)) - Float(0.4)
+                )
                 .asType(dtype).reshaped(vm, h)
-            let m0 = cos((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0013)) + Float(0.2))
+                let m0 = cos(
+                    (MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0013)) + Float(0.2)
+                )
                 .asType(dtype).reshaped(vm, h)
-            let m1 = sin((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0011)) + Float(0.5))
+                let m1 = sin(
+                    (MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0011)) + Float(0.5)
+                )
                 .asType(dtype).reshaped(vm, h)
-            let m2 = cos((MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0019)) - Float(0.1))
+                let m2 = cos(
+                    (MLXArray(0 ..< (vm * h)).asType(.float32) * Float(0.0019)) - Float(0.1)
+                )
                 .asType(dtype).reshaped(vm, h)
-            eval(rh, m0, m1, m2, w0, w1, w2)
-            let out = Inkling2PrefillGEMM.runGate3Shared(rh, m0, m1, m2, w0, w1, w2)
-            let r0 = MLX.matmul(concatenated([rh, m0], axis: 1), w0.T)
-            let r1 = MLX.matmul(concatenated([rh, m1], axis: 1), w1.T)
-            let r2 = MLX.matmul(concatenated([rh, m2], axis: 1), w2.T)
-            eval(out[0], out[1], out[2], r0, r1, r2)
-            let good =
-                (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
-                && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(Bool.self)
-                && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(Bool.self)
-            Memory.clearCache()
-            return lock.withLock {
-                cache[key] = good
+                eval(rh, m0, m1, m2, w0, w1, w2)
+                let out = Inkling2PrefillGEMM.runGate3Shared(rh, m0, m1, m2, w0, w1, w2)
+                let r0 = MLX.matmul(concatenated([rh, m0], axis: 1), w0.T)
+                let r1 = MLX.matmul(concatenated([rh, m1], axis: 1), w1.T)
+                let r2 = MLX.matmul(concatenated([rh, m2], axis: 1), w2.T)
+                eval(out[0], out[1], out[2], r0, r1, r2)
+                let good =
+                    (out[0].view(dtype: .uint16) .== r0.view(dtype: .uint16)).all().item(Bool.self)
+                    && (out[1].view(dtype: .uint16) .== r1.view(dtype: .uint16)).all().item(
+                        Bool.self)
+                    && (out[2].view(dtype: .uint16) .== r2.view(dtype: .uint16)).all().item(
+                        Bool.self)
+                lock.withLock { cache[key] = good }
                 return good
             }
         }
@@ -1011,22 +1040,26 @@ enum Inkling2PrefillGEMM {
     private static let gate1Launches = Gate3LaunchCache()
     private final class Gate1Resolver: @unchecked Sendable {
         private let lock = NSLock()
+        private let warmupLock = NSLock()
         private var cache: [Gate3VerifyKey: Bool] = [:]
         func ok(m: Int, n: Int, k: Int, dtype: DType, w: MLXArray) -> Bool {
             let alignM = (m % 32 == 0)
             let key = Gate3VerifyKey(n: n, k: k, alignM: alignM, dtype: dtype)
             if let hit = lock.withLock({ cache[key] }) { return hit }
-            let vm = alignM ? 64 : 65
-            let x0 = sin((MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4))
+            return warmupLock.withLock {
+                if let hit = lock.withLock({ cache[key] }) { return hit }
+                let vm = alignM ? 64 : 65
+                let x0 = sin(
+                    (MLXArray(0 ..< (vm * k)).asType(.float32) * Float(0.0017)) - Float(0.4)
+                )
                 .asType(dtype).reshaped(vm, k)
-            eval(x0, w)
-            let out = Inkling2PrefillGEMM.runGate1(x0, w)
-            let ref = MLX.matmul(x0, w.T)
-            eval(out, ref)
-            let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(Bool.self)
-            Memory.clearCache()
-            return lock.withLock {
-                cache[key] = good
+                eval(x0, w)
+                let out = Inkling2PrefillGEMM.runGate1(x0, w)
+                let ref = MLX.matmul(x0, w.T)
+                eval(out, ref)
+                let good = (out.view(dtype: .uint16) .== ref.view(dtype: .uint16)).all().item(
+                    Bool.self)
+                lock.withLock { cache[key] = good }
                 return good
             }
         }
@@ -1488,8 +1521,8 @@ enum Inkling2PrefillGEMM {
             if (r0 >= M || start >= N) return;
             const int c0 = ALIGN_N ? start : min(start, N - 96);
             const short2 fc = dg::coord(lane);
-            const device T* ap = x + (r0 + int(fc.y)) * K + int(fc.x);
-            const device T* bp = w + (c0 + int(fc.y)) * K + int(fc.x);
+            const device T* ap = x + size_t(r0 + int(fc.y)) * K + int(fc.x);
+            const device T* bp = w + size_t(c0 + int(fc.y)) * K + int(fc.x);
             vec<float, 8> c00a = 0.0f, c00b = 0.0f;
             vec<float, 8> c01a = 0.0f, c01b = 0.0f;
             vec<float, 8> c02a = 0.0f, c02b = 0.0f;
@@ -1616,8 +1649,8 @@ enum Inkling2PrefillGEMM {
             const int r0 = ty * 64 + int(sg / 2) * 32, c0 = tx * 64 + int(sg % 2) * 32;
             if (r0 >= M || c0 >= N) return;
             const short2 fc = dg::coord(lane);
-            const uint x0 = uint(r0 + int(fc.y)) * K + uint(fc.x);
-            const uint w0 = uint(c0 + int(fc.y)) * K + uint(fc.x);
+            const size_t x0 = size_t(r0 + int(fc.y)) * K + size_t(fc.x);
+            const size_t w0 = size_t(c0 + int(fc.y)) * K + size_t(fc.x);
             vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
             vec<T, 8> a0, a1, b0, b1;
             dg::load_pair(b0, b1, w + w0, 0, 8 * K, 16 * K, 24 * K);

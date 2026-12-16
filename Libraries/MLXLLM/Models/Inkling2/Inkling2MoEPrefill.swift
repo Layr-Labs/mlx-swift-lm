@@ -1,6 +1,5 @@
 // Inkling 2 routed experts for prefill on the M5 neural accelerators.
 // Reference: transformers PR 51050 `Inkling2LoopExperts` (Apache-2.0).
-import Cmlx
 import Foundation
 import MLX
 
@@ -38,13 +37,8 @@ enum Inkling2PrefillOpt {
     static var fuseMask: Int { fuseOverride ?? fuseEnvMask }
     static var fusePostAttnMlp: Bool { (fuseMask & 1) != 0 }
 
-    private static let d71Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_1", default: true)
-    private static let d74Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_4", default: true)
-    static let d75Enabled = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_5", default: true)
-    static let regNaxOpt: Int = envInt(
-        "DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: d71Enabled ? 3 : 0)
-    static let ctrlOpt: Int = envInt(
-        "DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: d71Enabled ? 1 : 0)
+    static let regNaxOpt: Int = envInt("DARKBLOOM_INKLING2_PREFILL_REGNAX_OPT", default: 3)
+    static let ctrlOpt: Int = envInt("DARKBLOOM_INKLING2_PREFILL_CTRL_OPT", default: 1)
     /// `DARKBLOOM_INKLING2_PF_RES16=0` keeps the FP32 residual plane from the fused post-attention
     /// kernels to the uint4 combine. Default on: a BF16 conv plane; the combine rebuilds the residual (0-ULP).
     static let pfRes16: Bool =
@@ -58,13 +52,12 @@ enum Inkling2PrefillOpt {
     /// - `16`: `MX_BK64` (`BK=64` NAX loop for `regNaxMXFP8` over unchanged `584 u4` chunks).
     /// - `32`: `ACT_ALU` (bypass 512 KiB `activationFactors` L2-thrashing LUT, exact `0-ULP` ALU SwiGLU).
     static let moePrefillOpt: Int = envInt("DARKBLOOM_INKLING2_MOE_PREFILL_OPT", default: 20)
-    /// `DARKBLOOM_INKLING2_MOE_GATHER_REG` (default `2` when `D7_4 != 0`, else `0` = baseline `runGatherX`):
+    /// `DARKBLOOM_INKLING2_MOE_GATHER_REG` (default `2`; `0` = baseline `runGatherX`):
     /// - `1`: zero-`tgX` register-direct indexed gather (`BK=32` NAX `aCT+wCT`) on NVFP4 & MXFP8 `UP` (skips `runGatherX`).
     /// - `2`: zero-`tgX` register-direct indexed gather (`BK=16` NAX `aCT+wCT`, lower GPR pressure) on NVFP4 & MXFP8 `UP`.
     /// - `3`: zero-`tgX` register-direct indexed gather (`BK=32`) on NVFP4 `UP` only (keeps `runGatherX` + `BK=64` on MXFP8).
     /// - `4`: zero-`tgX` register-direct indexed gather (`BK=16`) on NVFP4 `UP` only (keeps `runGatherX` + `BK=64` on MXFP8).
-    static let registerUnpackMask = envInt(
-        "DARKBLOOM_INKLING2_NV_REGISTER_UNPACK", default: d75Enabled ? 3 : 0)
+    static let registerUnpackMask = envInt("DARKBLOOM_INKLING2_NV_REGISTER_UNPACK", default: 3)
     /// `DARKBLOOM_INKLING2_NV_UNPACK_12OP=0` disables 12-op shared-bias NVFP4 register unpack in `dec_w_bitf8` (`0-ULP`, default ON).
     static let nvUnpack12Op: Bool = envInt("DARKBLOOM_INKLING2_NV_UNPACK_12OP", default: 1) != 0
     /// `DARKBLOOM_INKLING2_NV_UNPACK_BITREV=0` disables 7-op `reverse_bits` NVFP4 register unpack in `regNaxNVFP4` (`0-ULP`, `0 B` extra RAM, default ON).
@@ -72,21 +65,18 @@ enum Inkling2PrefillOpt {
     /// `DARKBLOOM_INKLING2_NV_NARROW_MUL=0` disables narrow `half2` NVFP4 weight-scale multiply (`h * half2(s * 128)` + epilogue `inv * 128.0f`, `0-ULP`, default ON).
     static let nvNarrowMul: Bool = envInt("DARKBLOOM_INKLING2_NV_NARROW_MUL", default: 1) != 0
 
-    static let moeGatherReg: Int = envInt(
-        "DARKBLOOM_INKLING2_MOE_GATHER_REG", default: d74Enabled ? 2 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_DOWN_BK` (default `316` when `D7_4 != 0`, else `0` = baseline `BK=64` `tX0` on `DOWN`):
+    static let moeGatherReg: Int = envInt("DARKBLOOM_INKLING2_MOE_GATHER_REG", default: 2)
+    /// `DARKBLOOM_INKLING2_MOE_DOWN_BK` (default `316`; `0` = baseline `BK=64` `tX0` on `DOWN`):
     /// - `16` / `32`: contiguous `aCT+wCT` `BK=16` / `BK=32` on NVFP4 & MXFP8 `DOWN` (`lambdas=0`, `other_allocas=0`).
     /// - `116` / `132`: `tX0.slice<16|32>+wCT` on NVFP4 & MXFP8 `DOWN` (`0` `aCT`/`ao` regs, `-24/-16` GPRs vs `BK=64`).
     /// - `216` / `232`: `tX0.slice<16|32>+wCT` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
     /// - `316`: contiguous `aCT+wCT` `BK=16` on NVFP4 `DOWN` only (keeps `MX_BK64` on MXFP8 `DOWN`).
-    static let moeDownBK: Int = envInt(
-        "DARKBLOOM_INKLING2_MOE_DOWN_BK", default: d74Enabled ? 316 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1` when `D7_4 != 0`, else `0`):
+    static let moeDownBK: Int = envInt("DARKBLOOM_INKLING2_MOE_DOWN_BK", default: 316)
+    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT` (default `1`):
     /// - `1`: mid-`r` deferred weight prefetch + split `s01`/`s23` shuffle (`-6..-8` live GPRs in `GATHER_BK > 0`).
     /// - `2`: `TIGHT=1` + dual-`16x32x16` (`aCT16` shared across `cT0`/`cT1` for `M0=32`, `-10..-12` live GPRs in `BK=16` `aCT`).
-    static let moeBK16Tight: Int = envInt(
-        "DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: d74Enabled ? 1 : 0)
-    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP` (default `2` when `D7_4 != 0` and `MOE_BK16_TIGHT` is unset, else `moeBK16Tight`):
+    static let moeBK16Tight: Int = envInt("DARKBLOOM_INKLING2_MOE_BK16_TIGHT", default: 1)
+    /// `DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP` (default `2` when `MOE_BK16_TIGHT` is unset, else `moeBK16Tight`):
     /// uses `DUAL16` (`TIGHT=2`) on `UP` (`K=2304, N=2304`) while keeping `TIGHT=1` on `DOWN`.
     static let moeBK16TightUp: Int = {
         if Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_BK16_TIGHT_UP") {
@@ -95,14 +85,13 @@ enum Inkling2PrefillOpt {
         if Inkling2Env.isSet("DARKBLOOM_INKLING2_MOE_BK16_TIGHT") {
             return moeBK16Tight
         }
-        return d74Enabled ? 2 : 0
+        return 2
     }()
     static let moeUpGridXY: Bool =
-        envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: d74Enabled ? 1 : 0) != 0
+        envInt("DARKBLOOM_INKLING2_MOE_UP_GRIDXY", default: 1) != 0
     static let moeDownGridXY: Bool = envInt("DARKBLOOM_INKLING2_MOE_DOWN_GRIDXY", default: 1) != 0
     /// `DARKBLOOM_INKLING2_MOE_PLAN_PAR` (default `0` = baseline 1-TG 1024t `planKernel`):
     /// - `1`: 1-TG 512t (16-SG) privatized histogram + register-cached `uint4` + zero-atomic Phase-3 scatter (`planFastKernel`).
-    /// - `2`: router-epilogue per-TG histogram (`Inkling2ExactFP32`) + multi-TG zero-atomic parallel scatter (`planParKernel`).
     static let moePlanPar: Int = envInt("DARKBLOOM_INKLING2_MOE_PLAN_PAR", default: 0)
     /// `INK2_PRE_GRID_COMPACT` (`0|1|2`, default `0`): compact NVFP4 prefill launch grid over tile rows
     /// (`0` = full `maxTiles`, `1` = `ceil(maxTiles/2)` = 128 at T=512, `2` = `ceil(maxTiles*5/8)` = 160 at T=512;
@@ -269,6 +258,7 @@ enum Inkling2MoEPrefill {
         var valid: Bool {
             rows % (16 * rowGroups) == 0 && columns % (32 * columnGroups) == 0
                 && depth % 32 == 0 && depth >= 32 && padding % 8 == 0
+                && (padding > 0 || depth >= 64)
                 && threads <= 1024
                 && (singleBuffered ? 1 : 2) * columns * (depth + padding) * 2 <= 32 * 1024
         }
@@ -503,7 +493,6 @@ enum Inkling2MoEPrefill {
         let presorted: Bool
         let indices: MLXArray
         let weights: MLXArray
-        let routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
         if let routed = Inkling2ExactFP32.routePrefill(
             moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
         {
@@ -516,8 +505,7 @@ enum Inkling2MoEPrefill {
         Inkling2Diagnostics.section?("router", [indices, weights])
         return experts(
             flat, indices: indices, weights: weights, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted,
-            routerHist: routerHist
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, presorted: presorted
         ).reshaped(shape)
     }
 
@@ -559,7 +547,6 @@ enum Inkling2MoEPrefill {
         let presorted: Bool
         let indices: MLXArray
         let weights: MLXArray
-        let routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
         if let routed = Inkling2ExactFP32.routePrefill(
             moe.router, flat, sortAscending: Inkling2Diagnostics.routerIndices == nil)
         {
@@ -575,7 +562,7 @@ enum Inkling2MoEPrefill {
             pairs)
         let (projected, invOrder) = expertsProjected(
             flat, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile, routerHist: routerHist)
+            gateCap: moe.gateSoftcap, upCap: moe.upSoftcap, tile: tile)
         let w = (weights.dtype == .float32 ? weights : weights.asType(.float32)).reshaped(pairs)
         let chunks = (l + bt - 1) / bt
         let twCode = conv.weight.dtype == .float32 ? 2 : (conv.weight.dtype == .float16 ? 1 : 0)
@@ -676,8 +663,7 @@ enum Inkling2MoEPrefill {
     /// expert order plus `invOrder` mapping token-pair index `i` -> sorted row `slot`.
     static func expertsProjected(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
+        gateCap: Float, upCap: Float, tile: Tile
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0)
         let pairs = rows * topK
@@ -689,8 +675,7 @@ enum Inkling2MoEPrefill {
         {
             return expertsProjectedRegNax(
                 x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-                upPack: upPack, dnPack: dnPack, gateCap: gateCap, upCap: upCap,
-                routerHist: routerHist)
+                upPack: upPack, dnPack: dnPack, gateCap: gateCap, upCap: upCap)
         }
         let maximumTiles = pairs / tile.rows + min(experts, pairs)
         let downTile: Tile = {
@@ -710,7 +695,7 @@ enum Inkling2MoEPrefill {
 
         let plan = runPlan(
             flatIndices: flatIndices, rows: rows, pairs: pairs, experts: experts, topK: topK,
-            bm: tile.rows, adaptMode: 0, maximumTiles: maximumTiles, routerHist: routerHist)
+            bm: tile.rows, adaptMode: 0, maximumTiles: maximumTiles)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         func product(_ input: MLXArray, _ bank: Bank, up: Bool, useTile: Tile) -> MLXArray {
@@ -766,8 +751,7 @@ enum Inkling2MoEPrefill {
     /// The caller checks `covers`.
     static func experts(
         _ x: MLXArray, indices: MLXArray, weights: MLXArray, gateUp: Bank, down: Bank,
-        gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
+        gateCap: Float, upCap: Float, tile: Tile, presorted: Bool = false
     ) -> MLXArray {
         let (rows, hidden, topK) = (x.dim(0), x.dim(1), indices.dim(1))
         let pairs = rows * topK
@@ -775,7 +759,7 @@ enum Inkling2MoEPrefill {
             .reshaped(pairs)
         let (projected, invOrder) = expertsProjected(
             x, flatIndices: flatIndices, topK: topK, gateUp: gateUp, down: down,
-            gateCap: gateCap, upCap: upCap, tile: tile, routerHist: routerHist)
+            gateCap: gateCap, upCap: upCap, tile: tile)
 
         let tg = min(512, max(32, ((hidden / 8 + 31) / 32) * 32))
         let combine = launches.launch(
@@ -1297,200 +1281,6 @@ enum Inkling2MoEPrefill {
                 *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
             """#)
 
-    /// Multi-TG zero-atomic parallel planner (`DARKBLOOM_INKLING2_MOE_PLAN_PAR=2`):
-    /// consumes router-epilogue `blk_cnt[NB, E]` + `loc_rank[P]` across `NB = (M+15)/16`
-    /// threadgroups (32 cores at M=512, 28 GPR, 0 B spill, 1028 B TG, zero atomics).
-    private static let planParKernel = MLXFast.metalKernel(
-        name: "inkling2_moe_prefill_plan_par", inputNames: ["idx", "blk_cnt", "loc_rank"],
-        outputNames: ["tiles", "order", "inv"],
-        source: #"""
-            constexpr int NT = E;
-            constexpr int EPL = (E + 31) / 32;
-            threadgroup int tot_cnt[E];
-            threadgroup int my_base[E];
-            threadgroup int ntiles;
-            const int b = int(threadgroup_position_in_grid.x);
-            const int NB = int(blk_cnt_shape[0]);
-            const int tid = int(thread_index_in_threadgroup);
-            const int sg = int(simdgroup_index_in_threadgroup);
-            const int lane = int(thread_index_in_simdgroup);
-            const int P = int(idx_shape[0]);
-
-            int pre = 0, tot_e = 0;
-            for (int k = 0; k < NB; ++k) {
-                const int c = int(blk_cnt[k * E + tid]);
-                if (k < b) pre += c;
-                tot_e += c;
-            }
-            tot_cnt[tid] = tot_e;
-            my_base[tid] = pre;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (sg == 0) {
-                int tot[EPL];
-                int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
-                #pragma clang loop unroll(full)
-                for (int j = 0; j < EPL; ++j) {
-                    const int x = lane * EPL + j;
-                    const int c = x < E ? tot_cnt[x] : 0;
-                    tot[j] = c;
-                    pairs += c;
-                    if (b == 0) {
-                        if constexpr (ADAPT == 1) {
-                            for (int q = 0; q * BM < c; ++q) {
-                                const int rem = min(BM, c - q * BM);
-                                if (rem > 32) b_cnt += 2;
-                                else if (rem > 16) m_cnt += 1;
-                                else s_cnt += 1;
-                            }
-                        } else if constexpr (ADAPT >= 2) {
-                            if (c > 0) {
-                                const int tc = (c + 31) / 32;
-                                if (c > 64) h_cnt += tc;
-                                else if (c > 32) b_cnt += tc;
-                                else if (c > 16) m_cnt += tc;
-                                else s_cnt += tc;
-                            }
-                        } else {
-                            b_cnt += (c + BM - 1) / BM;
-                        }
-                    }
-                }
-                int at = simd_prefix_exclusive_sum(pairs);
-                if (b == 0) {
-                    if constexpr (ADAPT == 1) {
-                        int ob = simd_prefix_exclusive_sum(b_cnt);
-                        const int tot_b = simd_sum(b_cnt);
-                        const int tot_m = simd_sum(m_cnt);
-                        int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
-                        int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                        for (int j = 0; j < EPL; ++j) {
-                            const int x = lane * EPL + j;
-                            if (x < E) {
-                                my_base[x] += at;
-                                for (int q = 0; q * BM < tot[j]; ++q) {
-                                    const int rem = min(BM, tot[j] - q * BM);
-                                    const int fst = at + q * BM;
-                                    if (rem > 32) {
-                                        *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
-                                        *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
-                                        ob += 2;
-                                    } else if (rem > 16) {
-                                        *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
-                                        om += 1;
-                                    } else {
-                                        *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
-                                        os += 1;
-                                    }
-                                }
-                                at += tot[j];
-                            }
-                        }
-                        if (lane == 31) ntiles = os;
-                    } else if constexpr (ADAPT >= 2) {
-                        int oh = simd_prefix_exclusive_sum(h_cnt);
-                        const int tot_h = simd_sum(h_cnt);
-                        int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
-                        const int tot_b = simd_sum(b_cnt);
-                        int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
-                        const int tot_m = simd_sum(m_cnt);
-                        int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                        // Put small experts on both ends of the work list, keeping multi-tile
-                        // experts intact. The default narrower grid covers 5/8 of capacity.
-                        const int heavy = tot_h + tot_b + tot_m;
-                        int front = 0;
-                        if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
-                            const int small = simd_sum(s_cnt);
-                            const int cap = P / 32 + min(E, P);
-                            const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
-                            front = min(spill, max(0, small - spill));
-                        }
-                        for (int j = 0; j < EPL; ++j) {
-                            const int x = lane * EPL + j;
-                            if (x < E) {
-                                my_base[x] += at;
-                                const int c = tot[j];
-                                if (c > 0) {
-                                    int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
-                                    const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
-                                    dst += shift;
-                                    for (int q = 0; q * 64 < c; ++q) {
-                                        const int rem = min(64, c - q * 64);
-                                        const int fst = at + q * 64;
-                                        if constexpr (ADAPT == 3) {
-                                            if (rem > 48) {
-                                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                                dst += 2;
-                                            } else if (rem > 32) {
-                                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
-                                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
-                                                dst += 2;
-                                            } else {
-                                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                                dst += 1;
-                                            }
-                                        } else {
-                                            if (rem > 32) {
-                                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                                *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                                dst += 2;
-                                            } else {
-                                                *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                                dst += 1;
-                                            }
-                                        }
-                                    }
-                                    dst -= shift;
-                                    if (c > 64) oh = dst;
-                                    else if (c > 32) ob = dst;
-                                    else if (c > 16) om = dst;
-                                    else os = dst;
-                                }
-                                at += c;
-                            }
-                        }
-                        if (lane == 31) ntiles = os;
-                    } else {
-                        int ob = simd_prefix_exclusive_sum(b_cnt);
-                        for (int j = 0; j < EPL; ++j) {
-                            const int x = lane * EPL + j;
-                            if (x < E) {
-                                my_base[x] += at;
-                                for (int q = 0; q * BM < tot[j]; ++q) {
-                                    *reinterpret_cast<device int4*>(tiles + ob * 4) =
-                                        int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
-                                    ob += 1;
-                                }
-                                at += tot[j];
-                            }
-                        }
-                        if (lane == 31) ntiles = ob;
-                    }
-                } else {
-                    for (int j = 0; j < EPL; ++j) {
-                        const int x = lane * EPL + j;
-                        if (x < E) { my_base[x] += at; at += tot[j]; }
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const int p0 = b * (16 * TOPK);
-            const int p1 = min(P, p0 + 16 * TOPK);
-            for (int i = p0 + tid; i < p1; i += NT) {
-                const uint e = idx[i];
-                const int slot = my_base[e] + int(loc_rank[i]);
-                order[slot] = i;
-                inv[i] = slot;
-            }
-            if (b == 0) {
-                const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
-                for (int row = ntiles + tid; row < maxt; row += NT)
-                    *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
-            }
-            """#)
-
     /// Grouped expert product on the neural accelerators, one threadgroup per
     /// (column tile, row tile), weight tiles dequantized into double-buffered
     /// threadgroup memory. UP: rows are token rows read by index, epilogue is
@@ -1994,9 +1784,11 @@ enum Inkling2MoEPrefill {
     private static let combineCheckLock = NSLock()
     nonisolated(unsafe) private static var combineChecked = Set<Int>()
 
-    /// A/B hooks for the fused combine + post-MLP launch shape (#368: `BT = 32`, `TG = 32`; #362:
-    /// `BT = 16`, `TG = 64`). `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...32, default 32) and
-    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default 32). Same bits either way.
+    /// A/B hooks for the fused combine + post-MLP launch shape.
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT` (1...32, default `16`) and
+    /// `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG` (32, 64, ..., 1024, default `64`;
+    /// the uint4 combine path uses `32` unless `DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_TG`
+    /// is explicitly set). Same bits either way.
     static let combineTile: Int = {
         let value = Inkling2Env.int("DARKBLOOM_INKLING2_PREFILL_MOE_COMBINE_BT", default: 16)
         return (1 ... 32).contains(value) ? value : 16
@@ -2908,24 +2700,13 @@ enum Inkling2MoEPrefill {
                 grid: (1024, 1, 1), threadGroup: (1024, 1, 1),
                 outputShapes: [[s.topK * 4], [s.topK], [s.topK]],
                 outputDTypes: [.int32, .int32, .int32])
-            if Inkling2PrefillOpt.moePlanPar == 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0,
+            if Inkling2PrefillOpt.moePlanPar >= 1, s.up.0.experts <= 128, s.up.0.experts % 32 == 0,
                 s.topK % 4 == 0
             {
                 let pf = runPlan(
                     flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
-                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK,
-                    routerHist: nil)
+                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK)
                 eval(pf[0])
-            } else if Inkling2PrefillOpt.moePlanPar == 2, s.up.0.experts >= 32,
-                s.up.0.experts <= 256, s.up.0.experts % 32 == 0
-            {
-                let dBc = MLXArray.zeros([1, s.up.0.experts], dtype: .uint8)
-                let dLr = MLXArray.zeros([1, s.topK], dtype: .uint8)
-                let pp = runPlan(
-                    flatIndices: dummyIdx, rows: 1, pairs: s.topK, experts: s.up.0.experts,
-                    topK: s.topK, bm: 64, adaptMode: adaptMode, maximumTiles: s.topK,
-                    routerHist: (dBc, dLr))
-                eval(pp[0])
             }
             let upGatherBK = gatherRegBK(for: s.up.0)
             let dnSpec = downBKSpec(for: s.dn.0)
@@ -3004,8 +2785,6 @@ enum Inkling2MoEPrefill {
         prepareTripleRows(model)
         prepareDirectHalf(model)
         preparePair3(model)
-        Memory.clearCache()
-        ensureWiredResidency()
     }
 
     private static let gateUpGridLock = NSLock()
@@ -3048,7 +2827,7 @@ enum Inkling2MoEPrefill {
         let plan = runPlan(
             flatIndices: MLXArray(ids), rows: rows, pairs: pairs,
             experts: experts, topK: topK, bm: 64, adaptMode: regNaxAdaptMode,
-            maximumTiles: maxTiles, routerHist: nil)
+            maximumTiles: maxTiles)
         eval(x, plan[0], plan[1])
         return GridSample(
             x: x, tiles: plan[0], order: plan[1], pairs: pairs, maximumTiles: maxTiles)
@@ -3177,7 +2956,7 @@ enum Inkling2MoEPrefill {
         let plan = runPlan(
             flatIndices: MLXArray(ids), rows: rows, pairs: pairs,
             experts: experts, topK: topK, bm: 64, adaptMode: regNaxAdaptMode,
-            maximumTiles: maxTiles, routerHist: nil)
+            maximumTiles: maxTiles)
         eval(plan[0], plan[1])
         return DownGridSample(tiles: plan[0], order: plan[1], pairs: pairs, maximumTiles: maxTiles)
     }
@@ -3297,7 +3076,6 @@ enum Inkling2MoEPrefill {
                         }
                     }
                 }
-                Memory.clearCache()
                 if Inkling2PrefillOpt.preDnTuneLog {
                     fputs(
                         "[moe-dn-tune] \(tag) selected=\(best) avgMed=\(String(format: "%.4f", bestScore))\n",
@@ -3439,7 +3217,7 @@ enum Inkling2MoEPrefill {
         let plan = runPlan(
             flatIndices: s.indices, rows: s.rows, pairs: p, experts: 128,
             topK: 8, bm: wide ? 80 : (share48 ? 48 : 64), adaptMode: wide || share48 ? 0 : 3,
-            maximumTiles: maximum, routerHist: nil)
+            maximumTiles: maximum)
         // MXFP8 references use the production specs (UP BK16 DUAL16, DOWN BK64); NVFP4 keeps 16/true.
         let upBK = layer.mx ? gatherRegBK(for: layer.up) : 16
         let dn = layer.mx ? downBKSpec(for: layer.down) : (bk: 16, useACT: true)
@@ -3554,7 +3332,8 @@ enum Inkling2MoEPrefill {
 
     private static func prepareStrips(_ model: Inkling2Model) {
         #if os(macOS)
-        guard #available(macOS 26.2, *), envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
+        guard #available(macOS 26.2, *),
+            envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE", default: false),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
             (Inkling2PrefillOpt.moePrefillOpt & 40) == 0,
@@ -3647,7 +3426,8 @@ enum Inkling2MoEPrefill {
     // sequences. Accept a group of four only if all chains are bitwise equal and the paired median <= 0.975.
     private static func prepareStripsMX(_ model: Inkling2Model) {
         #if os(macOS)
-        guard #available(macOS 26.2, *), envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE_MX"),
+        guard #available(macOS 26.2, *),
+            envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE_MX", default: false),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
             (Inkling2PrefillOpt.moePrefillOpt & 40) == 0,
@@ -3840,7 +3620,7 @@ enum Inkling2MoEPrefill {
     private static func prepareDirectHalf(_ model: Inkling2Model) {
         #if os(macOS)
         guard #available(macOS 26.2, *), dualPanelEnabled,
-            envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
+            envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE", default: false),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             regNaxAdaptMode == 3, Inkling2PrefillOpt.moePlanPar == 0,
             (Inkling2PrefillOpt.moePrefillOpt & 40) == 0,
@@ -3978,7 +3758,8 @@ enum Inkling2MoEPrefill {
     // gate favours it.
     private static func preparePair3(_ model: Inkling2Model) {
         #if os(macOS)
-        guard #available(macOS 26.2, *), pair3Enabled, envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE"),
+        guard #available(macOS 26.2, *), pair3Enabled,
+            envFlag("DARKBLOOM_INKLING2_PREFILL_WIDE", default: false),
             regNaxActive, useActivationFactors, Device.defaultDevice().deviceType == .gpu,
             Inkling2PrefillOpt.nvNarrowMul, Inkling2PrefillOpt.nvUnpack12Op
         else { return }
@@ -4063,28 +3844,14 @@ enum Inkling2MoEPrefill {
         #endif
     }
 
-    /// Wires resident model weights + `RegNaxBank` buffers at load time (mirroring `EngineV2`)
-    /// so untouched prefill banks do not incur macOS IOGPU re-wire stalls after decode phases.
-    private static func ensureWiredResidency() {
-        guard Device.defaultDevice().deviceType == .gpu else { return }
-        let maxRec = GPU.deviceInfo().maxRecommendedWorkingSetSize
-        guard maxRec > 0 else { return }
-        let ceiling = UInt64(64) * 1024 * 1024 * 1024
-        let fraction = UInt64(Double(maxRec) * 0.80)
-        let active = UInt64(max(0, Memory.activeMemory)) + (16 << 20)
-        let desired = min(min(ceiling, fraction), active)
-        guard desired > 0, desired <= maxRec else { return }
-        var previous: size_t = 0
-        let status = mlx_set_wired_limit(&previous, size_t(desired))
-        if status == 0 && previous > size_t(desired) {
-            var ignored: size_t = 0
-            _ = mlx_set_wired_limit(&ignored, previous)
-        }
-    }
-
     private static func buildRegNaxRankCodebook(_ scales: MLXArray)
         -> (rankMap: MLXArray, lutByte: MLXArray, lutBF16: MLXArray, distinctCount: Int)?
     {
+        #if os(macOS)
+        guard #available(macOS 26.2, *), isNAXAvailable else { return nil }
+        #else
+        return nil
+        #endif
         let totalBytes = scales.size
         guard totalBytes > 0, totalBytes % 16 == 0 else { return nil }
         let totalU4 = totalBytes / 16
@@ -4129,9 +3896,16 @@ enum Inkling2MoEPrefill {
     }
 
     private static func prepareTileHints(_ model: Inkling2Model) {
+        guard regNaxActive, Device.defaultDevice().deviceType == .gpu else { return }
+        let limit = Int(clamping: GPU.deviceInfo().maxRecommendedWorkingSetSize)
+        guard limit == 0 || Memory.activeMemory + (1 << 30) < limit else { return }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
         var warmed = Set<Int>()
         let envDown = GateUpTraversal.fromEnv(Inkling2PrefillOpt.preDnColBandNV)
         for layer in model.model.layers {
+            guard DispatchTime.now().uptimeNanoseconds < deadline,
+                limit == 0 || Memory.activeMemory + (512 << 20) < limit
+            else { return }
             let m = layer.mlp
             guard m.router.topK == 8, m.gateSoftcap.isFinite, m.gateSoftcap > 0,
                 m.upSoftcap.isFinite, m.upSoftcap > 0
@@ -4341,30 +4115,11 @@ enum Inkling2MoEPrefill {
 
     private static func runPlan(
         flatIndices: MLXArray, rows: Int, pairs: Int, experts: Int, topK: Int,
-        bm: Int, adaptMode: Int, maximumTiles: Int,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)?
+        bm: Int, adaptMode: Int, maximumTiles: Int
     ) -> [MLXArray] {
         let parMode = Inkling2PrefillOpt.moePlanPar
         let baseTile = Tile(
             rows: bm, columns: 64, depth: 64, rowGroups: 4, columnGroups: 2, padding: 16)
-        if parMode == 2, let hist = routerHist,
-            experts >= 32, experts <= 256, experts % 32 == 0,
-            hist.blkCnt.dim(0) == (rows + 15) / 16, hist.blkCnt.dim(1) == experts
-        {
-            let nb = hist.blkCnt.dim(0)
-            let flatRank = hist.locRank.reshaped(pairs)
-            return launches.launch(
-                Key(
-                    kind: 500 + adaptMode, format: nb, n: maximumTiles, k: 0,
-                    experts: experts, topK: topK, rows: rows, tile: baseTile)
-            ) {
-                planParKernel.prepare(
-                    template: [("E", experts), ("BM", bm), ("ADAPT", adaptMode), ("TOPK", topK)],
-                    grid: (nb * experts, 1, 1), threadGroup: (experts, 1, 1),
-                    outputShapes: [[maximumTiles * 4], [pairs], [pairs]],
-                    outputDTypes: [.int32, .int32, .int32])
-            }([flatIndices, hist.blkCnt, flatRank])
-        }
         if parMode >= 1, pairs > 0, pairs % 4 == 0, pairs <= 8192, experts <= 128, experts % 32 == 0
         {
             let nsg = 16
@@ -4639,8 +4394,7 @@ enum Inkling2MoEPrefill {
 
     private static func expertsProjectedRegNax(
         _ x: MLXArray, flatIndices: MLXArray, topK: Int, gateUp: Bank, down: Bank,
-        upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float,
-        routerHist: (blkCnt: MLXArray, locRank: MLXArray)? = nil
+        upPack: RegNaxBank, dnPack: RegNaxBank, gateCap: Float, upCap: Float
     ) -> (projected: MLXArray, invOrder: MLXArray) {
         let rows = x.dim(0)
         let pairs = rows * topK
@@ -4687,7 +4441,7 @@ enum Inkling2MoEPrefill {
             adaptMode > 0 ? (pairs / 32 + min(experts, pairs)) : (pairs / bm + min(experts, pairs))
         let plan = runPlan(
             flatIndices: flatIndices, rows: rows, pairs: pairs, experts: experts, topK: topK,
-            bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles, routerHist: routerHist)
+            bm: bm, adaptMode: adaptMode, maximumTiles: maximumTiles)
         Inkling2Diagnostics.section?("moe-sort", plan)
 
         let upCaps =
@@ -5502,7 +5256,7 @@ enum Inkling2MoEPrefill {
                 const device uint2* tile = reinterpret_cast<const device uint2*>(chunks)
                     + id * (STEPS / 24u * 832u) + lane * 4u;
                 const device uint* sc0 = scaleTiles + id * STEPS * 8u + group;
-                auto run_shape = [&](auto rows_tag) __attribute__((always_inline)) {
+                auto run_shape = [&](auto rows_tag, uint segStart, uint segEnd) __attribute__((always_inline)) {
                     constexpr int R = decltype(rows_tag)::value;
                     constexpr bool PAIR = PAIR_PANELS && (R <= 2 || (PAIR3 && R == 3));
                     constexpr uint WORD_STRIDE = STEPS / 24u * 832u;
@@ -5540,22 +5294,22 @@ enum Inkling2MoEPrefill {
                     }
                     const auto lo = a.get_multidimensional_index(ushort(0));
                     const auto hi = a.get_multidimensional_index(ushort(4));
-                    const device bfloat* ax = UP ? x : x + (start + uint(lo[1])) * uint(K) + uint(lo[0]);
+                    const device bfloat* ax = UP ? x : x + size_t(segStart + uint(lo[1])) * size_t(K) + uint(lo[0]);
                     const int offset = (int(hi[1]) - int(lo[1])) * K + int(hi[0]) - int(lo[0]);
                     auto read_pair = [&](uint col) __attribute__((always_inline)) {
                         rnax::load_a4<0u>(a, ax + col, 0u);
                         rnax::load_a4<4u>(a, ax + col + offset, 0u);
                     };
-                    const uint p0 = UP && R > 0 ? rnax::a_group_off<0u, UP>(a, order, start+0u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p1 = UP && R > 0 ? rnax::a_group_off<4u, UP>(a, order, start+0u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p2 = UP && R > 1 ? rnax::a_group_off<0u, UP>(a, order, start+16u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p3 = UP && R > 1 ? rnax::a_group_off<4u, UP>(a, order, start+16u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p4 = UP && R > 2 ? rnax::a_group_off<0u, UP>(a, order, start+32u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p5 = UP && R > 2 ? rnax::a_group_off<4u, UP>(a, order, start+32u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p6 = UP && R > 3 ? rnax::a_group_off<0u, UP>(a, order, start+48u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p7 = UP && R > 3 ? rnax::a_group_off<4u, UP>(a, order, start+48u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p8 = UP && R > 4 ? rnax::a_group_off<0u, UP>(a, order, start+64u, end, uint(K), uint(TOPK)) : 0u;
-                    const uint p9 = UP && R > 4 ? rnax::a_group_off<4u, UP>(a, order, start+64u, end, uint(K), uint(TOPK)) : 0u;
+                    const uint p0 = UP && R > 0 ? rnax::a_group_off<0u, UP>(a, order, segStart+0u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p1 = UP && R > 0 ? rnax::a_group_off<4u, UP>(a, order, segStart+0u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p2 = UP && R > 1 ? rnax::a_group_off<0u, UP>(a, order, segStart+16u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p3 = UP && R > 1 ? rnax::a_group_off<4u, UP>(a, order, segStart+16u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p4 = UP && R > 2 ? rnax::a_group_off<0u, UP>(a, order, segStart+32u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p5 = UP && R > 2 ? rnax::a_group_off<4u, UP>(a, order, segStart+32u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p6 = UP && R > 3 ? rnax::a_group_off<0u, UP>(a, order, segStart+48u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p7 = UP && R > 3 ? rnax::a_group_off<4u, UP>(a, order, segStart+48u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p8 = UP && R > 4 ? rnax::a_group_off<0u, UP>(a, order, segStart+64u, segEnd, uint(K), uint(TOPK)) : 0u;
+                    const uint p9 = UP && R > 4 ? rnax::a_group_off<4u, UP>(a, order, segStart+64u, segEnd, uint(K), uint(TOPK)) : 0u;
                     auto issue = [&](uint k, uint2 ww, uint2 wr) __attribute__((always_inline)) {
                         const uint sc = sc0[k * 8u];
                         if constexpr (DIRECT_HALF) {
@@ -5624,22 +5378,27 @@ enum Inkling2MoEPrefill {
                             issue(k, tile[idx], tile[WORD_STRIDE + idx]);
                         }
                     }
-                    if constexpr (R >= 1) rnax::store_ct<UP, UP, true, N>(c0, start + 0u, start, end, 1u, nt, inv, caps, out);
-                    if constexpr (PAIR && R >= 1) rnax::store_ct<UP, UP, true, N>(d0, start + 0u, start, end, 1u, nt + 1u, inv, caps, out);
-                    if constexpr (R >= 2) rnax::store_ct<UP, UP, true, N>(c1, start + 16u, start, end, 1u, nt, inv, caps, out);
-                    if constexpr (PAIR && R >= 2) rnax::store_ct<UP, UP, true, N>(d1, start + 16u, start, end, 1u, nt + 1u, inv, caps, out);
-                    if constexpr (R >= 3) rnax::store_ct<UP, UP, true, N>(c2, start + 32u, start, end, 1u, nt, inv, caps, out);
-                    if constexpr (PAIR && R >= 3) rnax::store_ct<UP, UP, true, N>(d2, start + 32u, start, end, 1u, nt + 1u, inv, caps, out);
-                    if constexpr (R >= 4) rnax::store_ct<UP, UP, true, N>(c3, start + 48u, start, end, 1u, nt, inv, caps, out);
-                    if constexpr (R >= 5) rnax::store_ct<UP, UP, true, N>(c4, start + 64u, start, end, 1u, nt, inv, caps, out);
-                    if constexpr (R >= 6) rnax::store_ct<UP, UP, true, N>(c5, start + 80u, start, end, 1u, nt, inv, caps, out);
+                    if constexpr (R >= 1) rnax::store_ct<UP, UP, true, N>(c0, segStart + 0u, segStart, segEnd, 1u, nt, inv, caps, out);
+                    if constexpr (PAIR && R >= 1) rnax::store_ct<UP, UP, true, N>(d0, segStart + 0u, segStart, segEnd, 1u, nt + 1u, inv, caps, out);
+                    if constexpr (R >= 2) rnax::store_ct<UP, UP, true, N>(c1, segStart + 16u, segStart, segEnd, 1u, nt, inv, caps, out);
+                    if constexpr (PAIR && R >= 2) rnax::store_ct<UP, UP, true, N>(d1, segStart + 16u, segStart, segEnd, 1u, nt + 1u, inv, caps, out);
+                    if constexpr (R >= 3) rnax::store_ct<UP, UP, true, N>(c2, segStart + 32u, segStart, segEnd, 1u, nt, inv, caps, out);
+                    if constexpr (PAIR && R >= 3) rnax::store_ct<UP, UP, true, N>(d2, segStart + 32u, segStart, segEnd, 1u, nt + 1u, inv, caps, out);
+                    if constexpr (R >= 4) rnax::store_ct<UP, UP, true, N>(c3, segStart + 48u, segStart, segEnd, 1u, nt, inv, caps, out);
+                    if constexpr (R >= 5) rnax::store_ct<UP, UP, true, N>(c4, segStart + 64u, segStart, segEnd, 1u, nt, inv, caps, out);
+                    if constexpr (R >= 6) rnax::store_ct<UP, UP, true, N>(c5, segStart + 80u, segStart, segEnd, 1u, nt, inv, caps, out);
                 };
-                if (count <= 16u) run_shape(metal::integral_constant<int, 1>{});
-                else if (count <= 32u) run_shape(metal::integral_constant<int, 2>{});
-                else if (count <= 48u) run_shape(metal::integral_constant<int, 3>{});
-                else if (count <= 64u) run_shape(metal::integral_constant<int, 4>{});
-                else if (count <= 80u) run_shape(metal::integral_constant<int, 5>{});
-                else if constexpr (!UP) run_shape(metal::integral_constant<int, 6>{});
+                constexpr uint MAX_STEP = UP ? 80u : 96u;
+                for (uint seg = start; seg < end; seg += MAX_STEP) {
+                    const uint rem = min(MAX_STEP, end - seg);
+                    const uint segEnd = seg + rem;
+                    if (rem <= 16u) run_shape(metal::integral_constant<int, 1>{}, seg, segEnd);
+                    else if (rem <= 32u) run_shape(metal::integral_constant<int, 2>{}, seg, segEnd);
+                    else if (rem <= 48u) run_shape(metal::integral_constant<int, 3>{}, seg, segEnd);
+                    else if (rem <= 64u) run_shape(metal::integral_constant<int, 4>{}, seg, segEnd);
+                    else if (rem <= 80u) run_shape(metal::integral_constant<int, 5>{}, seg, segEnd);
+                    else if constexpr (!UP) run_shape(metal::integral_constant<int, 6>{}, seg, segEnd);
+                }
             }
             """#, header: activationHeader + "\n" + regNaxHeader)
 
@@ -6009,6 +5768,71 @@ enum Inkling2MoEPrefill {
                 const ulong nt_ch_base = (ulong(expert) * uint(N >> 5) + nt) * N_CHUNKS;
                 const float inv = (gs[expert] / 2688.0f) * ((REGISTER_UNPACK && NARROW_MUL) ? 128.0f : 1.0f);
 
+                auto patch_raw_s_u4 = [&](auto tag_is_fit, bool any_raw, uchar4 b_u4, uchar4 s_u4, uint kt) __attribute__((always_inline)) {
+                    constexpr bool IS_FIT = decltype(tag_is_fit)::value;
+                    if constexpr (!IS_FIT) {
+                        if (__builtin_expect(any_raw, 0)) {
+                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                            if constexpr (UP) {
+                                const uint g0 = nt * 16u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
+                            } else {
+                                const uint r0 = nt * 32u + n_base;
+                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
+                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
+                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
+                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
+                            }
+                        }
+                    }
+                    return s_u4;
+                };
+
+                auto decode_sc_self = [&](auto tag_is_fit, bool any_raw, uchar4 b_u4, uchar4 s_u4, uint kt, bool narrow_mul) __attribute__((always_inline)) {
+                    constexpr bool IS_FIT = decltype(tag_is_fit)::value;
+                    uint2 sc_self;
+                    if constexpr (RANK_CB) {
+                        if constexpr (!IS_FIT) {
+                            if (__builtin_expect(any_raw, 0)) {
+                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
+                                vec<bfloat, 4> sf;
+                                if constexpr (UP) {
+                                    const uint g0 = nt * 16u + n_base;
+                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                                } else {
+                                    const uint r0 = nt * 32u + n_base;
+                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
+                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
+                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
+                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
+                                }
+                                sc_self = as_type<uint2>(sf);
+                            } else {
+                                sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                            }
+                        } else {
+                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
+                        }
+                        if (narrow_mul) {
+                            sc_self = as_type<uint2>(half4(as_type<vec<bfloat, 4>>(sc_self)) * 128.0h);
+                        }
+                    } else {
+                        s_u4 = patch_raw_s_u4(tag_is_fit, any_raw, b_u4, s_u4, kt);
+                        if (narrow_mul) {
+                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
+                        } else {
+                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                        }
+                    }
+                    return sc_self;
+                };
+
                 auto run_shape = [&](auto tag_m0\#(tileHint ? ", auto tag_fit" : "")) __attribute__((always_inline)) {
                     constexpr int M0 = decltype(tag_m0)::value;
                     const uint r_lo = start + m_off, r_hi = r_lo + m_rem;
@@ -6074,7 +5898,7 @@ enum Inkling2MoEPrefill {
                                         if constexpr (SECOND) { c1[j] = 0.0f; d1[j] = 0.0f; }
                                     }
                                 }
-                                constexpr uint STRIDE = N_CHUNKS * 416u;
+                                constexpr ulong STRIDE = ulong(N_CHUNKS) * 416ul;
                                 auto bases = [&](uint4 z) __attribute__((always_inline)) {
                                     const uint bp = as_type<uint>(uchar4(z >> 30u)) << sh_b;
                                     const uint q = bp | simd_shuffle_xor(bp, 1u);
@@ -6084,17 +5908,17 @@ enum Inkling2MoEPrefill {
                                     uchar4 v = lo + delta;
                                     if constexpr (!\#(fit)) {
                                         if (__builtin_expect(any(lo == uchar4(255)), 0)) {
-                                            const uint bpr = uint(K / 16);
-                                            const uint g = (uint(expert) * N + n * 32u + (UP ? 2u : 1u) * n_base) * bpr + kt * 4u + k_slot;
+                                            const ulong bpr = ulong(K / 16);
+                                            const ulong g = (ulong(expert) * ulong(N) + ulong(n) * 32ul + ulong(UP ? 2u : 1u) * ulong(n_base)) * bpr + ulong(kt) * 4ul + ulong(k_slot);
                                             if (lo.x == 255u) v.x = raw_s[g];
-                                            if (lo.y == 255u) v.y = raw_s[g + (UP ? 16u : 8u) * bpr];
-                                            if (lo.z == 255u) v.z = raw_s[g + (UP ? 1u : 16u) * bpr];
-                                            if (lo.w == 255u) v.w = raw_s[g + (UP ? 17u : 24u) * bpr];
+                                            if (lo.y == 255u) v.y = raw_s[g + ulong(UP ? 16u : 8u) * bpr];
+                                            if (lo.z == 255u) v.z = raw_s[g + ulong(UP ? 1u : 16u) * bpr];
+                                            if (lo.w == 255u) v.w = raw_s[g + ulong(UP ? 17u : 24u) * bpr];
                                         }
                                     }
                                     return as_type<uint>(v);
                                 };
-                                uint off = uint(nt_ch_base) * 416u;
+                                ulong off = nt_ch_base * 416ul;
                                 for (uint ch = 0u; ch < N_CHUNKS; ++ch) {
                                     uint4 s0 = chunk_buf[off + lane];
                                     uint4 s1 = chunk_buf[off + lane + STRIDE];
@@ -6156,24 +5980,9 @@ enum Inkling2MoEPrefill {
                                         const uint kt = ch * 6u + r;
                                         uchar4 s_u4 = b_u4 + uchar4(sc_cur & 31u);
                                         sc_cur >>= 5u;
-                                        if constexpr (!\#(fit)) {
-                                            if (__builtin_expect(any_raw, 0)) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                if constexpr (UP) {
-                                                    const uint g0 = nt * 16u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                                                } else {
-                                                    const uint r0 = nt * 32u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                                }
-                                            }
-                                        }
+                                        s_u4 = patch_raw_s_u4(
+                                            metal::integral_constant<bool, \#(fit)>{},
+                                            any_raw, b_u4, s_u4, kt);
                                         const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
                                         // Broadcast the scale for each consecutive 16-column step.
                                         // Lane bits zero and three encode the source column index.
@@ -6236,60 +6045,9 @@ enum Inkling2MoEPrefill {
                                             w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
                                         }
                                     }
-                                    uint2 sc_self;
-                                    if constexpr (RANK_CB) {
-                                        if constexpr (!\#(fit)) {
-                                            if (__builtin_expect(any_raw, 0)) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                vec<bfloat, 4> sf;
-                                                if constexpr (UP) {
-                                                    const uint g0 = nt * 16u + n_base;
-                                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
-                                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
-                                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
-                                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
-                                                } else {
-                                                    const uint r0 = nt * 32u + n_base;
-                                                    sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
-                                                    sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
-                                                    sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
-                                                    sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
-                                                }
-                                                sc_self = as_type<uint2>(sf);
-                                            } else {
-                                                sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                            }
-                                        } else {
-                                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                        }
-                                        if constexpr (REGISTER_UNPACK && NARROW_MUL) {
-                                            sc_self = as_type<uint2>(half4(as_type<vec<bfloat, 4>>(sc_self)) * 128.0h);
-                                        }
-                                    } else {
-                                        if constexpr (!\#(fit)) {
-                                            if (__builtin_expect(any_raw, 0)) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                if constexpr (UP) {
-                                                    const uint g0 = nt * 16u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                                                } else {
-                                                    const uint r0 = nt * 32u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                                }
-                                            }
-                                        }
-                                        if constexpr (REGISTER_UNPACK && NARROW_MUL) {
-                                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
-                                        } else {
-                                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
-                                        }
-                                    }
+                                    const uint2 sc_self = decode_sc_self(
+                                        metal::integral_constant<bool, \#(fit)>{},
+                                        any_raw, b_u4, s_u4, kt, REGISTER_UNPACK && NARROW_MUL);
                                     const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                                     const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                                     const uint2 s01b = simd_shuffle_xor(s01a, 1u);
@@ -6426,7 +6184,7 @@ enum Inkling2MoEPrefill {
                                     uint bases = bp | simd_shuffle_xor(bp, 1u);
                                     bases |= simd_shuffle_xor(bases, 8u);
                                     b_u4 = as_type<uchar4>(bases);
-                                    any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                                    any_raw = !\#(fit) && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
                                 }
                                 #pragma clang loop unroll(disable)
                                 for (uint r = 0u; r < 6u; ++r) {
@@ -6447,44 +6205,9 @@ enum Inkling2MoEPrefill {
                                             w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
                                         }
                                     }
-                                    uint2 sc_self;
-                                    if constexpr (RANK_CB) {
-                                        if constexpr (!ALL_FIT) {
-                                            if (__builtin_expect(any_raw, 0)) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                vec<bfloat, 4> sf;
-                                                const uint r0 = nt * 32u + n_base;
-                                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
-                                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
-                                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
-                                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
-                                                sc_self = as_type<uint2>(sf);
-                                            } else {
-                                                sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                            }
-                                        } else {
-                                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                        }
-                                        if constexpr (REGISTER_UNPACK && NARROW_MUL) {
-                                            sc_self = as_type<uint2>(half4(as_type<vec<bfloat, 4>>(sc_self)) * 128.0h);
-                                        }
-                                    } else {
-                                        if constexpr (!ALL_FIT) {
-                                            if (__builtin_expect(any_raw, 0)) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                const uint r0 = nt * 32u + n_base;
-                                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                            }
-                                        }
-                                        if constexpr (REGISTER_UNPACK && NARROW_MUL) {
-                                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_h128(s_u4));
-                                        } else {
-                                            sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
-                                        }
-                                    }
+                                    const uint2 sc_self = decode_sc_self(
+                                        metal::integral_constant<bool, \#(fit)>{},
+                                        any_raw, b_u4, s_u4, kt, REGISTER_UNPACK && NARROW_MUL);
                                     const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                                     const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                                     const uint2 s01b = simd_shuffle_xor(s01a, 1u);
@@ -6565,7 +6288,7 @@ enum Inkling2MoEPrefill {
                                 uint bases = bp | simd_shuffle_xor(bp, 1u);
                                 bases |= simd_shuffle_xor(bases, 8u);
                                 b_u4 = as_type<uchar4>(bases);
-                                any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                                any_raw = !\#(fit) && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
                             }
                             #pragma clang loop unroll(disable)
                             for (uint r = 0u; r < 6u; ++r) {
@@ -6583,53 +6306,9 @@ enum Inkling2MoEPrefill {
                                     w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
                                     w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
                                 }
-                                uint2 sc_self;
-                                if constexpr (RANK_CB) {
-                                    if constexpr (!ALL_FIT) {
-                                        if (__builtin_expect(any_raw, 0)) {
-                                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                            vec<bfloat, 4> sf;
-                                            if constexpr (UP) {
-                                                const uint g0 = nt * 16u + n_base;
-                                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
-                                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
-                                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + g0 * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
-                                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
-                                            } else {
-                                                const uint r0 = nt * 32u + n_base;
-                                                sf[0] = (b_u4.x == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.x];
-                                                sf[1] = (b_u4.y == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 8u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.y];
-                                                sf[2] = (b_u4.z == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 16u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.z];
-                                                sf[3] = (b_u4.w == 255u) ? rnax::hw_e4m3x4_bf(uchar4(raw_s[(er0 + r0 + 24u) * bpr + col], 0, 0, 0))[0] : tg_sc[s_u4.w];
-                                            }
-                                            sc_self = as_type<uint2>(sf);
-                                        } else {
-                                            sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                        }
-                                    } else {
-                                        sc_self = as_type<uint2>(vec<bfloat, 4>(tg_sc[s_u4.x], tg_sc[s_u4.y], tg_sc[s_u4.z], tg_sc[s_u4.w]));
-                                    }
-                                } else {
-                                    if constexpr (!ALL_FIT) {
-                                        if (__builtin_expect(any_raw, 0)) {
-                                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                            if constexpr (UP) {
-                                                const uint g0 = nt * 16u + n_base;
-                                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                                            } else {
-                                                const uint r0 = nt * 32u + n_base;
-                                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                            }
-                                        }
-                                    }
-                                    sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
-                                }
+                                const uint2 sc_self = decode_sc_self(
+                                    metal::integral_constant<bool, \#(fit)>{},
+                                    any_raw, b_u4, s_u4, kt, false);
                                 const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                                 const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                                 const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
@@ -6646,7 +6325,7 @@ enum Inkling2MoEPrefill {
                             uint bases = bp | simd_shuffle_xor(bp, 1u);
                             bases |= simd_shuffle_xor(bases, 8u);
                             const uchar4 b_u4 = as_type<uchar4>(bases);
-                            const bool any_raw = !ALL_FIT && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
+                            const bool any_raw = !\#(fit) && (b_u4.x == 255u || b_u4.y == 255u || b_u4.z == 255u || b_u4.w == 255u);
 
                             if constexpr (FAST_DEQ) {
                                 auto run_chunk_r = [&](auto tag_raw) {
@@ -6667,25 +6346,9 @@ enum Inkling2MoEPrefill {
                                             w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
                                             w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
                                         }
-                                        if constexpr (DO_RAW) {
-                                            if (any_raw) {
-                                                const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                                if constexpr (UP) {
-                                                    const uint g0 = nt * 16u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                                                } else {
-                                                    const uint r0 = nt * 32u + n_base;
-                                                    if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                    if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                    if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                    if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                                }
-                                            }
-                                        }
-                                        const uint2 sc_self = as_type<uint2>(rnax::hw_e4m3x4_bf(s_u4));
+                                        const uint2 sc_self = decode_sc_self(
+                                            metal::integral_constant<bool, !DO_RAW>{},
+                                            any_raw, b_u4, s_u4, kt, false);
                                         const uint2 sc_x8 = simd_shuffle_xor(sc_self, 8u);
                                         const uint2 s01a = hi_y ? sc_x8 : sc_self, s23a = hi_y ? sc_self : sc_x8;
                                         const uint2 s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);
@@ -6697,7 +6360,7 @@ enum Inkling2MoEPrefill {
                                         op0.run(s0, wCT, cT0);
                                     }
                                 };
-                                if constexpr (ALL_FIT) {
+                                if constexpr (\#(fit)) {
                                     run_chunk_r(metal::integral_constant<bool, false>{});
                                 } else if (__builtin_expect(!simd_any(any_raw), 1)) {
                                     run_chunk_r(metal::integral_constant<bool, false>{});
@@ -6721,24 +6384,9 @@ enum Inkling2MoEPrefill {
                                         w0_cur = chunk_buf[nco + 32ul + lane * 2u + 0u];
                                         w1_cur = chunk_buf[nco + 32ul + lane * 2u + 1u];
                                     }
-                                    if constexpr (!ALL_FIT) {
-                                        if (__builtin_expect(any_raw, 0)) {
-                                            const ulong er0 = ulong(expert) * ulong(N), bpr = ulong(K >> 4), col = ulong(kt * 4u + k_slot);
-                                            if constexpr (UP) {
-                                                const uint g0 = nt * 16u + n_base;
-                                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + g0 * 2u) * bpr + col];
-                                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + (g0 + 8u) * 2u) * bpr + col];
-                                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + g0 * 2u + 1u) * bpr + col];
-                                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + (g0 + 8u) * 2u + 1u) * bpr + col];
-                                            } else {
-                                                const uint r0 = nt * 32u + n_base;
-                                                if (b_u4.x == 255u) s_u4.x = raw_s[(er0 + r0) * bpr + col];
-                                                if (b_u4.y == 255u) s_u4.y = raw_s[(er0 + r0 + 8u) * bpr + col];
-                                                if (b_u4.z == 255u) s_u4.z = raw_s[(er0 + r0 + 16u) * bpr + col];
-                                                if (b_u4.w == 255u) s_u4.w = raw_s[(er0 + r0 + 24u) * bpr + col];
-                                            }
-                                        }
-                                    }
+                                    s_u4 = patch_raw_s_u4(
+                                        metal::integral_constant<bool, \#(fit)>{},
+                                        any_raw, b_u4, s_u4, kt);
                                     const uint sm = as_type<uint>(s_u4), sx8 = simd_shuffle_xor(sm, 8u);
                                     const uint s01a = hi_y ? sx8 : sm, s23a = hi_y ? sm : sx8;
                                     const uint s01b = simd_shuffle_xor(s01a, 1u), s23b = simd_shuffle_xor(s23a, 1u);

@@ -30,9 +30,13 @@ extension UnitTests {
             let inkling2Dir = repoRoot.appendingPathComponent(
                 "Libraries/MLXLLM/Models/Inkling2", isDirectory: true)
             let fm = FileManager.default
-            let entries = try fm.contentsOfDirectory(
-                at: inkling2Dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-            let swiftFiles = entries.filter { $0.pathExtension == "swift" }
+            let enumerator = try #require(
+                fm.enumerator(
+                    at: inkling2Dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]))
+            var swiftFiles: [URL] = []
+            for case let file as URL in enumerator where file.pathExtension == "swift" {
+                swiftFiles.append(file)
+            }
             #expect(swiftFiles.contains { $0.lastPathComponent == "Inkling2Env.swift" })
 
             var violations: [String] = []
@@ -40,7 +44,9 @@ extension UnitTests {
                 let text = try String(contentsOf: file, encoding: .utf8)
                 for (index, line) in text.components(separatedBy: .newlines).enumerated() {
                     if line.contains("ProcessInfo.processInfo.environment") {
-                        violations.append("\(file.lastPathComponent):\(index + 1): \(line)")
+                        let rel = file.path.replacingOccurrences(
+                            of: inkling2Dir.path + "/", with: "")
+                        violations.append("\(rel):\(index + 1): \(line)")
                     }
                 }
             }
@@ -126,10 +132,31 @@ extension UnitTests {
             #expect(
                 !Inkling2PrefillSwitches.envFlag(
                     regKey, default: false, environment: [regKey: " 0 "]))
-            if !Inkling2Env.isSet(regKey) {
-                #expect(!Inkling2MoEPrefill.regNaxEnabled)
+            // Verify RegNax active gating deterministically via @TaskLocal overrides
+            // regardless of ambient process environment.
+            Inkling2MoEPrefill.$regNaxOverride.withValue(false) {
                 #expect(!Inkling2MoEPrefill.regNaxActive)
             }
+            Inkling2PrefillSwitches.$naxPrefillOverride.withValue(false) {
+                Inkling2MoEPrefill.$regNaxOverride.withValue(true) {
+                    #expect(!Inkling2MoEPrefill.regNaxActive)
+                }
+            }
+            // Wide-strip prefill modes are opt-in (default OFF).
+            #expect(
+                !Inkling2Env.bool(
+                    "DARKBLOOM_INKLING2_PREFILL_WIDE", default: false, environment: [:]))
+            #expect(
+                !Inkling2Env.bool(
+                    "DARKBLOOM_INKLING2_PREFILL_WIDE_MX", default: false, environment: [:]))
+            // Exact weight cache defaults ON and honors DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0.
+            #expect(
+                Inkling2Env.bool(
+                    "DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE", default: true, environment: [:]))
+            #expect(
+                !Inkling2Env.bool(
+                    "DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE", default: true,
+                    environment: ["DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE": "0"]))
 
             // Single canonical definition of DARKBLOOM_INKLING2_PREFILL_CB_OPS:
             // unset or <= 0 resolves to nil (MLX defaults); positive integer resolves to itself.
@@ -173,7 +200,10 @@ extension UnitTests {
             let limit = Inkling2PrefillSwitches.nonNAXThreadgroupLimit
             #expect(limit == 24_576)
 
-            if !Inkling2PrefillSwitches.isNAXAvailable {
+            // Unconditionally exercise non-NAX hardware gates via @TaskLocal override
+            // so M1–M4 and M5 CI hosts both verify the exact gate invariants.
+            Inkling2PrefillSwitches.$isNAXAvailableOverride.withValue(false) {
+                #expect(!Inkling2PrefillSwitches.isNAXAvailable)
                 #expect(!Inkling2MoEPrefill.isNAXAvailable)
                 #expect(!Inkling2PrefillGEMM.isNAXAvailable)
                 #expect(!Inkling2MoEPrefill.active)
@@ -182,7 +212,18 @@ extension UnitTests {
                 #expect(Inkling2ExactFP32.certRouterMode == 0)
                 #expect(!Inkling2ExactFP32.routerDbufEnabled)
                 #expect(Inkling2ExactFP32.threadgroupByteLimit == limit)
+                #expect(Inkling2PrefillGEMM.alignNPadStep == 128)
             }
+
+            // Tile.valid rejects depth == 32 && padding == 0 (which would OOB store_swiz XOR swizzle).
+            #expect(
+                !Inkling2MoEPrefill.Tile(
+                    rows: 64, columns: 64, depth: 32, rowGroups: 2, columnGroups: 2, padding: 0
+                ).valid)
+            #expect(
+                Inkling2MoEPrefill.Tile(
+                    rows: 64, columns: 64, depth: 32, rowGroups: 2, columnGroups: 2, padding: 8
+                ).valid)
 
             // Every default ExactFP32 tile chosen under the 24 KB M1–M4 budget
             // must stay strictly <= 24,576 bytes across router, loop, and gate shapes,

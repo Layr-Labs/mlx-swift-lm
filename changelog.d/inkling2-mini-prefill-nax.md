@@ -23,7 +23,10 @@
   constants between `Inkling2ExactFP32.tiledKernel` MSL and `estimatedThreadgroupBytes`.
   Wires production kill switches (`DARKBLOOM_INKLING2_NAX_PREFILL=0`,
   `DARKBLOOM_INKLING2_STAGE_FUSION=0`, `DARKBLOOM_INKLING2_EXACT_ROUTER=0`,
-  `DARKBLOOM_INKLING2_PROMPT_TAIL=0`) and evicts cached router, gate, fused-gate,
+  `DARKBLOOM_INKLING2_PROMPT_TAIL=0`, `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0`),
+  keeps experimental wide-strip prefill modes (`DARKBLOOM_INKLING2_PREFILL_WIDE`,
+  `DARKBLOOM_INKLING2_PREFILL_WIDE_MX`) opt-in, leaves wired-memory limits to
+  `WiredMemoryManager`, and evicts cached router, gate, fused-gate, sigmoid LUT,
   and `RegNax` weight copies on `Inkling2TextModel.invalidateDecodeProjections()` /
   `deinit`.
 - **M5 `RegNax` default OFF (opt-in):** `Inkling2MoEPrefill.regNaxEnabled` now

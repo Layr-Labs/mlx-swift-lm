@@ -61,9 +61,9 @@ enum Inkling2StageFusion {
     static let mgReindexEnabled: Bool = Inkling2Env.bool(
         "DARKBLOOM_INKLING2_MG_REINDEX", default: true)
     /// `DARKBLOOM_INKLING2_MSGGATE_QFAST=0` disables `q = tgid.x % 3` in `msggate_fact3`
-    /// so the 3 gates share `(h, s0, s1)` in L2 (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    /// so the 3 gates share `(h, s0, s1)` in L2 (default ON, 0-ULP).
     static let msgGateQFastEnabled: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_MSGGATE_QFAST", default: Inkling2PrefillOpt.d75Enabled)
+        "DARKBLOOM_INKLING2_MSGGATE_QFAST", default: true)
 
     /// Test hook: overrides `enabled` for the current task.
     @TaskLocal static var override: Bool? = nil
@@ -216,14 +216,35 @@ enum Inkling2StageFusion {
             lut[i] = x < 0.0f ? y : 1.0f - y;
             """)
 
-    nonisolated(unsafe) static let sigmoidTable: MLXArray = {
-        let d = MLXArray([UInt32(0)], [1])
-        let t = sigmoidTableBuildKernel(
-            [d], grid: (65536, 1, 1), threadGroup: (256, 1, 1),
-            outputShapes: [[65536]], outputDTypes: [.float32])[0]
-        eval(t)
-        return t
-    }()
+    private final class SigmoidTableCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: MLXArray? = nil
+
+        func table() -> MLXArray {
+            lock.withLock {
+                if let cached { return cached }
+                let d = MLXArray([UInt32(0)], [1])
+                let t = Inkling2StageFusion.sigmoidTableBuildKernel(
+                    [d], grid: (65536, 1, 1), threadGroup: (256, 1, 1),
+                    outputShapes: [[65536]], outputDTypes: [.float32])[0]
+                eval(t)
+                cached = t
+                return t
+            }
+        }
+
+        func invalidate() {
+            lock.withLock { cached = nil }
+        }
+    }
+
+    private static let sigmoidTableCache = SigmoidTableCache()
+
+    static var sigmoidTable: MLXArray { sigmoidTableCache.table() }
+
+    static func invalidateSigmoidTable() {
+        sigmoidTableCache.invalidate()
+    }
 
     /// `(attended.f32 * sigmoid(gate.f32)).asType(attended.dtype)` for 3D
     /// inputs with unit inner stride (e.g. strided concatenated `gate` slices).

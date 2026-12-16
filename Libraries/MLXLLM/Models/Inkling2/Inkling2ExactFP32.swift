@@ -21,13 +21,23 @@ enum Inkling2ExactFP32 {
         if let v = Inkling2Env.int("DARKBLOOM_INKLING2_CERT_ROUTER"), (0 ... 2).contains(v) {
             return v
         }
-        return Inkling2Env.bool("DARKBLOOM_INKLING2_D7_1", default: true) ? 1 : 0
+        return 1
     }()
     @TaskLocal static var certRouterOverride: Int? = nil
     static var certRouterMode: Int {
-        guard Inkling2PrefillSwitches.naxPrefillActive, Inkling2PrefillSwitches.exactRouterActive
+        guard active, Inkling2PrefillSwitches.naxPrefillActive,
+            Inkling2PrefillSwitches.exactRouterActive
         else { return 0 }
         return certRouterOverride ?? certRouterEnv
+    }
+
+    /// `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0` disables caching BF16 copies of FP32 router/gate
+    /// weights (and the synchronous `arrayEqual` round-trip check) in `ExactWeightCache`.
+    static let exactWeightCacheEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE", default: true)
+    @TaskLocal static var exactWeightCacheOverride: Bool? = nil
+    static var exactWeightCacheActive: Bool {
+        (exactWeightCacheOverride ?? exactWeightCacheEnabled) && active
     }
 
     /// Outward safety multiplier on `gamma_K * ||x_r||_2 * ||w_e||_2` (`DARKBLOOM_INKLING2_CERT_ROUTER_CSAFE`, default `2.0`).
@@ -1190,15 +1200,17 @@ enum Inkling2ExactFP32 {
 
     private static let exactWeights = ExactWeightCache()
 
-    /// Returns a BF16 copy of `w` when `w` is an evaluated FP32 array whose
-    /// values are exact in BF16; returns `w` unchanged otherwise (including
-    /// when `w` is already `.bfloat16`).
+    /// Returns a BF16 copy of `w` when `exactWeightCacheActive` is enabled and `w`
+    /// is an evaluated FP32 array whose values are exact in BF16; returns `w`
+    /// unchanged otherwise (including when `w` is already `.bfloat16` or caching is disabled).
     static func exactWeight(_ w: MLXArray) -> MLXArray {
-        exactWeights.copy(w)
+        guard exactWeightCacheActive else { return w }
+        return exactWeights.copy(w)
     }
 
     static func warmRouterWeight(_ w: MLXArray) {
-        let exact = exactWeights.copy(w)
+        guard active, Inkling2PrefillSwitches.exactRouterActive else { return }
+        let exact = exactWeight(w)
         if certRouterMode != 0, exact.dtype == .bfloat16 {
             _ = exactWeights.rowNorms(exact)
         }
@@ -1252,6 +1264,11 @@ enum Inkling2ExactFP32 {
     /// `matmul` on `tile`: the same bits as the 64 x 64 kernel. Accepts `.float32`
     /// or `.bfloat16` `x` and `.float32` or exact `.bfloat16` weights (widened to FP32 on load).
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray, tile: Tile) -> MLXArray {
+        guard active else {
+            let xf = x.dtype == .float32 ? x : x.asType(.float32)
+            let wf = w.dtype == .float32 ? w : w.asType(.float32)
+            return MLX.matmul(xf, wf.T)
+        }
         let weight = exactWeight(w)
         let input = (x.dtype == .bfloat16 || x.dtype == .float32) ? x : x.asType(.float32)
         let effectiveTile: Tile
@@ -1288,6 +1305,11 @@ enum Inkling2ExactFP32 {
 
     /// `x` `[M, K]` FP32 or BF16, `w` `[N, K]` FP32 or exact BF16. Returns `[M, N]` FP32.
     static func matmul(_ x: MLXArray, transposedWeight w: MLXArray) -> MLXArray {
+        guard active else {
+            let xf = x.dtype == .float32 ? x : x.asType(.float32)
+            let wf = w.dtype == .float32 ? w : w.asType(.float32)
+            return MLX.matmul(xf, wf.T)
+        }
         let m = x.dim(0)
         let n = w.dim(0)
         if tilesActive {
