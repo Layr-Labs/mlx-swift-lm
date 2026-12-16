@@ -1119,6 +1119,7 @@
             "MLXLMTests.CBv2QueryBlockAttentionGatingTests",
             "MLXLMTests.CBv2Qwen4IndexerSnapshotTests",
             "MLXLMTests.CBv2SchedulerAdmissionTests",
+            "MLXLMTests.CBv2SharedRadixPrefixCacheTests",
             "MLXLMTests.CBv2SoloStripeTests",
             "MLXLMTests.ChatConventionsTests",
             "MLXLMTests.CompilableKVCacheTests",
