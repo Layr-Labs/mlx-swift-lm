@@ -51,16 +51,24 @@ public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
     /// The `[B, vocab]` Exp(1) noise the sampler would draw this step (greedy rows 1), nil when
     /// every row is greedy. The sampler's token is `argmax(softmax(logits / T) / noise)`.
     public let noise: MLXArray?
+    /// False when the step still computes prompt tokens (a one-token prompt or a one-token final
+    /// prompt chunk is decode-shaped but prefill phase). The engine never offers then; models
+    /// that require decode phase check this too.
+    public let decodePhase: Bool
 
     public private(set) var tokens: MLXArray?
     public private(set) var nonFinite: MLXArray?
     public private(set) var candidateCounts: MLXArray?
 
-    init(vocabularySize: Int, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?) {
+    init(
+        vocabularySize: Int, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?,
+        decodePhase: Bool = true
+    ) {
         self.vocabularySize = vocabularySize
         self.greedy = greedy
         self.temperature = temperature
         self.noise = noise
+        self.decodePhase = decodePhase
     }
 
     public var isFulfilled: Bool { tokens != nil }
@@ -81,19 +89,23 @@ public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
 
 extension EngineLoopV2 {
     /// The sampler's offer for a decode step over `ids`, or nil when the model does not take
-    /// offers or another consumer of the step's logits needs the full product. Configures the
-    /// sampler for these rows (as `sample` would).
+    /// offers, the step is not entirely in the decode phase (a one-token prompt or final prompt
+    /// chunk is decode-shaped but still computes prompt tokens), or another consumer of the
+    /// step's logits needs the full product. Configures the sampler for these rows (as
+    /// `sample` would).
     func certifiedTokenRequest(
-        ids: [CBv2RequestID], pendingSampledTokens: MLXArray?, otherLogitReaders: Bool
+        ids: [CBv2RequestID], pendingSampledTokens: MLXArray?, allDecodePhase: Bool,
+        otherLogitReaders: Bool
     ) -> CBv2CertifiedTokenRequest? {
-        guard CBv2CertifiedTokenRequest.enabled, !otherLogitReaders, logitDiagnostic == nil,
+        guard allDecodePhase, CBv2CertifiedTokenRequest.enabled, !otherLogitReaders,
+            logitDiagnostic == nil,
             let sampler = sampler as? CBv2DefaultSampler,
             let certifying = model as? any CBv2CertifiedTokenModel,
             certifying.cbv2SupportsCertifiedTokens
         else { return nil }
         return sampler.planCertifiedTokens(
             vocab: certifying.cbv2CertifiedVocabularySize, requestIDs: ids,
-            pendingSampledTokens: pendingSampledTokens,
+            pendingSampledTokens: pendingSampledTokens, decodePhase: allDecodePhase,
             rowContext: { [scheduler] in ids.map { Self.samplerRow(scheduler.record(for: $0)!) } })
     }
 

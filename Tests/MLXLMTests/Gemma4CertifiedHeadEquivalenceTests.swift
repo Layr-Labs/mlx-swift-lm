@@ -459,8 +459,10 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
                     XCTAssertEqual(outcome.fallbacks, 1)
                     XCTAssertEqual(outcome.certified, 0)
                     XCTAssertEqual(
-                        outcome.returnedLogits.asType(.float32).asArray(Float.self).map(\.bitPattern),
-                        outcome.baselineLogits.asType(.float32).asArray(Float.self).map(\.bitPattern),
+                        outcome.returnedLogits.asType(.float32).asArray(Float.self).map(
+                            \.bitPattern),
+                        outcome.baselineLogits.asType(.float32).asArray(Float.self).map(
+                            \.bitPattern),
                         "rows \(rows) fallback returns unchanged full-projection logits")
                 }
             }
@@ -593,7 +595,8 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
     /// 1...4 and temperature 0.7/1.0 fixed seeds. v1 certifies only single-row
     /// greedy steps; every other row shape or race is a counted fallback to the
     /// unchanged full projection and still matches the parent bit-for-bit.
-    func testEngineCertifiedPathMatchesParentForRowsOneThroughFourGreedyAndSampled() async
+    func testEngineCertifiedPathMatchesParentForRowsOneThroughFourGreedyAndSampled()
+        async
         throws
     {
         try requireGPU()
@@ -682,7 +685,8 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
     /// the sampler never plans an offer: `offers == 0`, zero certified steps,
     /// and outputs equal plain sampling. (Greedy rows ignore top-k/top-p/min-p
     /// as argmax-invariant in the existing seam, matching CBv2CertifiedTokenTests.)
-    func testEngineTopKTopPPenaltiesBiasAndLogprobsBlockOffersAndEqualPlainSampling() async
+    func testEngineTopKTopPPenaltiesBiasAndLogprobsBlockOffersAndEqualPlainSampling()
+        async
         throws
     {
         try requireGPU()
@@ -770,6 +774,71 @@ final class Gemma4CertifiedHeadEquivalenceTests: XCTestCase {
     }
 }
 
+extension Gemma4CertifiedHeadEquivalenceTests {
+    /// Decode-shaped prefill steps (one-token prompt or a one-token final prompt
+    /// chunk) must never take a certified offer: the engine only offers when
+    /// every row feeds a generated decode token, the request carries
+    /// `decodePhase`, and the Gemma 4 hook declines a prefill-phase request
+    /// directly.
+    func testPrefillPhaseOneTokenPromptAndFinalChunkNeverOfferCertification() async throws {
+        try requireGPU()
+        let model = try makeTinyModel()
+
+        // Direct model check: a prefill-phase request is declined and returns
+        // unchanged full logits with a counted fallback.
+        let hidden = syntheticHidden(
+            rows: 1, hiddenSize: Fixture.hiddenSize, seed: 411, scale: 0.7)
+        let baseline = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            let out = model.applyLMHead(hidden)
+            eval(out)
+            return out
+        }
+        let prefillRequest = CBv2CertifiedTokenRequest(
+            vocabularySize: Fixture.vocabSize, greedy: [true], temperature: nil, noise: nil,
+            decodePhase: false)
+        model.certifiedTokenStats.reset()
+        let returned = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+            CBv2CertifiedTokenRequest.$current.withValue(prefillRequest) {
+                let out = model.applyLMHead(hidden)
+                eval(out)
+                return out
+            }
+        }
+        XCTAssertFalse(prefillRequest.isFulfilled, "prefill-phase request never fulfills")
+        XCTAssertEqual(
+            returned.asType(.float32).asArray(Float.self).map(\.bitPattern),
+            baseline.asType(.float32).asArray(Float.self).map(\.bitPattern),
+            "prefill-phase request returns unchanged full logits")
+        XCTAssertEqual(model.certifiedTokenStats.snapshot.fallbacks, 1)
+        XCTAssertEqual(model.certifiedTokenStats.snapshot.certified, 0)
+
+        // Engine check: a 1-token prompt with maxTokens 1 is a single prefill
+        // step; no decode step follows, so nothing may be offered or certified.
+        let oneToken = CBv2Request(
+            id: CBv2RequestID(1), promptTokens: [5],
+            sampling: CBv2SamplingParams(temperature: 0), maxTokens: 1)
+        let parentOne = try await run(model, gateEnabled: false, requests: [oneToken])
+        let certOne = try await run(model, gateEnabled: true, requests: [oneToken])
+        XCTAssertEqual(certOne.tokens, parentOne.tokens)
+        XCTAssertEqual(certOne.certifiedSteps, 0, "1-token prompt never certifies")
+        XCTAssertEqual(certOne.certifiedRows, 0)
+        XCTAssertEqual(certOne.stats.offers, 0)
+
+        // Engine check: a prompt one token longer than the 16-token prefill
+        // chunk ends in a one-token final chunk; with maxTokens 1 only prompt
+        // steps run, and the decode-shaped final chunk must not offer.
+        let chunkedPrompt = Array(1 ... 17)
+        let finalChunk = CBv2Request(
+            id: CBv2RequestID(1), promptTokens: chunkedPrompt,
+            sampling: CBv2SamplingParams(temperature: 0), maxTokens: 1)
+        let parentChunk = try await run(model, gateEnabled: false, requests: [finalChunk])
+        let certChunk = try await run(model, gateEnabled: true, requests: [finalChunk])
+        XCTAssertEqual(certChunk.tokens, parentChunk.tokens)
+        XCTAssertEqual(certChunk.certifiedSteps, 0, "1-token final prompt chunk never certifies")
+        XCTAssertEqual(certChunk.certifiedRows, 0)
+        XCTAssertEqual(certChunk.stats.offers, 0)
+    }
+}
 
 /// Opt-in real-model equivalence and benchmark receipts. Loads a local Gemma 4
 /// checkpoint from `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL` through the LLM

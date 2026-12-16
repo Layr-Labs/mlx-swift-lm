@@ -58,6 +58,13 @@ runs unchanged:
   **`rows == 1`** (`Gemma4CertifiedHeadGate.maxRows = 1`), the offer's row
   count and vocabulary match, and `Gemma4BatchDecodeProjection.active` is
   false (`Gemma4CertifiedHeadGate.supportsGeometry`);
+- the step is entirely in the decode phase (`request.decodePhase`): the engine
+  only offers when every row of the step feeds a generated token, so a
+  one-token prompt or a one-token final prompt chunk (decode-shaped but still
+  prefill phase) never receives an offer; this is enforced at the offer source
+  (`EngineLoopV2.certifiedTokenRequest`, `CBv2CertifiedTokens`,
+  `DefaultSamplerV2.planCertifiedTokens`) and re-checked in
+  `Gemma4TextModel.certifiedLogits`;
 - the offer is a single-row greedy offer (`greedy == [true]`); temperature-only
   rows and multi-row offers return an uncertified selection;
 - the head built successfully and warmed; a build failure is cached and every
@@ -69,7 +76,8 @@ The sampler seam decides whether an offer exists at all:
 Top-k (on a sampled row), top-p, min-p, logit bias,
 repetition/frequency/presence penalties, logprobs, token constraints and
 reasoning budgets therefore never reach the model; they keep plain sampling
-and count zero offers. Prompt/prefill forwards, vision prefill, MTP verify/draft,
+and count zero offers. Prefill-phase steps (including one-token prompts and
+one-token final prompt chunks), vision prefill, MTP verify/draft,
 `forwardForMTP` and the assistant drafter are never bound to an offer and stay
 on the full projection. Hidden rows that are non-finite, larger than `1e30` in
 magnitude, or whose margin cannot be proven return an uncertified selection so
@@ -97,7 +105,10 @@ rows.
    chunk is re-quantized to a 6-bit affine group-64 proxy (`MLX.quantized`,
    `Gemma4CertifiedHead.proxyBits = 6`), packed codes plus bf16 scales/biases
    (about 600 MB for the 26B head: 554 MB codes + 46 MB scales/biases,
-   replacing a 1.47 GB bf16 copy). Six bits is the smallest MLX precision whose
+   replacing a 1.47 GB bf16 copy). The per-chunk proxy arrays are concatenated
+   while the chunks are still referenced, so the warm/init transient peak is
+   about 2x the proxy (~1.2 GB for 26B) plus one 4,096-row fp32 dequant chunk
+   (~46 MB); the chunks are released after init. Six bits is the smallest MLX precision whose
    per-row residual bound keeps the proven candidate set small; 4-bit residuals
    are too large for a Cauchy-Schwarz row bound to prune the vocabulary.
    For every vocabulary row `j`, per-row bounds are computed on the host from
@@ -122,7 +133,9 @@ rows.
    (`pad = max(|rMin|, |rMax|) * 0.008 + 1e-6`), cast to bf16 and mapped
    through the envelope (`lowerEnvelope[bits(rMin)]`, `upperEnvelope[bits(rMax)]`)
    to full-logit bounds `L_j <= F_j <= U_j`.
-4. **Candidates.** Both bound vectors are read to the host in one sync; every
+4. **Candidates.** Both bound vectors are read to the host in one sync (the
+   full selection has three host readbacks: hidden norm, both bound vectors,
+   and the candidate logits); every
    row `j` with `U_j >= max_k L_k` is a candidate (rows below that proven lower
    bound cannot be the maximum), and `excludedMax` is the largest upper bound
    of the remaining rows. The candidate list is capped at `candidateCapacity`
@@ -137,8 +150,10 @@ rows.
    logit is mapped through the exact softcap table to `exactLogit`.
 6. **Certification decision (host).** The winner is the highest `exactLogit`
    (ties resolve to the lower vocabulary index). Every value and bound must be
-   finite; each candidate's exact logit must lie inside its stage-1 interval
-   within a small tolerance (`1e-4 + 0.002 * max(|v|, 1)`); the winner must
+   finite; containment checks the exacted candidates only: each candidate's
+   exact logit must lie inside its stage-1 interval within a small tolerance
+   (`1e-4 + 0.002 * max(|v|, 1)`); excluded rows are covered solely by their
+   envelope upper bounds `U_j < max_k L_k` and are never re-exacted. The winner must
    beat the best competitor (`max(excludedMax, max_{j != win}(val_j + 1e-4 * norm_j * ||h|| + 1e-5))`)
    by more than `1e-4 * norm_win * ||h|| + 1e-5 + 0.001 * max(|best|, 1) + 1e-4`.
    Any failure (tie, margin, containment, non-finite) returns
@@ -181,7 +196,7 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
 - **Bandwidth is not free.** The 6-bit proxy is read per certified step (about
   600 MB for the 26B head vs 784 MB for the 8-bit head) plus the gathered
   candidate rows (`take` copies about 3 KB per candidate, read again by the
-  exact projection) plus two host readbacks. If the margin or candidate cap
+  exact projection) plus three host readbacks. If the margin or candidate cap
   declines, the step runs the proxy plus the full projection, so repeated
   uncertain steps can be slower than the parent. Candidate counts and fallback
   counters are the telemetry to watch. No speedup is claimed here; measure on
@@ -243,6 +258,11 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
     token-identical streams.
   - `testEngineUnsupportedHeadGeometryFallsBackWithIdenticalTokens` — untied
     head claiming the seam falls back with token-identical streams.
+  - `testPrefillPhaseOneTokenPromptAndFinalChunkNeverOfferCertification` — a
+    prefill-phase request is declined directly; a 1-token prompt and a 1-token
+    final prompt chunk (17-token prompt with 16-token prefill chunk) with
+    `maxTokens: 1` produce zero offers and zero certified steps and match the
+    parent tokens.
 - `Gemma4CertifiedHeadFallbackTests`: gate parsing, default-off parent bits,
   forced-fallback logits bits, geometry predicates, adversarial hidden rows and
   the v1 single-row greedy selection.

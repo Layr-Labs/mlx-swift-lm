@@ -3003,7 +3003,13 @@ final class Gemma4ModelCertifiedTokenStats: @unchecked Sendable {
         lock.withLock { Snapshot(offers: offers, certified: certified, fallbacks: fallbacks) }
     }
 
-    func reset() { lock.withLock { offers = 0; certified = 0; fallbacks = 0 } }
+    func reset() {
+        lock.withLock {
+            offers = 0
+            certified = 0
+            fallbacks = 0
+        }
+    }
 }
 
 /// Lazily built certified head of one model (built once, under a lock);
@@ -3100,6 +3106,7 @@ extension Gemma4TextModel: CBv2CertifiedTokenModel {
         certifiedTokenStats.noteOffer()
         guard !Gemma4CertifiedHeadGate.forceFallback,
             !Gemma4BatchDecodeProjection.active,
+            request.decodePhase,
             request.greedy == [true],
             Gemma4CertifiedHeadGate.supportsGeometry(
                 shape: hidden.shape, dtype: hidden.dtype, requestRows: request.rows,
