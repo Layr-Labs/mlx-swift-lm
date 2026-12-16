@@ -154,6 +154,19 @@ struct PackedWeightParityTests {
         #expect(proj.residency == .hot)
         #expect(!proj.isZeroCopyEligible)
 
+        // Pipeline mismatches decline before mapping: a bf16-converted pack
+        // with bf16 conversion off, or a resident-PLE model with no shards.
+        let bf16Off = try PackedWeightLoader.loadCheckpoint(
+            packURL: packURL, modelDirectory: directory, modelType: "qwen4_moe_text",
+            urls: [shardURL], environment: ["DARKBLOOM_BF16_WEIGHTS": "0"],
+            isRead: { _ in true }, log: { _ in })
+        #expect(bf16Off == nil)
+        let needsShards = try PackedWeightLoader.loadCheckpoint(
+            packURL: packURL, modelDirectory: directory, modelType: "qwen4_moe_text",
+            urls: [shardURL], requiresNgramShards: true,
+            environment: [:], isRead: { _ in true }, log: { _ in })
+        #expect(needsShards == nil)
+
         // Same header and size, different payload: only the pack still holds
         // the original weights, so a matching model proves the pack path ran.
         try zeroPayload(at: shardURL)
