@@ -633,6 +633,10 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_TEMPERATURE"] == "1"
         let benchMultiRow = environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MULTI_ROW"] == "1"
         let seed = UInt64(environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_SEED"] ?? "") ?? 1729
+        guard seed <= UInt64(Int.max) else {
+            XCTFail("bench seed too large for JSON integer")
+            return
+        }
         let steps = Int(environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_STEPS"] ?? "") ?? 128
         let promptTokens =
             Int(environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_PROMPT_TOKENS"] ?? "") ?? 64
@@ -837,13 +841,13 @@ private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenM
     var cbv2CertifiedVocabularySize: Int { model.cbv2CertifiedVocabularySize }
     func cbv2WarmCertifiedTokens() { withGate { model.cbv2WarmCertifiedTokens() } }
     var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
-        (model as? CBv2DecodeCommandBufferLimitsProviding)?.decodeCommandBufferLimits
+        model.decodeCommandBufferLimits
     }
     var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
-        (model as? CBv2DecodeCommandBufferLimitsProviding)?.speculativeCommandBufferLimits
+        model.speculativeCommandBufferLimits
     }
     var supportsPackedPrefill: Bool { model.cbv2SupportsPackedPrefill }
-    var supportsPackedMultimodalPrefill: Bool { model.cbv2SupportsPackedMultimodalPrefill }
+    var supportsPackedMultimodalPrefill: Bool { false }
 
     func prefill(
         tokens: MLXArray, inputEmbeddings: MLXArray?, caches: [CBv2AttendingLayerCache],
