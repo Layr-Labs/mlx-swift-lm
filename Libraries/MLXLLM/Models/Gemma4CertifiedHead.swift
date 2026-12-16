@@ -106,11 +106,24 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     /// qmv row limit for this head geometry; unknown chips stay at one row.
     public static let maximumBatchRows = 8
 
-    /// Generous fp32 accumulation/dequantization coefficient for the engine's
-    /// affine qmv product and for the proxy product (K + 64 ulps of 2^-22,
-    /// the same budget Inkling2CertifiedHead uses for its fp32 proxies).
-    public static let gammaEngine: Float = 1e-3
-    public static let gammaProxy: Float = 1e-3
+    /// Containment check slack in full-logit units: the stage-1 interval is a
+    /// proven two-sided bound for both the full head and the exact stage, so the
+    /// exact table value must lie inside it with only floating-point comparison
+    /// room. Kept tiny rather than proportional to the logit.
+    public static let containmentTolerance: Double = 1e-5
+
+    /// Higham fp32 dot-product accumulation coefficient for K terms plus the
+    /// dequantization/row-reduction allowance: (K + 64) * 2^-22 / (1 - ...),
+    /// matching Inkling2CertifiedHead per-K proxy budget. Derived per K instead
+    /// of a fixed 1e-3 so larger hidden widths (for example K=5376) stay inside
+    /// the proven bound.
+    static func gammaValue(columns: Int) -> Double {
+        guard columns > 0 else { return .infinity }
+        let terms = Double(columns + 64)
+        let raw = terms * 0x1p-22
+        guard raw > 0, raw < 0.5 else { return .infinity }
+        return raw / (1 - raw)
+    }
 
     /// Log-score margin used by Inkling2's certified race: covers `fast::exp`
     /// (`(3 + 2|y|) ulp`) and the product/division/score roundings for
@@ -169,30 +182,47 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         }
     }
 
-    /// MLX's `get_qmv_batch_limit` for transposed `quantizedMM(x, w)` with
-    /// these hidden/vocabulary dimensions (`Libraries/.../metal/quantized.cpp`).
-    /// The full head's 2D-weight product runs the vector kernels while
-    /// `M < limit`; `M >= limit` switches to the matrix-multiply kernels, whose
-    /// arithmetic differs. Unknown architectures return 1 so multi-row fails
-    /// closed and single-row remains available.
+    /// Process-cached device architecture and default-device kind, matching
+    /// MLX once-per-process environment/device read (device.cpp).
+    /// MLX_METAL_GPU_ARCH is honored when set before first use; tests can inject
+    /// an architecture through the pure overloads below.
+    static let cachedDeviceIsGPU: Bool = Device.defaultDevice().deviceType == .gpu
+    static let cachedArchitecture: String = resolvedArchitecture(
+        environment: ProcessInfo.processInfo.environment,
+        deviceArchitecture: GPU.deviceInfo().architecture)
+
+    static func resolvedArchitecture(
+        environment: [String: String], deviceArchitecture: @autoclosure () -> String
+    ) -> String {
+        let forced = environment["MLX_METAL_GPU_ARCH"] ?? ""
+        return forced.isEmpty ? deviceArchitecture() : forced
+    }
+
+    /// MLX get_qmv_batch_limit for transposed quantizedMM(x, w) with these
+    /// hidden/vocabulary dimensions (backend/metal/quantized.cpp). The full
+    /// head runs the vector kernels while M < limit; M >= limit switches to the
+    /// matrix-multiply kernels, whose arithmetic differs. MLX parses the last
+    /// three characters (two-digit generation + device class letter) and caches
+    /// the architecture once per process. Unrecognized architectures return 2
+    /// so single-row (M = 1 < 2) stays available while multi-row fails closed.
     static func qmvVectorLimit(columns: Int, vocabulary: Int) -> Int {
-        let forced = ProcessInfo.processInfo.environment["MLX_METAL_GPU_ARCH"] ?? ""
-        let architecture = forced.isEmpty ? GPU.deviceInfo().architecture : forced
-        guard architecture.hasPrefix("applegpu_g") else { return 1 }
-        let suffix = architecture.dropFirst("applegpu_g".count)
-        var digitText = ""
-        var deviceClass: Character?
-        for character in suffix {
-            if deviceClass == nil, character.isNumber {
-                digitText.append(character)
-            } else if deviceClass == nil {
-                deviceClass = character
-                break
-            }
+        qmvVectorLimit(columns: columns, vocabulary: vocabulary, architecture: cachedArchitecture)
+    }
+
+    static func qmvVectorLimit(columns: Int, vocabulary: Int, architecture: String) -> Int {
+        guard architecture.hasPrefix("applegpu_g") else { return 2 }
+        let chars = Array(architecture)
+        guard chars.count >= 3 else { return 2 }
+        func digit(_ character: Character) -> Int? {
+            guard let ascii = character.asciiValue, ascii >= 48, ascii <= 57 else { return nil }
+            return Int(ascii - 48)
         }
-        guard let generation = Int(digitText), let deviceClass, deviceClass.isLetter else {
-            return 1
-        }
+        guard let tens = digit(chars[chars.count - 3]),
+            let ones = digit(chars[chars.count - 2]),
+            chars[chars.count - 1].isLetter
+        else { return 2 }
+        let generation = tens * 10 + ones
+        let deviceClass = chars[chars.count - 1]
         let d = columns
         let o = vocabulary
         if generation >= 17 && deviceClass != "d" {
@@ -225,23 +255,39 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         return 10
     }
 
-    /// Rows that keep the full head's 2D-weight product on the vector kernels
-    /// (`M < qmvVectorLimit`): never above 8; unknown chips stay at 1.
+    /// Rows that keep the full head on the vector kernels (M < qmvVectorLimit):
+    /// never above 8; unknown chips or a non-GPU default device stay at 1.
     static func safeBatchRows(columns: Int, vocabulary: Int) -> Int {
-        guard Device.defaultDevice().deviceType == .gpu else { return 1 }
-        let limit = qmvVectorLimit(columns: columns, vocabulary: vocabulary)
+        safeBatchRows(
+            columns: columns, vocabulary: vocabulary,
+            architecture: cachedArchitecture, isGPU: cachedDeviceIsGPU)
+    }
+
+    static func safeBatchRows(
+        columns: Int, vocabulary: Int, architecture: String, isGPU: Bool
+    ) -> Int {
+        guard isGPU else { return 1 }
+        let limit = qmvVectorLimit(
+            columns: columns, vocabulary: vocabulary, architecture: architecture)
         guard limit > 2 else { return 1 }
         var allowed = min(Gemma4CertifiedHead.maximumBatchRows, limit - 1)
-        // At M == 8, an aligned output width of 2048...8192 rows makes MLX's
-        // NAX split-K quantized matmul route eligible (tiles * 2 <= 256,
+        // At M == 8, an aligned output width of 2048...8192 rows makes MLX NAX
+        // split-K quantized matmul route eligible (tiles * 2 <= 256,
         // M * N >= 16384) instead of dispatch_qmv; cap this geometry at 7 so the
-        // exact stage's gathered-row layout stays on the full head's kernel.
+        // exact stage gathered-row layout stays on the full head kernel.
         if allowed >= 8, columns % 64 == 0, vocabulary % 64 == 0,
             vocabulary >= 2048, vocabulary <= 8192
         {
             allowed = 7
         }
         return allowed
+    }
+
+    /// Bound-consistent slack between the exact-stage logit and the full-head
+    /// logit for one row: two fp32 products each within gamma*||w||*||h||, and
+    /// softcap is 1-Lipschitz. The stage-1 interval already covers either one.
+    static func exactSlack(columns: Int, weightNorm: Double, hiddenNorm: Double) -> Double {
+        2 * gammaValue(columns: columns) * weightNorm * hiddenNorm
     }
 
     /// `embedding`: the tied Gemma 4 head. Only an exact affine 8-bit
@@ -278,8 +324,17 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
                 "certified head needs affine 8-bit group-64 bf16 embedding")
         }
 
+        guard packed.weight.ndim == 2, packed.scales.ndim == 2, biases.ndim == 2 else {
+            throw Inkling2Bytes.Failure.unsupported(
+                "certified head needs rank-2 weight/scales/biases")
+        }
         let vocab = packed.weight.dim(0)
         let k = packed.weight.dim(1) * 32 / 8
+        let gamma = Gemma4CertifiedHead.gammaValue(columns: k)
+        guard gamma.isFinite, gamma > 0 else {
+            throw Inkling2Bytes.Failure.unsupported(
+                "certified head hidden width exceeds bound budget")
+        }
         guard vocab > 0, k > 0, k % 256 == 0, vocab % 8 == 0,
             packed.scales.dim(0) == vocab, packed.scales.dim(1) == k / 64,
             biases.dim(0) == vocab, biases.dim(1) == k / 64
@@ -326,8 +381,8 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         var proxyBiasesChunks: [MLXArray] = []
         var coefValues = [Float](repeating: 0, count: vocab)
         var normValues = [Float](repeating: 0, count: vocab)
-        let gammaE = Gemma4CertifiedHead.gammaEngine
-        let gammaP = Gemma4CertifiedHead.gammaProxy
+        let gammaE = gamma
+        let gammaP = gamma
         var start = 0
         while start < vocab {
             let end = min(vocab, start + chunkRows)
@@ -369,7 +424,7 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
                 let d = sqrt(Double(dRaw)) * 1.001 + 1e-6
                 let nw = sqrt(Double(nwRaw)) * 1.001 + 1e-6
                 let np = sqrt(Double(npRaw)) * 1.001 + 1e-6
-                let coef = (d + Double(gammaE) * nw + Double(gammaP) * np) * 1.001 + 1e-6
+                let coef = (d + gammaE * nw + gammaP * np) * 1.001 + 1e-6
                 let coefF = Float(coef)
                 let normF = Float(nw)
                 guard coefF.isFinite, normF.isFinite else {
@@ -448,9 +503,10 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         _ hidden: MLXArray, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?
     ) -> Selection {
         let rowCount = greedy.count
-        guard rowCount >= 1, rowCount <= rows,
+        guard Self.cachedDeviceIsGPU, rowCount >= 1, rowCount <= rows,
             hidden.ndim == 2, hidden.dim(0) == rowCount, hidden.dim(1) == columns,
-            hidden.dtype == .bfloat16
+            hidden.dtype == .bfloat16, hidden.strides.count == 2,
+            hidden.strides[0] == columns, hidden.strides[1] == 1
         else {
             return uncertified(rows: rowCount)
         }
@@ -691,7 +747,7 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
                 guard exactValue.isFinite else { return uncertified(rows: rowCount) }
                 let lowerValue = Double(packedHost[lowerOffset + flat])
                 let upperValue = Double(packedHost[upperOffset + flat])
-                let tol = 1e-4 + 0.002 * max(abs(exactValue), 1.0)
+                let tol = Gemma4CertifiedHead.containmentTolerance
                 guard lowerValue.isFinite, upperValue.isFinite,
                     exactValue >= lowerValue - tol, exactValue <= upperValue + tol
                 else {
@@ -717,15 +773,16 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
             }
             guard bestIndex >= 0 else { return uncertified(rows: rowCount) }
             let winnerId = ids[bestIndex]
-            let winnerSlack =
-                1e-4 * Double(weightNormHost[Int(winnerId)]) * hn + 1e-5
+            let winnerSlack = Gemma4CertifiedHead.exactSlack(
+                columns: columns, weightNorm: Double(weightNormHost[Int(winnerId)]), hiddenNorm: hn)
             let winnerLower =
                 greedy[r]
                 ? bestKey - winnerSlack
                 : bestKey - winnerSlack / t - logWidens[bestIndex]
             var competitor = excludedMax[r]
             for (k, id) in ids.enumerated() where k != bestIndex {
-                let slack = 1e-4 * Double(weightNormHost[Int(id)]) * hn + 1e-5
+                let slack = Gemma4CertifiedHead.exactSlack(
+                    columns: columns, weightNorm: Double(weightNormHost[Int(id)]), hiddenNorm: hn)
                 let exactUpper =
                     greedy[r]
                     ? scores[k] + slack
@@ -748,17 +805,41 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
         return certifiedSelection(tokens: tokens, exacted: actualUnion, padded: paddedCount)
     }
 
+    /// Test hook: gather and pad candidates exactly like select stage 4, then
+    /// return the raw bf16 exact-stage logits and the padded id layout so tests
+    /// can compare bits against the full head projection for every row count.
+    func exactStageRawLogitsForTesting(
+        _ hidden: MLXArray, ids: [Int32]
+    ) -> (raw: MLXArray, paddedIds: [Int32])? {
+        guard hidden.ndim == 2, hidden.dtype == .bfloat16,
+            hidden.dim(1) == columns, hidden.dim(0) >= 1, hidden.dim(0) <= rows,
+            hidden.strides.count == 2, hidden.strides[0] == columns, hidden.strides[1] == 1,
+            !ids.isEmpty
+        else { return nil }
+        var paddedIds = ids
+        while paddedIds.count % 8 != 0 { paddedIds.append(ids[0]) }
+        if paddedIds.count % 64 == 0 {
+            for _ in 0 ..< 8 { paddedIds.append(ids[0]) }
+        }
+        let idArray = MLXArray(paddedIds)
+        let wExact = take(quantizedWeight, idArray, axis: 0)
+        let sExact = take(quantizedScales, idArray, axis: 0)
+        let bExact = take(quantizedBiases, idArray, axis: 0)
+        let hidden3D = hidden.reshaped([hidden.dim(0), 1, columns])
+        let exactRaw = quantizedMM(
+            hidden3D, wExact, scales: sExact, biases: bExact,
+            transpose: true, groupSize: 64, bits: 8, mode: .affine)
+        return (exactRaw.reshaped([hidden.dim(0), paddedIds.count]), paddedIds)
+    }
+
     /// Compiles/loads the fixed-shape kernels this head uses with deterministic
     /// selections on row 0's own dequantized weight. Multi-row and sampled
     /// shapes warm only when their gates are on. Does no work unless the head
     /// was constructed (gate on).
     public func warm() {
-        let already = warmLock.withLock { () -> Bool in
-            if _warmed { return true }
-            _warmed = true
-            return false
-        }
+        let already = warmLock.withLock { _warmed }
         if already { return }
+        resetStatistics()
         // Row 0's own dequantized weight is the hidden row: its full-product
         // logit is ||w_0||^2, far above the other rows, so the warm-up walks
         // the proxy, bound, candidate and exact-stage kernels (it is a
@@ -795,6 +876,6 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
                 eval(raceSel.tokens, raceSel.nonFinite, raceSel.candidateCounts)
             }
         }
-        resetStatistics()
+        warmLock.withLock { _warmed = true }
     }
 }

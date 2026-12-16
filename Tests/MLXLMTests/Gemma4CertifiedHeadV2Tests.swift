@@ -64,14 +64,15 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
 
     private func makeTinyModel(
         seed: UInt64 = Fixture.modelSeed,
-        tieWordEmbeddings: Bool = true
+        tieWordEmbeddings: Bool = true,
+        bits: Int = 8
     ) throws -> Gemma4TextModel {
         let config = try makeConfiguration(tieWordEmbeddings: tieWordEmbeddings)
         let model = withRandomState(MLXRandom.RandomState(seed: seed)) {
             Gemma4TextModel(config)
         }
         model.apply { $0.dtype.isFloatingPoint ? $0.asType(.bfloat16) : $0 }
-        quantize(model: model, groupSize: 64, bits: 8) { _, module in
+        quantize(model: model, groupSize: 64, bits: bits) { _, module in
             module is Embedding
         }
         model.train(false)
@@ -214,13 +215,15 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
             "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE")
         XCTAssertFalse(Gemma4CertifiedHeadGate.parse(nil))
         XCTAssertFalse(Gemma4CertifiedHeadGate.parse("0"))
-        XCTAssertFalse(Gemma4CertifiedHeadGate.multiRowEnabled)
-        XCTAssertFalse(Gemma4CertifiedHeadGate.temperatureEnabled)
-        XCTAssertEqual(Gemma4CertifiedHeadGate.maxRows, 1)
-        XCTAssertGreaterThanOrEqual(
-            Gemma4CertifiedHead.safeBatchRows(columns: 2816, vocabulary: 262_144), 1)
-        XCTAssertLessThanOrEqual(
-            Gemma4CertifiedHead.safeBatchRows(columns: 2816, vocabulary: 262_144), 8)
+        Gemma4CertifiedHeadGate.inOverrides(
+            enabled: false, multiRow: false, temperature: false, forceFallback: false
+        ) {
+            XCTAssertFalse(Gemma4CertifiedHeadGate.enabled)
+            XCTAssertFalse(Gemma4CertifiedHeadGate.forceFallback)
+            XCTAssertFalse(Gemma4CertifiedHeadGate.multiRowEnabled)
+            XCTAssertFalse(Gemma4CertifiedHeadGate.temperatureEnabled)
+            XCTAssertEqual(Gemma4CertifiedHeadGate.maxRows, 1)
+        }
         Gemma4CertifiedHeadGate.$multiRowOverride.withValue(true) {
             XCTAssertTrue(Gemma4CertifiedHeadGate.multiRowEnabled)
             XCTAssertEqual(Gemma4CertifiedHeadGate.maxRows, 8)
@@ -228,8 +231,89 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         Gemma4CertifiedHeadGate.$temperatureOverride.withValue(true) {
             XCTAssertTrue(Gemma4CertifiedHeadGate.temperatureEnabled)
         }
-        XCTAssertFalse(Gemma4CertifiedHeadGate.multiRowEnabled)
-        XCTAssertFalse(Gemma4CertifiedHeadGate.temperatureEnabled)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.resolvedArchitecture(
+                environment: ["MLX_METAL_GPU_ARCH": "applegpu_g17d13s"],
+                deviceArchitecture: "applegpu_g15s"),
+            "applegpu_g17d13s")
+        XCTAssertEqual(
+            Gemma4CertifiedHead.resolvedArchitecture(
+                environment: [:], deviceArchitecture: "applegpu_g15s"),
+            "applegpu_g15s")
+    }
+
+    func testQMVLimitParserMatchesMLXLastThreeCharactersAndCaps() throws {
+        let cases: [(arch: String, columns: Int, vocab: Int, limit: Int)] = [
+            ("applegpu_g17s", 2048, 2048, 33),
+            ("applegpu_g17s", 4096, 4096, 25),
+            ("applegpu_g17s", 2816, 262_144, 13),
+            ("applegpu_g15s", 2048, 2048, 13),
+            ("applegpu_g15s", 4096, 4096, 15),
+            ("applegpu_g15s", 2816, 262_144, 13),
+            ("applegpu_g13d", 2048, 2048, 32),
+            ("applegpu_g13d", 4096, 4096, 18),
+            ("applegpu_g13d", 2816, 262_144, 12),
+            ("applegpu_g13s", 2048, 2048, 14),
+            ("applegpu_g13s", 4096, 4096, 10),
+            ("applegpu_g13s", 2816, 262_144, 7),
+            ("applegpu_g13g", 2816, 262_144, 6),
+            ("applegpu_g12s", 2048, 2048, 18),
+            ("applegpu_g12s", 4096, 4096, 12),
+            ("applegpu_g12s", 2816, 262_144, 10),
+            // MLX parses only the last three characters: this forced value is
+            // gen 13 class s (limit 7), not gen 17 class d (limit 12).
+            ("applegpu_g17d13s", 2816, 262_144, 7),
+            ("applegpu_g17d13s", 256, 512, 14),
+        ]
+        for c in cases {
+            XCTAssertEqual(
+                Gemma4CertifiedHead.qmvVectorLimit(
+                    columns: c.columns, vocabulary: c.vocab, architecture: c.arch),
+                c.limit, "\(c.arch) \(c.columns)x\(c.vocab)")
+        }
+        // Unrecognized/empty architectures fail closed for multi-row but keep
+        // single row available (limit 2 > M=1).
+        for arch in ["", "unknown", "applegpu_g"] {
+            XCTAssertEqual(
+                Gemma4CertifiedHead.qmvVectorLimit(
+                    columns: 2816, vocabulary: 262_144, architecture: arch),
+                2, arch)
+            XCTAssertLessThan(
+                1,
+                Gemma4CertifiedHead.qmvVectorLimit(
+                    columns: 2816, vocabulary: 262_144, architecture: arch))
+            XCTAssertEqual(
+                Gemma4CertifiedHead.safeBatchRows(
+                    columns: 2816, vocabulary: 262_144, architecture: arch, isGPU: true),
+                1, arch)
+        }
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 262_144, architecture: "applegpu_g15s", isGPU: true),
+            8)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 262_144, architecture: "applegpu_g13s", isGPU: true),
+            6)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 262_144, architecture: "applegpu_g17d13s", isGPU: true),
+            6)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 4096, architecture: "applegpu_g15s", isGPU: true),
+            7)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 4104, architecture: "applegpu_g15s", isGPU: true),
+            8)
+        XCTAssertEqual(
+            Gemma4CertifiedHead.safeBatchRows(
+                columns: 2816, vocabulary: 262_144, architecture: "applegpu_g15s", isGPU: false),
+            1)
+        XCTAssertEqual(Gemma4CertifiedHead.gammaValue(columns: 2816).isFinite, true)
+        XCTAssertLessThan(Gemma4CertifiedHead.gammaValue(columns: 2816), 1e-3)
+        XCTAssertGreaterThan(Gemma4CertifiedHead.gammaValue(columns: 5376), 1e-3)
     }
 
     func testV2OptionsDefaultOffKeepV1SingleRowOnly() throws {
@@ -263,6 +347,44 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         XCTAssertFalse(model.certifiedHead.isBuilt)
     }
 
+    func testFourBitEmbeddingIsIneligibleNoOpForV2Switches() throws {
+        try requireGPU()
+        let model = try makeTinyModel(bits: 4)
+        let hidden = syntheticHidden(rows: 2, seed: 77, scale: 0.7)
+        let baseline = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: false, multiRow: true, temperature: true
+        ) {
+            let out = model.applyLMHead(hidden)
+            eval(out)
+            return out
+        }
+        let request = CBv2CertifiedTokenRequest(
+            vocabularySize: model.vocabularySize, greedy: [true, true],
+            temperature: nil, noise: nil)
+        let stats = model.certifiedTokenStats
+        stats.reset()
+        let returned = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: true, temperature: true
+        ) {
+            let support = model.cbv2SupportsCertifiedTokens
+            XCTAssertFalse(support, "4-bit embedding must be ineligible")
+            let out = CBv2CertifiedTokenRequest.$current.withValue(request) {
+                model.applyLMHead(hidden)
+            }
+            eval(out)
+            return out
+        }
+        eval(returned)
+        XCTAssertFalse(request.isFulfilled, "gate-on 4-bit offer must fall back")
+        let snapshot = stats.snapshot
+        XCTAssertEqual(snapshot.offers, 1)
+        XCTAssertEqual(snapshot.certified, 0)
+        XCTAssertEqual(snapshot.fallbacks, 1)
+        XCTAssertFalse(model.certifiedHead.isBuilt)
+        XCTAssertEqual(model.certifiedHead.buildCount, 0)
+        expectSameBits(returned, baseline)
+    }
+
     // MARK: - Multi-row greedy
 
     func testMultiRowGreedyRowsTwoFourEightCertifyExactTokens() throws {
@@ -270,7 +392,8 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         let model = try makeTinyModel()
         let maxRows = Gemma4CertifiedHead.safeBatchRows(
             columns: Fixture.hiddenSize, vocabulary: Fixture.vocabSize)
-        for rows in [2, 4, 8] where rows <= maxRows {
+        XCTAssertGreaterThanOrEqual(maxRows, 8, "tiny fixture must allow rows up to 8")
+        for rows in [2, 4, 8] {
             let hidden = try embeddingRowHidden(model, rows: rows)
             let outcome = exerciseDirect(
                 model, hidden: hidden, greedy: Array(repeating: true, count: rows),
@@ -291,7 +414,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         }
         // Random batches either certify exactly or return the unchanged full
         // projection; a certified token is never wrong.
-        for rows in [2, 4] where rows <= maxRows {
+        for rows in [2, 4, 8] {
             for seed in UInt64(50) ... UInt64(57) {
                 let hidden = syntheticHidden(rows: rows, seed: seed, scale: 0.7)
                 let outcome = exerciseDirect(
@@ -316,7 +439,8 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         let model = try makeTinyModel()
         let maxRows = Gemma4CertifiedHead.safeBatchRows(
             columns: Fixture.hiddenSize, vocabulary: Fixture.vocabSize)
-        for rows in [1, 2, 4] where rows <= maxRows {
+        XCTAssertGreaterThanOrEqual(maxRows, 8, "tiny fixture must allow rows up to 8")
+        for rows in [1, 2, 4] {
             let hidden = try embeddingRowHidden(model, rows: rows)
             let multi = rows > 1
             for temperature: Float in [0.7, 1.0, 2.0] {
@@ -454,6 +578,127 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tiny.statistics.fallbacks, 1)
     }
 
+    func testTemperatureNoiseBoundariesAndZeroHiddenTieAreSafe() throws {
+        try requireGPU()
+        let model = try makeTinyModel()
+        let hidden = try embeddingRowHidden(model, rows: 1)
+        let noise = samplerNoise(rows: 1, vocab: model.vocabularySize, seed: 111)
+        for temperature: Float in [1e-5, 1.00001e-5, 0.5] {
+            let outcome = exerciseDirect(
+                model, hidden: hidden, greedy: [false], temperature: temperature,
+                noise: noise, multiRow: false, temperatureOption: true)
+            XCTAssertEqual(outcome.stats.offers, 1)
+            if outcome.request.isFulfilled {
+                XCTAssertEqual(
+                    try XCTUnwrap(outcome.request.tokens).asArray(Int32.self),
+                    outcome.referenceTokens)
+            } else {
+                expectSameBits(outcome.returnedLogits, outcome.baselineLogits)
+            }
+        }
+        for boundary: Float in [Float(0x1p-33), Float(0x1p24)] {
+            var host = [Float](repeating: 1, count: model.vocabularySize)
+            host[0] = boundary
+            let boundaryNoise = MLXArray(host).reshaped([1, model.vocabularySize])
+            eval(boundaryNoise)
+            let outcome = exerciseDirect(
+                model, hidden: hidden, greedy: [false], temperature: 0.5,
+                noise: boundaryNoise, multiRow: false, temperatureOption: true)
+            XCTAssertEqual(outcome.stats.offers, 1)
+            if outcome.request.isFulfilled {
+                XCTAssertEqual(
+                    try XCTUnwrap(outcome.request.tokens).asArray(Int32.self),
+                    outcome.referenceTokens, "boundary noise \(boundary)")
+            } else {
+                expectSameBits(outcome.returnedLogits, outcome.baselineLogits)
+            }
+        }
+        for bad: Float in [Float(0x1p-34), Float(0x1p25)] {
+            var host = [Float](repeating: 1, count: model.vocabularySize)
+            host[0] = bad
+            let badNoise = MLXArray(host).reshaped([1, model.vocabularySize])
+            eval(badNoise)
+            let request = CBv2CertifiedTokenRequest(
+                vocabularySize: model.vocabularySize, greedy: [false],
+                temperature: MLXArray([Float(0.7)]).reshaped([1, 1]), noise: badNoise)
+            let out = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: true, multiRow: false, temperature: true
+            ) {
+                CBv2CertifiedTokenRequest.$current.withValue(request) {
+                    model.applyLMHead(hidden)
+                }
+            }
+            eval(out)
+            XCTAssertFalse(request.isFulfilled, "out-of-range noise \(bad) must fall back")
+        }
+        let zero = MLXArray.zeros(hidden.shape, dtype: .bfloat16)
+        let tieRequest = CBv2CertifiedTokenRequest(
+            vocabularySize: model.vocabularySize, greedy: [true], temperature: nil, noise: nil)
+        let tieOut = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
+            CBv2CertifiedTokenRequest.$current.withValue(tieRequest) {
+                model.applyLMHead(zero)
+            }
+        }
+        eval(tieOut)
+        XCTAssertFalse(tieRequest.isFulfilled, "zero-hidden tie must fall back")
+    }
+
+    // MARK: - Exact-stage bit equality and padded layouts
+
+    func testExactStageRawBitsEqualFullProjectionAcrossRowsAndPadding() throws {
+        try requireGPU()
+        let model = try makeTinyModel()
+        let embedding = try XCTUnwrap(model.model.embedTokens as? QuantizedEmbedding)
+        let biases = try XCTUnwrap(embedding.biases)
+        let head = try Gemma4CertifiedHead(embedding: embedding, softcap: 30)
+        let vocab = Fixture.vocabSize
+        let candidateSets: [[Int32]] = [
+            [0],
+            [3, 17, 31, 64, 127, 200, 255],
+            Array(Int32(0) ..< Int32(63)),
+            Array(Int32(0) ..< Int32(64)),
+            Array(Int32(0) ..< Int32(vocab)),
+        ]
+        for rows in 1 ... 8 {
+            let hidden3D = try embeddingRowHidden(model, rows: rows)
+            let hidden2D = hidden3D[0..., 0, 0...]
+            let fullRaw = quantizedMM(
+                hidden3D, embedding.weight, scales: embedding.scales, biases: biases,
+                transpose: true, groupSize: 64, bits: 8, mode: .affine
+            ).reshaped([rows, vocab])
+            let fullBits = fullRaw.view(dtype: .uint16).asArray(UInt16.self)
+            XCTAssertEqual(fullBits.count, rows * vocab)
+            for ids in candidateSets {
+                let exact = try XCTUnwrap(
+                    head.exactStageRawLogitsForTesting(hidden2D, ids: ids))
+                XCTAssertEqual(exact.paddedIds.count % 8, 0)
+                if ids.count % 64 == 0 {
+                    XCTAssertEqual(
+                        exact.paddedIds.count, ids.count + 8, "64-row pad keeps N %64 == 8")
+                    XCTAssertEqual(exact.paddedIds.count % 64, 8)
+                } else if ids.count % 8 == 0 {
+                    XCTAssertEqual(exact.paddedIds.count, ids.count, "already multiple of 8")
+                    XCTAssertNotEqual(exact.paddedIds.count % 64, 0)
+                } else {
+                    XCTAssertEqual(exact.paddedIds.count % 8, 0)
+                    XCTAssertNotEqual(exact.paddedIds.count % 64, 0)
+                }
+                let exactBits = exact.raw.view(dtype: .uint16).asArray(UInt16.self)
+                XCTAssertEqual(exactBits.count, rows * exact.paddedIds.count)
+                for r in 0 ..< rows {
+                    for (pos, id) in ids.enumerated() {
+                        XCTAssertEqual(
+                            exactBits[r * exact.paddedIds.count + pos],
+                            fullBits[r * vocab + Int(id)],
+                            "rows \(rows) id \(id) pos \(pos)")
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Engine integration (multi-row + sampled through EngineV2)
 
     fileprivate final class Harness: CBv2SteppableModel, CBv2CertifiedTokenModel {
@@ -563,7 +808,9 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
             requests: engineRequests(rows: 4, temperature: 0))
         XCTAssertEqual(greedyCertified.tokens, greedyParent.tokens)
         XCTAssertGreaterThan(greedyCertified.certifiedSteps, 0)
-        XCTAssertGreaterThanOrEqual(greedyCertified.certifiedRows, 4)
+        XCTAssertGreaterThan(
+            greedyCertified.certifiedRows, greedyCertified.certifiedSteps,
+            "engine must certify multi-row steps, not only solo rows")
 
         // Sampled rows (rows 2, T=0.7 fixed seeds) certify with TEMPERATURE=1
         // and match the parent's per-request token streams.
@@ -632,6 +879,26 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
         let benchTemperature =
             environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_TEMPERATURE"] == "1"
         let benchMultiRow = environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MULTI_ROW"] == "1"
+        if let benchConfig = environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_CONFIG"],
+            !benchConfig.isEmpty
+        {
+            let expected: (rows: Int, temperature: Bool, multiRow: Bool)
+            switch benchConfig {
+            case "greedy-r1": expected = (1, false, false)
+            case "greedy-r2": expected = (2, false, true)
+            case "greedy-r4": expected = (4, false, true)
+            case "greedy-r8": expected = (8, false, true)
+            case "temp-r1": expected = (1, true, false)
+            case "temp-r4": expected = (4, true, true)
+            case "fallback-r1": expected = (1, false, false)
+            default:
+                XCTFail("unknown BENCH_CONFIG: \(benchConfig)")
+                expected = (rows, benchTemperature, benchMultiRow)
+            }
+            XCTAssertEqual(rows, expected.rows, "BENCH_CONFIG rows")
+            XCTAssertEqual(benchTemperature, expected.temperature, "BENCH_CONFIG temperature")
+            XCTAssertEqual(benchMultiRow, expected.multiRow, "BENCH_CONFIG multi-row")
+        }
         let seed = UInt64(environment["DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_SEED"] ?? "") ?? 1729
         guard seed <= UInt64(Int.max) else {
             XCTFail("bench seed too large for JSON integer")
@@ -712,6 +979,22 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
                 certified: greedySnapshot.certified + sampledSnapshot.certified,
                 fallbacks: greedySnapshot.fallbacks + sampledSnapshot.fallbacks)
             let support = textModel.cbv2SupportsCertifiedTokens
+            let packedEmbedding = textModel.model.embedTokens as? QuantizedEmbedding
+            let embeddingQuantized = packedEmbedding != nil
+            let embeddingBits = packedEmbedding?.bits ?? 0
+            let embeddingGroupSize = packedEmbedding?.groupSize ?? 0
+            let geometrySupported = textModel.certifiedHeadGeometrySupported
+            let expectedGeometry =
+                embeddingQuantized && embeddingBits == 8 && embeddingGroupSize == 64
+            XCTAssertEqual(
+                geometrySupported, expectedGeometry,
+                "geometry predicate must match embedding bits/group")
+            if mode == "baseline" {
+                XCTAssertFalse(support, "baseline gate must be off")
+            } else {
+                XCTAssertEqual(
+                    support, geometrySupported, "gate-on support must match geometry")
+            }
             await engine.shutdown()
 
             let greedyTokens = greedyRun.rows.map(\.tokens)
@@ -724,7 +1007,26 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             }
             let greedyMetrics = gemma4V2Metrics(greedyRun)
             let sampledMetrics = gemma4V2Metrics(sampledRun)
-            if mode == "certified" {
+            if mode == "baseline" {
+                XCTAssertFalse(support, "baseline must not claim support")
+                XCTAssertEqual(totalSteps, 0, "baseline must not certify")
+                XCTAssertEqual(snapshot.offers, 0)
+                XCTAssertEqual(builds, 0)
+            } else if !geometrySupported {
+                XCTAssertFalse(support, "unsupported geometry must not claim support")
+                XCTAssertEqual(totalSteps, 0, "unsupported geometry must not certify")
+                XCTAssertEqual(greedySteps, 0)
+                XCTAssertEqual(greedyCertifiedRows, 0)
+                XCTAssertEqual(greedySnapshot.offers, 0)
+                XCTAssertEqual(greedySnapshot.certified, 0)
+                XCTAssertEqual(greedySnapshot.fallbacks, 0)
+                XCTAssertEqual(sampledSnapshot.offers, 0)
+                XCTAssertEqual(sampledSnapshot.certified, 0)
+                XCTAssertEqual(sampledSnapshot.fallbacks, 0)
+                XCTAssertEqual(builds, 0)
+                XCTAssertFalse(textModel.certifiedHead.isBuilt)
+            } else if mode == "certified" {
+                XCTAssertTrue(support)
                 XCTAssertGreaterThan(greedySteps, 0, "certified cell greedy must certify")
                 XCTAssertGreaterThan(greedySnapshot.certified, 0)
                 if rows > 1 {
@@ -750,11 +1052,8 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
                         "TEMPERATURE=0 must not certify sampled rows")
                     XCTAssertEqual(sampledSnapshot.certified, 0)
                 }
-            } else if mode == "baseline" {
-                XCTAssertEqual(totalSteps, 0, "baseline must not certify")
-                XCTAssertEqual(snapshot.offers, 0)
-                XCTAssertEqual(builds, 0)
             } else if mode == "fallback" {
+                XCTAssertTrue(support)
                 XCTAssertEqual(totalSteps, 0, "force-fallback must not certify")
                 XCTAssertEqual(snapshot.certified, 0)
                 XCTAssertGreaterThan(snapshot.offers, 0)
@@ -771,6 +1070,10 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
                 "gate_enabled": gateEnabled,
                 "force_fallback": forceFallback,
                 "certified_support": support,
+                "embedding_quantized": embeddingQuantized,
+                "embedding_bits": embeddingBits,
+                "embedding_group_size": embeddingGroupSize,
+                "head_geometry_supported": geometrySupported,
                 "multi_row_enabled": multiRowEnabled,
                 "temperature_enabled": temperatureEnabled,
                 "prompt_tokens": prompt.count,
@@ -822,8 +1125,7 @@ private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenM
 {
     let model: Gemma4TextModel
     private let lock = NSLock()
-    private var last = 0
-    private var sum = 0
+    private var pendingCounts: [MLXArray] = []
 
     init(_ model: Gemma4TextModel) { self.model = model }
 
@@ -867,22 +1169,30 @@ private final class Gemma4V2RealHarness: CBv2SteppableModel, CBv2CertifiedTokenM
         if let request = CBv2CertifiedTokenRequest.current, request.isFulfilled,
             let counts = request.candidateCounts
         {
-            let values = counts.asArray(UInt32.self)
-            let exacted = Int(values.first ?? 0)
-            lock.withLock {
-                last = exacted
-                sum += exacted
-            }
+            // Retain without syncing; takeTelemetry() reads after timing.
+            lock.withLock { pendingCounts.append(counts) }
         }
         return out
     }
 
     func takeTelemetry() -> (last: Int, sum: Int) {
-        lock.withLock {
-            let snapshot = (last, sum)
-            sum = 0
+        let arrays = lock.withLock { () -> [MLXArray] in
+            let snapshot = pendingCounts
+            pendingCounts.removeAll()
             return snapshot
         }
+        guard !arrays.isEmpty else { return (0, 0) }
+        let values = concatenated(arrays, axis: 0).asArray(UInt32.self)
+        var last = 0
+        var sum = 0
+        var index = 0
+        while index + 1 < values.count {
+            let exacted = Int(values[index])
+            last = exacted
+            sum += exacted
+            index += 2
+        }
+        return (last, sum)
     }
 }
 

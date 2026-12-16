@@ -142,7 +142,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             let prompt = MLXArray([Int32(3), 7]).reshaped([1, 2])
             let token = MLXArray([Int32(11)]).reshaped([1, 1])
             let cache = model.newCache(parameters: nil)
-            return Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            return Gemma4CertifiedHeadGate.inOverrides(
+                enabled: false, multiRow: false, temperature: false, forceFallback: false
+            ) {
                 eval(model(prompt, cache: cache))
                 let request =
                     offering
@@ -167,7 +169,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
 
         let offered = try Device.withDefaultDevice(.cpu) {
             let model = try freshModel()
-            Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            Gemma4CertifiedHeadGate.inOverrides(
+                enabled: false, multiRow: false, temperature: false, forceFallback: false
+            ) {
                 XCTAssertFalse(model.cbv2SupportsCertifiedTokens)
                 model.cbv2WarmCertifiedTokens()
             }
@@ -196,7 +200,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             let model = try quantizedTinyModel(seed: 733)
             let request = CBv2CertifiedTokenRequest(
                 vocabularySize: 512, greedy: [true], temperature: nil, noise: nil)
-            let logits = Gemma4CertifiedHeadGate.$enabledOverride.withValue(enabled) {
+            let logits = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: enabled, multiRow: false, temperature: false
+            ) {
                 Gemma4CertifiedHeadGate.$forceFallbackOverride.withValue(forceFallback) {
                     let cache = model.newCache(parameters: nil)
                     eval(model(prompt, cache: cache))
@@ -274,7 +280,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         let hidden = MLXRandom.normal([1, 1, 256], key: MLXRandom.key(812)).asType(.bfloat16)
         eval(hidden)
 
-        let full = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+        let full = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: false, multiRow: false, temperature: false, forceFallback: false
+        ) {
             let out = model.applyLMHead(hidden)
             eval(out)
             return out
@@ -282,17 +290,23 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertEqual(full.shape, [1, 1, 512])
         XCTAssertEqual(model.cbv2CertifiedVocabularySize, 512)
         XCTAssertTrue(
-            Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+            Gemma4CertifiedHeadGate.inOverrides(
+                enabled: true, multiRow: false, temperature: false
+            ) {
                 model.cbv2SupportsCertifiedTokens && model.certifiedHeadGeometrySupported
             })
         XCTAssertFalse(
-            Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            Gemma4CertifiedHeadGate.inOverrides(
+                enabled: false, multiRow: false, temperature: false, forceFallback: false
+            ) {
                 model.cbv2SupportsCertifiedTokens
             })
 
         func offered(_ request: CBv2CertifiedTokenRequest) -> (MLXArray, CBv2CertifiedTokenRequest)
         {
-            let out = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+            let out = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: true, multiRow: false, temperature: false
+            ) {
                 CBv2CertifiedTokenRequest.$current.withValue(request) {
                     model.applyLMHead(hidden)
                 }
@@ -328,14 +342,18 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         // A 2D prefill-crop hidden is never certified.
         model.certifiedTokenStats.reset()
         let flat = hidden.reshaped([1, 256])
-        let flatFull = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+        let flatFull = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: false, multiRow: false, temperature: false, forceFallback: false
+        ) {
             let out = model.applyLMHead(flat)
             eval(out)
             return out
         }
         let flatRequest = CBv2CertifiedTokenRequest(
             vocabularySize: 512, greedy: [true], temperature: nil, noise: nil)
-        let flatOut = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        let flatOut = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             CBv2CertifiedTokenRequest.$current.withValue(flatRequest) {
                 model.applyLMHead(flat)
             }
@@ -373,7 +391,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             "certified head kernels require the GPU")
 
         let model = try quantizedTinyModel(seed: 907)
-        Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             model.cbv2WarmCertifiedTokens()
             model.cbv2WarmCertifiedTokens()
         }
@@ -381,7 +401,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         XCTAssertTrue(model.certifiedHead.isBuilt)
 
         let hidden = try rowHidden(model)
-        let full = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+        let full = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: false, multiRow: false, temperature: false, forceFallback: false
+        ) {
             let out = model.applyLMHead(hidden)
             eval(out)
             return out
@@ -392,7 +414,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
 
         let request = CBv2CertifiedTokenRequest(
             vocabularySize: 512, greedy: [true], temperature: nil, noise: nil)
-        let placeholder = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        let placeholder = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             CBv2CertifiedTokenRequest.$current.withValue(request) {
                 model.applyLMHead(hidden)
             }
@@ -421,13 +445,17 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             "certified head kernels require the GPU")
 
         let model = try quantizedTinyModel(seed: 1001)
-        Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             model.cbv2WarmCertifiedTokens()
         }
         XCTAssertEqual(model.certifiedHead.buildCount, 1)
 
         func full(_ hidden: MLXArray) -> MLXArray {
-            let out = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            let out = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: false, multiRow: false, temperature: false, forceFallback: false
+            ) {
                 model.applyLMHead(hidden)
             }
             eval(out)
@@ -444,7 +472,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         model.certifiedTokenStats.reset()
         let raceRequest = CBv2CertifiedTokenRequest(
             vocabularySize: 512, greedy: [false], temperature: temperature, noise: noise)
-        let raceOut = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        let raceOut = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             CBv2CertifiedTokenRequest.$current.withValue(raceRequest) {
                 model.applyLMHead(hidden1)
             }
@@ -464,7 +494,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         model.certifiedTokenStats.reset()
         let batchRequest = CBv2CertifiedTokenRequest(
             vocabularySize: 512, greedy: [true, true], temperature: nil, noise: nil)
-        let batchOut = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        let batchOut = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             CBv2CertifiedTokenRequest.$current.withValue(batchRequest) {
                 model.applyLMHead(hidden2)
             }
@@ -483,7 +515,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
         let flat = hidden1.reshaped([1, 256])
         let flatRequest = CBv2CertifiedTokenRequest(
             vocabularySize: 512, greedy: [true], temperature: nil, noise: nil)
-        let flatOut = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        let flatOut = Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             CBv2CertifiedTokenRequest.$current.withValue(flatRequest) {
                 model.applyLMHead(flat)
             }
@@ -506,7 +540,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             "certified head kernels require the GPU")
 
         let model = try quantizedTinyModel(seed: 1007)
-        Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+        Gemma4CertifiedHeadGate.inOverrides(
+            enabled: true, multiRow: false, temperature: false
+        ) {
             model.cbv2WarmCertifiedTokens()
         }
         XCTAssertEqual(model.certifiedHead.buildCount, 1)
@@ -525,7 +561,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             ("NaN", edit([(3, .nan)])), ("huge", edit([(7, 1e35)])),
         ] {
             eval(hidden)
-            let full = Gemma4CertifiedHeadGate.$enabledOverride.withValue(false) {
+            let full = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: false, multiRow: false, temperature: false, forceFallback: false
+            ) {
                 let out = model.applyLMHead(hidden)
                 eval(out)
                 return out
@@ -533,7 +571,9 @@ final class Gemma4CertifiedHeadFallbackTests: XCTestCase {
             model.certifiedTokenStats.reset()
             let request = CBv2CertifiedTokenRequest(
                 vocabularySize: 512, greedy: [true], temperature: nil, noise: nil)
-            let out = Gemma4CertifiedHeadGate.$enabledOverride.withValue(true) {
+            let out = Gemma4CertifiedHeadGate.inOverrides(
+                enabled: true, multiRow: false, temperature: false
+            ) {
                 CBv2CertifiedTokenRequest.$current.withValue(request) {
                     model.applyLMHead(hidden)
                 }

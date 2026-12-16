@@ -2993,6 +2993,7 @@ enum Gemma4CertifiedHeadGate {
         shape: [Int], dtype: DType, requestRows: Int, requestVocabularySize: Int,
         vocabularySize: Int, hiddenSize: Int
     ) -> Bool {
+        guard Gemma4CertifiedHead.cachedDeviceIsGPU else { return false }
         let rowLimit =
             maxRows > 1
             ? min(
@@ -3106,10 +3107,14 @@ extension Gemma4TextModel: CBv2CertifiedTokenModel {
             let packed = embedding as? QuantizedEmbedding,
             packed.mode == .affine, packed.bits == 8, packed.groupSize == 64,
             packed.globalScale == nil,
-            packed.weight.dtype == .uint32,
+            packed.weight.dtype == .uint32, packed.weight.ndim == 2,
+            packed.scales.dtype == .bfloat16, packed.scales.ndim == 2,
+            let biases = packed.biases, biases.dtype == .bfloat16, biases.ndim == 2,
             packed.weight.dim(0) == vocabularySize,
             packed.weight.dim(1) * 32 / packed.bits == hiddenSize,
-            packed.scales.dtype == .bfloat16, packed.biases?.dtype == .bfloat16
+            packed.scales.dim(0) == vocabularySize,
+            packed.scales.dim(1) == hiddenSize / 64,
+            biases.dim(0) == vocabularySize, biases.dim(1) == hiddenSize / 64
         else { return false }
         return true
     }
