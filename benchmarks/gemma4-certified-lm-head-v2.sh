@@ -57,8 +57,11 @@
 #   benchmarks/gemma4-certified-lm-head-v2.sh --report-self-test
 #   benchmarks/gemma4-certified-lm-head-v2.sh --self-test
 #
-# Requires a release test build (`swift test -c release`). A code 65/66 test exit is
-# reported with the cell log tail and stops the run.
+# Requires a release test build (`swift test -c release`) or, on hosts where
+# `swift test --enable-xctest` cannot query xcrun, set `DARKBLOOM_XCTEST_BIN`
+# and `DARKBLOOM_XCTEST_BUNDLE` to run the already-built release bundle through
+# `xctest -XCTest <filter> <bundle>` directly (no rebuild). A code 65/66 test
+# exit is reported with the cell log tail and stops the run.
 
 set -euo pipefail
 
@@ -313,10 +316,24 @@ run_real_cell() {
     local cfg="$1" cell="$2" order="$3" rep="$4"
     local log="$TMPDIR/${rep}-${order}-${cfg}-${cell}.log"
     echo "  [rep $rep order $order] $cfg/$cell" >&2
-    local cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
-        "$SWIFT_BIN" test --package-path "$ROOT" -c release --build-system native --jobs 4 --disable-automatic-resolution
-        --filter "$FILTER")
-    if ! "${cmd[@]}" "${EXTRA_ARGS[@]}" >"$log" 2>&1; then
+    local cmd
+    if [[ -n "${DARKBLOOM_XCTEST_BIN:-}" || -n "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
+        if [[ ! -x "${DARKBLOOM_XCTEST_BIN:-}" || ! -d "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
+            echo "error: DARKBLOOM_XCTEST_BIN must be an executable and DARKBLOOM_XCTEST_BUNDLE a bundle directory" >&2
+            exit 2
+        fi
+        cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
+            "$DARKBLOOM_XCTEST_BIN" -XCTest "$FILTER" "$DARKBLOOM_XCTEST_BUNDLE")
+    else
+        cmd=("${SWIFT_PREFIX[@]}" env "${CELL_ENV[@]}"
+            "$SWIFT_BIN" test --package-path "$ROOT" -c release --build-system native --jobs 4 --disable-automatic-resolution
+            --filter "$FILTER")
+    fi
+    local extra=()
+    if [[ -z "${DARKBLOOM_XCTEST_BIN:-}" && -z "${DARKBLOOM_XCTEST_BUNDLE:-}" ]]; then
+        extra=("${EXTRA_ARGS[@]}")
+    fi
+    if ! "${cmd[@]}" "${extra[@]}" >"$log" 2>&1; then
         echo "error: cell $cfg/$cell failed; log follows:" >&2
         tail -80 "$log" >&2
         exit 1

@@ -492,6 +492,8 @@ These are debug-build commands; on the M5 lane run the release build with
 
 ## Benchmark protocol
 
+On hosts where `swift test --enable-xctest` cannot query xcrun (the M5 lane's Xcode-app/CLT setup), set `DARKBLOOM_XCTEST_BIN` (the Xcode toolchain `usr/bin/xctest`) and `DARKBLOOM_XCTEST_BUNDLE` (already-built release `mlx-swift-lmPackageTests.xctest` directory) to run each cell as `xctest -XCTest <filter> <bundle>` directly without rebuilding; the parser/receipt contract is unchanged.
+
 `benchmarks/gemma4-certified-lm-head.sh` is the v1 single-stream ABBA
 benchmark (baseline / certified / force-fallback).
 `benchmarks/gemma4-certified-lm-head-v2.sh` extends the matrix with paired

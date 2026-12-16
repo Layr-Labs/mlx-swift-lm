@@ -57,7 +57,7 @@
   (8-bit must-certify, expected-ineligible 4-bit no-op, embedding fields);
   `Gemma4CertifiedHeadEquivalenceTests` keeps the `import Tokenizers` and
   `CBv2SamplingParams` argument-order fixes and the T3-LM 4-bit negative test.
-  New harness `benchmarks/gemma4-certified-lm-head-v2.sh` (default configs now
+  New harness `benchmarks/gemma4-certified-lm-head-v2.sh` (optional direct `xctest -XCTest` mode via `DARKBLOOM_XCTEST_BIN`/`DARKBLOOM_XCTEST_BUNDLE` when `swift test --enable-xctest` cannot query xcrun; default configs now
   include `greedy-r8`; simulated 28 cells) with report validator
   `benchmarks/gemma4_report_v2.py` and self-test
   `benchmarks/test_gemma4_report_v2.py` (22 unit tests: complete
