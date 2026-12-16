@@ -2645,13 +2645,13 @@ public enum Inkling2BytesProjection {
     }()
 
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB`: MB of QKV `packedPreTile` to pre-load into SLC
-    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `3`
-    /// when `DARKBLOOM_INKLING2_D7_5 != 0`, else `0`; 0-ULP).
+    /// concurrently with the immediately preceding low-occupancy norm/scale kernel (default `3`;
+    /// 0-ULP).
     static let slcTouchQkvMB: Int = {
         if let v = Inkling2Env.int("DARKBLOOM_INKLING2_SLC_TOUCH_QKV_MB") {
             return max(0, min(v, 32))
         }
-        return Inkling2PrefillOpt.d75Enabled ? 3 : 0
+        return 3
     }()
 
     /// Tile-interleaved NR=2 Pre-Add `oProjPostAttnConv` (`DARKBLOOM_INKLING2_OPROJ_PRE`, default ON; 0 = NR=3 strided).
@@ -2672,26 +2672,20 @@ public enum Inkling2BytesProjection {
         return (oProjPreEnabled && slcTouchQkvMB > 0) ? 5 : 0
     }()
 
-    /// Master toggle for D7-6 decode optimizations (`DARKBLOOM_INKLING2_D7_6`, default ON; `"0"` reverts
-    /// all 3 levers to exact `eddd0641` baseline for clean single-binary ABBA).
-    static let d76Enabled: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_6", default: true)
-
     /// `DARKBLOOM_INKLING2_SLC_TOUCH_TGS`: threadgroups (256 threads each) for `slcTouchKernel`
     /// (default `16`).
     static let slcTouchTGs: Int = max(
         1, min(Inkling2Env.int("DARKBLOOM_INKLING2_SLC_TOUCH_TGS", default: 16), 128))
 
     /// `DARKBLOOM_INKLING2_SLC_DSPARK_MB`: MB of DSpark O-proj + MLP weights to pre-load during
-    /// `sdpaMerge` / `postAttentionNorm` (`STRIDE=8`, `TGS=16`; default `4` when `D7_6` ON, else `0`; 0-ULP).
+    /// `sdpaMerge` / `postAttentionNorm` (`STRIDE=8`, `TGS=16`; default `4`; 0-ULP).
     static let slcDsparkMB: Int =
-        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_DSPARK_MB").map { max(0, min($0, 16)) }
-        ?? (d76Enabled ? 4 : 0)
+        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_DSPARK_MB").map { max(0, min($0, 16)) } ?? 4
 
     /// `DARKBLOOM_INKLING2_SLC_MOE_EXP`: number of live-row support-ranked predicted experts to
-    /// pre-load into SLC (`1024 KB`/expert, `STRIDE=8`, `TGS=8`; default `6` when `D7_6` ON, else `0`).
+    /// pre-load into SLC (`1024 KB`/expert, `STRIDE=8`, `TGS=8`; default `6`).
     static let slcMoeExp: Int =
-        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_MOE_EXP").map { max(0, min($0, 32)) }
-        ?? (d76Enabled ? 6 : 0)
+        Inkling2Env.int("DARKBLOOM_INKLING2_SLC_MOE_EXP").map { max(0, min($0, 32)) } ?? 6
 
     private struct BankEntry {
         let snapshots: [MLXArray]
@@ -3684,15 +3678,20 @@ public enum Inkling2BytesProjection {
         let dummyT = constants.dummy(.bfloat16)
         switch input {
         case .gateTails(let vals, let parts, let norms, let e):
-            guard vals.dim(1) == 1, vals.dim(2) == k, parts.dim(1) == 1 else { return nil }
+            guard vals.ndim == 3, vals.dim(0) > 0, vals.dim(0) <= 3,
+                vals.dim(1) == 1, vals.dim(2) == k,
+                parts.ndim >= 2, parts.dim(0) >= vals.dim(0), parts.dim(1) == 1,
+                norms.count >= vals.dim(0),
+                segments.allSatisfy({ $0.input >= 0 && $0.input < vals.dim(0) })
+            else { return nil }
             mode = 1
             normType = norms[0].dtype
             go = 0
             eps = e
-            arrays =
-                [vals, parts] + (0 ..< 3).map { norms[min($0, norms.count - 1)] }
-                + [dummyT, dummyT]
+            let paddedNorms = (0 ..< 3).map { $0 < norms.count ? norms[$0] : norms[0] }
+            arrays = [vals, parts] + paddedNorms + [dummyT, dummyT]
         case .outputGate(let attended, let products, let offset):
+            guard segments.allSatisfy({ $0.input == 0 }) else { return nil }
             if segments.count == 1,
                 let fused = outputGateProduct(
                     attended: attended, products: products, offset: offset,

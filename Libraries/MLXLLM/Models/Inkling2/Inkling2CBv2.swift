@@ -705,7 +705,20 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
         requirement: CBv2PrefillRequirement
     ) -> MLXArray {
-        model.clearLayerRoutingHints()
+        if let caches = cache {
+            var seen = Set<ObjectIdentifier>()
+            var prefillSequences: [any CBv2SequenceKV] = []
+            for item in caches {
+                if let attending = item as? any CBv2AttendingLayerCache {
+                    for seq in attending.rows where seen.insert(ObjectIdentifier(seq)).inserted {
+                        prefillSequences.append(seq)
+                    }
+                }
+            }
+            if !prefillSequences.isEmpty {
+                model.clearLayerRoutingHints(for: prefillSequences)
+            }
+        }
         let length = inputEmbedding?.dim(1) ?? inputs.dim(1)
         let finalLayer: Int? =
             invariantPrefillBlockRows == nil && length > Self.promptHeadRows

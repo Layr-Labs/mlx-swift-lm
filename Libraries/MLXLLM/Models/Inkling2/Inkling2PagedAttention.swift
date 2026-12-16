@@ -1704,7 +1704,8 @@ public enum Inkling2PagedAttention {
                         )
                         .replacingOccurrences(
                             of: "DEAD_TILE",
-                            with: variant.rowLimited ? Inkling2PagedAttentionMetal.deadTile : ""
+                            with: (pass == .fused && variant.rowLimited)
+                                ? Inkling2PagedAttentionMetal.deadTile : ""
                         )
                         .replacingOccurrences(of: "PREFILL_OGATE_EPILOGUE", with: prefillGateCode)
                         .replacingOccurrences(of: "SEQ8_OGATE_EPILOGUE", with: seq8GateCode)

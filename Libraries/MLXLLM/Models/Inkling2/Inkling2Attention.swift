@@ -188,11 +188,10 @@ final class Inkling2Attention: Module {
 
     private let _decodeProjections = Inkling2DecodeProjections()
 
-    /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0` (or `DARKBLOOM_INKLING2_PREFILL_FUSED_OG=0`)
-    /// keeps the separate prefill output gate. Default on: fused into paged attention.
+    /// `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0` keeps the separate prefill output gate.
+    /// Default on: fused into paged attention.
     static let prefillOutputGateFusedEnabled: Bool =
         Inkling2DecodeSwitches.envFlag("DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED")
-        && Inkling2DecodeSwitches.envFlag("DARKBLOOM_INKLING2_PREFILL_FUSED_OG")
 
     init(_ c: Inkling2TextConfiguration, layer: Int) {
         isFull = !c.isSliding(layer: layer)

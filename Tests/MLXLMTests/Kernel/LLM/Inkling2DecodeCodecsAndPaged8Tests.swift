@@ -272,6 +272,38 @@ extension KernelTests {
                     outType: .float32))
             eval(rawFallback)
             #expect(Self.isAllFinite(rawFallback))
+
+            // Bounds and norm-aliasing guards on `Inkling2BytesProjection.transformedProduct`:
+            // out-of-range `Segment.input` or insufficient `norms.count < vals.dim(0)` must return nil.
+            let gtVals = MLXRandom.normal([2, 1, k], key: MLXRandom.key(301)).asType(.float32)
+            let gtParts = MLXRandom.normal([2, 1, 1], key: MLXRandom.key(302)).asType(.float32)
+            let norm0 = MLXRandom.normal([k], key: MLXRandom.key(303)).asType(.bfloat16)
+            eval(gtVals, gtParts, norm0)
+            Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                #expect(
+                    Inkling2BytesProjection.transformedProduct(
+                        .gateTails(vals: gtVals, parts: gtParts, norms: [norm0], eps: 1e-6),
+                        [Inkling2Kernels.Segment(input: 0, weight: w0)],
+                        k: k, dtype: .bfloat16, outType: .bfloat16) == nil,
+                    "transformedProduct must reject norms.count < vals.dim(0) instead of aliasing"
+                )
+                #expect(
+                    Inkling2BytesProjection.transformedProduct(
+                        .gateTails(
+                            vals: gtVals, parts: gtParts, norms: [norm0, norm0], eps: 1e-6),
+                        [Inkling2Kernels.Segment(input: 2, weight: w0)],
+                        k: k, dtype: .bfloat16, outType: .bfloat16) == nil,
+                    "transformedProduct must reject Segment.input >= vals.dim(0)"
+                )
+                #expect(
+                    Inkling2BytesProjection.transformedProduct(
+                        .gateTails(
+                            vals: gtVals, parts: gtParts, norms: [norm0, norm0], eps: 1e-6),
+                        [Inkling2Kernels.Segment(input: -1, weight: w0)],
+                        k: k, dtype: .bfloat16, outType: .bfloat16) == nil,
+                    "transformedProduct must reject negative Segment.input"
+                )
+            }
         }
 
         // MARK: - 2. NVFP4 SC5 / SC5_MODE6 + Weight Tiles/Bitrev
@@ -1189,42 +1221,101 @@ extension KernelTests {
                 }
             }
 
-            // Also verify lazy fallback on `Inkling2PagedAttentionCore.attendFusedPrep`: when the
-            // fused prep happy path succeeds, the unfused `fallback` closure must NOT be invoked.
+            // Also verify lazy fallback AND end-to-end bit parity on `Inkling2KernelAttentionCore.attendFusedPrep`:
+            // when the fused prep happy path succeeds on non-zero KV & conv states, the unfused `fallback`
+            // closure must NOT be invoked and output + convState must match unfused `attentionPrepKernel` + `attend`.
             do {
                 let kind = CBv2LayerKind(
                     attention: .full, headDim: headDim, kvHeads: kvHeads, queryHeads: queryHeads,
                     modelLayerIndex: 0)
-                let pool = try PagedKVBackend(
-                    layerKinds: [kind],
-                    config: PagedKVPoolConfig(
-                        capacityBytes: 32 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
-                        nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
-                        layerDTypes: [.bfloat16]))
-                let seqRow = try #require(
-                    try pool.makeSequenceState(
+                let poolConfig = PagedKVPoolConfig(
+                    capacityBytes: 32 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                    nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                    layerDTypes: [.bfloat16])
+                let poolFused = try PagedKVBackend(layerKinds: [kind], config: poolConfig)
+                let poolRef = try PagedKVBackend(layerKinds: [kind], config: poolConfig)
+                let seqFused = try #require(
+                    try poolFused.makeSequenceState(
                         layerKinds: [kind], promptLength: 8, maxLength: 64
                     ).first ?? nil)
-                let layerCache = pool.makeLayerCaches()[0]
-                layerCache.setRows([seqRow])
-                defer { pool.release([seqRow]) }
+                let seqRef = try #require(
+                    try poolRef.makeSequenceState(
+                        layerKinds: [kind], promptLength: 8, maxLength: 64
+                    ).first ?? nil)
+                let cacheFused = poolFused.makeLayerCaches()[0]
+                let cacheRef = poolRef.makeLayerCaches()[0]
+                cacheFused.setRows([seqFused])
+                cacheRef.setRows([seqRef])
+                defer {
+                    poolFused.release([seqFused])
+                    poolRef.release([seqRef])
+                }
 
-                // Seed 8 prompt tokens so decode write runs on a live page.
-                let seedK = MLXArray.zeros([1, kvHeads, 8, headDim], dtype: .bfloat16)
-                let seedV = MLXArray.zeros([1, kvHeads, 8, headDim], dtype: .bfloat16)
-                _ = seqRow.update(keys: seedK, values: seedV)
-
+                // Seed 8 non-zero prompt tokens + non-zero conv state so attention & conv are non-trivial.
+                let seedK =
+                    (MLXRandom.normal([1, kvHeads, 8, headDim], key: MLXRandom.key(797))
+                    * 0.25).asType(.bfloat16)
+                let seedV =
+                    (MLXRandom.normal([1, kvHeads, 8, headDim], key: MLXRandom.key(798))
+                    * 0.25).asType(.bfloat16)
                 let ntotFull = vdo + dynWidth
                 let prod1 = (MLXRandom.normal([1, ntotFull], key: MLXRandom.key(799)) * 0.25)
                     .asType(.bfloat16)
-                let conv1 = MLXArray.zeros([1, 3, 2 * kvWidth], dtype: .bfloat16)
-                eval(prod1, conv1)
+                let conv1 = (MLXRandom.normal([1, 3, 2 * kvWidth], key: MLXRandom.key(800)) * 0.25)
+                    .asType(.bfloat16)
+                eval(seedK, seedV, prod1, conv1)
+                _ = seqFused.update(keys: seedK, values: seedV)
+                _ = seqRef.update(keys: seedK, values: seedV)
+
+                func runUnfusedPrepInputs() -> (
+                    inputs: Inkling2AttentionInputs, convState: MLXArray
+                ) {
+                    let pos = MLXArray([Int32(8)], [1, 1])
+                    let tokensParams = MLXArray([Int32(1)])
+                    let keyPrev = conv1[0..., 0..., ..<kvWidth].contiguous()
+                    let valPrev = conv1[0..., 0..., kvWidth...].contiguous()
+                    let prepared = Inkling2Kernels.attentionPrepKernel(
+                        [
+                            prod1, qScale, rScale, keyStatic, valStatic, keyPrev, valPrev,
+                            pos, prepParams, tokensParams, Inkling2Kernels.liveRowsScalar(),
+                        ],
+                        template: [
+                            ("T", DType.bfloat16), ("HEADS", queryHeads), ("KVH", kvHeads),
+                            ("D", headDim), ("DR", rel), ("NTOT", ntotFull), ("QO", 0), ("RO", ro),
+                            ("SO", so), ("KO", ko), ("VO", vo), ("KDO", kdo), ("VDO", vdo),
+                            ("LC", 1), ("FULL", true), ("KS", 4), ("RR", true), ("CAP", false),
+                        ],
+                        grid: (32, queryHeads + 2 * kvHeads + (queryHeads + 1) / 2, 1),
+                        threadGroup: (32, 1, 1),
+                        outputShapes: [
+                            [1, queryHeads, headDim], [1, kvHeads, headDim], [1, kvHeads, headDim],
+                            [1, queryHeads, rel], [1, queryHeads], [1, 3, 2 * kvWidth],
+                        ],
+                        outputDTypes: [
+                            .bfloat16, .bfloat16, .bfloat16, .bfloat16, .bfloat16, .bfloat16,
+                        ])
+                    let relStates = prepared[3].reshaped(1, 1, queryHeads, rel)
+                    let inputs = Inkling2AttentionInputs(
+                        queries: prepared[0].reshaped(1, 1, queryHeads, headDim).transposed(
+                            0, 2, 1, 3),
+                        keys: prepared[1].reshaped(1, 1, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        values: prepared[2].reshaped(1, 1, kvHeads, headDim).transposed(0, 2, 1, 3),
+                        relativeLogits: matmul(relStates, proj).transposed(0, 2, 1, 3),
+                        relativeStates: relStates,
+                        relativeProjection: proj,
+                        sinks: prepared[4].reshaped(1, 1, queryHeads).transposed(0, 2, 1),
+                        positions: pos,
+                        window: nil,
+                        scale: Inkling2PagedAttentionTests.scale,
+                        isPrefill: false)
+                    return (inputs, prepared[5])
+                }
 
                 let core = Inkling2KernelAttentionCore()
                 var fallbackCalls = 0
                 let res = Inkling2PagedAttention.$fusedAttnPrepOverride.withValue(true) {
                     core.attendFusedPrep(
-                        slot: 0, cache: layerCache, batch: 1, queries: 1, queryHeads: queryHeads,
+                        slot: 0, cache: cacheFused, batch: 1, queries: 1, queryHeads: queryHeads,
                         kvHeads: kvHeads, headDim: headDim, dtype: .bfloat16, window: nil,
                         scale: Inkling2PagedAttentionTests.scale, relativeProjection: proj,
                         prep: Inkling2PagedAttention.FusedPrepInputs(
@@ -1235,13 +1326,21 @@ extension KernelTests {
                             capture: false),
                         fallback: {
                             fallbackCalls += 1
-                            preconditionFailure(
-                                "Unfused fallback must not run when attendFusedPrep succeeds")
+                            return runUnfusedPrepInputs()
                         })
                 }
-                eval(res.output, res.convState)
+                let refPrep = runUnfusedPrepInputs()
+                let refOut = core.attend(slot: 0, cache: cacheRef, rowOffsets: [8], refPrep.inputs)
+                eval(res.output, res.convState, refOut, refPrep.convState)
                 #expect(fallbackCalls == 0)
-                #expect(Self.isAllFinite(res.output))
+                #expect(
+                    Self.bitsEqual(res.output, refOut),
+                    "End-to-end Inkling2KernelAttentionCore.attendFusedPrep output must match unfused core.attend bit-for-bit"
+                )
+                #expect(
+                    Self.bitsEqual(res.convState, refPrep.convState),
+                    "End-to-end Inkling2KernelAttentionCore.attendFusedPrep convState must match unfused attentionPrepKernel bit-for-bit"
+                )
             }
         }
 
@@ -1310,6 +1409,19 @@ extension KernelTests {
         }
 
         @Test func lutSwiGLUExpertActivationMatchesCompiledGraphBitForBit() {
+            // 0. Default-OFF verification: when `DARKBLOOM_INKLING2_LUT_SWIGLU` is off,
+            // calling `expertActivation` on BF16 must NOT allocate any 65,536-entry LUT.
+            Inkling2Fused.invalidateLUTs()
+            #expect(Inkling2Fused.cachedLUTCount == 0)
+            let probeBF16 = (MLXRandom.normal([4, 64], key: MLXRandom.key(698)) * 1.5)
+                .asType(.bfloat16)
+            let offOut = Inkling2Fused.$lutSwiGLUOverride.withValue(false) {
+                Inkling2Fused.expertActivation(
+                    probeBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            }
+            eval(offOut)
+            #expect(Inkling2Fused.cachedLUTCount == 0)
+
             // 1. Exhaustive sweep over all non-NaN BF16 bit patterns (0x0000...0xFFFF excluding NaN).
             var nonNanBits: [UInt16] = []
             nonNanBits.reserveCapacity(65_536)
@@ -1328,12 +1440,17 @@ extension KernelTests {
                 interleaved[2 * i + 1] = nonNanBits[(i * 257 + 13) % count]
             }
             let sweepBF16 = MLXArray(interleaved, [count, 2]).view(dtype: .bfloat16)
-            // Passing FP32 input with `.bfloat16` output dtype forces the compiled `act:` graph path.
-            let lutSweep = Inkling2Fused.expertActivation(
-                sweepBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
-            let graphSweep = Inkling2Fused.expertActivation(
-                sweepBF16.asType(.float32), gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            // Opt in to the LUT path via TaskLocal override; FP32 input exercises the compiled `act:` graph.
+            let lutSweep = Inkling2Fused.$lutSwiGLUOverride.withValue(true) {
+                Inkling2Fused.expertActivation(
+                    sweepBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            }
+            let graphSweep = Inkling2Fused.$lutSwiGLUOverride.withValue(false) {
+                Inkling2Fused.expertActivation(
+                    sweepBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            }
             eval(lutSweep, graphSweep)
+            #expect(Inkling2Fused.cachedLUTCount == 1)
             #expect(
                 Self.bitsEqual(lutSweep, graphSweep),
                 "LUT SwiGLU expertActivation must match compiled act: graph bit-for-bit across all non-NaN BF16 bit patterns"
@@ -1342,15 +1459,23 @@ extension KernelTests {
             // 2. Production intermediate shape `[16, 2304]` with random Gaussian activations.
             let randBF16 = (MLXRandom.normal([16, 2304], key: MLXRandom.key(699)) * 3.0)
                 .asType(.bfloat16)
-            let lutRand = Inkling2Fused.expertActivation(
-                randBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
-            let graphRand = Inkling2Fused.expertActivation(
-                randBF16.asType(.float32), gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            let lutRand = Inkling2Fused.$lutSwiGLUOverride.withValue(true) {
+                Inkling2Fused.expertActivation(
+                    randBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            }
+            let graphRand = Inkling2Fused.$lutSwiGLUOverride.withValue(false) {
+                Inkling2Fused.expertActivation(
+                    randBF16, gateCap: 4.0, upCap: 25.0, dtype: .bfloat16)
+            }
             eval(lutRand, graphRand)
             #expect(
                 Self.bitsEqual(lutRand, graphRand),
                 "LUT SwiGLU expertActivation must match compiled act: graph bit-for-bit on production [16, 2304] BF16 inputs"
             )
+
+            // 3. Eviction clears LUT cache completely.
+            Inkling2Fused.invalidateLUTs()
+            #expect(Inkling2Fused.cachedLUTCount == 0)
         }
 
         // MARK: - 5. Fused Layer Parity at Production hidden = 2304, B = 1 & B = 2
@@ -1539,6 +1664,26 @@ extension KernelTests {
             #expect(
                 prep.predictedExpertIds(scope: scopeARewind, preferPrevPass: false, stepHint: nil)
                     == nil)
+            #expect(prep.recordedExpertIdCount == 0)
+
+            // Per-sequence eviction on single-sequence prefill: clearing Tenant A must preserve
+            // concurrent Tenant B's decode routing hint.
+            prep.recordExpertIds(dummyIdsA, liveRows: live, scope: scopeA0, stepHint: nil)
+            let scopeB0 = Inkling2Kernels.PreparedLayer.ExpertSlotScope(
+                sequence: tenantB, sequenceID: ObjectIdentifier(tenantB), slot: 0, offset: 10,
+                length: 1)
+            prep.recordExpertIds(dummyIdsA, liveRows: live, scope: scopeB0, stepHint: nil)
+            #expect(prep.recordedExpertIdCount == 2)
+            prep.clearExpertIds(for: tenantA)
+            #expect(prep.recordedExpertIdCount == 1)
+            #expect(
+                prep.predictedExpertIds(scope: scopeA1, preferPrevPass: false, stepHint: nil)
+                    == nil)
+            #expect(
+                prep.predictedExpertIds(scope: scopeB1, preferPrevPass: false, stepHint: nil)
+                    != nil,
+                "Per-sequence prefill eviction must preserve concurrent decode slot hints")
+            prep.clearExpertIds(for: tenantB)
             #expect(prep.recordedExpertIdCount == 0)
 
             // Request teardown / slot release: deallocating a sequence auto-prunes its entry.

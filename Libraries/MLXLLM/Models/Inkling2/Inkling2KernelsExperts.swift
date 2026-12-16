@@ -71,6 +71,7 @@ extension Inkling2Kernels {
         } else {
             names.append("liveRows")
         }
+        let pairsExpr = "(min(ROWS, max(1, liveRows[0])) * TOPK)"
         var body = source.replacingOccurrences(
             of: "const int assignments = idx_shape[0] * TOPK;",
             with: "const int assignments = min(int(idx_shape[0]), max(1, liveRows[0])) * TOPK;")
@@ -78,12 +79,17 @@ extension Inkling2Kernels {
             of: "const int _lr = ROWS;",
             with: "const int _lr = min(ROWS, max(1, liveRows[0]));")
         body = body.replacingOccurrences(
-            of: "i < PAIRS;",
-            with: "i < (min(ROWS, max(1, liveRows[0])) * TOPK);")
+            of: "for (int i = 0; i < PAIRS; i++)",
+            with: "for (int i = 0; i < \(pairsExpr); i++)")
         // The register plan: a skipped row's lanes hold no pair, so no work item counts them.
         body = body.replacingOccurrences(
             of: "const int myE = (lane < PAIRS) ?",
-            with: "const int myE = (lane < (min(ROWS, max(1, liveRows[0])) * TOPK)) ?")
+            with: "const int myE = (lane < \(pairsExpr)) ?")
+        if source.contains("constexpr int PAIRS = ROWS * TOPK;") {
+            precondition(
+                body.contains(pairsExpr),
+                "rowLimitedKernel(\(name)): expected live-row PAIRS loop anchor in source")
+        }
         if name.contains("_down") {
             // Exactly one y work item initializes omitted pair outputs for rows `_lr ..< ROWS`.
             let zeroInner = """
@@ -643,10 +649,9 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MOE_MXFP8_OPT", default: 2)
     /// Threadgroup size for zero-TG-memory planned grouped MoE GEMVs
     /// (`DARKBLOOM_INKLING2_MOE_GROUP_TG`, per-proj `_UP_TG`/`_DN_TG`: 32, 64, 128;
-    /// `_UP_TG` defaults to 64 when `DARKBLOOM_INKLING2_D7_4 != 0`, else 32).
+    /// `_UP_TG` defaults to 64, `_DN_TG` defaults to 32).
     nonisolated(unsafe) static var expertGroupUpThreads: Int = {
-        let d74 = Inkling2Env.bool("DARKBLOOM_INKLING2_D7_4", default: true)
-        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: d74 ? 64 : 32)
+        let raw = expertGroupKnob("DARKBLOOM_INKLING2_MOE_GROUP_TG", default: 64)
         let val = expertGroupKnob("DARKBLOOM_INKLING2_MOE_UP_TG", default: raw)
         return [32, 64, 128].contains(val) ? val : 32
     }()
@@ -2894,11 +2899,20 @@ extension Inkling2Kernels {
                             #pragma clang loop unroll(disable)
                             for (int s = ks, it = 0; s < K / 32; s += SK, it++) {
                                 const uint s16 = uint(((const device ushort*)srow)[s]);
-                                const float rawMul = NARROW_MUL ? 32768.0f : 4194304.0f;
-                                const float2 sab = float2(
-                                    ink2_e4m3_shifted(s16 & 0xFFu) * rawMul,
-                                    ink2_e4m3_shifted(s16 >> 8) * rawMul);
-                                a = ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), sab, xp + s * 4, a);
+                                if constexpr (NARROW_MUL && (DEC_UNPACK >= 1 || DEC_BITREV)) {
+                                    const half2 hab = half2(
+                                        ink2e_e4m3_h128(s16 & 0xFFu),
+                                        ink2e_e4m3_h128(s16 >> 8));
+                                    a = ink2e_dot_nvfp4_u4_h2<T, DEC_BITREV>(
+                                        ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), hab, xp + s * 4, a);
+                                } else {
+                                    const float rawMul = NARROW_MUL ? 32768.0f : 4194304.0f;
+                                    const float2 sab = float2(
+                                        ink2_e4m3_shifted(s16 & 0xFFu) * rawMul,
+                                        ink2_e4m3_shifted(s16 >> 8) * rawMul);
+                                    a = ink2e_dot_nvfp4_u4_f2<T, DEC_UNPACK, DEC_BITREV>(
+                                        ink2e_sc5_weight<K, WTILE>(wq, s, it, rowInTile), sab, xp + s * 4, a);
+                                }
                             }
                             acc[p * accStride] = a;
                         }
@@ -4082,7 +4096,10 @@ extension Inkling2Kernels {
             guard let base = header.range(of: "const uint my = (w0 >> 30)"),
                 let endBase = header.range(
                     of: "r.sw0 = w0;", range: base.upperBound ..< header.endIndex)
-            else { return fusedDownPostSc5Kernel }
+            else {
+                preconditionFailure(
+                    "makeFusedDownPostSc5Kernel(direct:): missing scale preload anchor")
+            }
             header.replaceSubrange(
                 base.lowerBound ..< endBase.lowerBound,
                 with: scaleBlock(
@@ -4091,14 +4108,20 @@ extension Inkling2Kernels {
                     const uint baseCode = part | simd_shuffle_xor(part, 1u);
 
                     """))
-            guard let packed = packedScaleHeader(header) else { return fusedDownPostSc5Kernel }
+            guard let packed = packedScaleHeader(header) else {
+                preconditionFailure(
+                    "makeFusedDownPostSc5Kernel(direct:): packedScaleHeader anchor mismatch")
+            }
             header = packed
 
             // Two consecutive DT16 groups cover one four-row scale and weight tile.
             guard let start = source.range(of: "    const int sub = int(tid) % SK;"),
                 let end = source.range(
                     of: "    const uint4 firstWeight", range: start.upperBound ..< source.endIndex)
-            else { return fusedDownPostSc5Kernel }
+            else {
+                preconditionFailure(
+                    "makeFusedDownPostSc5Kernel(direct:): missing tile preamble anchor")
+            }
             source.replaceSubrange(
                 start.lowerBound ..< end.lowerBound,
                 with: """
@@ -4120,6 +4143,10 @@ extension Inkling2Kernels {
             // Direct requires PT=2, H=2304, ROWS=3 or 4. Inactive lanes
             // participate in the shuffle but never use its result. The
             // largest state index is 4 * 3 * 2 * H - 1. Read the fork once.
+            let sibAnchor = "const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);"
+            precondition(
+                source.contains(sibAnchor),
+                "makeFusedDownPostSc5Kernel(direct:): missing sib anchor")
             source =
                 source
                 .replacingOccurrences(
@@ -4131,9 +4158,9 @@ extension Inkling2Kernels {
                 )
                 .replacingOccurrences(of: "min(sibFlag[0], ROWS - 2)", with: "sibSlot")
                 .replacingOccurrences(
-                    of: "const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);",
+                    of: sibAnchor,
                     with:
-                        "const int sibSlot = min(sibFlag[0], ROWS - 2); const bool sib = sibSlot != 0;"
+                        "static_assert(ROWS == 3 || ROWS == 4, \"directDownPostSc5 tail requires ROWS == 3 or 4\"); const int sibSlot = min(sibFlag[0], ROWS - 2); const bool sib = sibSlot != 0;"
                 )
         }
         let name =
@@ -4202,9 +4229,9 @@ extension Inkling2Kernels {
     /// (`7-bit expert | 2-bit count | 3 x 5-bit pair`, with `pair = 8*row + ascendingExpertRank`),
     /// scatters exact score-normalized FP32 weights into `pair` order, and removes `order` loads
     /// and rank reconstruction across all 576 `fusedDownPostSc5` / `postMLP*` threadgroups
-    /// (default ON when `D7_6` ON, else OFF; `0-ULP`).
+    /// (default ON; `0-ULP`).
     static let packPlanEnabled: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_PACK_PLAN", default: Inkling2BytesProjection.d76Enabled)
+        "DARKBLOOM_INKLING2_PACK_PLAN", default: true)
 
     static func canUsePackedPlan(
         dtype: DType, rows: Int, experts: Int, topK: Int,
@@ -5201,7 +5228,8 @@ extension Inkling2Kernels {
                                 ("PARTAIL_SHUF", parTailShuf),
                             ]
                         let direct =
-                            directDownEnabled && useDT16 && useWTile && ps.mode == 3
+                            directDownEnabled && useDT16 && (rows == 3 || rows == 4)
+                            && useWTile && ps.mode == 3
                             && hidden == 2304 && intermediate == 1152 && experts == 128 && topK == 8
                         let kernel = direct ? directDownPostSc5Kernel : fusedDownPostSc5Kernel
                         return kernel.prepare(
@@ -6231,11 +6259,32 @@ extension Inkling2Kernels {
     /// `DARKBLOOM_INKLING2_ROUTER_OPG`.
     nonisolated(unsafe) static var fusedRouterOutputsPerGroup = Inkling2Env.int(
         "DARKBLOOM_INKLING2_ROUTER_OPG", default: 2)
+    static let fusedRouterOutputsPerGroupExplicit = Inkling2Env.isSet(
+        "DARKBLOOM_INKLING2_ROUTER_OPG")
     /// The fused router's select: 1 a rank select over the threadgroup, 0 the
     /// select kernel's simdgroup rounds; same results.
     /// `DARKBLOOM_INKLING2_ROUTER_RANK`.
     nonisolated(unsafe) static var fusedRouterRank = Inkling2Env.int(
         "DARKBLOOM_INKLING2_ROUTER_RANK", default: 1)
+    static let fusedRouterRankExplicit = Inkling2Env.isSet("DARKBLOOM_INKLING2_ROUTER_RANK")
+    /// `DARKBLOOM_INKLING2_ROUTER_MMA_BURST=0` disables the 1-row `MMA_BURST` fast path
+    /// in `routerFusedOneRow` in favor of `routerFusedKernel`.
+    static let fusedRouterOneRowBurstEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_ROUTER_MMA_BURST", default: true)
+
+    /// Returns true when `routerFusedOneRow` should take the `MMA_BURST` fast path.
+    /// Yields to `routerFusedKernel` whenever the caller explicitly configures
+    /// `DARKBLOOM_INKLING2_ROUTER_RANK`, `DARKBLOOM_INKLING2_ROUTER_OPG`, or
+    /// disables `DARKBLOOM_INKLING2_ROUTER_MMA_BURST`.
+    static func shouldUseOneRowRouterBurst(
+        rank: Int = fusedRouterRank,
+        opg: Int = fusedRouterOutputsPerGroup,
+        rankExplicit: Bool = fusedRouterRankExplicit,
+        opgExplicit: Bool = fusedRouterOutputsPerGroupExplicit,
+        burstEnabled: Bool = fusedRouterOneRowBurstEnabled
+    ) -> Bool {
+        burstEnabled && !rankExplicit && !opgExplicit && rank == 1 && opg == 2
+    }
 
     /// Arrival counters of the fused router, one workspace per (router module,
     /// MLX stream), passed as a mutable input: MLX orders the launches that
@@ -6400,8 +6449,8 @@ extension Inkling2Kernels {
         let sk = segmentedSplitK(k, outputs: experts)
         let exact = x.dtype == w.dtype && (x.dtype == .bfloat16 || x.dtype == .float16)
         let niter = sk > 0 ? k / (32 * sk) : 0
-        if narrowOperands && sk == 8 && experts == 128 && k % 256 == 0
-            && niter >= 1 && niter <= 9 && topK <= 32 && exact
+        if shouldUseOneRowRouterBurst() && narrowOperands && sk == 8 && experts == 128
+            && k % 256 == 0 && niter >= 1 && niter <= 9 && topK <= 32 && exact
             && routerFusedMultiRowThreadgroupBytes(
                 mmaBurst: true, opg: 8, k: k, weightItemSize: w.itemSize, sk: sk,
                 experts: experts, topK: topK, rows: 1, threads: 256, planOn: false)

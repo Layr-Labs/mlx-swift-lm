@@ -70,6 +70,14 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
         for layer in snap?.layers ?? [] { layer?.clearExpertIds() }
     }
 
+    func clearExpertIds(for sequences: [any CBv2SequenceKV]) {
+        guard !sequences.isEmpty else { return }
+        let snap = lock.withLock { current }
+        for layer in snap?.layers ?? [] {
+            for seq in sequences { layer?.clearExpertIds(for: seq) }
+        }
+    }
+
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
         let mq = model.messageInput.query
         if let s = lock.withLock({ current }), s.dtype == dtype, s.hidden == hidden,
@@ -128,6 +136,7 @@ public final class Inkling2TextModel: Module {
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
         Inkling2StageFusion.invalidateSigmoidTable()
+        Inkling2Fused.invalidateLUTs()
         Inkling2BytesProjection.invalidate(self)
         Inkling2NVFP4Scales5.invalidate(self)
         Inkling2Kernels.invalidateHalfCopies(for: self)
@@ -136,6 +145,10 @@ public final class Inkling2TextModel: Module {
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
 
     func clearLayerRoutingHints() { _prepared.clearExpertIds() }
+
+    func clearLayerRoutingHints(for sequences: [any CBv2SequenceKV]) {
+        _prepared.clearExpertIds(for: sequences)
+    }
 
     func preparedLayersSnapshot(dtype: DType, hidden: Int) -> [Inkling2Kernels.PreparedLayer?] {
         _prepared.snapshot(for: self, dtype: dtype, hidden: hidden).layers
@@ -146,6 +159,7 @@ public final class Inkling2TextModel: Module {
         Inkling2ExactFP32.invalidate(self)
         Inkling2MoEPrefill.invalidate(self)
         Inkling2StageFusion.invalidateSigmoidTable()
+        Inkling2Fused.invalidateLUTs()
         Inkling2BytesProjection.invalidate(self, lmHead: lmHead)
         Inkling2NVFP4Scales5.invalidate(self)
         Inkling2Kernels.invalidateHalfCopies(for: self)

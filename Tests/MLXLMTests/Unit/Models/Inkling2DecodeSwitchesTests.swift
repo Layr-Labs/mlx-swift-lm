@@ -28,11 +28,17 @@ extension UnitTests {
                 "DARKBLOOM_INKLING2_NVFP4_SC5",
                 "DARKBLOOM_INKLING2_SC5_MODE6",
                 "DARKBLOOM_INKLING2_MXFP8_SC3",
+                "DARKBLOOM_INKLING2_MX_PLANE",
                 "DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED",
                 "DARKBLOOM_INKLING2_PREFILL_UNEMBED",
                 "DARKBLOOM_INKLING2_OPROJ_POSTATTN",
                 "DARKBLOOM_INKLING2_DENSE_PREFILL",
                 "DARKBLOOM_INKLING2_PREFILL_VALUE_STAGES",
+                "DARKBLOOM_INKLING2_ROUTER_MMA_BURST",
+                "DARKBLOOM_INKLING2_SC5_DIRECT_DOWN",
+                "DARKBLOOM_INKLING2_W20_MX_FUSED_DOWN_POST",
+                "DARKBLOOM_INKLING2_ATTN_DIRECT_PREFIX",
+                "DARKBLOOM_INKLING2_ATTN_PAGE_MASK",
             ]
             for key in defaultOnKeys {
                 #expect(Inkling2DecodeSwitches.envFlag(key, environment: [:]), "\(key) unset")
@@ -77,6 +83,42 @@ extension UnitTests {
                 #expect(!Inkling2DecodeSwitches.losslessCodecActive)
                 #expect(!Inkling2BytesProjection.active)
             }
+
+            // BF16 65,536-entry SwiGLU LUT is also opt-in (default OFF) and evictable.
+            let lutKey = Inkling2Fused.lutSwiGLUKey
+            #expect(
+                !Inkling2DecodeSwitches.envFlag(lutKey, default: false, environment: [:]),
+                "\(lutKey) must default OFF when unset")
+            #expect(
+                Inkling2DecodeSwitches.envFlag(
+                    lutKey, default: false, environment: [lutKey: " 1 "]))
+            if !Inkling2Env.isSet(lutKey) {
+                #expect(!Inkling2Fused.lutSwiGLUEnabled)
+                #expect(!Inkling2Fused.lutSwiGLUActive)
+            }
+
+            // 1-row router MMA_BURST yields whenever DARKBLOOM_INKLING2_ROUTER_RANK or _OPG
+            // is explicitly set or DARKBLOOM_INKLING2_ROUTER_MMA_BURST=0.
+            #expect(
+                Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 1, opg: 2, rankExplicit: false, opgExplicit: false, burstEnabled: true))
+            #expect(
+                !Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 1, opg: 2, rankExplicit: true, opgExplicit: false, burstEnabled: true),
+                "Explicit DARKBLOOM_INKLING2_ROUTER_RANK=1 must not be silently bypassed by MMA_BURST"
+            )
+            #expect(
+                !Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 0, opg: 2, rankExplicit: false, opgExplicit: false, burstEnabled: true))
+            #expect(
+                !Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 1, opg: 4, rankExplicit: false, opgExplicit: false, burstEnabled: true))
+            #expect(
+                !Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 1, opg: 2, rankExplicit: false, opgExplicit: true, burstEnabled: true))
+            #expect(
+                !Inkling2Kernels.shouldUseOneRowRouterBurst(
+                    rank: 1, opg: 2, rankExplicit: false, opgExplicit: false, burstEnabled: false))
 
             #expect(
                 !Inkling2DecodeSwitches.envFlag(

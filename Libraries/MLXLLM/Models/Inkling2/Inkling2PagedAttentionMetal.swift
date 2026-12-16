@@ -1110,6 +1110,7 @@ enum Inkling2PagedAttentionMetal {
             constexpr int TPP = (QPT == 1 && (32 * NB * PSUB) >= GQA * 16) ? 16 : 8;
             constexpr int EPT = D / TPP, V4 = EPT / 4, SUBS = (32 * NB * PSUB) / TPP, MCHUNK = 2;
             constexpr int ML_PER_LANE = (FUSED_PARTS + TPP - 1) / TPP;
+            static_assert(ML_PER_LANE <= 2, "fused8Body parallel merge assumes ML_PER_LANE <= 2");
             const int sub_id = (int)tid / TPP, sub_lane = (int)tid % TPP;
             const ushort sg_base = ushort((int)lane & ~(TPP - 1));
             const int e_L = TM ? q_shape[1] : q_shape[2], e_QH = TM ? q_shape[2] : q_shape[1];
@@ -3542,6 +3543,10 @@ extension Inkling2PagedAttentionMetal {
             // With GQA 3 and eight SIMD groups, floor(x/3) == (3*x)>>3
             // for both sg and the fragment row. All page positions are nonnegative.
             // Earlier pages of an active page in this half are always active.
+            direct =
+                """
+                static_assert(GQA == 3 && S == 16 && PTOK == 128, "shortPrefix specialization assumes GQA == 3, S == 16, PTOK == 128");
+                """ + "\n" + direct
             direct = csOnce(direct, "if (tg_page_act[h_idx * 4 + j] != 0) m_prev =", "m_prev =")
             // A prefix has no holes. Stop at the first page after q_max,
             // and derive the V path directly from the first new token.
@@ -3581,7 +3586,9 @@ extension Inkling2PagedAttentionMetal {
         }
         guard let start = h.range(of: "if (__builtin_expect(!has_self, 1))")?.lowerBound,
             let end = h.range(of: "float tmax = max(", range: start ..< h.endIndex)?.lowerBound
-        else { return fusedPrepHeader }
+        else {
+            preconditionFailure("shortPrefixHeader: missing bias/causal block anchor")
+        }
         h.replaceSubrange(
             start ..< end,
             with: """
@@ -3630,7 +3637,9 @@ extension Inkling2PagedAttentionMetal {
         b = csOnce(b, "constexpr int HALF = PTOK / 2;", "")
         guard let start = b.range(of: "        const int hlo = max(klo,"),
             let end = b.range(of: "        if (lane == 0)", range: start.upperBound ..< b.endIndex)
-        else { return source }
+        else {
+            preconditionFailure("directSlidingBody: missing page activity block anchor")
+        }
         b.replaceSubrange(
             start.lowerBound ..< end.lowerBound,
             with: """
@@ -3673,7 +3682,9 @@ extension Inkling2PagedAttentionMetal {
         b = csOnce(b, "constexpr int HALF = PTOK / 2;", "")
         guard let start = b.range(of: "        const int hlo = max(klo,"),
             let end = b.range(of: "        if (lane == 0)", range: start.upperBound ..< b.endIndex)
-        else { return source }
+        else {
+            preconditionFailure("directPrefixBody: missing page activity block anchor")
+        }
         b.replaceSubrange(
             start.lowerBound ..< end.lowerBound,
             with: """

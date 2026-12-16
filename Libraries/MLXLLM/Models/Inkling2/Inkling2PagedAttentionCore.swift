@@ -45,7 +45,6 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let queries: Int
         let window: Int?
         let scale: Float
-        let siblingFlagID: ObjectIdentifier?
     }
 
     private struct PlanKey: Hashable {
@@ -221,11 +220,10 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                             itemCount: $0.itemCount)
                     }, tables: pages.tables, writeFence: pages.writeFence)
             }
-            let lr: MLXArray? = nil
             if pages.writesTokens,
                 let fused = Inkling2PagedAttention.attendFusedPrep(
                     prep: prep, proj: relativeProjection, queryHeads: queryHeads, kvHeads: kvHeads,
-                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: lr)
+                    headDim: headDim, cache: pagedKV, plan: plan, write: true, liveRows: nil)
             {
                 convResult = fused.convState
                 gated = fused.outputGateApplied
@@ -247,7 +245,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                     queries: l, prefill: false, writes: pages.writesTokens,
                     dtype: dtype, headDim: headDim,
                     relativeWidth: relativeProjection.dim(0), window: pages.window),
-                liveRows: lr)
+                liveRows: nil)
             return (result.output, result.writeFence)
         }
         let finalOut = output ?? MLXArray.zeros([b, l, width], dtype: dtype)
@@ -293,11 +291,9 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
         let wsKey = WorkspaceKey(engine: engine, isFull: isFull)
         if rows.count == 1 {
             let r0 = rows[0]
-            let sib: MLXArray? = nil
             let sKey = SinglePlanKey(
                 engine: engine, queryStart: r0.queryStart, base: r0.base,
-                tableLength: r0.tableLength, queries: queries, window: window, scale: scale,
-                siblingFlagID: sib.map(ObjectIdentifier.init))
+                tableLength: r0.tableLength, queries: queries, window: window, scale: scale)
             let (hit, ws): (Inkling2PagedAttention.Plan?, Inkling2PagedAttention.FusedWorkspace) =
                 lock.withLockUnchecked {
                     if isFull, let last = lastSingleFull, last.0 == sKey {
@@ -319,7 +315,7 @@ public final class Inkling2KernelAttentionCore: Inkling2PagedAttentionCore, @unc
                 rows: [
                     .init(queryStart: r0.queryStart, base: r0.base, tableLength: r0.tableLength)
                 ],
-                queries: queries, window: window, scale: scale, workspace: ws, siblingFlag: sib)
+                queries: queries, window: window, scale: scale, workspace: ws, siblingFlag: nil)
             return lock.withLockUnchecked {
                 if isFull {
                     if let last = lastSingleFull, last.0 == sKey { return last.1 }

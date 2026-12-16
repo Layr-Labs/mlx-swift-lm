@@ -24,7 +24,11 @@
       `DARKBLOOM_INKLING2_EXPERT_WTILE_DOWN=0`).
     - `Inkling2MXPlane`: MXFP8 `SC3` plane encoding and compressed scale
       decoding (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1` opt-in; per-feature
-      opt-outs `DARKBLOOM_INKLING2_MXFP8_SC3=0`, `INK2_MX_PLANE=0`).
+      opt-outs `DARKBLOOM_INKLING2_MXFP8_SC3=0`,
+      `DARKBLOOM_INKLING2_MX_PLANE=0`).
+    - `Inkling2Fused` 65,536-entry BF16 SwiGLU LUT (`512 KiB` per cap pair)
+      defaults **OFF** (`DARKBLOOM_INKLING2_LUT_SWIGLU=1` to opt in) and is
+      evicted on `invalidateDecodeProjections()` / `deinit`.
   - **8-simdgroup split-phase paged attention** (`fused8Body`, `split8Body`,
     `sequential8Body`, `fused8PrepBody` through `Inkling2KernelAttentionCore`
     plus a lazy-KV `PagedLayerCache.attendWithModelKernel` overload so fused
@@ -48,7 +52,8 @@
       `StepContext.PassRoutingHint` and scopes `prevExpertIdsBySlot` by weak
       `CBv2SequenceKV` identity + monotonic `(offset, length)` with automatic
       eviction on release, deallocation, prefix-checkpoint rollback, and
-      `cbv2RecurrentPrefill` entry.
+      per-sequence `cbv2RecurrentPrefill` entry (preserving concurrent decode
+      slot hints).
     - Enforces `<= 24,576 B` threadgroup memory across every non-NAX Metal kernel
       (`split8Body`, `fused8Body`, `sequential8Body`, `fused8PrepBody`,
       `routerFusedOneRow`, `routerFusedMultiRow`, `transformedGemvKernel`,

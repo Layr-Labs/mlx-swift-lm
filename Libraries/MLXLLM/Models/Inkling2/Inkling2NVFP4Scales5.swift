@@ -112,26 +112,36 @@ enum Inkling2ExpertWeightTiles {
         // Module.update can replace the descriptor of the same Swift parameter wrapper.
         let source = weight.sharingArray()
         guard let id = identity(source) else { return nil }
-        return lock.withLock {
+        if let hit: MLXArray = lock.withLock({
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            if let hit = entries[id], hit.isTiled == tiled, hit.isBitrev == bitrev {
-                return hit.packed
+            if let existing = entries[id], existing.isTiled == tiled, existing.isBitrev == bitrev {
+                return existing.packed
             }
+            return nil
+        }) {
+            return hit
+        }
 
-            let template: [(String, any KernelTemplateArg)] = [
-                ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
-                ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
-            ]
-            let grid = (source.size / 4, 1, 1)
-            let packed = packKernel(
-                [source], template: template, grid: grid, threadGroup: (256, 1, 1),
-                outputShapes: [source.shape], outputDTypes: [.uint32])[0]
-            let errors = verifyKernel(
-                [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
-                outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
-            guard errors.item(UInt32.self) == 0 else { return nil }
+        // Run GPU pack + verify + sync outside `lock` so concurrent threads are not serialized.
+        let template: [(String, any KernelTemplateArg)] = [
+            ("SB", source.dim(2) / 4), ("COUNT", source.size / 4),
+            ("TILED", tiled), ("BITREV", bitrev), ("TILE_ROWS", tileRows),
+        ]
+        let grid = (source.size / 4, 1, 1)
+        let packed = packKernel(
+            [source], template: template, grid: grid, threadGroup: (256, 1, 1),
+            outputShapes: [source.shape], outputDTypes: [.uint32])[0]
+        let errors = verifyKernel(
+            [source, packed], template: template, grid: grid, threadGroup: (256, 1, 1),
+            outputShapes: [[1]], outputDTypes: [.uint32], initValue: 0)[0]
+        guard errors.item(UInt32.self) == 0 else { return nil }
+
+        return lock.withLock {
+            if let existing = entries[id], existing.isTiled == tiled, existing.isBitrev == bitrev {
+                return existing.packed
+            }
             entries[id] = Entry(
                 owner: weight, source: source, packed: packed, isTiled: tiled, isBitrev: bitrev)
             return packed
@@ -1072,7 +1082,7 @@ enum Inkling2NVFP4Scales5 {
 /// Bit permutation of native E4M3 bytes. Each SIMD group keeps both the mixed
 /// planes and the constant planes, with the latter at the end of the buffer.
 enum Inkling2MXPlane {
-    static let enabled = Inkling2DecodeSwitches.envFlag("INK2_MX_PLANE")
+    static let enabled = Inkling2DecodeSwitches.envFlag("DARKBLOOM_INKLING2_MX_PLANE")
     static let promptWords = 32 + 2304 + 32
 
     private struct Entry {
@@ -1113,14 +1123,19 @@ enum Inkling2MXPlane {
         }
         let source = weight.sharingArray()
         guard let id = Inkling2ExpertWeightTiles.identity(source) else { return }
-        lock.withLock {
+        let alreadyCached: Bool = lock.withLock {
             entries = entries.filter { key, entry in
                 entry.owner != nil && (entry.owner !== weight || key == id)
             }
-            guard entries[id] == nil, let layout = build(source, k: k, prompt: false) else {
-                return
+            return entries[id] != nil
+        }
+        guard !alreadyCached, let layout = build(source, k: k, prompt: false) else {
+            return
+        }
+        lock.withLock {
+            if entries[id] == nil {
+                entries[id] = Entry(owner: weight, source: source, layout: layout)
             }
-            entries[id] = Entry(owner: weight, source: source, layout: layout)
         }
     }
 

@@ -1931,9 +1931,9 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_MIXDOWN_MULTI", default: true)
 
     /// `DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW=0` disables prologue `dw` weight hoisting in
-    /// `mixDownKernel` (default ON when `DARKBLOOM_INKLING2_D7_5 != 0`, 0-ULP).
+    /// `mixDownKernel` (default ON, 0-ULP).
     static let mixDownHoistDW: Bool = Inkling2Env.bool(
-        "DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW", default: Inkling2PrefillOpt.d75Enabled)
+        "DARKBLOOM_INKLING2_MIXDOWN_HOIST_DW", default: true)
 
     /// Exact threadgroup memory footprint (bytes) of staged `xs4` in `transformedGemvKernel`
     /// and `Inkling2BytesProjection.transformedGemvKernel`.
@@ -3531,11 +3531,22 @@ extension Inkling2Kernels {
                 } else if (u < HEADS + 2 * KVH) {
                     const bool isKey = u < HEADS + KVH;
                     const int kh = isKey ? u - HEADS : u - HEADS - KVH;
+                    const int L = LC > 0 ? LC : int(lp[0]);
+                    const int b = LC == 1 ? r : r / L;
+                    const int t = LC == 1 ? 0 : r % L;
+                    const bool doCap = CAP || t == L - 1;
+                    const size_t cnBase =
+                        size_t(CAP ? r : b) * (KS - 1) * (2 * C) + (isKey ? 0 : C) + kh * D;
                     for (int i = 0; i < DPL; i++) {
                         const int d = lane + 32 * i;
                         if (d < D) {
                             const size_t at = (size_t(r) * KVH + kh) * D + d;
                             if (isKey) k[at] = T(0); else v[at] = T(0);
+                            if (doCap) {
+                                for (int s = 0; s < KS - 1; s++) {
+                                    cn[cnBase + size_t(s) * (2 * C) + d] = T(0);
+                                }
+                            }
                         }
                     }
                 } else if constexpr (DR <= 16) {
