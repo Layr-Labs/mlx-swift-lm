@@ -59,13 +59,25 @@ enum Qwen4ExpMoEDecodeFolds {
 
     /// Flash-Next geometry qualification: `qwen4_exp*` geometry (hidden 2560,
     /// routed intermediate 640, shared intermediate 640, E512, top-K 10) on
-    /// family 17.
+    /// family 17. `family` is resolved lazily inside this function (the
+    /// hardware lookup is skipped when the opt-in is off, because
+    /// `flashNextQualified` short-circuits before calling it).
     static func flashNextGeometryQualified(
         modelType: String?, hidden: Int, intermediate: Int, experts: Int, topK: Int,
         sharedIntermediate: Int = 640,
-        family: Int = AffineQuantizedVectors.family()
+        family: Int? = nil
     ) -> Bool {
-        (flashNextFamilyOverride ?? family) == 17
+        let resolvedFamily: Int
+        if let override = flashNextFamilyOverride {
+            resolvedFamily = override
+        } else if let family {
+            resolvedFamily = family
+        } else if let probe = familyLookupProbe {
+            resolvedFamily = probe()
+        } else {
+            resolvedFamily = AffineQuantizedVectors.family()
+        }
+        return resolvedFamily == 17
             && modelType?.hasPrefix("qwen4_exp") == true
             && hidden == 2_560 && intermediate == 640 && sharedIntermediate == 640
             && experts == 512 && topK == 10
@@ -75,7 +87,7 @@ enum Qwen4ExpMoEDecodeFolds {
     static func flashNextQualified(
         modelType: String?, hidden: Int, intermediate: Int, experts: Int, topK: Int,
         sharedIntermediate: Int = 640,
-        family: Int = AffineQuantizedVectors.family()
+        family: Int? = nil
     ) -> Bool {
         isFlashNextEnabled
             && flashNextGeometryQualified(
@@ -86,6 +98,12 @@ enum Qwen4ExpMoEDecodeFolds {
 
     /// Tests only (nil: the GPU family's).
     @TaskLocal static var flashNextFamilyOverride: Int?
+    /// Tests only: observes/drives the hardware-family lookup and proves it is
+    /// skipped when the opt-in is off.
+    @TaskLocal static var familyLookupProbe: (@Sendable () -> Int)?
+    /// Tests only: injects qualification for a block-level wiring test without
+    /// materializing a 512-expert checkpoint.
+    @TaskLocal static var flashNextQualificationOverride: Bool?
 
     private static let flashNextLock = NSLock()
     nonisolated(unsafe) private static var flashNextFrontCalls = 0
@@ -410,7 +428,8 @@ enum Qwen4ExpMoEDecodeFolds {
 
     /// `(silu(x Wg^T) * x Wu^T, x Wsg^T)` in one launch, or nil.
     static func sharedExpertFront(
-        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear
+        _ x: MLXArray, gate: Linear, up: Linear, sharedGate: Linear,
+        allowFlashNext: Bool = false
     ) -> (swiglu: MLXArray, gateLogit: MLXArray)? {
         guard isEnabled, frontEnabled, x.ndim >= 2 else { return nil }
         let rows = x.size / x.dim(-1)
@@ -420,6 +439,7 @@ enum Qwen4ExpMoEDecodeFolds {
                 x: x, gate: g, up: u, gateLogit: l),
             let logit = front.gateLogit
         else { return nil }
+        if allowFlashNext { recordFlashNextFront() }
         return (front.swiglu, logit)
     }
 

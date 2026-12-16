@@ -195,7 +195,9 @@ run_swift() {
     if ! grep -qE 'Test run with [1-9][0-9]* test|Executed [1-9][0-9]* test' "$log"; then
         die "${label}: filter executed zero tests (see ${log})"
     fi
-    if grep -qE '^[^A-Za-z0-9]*(Test|Suite) .+ skipped[.:]|with [1-9][0-9]* tests? skipped|skipped [1-9][0-9]* test' "$log"; then
+    # Match XCTest's per-test skip line / summary and Swift Testing's skipped
+    # test line, not arbitrary occurrences of the word in unusual log text.
+    if grep -qE "^Test Case '.*' skipped \(|with [1-9][0-9]* tests? skipped|^[^A-Za-z0-9]*Test .+ skipped( |:|$)|skipped [1-9][0-9]* test" "$log"; then
         if [[ "$LANE" == m5-* ]]; then
             die "${label}: one or more tests skipped on an M5 lane (see ${log})"
         fi

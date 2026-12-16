@@ -719,8 +719,9 @@ enum Qwen4ExpGatheredQSA {
         compressRatio: Int,
         tokenBudget: Int,
         decodeSelector: Bool = false,
-        selectorV2: Bool = false
+        selectorV2: Bool? = nil
     ) -> MLXArray {
+        let resolvedSelectorV2 = selectorV2 ?? decodeSelector
         precondition(
             queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(1) == queryHeads
                 && queries.dim(2) == 1 && queries.dim(3) == headDim,
@@ -748,7 +749,7 @@ enum Qwen4ExpGatheredQSA {
         let selectedBlocks = decodeSelectedBlocks(
             indexQueries: indexQueries, pooledIndexKeys: pooledIndexKeys, keyTokens: keyTokens,
             indexerHeadDim: indexerHeadDim, maxBlocks: maxBlocks, blockBudget: blockBudget,
-            decodeSelector: decodeSelector, selectorV2: selectorV2)
+            decodeSelector: decodeSelector, selectorV2: resolvedSelectorV2)
         // Fusion #3244 native sparse-GQA for L=1: same selector, full KV, no
         // host gather+SDPA. Geometry miss falls through to the gathered path
         // (tiny decode tests, kill-switch). Prefill already uses this kernel.

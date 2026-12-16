@@ -59,7 +59,9 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
     /// 640, top-10) with 16 experts so direct fold parity runs cheaply. The
     /// production 512-expert qualification is checked through
     /// `flashNextQualified` (block-level qualification requires all 512).
-    private func flashNextBlock(seed: UInt64) throws -> Qwen35SparseMoeBlock {
+    private func flashNextBlock(
+        seed: UInt64, modelType: String? = nil
+    ) throws -> Qwen35SparseMoeBlock {
         let json = """
             {
                 "model_type": "qwen3_5_text", "hidden_size": 2560, "num_hidden_layers": 2,
@@ -71,7 +73,7 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
                 "shared_expert_intermediate_size": 640, "norm_topk_prob": true
             }
             """
-        return try moeBlock(json: json, seed: seed, modelType: nil)
+        return try moeBlock(json: json, seed: seed, modelType: modelType)
     }
 
     /// The production Qwen4 A3B sparse MoE block (hidden 2048, intermediate
@@ -184,6 +186,36 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
                     Qwen4ExpMoEDecodeFolds.flashNextQualified(
                         modelType: "qwen4_exp", hidden: 2_560, intermediate: 640, experts: 512,
                         topK: 10, family: 17))
+            }
+        }
+    }
+
+    func testFlashNextFamilyLookupRunsOnlyWhenOptInIsOn() {
+        final class LookupBox: @unchecked Sendable { var count = 0 }
+        let box = LookupBox()
+        let probe: @Sendable () -> Int = {
+            box.count += 1
+            return 17
+        }
+        Qwen4ExpMoEDecodeFolds.$familyLookupProbe.withValue(probe) {
+            Qwen4ExpMoEDecodeFolds.$flashNextOverride.withValue(false) {
+                XCTAssertFalse(
+                    Qwen4ExpMoEDecodeFolds.flashNextQualified(
+                        modelType: "qwen4_exp", hidden: 2_560, intermediate: 640,
+                        experts: 512, topK: 10))
+                XCTAssertEqual(box.count, 0, "off path must not look up the GPU family")
+            }
+            Qwen4ExpMoEDecodeFolds.$flashNextOverride.withValue(true) {
+                XCTAssertTrue(
+                    Qwen4ExpMoEDecodeFolds.flashNextQualified(
+                        modelType: "qwen4_exp", hidden: 2_560, intermediate: 640,
+                        experts: 512, topK: 10))
+                XCTAssertEqual(box.count, 1, "on path resolves the family once")
+                XCTAssertTrue(
+                    Qwen4ExpMoEDecodeFolds.flashNextQualified(
+                        modelType: "qwen4_exp", hidden: 2_560, intermediate: 640,
+                        experts: 512, topK: 10, family: 17))
+                XCTAssertEqual(box.count, 1, "explicit family bypasses the hardware probe")
             }
         }
     }
@@ -474,6 +506,54 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
                 eval(value)
                 assertBitIdentical(value, accepted, "Flash-Next tail variant \(variant.name)")
             }
+        }
+    }
+
+    // MARK: Block forward wiring and row boundary
+
+    /// Production `Qwen35SparseMoeBlock.forwardBody` qualification wiring,
+    /// exercised with an injected qualification (the 16-expert fixture is not
+    /// a production-qualified 512-expert block): rows 1 and 6 fold, rows 7
+    /// (70 assignments >= 64) stay on the parent path, and with the switch
+    /// off no fold runs even if qualification is injected.
+    func testFlashNextBlockForwardWiringRows6And7Boundaries() throws {
+        let block = try flashNextBlock(seed: 64_001, modelType: "qwen4_exp_text")
+        func run(_ x: MLXArray, qualified: Bool, flag: Bool) -> MLXArray {
+            Qwen4ExpCompiledMoE.$enabledOverride.withValue(false) {
+                Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
+                    Qwen4ExpMoEDecodeFolds.$flashNextOverride.withValue(flag) {
+                        Qwen4ExpMoEDecodeFolds.$flashNextQualificationOverride.withValue(qualified) {
+                            block(x)
+                        }
+                    }
+                }
+            }
+        }
+        for rows in [1, 6, 7] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(64_100 + rows))) {
+                (MLXRandom.normal([1, rows, 2_560]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            let parent = run(x, qualified: false, flag: true)
+            eval(parent)
+            Qwen4ExpMoEDecodeFolds.resetFlashNextInvocations()
+            let folded = run(x, qualified: true, flag: true)
+            eval(folded)
+            let counts = Qwen4ExpMoEDecodeFolds.flashNextInvocationCounts()
+            assertBitIdentical(folded, parent, "Flash-Next block rows=\(rows)")
+            if rows <= 6 {
+                XCTAssertGreaterThan(counts.front, 0, "rows=\(rows) must fold the front")
+                XCTAssertGreaterThan(counts.tail + counts.combine, 0, "rows=\(rows) must fold tail/combine")
+            } else {
+                XCTAssertEqual(counts.front, 0, "rows=7 must stay on the parent path")
+                XCTAssertEqual(counts.tail, 0, "rows=7 must stay on the parent path")
+                XCTAssertEqual(counts.combine, 0, "rows=7 must stay on the parent path")
+            }
+            Qwen4ExpMoEDecodeFolds.resetFlashNextInvocations()
+            let off = run(x, qualified: true, flag: false)
+            eval(off)
+            assertBitIdentical(off, parent, "Flash-Next block off rows=\(rows)")
+            XCTAssertEqual(Qwen4ExpMoEDecodeFolds.flashNextInvocationCount, 0)
         }
     }
 

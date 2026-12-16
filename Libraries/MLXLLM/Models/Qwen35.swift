@@ -2268,14 +2268,16 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         let flatScores = flattened.scores
         // Flash-Next folds only where the parent takes the `weightedExpertSum`
         // branch (`flatIndices.size < 64`); wider rows stay on the parent path.
-        // With the switch off `flashNextQualified` returns false without any
-        // geometry or hardware-family check.
+        // The switch is checked first so the off path does no geometry or
+        // hardware-family lookup at all.
         let allowFlashNext =
-            flatIndices.size < 64
-            && Qwen4ExpMoEDecodeFolds.flashNextQualified(
-                modelType: qwen4ModelType, hidden: qwen4HiddenSize,
-                intermediate: qwen4MoeIntermediateSize, experts: numExperts, topK: topK,
-                sharedIntermediate: qwen4SharedExpertIntermediateSize)
+            Qwen4ExpMoEDecodeFolds.isFlashNextEnabled
+            && flatIndices.size < 64
+            && (Qwen4ExpMoEDecodeFolds.flashNextQualificationOverride
+                ?? Qwen4ExpMoEDecodeFolds.flashNextGeometryQualified(
+                    modelType: qwen4ModelType, hidden: qwen4HiddenSize,
+                    intermediate: qwen4MoeIntermediateSize, experts: numExperts, topK: topK,
+                    sharedIntermediate: qwen4SharedExpertIntermediateSize))
         let foldIndices =
             allowFlashNext && flatIndices.dtype == .int32
             ? flatIndices.asType(.uint32) : flatIndices
@@ -2320,7 +2322,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             flatIndices.size < 64,
             let front = Qwen4ExpMoEDecodeFolds.sharedExpertFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate)
+                sharedGate: sharedExpertGate, allowFlashNext: allowFlashNext)
         {
             let weights = flatScores.asType(x.dtype)
             if let tail = Qwen4ExpMoEDecodeFolds.tail(

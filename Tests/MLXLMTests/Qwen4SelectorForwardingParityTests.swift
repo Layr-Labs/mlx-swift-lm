@@ -176,9 +176,10 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
         let indexerDim = 128
         let ratio = 4
         let tokenBudget = 2_048
-        let keyTokens = 16_390
-        let maxBlocks = keyTokens / ratio
-        for width in [2, 5, 6] {
+        for (width, keyTokens) in [
+            (2, 16_390), (5, 16_390), (6, 16_390), (9, 65_540), (15, 65_540),
+        ] {
+            let maxBlocks = keyTokens / ratio
             let seed = UInt64(44_000 + width)
             func seeded(_ shape: [Int], _ key: UInt64) -> MLXArray {
                 let value = MLXRandom.normal(shape, key: MLXRandom.key(key)).asType(.bfloat16)
@@ -214,6 +215,73 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
             }
             Memory.clearCache()
         }
+    }
+
+    /// Direct callers that pass only `decodeSelector` keep the parent semantics
+    /// (the old implementation derived `selectorV2` from `decodeSelector`);
+    /// explicit `selectorV2: false` still selects the legacy narrow path.
+    func testAttendDecodeDefaultSelectorV2PreservesParentSemantics() throws {
+        let queryHeads = 4
+        let kvHeads = 2
+        let headDim = 16
+        let indexerHeads = 4
+        let indexerDim = 128
+        let ratio = 4
+        let tokenBudget = 2_048
+        let keyTokens = 2_403
+        let maxBlocks = keyTokens / ratio
+        let seed: UInt64 = 43_300
+        func seeded(_ shape: [Int], _ key: UInt64) -> MLXArray {
+            let value = MLXRandom.normal(shape, key: MLXRandom.key(key)).asType(.bfloat16)
+            eval(value)
+            return value
+        }
+        let queries = seeded([1, queryHeads, 1, headDim], seed)
+        let keys = seeded([1, kvHeads, keyTokens, headDim], seed + 1)
+        let values = seeded([1, kvHeads, keyTokens, headDim], seed + 2)
+        let indexQueries = seeded([1, 1, indexerHeads, indexerDim], seed + 3)
+        let pooled = seeded([1, maxBlocks, indexerDim], seed + 4)
+        func attend(_ decodeSelector: Bool, _ selectorV2: Bool?) -> MLXArray {
+            let output = Qwen4ExpGatheredQSA.attendDecode(
+                queries: queries, keys: keys, values: values, indexQueries: indexQueries,
+                pooledIndexKeys: pooled, queryHeads: queryHeads, kvHeads: kvHeads,
+                headDim: headDim, indexerHeadDim: indexerDim, compressRatio: ratio,
+                tokenBudget: tokenBudget, decodeSelector: decodeSelector,
+                selectorV2: selectorV2)
+            eval(output)
+            return output
+        }
+        assertBitIdentical(
+            attend(true, nil), attend(true, true),
+            "attendDecode default selectorV2 follows decodeSelector")
+        assertBitIdentical(
+            attend(false, nil), attend(false, false),
+            "attendDecode default selectorV2 false")
+        assertBitIdentical(
+            attend(true, nil), attend(true, false),
+            "selectorV2:false keeps the narrow selector path")
+    }
+
+    /// `Qwen4ExpAttention.init` resolves the forwarded flags dynamically (off
+    /// takes the parent pair; on forwards the model's resolved pair).
+    func testQwen4ExpAttentionInitResolvesForwardedFlags() {
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        let off = Qwen4ExpDecodeSelector.$forwardingOverride.withValue(false) {
+            Qwen4ExpAttention(config)
+        }
+        let on = Qwen4ExpDecodeSelector.$forwardingOverride.withValue(true) {
+            Qwen4ExpAttention(config)
+        }
+        XCTAssertTrue(off.decodeSelector)
+        XCTAssertFalse(off.forwardedDecodeSelector)
+        XCTAssertFalse(off.forwardedSelectorV2)
+        XCTAssertEqual(on.forwardedDecodeSelector, on.decodeSelector)
+        XCTAssertEqual(on.forwardedSelectorV2, on.selectorV2)
+        XCTAssertTrue(
+            on.forwardedDecodeSelector != off.forwardedDecodeSelector
+                || on.forwardedSelectorV2 != off.forwardedSelectorV2,
+            "on must engage at least one forwarded selector flag")
     }
 
     // MARK: Crossover and canonical verify-column forwarding
@@ -527,7 +595,10 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
         let decodeCall = try callArguments(
             qsaSource, marker: "let selectedBlocks = decodeSelectedBlocks(")
         XCTAssertTrue(
-            decodeCall.contains("decodeSelector: decodeSelector, selectorV2: selectorV2"),
+            qsaSource.contains("let resolvedSelectorV2 = selectorV2 ?? decodeSelector"),
+            "attendDecode must default selectorV2 to decodeSelector for direct callers")
+        XCTAssertTrue(
+            decodeCall.contains("decodeSelector: decodeSelector, selectorV2: resolvedSelectorV2"),
             "attendDecode must forward selectorV2 to decodeSelectedBlocks; got \(decodeCall)")
         XCTAssertFalse(
             decodeCall.contains("selectorV2: decodeSelector"),
