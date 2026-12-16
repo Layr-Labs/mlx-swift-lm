@@ -176,7 +176,8 @@ public final class Gemma4CertifiedHead: @unchecked Sendable {
     /// arithmetic differs. Unknown architectures return 1 so multi-row fails
     /// closed and single-row remains available.
     static func qmvVectorLimit(columns: Int, vocabulary: Int) -> Int {
-        let architecture = GPU.deviceInfo().architecture
+        let forced = ProcessInfo.processInfo.environment["MLX_METAL_GPU_ARCH"] ?? ""
+        let architecture = forced.isEmpty ? GPU.deviceInfo().architecture : forced
         guard architecture.hasPrefix("applegpu_g") else { return 1 }
         let suffix = architecture.dropFirst("applegpu_g".count)
         var digitText = ""
