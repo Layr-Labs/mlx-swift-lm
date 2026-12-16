@@ -723,7 +723,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         precondition(b == pagedRows.count, "queries batch \(b) != rows \(pagedRows.count)")
         // Stage native COW before selecting a serial, gathered or batched writer.
         // Step-owned gathers use their own preplanned page reservations.
-        if mtpSerializesRectangularAttention, pool.groupKey(forLayer: layerIndex).quantization == nil,
+        let packed = pool.groupKey(forLayer: layerIndex).quantization != nil
+        if mtpSerializesRectangularAttention, !packed,
             !(pool.usesStepOwnedAttention && usesGatheredNativeDecode),
             !stageRectangle(pagedRows, columns: l)
         {
@@ -740,7 +741,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             cache: self, queries: queries, keys: keys, values: values, scale: scale,
             sinks: sinks, softcap: attentionSoftcap, spans: boundSpanContext != nil)
         let output: MLXArray
-        if pool.groupKey(forLayer: layerIndex).quantization != nil {
+        if packed {
             guard boundSpanContext == nil || b == 1 else {
                 pool.writeValidation.refuse(
                     "packed vision spans require a single source row",
