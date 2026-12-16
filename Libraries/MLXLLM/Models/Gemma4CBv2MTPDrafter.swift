@@ -53,6 +53,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
+    private let columnsAsRowsOverride: Bool?
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
@@ -60,6 +61,18 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
+        self.columnsAsRowsOverride = nil
+    }
+
+    /// Tests inject the column-batching choice instead of the process switch.
+    init(
+        drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
+        batchesVerifyColumnsAsDecodeRows: Bool?
+    ) throws {
+        try drafter.bind(target: target)
+        self.drafter = drafter
+        self.target = target
+        self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
     }
 
     // MARK: - CBv2MTPDrafter
@@ -75,6 +88,14 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     public var supportsTargetPrefixAcceptance: Bool { true }
 
     public var supportsEarlyDraftSubmission: Bool { true }
+
+    /// `DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS`: the target's paged KV-owning
+    /// layers attend a rectangular verify window's columns as independent
+    /// decode rows of one segmented dispatch instead of one dispatch per
+    /// column. Off keeps the parent per-column loop.
+    public var batchesVerifyColumnsAsDecodeRows: Bool {
+        columnsAsRowsOverride ?? Gemma4MTPColumnsAsRows.enabled
+    }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")

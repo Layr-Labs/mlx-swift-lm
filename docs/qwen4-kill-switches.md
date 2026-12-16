@@ -85,6 +85,7 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_CB_OPS` | 400 dispatches per command buffer | `0` or less: MLX's defaults | integer | Qwen4 |
 | `DARKBLOOM_QWEN4_MTP_ROUND_LOG` | off | `1`: one stderr line per round with its token ids. **DEBUG-only**: a release build refuses it with one stderr line | `exact 1` | diagnostic |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE` (`_WARMUP` 8, `_INTERVAL` 16) | off | `1`: draft-step timing; `stages`: also synchronized per-stage samples | `1` / `stages` | diagnostic |
+| `DARKBLOOM_GEMMA4_MTP_COLUMNS_AS_ROWS` | off | `1`: Gemma 4 CBv2 rectangular MTP verification attends each `(row, column)` pair as a row of one segmented paged-decode dispatch per KV-owning layer instead of one serial dispatch per column; grammar-constrained rows still compose their per-column masks through the ordinary sampler. Each column attends the same range and arithmetic; borrowed-KV layers and unsupported geometry keep the parent per-column loop. Tokens intended identical; M5 byte/token parity and ABBA unrun. Provider forwarding (LaunchAgent allowlist / `SDKFeatureDefaults`) is a separate d-inference follow-up | `on` | Gemma 4 CBv2 MTP (rectangular verification) |
 
 ## Decode and verify kernels
 

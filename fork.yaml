@@ -650,6 +650,7 @@ def:
           globs:
             - "Libraries/MLXLLM/Models/Gemma4*.swift"
             - "changelog.d/gemma4-lattice-decode.md"
+            - "changelog.d/gemma4-mtp-columns-as-rows.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
             - "changelog.d/exact-fused-norms.md"
