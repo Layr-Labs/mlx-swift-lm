@@ -662,9 +662,32 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// segment edges), and that a test process without the device opt-in never
     /// runs it.
     func testQwen4MoENAXSelfTestCasesAndGate() throws {
-        XCTAssertEqual(Qwen4ExpNAXGateUp.selfTestCases.count, 10)
+        XCTAssertEqual(Qwen4ExpNAXGateUp.selfTestCases.count, 12)
+        let labels = Qwen4ExpNAXGateUp.selfTestCases.map { testCase -> String in
+            switch testCase {
+            case .random(let name, _, _): return name
+            case .segments(let name, _): return name
+            }
+        }
         XCTAssertEqual(
-            Qwen4ExpNAXGateUp.selfTestSchedules.last, Qwen4ExpNAXGateUp.Options.production)
+            labels,
+            [
+                "random T=128", "random T=300", "skewed T=300 E=12", "random T=2048",
+                "random T=4096", "random T=8192", "tile edges", "eight rows",
+                "eight rows on eight experts", "one expert 1000 rows", "last expert",
+                "every expert four rows",
+            ])
+        XCTAssertEqual(Set(labels).count, labels.count, "duplicate self-test case names")
+        XCTAssertEqual(
+            Qwen4ExpNAXGateUp.selfTestSchedules,
+            [
+                Qwen4ExpNAXGateUp.Options(),
+                Qwen4ExpNAXGateUp.Options(tileRows: 128),
+                Qwen4ExpNAXGateUp.Options(doubleBuffer: true),
+                Qwen4ExpNAXGateUp.Options(gridX: 32),
+                Qwen4ExpNAXGateUp.Options(tileRows: 128, doubleBuffer: true, gridX: 32),
+                Qwen4ExpNAXGateUp.Options.production,
+            ])
         for testCase in Qwen4ExpNAXGateUp.selfTestCases {
             if case .segments(let name, let segments) = testCase {
                 let experts = segments.map(\.0)
@@ -701,7 +724,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         let result = Qwen4ExpNAXGateUp.selfTest(
             gateUp: (banks.gateUp.weight, banks.gateUp.scales, banks.gateUp.biases),
             down: (banks.down.weight, banks.down.scales, banks.down.biases), hidden: 512)
-        XCTAssertEqual(result.comparisons, 10 * 6 * 5)
+        XCTAssertEqual(result.comparisons, 12 * 6 * 5)
         XCTAssertEqual(result.failures, 0)
     }
 
