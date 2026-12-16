@@ -107,6 +107,26 @@ extension CBv2SchedulerConfig {
         promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
         requestAllowsCheckpoint: Bool
     ) -> CBv2DemandedCheckpointRange? {
+        guard
+            let count = demandedLatestCheckpointCut(
+                promptTokens: promptTokens, hintTokens: hintTokens,
+                computedTokens: computedTokens, proposed: proposed,
+                requestAllowsCheckpoint: requestAllowsCheckpoint)
+        else { return nil }
+        return .init(count: count, continuation: nil)
+    }
+
+    /// Count of a range ending on the aligned boundary just below the prompt
+    /// end, when that boundary is at least `demandedLatestCheckpointMinimumTokens`
+    /// past the range's start. Shared by ordinary scheduling, the fixed prefill
+    /// chunk grid (`SchedulerV2.gridChunk`) and the first-token projection: under
+    /// a fixed grid only the cell that would cross the boundary is cut; the grid
+    /// cells before it stay whole. Nil without write demand or when the cut
+    /// would leave less than the floor over the range's start.
+    func demandedLatestCheckpointCut(
+        promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
+        requestAllowsCheckpoint: Bool
+    ) -> Int? {
         guard enablePrefixCache, let minimum = demandedLatestCheckpointMinimumTokens, minimum > 0,
             requestAllowsCheckpoint, computedTokens >= 0, proposed > 0,
             hintTokens.map({ $0 >= minimum }) ?? true,
@@ -119,7 +139,7 @@ extension CBv2SchedulerConfig {
         guard latest >= minimum, latest < end, latest - computedTokens >= minimum else {
             return nil
         }
-        return .init(count: latest - computedTokens, continuation: nil)
+        return latest - computedTokens
     }
 
     /// Kept below the prompt end, where the next turn re-renders the

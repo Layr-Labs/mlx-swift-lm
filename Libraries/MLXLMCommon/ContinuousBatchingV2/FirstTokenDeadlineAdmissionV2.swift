@@ -569,8 +569,17 @@ extension SchedulerV2 {
 
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
             // Text-only, no reuse or unconfirmed waiter samples (above).
-            row.computedTokens < row.promptTokens && row.knownTokens == row.promptTokens
-                && row.computedTokens / grid == (row.promptTokens - 1) / grid
+            guard
+                row.computedTokens < row.promptTokens && row.knownTokens == row.promptTokens
+                    && row.computedTokens / grid == (row.promptTokens - 1) / grid
+            else { return false }
+            // A whole-cell prompt the near-prompt-end demanded cut would split
+            // does not finish in a claim step.
+            return config.demandedLatestCheckpointCut(
+                promptTokens: row.promptTokens, hintTokens: row.checkpointTargetTokens,
+                computedTokens: row.computedTokens,
+                proposed: row.promptTokens - row.computedTokens,
+                requestAllowsCheckpoint: row.requestAllowsCheckpoint) == nil
         }
 
         func midPrompt(_ key: CBv2RequestID) -> Bool {
@@ -1062,6 +1071,20 @@ extension SchedulerV2 {
                 return n
             }
 
+            /// Mirrors `SchedulerV2.gridChunk`'s near-prompt-end cut: the
+            /// cell that crosses the aligned boundary ends on it instead.
+            func gridCountCut(_ row: CBv2ProjectionRow, _ count: Int) -> Int {
+                guard count > 0,
+                    let cut = config.demandedLatestCheckpointCut(
+                        promptTokens: row.promptTokens,
+                        hintTokens: row.checkpointTargetTokens,
+                        computedTokens: row.computedTokens, proposed: count,
+                        requestAllowsCheckpoint: row.requestAllowsCheckpoint),
+                    cut > 0, cut < count
+                else { return count }
+                return cut
+            }
+
             func armHead(_ key: CBv2RequestID) {
                 guard let grid = claimGrid, claimedID == nil, claim == nil,
                     let head = rows[key], !head.isPaused, !head.cancelRequested,
@@ -1152,7 +1175,8 @@ extension SchedulerV2 {
                     }
                     let proposed = min(
                         remaining, chunkCap(for: runningID), budget, prefillHeadroom())
-                    count = gridCount(row, proposed: proposed, grid: grid)
+                    count = gridCountCut(
+                        row, gridCount(row, proposed: proposed, grid: grid))
                 } else if isPrefill {
                     count = min(remaining, chunkCap(for: runningID), budget)
                     if prefillCap != nil {
@@ -1278,7 +1302,8 @@ extension SchedulerV2 {
                     else {
                         return .unbounded(reason: .unsupportedScheduler)
                     }
-                    count = gridCount(row, proposed: count, grid: grid)
+                    count = gridCountCut(
+                        row, gridCount(row, proposed: count, grid: grid))
                 } else {
                     count = prefixClamp(row: &row, proposed: count)
                 }

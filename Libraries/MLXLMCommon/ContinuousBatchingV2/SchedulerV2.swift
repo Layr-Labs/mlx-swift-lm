@@ -578,6 +578,22 @@ public final class SchedulerV2 {
                 // its full grid chunk whatever the budget left.
                 chunk = min(promptEnd, (start / grid + 1) * grid) - start
             }
+            // End-of-prompt demanded boundary (`demandedLatestCheckpointMinimumTokens`)
+            // under the fixed grid: only a cell that would cross the aligned
+            // near-prompt-end boundary ends on it instead; every grid cell
+            // before the cut stays whole, and the remaining tail keeps the
+            // ordinary grid rule. Off unless the provider configured the floor.
+            if chunk > 0,
+                let cut = config.demandedLatestCheckpointCut(
+                    promptTokens: promptEnd,
+                    hintTokens: rec.request.prefixCheckpointTargetTokens,
+                    computedTokens: start, proposed: chunk,
+                    requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint),
+                cut > 0, cut < chunk
+            {
+                chunk = cut
+                demandedShortCheckpointPositions[rec.id] = start + cut
+            }
             if chunk > 0 { gridChunkAssigned = true }
             return chunk
         }
@@ -743,7 +759,12 @@ public final class SchedulerV2 {
             // leaves the claimed and the passed rows' tokens unchanged by design.
             guard config.finishingPromptsClaimUnderFixedGrid, disarmsSoloStripe,
                 let grid = fixedGrid,
-                !claimStep, fixedGridFinishingClaimID == nil, Self.claimsWholeCell(rec, grid: grid)
+                !claimStep, fixedGridFinishingClaimID == nil, Self.claimsWholeCell(rec, grid: grid),
+                config.demandedLatestCheckpointCut(
+                    promptTokens: rec.request.promptTokens.count,
+                    hintTokens: rec.request.prefixCheckpointTargetTokens,
+                    computedTokens: rec.numComputedTokens, proposed: rec.remainingTokens,
+                    requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint) == nil
             else { return }
             let midPrefill = running.filter {
                 !$0.isDecodeReady && !$0.isPaused && !$0.cancelRequested && $0.numComputedTokens > 0
@@ -1222,7 +1243,12 @@ public final class SchedulerV2 {
     ) -> CBv2RequestID? {
         let rec = waiting[wIdx]
         guard !rec.isPaused, !rec.cancelRequested, running.count < config.maxConcurrentRequests,
-            Self.claimsWholeCell(rec, grid: grid)
+            Self.claimsWholeCell(rec, grid: grid),
+            config.demandedLatestCheckpointCut(
+                promptTokens: rec.request.promptTokens.count,
+                hintTokens: rec.request.prefixCheckpointTargetTokens,
+                computedTokens: rec.numComputedTokens, proposed: rec.remainingTokens,
+                requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint) == nil
         else { return nil }
         let chunk = rec.remainingTokens
         guard chunk + max(0, decodeReserve) <= budget else { return nil }
