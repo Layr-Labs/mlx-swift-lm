@@ -11,7 +11,9 @@
 - Off by default. The switch key starts with `DARKBLOOM_CBV2_` so the
   provider's complete-checkpoint `numericsFingerprint` filter includes it;
   `CBv2PrefillRowInvariance.cacheIdentityToken(rows:)` gives providers the
-  matching identity fragment for process-local cache identities.
+  matching identity fragment for process-local cache identities, and `EngineV2`
+  appends it to the in-memory hybrid prefix cache `buildID` when the scope is
+  on (`scopedHybridConfig(_:rows:)`; unchanged when off).
   `CBv2PrefillRowInvariance.defaultOn` turns a qualified family on by default
   (empty). Decode rows, mixed decode and prompt steps, MTP verification and
   drafts stay outside the scope; MTP prompt (`prefill`) forwards are inside it.

@@ -1013,9 +1013,16 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             guard pool.segmentGrant != nil, pool.config.layerDTypes != nil else { return nil }
             return pool.config
         }
+        let prefillRowInvarianceRows = CBv2PrefillRowInvariance.engineRows(
+            model: model, config: schedulerConfig)
         self.hybridPrefixCache =
             hybridEligible
-            ? hybridPrefixCache.flatMap { $0.isValid ? CBv2HybridPrefixCache(config: $0) : nil }
+            ? hybridPrefixCache.flatMap { config -> CBv2HybridPrefixCache? in
+                guard config.isValid else { return nil }
+                return CBv2HybridPrefixCache(
+                    config: CBv2PrefillRowInvariance.scopedHybridConfig(
+                        config, rows: prefillRowInvarianceRows))
+            }
             : nil
         self.hybridPrefixReuseBackend = backend.prefixReuseBackend
         if fullRecurrentCheckpointEligible, hybridEligible || pagedCheckpointConfig != nil,

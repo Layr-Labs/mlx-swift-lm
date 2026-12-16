@@ -89,6 +89,20 @@ public enum CBv2PrefillRowInvariance {
         rows > 0 ? "prefill-row-invariance=v1:rows=\(rows)" : "prefill-row-invariance=off"
     }
 
+    /// The in-memory hybrid prefix cache's `buildID` with the scope identity
+    /// appended when `rows > 0`; `config` unchanged when the scope is off or the
+    /// token is already present. The engine applies this before constructing the
+    /// cache so entries identified under one setting never serve another.
+    public static func scopedHybridConfig(
+        _ config: CBv2HybridPrefixCacheConfig, rows: Int
+    ) -> CBv2HybridPrefixCacheConfig {
+        let token = cacheIdentityToken(rows: rows)
+        guard rows > 0, !config.buildID.contains(token) else { return config }
+        var copy = config
+        copy.buildID += ":" + token
+        return copy
+    }
+
     /// The engine's reference rows for `model`, or 0 when the scope is off.
     static func engineRows(
         model: CBv2SteppableModel, config: CBv2SchedulerConfig,

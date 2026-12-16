@@ -84,6 +84,18 @@ final class CBv2PrefillRowInvarianceTests: XCTestCase {
         XCTAssertNotEqual(off, on)
         XCTAssertNotEqual(on, wider)
         XCTAssertFalse(off.contains("rows="))
+
+        let base = CBv2HybridPrefixCacheConfig(
+            maximumBytes: 1 << 20, modelID: "model", promptContractID: "template",
+            buildID: "provider-build")
+        XCTAssertEqual(CBv2PrefillRowInvariance.scopedHybridConfig(base, rows: 0), base)
+        let scoped = CBv2PrefillRowInvariance.scopedHybridConfig(base, rows: 4096)
+        XCTAssertNotEqual(scoped, base)
+        XCTAssertTrue(scoped.buildID.contains(on))
+        XCTAssertEqual(CBv2PrefillRowInvariance.scopedHybridConfig(scoped, rows: 4096), scoped)
+        XCTAssertNotEqual(
+            CBv2PrefillRowInvariance.scopedHybridConfig(base, rows: 16384).buildID,
+            scoped.buildID)
     }
 
     func testOnlyPrefillForwardsOpenTheScope() {

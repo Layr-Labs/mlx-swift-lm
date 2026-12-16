@@ -31,7 +31,7 @@ is not carried here.
 | Default | Off (`defaultOn` is empty; `qualified` = `[.qwen35Dense]`) |
 | Rollback | Unset or `0`: the engine never opens a scope, `prefillRowInvarianceRows == 0`, and no new code runs (no prechecks or warm-ups). |
 | Scope | Dense Qwen 3.5 text models only: `Qwen35Model` / `Qwen35TextModel` with `numExperts == 0` (Qwen 3.5 9B, Qwen 3.8 27B). `Qwen35MoEModel`, `PrismHadamardQwen35TextModel`, Gemma 4, Qwen 4 and every other model return no family and run the parent path unchanged. |
-| Identity | The key starts with `DARKBLOOM_CBV2_`, so the provider's complete-checkpoint `numericsFingerprint` filter includes it. `CBv2PrefillRowInvariance.cacheIdentityToken(rows:)` gives the matching token (`prefill-row-invariance=off` or `prefill-row-invariance=v1:rows=N`) for process-local cache identities. |
+| Identity | The key starts with `DARKBLOOM_CBV2_`, so the provider's complete-checkpoint `numericsFingerprint` filter includes it. `CBv2PrefillRowInvariance.cacheIdentityToken(rows:)` gives the matching token (`prefill-row-invariance=off` or `prefill-row-invariance=v1:rows=N`) for process-local cache identities, and `EngineV2` appends it to the in-memory hybrid prefix cache `buildID` through `scopedHybridConfig(_:rows:)` when the scope is on (config unchanged when off). |
 
 The dependency pin moves `Layr-Labs/mlx-swift` from `c633d221` to `6e3f4415`
 (head of draft Layr-Labs/mlx-swift#78, whose `Source/Cmlx/mlx` pin points at
@@ -104,9 +104,12 @@ Not re-measured in this port, and gaps found during review:
   it with this scope before enabling it on any model.
 - Provider integration needed outside this repo: forward
   `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE` through the LaunchAgent registry at
-  reviewed values, insert `cacheIdentityToken(rows:)` into the in-memory hybrid
-  cache `buildID` (currently a provider-version string), bump the
-  `libs/mlx-swift-lm` pin, and add the provider docs/changelog.
+  reviewed values, include `cacheIdentityToken(rows:)` in any provider-owned
+  durable cache identity string derived outside the complete-checkpoint
+  identity, bump the `libs/mlx-swift-lm` pin, and add the provider
+  docs/changelog. The engine already appends the token to the in-memory hybrid
+  cache `buildID`; the provider's `PrefixCachePolicy+Hybrid.swift` buildID is
+  still a provider-version string.
 
 ## Tests
 

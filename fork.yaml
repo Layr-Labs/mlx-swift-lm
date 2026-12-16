@@ -188,7 +188,9 @@ def:
             `Qwen35Model` (Qwen 3.5 9B, Qwen 3.8 27B); MoE, Prism Hadamard, Gemma 4 and Qwen 4
             return no family. Default off for every family (`defaultOn` is empty);
             `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE=1` turns qualified families on. The key prefix
-            enters the provider's complete-checkpoint `numericsFingerprint` filter. Decode rows,
+            enters the provider's complete-checkpoint `numericsFingerprint` filter, and `EngineV2`
+            appends `cacheIdentityToken(rows:)` to the in-memory hybrid prefix cache `buildID` when
+            on (`scopedHybridConfig(_:rows:)`). Decode rows,
             mixed decode and prompt steps, MTP verification and drafts stay outside the scope;
             MTP prompt (`prefill`) forwards are inside it. Batch-invariant kernels (Thinking
             Machines, 2025) applied to chunked prefill.
