@@ -49,9 +49,19 @@
 - M3 Ultra prototype measurement (Python MLX, synthetic 262144x2816 weights,
   not the compiled Swift path): full 8-bit head product 1.39 ms vs 6-bit proxy
   1.25 ms; candidate counts 2400-6900; exact candidate bits equal to full
-  projection; 2/3 sampled hidden rows certified. M5 Ultra measurement through
-  `benchmarks/gemma4-certified-lm-head.sh` is required before enabling; the
-  switch stays off by default.
+  projection; 2/3 sampled hidden rows certified.
+- M5 Ultra release receipts at `c8e7bc99` (gemma-4-26b-8bit, 64 greedy + 64
+  sampled steps, mirrored ABBA across fresh release processes): token hashes
+  identical across all cells, 62/64 greedy steps certified, but greedy decode
+  TPS was 53.4/53.3 certified vs 59.4/63.4 baseline and 70.9/70.4 force
+  fallback (sampled ~70 TPS all cells). The extra host readbacks/scan in
+  `select` serialize decode and outweigh the ~184 MB head-byte saving, so the
+  certified path is **slower** than the parent projection in release and is
+  not shippable as a speed path; keep `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` default
+  OFF. The debug 4.42 vs 19.27 TPS was a debug-build artifact in magnitude; the
+  release direction is still negative. The production qat-4bit cell is
+  unsupported (`head_geometry_supported=false`, zero offers/steps, baseline
+  token hashes).
 - Provider LaunchAgent forwarding for `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` and
   `DARKBLOOM_CERTIFIED_TOKENS` is owned by T3-CB-dinf (IMP-529) on the
   d-inference side; `_FORCE_FALLBACK` is test-only and must not be forwarded.

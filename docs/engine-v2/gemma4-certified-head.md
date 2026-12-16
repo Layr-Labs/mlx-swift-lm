@@ -233,12 +233,26 @@ its forward to the same `Gemma4TextModel.applyLMHead`.
   on M5 reports `embedding_bits: 4`, `certified_support: false`, zero offers
   and zero certified steps, with token hashes identical to baseline (gate on
   is a no-op).
-- **Release ABBA performance: pending.** The release harness
-  (`benchmarks/gemma4-certified-lm-head.sh`) is the measurement entry point
-  on an idle M5 Ultra with an 8-bit model directory; it rejects a 4-bit
-  checkpoint with a clear error. M5 numbers must come from M5 hardware; until
-  a clean release ABBA run is recorded, no TPS gain is claimed and the switch
-  stays off.
+- **M5 Ultra release receipts at `c8e7bc99`: certified path is slower than
+  the full projection; do not ship / keep the switch OFF.** Measured with
+  release-built MLXLLM/MLXLMCommon at `c8e7bc99` on M5 Ultra (`gemma-4-26b-8bit`,
+  fresh process per cell, 64 greedy + 64 sampled steps, 64-token prompt,
+  mirrored ABBA order baseline, certified, fallback, fallback, certified,
+  baseline, load average ~1-2): greedy decode TPS baseline `59.42` / `63.36`,
+  certified `53.44` / `53.25`, force fallback `70.85` / `70.43`; sampled decode
+  TPS `69.98-71.10` in every cell. All six cells produced identical greedy
+  (`2042380a...`) and sampled (`116a5c13...`) token hashes. The certified cell
+  took 62 certified steps of 64 (offers 128 = 64 greedy + 64 sampled; fallbacks
+  66 = 64 sampled rows + 2 greedy), and stayed slower than both baseline and
+  force fallback: the extra host readbacks/scan in `select` serialize each
+  decode step and cost more than the ~184 MB of head bytes saved. The qat-4bit
+  release cell also passed with `head_geometry_supported=false`,
+  `certified_support=false`, zero offers/steps and baseline-identical hashes.
+  The debug 4.42 vs 19.27 TPS was therefore a debug artifact in magnitude, but
+  release direction is still negative. Keep `DARKBLOOM_GEMMA4_CERTIFIED_HEAD`
+  default OFF; the release ABBA harness (`benchmarks/gemma4-certified-lm-head.sh`)
+  remains the measurement entry point for future tuning and rejects a 4-bit
+  checkpoint with a clear error. No TPS gain is claimed.
 - **M3 Ultra Python-MLX prototype (lab-labelled, not the compiled Swift path):**
   on an M3 Ultra with `mlx 0.32.0.dev`, synthetic `N=262144, K=2816` affine
   8-bit group-64 weights, one bf16 hidden row: full 8-bit head product
