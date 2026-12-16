@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Self-test for gemma4_report_v2.py (pure Python, no GPU, no model)."""
+
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gemma4_report_v2 as rep  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PARSER = os.path.join(HERE, "gemma4_report_v2.py")
+
+CONFIGS = {
+    "greedy-r1": dict(rows=1, bench_temperature=0, multi_row=0, treatment="certified"),
+    "greedy-r2": dict(rows=2, bench_temperature=0, multi_row=1, treatment="certified"),
+    "greedy-r4": dict(rows=4, bench_temperature=0, multi_row=1, treatment="certified"),
+    "temp-r1": dict(rows=1, bench_temperature=1, multi_row=0, treatment="certified"),
+    "temp-r4": dict(rows=4, bench_temperature=1, multi_row=1, treatment="certified"),
+    "fallback-r1": dict(rows=1, bench_temperature=0, multi_row=0, treatment="fallback"),
+}
+
+
+def row_tokens(rows, kind, seed=1729):
+    out = []
+    for r in range(rows):
+        base = 1000 * (r + 1) + (0 if kind == "greedy" else 500)
+        out.append([base + seed % 97 + i for i in range(8)])
+    return out
+
+
+def make_receipt(cfg_name, cell, order=1, repetition=1, steps=16, seed=1729):
+    cfg = CONFIGS[cfg_name]
+    rows = cfg["rows"]
+    temp = cfg["bench_temperature"]
+    multi = cfg["multi_row"]
+    greedy_tokens = row_tokens(rows, "greedy", seed)
+    sampled_tokens = row_tokens(rows, "sampled", seed)
+    r = {
+        "schema_version": 2,
+        "config": cfg_name,
+        "cell": cell,
+        "mode": cfg_name,
+        "order": order,
+        "repetition": repetition,
+        "label": f"{cfg_name}:{cell}",
+        "rows": rows,
+        "bench_temperature": temp,
+        "multi_row": multi,
+        "seed": seed,
+        "prompt_tokens": 64,
+        "steps": steps,
+        "sampled_steps": steps,
+        "gate_enabled": cell in ("certified", "fallback"),
+        "force_fallback": cell == "fallback",
+        "certified_support": cell in ("certified", "fallback"),
+        "multi_row_enabled": cell == "certified" and bool(multi),
+        "temperature_enabled": cell == "certified" and bool(temp),
+        "greedy_rows_tokens": greedy_tokens,
+        "sampled_rows_tokens": sampled_tokens,
+        "greedy_token_count": sum(len(t) for t in greedy_tokens),
+        "sampled_token_count": sum(len(t) for t in sampled_tokens),
+        "greedy_decode_tps": 100.0 * rows,
+        "sampled_decode_tps": 80.0 * rows,
+        "greedy_per_row_decode_tps": 100.0,
+        "sampled_per_row_decode_tps": 80.0,
+        "greedy_decode_steps_per_second": 100.0 / (steps - 1),
+        "sampled_decode_steps_per_second": 80.0 / (steps - 1),
+        "greedy_certified_steps": 0,
+        "greedy_certified_rows": 0,
+        "sampled_certified_steps": 0,
+        "sampled_certified_rows": 0,
+        "greedy_offers": 0,
+        "greedy_certified": 0,
+        "greedy_fallbacks": 0,
+        "sampled_offers": 0,
+        "sampled_certified": 0,
+        "sampled_fallbacks": 0,
+        "certified_steps": 0,
+        "certified_rows": 0,
+        "offers": 0,
+        "certified": 0,
+        "fallbacks": 0,
+        "head_builds": 0,
+        "mlx_peak_memory_bytes": 20 << 30,
+        "candidate_rows_last": 0,
+        "candidate_rows_sum": 0,
+    }
+    if cell == "certified":
+        gs = steps - 2
+        gcells = steps - 3
+        gfall = steps - 2 - gcells
+        r.update({
+            "greedy_certified_steps": gs,
+            "greedy_certified_rows": gs * rows,
+            "greedy_offers": steps - 2,
+            "greedy_certified": gcells,
+            "greedy_fallbacks": gfall,
+            "head_builds": 1,
+            "candidate_rows_last": 500 * rows,
+            "candidate_rows_sum": 500 * rows * gs,
+        })
+        if temp:
+            ss = steps - 3
+            scells = steps - 4
+            r.update({
+                "sampled_certified_steps": ss,
+                "sampled_certified_rows": ss * rows,
+                "sampled_offers": steps - 3,
+                "sampled_certified": scells,
+                "sampled_fallbacks": ss - scells,
+            })
+        else:
+            r.update({
+                "sampled_offers": steps - 2,
+                "sampled_fallbacks": steps - 2,
+            })
+        r["certified_steps"] = r["greedy_certified_steps"] + r["sampled_certified_steps"]
+        r["certified_rows"] = r["greedy_certified_rows"] + r["sampled_certified_rows"]
+        r["offers"] = r["greedy_offers"] + r["sampled_offers"]
+        r["certified"] = r["greedy_certified"] + r["sampled_certified"]
+        r["fallbacks"] = r["greedy_fallbacks"] + r["sampled_fallbacks"]
+    elif cell == "fallback":
+        r.update({
+            "greedy_offers": steps - 2,
+            "greedy_fallbacks": steps - 2,
+            "sampled_offers": steps - 2,
+            "sampled_fallbacks": steps - 2,
+            "offers": 2 * (steps - 2),
+            "fallbacks": 2 * (steps - 2),
+        })
+    return r
+
+
+def make_matrix(reps=1, configs=None):
+    rows = []
+    for cfg_name, cfg in CONFIGS.items():
+        if configs is not None and cfg_name not in configs:
+            continue
+        treatment = cfg["treatment"]
+        for r in range(1, reps + 1):
+            for order, cell in enumerate(
+                ["baseline", treatment, treatment, "baseline"], start=1
+            ):
+                receipt = make_receipt(cfg_name, cell, order=order, repetition=r)
+                if cell != "baseline":
+                    receipt["greedy_decode_tps"] *= 1.1
+                    receipt["sampled_decode_tps"] *= 1.05
+                rows.append(receipt)
+    return rows
+
+
+META = {
+    "timestamp": "20261216T052000Z",
+    "chip": "Apple M5 Ultra",
+    "gpu_cores": "80",
+    "ram_gb": "256",
+    "os_version": "macOS 27.2.1 (26B131)",
+    "swift_version": "Swift 6.4",
+    "git_rev": "90cc6e3f",
+    "git_dirty": "0",
+    "git_branch": "feat/w6n-gemma4-certified-head-v2-20261216",
+    "load": "0.5",
+    "model_dir": "/models/gemma-4-26b-8bit",
+    "weights_hash": "a" * 64,
+    "weights_files": "8",
+    "metallib_sha": "49145a2c" + "0" * 56,
+    "pins": "seed PINS.txt",
+    "steps": "128",
+    "prompt_tokens": "64",
+    "repeats": "1",
+    "filter": "Gemma4CertifiedHeadRealModelTests/testRealModelABBAReceiptV2",
+    "dry_run": False,
+}
+
+
+class ParserTests(unittest.TestCase):
+    def test_valid_matrix_passes(self):
+        rows = make_matrix(reps=2)
+        report, errors, mismatches = rep.build_report(rows, META)
+        self.assertEqual(errors, [])
+        self.assertEqual(mismatches, [])
+        self.assertIn("**PASS**", report)
+        self.assertNotIn("Not an M5 measurement", report)
+        self.assertIn("greedy-r4", report)
+        self.assertIn("temp-r4", report)
+        self.assertIn("fallback-r1", report)
+
+    def test_non_m5_and_dry_run_banners(self):
+        meta = dict(META, chip="Apple M3 Ultra", dry_run=True)
+        report, errors, mismatches = rep.build_report(make_matrix(), meta)
+        self.assertEqual(errors, [])
+        self.assertEqual(mismatches, [])
+        self.assertIn("Not an M5 measurement", report)
+        self.assertIn("DRY RUN / SELF-TEST", report)
+
+    def test_greedy_token_mismatch_detected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r2" and r["cell"] == "certified"
+                      and r["order"] == 2)
+        target["greedy_rows_tokens"][1][3] += 1
+        _, errors, mismatches = rep.build_report(rows, META)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("greedy-row1" in m[4] for m in mismatches))
+
+    def test_sampled_token_mismatch_detected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "temp-r1" and r["cell"] == "certified"
+                      and r["order"] == 3)
+        target["sampled_rows_tokens"][0][0] += 7
+        _, errors, mismatches = rep.build_report(rows, META)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("sampled-row0" in m[4] for m in mismatches))
+
+    def test_baseline_receipt_that_certified_rejected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["cell"] == "baseline")
+        target["certified_steps"] = 1
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("baseline cell took certified" in e for e in errors))
+
+    def test_certified_cell_without_certification_rejected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r4" and r["cell"] == "certified")
+        target["greedy_certified_steps"] = 0
+        target["greedy_certified"] = 0
+        target["greedy_certified_rows"] = 0
+        target["certified_steps"] = target["sampled_certified_steps"]
+        target["certified_rows"] = target["sampled_certified_rows"]
+        target["certified"] = target["sampled_certified"]
+        target["fallbacks"] = target["offers"] - target["certified"]
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("greedy path did not certify" in e for e in errors))
+
+    def test_temperature_cell_without_sampled_certification_rejected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "temp-r1" and r["cell"] == "certified")
+        target["sampled_certified_steps"] = 0
+        target["sampled_certified_rows"] = 0
+        target["sampled_offers"] = target["sampled_fallbacks"] = 4
+        target["sampled_certified"] = 0
+        target["certified_steps"] = target["greedy_certified_steps"]
+        target["certified_rows"] = target["greedy_certified_rows"]
+        target["offers"] = target["greedy_offers"] + target["sampled_offers"]
+        target["certified"] = target["greedy_certified"]
+        target["fallbacks"] = target["offers"] - target["certified"]
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("temperature-only path did not certify" in e for e in errors))
+
+    def test_fallback_contract_checked(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["cell"] == "fallback")
+        target["head_builds"] = 1
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("fallback cell built a certified head" in e for e in errors))
+        rows2 = make_matrix()
+        target2 = next(r for r in rows2 if r["cell"] == "fallback")
+        target2["fallbacks"] -= 1
+        _, errors2, _ = rep.build_report(rows2, META)
+        self.assertTrue(any("offers == fallbacks" in e for e in errors2))
+
+    def test_non_mirrored_order_rejected(self):
+        rows = make_matrix()
+        rows[0]["cell"], rows[3]["cell"] = rows[3]["cell"], rows[0]["cell"]
+        # Ensure a syntactically valid but non-mirrored sequence is rejected.
+        bad = make_matrix(configs=["greedy-r1"])
+        bad[0]["cell"], bad[1]["cell"] = "certified", "baseline"
+        _, errors, _ = rep.build_report(bad, META)
+        self.assertTrue(any("mirrored" in e or "orders" in e for e in errors))
+
+    def test_row_count_mismatch_rejected(self):
+        rows = make_matrix()
+        target = next(r for r in rows if r["config"] == "greedy-r4" and r["cell"] == "baseline")
+        target["greedy_rows_tokens"] = target["greedy_rows_tokens"][:2]
+        _, errors, _ = rep.build_report(rows, META)
+        self.assertTrue(any("expected 4" in e for e in errors))
+
+    def test_legacy_single_row_tokens_accepted(self):
+        rows = [make_receipt("greedy-r1", "baseline")]
+        del rows[0]["greedy_rows_tokens"]
+        del rows[0]["sampled_rows_tokens"]
+        rows[0]["greedy_tokens"] = row_tokens(1, "greedy")[0]
+        rows[0]["sampled_tokens"] = row_tokens(1, "sampled")[0]
+        rows_ok, err = rep.token_rows(rows[0], "greedy")
+        self.assertIsNone(err)
+        self.assertEqual(rows_ok, [rows[0]["greedy_tokens"]])
+
+    def test_cli_exit_codes_and_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            results = os.path.join(td, "results.jsonl")
+            meta_path = os.path.join(td, "meta.json")
+            out = os.path.join(td, "report.md")
+            with open(results, "w", encoding="utf-8") as fh:
+                for r in make_matrix():
+                    fh.write(json.dumps(r) + "\n")
+            with open(meta_path, "w", encoding="utf-8") as fh:
+                json.dump(META, fh)
+            proc = subprocess.run(
+                [sys.executable, PARSER, "--results", results, "--out", out, "--meta", meta_path],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(os.path.exists(out))
+            with open(out, encoding="utf-8") as fh:
+                self.assertIn("**PASS**", fh.read())
+            bad_rows = make_matrix()
+            bad_rows[5]["sampled_rows_tokens"][0][0] += 1
+            with open(results, "w", encoding="utf-8") as fh:
+                for r in bad_rows:
+                    fh.write(json.dumps(r) + "\n")
+            proc = subprocess.run(
+                [sys.executable, PARSER, "--results", results, "--out", out, "--meta", meta_path],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("token mismatch", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
