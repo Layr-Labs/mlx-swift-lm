@@ -335,13 +335,15 @@ extension SchedulerV2 {
         unmaterializedPrefixAdoption: Bool = false,
         mirrorsSpeculationDepth: Bool = false
     ) -> CBv2FirstTokenWorkProjection {
-        // The projection does not model the opt-in prompt-row ceiling, so it
-        // refuses to forecast under it.
+        // The projection does not model the opt-in prompt-row ceiling or the
+        // mixed-step single-prompt-chunk quantum with its finishing claim, so
+        // it refuses to forecast under them.
         guard config.maxConcurrentPartialPrefills == 1,
             config.maxConcurrentRequests > 0,
             config.maxBatchedTokensPerStep > 0,
             config.prefillChunkSize > 0,
-            (config.maxPrefillRowsPerStep ?? 0) <= 0
+            (config.maxPrefillRowsPerStep ?? 0) <= 0,
+            !config.mixedStepSinglePromptChunk
         else {
             return .unbounded(reason: .unsupportedScheduler)
         }

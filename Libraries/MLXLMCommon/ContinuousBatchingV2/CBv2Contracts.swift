@@ -966,6 +966,26 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Opt-in mixed-step prompt-chunk quantum (see `SchedulerV2`): while
+    /// decode-ready running rows are live, an ordinary text prompt row gets
+    /// prompt work in a plan only when its whole next chunk fits one plain
+    /// chunk's token allowance (`prefillChunkSize`), so a mixed step's prompt
+    /// work never sums two or more prompt rows into one longer decode pause.
+    /// A chunk that does not fit the allowance waits untouched (no trim, no
+    /// optimistic advance) and keeps its position. A text finishing prompt
+    /// that would have shared a running prompt row's step claims its own step
+    /// instead (`SchedulerV2.mixedFinishingClaim`), ahead of the continuing
+    /// mid-prefill row for at most
+    /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` steps per mid-prefill
+    /// row, beside one reserved token for every decode row. Its chunk is the
+    /// exact cut the mixed plan that deferred it computed, so chunk geometry
+    /// and per-row arithmetic are unchanged. Pure-prefill plans (no decode
+    /// rows) keep the parent path unchanged; multimodal rows, prefix-reuse
+    /// plans, demanded-checkpoint cuts and fixed-grid models keep the parent
+    /// path. Off unless `DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK` is on;
+    /// a host may also set it here.
+    public var mixedStepSinglePromptChunk: Bool =
+        CBv2SchedulerConfig.envMixedStepSinglePromptChunk
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1012,6 +1032,20 @@ public struct CBv2SchedulerConfig: Sendable {
 
     static func finishingPromptLaneOnGrid(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID"] else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK`: `1`, `true`, `yes` or
+    /// `on` (trimmed, any case) turns `mixedStepSinglePromptChunk` on; unset
+    /// or any other value leaves it off. Read once per process.
+    public static let envMixedStepSinglePromptChunk = mixedStepSinglePromptChunkOn(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func mixedStepSinglePromptChunkOn(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK"] else {
             return false
         }
         return ["1", "true", "yes", "on"].contains(
