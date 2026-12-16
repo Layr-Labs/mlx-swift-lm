@@ -452,7 +452,7 @@ extension SchedulerV2 {
             speculationDraftTokenUpperBound
             ?? (speculationPlanner == nil ? 0 : CBv2MTPConfig.testedMaxDraftTokens)
         let verifyWidth = Self.projectionAdd(1, max(0, drafts))
-        var cadenceSteps = 0
+        var launchedDecodeWidth = 0
 
         // A sliced step prepays its decode-only spacing. Still simulate those
         // steps for cursor and capacity changes, but charge their time once.
@@ -515,6 +515,7 @@ extension SchedulerV2 {
                 }
             }
             var steps = 1
+            if !future { launchedDecodeWidth = widestDecode }
             if sliceTurns > 0 {
                 // Any turn may share with a full verify cohort, even on an idle
                 // slot. Replace this step's predicted decode, don't add it twice.
@@ -523,11 +524,9 @@ extension SchedulerV2 {
                     let holds = Self.projectionMultiply(
                         sliceTurns - (samplesTarget ? 1 : 0), decodeStepsBetweenChunks),
                     let total = Self.projectionAdd(sliceTurns, holds),
-                    let cumulative = Self.projectionAdd(cadenceSteps, total),
                     let perStep = Self.projectionMultiply(decodeRows, width),
                     let tokens = Self.projectionMultiply(perStep, total)
                 else { return false }
-                cadenceSteps = cumulative
                 widestDecode = width
                 steps = total
                 decodeTokens = tokens
@@ -605,12 +604,15 @@ extension SchedulerV2 {
                     else { return .unbounded(reason: .projectionArithmetic) }
                 }
             }
-            if cadenceSteps > 0 {
-                // Hold the snapshot through the peak. Each potential decoder
-                // can retain every verify, up to its output budget plus scratch.
-                guard let width = verifyWidth,
-                    let growth = Self.projectionMultiply(cadenceSteps, width)
+            if slicing {
+                // A slow row can hold a slot while a survivor accepts every draft.
+                // Include launched work, slot waits and holds even on whole fallback.
+                guard let ceiling = verifyWidth,
+                    let futureGrowth = Self.projectionMultiply(projectedSteps, ceiling),
+                    let growth = Self.projectionAdd(
+                        futureGrowth, max(0, launchedDecodeWidth - ceiling))
                 else { return .unbounded(reason: .projectionArithmetic) }
+                let width = max(ceiling, launchedDecodeWidth)
                 projectedCapacityOperations.removeAll {
                     if case .release = $0 { return true }
                     return false
@@ -619,7 +621,12 @@ extension SchedulerV2 {
                     let generated = max(1, rec.generatedTokenCount)
                     guard rec.request.maxTokens > generated else { continue }
                     let remaining = rec.request.maxTokens - generated
-                    let count = min(growth, Self.projectionAdd(remaining, width - 1) ?? Int.max)
+                    let peak = min(growth, Self.projectionAdd(remaining, width - 1) ?? Int.max)
+                    // The trace already retains one position per confirmed decode.
+                    // Retired rows reached their output cap; their release was withheld.
+                    let final = rows[rec.id]?.generatedTokens ?? rec.request.maxTokens
+                    let count = peak - max(0, final - generated)
+                    guard count > 0 else { continue }
                     let start = rec.request.promptTokens.count
                     let tokens = rec.capacityTokensForChunk(start: start, count: count)
                     let bytes =

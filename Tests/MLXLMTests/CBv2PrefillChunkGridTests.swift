@@ -626,6 +626,65 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         return (s, ledger)
     }
 
+    func testSlotWaitRetainsAcceptedDraftsThroughWholeFallback() throws {
+        for grid in [2_048, 4_096] {
+            for capacity in [850, 1_200] {
+                let (s, ledger) = pressureScheduler(grid: grid, tokens: capacity)
+                s.projectsCheckpointGrid = true
+                let slow = try enqueue(s, length: 10, maxTokens: 151)
+                let survivor = try enqueue(s, length: 10, maxTokens: 800)
+                CBv2SchedSim.confirm(s, plan: s.plan())
+                s.speculationPlanner = { [weak s] row in
+                    if let a = s?.record(for: slow.id), a.generatedTokenCount >= 148 { return 0 }
+                    return row.request.maxTokens - row.generatedTokenCount >= 4 ? 3 : 0
+                }
+                let target = try enqueue(s, length: 321)
+                let row = try XCTUnwrap(s.record(for: target.id))
+                func check(_ launched: CBv2StepPlan? = nil) throws {
+                    defer { row.requiresWholePrefill = false }
+                    for whole in [false, true] {
+                        row.requiresWholePrefill = whole
+                        guard
+                            case .bounded(let work, let ops) = s.firstTokenWorkProjection(
+                                for: target.id, inFlightAssignments: launched?.assignments ?? [],
+                                mirrorsSpeculationDepth: true)
+                        else { return XCTFail("missing slot wait forecast") }
+                        XCTAssertEqual(work.scheduledSteps, whole ? 152 : 171)
+                        XCTAssertEqual(
+                            ledger.canGuarantee(projectedOperations: ops), capacity == 1_200)
+                    }
+                }
+                try check()
+                var firstAssignment: Int?
+                for step in 1 ... 203 {
+                    let plan = s.plan()
+                    XCTAssertTrue(plan.preemptions.isEmpty)
+                    if step == 1 { try check(plan) }
+                    if tokens(plan, target.id) > 0 {
+                        firstAssignment = step
+                        break
+                    }
+                    for (id, count) in plan.assignments {
+                        let accepted = id == slow.id ? 1 : count
+                        if accepted < count { s.rollbackComputed(id: id, tokens: count - accepted) }
+                        s.markPendingSamples(counts: [(id, accepted)])
+                        for _ in 0 ..< accepted { s.recordSampled(id: id, token: 4) }
+                        let decoder = try XCTUnwrap(s.record(for: id))
+                        if decoder.generatedTokenCount >= decoder.request.maxTokens {
+                            s.finish(id: id, reason: .length)
+                            ledger.releaseAll(id: id)
+                        }
+                    }
+                    if step == 150 {
+                        XCTAssertEqual(ledger.bytesReserved, 601 * 4)
+                        XCTAssertNotNil(s.record(for: survivor.id))
+                    }
+                }
+                XCTAssertEqual(firstAssignment, capacity == 850 ? 203 : 151)
+            }
+        }
+    }
+
     func testGuaranteeCoversDecoderGrowthUntilCellCompletion() throws {
         for grid in [2_048, 4_096] {
             for tokens in [340, 512] {
