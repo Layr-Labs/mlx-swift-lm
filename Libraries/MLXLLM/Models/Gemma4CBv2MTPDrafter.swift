@@ -76,6 +76,23 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     public var supportsEarlyDraftSubmission: Bool { true }
 
+    /// Opt in with `DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION=1/true/yes/on`:
+    /// paged full-attention layers (head dim 512, GQA 8) verify a rectangular
+    /// window with one multi-query pass (`PagedMTPBatchedColumns`) instead of one
+    /// decode dispatch per column. Sliding-windowed layers keep the per-column
+    /// path; unset or off restores the parent per-column attention.
+    static let batchedAttentionKey = "DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION"
+    static let batchedAttention: Bool = batchedAttentionOptIn(
+        environment: ProcessInfo.processInfo.environment)
+    static func batchedAttentionOptIn(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment[batchedAttentionKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+    public var prefersBatchedRectangularAttention: Bool { Self.batchedAttention }
+
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")
         let positionOffset = Gemma4.PositionOffset.batch(
