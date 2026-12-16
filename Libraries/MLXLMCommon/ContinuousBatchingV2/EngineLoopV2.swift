@@ -497,6 +497,11 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// work. false keeps it to decode work (MTP rounds, decode-only steps).
     /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL` (unset: false; `1`: true).
     public var layerSubmissionIncludesPrefill: Bool? = nil
+    /// Whether a positive-depth MTP plan that holds both carry-ready rows and
+    /// rows that must seed keeps its selected depth: carry-ready rows verify
+    /// while carry-missing rows seed in the same step (`CBv2MTPMixedCarryRounds`).
+    /// nil takes `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` (unset: off).
+    public var mtpMixedCarryRounds: Bool? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,

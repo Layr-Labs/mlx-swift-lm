@@ -323,6 +323,12 @@ def:
             several drafting rows takes the depth with the most committed tokens per round cost over the
             whole rectangle, and each target-only step relaxes a row's acceptance estimate toward the
             prior (`DARKBLOOM_CBV2_MTP_BATCH_DEPTH=0` restores the minimum of the rows' own depths).
+            `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS=1/true/yes/on` (off by default) keeps a positive-depth
+            plan's selected depth when it mixes carry-ready rows with rows that must seed: carry-ready rows
+            verify their round while carry-missing rows (for example a delayed arrival or a row whose
+            restored-prefix assistant history still lacks a carry) decode as seeds in the same step.
+            Every emitted token stays target-authoritative; unset or any other value restores the parent
+            synchronized seed step byte for byte.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/**"
             - "Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift"
@@ -334,6 +340,7 @@ def:
             - "changelog.d/cbv2-mtp-logprob-rows.md"
             - "changelog.d/mtp-logit-bias-rows.md"
             - "changelog.d/mtp-batch-depth.md"
+            - "changelog.d/cbv2-mtp-mixed-carry-rounds.md"
         - title: "Engine v2 contract docs"
           description: |
             The architecture, per-area contract specs (core runtime, scheduler, paged backend, prefix
