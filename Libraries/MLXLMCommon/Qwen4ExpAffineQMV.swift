@@ -733,7 +733,8 @@ public enum Qwen4ExpAffineQMV: Sendable {
         else { return nil }
         let inputDim = sharedX.dim(-1)
         let outputDim = shared.weight.dim(0)
-        guard !(allowFlashNextGeometry && topK == 10)
+        guard
+            !(allowFlashNextGeometry && topK == 10)
                 || (outputDim == 2_560 && inputDim == 640),
             sharedX.size == rows * inputDim, routedX.size == rows * topK * inputDim,
             indices.size == rows * topK, scores.size == rows * topK, gate.size == rows,

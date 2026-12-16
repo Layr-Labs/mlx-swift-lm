@@ -485,7 +485,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
     ) throws {
         let text = try source(sourceName)
         let arguments = try callArguments(text, marker: marker, occurrence: occurrence)
-        XCTAssertFalse(arguments.isEmpty, "\(sourceName): missing call \(marker)", file: file, line: line)
+        XCTAssertFalse(
+            arguments.isEmpty, "\(sourceName): missing call \(marker)", file: file, line: line)
         XCTAssertTrue(
             arguments.contains("decodeSelector: \(decodeExpression)"),
             "\(sourceName): \(marker) must forward decodeSelector: \(decodeExpression); got \(arguments)",
@@ -511,10 +512,12 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
         // parent (false, false), irrespective of the model's resolved flags.
         XCTAssertEqual(
             Qwen4ExpDecodeSelector.forwardedFlags(
-                decodeSelector: true, selectorV2: true, forwarding: false).decodeSelector, false)
+                decodeSelector: true, selectorV2: true, forwarding: false
+            ).decodeSelector, false)
         XCTAssertEqual(
             Qwen4ExpDecodeSelector.forwardedFlags(
-                decodeSelector: true, selectorV2: true, forwarding: false).selectorV2, false)
+                decodeSelector: true, selectorV2: true, forwarding: false
+            ).selectorV2, false)
         // Flag on: pass the resolved flags through.
         let both = Qwen4ExpDecodeSelector.forwardedFlags(
             decodeSelector: true, selectorV2: true, forwarding: true)
@@ -528,14 +531,16 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
             XCTAssertFalse(Qwen4ExpDecodeSelector.forwardingEnabledInProcess)
             XCTAssertFalse(
                 Qwen4ExpDecodeSelector.forwardedFlags(
-                    decodeSelector: true, selectorV2: true).decodeSelector)
+                    decodeSelector: true, selectorV2: true
+                ).decodeSelector)
         } else {
             XCTAssertEqual(
                 Qwen4ExpDecodeSelector.forwardingEnabledInProcess,
                 ProcessInfo.processInfo.environment[key] == "1")
             XCTAssertEqual(
                 Qwen4ExpDecodeSelector.forwardedFlags(
-                    decodeSelector: true, selectorV2: true).decodeSelector,
+                    decodeSelector: true, selectorV2: true
+                ).decodeSelector,
                 ProcessInfo.processInfo.environment[key] == "1")
         }
         XCTAssertTrue(
@@ -581,7 +586,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
             "Qwen4Exp decode call must forward selectorV2: selectorV2; got \(decodeArguments)")
         XCTAssertFalse(
             decodeArguments.contains("decodeSelector: decodeSelector"),
-            "Qwen4Exp decode call must preserve the parent decodeSelector flag; got \(decodeArguments)")
+            "Qwen4Exp decode call must preserve the parent decodeSelector flag; got \(decodeArguments)"
+        )
         try expectForwarded(
             "Libraries/MLXLLM/Models/Qwen4ExpQSACrossover.swift",
             marker: "attendDecode(")
@@ -607,7 +613,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
             qsaSource, marker: "var selectedBlockRows = verifySelectedBlocks(")
         XCTAssertTrue(
             verifyArguments.contains("decodeSelector: decodeSelector, selectorV2: selectorV2"),
-            "attendVerify must forward both selector flags to verifySelectedBlocks; got \(verifyArguments)")
+            "attendVerify must forward both selector flags to verifySelectedBlocks; got \(verifyArguments)"
+        )
     }
 
     // MARK: PagedLayerCache compact selected writes (T2-04-F1, T2-07-F2)
@@ -619,8 +626,10 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
     }
 
     private func pagedFixture() throws
-        -> (backend: PagedKVBackend, states: [CBv2SequenceKV?], row: PagedSequenceKV,
-            cache: PagedLayerCache)
+        -> (
+            backend: PagedKVBackend, states: [CBv2SequenceKV?], row: PagedSequenceKV,
+            cache: PagedLayerCache
+        )
     {
         let kind = CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)
         let backend = try PagedKVBackend(
@@ -746,7 +755,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
     /// Wrapping a compact selected-block write in a layer-submission scope
     /// leaves its gathered bytes and row position identical to the parent call.
     func testLayerSubmissionScopeKeepsCompactSelectedGatherBytes() throws {
-        func run(scoped: Bool, seed: UInt64) throws -> (keys: [UInt8], values: [UInt8], offset: Int) {
+        func run(scoped: Bool, seed: UInt64) throws -> (keys: [UInt8], values: [UInt8], offset: Int)
+        {
             let fixture = try pagedFixture()
             defer {
                 Stream.gpu.synchronize()
@@ -818,7 +828,9 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
         var search = body.startIndex
         for part in parts {
             guard let range = body.range(of: part, range: search ..< body.endIndex) else {
-                XCTFail("\(label): missing or out of order `\(part)` in \(body)", file: file, line: line)
+                XCTFail(
+                    "\(label): missing or out of order `\(part)` in \(body)", file: file, line: line
+                )
                 return
             }
             search = range.upperBound
@@ -830,7 +842,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
     func testCompactSelectedWritesEmitBoundaryBeforeMirrorDropAndWrite() throws {
         let source = try source(
             "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedLayerCache.swift")
-        let kvBody = try functionBody(source, signature: "public func qwen4UpdateAndGatherSelectedKV(")
+        let kvBody = try functionBody(
+            source, signature: "public func qwen4UpdateAndGatherSelectedKV(")
         XCTAssertFalse(kvBody.isEmpty)
         requireOrdered(
             kvBody,
@@ -841,7 +854,8 @@ final class Qwen4SelectorForwardingParityTests: XCTestCase {
             "qwen4UpdateAndGatherSelectedKV")
         for occurrence in 0 ..< 2 {
             let body = try functionBody(
-                source, signature: "public func qwen4UpdateAndGatherSelectedBlocks(", occurrence: occurrence)
+                source, signature: "public func qwen4UpdateAndGatherSelectedBlocks(",
+                occurrence: occurrence)
             XCTAssertFalse(body.isEmpty, "missing selected-blocks overload \(occurrence)")
             requireOrdered(
                 body,

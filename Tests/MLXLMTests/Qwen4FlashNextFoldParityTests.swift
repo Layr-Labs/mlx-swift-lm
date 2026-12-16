@@ -153,7 +153,8 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
         XCTAssertTrue(qualified("qwen4_exp_text", 2_560, 640, 512, 10, 17))
         // Model type must be qwen4_exp*.
         for model in ["qwen4_moe", "qwen4_moe_text", "qwen3_5_moe", "qwen4", nil] as [String?] {
-            XCTAssertFalse(qualified(model, 2_560, 640, 512, 10, 17), "model \(String(describing: model))")
+            XCTAssertFalse(
+                qualified(model, 2_560, 640, 512, 10, 17), "model \(String(describing: model))")
         }
         // Every Flash-Next geometry parameter is required.
         XCTAssertFalse(qualified("qwen4_exp", 2_048, 640, 512, 10, 17))
@@ -502,7 +503,8 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
                             allowFlashNextGeometry: true)
                     }
                 }
-                let value = try XCTUnwrap(output, "Flash-Next tail variant \(variant.name) declined")
+                let value = try XCTUnwrap(
+                    output, "Flash-Next tail variant \(variant.name) declined")
                 eval(value)
                 assertBitIdentical(value, accepted, "Flash-Next tail variant \(variant.name)")
             }
@@ -522,7 +524,8 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
             Qwen4ExpCompiledMoE.$enabledOverride.withValue(false) {
                 Qwen4ExpMoEDecodeFolds.$enabledOverride.withValue(true) {
                     Qwen4ExpMoEDecodeFolds.$flashNextOverride.withValue(flag) {
-                        Qwen4ExpMoEDecodeFolds.$flashNextQualificationOverride.withValue(qualified) {
+                        Qwen4ExpMoEDecodeFolds.$flashNextQualificationOverride.withValue(qualified)
+                        {
                             block(x)
                         }
                     }
@@ -543,7 +546,8 @@ final class Qwen4FlashNextFoldParityTests: XCTestCase {
             assertBitIdentical(folded, parent, "Flash-Next block rows=\(rows)")
             if rows <= 6 {
                 XCTAssertGreaterThan(counts.front, 0, "rows=\(rows) must fold the front")
-                XCTAssertGreaterThan(counts.tail + counts.combine, 0, "rows=\(rows) must fold tail/combine")
+                XCTAssertGreaterThan(
+                    counts.tail + counts.combine, 0, "rows=\(rows) must fold tail/combine")
             } else {
                 XCTAssertEqual(counts.front, 0, "rows=7 must stay on the parent path")
                 XCTAssertEqual(counts.tail, 0, "rows=7 must stay on the parent path")
