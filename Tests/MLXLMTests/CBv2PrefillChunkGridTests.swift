@@ -102,29 +102,33 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
 
     func testProjectionRefusesUnpricedLayerTurnsOnBothGrids() throws {
         for grid in [2_048, 4_096] {
-            for width in [320, 321] {
-                let s = scheduler(alignment: nil, budget: grid, chunk: grid, partialPrefills: 1)
-                s.fixedPrefillChunkGrid = grid
-                s.disarmsSoloStripe = true
-                s.projectsCheckpointGrid = true
-                s.mixedPrefillLayers = 2
-                _ = try decodingRow(s)
-                let prompt = try enqueue(s, length: width)
-                let forecast = s.firstTokenWorkProjection(for: prompt.id)
-                if width == 320 {
-                    guard case .bounded(let work, _) = forecast else {
-                        return XCTFail("a short first cell stays whole")
+            for authenticated in [false, true] {
+                for width in [320, 321] {
+                    let s = scheduler(
+                        alignment: nil, budget: grid, chunk: grid, partialPrefills: 1, mixedCap: 256
+                    )
+                    s.fixedPrefillChunkGrid = grid
+                    s.disarmsSoloStripe = true
+                    s.projectsCheckpointGrid = authenticated
+                    s.mixedPrefillLayers = 2
+                    _ = try decodingRow(s)
+                    let prompt = try enqueue(s, length: width)
+                    let forecast = s.firstTokenWorkProjection(for: prompt.id)
+                    XCTAssertEqual(tokens(s.plan(), prompt.id), width)
+                    if width == 320 {
+                        guard case .bounded(let work, _) = forecast else {
+                            return XCTFail("a short first cell stays whole")
+                        }
+                        XCTAssertEqual(work.scheduledSteps, 1)
+                    } else {
+                        XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                        let row = try XCTUnwrap(s.record(for: prompt.id))
+                        row.numComputedTokens = 0
+                        row.prefillSlice = CBv2PrefillLayerSlice(width: width)
+                        XCTAssertEqual(
+                            s.firstTokenWorkProjection(for: row.id),
+                            .unbounded(reason: .unsupportedScheduler))
                     }
-                    XCTAssertEqual(work.scheduledSteps, 1)
-                } else {
-                    XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
-                    _ = s.plan()
-                    let row = try XCTUnwrap(s.record(for: prompt.id))
-                    row.numComputedTokens = 0
-                    row.prefillSlice = CBv2PrefillLayerSlice(width: width)
-                    XCTAssertEqual(
-                        s.firstTokenWorkProjection(for: row.id),
-                        .unbounded(reason: .unsupportedScheduler))
                 }
             }
         }

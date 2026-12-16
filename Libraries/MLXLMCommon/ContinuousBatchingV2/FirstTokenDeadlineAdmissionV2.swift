@@ -551,7 +551,8 @@ extension SchedulerV2 {
         var runningIDs = running.map(\.id)
         var waitingIDs = waiting.map(\.id)
         let claimGrid =
-            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid)
+            (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid
+                || mixedPrefillLayers > 0)
                 && disarmsSoloStripe
                 && prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
@@ -1338,14 +1339,18 @@ extension SchedulerV2 {
             }
             // The token-only forecast cannot bound repeated layer turns.
             // A one-token prompt tail can also be an MTP seed beside a cell.
-            if mixedPrefillLayers > 0, assignments.count > 1,
-                assignments.contains(where: { $0.decodeCount > 0 || $0.count == 1 }),
-                assignments.contains(where: {
-                    CBv2PrefillLayerSlice.exceedsBudget(
-                        start: $0.startComputedTokens, width: $0.prefillCount)
-                })
-            {
-                return .unbounded(reason: .unsupportedScheduler)
+            if mixedPrefillLayers > 0, assignments.count > 1 {
+                let sharing = assignments.contains {
+                    $0.decodeCount > 0
+                        || ($0.count == 1 && $0.startComputedTokens == $0.knownTokensBeforeStep - 1)
+                }
+                for cell in assignments where cell.prefillCount > 1 {
+                    guard let row = record(for: cell.id),
+                        !canSlicePrefill(
+                            row, start: cell.startComputedTokens, width: cell.prefillCount,
+                            sharing: sharing)
+                    else { return .unbounded(reason: .unsupportedScheduler) }
+                }
             }
             for assignment in assignments {
                 guard

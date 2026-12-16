@@ -533,9 +533,8 @@ extension EngineLoopV2 {
                 let stride = scheduler.mixedPrefillLayers
                 let sharing = stride > 0 && work.contains { $0.isDecode || $0.carry != nil }
                 if rec.prefillSlice != nil
-                    || (sharing
-                        && CBv2PrefillLayerSlice.exceedsBudget(start: row.start, width: row.count)
-                        && positions == nil
+                    || (scheduler.canSlicePrefill(
+                        rec, start: row.start, width: row.count, sharing: sharing)
                         && multimodal == nil
                         && CBv2NativePagedMTPWork.current == nil)
                 {
