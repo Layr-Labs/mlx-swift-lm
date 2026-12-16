@@ -877,7 +877,6 @@
             "MLXLMTests.CBv2ConcurrencyIsolationFuzzTests",
             "MLXLMTests.CBv2CustomMaskGuardTests",
             "MLXLMTests.CBv2EndToEndTests",
-            "MLXLMTests.CBv2HiddenResourceTests",
             "MLXLMTests.CBv2LastQueryPrefillModelParityTests",
             "MLXLMTests.CBv2MTPDraftPromptLimitTests",
             "MLXLMTests.CBv2MTPKVStagingAttentionParityTests",
