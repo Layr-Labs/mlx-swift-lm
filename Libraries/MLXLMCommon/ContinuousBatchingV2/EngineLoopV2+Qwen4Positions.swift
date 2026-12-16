@@ -30,10 +30,26 @@ extension EngineLoopV2 {
         ids: [CBv2RequestID], positionIds: MLXArray?,
         operation: () throws -> Result
     ) rethrows -> Result {
+        if qwen4DecodeTextPositionsActive,
+            layerKinds.contains(where: { $0.qwen4IndexerCompressRatio != nil })
+        {
+            guard positionIds != nil else { return try operation() }
+            return try CBv2Qwen4PositionTextScope.$current.withValue(
+                CBv2Qwen4PositionTextScope.classify(positionIds)
+            ) {
+                try withQwen4ExplicitRows(ids: ids, operation: operation)
+            }
+        }
         guard positionIds != nil, ids.count > 1,
             layerKinds.contains(where: { $0.qwen4IndexerCompressRatio != nil })
         else { return try operation() }
+        return try withQwen4ExplicitRows(ids: ids, operation: operation)
+    }
 
+    private func withQwen4ExplicitRows<Result>(
+        ids: [CBv2RequestID], operation: () throws -> Result
+    ) rethrows -> Result {
+        guard ids.count > 1 else { return try operation() }
         let explicit = ids.map { id -> Bool in
             guard let record = scheduler.record(for: id) else {
                 preconditionFailure("Qwen4 position binding requires every scheduled request")
@@ -41,6 +57,42 @@ extension EngineLoopV2 {
             return record.request.positionState != nil
         }
         return try CBv2Qwen4PositionScope.withExplicitRows(explicit, operation: operation)
+    }
+}
+
+/// Per-forward canonical text-position classification for a batch-one Qwen4
+/// M-RoPE positions tensor. `Qwen4ExpTextPositions.canonicalText` evaluates the
+/// plane-equality test on the GPU; classifying once at the engine's position
+/// scope lets every full-attention layer read the host verdict without
+/// another `.item` synchronization inside the forward graph.
+public enum CBv2Qwen4PositionTextScope {
+    public struct Classification: Sendable, Equatable {
+        public let length: Int
+        public let isText: Bool
+    }
+
+    @TaskLocal public static var current: Classification?
+
+    /// Classifies the batch-one shapes `Qwen4ExpTextPositions.canonicalText`
+    /// can decide without a row slice: canonical text `[1, length]` and
+    /// three-plane `[3, 1, length]`, whose planes are compared once here.
+    /// Batched `[B, length]` and `[3, B, length]` tensors return nil so
+    /// callers keep their per-row check.
+    public static func classify(_ positionIds: MLXArray?) -> Classification? {
+        guard let positionIds else { return nil }
+        if positionIds.ndim == 2, positionIds.dim(0) == 1 {
+            return Classification(length: positionIds.dim(1), isText: true)
+        }
+        guard positionIds.ndim == 3, positionIds.dim(0) == 3,
+            positionIds.dim(1) == 1
+        else { return nil }
+        let length = positionIds.dim(2)
+        let first = positionIds[0]
+        let plane = first.ndim == 2 ? first[0, 0...] : first
+        let row = plane.reshaped([1, length])
+        let same1 = all(equal(positionIds[1].reshaped([1, length]), row)).item(Bool.self)
+        let same2 = all(equal(positionIds[2].reshaped([1, length]), row)).item(Bool.self)
+        return Classification(length: length, isText: same1 && same2)
     }
 }
 
