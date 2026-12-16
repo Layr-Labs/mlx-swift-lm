@@ -1887,7 +1887,7 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         for l in 0 ..< args.numHiddenLayers {
             let prefix = "model.layers.\(l)"
             for (src, dst) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                for suffix in ["weight", "scales"] {
+                for suffix in ["weight", "scales", "biases"] {
                     let key0 = "\(prefix).ffn.experts.0.\(src).\(suffix)"
                     if w[key0] != nil {
                         let stacked = (0 ..< args.nRoutedExperts).compactMap {
@@ -1906,7 +1906,7 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
             for i in 0 ..< args.numNextnPredictLayers {
                 let prefix = "mtp.\(i).block.ffn.experts"
                 for (src, dst) in [("w1", "gate_proj"), ("w2", "down_proj"), ("w3", "up_proj")] {
-                    for suffix in ["weight", "scales"] {
+                    for suffix in ["weight", "scales", "biases"] {
                         let key0 = "\(prefix).0.\(src).\(suffix)"
                         if w[key0] != nil {
                             let stacked = (0 ..< args.nRoutedExperts).compactMap {
