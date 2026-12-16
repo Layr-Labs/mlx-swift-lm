@@ -76,6 +76,14 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     public var supportsEarlyDraftSubmission: Bool { true }
 
+    /// Full-attention layers use `PagedMultiQueryAttention` (single KV scan
+    /// across the verify columns); sliding-window layers fall through to
+    /// `attendColumnsAsDecodeRows` (one segmented decode dispatch for all
+    /// `B * L` columns instead of `L` serial dispatches).
+    public var prefersBatchedRectangularAttention: Bool { true }
+
+    public var batchesVerifyColumnsAsDecodeRows: Bool { true }
+
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")
         let positionOffset = Gemma4.PositionOffset.batch(

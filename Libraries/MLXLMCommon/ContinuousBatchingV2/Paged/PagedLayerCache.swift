@@ -1596,19 +1596,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
             return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
         }
-        if mtpBatchesRectangularColumnsAsRows, tableProvider == nil, let keys, let values,
-            let output = attendColumnsAsDecodeRows(
-                queries: queries, keys: keys, values: values, rows: rows, scale: scale,
-                sinks: sinks)
-        {
-            return output
-        }
-        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, rows.count > 1,
-            let keys, let values
+        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, tableProvider == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil,
+            rows.count > 1, let keys, let values,
+            keys.dim(0) == rows.count, keys.dim(2) == l, values.shape == keys.shape
         {
             // A cohort: each row's window as its own batched-columns call (one
             // chunk write and one multi-query pass per row instead of one
-            // decode dispatch per column).
+            // decode dispatch per column). Checked before `attendColumnsAsDecodeRows`
+            // so full-attention layers share one KV scan per row when a drafter
+            // opts into both paths.
             let groups = rows.map { pool.group($0.groupKey) }
             let perRow = rows.indices.map { index in
                 (
@@ -1618,8 +1616,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 )
             }
             if rows.indices.allSatisfy({
-                PagedMTPBatchedColumns.eligible(
-                    queries: perRow[$0].queries, row: rows[$0], group: groups[$0])
+                keys.dtype == groups[$0].dtype && values.dtype == groups[$0].dtype
+                    && PagedMTPBatchedColumns.eligible(
+                        queries: perRow[$0].queries, row: rows[$0], group: groups[$0])
             }) {
                 var outputs: [MLXArray] = []
                 outputs.reserveCapacity(rows.count)
@@ -1635,28 +1634,41 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                             params: params(scale: scale),
                             softcap: attentionSoftcap != nil, source: pool.kernelSource,
                             dispatchCache: segmentDispatchCache))
+                    if pool.writeValidation.isFaulted { return faultOutput(queries) }
                     if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
                 }
                 return concatenated(outputs, axis: 0)
             }
         }
-        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, rows.count == 1,
-            let keys, let values
+        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, tableProvider == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil,
+            rows.count == 1, let keys, let values,
+            keys.dim(0) == 1, keys.dim(2) == l, values.shape == keys.shape
         {
             let group = pool.group(rows[0].groupKey)
-            if PagedMTPBatchedColumns.eligible(queries: queries, row: rows[0], group: group) {
+            if keys.dtype == group.dtype, values.dtype == group.dtype,
+                PagedMTPBatchedColumns.eligible(queries: queries, row: rows[0], group: group)
+            {
                 mtpBatchedAttentionCalls += 1
                 let before = PagedMultiQueryAttention.dispatches
-                defer {
-                    if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
-                }
-                return PagedMTPBatchedColumns.attend(
+                let output = PagedMTPBatchedColumns.attend(
                     queries: queries, keys: keys, values: values,
                     row: rows[0], group: group, sinks: preparedSinks(sinks),
                     params: params(scale: scale),
                     softcap: attentionSoftcap != nil, source: pool.kernelSource,
                     dispatchCache: segmentDispatchCache)
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
+                if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
+                return output
             }
+        }
+        if mtpBatchesRectangularColumnsAsRows, tableProvider == nil, let keys, let values,
+            let output = attendColumnsAsDecodeRows(
+                queries: queries, keys: keys, values: values, rows: rows, scale: scale,
+                sinks: sinks)
+        {
+            return output
         }
         outputs.reserveCapacity(l)
         for t in 0 ..< l {

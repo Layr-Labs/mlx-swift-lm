@@ -916,6 +916,16 @@ extension Gemma4: LoRAModel {
     public var loraLayers: [Module] { languageModel.decoderLayers }
 }
 
+extension Gemma4: CBv2ModelCapabilityProviding {
+    public var cbv2Capabilities: CBv2ModelCapabilities { languageModel.cbv2Capabilities }
+}
+
+extension Gemma4: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { languageModel.cbv2WakesIdleEngine }
+    public var cbv2IdleWakeLongBackoff: Bool { languageModel.cbv2IdleWakeLongBackoff }
+    public var cbv2IdleWakeCoalesce: Bool { languageModel.cbv2IdleWakeCoalesce }
+}
+
 // MARK: - External vision-embedding seam (CBv2 multimodal prefill)
 
 extension Gemma4 {
