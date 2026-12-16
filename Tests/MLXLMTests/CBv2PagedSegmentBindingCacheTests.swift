@@ -29,11 +29,18 @@ struct CBv2PagedSegmentBindingCacheTests {
                     * segmentPages))
     }
 
-    private func makeRow(_ backend: PagedKVBackend, maxLength: Int = 2048) throws -> (
-        state: [CBv2SequenceKV?], row: PagedSequenceKV
-    ) {
-        let state = try backend.makeSequenceState(
-            layerKinds: [kind], promptLength: 0, maxLength: maxLength)
+    private func makeRow(
+        _ backend: PagedKVBackend, maxLength: Int = 2048, reservedTokens: Int? = nil
+    ) throws -> (state: [CBv2SequenceKV?], row: PagedSequenceKV) {
+        let state =
+            if let reservedTokens {
+                try backend.makeSequenceState(
+                    layerKinds: [kind], promptLength: 0, maxLength: maxLength,
+                    reservedTokens: reservedTokens)
+            } else {
+                try backend.makeSequenceState(
+                    layerKinds: [kind], promptLength: 0, maxLength: maxLength)
+            }
         return (state, try #require(state[0] as? PagedSequenceKV))
     }
 
@@ -83,7 +90,7 @@ struct CBv2PagedSegmentBindingCacheTests {
 
     @Test func metadataMatchesFreshPaddingAcrossBindingClassesAndGrowth() throws {
         let backend = try backend()
-        let (state, row) = try makeRow(backend)
+        let (state, row) = try makeRow(backend, reservedTokens: 300)
         defer { backend.release(state) }
         for _ in 0 ..< 300 { _ = row.prepareDecodeWrite() }
         let group = backend.pool.group(row.groupKey)
@@ -112,17 +119,21 @@ struct CBv2PagedSegmentBindingCacheTests {
         let after = PagedSegmentBindingCache.snapshotForTesting()
         #expect(after.misses == 7 && after.hits == 5)
         #expect(after.entries == 7)
+        try backend.extendReservation(state, toTokens: 460)
         for _ in 0 ..< 160 { _ = row.prepareDecodeWrite() }
         let grown = group.segments.keys.sorted().map { group.segments[$0]! }
         #expect(grown.count > segments.count)
-        let grownChosen = Array(grown.prefix(2))
-        let grownMetadata = PagedSegmentBindingCache.metadata(
-            bindingCount: 4, segments: grownChosen)
-        expectFresh(grownMetadata, segments: grownChosen, bindingCount: 4)
+        let added = Array(grown.suffix(grown.count - segments.count))
+        let addedChosen = Array(added.prefix(2))
+        let addedMetadata = PagedSegmentBindingCache.metadata(
+            bindingCount: 4, segments: addedChosen)
+        expectFresh(addedMetadata, segments: addedChosen, bindingCount: 4)
         let oldAgain = PagedSegmentBindingCache.metadata(
             bindingCount: 4, segments: Array(segments.prefix(2)))
         expectFresh(oldAgain, segments: Array(segments.prefix(2)), bindingCount: 4)
-        #expect(PagedSegmentBindingCache.snapshotForTesting().entries == 8)
+        let final = PagedSegmentBindingCache.snapshotForTesting()
+        #expect(final.misses == 8 && final.hits == 6)
+        #expect(final.entries == 8)
     }
 
     @Test func cacheEvictsTheOldestEntryPastItsBound() throws {
@@ -312,6 +323,11 @@ struct CBv2PagedSegmentBindingCacheTests {
                 group: cachedGroup, slots: cachedReadSlots, capacity: cachedReadSlots.count + 5)
         }
         #expect(bytes(on) == bytes(off), "bound gather bytes")
+        let onAgain = PagedSegmentBindingCache.$enabledOverride.withValue(true) {
+            PagedBoundRowsTransfer.gather(
+                group: cachedGroup, slots: cachedReadSlots, capacity: cachedReadSlots.count + 5)
+        }
+        #expect(bytes(onAgain) == bytes(off), "bound gather cached bytes")
         #expect(PagedSegmentBindingCache.snapshotForTesting().hits > 0)
     }
 
