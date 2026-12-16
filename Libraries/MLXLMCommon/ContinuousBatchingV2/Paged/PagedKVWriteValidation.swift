@@ -101,6 +101,10 @@ final class CBv2PagedWriteBoundary {
     private var fences: [(PagedKVGroup, MLXArray)]
 
     init(pool: PagedKVPool) {
+        if CBv2StepHotpath.enabled {
+            fences = pool.orderedGroups.map { ($0, $0.writeFence) }
+            return
+        }
         fences = pool.groupKeys.map {
             let group = pool.group($0)
             return (group, group.writeFence)

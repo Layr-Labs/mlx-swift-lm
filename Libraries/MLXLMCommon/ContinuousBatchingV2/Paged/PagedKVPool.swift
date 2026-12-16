@@ -234,6 +234,11 @@ public final class PagedKVPool {
     let groupDemandBytes: [PagedKVGroupKey: Int]
     let totalDemandBytes: Int
     private(set) var groups: [PagedKVGroupKey: PagedKVGroup] = [:]
+    /// Immutable group order and quantized-storage flag built once at pool
+    /// construction; `CBv2StepHotpath` reads them instead of re-sorting per step.
+    private(set) var orderedGroupKeys: [PagedKVGroupKey] = []
+    private(set) var orderedGroups: [PagedKVGroup] = []
+    private(set) var poolHasQuantizedStorage = false
     /// At most one page-native prefix index may observe a pool. Weak avoids a
     /// cache↔backend ownership cycle; the cache retains the backend/pool.
     weak var pageReuseObserver: (any PagedKVPageReuseObserver)?
@@ -268,7 +273,8 @@ public final class PagedKVPool {
 
     /// Groups in deterministic order (for tests/telemetry).
     public var groupKeys: [PagedKVGroupKey] {
-        groups.keys.sorted { $0.sortKey < $1.sortKey }
+        if CBv2StepHotpath.enabled { return orderedGroupKeys }
+        return groups.keys.sorted { $0.sortKey < $1.sortKey }
     }
 
     /// Build a pool sized for `layerKinds` (one entry per model layer;
@@ -503,6 +509,12 @@ public final class PagedKVPool {
             groups[key] = PagedKVGroup(
                 key: key, pageCount: pageCount, pageSize: config.pageSize, dtype: key.dtype,
                 writeValidation: writeValidation)
+        }
+        if CBv2StepHotpath.enabled {
+            let orderedKeys = groups.keys.sorted { $0.sortKey < $1.sortKey }
+            self.orderedGroupKeys = orderedKeys
+            self.orderedGroups = orderedKeys.compactMap { groups[$0] }
+            self.poolHasQuantizedStorage = orderedKeys.contains { $0.quantization != nil }
         }
     }
 
