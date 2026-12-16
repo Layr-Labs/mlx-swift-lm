@@ -105,6 +105,86 @@ private final class CBv2ParityConstantSampler: CBv2StepSampler {
     }
 }
 
+/// A full default-sampler implementation that deliberately does NOT adopt the
+/// batched grammar protocol, proving the engine keeps the serial walk.
+private final class CBv2NonBatchedGrammarSampler: CBv2StepSampler {
+    let inner = CBv2DefaultSampler()
+    var supportsTokenConstraints: Bool { inner.supportsTokenConstraints }
+    var supportsReasoningBudgets: Bool { inner.supportsReasoningBudgets }
+    func reasoningBudgetFailure(for id: CBv2RequestID) -> String? {
+        inner.reasoningBudgetFailure(for: id)
+    }
+    func sample(
+        logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
+        stepIndex: Int, pendingSampledTokens: MLXArray?,
+        rowContext: () -> [CBv2SamplerRow]
+    ) -> MLXArray {
+        inner.sample(
+            logits: logits, params: params, requestIDs: requestIDs, stepIndex: stepIndex,
+            pendingSampledTokens: pendingSampledTokens, rowContext: rowContext)
+    }
+    func takeStepLogprobs() -> CBv2StepLogprobs? { inner.takeStepLogprobs() }
+    func requestDidFinish(_ id: CBv2RequestID) { inner.requestDidFinish(id) }
+    func confirmSampledTokens(_ tokens: [Int], requestIDs: [CBv2RequestID]) {
+        inner.confirmSampledTokens(tokens, requestIDs: requestIDs)
+    }
+    func tokenConstraintFailure(for id: CBv2RequestID) -> String? {
+        inner.tokenConstraintFailure(for: id)
+    }
+    var supportsConstrainedChainedDecode: Bool { inner.supportsConstrainedChainedDecode }
+    func takeInvalidatedChainedRows() -> [CBv2RequestID] { inner.takeInvalidatedChainedRows() }
+    func redrawChainedSuccessor(logits: MLXArray, requestIDs: [CBv2RequestID]) -> MLXArray? {
+        inner.redrawChainedSuccessor(logits: logits, requestIDs: requestIDs)
+    }
+    var supportsMTPTargetPrefix: Bool { inner.supportsMTPTargetPrefix }
+    func mtpCoupledDraftProposal(
+        logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
+        stepBases: [Int]
+    ) -> MLXArray? {
+        inner.mtpCoupledDraftProposal(
+            logits: logits, params: params, requestIDs: requestIDs, stepBases: stepBases)
+    }
+    func mtpVerifySample(
+        logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
+        stepBases: [Int]
+    ) -> MLXArray? {
+        inner.mtpVerifySample(
+            logits: logits, params: params, requestIDs: requestIDs, stepBases: stepBases)
+    }
+    func mtpVerifySample(
+        logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
+        stepBases: [Int], penalties: CBv2MTPVerifyPenalties?
+    ) -> MLXArray? {
+        inner.mtpVerifySample(
+            logits: logits, params: params, requestIDs: requestIDs, stepBases: stepBases,
+            penalties: penalties)
+    }
+    func mtpVerifyTypical(
+        logits: MLXArray, draftIDs: MLXArray, delta: Float, params: [CBv2SamplingParams],
+        requestIDs: [CBv2RequestID], stepBases: [Int]
+    ) -> (tokens: MLXArray, accept: MLXArray)? {
+        inner.mtpVerifyTypical(
+            logits: logits, draftIDs: draftIDs, delta: delta, params: params,
+            requestIDs: requestIDs, stepBases: stepBases)
+    }
+    func mtpVerifyTypical(
+        logits: MLXArray, draftIDs: MLXArray, delta: Float, params: [CBv2SamplingParams],
+        requestIDs: [CBv2RequestID], stepBases: [Int], penalties: CBv2MTPVerifyPenalties?
+    ) -> (tokens: MLXArray, accept: MLXArray)? {
+        inner.mtpVerifyTypical(
+            logits: logits, draftIDs: draftIDs, delta: delta, params: params,
+            requestIDs: requestIDs, stepBases: stepBases, penalties: penalties)
+    }
+    func mtpRoundDidCommit(requestIDs: [CBv2RequestID]) {
+        inner.mtpRoundDidCommit(requestIDs: requestIDs)
+    }
+    var supportsMTPPenaltyVerification: Bool { inner.supportsMTPPenaltyVerification }
+    var supportsMTPRepetitionPenaltyVerification: Bool {
+        inner.supportsMTPRepetitionPenaltyVerification
+    }
+    var supportsMTPLogitBiasVerification: Bool { inner.supportsMTPLogitBiasVerification }
+}
+
 private final class CBv2MTPNoopConstraint: CBv2TokenConstraint, @unchecked Sendable {
     let mode: CBv2TokenConstraintMode = .required
     let maxTokens: Int
@@ -167,6 +247,252 @@ private final class CBv2MTPBranchConstraint: CBv2TokenConstraint, Sendable {
     func nextState(state: Int, tokenID: Int) -> Int? {
         let allowed = allowedTokenIDs(state: state, remainingTokens: maxTokens - state)
         return allowed.contains(tokenID) ? state + 1 : nil
+    }
+}
+
+private final class CBv2MTPPreviewPathConstraint: CBv2TokenConstraint, @unchecked Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let path: [Int]
+    let failureAt: Int?
+    var maxTokens: Int { path.count }
+    private let lock = NSLock()
+    private var confirmed: [Int] = []
+    private var previews: [Int] = []
+    var allowsSpeculativeGrammarPreview: Bool { true }
+    var confirmedTransitions: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return confirmed
+    }
+    var previewTransitions: [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return previews
+    }
+    init(_ path: [Int], failureAt: Int? = nil) {
+        self.path = path
+        self.failureAt = failureAt
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard path.indices.contains(state), remainingTokens > 0, state != failureAt else {
+            return []
+        }
+        return [path[state]]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        confirmed.append(tokenID)
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        previews.append(tokenID)
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
+    }
+}
+
+private final class CBv2MTPPreviewBranchConstraint: CBv2TokenConstraint, @unchecked Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let maxTokens = 12
+    var allowsSpeculativeGrammarPreview: Bool { true }
+    private let lock = NSLock()
+    private var previews = 0
+    var previewCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return previews
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard remainingTokens > 0 else { return [] }
+        if remainingTokens == 1 { return [254] }
+        return [30 + state * 17, 31 + state * 17]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        let allowed = allowedTokenIDs(state: state, remainingTokens: maxTokens - state)
+        return allowed.contains(tokenID) ? state + 1 : nil
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        lock.lock()
+        previews += 1
+        lock.unlock()
+        let allowed = allowedTokenIDs(state: state, remainingTokens: maxTokens - state)
+        return allowed.contains(tokenID) ? state + 1 : nil
+    }
+}
+
+private final class CBv2MTPPreviewDraftBranchConstraint: CBv2TokenConstraint, Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let maxTokens = 12
+    var allowsSpeculativeGrammarPreview: Bool { true }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard remainingTokens > 0 else { return [] }
+        switch state {
+        case 0: return [10, 11]
+        case 1: return [20, 21]
+        case 2: return [22, 23]
+        case 3: return [30, 31]
+        case 4: return [32, 33]
+        default: return []
+        }
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        switch state {
+        case 0:
+            if tokenID == 10 { return 1 }
+            if tokenID == 11 { return 2 }
+            return nil
+        case 1: return [20, 21].contains(tokenID) ? 3 : nil
+        case 2: return [22, 23].contains(tokenID) ? 4 : nil
+        case 3: return [30, 31].contains(tokenID) ? 5 : nil
+        case 4: return [32, 33].contains(tokenID) ? 6 : nil
+        default: return nil
+        }
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        nextState(state: state, tokenID: tokenID)
+    }
+}
+
+private final class CBv2MTPDeclaredPreviewOnlyConstraint: CBv2TokenConstraint, Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let path: [Int]
+    var maxTokens: Int { path.count }
+    var allowsSpeculativeGrammarPreview: Bool { true }
+
+    init(_ path: [Int]) { self.path = path }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard path.indices.contains(state), remainingTokens > 0 else { return [] }
+        return [path[state]]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
+    }
+}
+
+private final class CBv2MTPBrokenPreviewConstraint: CBv2TokenConstraint, @unchecked Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let path: [Int]
+    var maxTokens: Int { path.count }
+    private let lock = NSLock()
+    private var previews = 0
+    var allowsSpeculativeGrammarPreview: Bool { true }
+    var previewCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return previews
+    }
+
+    init(_ path: [Int]) { self.path = path }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard path.indices.contains(state), remainingTokens > 0 else { return [] }
+        return [path[state]]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        lock.lock()
+        previews += 1
+        lock.unlock()
+        return nil
+    }
+}
+
+private final class CBv2MTPPreviewUnmaskedConstraint: CBv2TokenConstraint, Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let maxTokens = 2
+    var allowsSpeculativeGrammarPreview: Bool { true }
+
+    func leavesUnmasked(state: Int) -> Bool { state == 0 }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard state == 1, remainingTokens > 0 else { return [] }
+        return [42]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        if state == 0 { return tokenID >= 0 && tokenID < 64 ? 1 : nil }
+        if state == 1, tokenID == 42 { return 2 }
+        return nil
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        nextState(state: state, tokenID: tokenID)
+    }
+}
+
+private final class CBv2MTPPreviewFallbackAcceptedConstraint: CBv2TokenConstraint,
+    @unchecked Sendable
+{
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let path: [Int]
+    let failureAt: Int
+    var maxTokens: Int { path.count }
+    var fallbackTokenID: Int { path[failureAt] }
+    private let lock = NSLock()
+    private var previews = 0
+    var allowsSpeculativeGrammarPreview: Bool { true }
+    var previewCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return previews
+    }
+
+    init(_ path: [Int], failureAt: Int) {
+        self.path = path
+        self.failureAt = failureAt
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard path.indices.contains(state), remainingTokens > 0 else { return [] }
+        if state == failureAt { return [] }
+        return [path[state]]
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        lock.lock()
+        previews += 1
+        lock.unlock()
+        guard path.indices.contains(state), tokenID == path[state] else { return nil }
+        return state + 1
     }
 }
 
@@ -349,6 +675,7 @@ struct CBv2MTPEngineParityTests {
         verificationMode: CBv2MTPVerificationMode = .serialTarget,
         maxAutomaticRectangularTokens: Int = 8,
         constrainedSpeculation: Bool = false,
+        batchedGrammarVerification: Bool = false,
         coupledProposals: Bool = false
     ) -> EngineV2 {
         let kinds = target.cbv2LayerKinds
@@ -360,6 +687,7 @@ struct CBv2MTPEngineParityTests {
             verificationMode: verificationMode,
             maxAutomaticRectangularTokens: maxAutomaticRectangularTokens,
             constrainedSpeculation: constrainedSpeculation,
+            batchedGrammarVerification: batchedGrammarVerification,
             coupledProposals: coupledProposals)
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
@@ -618,6 +946,485 @@ struct CBv2MTPEngineParityTests {
             }
             #expect(metrics.rounds > 0)
         }
+    }
+
+    @Test func batchedGrammarVerificationSwitchIsExactOptIn() {
+        typealias Config = CBv2MTPConfig
+        #expect(!Config.batchedGrammarVerificationSwitch(environment: [:]))
+        for on in ["1", "true", "yes", "on", " TRUE ", "Yes"] {
+            #expect(
+                Config.batchedGrammarVerificationSwitch(
+                    environment: ["DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH": on]))
+        }
+        for off in ["0", "false", "no", "off", "", "2", "enabled"] {
+            #expect(
+                !Config.batchedGrammarVerificationSwitch(
+                    environment: ["DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH": off]))
+        }
+        let enabled = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 2, batchedGrammarVerification: true)
+        #expect(enabled.batchedGrammarVerification)
+        #expect(enabled.requiring(.rectangular).batchedGrammarVerification)
+        #expect(enabled.requiring(.serialTarget).batchedGrammarVerification)
+    }
+
+    @Test(.tags(.integration))
+    func batchedGrammarColumnsUseSourceRowsDraftsAndPreviewEdges() throws {
+        let sampler = CBv2DefaultSampler()
+        let vocab = 128
+        let limit = 3
+        let rows = [
+            CBv2SamplerRow(
+                id: .init(7001), params: .init(temperature: 0), promptTokens: [1],
+                tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12),
+            CBv2SamplerRow(
+                id: .init(7002), params: .init(temperature: 0), promptTokens: [1],
+                tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12),
+        ]
+        var values = [Float](repeating: 0, count: 4 * limit * vocab)
+        func bias(_ batch: Int, _ column: Int, _ token: Int, _ value: Float) {
+            values[(batch * limit + column) * vocab + token] = value
+        }
+        bias(0, 0, 11, 8)
+        bias(0, 1, 21, 8)
+        bias(0, 2, 32, 8)
+        bias(2, 0, 10, 8)
+        bias(2, 1, 23, 8)
+        bias(2, 2, 30, 8)
+        bias(3, 0, 10, 10)
+        bias(3, 1, 20, 10)
+        bias(3, 2, 30, 10)
+        bias(1, 0, 11, 10)
+        bias(1, 1, 22, 10)
+        bias(1, 2, 32, 10)
+        let logits = MLXArray(values).reshaped([4, limit, vocab])
+        let drafts = [10, 20, 11, 22]
+        let result = try #require(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: rows, sourceRows: [3, 1], drafts: drafts, depth: 2,
+                limit: limit, stepIndex: 0))
+        #expect(result.tokens.asArray(Int32.self).map(Int.init) == [10, 20, 30, 11, 22, 32])
+        #expect(result.maskFailures.allSatisfy { $0.allSatisfy { $0 == nil } })
+
+        #expect(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: rows, sourceRows: [3, 1], drafts: drafts, depth: 2,
+                limit: 1, stepIndex: 0) == nil)
+        #expect(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits[0..., 0, 0...], rows: rows, sourceRows: [3, 1], drafts: drafts,
+                depth: 2, limit: limit, stepIndex: 0) == nil)
+        #expect(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: rows, sourceRows: [3, 4], drafts: drafts, depth: 2,
+                limit: limit, stepIndex: 0) == nil)
+        var nonPreview = rows[1]
+        nonPreview.tokenConstraint = CBv2MTPPathConstraint([31, 32])
+        nonPreview.maxTokens = 2
+        #expect(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: [rows[0], nonPreview], sourceRows: [3, 1],
+                drafts: drafts, depth: 2, limit: limit, stepIndex: 0) == nil)
+        let budget = try CBv2ReasoningBudget(
+            maximumTokens: 4, openTokenID: 1, closeTokenID: 2, startsInsideThought: false)
+        let budgeted = rows.map { row -> CBv2SamplerRow in
+            var copy = row
+            copy.reasoningBudget = budget
+            return copy
+        }
+        #expect(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: budgeted, sourceRows: [3, 1], drafts: drafts, depth: 2,
+                limit: limit, stepIndex: 0) == nil)
+    }
+
+    @Test(.tags(.integration))
+    func batchedGrammarColumnsKeepUnmaskedStatesOpen() throws {
+        let sampler = CBv2DefaultSampler()
+        let vocab = 64
+        var values = [Float](repeating: 0, count: 2 * vocab)
+        values[5] = 10
+        values[vocab + 42] = 10
+        let logits = MLXArray(values).reshaped([1, 2, vocab])
+        let row = CBv2SamplerRow(
+            id: .init(7003), params: .init(temperature: 0), promptTokens: [1],
+            tokenConstraint: CBv2MTPPreviewUnmaskedConstraint(), maxTokens: 2)
+        let result = try #require(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: logits, rows: [row], sourceRows: [0], drafts: [5], depth: 1, limit: 2,
+                stepIndex: 0))
+        #expect(result.tokens.asArray(Int32.self).map(Int.init) == [5, 42])
+        #expect(result.maskFailures.allSatisfy { $0.allSatisfy { $0 == nil } })
+    }
+
+    @Test(.tags(.integration))
+    func batchedGrammarColumnsFailClosedWhenAdmittedDraftPreviewIsNil() throws {
+        let sampler = CBv2DefaultSampler()
+        let vocab = 128
+        let path = [41, 42, 81, 82]
+        let broken = CBv2MTPBrokenPreviewConstraint(path)
+        let row = CBv2SamplerRow(
+            id: .init(7004), params: .init(temperature: 0), promptTokens: [1],
+            tokenConstraint: broken, maxTokens: path.count)
+        var values = [Float](repeating: 0, count: 3 * vocab)
+        for column in 0 ..< 3 {
+            values[column * vocab + path[column]] = 10
+        }
+        let logits = MLXArray(values).reshaped([1, 3, vocab])
+        let result = sampler.mtpBatchedConstrainedColumns(
+            logits: logits, rows: [row], sourceRows: [0], drafts: path.prefix(2).map { $0 },
+            depth: 2, limit: 3, stepIndex: 0)
+        #expect(result == nil)
+        #expect(broken.previewCalls == 1)
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedPreviewFailsClosedWhenPreviewIsMissing() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        let declared = CBv2MTPDeclaredPreviewOnlyConstraint(path)
+        #expect(declared.allowsSpeculativeGrammarPreview)
+        #expect(declared.previewNextState(state: 0, tokenID: path[0]) == nil)
+        var oracleItem = request(id: 7010, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = declared
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        #expect(expected.tokens == path)
+        for batched in [false, true] {
+            let grammar = CBv2MTPBrokenPreviewConstraint(path)
+            var item = request(id: 7010, prompt: prompt, maxTokens: path.count)
+            item.stopTokens = [0]
+            item.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2ParityScriptedDrafter(
+                    script: path, promptLength: prompt.count, offset: 0,
+                    vocabSize: vocabSize, target: fixture.target),
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batched)
+            let actual = try await run(engine, item)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actual.tokens == expected.tokens)
+            #expect(actual.finishReason == expected.finishReason)
+            #expect(metrics.rounds > 0)
+            #expect(batched ? grammar.previewCalls > 0 : grammar.previewCalls == 0)
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedPreviewMaskFailureLatchesBeforeAcceptedFallback() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        var oracleItem = request(id: 7011, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = CBv2MTPPreviewFallbackAcceptedConstraint(path, failureAt: 5)
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        guard case .error(let expectedReason)? = expected.finishReason else {
+            Issue.record("oracle mask failure did not finish as an error")
+            return
+        }
+        #expect(expectedReason == CBv2TokenConstraintFailure.impossibleState)
+        #expect(expected.tokens.count < path.count)
+        #expect(expected.tokens.last == path[5])
+        for batched in [false, true] {
+            let grammar = CBv2MTPPreviewFallbackAcceptedConstraint(path, failureAt: 5)
+            var item = request(id: 7011, prompt: prompt, maxTokens: path.count)
+            item.stopTokens = [0]
+            item.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2ParityScriptedDrafter(
+                    script: path, promptLength: prompt.count, offset: 0,
+                    vocabSize: vocabSize, target: fixture.target),
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batched)
+            let actual = try await run(engine, item)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actual.tokens == expected.tokens)
+            #expect(actual.finishReason == expected.finishReason)
+            #expect(actual.tokens.count < path.count)
+            #expect(actual.tokens.last == path[5])
+            #expect(metrics.rounds > 0)
+            #expect(batched ? grammar.previewCalls > 0 : grammar.previewCalls == 0)
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedFallsBackForNonBatchedSampler() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        var oracleItem = request(id: 7012, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = CBv2MTPPreviewPathConstraint(path)
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        #expect(expected.tokens == path)
+        let grammar = CBv2MTPPreviewPathConstraint(path)
+        var item = request(id: 7012, prompt: prompt, maxTokens: path.count)
+        item.stopTokens = [0]
+        item.tokenConstraint = grammar
+        let engine = makeEngine(
+            target: fixture.target,
+            drafter: CBv2ParityScriptedDrafter(
+                script: path, promptLength: prompt.count, offset: 0,
+                vocabSize: vocabSize, target: fixture.target),
+            sampler: CBv2NonBatchedGrammarSampler(),
+            verificationMode: .rectangular, constrainedSpeculation: true,
+            batchedGrammarVerification: true)
+        let actual = try await run(engine, item)
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(actual.tokens == expected.tokens)
+        #expect(actual.finishReason == expected.finishReason)
+        #expect(metrics.rounds > 0)
+        #expect(grammar.previewTransitions.isEmpty)
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedPreviewMatchesSerialAndOracle() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        for offsets in [[0, 0], [1, 0]] {
+            for mode in [CBv2MTPVerificationMode.serialTarget, .rectangular] {
+                let oracle = makeEngine(target: fixture.target, drafter: nil)
+                let oracleGrammar = CBv2MTPPreviewPathConstraint(path)
+                var oracleItem = request(id: 997, prompt: prompt, maxTokens: path.count)
+                oracleItem.stopTokens = [0]
+                oracleItem.tokenConstraint = oracleGrammar
+                let expected = try await run(oracle, oracleItem)
+                await oracle.shutdown()
+                #expect(expected.tokens == path)
+
+                var results: [CBv2SchedCollected] = []
+                var syncCounts: [Int] = []
+                let wasCounting = CBv2CoreInstrumentation.countingEnabled
+                CBv2CoreInstrumentation.countingEnabled = true
+                defer { CBv2CoreInstrumentation.countingEnabled = wasCounting }
+                for batched in [false, true] {
+                    let grammar = CBv2MTPPreviewPathConstraint(path)
+                    var item = request(id: 998, prompt: prompt, maxTokens: path.count)
+                    item.stopTokens = [0]
+                    item.tokenConstraint = grammar
+                    let engine = makeEngine(
+                        target: fixture.target,
+                        drafter: CBv2ParityScriptedDrafter(
+                            script: path, promptLength: prompt.count, offset: 0,
+                            vocabSize: vocabSize, target: fixture.target, offsetsByStep: offsets),
+                        verificationMode: mode, constrainedSpeculation: true,
+                        batchedGrammarVerification: batched)
+                    let syncsBefore = CBv2CoreInstrumentation.hostSyncs
+                    let actual = try await run(engine, item)
+                    let syncs = CBv2CoreInstrumentation.hostSyncs - syncsBefore
+                    let metrics = try #require(engine.mtpMetricsSnapshot())
+                    await engine.shutdown()
+                    #expect(actual.tokens == expected.tokens)
+                    #expect(actual.finishReason == expected.finishReason)
+                    #expect(actual.usage?.completionTokens == expected.usage?.completionTokens)
+                    #expect(metrics.rounds > 0)
+                    expectAccounting(metrics)
+                    #expect(grammar.confirmedTransitions == path)
+                    if batched {
+                        #expect(!grammar.previewTransitions.isEmpty)
+                    } else {
+                        #expect(grammar.previewTransitions.isEmpty)
+                    }
+                    results.append(actual)
+                    syncCounts.append(syncs)
+                }
+                #expect(results[0].tokens == results[1].tokens)
+                if offsets == [0, 0] {
+                    #expect(syncCounts[1] < syncCounts[0])
+                } else {
+                    #expect(syncCounts[1] <= syncCounts[0])
+                }
+            }
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedMixedBatchMatchesSerialAndOracle() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        var constrained = request(id: 991, prompt: prompt, maxTokens: path.count)
+        constrained.stopTokens = [0]
+        constrained.tokenConstraint = CBv2MTPPreviewPathConstraint(path)
+        let ordinary = request(id: 992, prompt: prompt, maxTokens: path.count)
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        let expectedConstrained = try await run(oracle, constrained)
+        let expectedOrdinary = try await run(oracle, ordinary)
+        await oracle.shutdown()
+        #expect(expectedConstrained.tokens == path)
+        for batched in [false, true] {
+            var item = constrained
+            let grammar = CBv2MTPPreviewPathConstraint(path)
+            item.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2ParityScriptedDrafter(
+                    script: path, promptLength: prompt.count, offset: 0,
+                    vocabSize: vocabSize, target: fixture.target),
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batched)
+            let ordinaryStream = try engine.submit(ordinary)
+            let constrainedStream = try engine.submit(item)
+            let actualConstrained = await cbv2SchedCollect(constrainedStream)
+            let actualOrdinary = await cbv2SchedCollect(ordinaryStream)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actualConstrained.tokens == expectedConstrained.tokens)
+            #expect(actualConstrained.finishReason == expectedConstrained.finishReason)
+            #expect(actualOrdinary.tokens == expectedOrdinary.tokens)
+            #expect(actualOrdinary.finishReason == expectedOrdinary.finishReason)
+            #expect(metrics.rounds > 0)
+            #expect(metrics.acceptedTokens > 0)
+            #expect(
+                batched ? !grammar.previewTransitions.isEmpty : grammar.previewTransitions.isEmpty)
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedSeededSamplingMatchesSerialOracle() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        var item = request(id: 999, prompt: prompt, maxTokens: 12)
+        item.sampling = .init(temperature: 1.3, topP: 0.9, topK: 8, minP: 0.05, seed: 1234)
+        item.stopTokens = [0]
+        item.tokenConstraint = CBv2MTPPreviewBranchConstraint()
+        let expected = try await run(oracle, item)
+        await oracle.shutdown()
+        #expect(expected.tokens.count == 12)
+        #expect(expected.tokens.last == 254)
+        for batched in [false, true] {
+            var candidate = item
+            let grammar = CBv2MTPPreviewBranchConstraint()
+            candidate.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2ParityScriptedDrafter(
+                    script: expected.tokens, promptLength: prompt.count, offset: 0,
+                    vocabSize: vocabSize, target: fixture.target),
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batched)
+            let actual = try await run(engine, candidate)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actual.tokens == expected.tokens)
+            #expect(actual.finishReason == expected.finishReason)
+            #expect(metrics.rounds > 0)
+            if batched {
+                #expect(grammar.previewCount > 0)
+            } else {
+                #expect(grammar.previewCount == 0)
+            }
+        }
+    }
+
+    @Test(.tags(.integration))
+    func batchedGrammarFlagKeepsConstrainedRowsTargetOnlyWithoutGrammarOptIn() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162]
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        var oracleItem = request(id: 995, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = CBv2MTPPreviewPathConstraint(path)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        #expect(expected.tokens == path)
+        for batched in [false, true] {
+            var item = request(id: 995, prompt: prompt, maxTokens: path.count)
+            item.stopTokens = [0]
+            let grammar = CBv2MTPPreviewPathConstraint(path)
+            item.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target, drafter: try realDrafter(fixture),
+                constrainedSpeculation: false, batchedGrammarVerification: batched)
+            let actual = try await run(engine, item)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actual.tokens == expected.tokens)
+            #expect(metrics.rounds == 0)
+            #expect(metrics.proposedTokens == 0)
+            #expect(grammar.previewTransitions.isEmpty)
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedPreviewMaskFailureMatchesSerialAndOracle() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        var oracleItem = request(id: 996, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = CBv2MTPPreviewPathConstraint(path, failureAt: 5)
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        for batched in [false, true] {
+            let grammar = CBv2MTPPreviewPathConstraint(path, failureAt: 5)
+            var item = request(id: 996, prompt: prompt, maxTokens: path.count)
+            item.stopTokens = [0]
+            item.tokenConstraint = grammar
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2ParityScriptedDrafter(
+                    script: path, promptLength: prompt.count, offset: 0,
+                    vocabSize: vocabSize, target: fixture.target),
+                verificationMode: .rectangular, constrainedSpeculation: true,
+                batchedGrammarVerification: batched)
+            let actual = try await run(engine, item)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            #expect(actual.tokens == expected.tokens)
+            #expect(actual.finishReason == expected.finishReason)
+            #expect(actual.usage?.completionTokens == expected.usage?.completionTokens)
+            #expect(metrics.rounds > 0)
+            #expect(
+                batched ? !grammar.previewTransitions.isEmpty : grammar.previewTransitions.isEmpty)
+        }
+    }
+
+    @Test(.tags(.integration))
+    func grammarMTPBatchedPreviewFallsBackForNonPreviewConstraint() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = [3, 7, 11, 19, 23]
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        let oracle = makeEngine(target: fixture.target, drafter: nil)
+        var oracleItem = request(id: 994, prompt: prompt, maxTokens: path.count)
+        oracleItem.stopTokens = [0]
+        oracleItem.tokenConstraint = CBv2MTPPathConstraint(path)
+        let expected = try await run(oracle, oracleItem)
+        await oracle.shutdown()
+        #expect(expected.tokens == path)
+        var item = request(id: 994, prompt: prompt, maxTokens: path.count)
+        item.stopTokens = [0]
+        item.tokenConstraint = CBv2MTPPathConstraint(path)
+        let engine = makeEngine(
+            target: fixture.target,
+            drafter: CBv2ParityScriptedDrafter(
+                script: path, promptLength: prompt.count, offset: 0,
+                vocabSize: vocabSize, target: fixture.target),
+            verificationMode: .rectangular, constrainedSpeculation: true,
+            batchedGrammarVerification: true)
+        let actual = try await run(engine, item)
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(actual.tokens == expected.tokens)
+        #expect(actual.finishReason == expected.finishReason)
+        #expect(metrics.rounds > 0)
     }
 
     /// Coupled proposals reach the Gemma step drafter only for sampled rows,

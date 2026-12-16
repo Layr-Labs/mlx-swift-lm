@@ -20,6 +20,19 @@
 
 import MLX
 
+struct CBv2ConstrainedColumnPreview {
+    let mask: MLXArray?
+    let failures: [String?]
+
+    /// Apply this column's combined row mask as `CBv2TokenConstraintSampler.mask`
+    /// does (untouched logits when no row draws masked).
+    func apply(to logits: MLXArray) -> MLXArray {
+        guard let mask else { return logits }
+        let broadcastMask = logits.ndim == 3 ? mask.expandedDimensions(axis: 1) : mask
+        return which(broadcastMask, logits, MLXArray(-Float.infinity).asType(logits.dtype))
+    }
+}
+
 final class CBv2TokenConstraintSampler {
     /// The mask an in-flight chained successor was sampled under.
     private struct Speculation {
@@ -239,6 +252,112 @@ final class CBv2TokenConstraintSampler {
         let row = MLXArray.ones([1, vocab], type: Bool.self)
         openRow = row
         return row
+    }
+
+    /// Build the per-column hard masks for a batched grammar-aware MTP
+    /// verification walk. Every transition uses the constraint's pure
+    /// `previewNextState` along the draft token at that column; `nextState` is
+    /// never called here, so discarded drafts intern nothing. nil when the
+    /// configured rows are missing, failed, or their constraints did not opt
+    /// in, or when a draft token admitted by a row's mask has no preview
+    /// transition while a later column still needs the state: that fails
+    /// closed to the serial walk instead of leaving later columns unmasked.
+    func previewGrammarColumns(
+        descriptions: [CBv2SamplerRow], drafts: [Int], depth: Int, columns: Int, vocab: Int
+    ) -> [CBv2ConstrainedColumnPreview]? {
+        precondition(drafts.count == descriptions.count * depth)
+        guard !descriptions.isEmpty else { return nil }
+        var constraints: [any CBv2TokenConstraint] = []
+        var states: [Int?] = []
+        constraints.reserveCapacity(descriptions.count)
+        states.reserveCapacity(descriptions.count)
+        for description in descriptions {
+            guard let row = rows[description.id], row.failure == nil,
+                row.consumed == description.outputTokens.count,
+                row.constraint.allowsSpeculativeGrammarPreview
+            else { return nil }
+            constraints.append(row.constraint)
+            states.append(row.state)
+        }
+        var previews: [CBv2ConstrainedColumnPreview] = []
+        previews.reserveCapacity(columns)
+        for column in 0 ..< columns {
+            var rowMasks: [MLXArray] = []
+            rowMasks.reserveCapacity(descriptions.count)
+            var failures = [String?](repeating: nil, count: descriptions.count)
+            var anyMasked = false
+            var draftAdmitted = [Bool](repeating: false, count: descriptions.count)
+            for index in descriptions.indices {
+                let constraint = constraints[index]
+                guard let state = states[index] else {
+                    rowMasks.append(open(vocab: vocab))
+                    continue
+                }
+                let draft = column < depth ? drafts[index * depth + column] : 0
+                if constraint.leavesUnmasked(state: state) {
+                    rowMasks.append(open(vocab: vocab))
+                    draftAdmitted[index] = true
+                    continue
+                }
+                anyMasked = true
+                let consumed = descriptions[index].outputTokens.count + column
+                let remaining = max(0, constraint.maxTokens - consumed)
+                var allowed = constraint.allowedTokenIDs(
+                    state: state, remainingTokens: remaining)
+                var failure: String?
+                if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
+                    failure = CBv2TokenConstraintFailure.impossibleState
+                    allowed = [constraint.fallbackTokenID]
+                }
+                rowMasks.append(Self.deviceMask(allowed: allowed, vocab: vocab))
+                maskBuildCount += 1
+                #if DEBUG
+                maskBuildsByRow[descriptions[index].id, default: 0] += 1
+                #endif
+                draftAdmitted[index] = allowed.contains(draft)
+                failures[index] = failure
+                if failure != nil { states[index] = nil }
+            }
+            let mask: MLXArray? =
+                anyMasked
+                ? (rowMasks.count == 1 ? rowMasks[0] : concatenated(rowMasks, axis: 0)) : nil
+            previews.append(CBv2ConstrainedColumnPreview(mask: mask, failures: failures))
+            guard column < depth else { continue }
+            for index in descriptions.indices {
+                guard let state = states[index] else { continue }
+                let draft = drafts[index * depth + column]
+                let next = constraints[index].previewNextState(state: state, tokenID: draft)
+                if next == nil, column + 1 < columns, draftAdmitted[index] { return nil }
+                states[index] = next
+            }
+        }
+        return previews
+    }
+
+    /// Confirm one batched column exactly as the serial non-speculative
+    /// `mask` + `confirm` pair would: the active row's mask has already been
+    /// reflected in `maskFailure` (nil when it was allowed to sample), and
+    /// `nextState` runs only on the host-confirmed token.
+    func confirmPreviewed(tokens: [Int], requestIDs: [CBv2RequestID], maskFailures: [String?]) {
+        precondition(tokens.count == requestIDs.count && tokens.count == maskFailures.count)
+        for index in tokens.indices {
+            let id = requestIDs[index]
+            guard var row = rows[id] else { continue }
+            row.speculation = nil
+            row.successorFailure = nil
+            if let failure = maskFailures[index] { row.failure = failure }
+            if row.failure == nil {
+                if let next = row.constraint.nextState(
+                    state: row.state, tokenID: tokens[index])
+                {
+                    row.state = next
+                    row.consumed += 1
+                } else {
+                    row.failure = CBv2TokenConstraintFailure.impossibleState
+                }
+            }
+            rows[id] = row
+        }
     }
 
     func confirm(tokens: [Int], requestIDs: [CBv2RequestID]) {

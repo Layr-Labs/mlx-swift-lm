@@ -319,6 +319,12 @@ def:
             `CBv2MTPConfig.logitBiasSpeculation` (off by default; `DARKBLOOM_MTP_LOGIT_BIAS_ROWS=0` turns
             it off) lets rows with a `logit_bias` draft: every verify position adds the row's bias before
             its other transforms, as ordinary decode's first stage does, and these rows accept exactly.
+            `CBv2MTPConfig.batchedGrammarVerification` (off by default;
+            `DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH=1/true/yes/on` opts in) draws all columns of a
+            grammar-verified MTP window before one host readback for constraints that opt into the pure
+            `previewNextState` contract, then confirms only the committed prefix; all other rows and
+            constraints keep the serial per-column walk. No production constraint opts in yet, and
+            provider LaunchAgent forwarding/config of the switch is a provider follow-up.
             For drafters that commit each row's own accepted prefix under the marginal policy, a plan of
             several drafting rows takes the depth with the most committed tokens per round cost over the
             whole rectangle, and each target-only step relaxes a row's acceptance estimate toward the
@@ -334,6 +340,7 @@ def:
             - "changelog.d/cbv2-mtp-logprob-rows.md"
             - "changelog.d/mtp-logit-bias-rows.md"
             - "changelog.d/mtp-batch-depth.md"
+            - "changelog.d/cbv2-mtp-grammar-batch.md"
         - title: "Engine v2 contract docs"
           description: |
             The architecture, per-area contract specs (core runtime, scheduler, paged backend, prefix
