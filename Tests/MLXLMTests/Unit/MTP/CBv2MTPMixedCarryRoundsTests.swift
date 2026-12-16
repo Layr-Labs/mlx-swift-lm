@@ -44,5 +44,23 @@ extension UnitTests {
                 CBv2MTPMixedCarryRounds.environmentKey
                     == "DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS")
         }
+
+        @Test func mixedCarryVerifyStepsAreCostIneligibleOnlyWhenEnabled() {
+            #expect(
+                !CBv2MTPMixedCarryRounds.costEligible(
+                    parentEligible: true, enabled: true, hasVerify: true, hasSeedRows: true))
+            #expect(
+                CBv2MTPMixedCarryRounds.costEligible(
+                    parentEligible: true, enabled: false, hasVerify: true, hasSeedRows: true))
+            #expect(
+                CBv2MTPMixedCarryRounds.costEligible(
+                    parentEligible: true, enabled: true, hasVerify: true, hasSeedRows: false))
+            #expect(
+                CBv2MTPMixedCarryRounds.costEligible(
+                    parentEligible: true, enabled: true, hasVerify: false, hasSeedRows: true))
+            #expect(
+                !CBv2MTPMixedCarryRounds.costEligible(
+                    parentEligible: false, enabled: false, hasVerify: false, hasSeedRows: false))
+        }
     }
 }

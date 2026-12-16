@@ -500,12 +500,9 @@ extension EngineLoopV2 {
             let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
             let carryReadyRows = eligibleRows.count - carryMissingRows
             if carryMissingRows > 0 {
-                // Seeding is step-global by default. Keep existing persistent
-                // histories resident and perform one ordinary
-                // hidden-returning target step for every eligible row rather
-                // than destroying their carries. The opt-in keeps the selected
-                // depth for a genuinely mixed plan: carry-ready rows verify
-                // their round while carry-missing rows seed beside them.
+                // Default seeding is step-global: one hidden-returning target
+                // step for every eligible row keeps their histories resident.
+                // The opt-in keeps the positive depth for a mixed plan.
                 let mixedCarryRounds =
                     config.mtpMixedCarryRounds ?? CBv2MTPMixedCarryRounds.envEnabled
                 if CBv2MTPMixedCarryRounds.defersSynchronizedSeed(

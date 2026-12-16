@@ -12,8 +12,10 @@
   plan, and a plan whose rows all hold carries never enters the fallback.
 - Every emitted token stays target-authoritative: rounds verify
   target-authoritatively and seeds are ordinary hidden-returning decodes.
-  Mixed steps are excluded from the depth controller's cost curve
-  (`costEligible`), acceptance still learns from each verified row, and the
+  Under the switch, a mixed verify+seed step is excluded from the depth
+  controller's cost curve (`attachMTPMeasurement` sets `costEligible` false
+  when a verify round carries seed rows; the parent predicate is unchanged
+  when off), acceptance still learns from each verified row, and the
   finalize path's existing seed and acceptance readbacks cover both kinds of
   row. Counted in `CBv2MTPMetrics.mixedCarryCohortPlans`.
 - With the switch off (unset or any other value) the parent synchronized

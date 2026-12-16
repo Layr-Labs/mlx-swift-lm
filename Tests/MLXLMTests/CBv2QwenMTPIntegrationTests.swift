@@ -2385,6 +2385,7 @@ struct CBv2QwenMTPIntegrationTests {
             await baseline.shutdown()
         }
 
+        var offSyncSeeds = 0
         for mixed in [false, true] {
             let config = CBv2MTPConfig(
                 enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 2,
@@ -2419,14 +2420,53 @@ struct CBv2QwenMTPIntegrationTests {
 
             #expect(results.map(\.tokens) == expected)
             #expect(metrics.rounds > 0)
+            #expect(metrics.seedSteps > 0)
             #expect(drafter.released == drafter.created)
+            let syncSeeds = metrics.controllerFallbacks["synchronized_seed"] ?? 0
             if mixed {
                 #expect(metrics.mixedCarryCohortPlans >= 1)
+                #expect(syncSeeds < offSyncSeeds)
             } else {
                 #expect(metrics.mixedCarryCohortPlans == 0)
-                #expect((metrics.controllerFallbacks["synchronized_seed"] ?? 0) >= 1)
+                #expect(syncSeeds >= 1)
+                offSyncSeeds = syncSeeds
             }
         }
+    }
+
+    @Test("mixed carry switch keeps all-missing plans on the parent synchronized seed")
+    func mixedCarrySwitchKeepsAllMissingSeedPlan() async throws {
+        let requests = [
+            CBv2Request(
+                id: CBv2RequestID(1370), promptTokens: [2, 4, 6],
+                sampling: .init(temperature: 0), maxTokens: 12),
+            CBv2Request(
+                id: CBv2RequestID(1371), promptTokens: [1, 3, 5, 7, 9],
+                sampling: .init(temperature: 0), maxTokens: 6),
+        ]
+        let (baseline, _, _) = engine(correctionOffset: 0, enabled: false)
+        let expected = try await runTogether(baseline, requests).map(\.tokens)
+        await baseline.shutdown()
+
+        let config = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 2,
+            fixedDraftTokens: 2, verificationMode: .rectangular,
+            maxAutomaticRectangularTokens: 8, ordinaryDecodeHistory: false,
+            prefillCarry: false)
+        var loopConfig = CBv2EngineLoopConfig()
+        loopConfig.mtpMixedCarryRounds = true
+        let (mtp, drafter, _) = engine(
+            correctionOffset: 0, mtpConfig: config, captureWindows: true,
+            verification: .rectangular, maxDraft: 2,
+            speculativeBatch: 2, loopConfig: loopConfig)
+        let actual = try await runTogether(mtp, requests).map(\.tokens)
+        let metrics = try #require(mtp.mtpMetricsSnapshot())
+        await mtp.shutdown()
+
+        #expect(actual == expected)
+        #expect(metrics.mixedCarryCohortPlans == 0)
+        #expect((metrics.controllerFallbacks["synchronized_seed"] ?? 0) >= 1)
+        #expect(drafter.released == drafter.created)
     }
 
 }
