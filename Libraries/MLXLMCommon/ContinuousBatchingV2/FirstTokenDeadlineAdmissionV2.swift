@@ -1248,7 +1248,6 @@ extension SchedulerV2 {
                     waitingIndex += 1
                     continue
                 }
-                guard !promptWorkHeld else { break }
                 // As `plan()`: past the one partial slot, only a text prompt
                 // this step finishes is admitted.
                 let partialCapFull = midPrefillAssigned >= 1
@@ -1258,6 +1257,17 @@ extension SchedulerV2 {
                 }
                 let admissionHeadroom = prefillHeadroom()
                 guard admissionHeadroom > 0 else { break }
+                let heldFinishingOnly: Bool
+                if promptWorkHeld {
+                    guard finishingPromptsMayPassPartialCap else { break }
+                    if row.isMultimodal {
+                        waitingIndex += 1
+                        continue
+                    }
+                    heldFinishingOnly = true
+                } else {
+                    heldFinishingOnly = false
+                }
 
                 let normalHeadroom =
                     soloStripe?.id == waitingID
@@ -1286,6 +1296,10 @@ extension SchedulerV2 {
                     return .unbounded(reason: .prefixGeometryBlocked)
                 }
                 guard count > 0 else { break }
+                if heldFinishingOnly, row.remainingKnownTokens - count > 0 {
+                    waitingIndex += 1
+                    continue
+                }
                 if partialCapFull, row.remainingKnownTokens - count > 1 {
                     waitingIndex += 1
                     continue

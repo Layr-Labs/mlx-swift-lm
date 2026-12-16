@@ -241,7 +241,9 @@ enum PagedMTPBatchedColumns {
     static func eligible(queries: MLXArray, row: PagedSequenceKV, group: PagedKVGroup) -> Bool {
         queries.dim(0) == 1 && (2 ... 8).contains(queries.dim(2))
             && row.windowSize == nil && group.segmentLayout != nil
-            && row.absoluteOffset >= row.frozenHighWater
+            && group.key.quantization == nil && !group.key.isAsymmetric
+            && !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+            && row.absoluteOffset + queries.dim(2) <= row.maxLength
             && PagedAttentionKernel.partitionTargetThreadgroups == 0
     }
 
@@ -257,6 +259,7 @@ enum PagedMTPBatchedColumns {
         let width = queries.dim(3)
         // One ordinary chunk write, followed by independent causal query rows.
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        guard !group.writeValidation.isFaulted else { return queries }
         if PagedMultiQueryAttention.enabled,
             PagedMultiQueryAttention.eligible(
                 columns: count, queryHeads: heads, headDim: width, group: group)

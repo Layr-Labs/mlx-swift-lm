@@ -1093,8 +1093,27 @@ public final class SchedulerV2 {
                 // budget): no later waiter could fit either, and stopping
                 // here preserves FCFS. Checked BEFORE chunk/snap so a
                 // quota-blocked row never arms the block starvation guard.
+                // Under an active finishing prompt lane
+                // (`finishingPromptsMayPassPartialCap`), a single-chunk text
+                // waiter that finishes its prompt in this step is exempt from
+                // the decode-only interleave hold (`promptWorkHeld`), while
+                // multi-chunk and multimodal waiters stay held.
                 let admissionHeadroom = prefillHeadroom()
-                guard admissionHeadroom > 0, admitsPromptRow() else { break }
+                guard admissionHeadroom > 0 else { break }
+                if let cap = config.maxPrefillRowsPerStep, cap > 0, prefillRowsAssigned >= cap {
+                    break
+                }
+                let heldFinishingOnly: Bool
+                if promptWorkHeld {
+                    guard finishingPromptsMayPassPartialCap else { break }
+                    if rec.request.multimodal != nil {
+                        wIdx += 1
+                        continue
+                    }
+                    heldFinishingOnly = true
+                } else {
+                    heldFinishingOnly = false
+                }
                 // Non-armed admissions may not touch the stripe-only budget
                 // surplus: they are bounded by what remains of the ORDINARY
                 // step limit. The armed row itself (admission-path solo
@@ -1110,7 +1129,9 @@ public final class SchedulerV2 {
                 // same first claim as a block (FCFS).
                 let gridCell = prefillGridCell(for: rec)
                 if let gridCell, chunk < gridCell {
-                    armGridClaim(rec)
+                    if !partialCapFull, !heldFinishingOnly {
+                        armGridClaim(rec)
+                    }
                     break
                 }
                 // Same block snapping as the running path. 0 ⇒ this step's
@@ -1139,12 +1160,18 @@ public final class SchedulerV2 {
                     // Same starvation guard as the running path: a head-of-
                     // queue block that fits a full budget but not what the
                     // running rows left over gets first claim next step.
-                    // Never past a full complement: the deferred row's next
-                    // admission skips the partial cap.
-                    if !partialCapFull, deferredBlockRequestID == nil {
+                    // Never past a full complement or during a decode hold:
+                    // the deferred row's next admission skips those gates.
+                    if !partialCapFull, !heldFinishingOnly, deferredBlockRequestID == nil {
                         deferredBlockRequestID = rec.id
                     }
                     break
+                }
+                // During a decode-only interleave hold only a single-chunk
+                // finishing waiter is exempt; multi-chunk waiters stay queued.
+                if heldFinishingOnly, rec.remainingTokens - chunk > 0 {
+                    wIdx += 1
+                    continue
                 }
                 // Past a full complement only a prompt this chunk finishes is
                 // admitted; one that would stay mid-prompt keeps its place.

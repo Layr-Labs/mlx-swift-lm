@@ -2923,3 +2923,17 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
         !cbv2LayerKinds.contains(where: \.isBidirectional)
     }
 }
+
+extension Gemma4TextModel: CBv2ModelCapabilityProviding {
+    public var cbv2Capabilities: CBv2ModelCapabilities {
+        var capabilities = CBv2ModelCapabilities.attentionOnly
+        capabilities.parallelArgMaxSampling = true
+        return capabilities
+    }
+}
+
+extension Gemma4TextModel: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { true }
+    public var cbv2IdleWakeLongBackoff: Bool { true }
+    public var cbv2IdleWakeCoalesce: Bool { false }
+}

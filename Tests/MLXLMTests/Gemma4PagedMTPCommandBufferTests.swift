@@ -195,4 +195,195 @@ struct Gemma4PagedMTPCommandBufferTests {
         }
         #expect(outputs[true] == outputs[false])
     }
+
+    @Test func drafterOptsIntoSinglePassFullAndBatchedSlidingVerify() async throws {
+        MLXRandom.seed(0x6E46)
+        let target = Gemma4TextModel(try targetConfig())
+        let drafterModel = try Gemma4AssistantDraftModel(config: drafterConfig())
+        eval(target, drafterModel)
+        let mtpDrafter = try Gemma4CBv2MTPDrafter(drafter: drafterModel, target: target)
+        #expect(mtpDrafter.prefersBatchedRectangularAttention)
+        #expect(mtpDrafter.batchesVerifyColumnsAsDecodeRows)
+
+        let kinds = target.cbv2LayerKinds
+        let backend = try PagedKVBackend(
+            layerKinds: kinds,
+            config: PagedKVPoolConfig(
+                capacityBytes: 64 << 20, dtype: .float32, maxPrefillChunk: 16,
+                nominalMaxSequenceLength: 512, segmentSizeBytes: 1 << 20))
+        let caches = backend.makeLayerCaches()
+        let engine = EngineV2(
+            model: CBv2SteppableLanguageModelAdapter(target),
+            layerKinds: kinds,
+            backend: backend,
+            cacheProvider: CBv2LayerCacheBank(caches: caches),
+            schedulerConfig: CBv2SchedulerConfig(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 256,
+                prefillChunkSize: 16, maxWaiting: 16),
+            mtpDrafter: mtpDrafter,
+            mtpConfig: CBv2MTPConfig(
+                enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 4,
+                fixedDraftTokens: 2, verificationMode: .rectangular,
+                maxAutomaticRectangularTokens: 12))
+        let prompt = makePromptTokens(length: 24, seed: 61, vocabSize: vocabSize)
+        let out = await cbv2SchedCollect(
+            try engine.submit(greedy(id: 1, prompt: prompt, maxTokens: 24)))
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+
+        #expect(out.tokens.count == 24)
+        #expect(metrics.rectangularVerificationRounds > 0)
+        // Layers 0 & 2 are sliding_attention; layers 1 & 3 are full_attention.
+        // Full layers must take PagedMultiQueryAttention (not be intercepted by
+        // attendColumnsAsDecodeRows), while sliding layers take attendColumnsAsDecodeRows.
+        #expect(caches[1].mtpBatchedAttentionCalls > 0)
+        #expect(caches[3].mtpBatchedAttentionCalls > 0)
+        #expect(caches[1].mtpMultiQueryCalls > 0)
+        #expect(caches[3].mtpMultiQueryCalls > 0)
+        #expect(caches[0].mtpColumnsAsRowsCalls > 0)
+        #expect(caches[2].mtpColumnsAsRowsCalls > 0)
+    }
+
+    @Test func gemma4FullAndSlidingVerifyAttentionMatchesSerialBitForBit() throws {
+        // Gemma 4 26B-A4B geometries: full D=512 GQA=8 (16/2) and sliding D=256 GQA=2 (16/8).
+        let specs: [(kind: CBv2LayerKind, prime: Int, isFull: Bool)] = [
+            (
+                CBv2LayerKind(attention: .full, headDim: 512, kvHeads: 2, queryHeads: 16),
+                63, true
+            ),
+            (
+                CBv2LayerKind(
+                    attention: .slidingWindow(64), headDim: 256, kvHeads: 8, queryHeads: 16),
+                80, false
+            ),
+        ]
+        for spec in specs {
+            for batch in [1, 2] {
+                let columns = 3
+                let backend = try PagedKVBackend(
+                    layerKinds: [spec.kind],
+                    config: PagedKVPoolConfig(
+                        capacityBytes: 256 << 20, dtype: .bfloat16, maxPrefillChunk: 128,
+                        nominalMaxSequenceLength: 512, segmentSizeBytes: 4 << 20))
+                var batchedStates: [[CBv2SequenceKV?]] = []
+                var serialStates: [[CBv2SequenceKV?]] = []
+                var batchedRows: [PagedSequenceKV] = []
+                var serialRows: [PagedSequenceKV] = []
+                defer {
+                    for s in batchedStates { backend.release(s) }
+                    for s in serialStates { backend.release(s) }
+                }
+                MLXRandom.seed(UInt64(0x6E47 + spec.kind.headDim + batch))
+                for _ in 0 ..< batch {
+                    let a = try backend.makeSequenceState(
+                        layerKinds: [spec.kind], promptLength: spec.prime, maxLength: 512)
+                    let b = try backend.makeSequenceState(
+                        layerKinds: [spec.kind], promptLength: spec.prime, maxLength: 512)
+                    batchedStates.append(a)
+                    serialStates.append(b)
+                    let ar = try #require(a[0] as? PagedSequenceKV)
+                    let br = try #require(b[0] as? PagedSequenceKV)
+                    let pk = MLXRandom.normal([spec.kind.kvHeads, spec.prime, spec.kind.headDim])
+                        .asType(.bfloat16)
+                    let pv = MLXRandom.normal([spec.kind.kvHeads, spec.prime, spec.kind.headDim])
+                        .asType(.bfloat16)
+                    ar.write(keys: pk, values: pv)
+                    br.write(keys: pk, values: pv)
+                    batchedRows.append(ar)
+                    serialRows.append(br)
+                }
+                let q = MLXRandom.normal([batch, spec.kind.queryHeads, columns, spec.kind.headDim])
+                    .asType(.bfloat16)
+                let k = MLXRandom.normal([batch, spec.kind.kvHeads, columns, spec.kind.headDim])
+                    .asType(.bfloat16)
+                let v = MLXRandom.normal([batch, spec.kind.kvHeads, columns, spec.kind.headDim])
+                    .asType(.bfloat16)
+                let scale = 1 / Float(spec.kind.headDim).squareRoot()
+
+                let batchedCache = backend.makeLayerCaches()[0]
+                batchedCache.setRows(batchedRows)
+                batchedCache.mtpSerializesRectangularAttention = true
+                batchedCache.mtpBatchesRectangularAttention = true
+                batchedCache.mtpBatchesRectangularColumnsAsRows = true
+                let actual = batchedCache.updateAndAttend(
+                    queries: q, keys: k, values: v, scale: scale, sinks: nil)
+
+                let serialCache = backend.makeLayerCaches()[0]
+                var perRowExpected: [MLXArray] = []
+                for rowIndex in 0 ..< batch {
+                    serialCache.setRows([serialRows[rowIndex]])
+                    let pieces = (0 ..< columns).map { t in
+                        serialCache.updateAndAttend(
+                            queries: q[rowIndex ..< rowIndex + 1, 0..., t ..< t + 1, 0...],
+                            keys: k[rowIndex ..< rowIndex + 1, 0..., t ..< t + 1, 0...],
+                            values: v[rowIndex ..< rowIndex + 1, 0..., t ..< t + 1, 0...],
+                            scale: scale, sinks: nil)
+                    }
+                    perRowExpected.append(concatenated(pieces, axis: 2))
+                }
+                let expected = concatenated(perRowExpected, axis: 0)
+                eval(actual, expected)
+                #expect(
+                    actual.asData(access: .copy).data == expected.asData(access: .copy).data,
+                    "isFull=\(spec.isFull) B=\(batch) D=\(spec.kind.headDim)")
+                if spec.isFull {
+                    #expect(batchedCache.mtpBatchedAttentionCalls == batch)
+                    #expect(batchedCache.mtpMultiQueryCalls == batch)
+                    #expect(batchedCache.mtpColumnsAsRowsCalls == 0)
+                } else {
+                    #expect(batchedCache.mtpColumnsAsRowsCalls == 1)
+                    #expect(batchedCache.mtpBatchedAttentionCalls == 0)
+                }
+            }
+        }
+    }
+
+    @Test func gemma4DeclaresIdleWakeAndParallelArgMaxCapabilities() throws {
+        let textConfig = try targetConfig()
+        let textModel = Gemma4TextModel(textConfig)
+        #expect(textModel.cbv2WakesIdleEngine)
+        #expect(textModel.cbv2IdleWakeLongBackoff)
+        #expect(!textModel.cbv2IdleWakeCoalesce)
+        #expect(textModel.cbv2Capabilities.parallelArgMaxSampling)
+
+        let textAdapter = CBv2SteppableLanguageModelAdapter(textModel)
+        #expect(textAdapter.cbv2WakesIdleEngine)
+        #expect(textAdapter.cbv2IdleWakeLongBackoff)
+        #expect(!textAdapter.cbv2IdleWakeCoalesce)
+        #expect(textAdapter.cbv2Capabilities.parallelArgMaxSampling)
+
+        let rootJSON = """
+            {
+                "model_type": "gemma4",
+                "vocab_size": \(vocabSize),
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": \(hiddenSize),
+                    "num_hidden_layers": 2,
+                    "intermediate_size": 128,
+                    "num_attention_heads": 2,
+                    "head_dim": 64,
+                    "global_head_dim": 64,
+                    "num_key_value_heads": 1,
+                    "num_kv_shared_layers": 0,
+                    "layer_types": ["sliding_attention", "full_attention"],
+                    "sliding_window": \(slidingWindow),
+                    "final_logit_softcapping": 30.0,
+                    "tie_word_embeddings": true,
+                    "vocab_size": \(vocabSize),
+                    "vocab_size_per_layer_input": \(vocabSize),
+                    "rms_norm_eps": 1e-6,
+                    "hidden_size_per_layer_input": 0,
+                    "use_double_wide_mlp": false
+                }
+            }
+            """
+        let wrapper = Gemma4Model(
+            try JSONDecoder.json5().decode(Gemma4Configuration.self, from: Data(rootJSON.utf8)))
+        let wrapperAdapter = CBv2SteppableLanguageModelAdapter(wrapper)
+        #expect(wrapperAdapter.cbv2WakesIdleEngine)
+        #expect(wrapperAdapter.cbv2IdleWakeLongBackoff)
+        #expect(!wrapperAdapter.cbv2IdleWakeCoalesce)
+        #expect(wrapperAdapter.cbv2Capabilities.parallelArgMaxSampling)
+    }
 }
