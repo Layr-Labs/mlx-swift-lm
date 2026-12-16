@@ -11,6 +11,26 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// Opt-in flattened 1-D sparse pooled gather. Unset or off keeps the parent
+/// `takeAlong` with a tiled index exactly.
+enum DeepseekV4SparsePooledGather {
+    static let flag = "DARKBLOOM_DEEPSEEK_V4_SPARSE_GATHER_1D"
+
+    static func enabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
+    {
+        guard
+            let raw = environment[flag]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}
+
 // MARK: - Configuration
 
 public struct DeepseekV4Configuration: Codable, Sendable {
@@ -1457,12 +1477,25 @@ final class SparseCompressedAttention: Module {
         let D = q.dim(3)
         let k = topk.dim(2)
 
-        // Gather top-k pooled vectors: [B, L, k, D]
-        let flatTopk = topk.reshaped([B, L * k])  // [B, L*k]
-        let expandedIdx = flatTopk.expandedDimensions(axis: -1)  // [B, L*k, 1]
-        let tiledIdx = expandedIdx + zeros([B, L * k, D], dtype: .int32)  // [B, L*k, D]
-        let gathered = takeAlong(pooled, tiledIdx, axis: 1)  // [B, L*k, D]
-        let pooledTopk = gathered.reshaped([B, L, k, D])  // [B, L, k, D]
+        // Gather top-k pooled vectors: [B, L, k, D].
+        let pooledTopk: MLXArray
+        if DeepseekV4SparsePooledGather.isEnabled {
+            // One flat index per entry instead of tiling the index across D.
+            let P = pooled.dim(1)
+            let flatTopk = topk.reshaped([B, L * k]).asType(.int32)  // [B, L*k]
+            let rowOffsets = (MLXArray(0 ..< B).asType(.int32) * Int32(P))
+                .expandedDimensions(axis: -1)  // [B, 1]
+            let flatIndices = (flatTopk + rowOffsets).reshaped([B * L * k])
+            let gathered = take(
+                pooled.reshaped([B * P, D]), flatIndices, axis: 0)  // [B * L * k, D]
+            pooledTopk = gathered.reshaped([B, L, k, D])  // [B, L, k, D]
+        } else {
+            let flatTopk = topk.reshaped([B, L * k])  // [B, L*k]
+            let expandedIdx = flatTopk.expandedDimensions(axis: -1)  // [B, L*k, 1]
+            let tiledIdx = expandedIdx + zeros([B, L * k, D], dtype: .int32)  // [B, L*k, D]
+            let gathered = takeAlong(pooled, tiledIdx, axis: 1)  // [B, L*k, D]
+            pooledTopk = gathered.reshaped([B, L, k, D])  // [B, L, k, D]
+        }
 
         let qScaled = q * scale
 
