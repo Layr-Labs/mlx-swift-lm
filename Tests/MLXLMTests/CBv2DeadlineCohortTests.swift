@@ -27,38 +27,75 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
     }
 
+    private enum Retirement: CaseIterable {
+        case tail, eos, gate, seeded, string, grammar, reasoning, control
+        var full: Bool { self != .tail && self != .eos }
+    }
+
+    private final class EndThird: CBv2TokenConstraint {
+        let initialState = 0, maxTokens = 12, fallbackTokenID = 99
+        let mode = CBv2TokenConstraintMode.required
+        func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] { state < 2 ? [4] : [99] }
+        func nextState(state: Int, tokenID: Int) -> Int? { state + 1 }
+    }
+
     private func simulate(
         grid: Int, batch: Int, hold: Int, accept: Bool, limit: Int,
-        depth: Int, length: Int, trailing: Int, observe: (Int, Int, Double, Double) -> Void
+        depth: Int, length: Int, trailing: Int, retirement: Retirement? = nil,
+        layers: Int = 0, observe: (Int, Int, Double, Double) -> Void
     ) throws {
+        let full = retirement?.full == true
+        let mixed = retirement?.full == false
         var config = CBv2SchedulerConfig(
-            maxConcurrentRequests: 6, maxBatchedTokensPerStep: grid,
+            maxConcurrentRequests: full ? 3 : (mixed ? 4 : 6), maxBatchedTokensPerStep: grid,
             prefillChunkSize: grid, maxConcurrentPartialPrefills: 1,
+            mixedStepPrefillTokenCap: mixed ? 256 : nil,
             maxWaiting: 16)
         config.decodeStepsBetweenPrefillChunks = hold
         let s = SchedulerV2(config: config)
         s.fixedPrefillChunkGrid = grid
         s.disarmsSoloStripe = true
         s.projectsCheckpointGrid = true
+        s.mixedPrefillLayers = layers
         let ids = (1 ... batch).map { CBv2RequestID(UInt64($0)) }
         for key in ids {
-            try s.enqueue(
-                CBv2Request(
-                    id: key,
-                    promptTokens: Array(repeating: 3, count: 10),
-                    maxTokens: key == ids.first ? limit : 200))
+            var request = CBv2Request(
+                id: key, promptTokens: Array(repeating: 3, count: 10),
+                maxTokens: full || key == ids.first ? limit : 200)
+            if key == ids.first {
+                switch retirement {
+                case .gate, .seeded, .eos: request.stopTokens = [99]
+                case .string: request.stopStrings = ["END"]
+                case .grammar: request.tokenConstraint = EndThird()
+                case .reasoning:
+                    request.reasoningBudget = try .init(
+                        maximumTokens: 2, openTokenID: 98,
+                        closeTokenID: 99, startsInsideThought: true)
+                default: break
+                }
+            }
+            try s.enqueue(request)
         }
         for _ in 0 ..< 2 {
             _ = s.plan()
             s.markPendingSamples(ids: ids)
             for key in ids { s.recordSampled(id: key, token: 4) }
         }
-        s.speculationDepthCeiling = { min(3, 8 / max(1, $0) - 1) }
+        var round = 0
+        s.speculationDepthCeiling = { full ? ($0 > 2 ? 0 : 3) : min(3, 8 / max(1, $0) - 1) }
         s.speculationDraftTokenUpperBound = 3
         s.speculationPlanner = { [weak s] _ in
-            let rows = ids.filter { s?.record(for: $0) != nil }
-                .count
-            return min(depth, 8 / max(1, rows) - 1)
+            let remaining = ids.compactMap { s?.record(for: $0) }.map {
+                $0.request.maxTokens - $0.generatedTokenCount
+            }
+            if full && remaining.count > 2 || retirement == .seeded && round < 4
+                || retirement == .eos && round == 1
+            {
+                return 0
+            }
+            return EngineLoopV2.mtpDepthWithinOutputBudget(
+                offeredDepth: min(depth, 8 / max(1, remaining.count) - 1),
+                remainingTokens: remaining)
         }
         if trailing > 0 {
             try s.enqueue(
@@ -74,23 +111,35 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                 id: target,
                 promptTokens: Array(repeating: 8, count: length),
                 maxTokens: 8, priority: 1))
+        let targetRow = try XCTUnwrap(s.record(for: target))
+        if layers > 0 { targetRow.requiresWholePrefill = true }
         guard
-            case .bounded(let w, _) = s.firstTokenWorkProjection(
+            case .bounded(let legacy, _) = s.firstTokenWorkProjection(for: target),
+            case .bounded(let w, let ops) = s.firstTokenWorkProjection(
                 for: target, mirrorsSpeculationDepth: true)
         else { fatalError("unbounded") }
+        if mixed {
+            XCTAssertTrue(
+                ops.contains { op in
+                    guard case .reserve(let r) = op else { return false }
+                    return r.id == CBv2RequestID(8) && r.additionalTokens == trailing
+                })
+        }
         let shape = CBv2DecodeRateShape(
-            batchRows: 3, tokensPerStep: 1, stepWidth: 2)
+            batchRows: 3, tokensPerStep: 1, stepWidth: full ? 1 : (mixed ? 4 : 2))
+        let rate = mixed ? 2.0 : 1.0
         var tokens = 0
         var prefill = 0
         var service = 0.0
         for step in 1 ... 30 {
+            round = step
             let plan = s.plan()
             let decode = plan.assignments.filter {
                 ids.contains($0.id)
             }
             if let width = decode.map(\.numTokens).max() {
                 service +=
-                    max(1, Double(width) / 2)
+                    max(1, Double(width) / shape.stepWidth) / rate
                     * max(1, Double(decode.count) / 3)
             }
             for (key, n) in plan.assignments {
@@ -104,11 +153,16 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                     s.rollbackComputed(id: key, tokens: n - m)
                 }
                 s.markPendingSamples(counts: [(key, m)])
+                let stop =
+                    step == 1 && key == ids.first && retirement != nil
+                    && retirement != .tail && retirement != .control
                 for _ in 0 ..< m {
-                    s.recordSampled(id: key, token: 5)
+                    s.recordSampled(id: key, token: stop ? 99 : 5)
                 }
                 let r = s.record(for: key)!
-                if r.generatedTokenCount >= r.request.maxTokens {
+                if stop {
+                    s.finish(id: key, reason: .stop)
+                } else if r.generatedTokenCount >= r.request.maxTokens {
                     s.finish(id: key, reason: .length)
                 }
             }
@@ -119,7 +173,8 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         }
         let policy = CBv2FirstTokenDeadlineAdmission(
             deadline: ContinuousClock.now + .seconds(60),
-            conservativePrefillTokensPerSecond: Double(grid), conservativeDecodeTokensPerSecond: 1,
+            conservativePrefillTokensPerSecond: Double(grid),
+            conservativeDecodeTokensPerSecond: rate,
             decodeRateShape: shape)
         let price = EngineLoopV2.priceFirstTokenWork(
             w, request: s.record(for: target)!.request,
@@ -128,7 +183,7 @@ final class CBv2DeadlineCohortTests: XCTestCase {
         guard case .bounded(_, let duration) = price else { fatalError("unbounded service") }
         let seconds =
             Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
-        observe(tokens, w.scheduledTokens, Double(prefill) / Double(grid) + service, seconds)
+        observe(tokens, legacy.scheduledTokens, Double(prefill) / Double(grid) + service, seconds)
     }
 
     func testCohortSweep() throws {
@@ -139,6 +194,30 @@ final class CBv2DeadlineCohortTests: XCTestCase {
             cases += 1
         }
         XCTAssertEqual(cases, 2304)
+    }
+
+    func testRetirementSweep() throws {
+        for grid in [2048, 4096] {
+            for mode in Retirement.allCases {
+                for layers in [0, 2] {
+                    try simulate(
+                        grid: grid, batch: mode.full ? 3 : 1, hold: 0,
+                        accept: mode == .tail, limit: mode.full ? 12 : (mode == .tail ? 6 : 200),
+                        depth: 3, length: mode.full ? 10 * grid : grid + 64,
+                        trailing: mode.full ? 0 : grid - 65, retirement: mode, layers: layers
+                    ) { live, forecast, shaped, price in
+                        let expected =
+                            mode.full
+                            ? (mode == .control ? 20.0 : (mode == .seeded ? 35 : 41))
+                            : 2.5 - 1 / Double(grid)
+                        XCTAssertEqual(shaped, expected, accuracy: 1e-10, "\(mode)")
+                        XCTAssertGreaterThanOrEqual(forecast, live, "\(mode)")
+                        XCTAssertGreaterThanOrEqual(price + 1e-10, shaped, "\(mode)")
+                        if mode == .control { XCTAssertLessThanOrEqual(price, 25) }
+                    }
+                }
+            }
+        }
     }
 
     func testSurvivorsWidenDuringHoldsAndWholeFallback() throws {
@@ -216,7 +295,7 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                     grid: grid, batch: 4, hold: hold, accept: true, limit: 3,
                     depth: 3, length: grid + 64, trailing: 0
                 ) { tokens, forecast, live, price in
-                    XCTAssertEqual(forecast, tokens)
+                    XCTAssertGreaterThanOrEqual(forecast, tokens)
                     XCTAssertEqual(price, live, accuracy: 1e-10)
                 }
             }

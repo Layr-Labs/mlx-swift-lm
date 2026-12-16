@@ -583,7 +583,7 @@ extension SchedulerV2 {
             {
                 var peak = 0
                 for size in max(1, minimumSurvivors(decodeRows)) ... decodeRows {
-                    let reachable = 1 + min(width - 1, max(0, ceiling(size)))
+                    let reachable = 1 + min(widestDecode - 1, width - 1, max(0, ceiling(size)))
                     guard let area = Self.projectionMultiply(size, reachable) else { return false }
                     peak = max(peak, area)
                 }
@@ -1169,9 +1169,9 @@ extension SchedulerV2 {
             }
             // Exact acceleration for the common "all slots are decode/paused,
             // target waits" stretch. Every active plain-decode row gets one
-            // token per step when the step budget can seat all of them. An MTP
-            // stretch whose mirrored depth is zero is plain decode too: its row
-            // count only falls when the first row finishes, where the jump ends.
+            // token per step when the step budget can seat all of them.
+            // A zero-depth gate holds across the jump only if the cohort cannot
+            // shrink early or every smaller cohort is also plain decode.
             if claim == nil, waitingIDs.contains(id),
                 runningIDs.count >= config.maxConcurrentRequests
             {
@@ -1183,10 +1183,15 @@ extension SchedulerV2 {
                     guard let row = rows[runningID] else { return false }
                     return row.isPaused || row.remainingKnownTokens == 1
                 }
-                if speculationPlanner == nil
-                    || speculationDepthLimit(decodeRows: activeDecodeIDs.count) == 0,
+                let stable = fixedDecoders && projectedSteps == 0
+                if !activeDecodeIDs.isEmpty,
+                    speculationPlanner == nil
+                        || (speculationDepthLimit(decodeRows: activeDecodeIDs.count) == 0
+                            && (stable
+                                || (1 ..< activeDecodeIDs.count).allSatisfy {
+                                    speculationDepthCeiling?($0) == 0
+                                })),
                     allRunningDecodeOrPaused,
-                    !activeDecodeIDs.isEmpty,
                     activeDecodeIDs.count <= config.maxBatchedTokensPerStep
                 {
                     let jump =
@@ -1468,7 +1473,12 @@ extension SchedulerV2 {
                         else {
                             return .unbounded(reason: .projectionArithmetic)
                         }
-                        count = speculativeWidth <= budget ? speculativeWidth : 1
+                        // Only eligible rows share the production output clamp.
+                        // Bound each separately: a short row can be ineligible
+                        // or already retired while its peers still speculate.
+                        let width = min(
+                            speculativeWidth, max(1, row.maxTokens - row.generatedTokens))
+                        count = width <= budget ? width : 1
                     } else {
                         count = 1
                     }
@@ -1655,7 +1665,9 @@ extension SchedulerV2 {
                 for key in waitingIDs[waitingIndex...] {
                     guard slots > 0 else { break }
                     guard let peer = rows[key], !peer.isPaused else { continue }
-                    let room = min(budget + slack, prefillHeadroom()) - extra
+                    // Retiring the last decoder also removes the mixed-step quota.
+                    let room =
+                        min(budget + slack, survivors == 0 ? .max : prefillHeadroom()) - extra
                     guard room > 0 else { break }
                     var used = gridUsed
                     let count = Self.fixedGridCount(
@@ -1677,7 +1689,9 @@ extension SchedulerV2 {
                 if !hidden.isEmpty {
                     projectedCapacityOperations.append(.beginAlternative)
                     // With one decoder the entire deficit must come from it.
-                    if decodes.count == 1, let decoder = decodes.first, extra > budget {
+                    if decodes.count == 1, let decoder = decodes.first, extra > budget,
+                        extra <= prefillHeadroom()
+                    {
                         let deficit = extra - budget
                         if finalStep, hidden.count == 1, assignments.count == 2,
                             projectedSteps == 1 || fixedDecoders,
@@ -1697,7 +1711,17 @@ extension SchedulerV2 {
                                 count: deficit)
                         else { return .unbounded(reason: .invalidPrefixReservation) }
                     }
+                    var mixedRoom = prefillHeadroom()
                     for (peer, count) in hidden {
+                        // Check the mixed prefix before releasing the decoders for
+                        // the first cell that fits only in a prompt-only plan.
+                        if count > mixedRoom {
+                            for decoder in decodes {
+                                projectedCapacityOperations.append(.release(decoder.id))
+                            }
+                            mixedRoom = .max
+                        }
+                        mixedRoom -= count
                         guard
                             appendCapacityReservation(
                                 id: peer.id, start: peer.computedTokens, count: count)
