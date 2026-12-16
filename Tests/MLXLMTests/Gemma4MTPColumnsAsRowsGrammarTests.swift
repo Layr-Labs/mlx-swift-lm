@@ -363,6 +363,54 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
         #expect((calls[true] ?? 0) > 0)
     }
 
+    /// Forced draft mismatch: the discarded draft tokens never intern in the
+    /// grammar, only the committed correction prefix does, on both dispatch
+    /// paths.
+    @Test(.tags(.integration))
+    func forcedMismatchInternsOnlyCommittedGrammarTransitions() async throws {
+        MLXRandom.seed(0x6E53)
+        let target = Gemma4TextModel(try targetConfig())
+        let prompt = makePromptTokens(length: 24, seed: 73, vocabSize: vocabSize)
+        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        let requestID: UInt64 = 902
+
+        let oracleGrammar = CBv2MTPInterningConstraint(path)
+        var oracleItem = greedyRequest(id: requestID, prompt: prompt, maxTokens: path.count)
+        oracleItem.tokenConstraint = oracleGrammar
+        let expected = try await oracle(target: target, request: oracleItem)
+        #expect(expected.tokens == path)
+
+        var outputs: [Bool: [Int]] = [:]
+        var calls: [Bool: Int] = [:]
+        for columnsAsRows in [false, true] {
+            let grammar = CBv2MTPInterningConstraint(path)
+            let scripted = CBv2ParityScriptedDrafter(
+                script: expected.tokens, promptLength: prompt.count, offset: 1,
+                vocabSize: vocabSize, target: target)
+            let drafter = Gemma4ColumnsDrafterOverride(
+                base: scripted, batchesVerifyColumnsAsDecodeRows: columnsAsRows)
+            let (engine, caches) = try makeEngine(target: target, mtpDrafter: drafter)
+            var item = greedyRequest(id: requestID, prompt: prompt, maxTokens: path.count)
+            item.tokenConstraint = grammar
+            let actual = try await run(engine, item)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            let rowCalls = sumColumnsAsRowsCalls(caches)
+            await engine.shutdown()
+
+            #expect(actual.tokens == expected.tokens)
+            #expect(actual.finishReason == expected.finishReason)
+            #expect(grammar.confirmedTransitions == path)
+            #expect(metrics.rounds > 0)
+            #expect(metrics.rectangularVerificationRounds > 0)
+            #expect(metrics.acceptedTokens == 0)
+            outputs[columnsAsRows] = actual.tokens
+            calls[columnsAsRows] = rowCalls
+        }
+        #expect(outputs[true] == outputs[false])
+        #expect(calls[false] == 0)
+        #expect((calls[true] ?? 0) > 0)
+    }
+
     /// Production-shaped target with KV-shared layers, three ragged rows
     /// (one grammar-constrained, one ordinary, one constrained over the
     /// sliding window): the real Gemma 4 drafter runs rectangular rounds and
@@ -453,23 +501,26 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
         eval(target, draftModel)
         let prompt = makePromptTokens(length: 80, seed: 84, vocabSize: vocabSize)
         let maxTokens = 12
-        func request(id: UInt64) -> CBv2Request {
+        // The seeded RNG key includes the request ID, so the oracle and both
+        // switch arms use the same ID (each runs on its own fresh engine).
+        let requestID: UInt64 = 951
+        func request() -> CBv2Request {
             var item = CBv2Request(
-                id: CBv2RequestID(id), promptTokens: prompt,
+                id: CBv2RequestID(requestID), promptTokens: prompt,
                 sampling: CBv2SamplingParams(
                     temperature: 1.3, topP: 0.9, topK: 8, minP: 0.05, seed: 1234),
                 maxTokens: maxTokens, stopTokens: [0])
             item.tokenConstraint = Gemma4ColumnsBranchConstraint(maxTokens: maxTokens)
             return item
         }
-        let expected = try await oracle(target: target, request: request(id: 950))
+        let expected = try await oracle(target: target, request: request())
         #expect(expected.tokens.count == maxTokens)
 
         var outputs: [Bool: [Int]] = [:]
         var calls: [Bool: Int] = [:]
         for columnsAsRows in [false, true] {
             let grammar = Gemma4ColumnsBranchConstraint(maxTokens: maxTokens)
-            var item = request(id: 951)
+            var item = request()
             item.tokenConstraint = grammar
             let drafter = try Gemma4CBv2MTPDrafter(
                 drafter: draftModel, target: target,
