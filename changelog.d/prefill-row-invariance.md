@@ -17,6 +17,9 @@
   `CBv2PrefillRowInvariance.defaultOn` turns a qualified family on by default
   (empty). Decode rows, mixed decode and prompt steps, MTP verification and
   drafts stay outside the scope; MTP prompt (`prefill`) forwards are inside it.
+  Configured `prefillChunkSize` and a positive `soloPrefillStripeTokens` must be
+  multiples of 128 or the scope stays off; with the scope on, T4 prompt-end
+  sub-block capture is refused at prompt ends off the 128 grid.
 - Not covered: one-row products keep `qmv` and attention with eight or fewer
   queries keeps the vector kernels, so a final prompt tail of one token is not
   chunk-invariant, and NAX chunks of 9-15 queries stay composed (restore

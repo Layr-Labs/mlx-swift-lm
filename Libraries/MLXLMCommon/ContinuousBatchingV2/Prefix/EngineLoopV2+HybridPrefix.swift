@@ -49,7 +49,10 @@ extension EngineLoopV2 {
                 geometry: geometry, range: range, cap: cap,
                 promptLength: rec.request.promptTokens.count,
                 chunkGrid: recurrentCheckpointChunkGrid,
-                enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled,
+                enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled
+                    && CBv2PrefillRowInvariance.allowsPromptEndSubBlock(
+                        rows: prefillRowInvarianceRows,
+                        promptEnd: rec.request.promptTokens.count),
                 boundaryCaptured: capture)
             guard capture || promptEndSubBlock,
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()

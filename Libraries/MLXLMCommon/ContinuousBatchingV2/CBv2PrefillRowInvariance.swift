@@ -53,6 +53,12 @@ public enum CBv2PrefillRowInvariance {
     /// The smallest reference row count: today's solo stripe.
     public static let minimumReferenceRows = 4096
 
+    /// Cuts must sit on multiples of this grid for the invariance proof (paged
+    /// prompt attention blocks queries in 128s from the chunk start on GPUs
+    /// without neural accelerators). Configured chunk/stripe sizes that are not
+    /// multiples keep the scope off.
+    public static let promptCutAlignment = 128
+
     /// The query count from which MLX's head-dim 256 NAX attention takes the fused
     /// kernel inside the scope (MLX's own unscoped threshold is 16 * 64).
     public static let scopedHeadDim256MinimumQueries = 16
@@ -83,6 +89,29 @@ public enum CBv2PrefillRowInvariance {
         phase == .prefill
     }
 
+    /// Configured prompt chunk and solo stripe sizes must be multiples of
+    /// `promptCutAlignment` for the scope to be enabled.
+    public static func validChunkConfiguration(
+        prefillChunkSize: Int, soloPrefillStripeTokens: Int?
+    ) -> Bool {
+        guard prefillChunkSize > 0, prefillChunkSize % promptCutAlignment == 0 else {
+            return false
+        }
+        if let stripe = soloPrefillStripeTokens, stripe > 0 {
+            return stripe % promptCutAlignment == 0
+        }
+        return true
+    }
+
+    /// T4 prompt-end sub-block capture is safe with the scope only when the
+    /// captured prompt end sits on the 128-token grid; an unaligned prompt end
+    /// can have a one-row or 9-15 query NAX tail, which the scope does not make
+    /// chunk-invariant. With the scope off (rows == 0) the caller's own gate is
+    /// unchanged.
+    public static func allowsPromptEndSubBlock(rows: Int, promptEnd: Int) -> Bool {
+        rows == 0 || (promptEnd > 0 && promptEnd % promptCutAlignment == 0)
+    }
+
     /// Stable identity fragment for a provider's prefix-cache/checkpoint build
     /// identity: differs when the scope is off, on, or uses other reference rows.
     public static func cacheIdentityToken(rows: Int) -> String {
@@ -110,6 +139,11 @@ public enum CBv2PrefillRowInvariance {
     ) -> Int {
         let family = (model as? CBv2PrefillRowInvarianceProviding)?.prefillRowInvarianceFamily
         guard enabled(family, environment: environment) else { return 0 }
+        guard
+            validChunkConfiguration(
+                prefillChunkSize: config.prefillChunkSize,
+                soloPrefillStripeTokens: config.soloPrefillStripeTokens)
+        else { return 0 }
         return referenceRows(
             prefillChunkSize: config.prefillChunkSize,
             soloPrefillStripeTokens: config.soloPrefillStripeTokens)

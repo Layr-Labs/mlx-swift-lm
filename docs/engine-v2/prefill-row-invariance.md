@@ -54,6 +54,16 @@ MLXVLM Qwen 3.5 path do not open the scope.
 Paged attention is unchanged (the absolute-128-query-block variant was dropped:
 a partial first block still rounded differently).
 
+Configuration guards when the scope is on: `prefillChunkSize` and a positive
+`soloPrefillStripeTokens` must be multiples of 128 (`validChunkConfiguration`;
+otherwise `engineRows` is 0 and the scope stays off), and T4 prompt-end
+sub-block capture is refused when the prompt end is not on the 128-token grid
+(`allowsPromptEndSubBlock`). Dynamic scheduler cuts shorter than the configured
+chunk (mixed-step budget/quota or KV headroom, e.g. a 3,996-token remainder)
+can still land off the 128 grid: off-grid cuts differ on GPUs without neural
+accelerators, so qualification under concurrent load or scheduler cut
+alignment is required before enabling anything beyond the quiet-host proof.
+
 ## Evidence ledger
 
 Measured proof (dense Qwen 3.5 9B unless noted, in-memory hybrid prefix bank on
@@ -100,8 +110,18 @@ Not re-measured in this port, and gaps found during review:
 - With the scope on, short prompts and tails move from today's bits to the
   long-chunk rounding (owner decision).
 - `DARKBLOOM_PREFIX_RECURRENT_PROMPT_END` (T4 prompt-end sub-block capture,
-  default off) remains gated only by its own `chunkGrid == nil` rule; qualify
-  it with this scope before enabling it on any model.
+  default off) keeps its own `chunkGrid == nil` rule; with the scope on this
+  port additionally refuses a prompt end that is not on the 128-token grid,
+  but aligning the final suffix/last-query behavior to the scope is still a
+  qualification item before enabling it on any model.
+- Durable complete-checkpoint identity is provider-supplied (`numericsFingerprint`
+  is a hash, so this library cannot inspect it). The switch must reach the
+  provider environment snapshot used to compute the identity (the
+  `DARKBLOOM_CBV2_` filter then changes the hash on flip); the engine does not
+  rewrite the provider's identity token because manifests and the provider
+  store compare identities verbatim.
+- The scope hook is per forward and cannot align dynamic scheduler cuts; only
+  the configured chunk/stripe sizes are validated here.
 - Provider integration needed outside this repo: forward
   `DARKBLOOM_CBV2_PREFILL_ROW_INVARIANCE` through the LaunchAgent registry at
   reviewed values, include `cacheIdentityToken(rows:)` in any provider-owned

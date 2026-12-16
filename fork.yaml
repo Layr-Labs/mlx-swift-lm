@@ -192,7 +192,9 @@ def:
             appends `cacheIdentityToken(rows:)` to the in-memory hybrid prefix cache `buildID` when
             on (`scopedHybridConfig(_:rows:)`). Decode rows,
             mixed decode and prompt steps, MTP verification and drafts stay outside the scope;
-            MTP prompt (`prefill`) forwards are inside it. Batch-invariant kernels (Thinking
+            MTP prompt (`prefill`) forwards are inside it. Configured chunk/stripe sizes must be
+            multiples of 128 or the scope stays off; with the scope on, T4 prompt-end sub-block
+            capture is refused at prompt ends off the 128 grid. Batch-invariant kernels (Thinking
             Machines, 2025) applied to chunked prefill.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2PrefillRowInvariance.swift"

@@ -105,6 +105,42 @@ final class CBv2PrefillRowInvarianceTests: XCTestCase {
         XCTAssertFalse(CBv2PrefillRowInvariance.scopesForward(phase: .mixedFrontier))
     }
 
+    /// Off-grid configured cuts keep the scope off; an on-grid configuration
+    /// keeps it enabled. With the scope on, unaligned prompt-end sub-block
+    /// capture is refused; with it off the T4 gate is unchanged.
+    func testOffGridCutsAndUnalignedPromptEndsAreGuarded() throws {
+        typealias Gate = CBv2PrefillRowInvariance
+        XCTAssertTrue(
+            Gate.validChunkConfiguration(prefillChunkSize: 512, soloPrefillStripeTokens: nil))
+        XCTAssertTrue(
+            Gate.validChunkConfiguration(prefillChunkSize: 512, soloPrefillStripeTokens: 4096))
+        XCTAssertFalse(
+            Gate.validChunkConfiguration(prefillChunkSize: 500, soloPrefillStripeTokens: nil))
+        XCTAssertFalse(
+            Gate.validChunkConfiguration(prefillChunkSize: 512, soloPrefillStripeTokens: 4000))
+        let adapter = CBv2SteppableLanguageModelAdapter(try model())
+        XCTAssertEqual(
+            Gate.engineRows(
+                model: adapter, config: CBv2SchedulerConfig(prefillChunkSize: 500),
+                environment: "1"),
+            0)
+        XCTAssertEqual(
+            Gate.engineRows(
+                model: adapter,
+                config: CBv2SchedulerConfig(prefillChunkSize: 512, soloPrefillStripeTokens: 4000),
+                environment: "1"),
+            0)
+        XCTAssertEqual(
+            Gate.engineRows(
+                model: adapter,
+                config: CBv2SchedulerConfig(prefillChunkSize: 512, soloPrefillStripeTokens: 4096),
+                environment: "1"),
+            4096)
+        XCTAssertTrue(Gate.allowsPromptEndSubBlock(rows: 0, promptEnd: 413))
+        XCTAssertTrue(Gate.allowsPromptEndSubBlock(rows: 4096, promptEnd: 4096))
+        XCTAssertFalse(Gate.allowsPromptEndSubBlock(rows: 4096, promptEnd: 413))
+    }
+
     /// The numeric scope changes only kernel routes; it never relaxes the ZDR
     /// (`memoryOnly`) or tenant-salt shared prefix gates.
     func testScopeDoesNotRelaxSharedPrefixZDRGates() {
