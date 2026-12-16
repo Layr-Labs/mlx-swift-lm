@@ -1,0 +1,23 @@
+### Gemma 4: opt-in multi-row quantized projection for the LM head
+
+- `DARKBLOOM_GEMMA4_MULTIROW_QMV=1` (exact `1` only; default off) lets the
+  explicit Gemma 4 decode/prefill projection route (`Gemma4BatchDecodeProjection`)
+  read each affine 4/8-bit group-64/group-32 weight block once per
+  threadgroup tile and apply it to two (4-bit) or four (8-bit) input rows.
+  Each output row keeps the parent single-row `qmv` expressions, block and
+  lane order, FP32 accumulation and `simd_sum` reduction; the route is limited
+  to outputs of at least 65,536 rows (the 262,144-row LM head), M ≥ 2, widths
+  that are multiples of 256 (4-bit not 512-aligned), default GPU stream and
+  BF16/FP16 inputs. The first use per `(bits, group, dtype)` compares probe
+  bytes with the parent broadcast `quantizedMM`; a compile error or mismatch
+  logs once and keeps the parent route. Unset or any value other than `1`
+  keeps the parent bytes and launches with no new code running.
+- `Tests/MLXLMTests/Kernel/Models/Gemma4MultiRowQMVTests.swift` covers switch
+  parsing, guards, byte parity for linear/embedding/prefill frames across
+  bits 4/8, groups 64/32, BF16/FP16 and M 2/3/4/8, and readiness fallback on a
+  broken or byte-different kernel. The M3 Ultra Python lab harness
+  (`scripts/gemma4_multirow_qmv_lab.py`, `--parity`: 252/252 bit-exact against
+  the pinned parent `qmv` source) measured 1.5–1.9x (4-bit) and 3.2–3.4x
+  (8-bit) at M=4/8 on the 262,144-row head; M5 parity/ABBA and Swift device
+  tests are unrun. See
+  `docs/benchmarks/gemma4-multirow-qmv-2026-12-16/README.md`.
