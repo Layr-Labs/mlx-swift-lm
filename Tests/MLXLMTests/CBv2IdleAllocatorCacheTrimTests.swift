@@ -65,8 +65,10 @@ struct CBv2IdleAllocatorCacheTrimTests {
     }
 
     @Test func ledgerWaitsForWholeProcessIdleAndTrimsOncePerIdleSpan() {
-        let a = NSObject()
-        let b = NSObject()
+        let aObject = NSObject()
+        let bObject = NSObject()
+        let a = ObjectIdentifier(aObject)
+        let b = ObjectIdentifier(bObject)
         var ledger = CBv2IdleAllocatorCacheTrimLedger()
         let delay: UInt64 = 5_000_000_000
         ledger.register(a, nowNanos: 1_000_000_000)
@@ -99,7 +101,8 @@ struct CBv2IdleAllocatorCacheTrimTests {
     }
 
     @Test func releasedBuffersStartAFreshIdleWindow() {
-        let a = NSObject()
+        let aObject = NSObject()
+        let a = ObjectIdentifier(aObject)
         var ledger = CBv2IdleAllocatorCacheTrimLedger()
         let delay: UInt64 = 5_000_000_000
         ledger.register(a, nowNanos: 1_000_000_000)
@@ -115,7 +118,8 @@ struct CBv2IdleAllocatorCacheTrimTests {
                 == .alreadyClaimed)
 
         // A release while another engine is busy does not arm a trim.
-        let b = NSObject()
+        let bObject = NSObject()
+        let b = ObjectIdentifier(bObject)
         ledger.register(b, nowNanos: 40_000_000_000)
         ledger.markBusy(b, nowNanos: 40_100_000_000)
         ledger.resetIdleSpan(nowNanos: 41_000_000_000)
