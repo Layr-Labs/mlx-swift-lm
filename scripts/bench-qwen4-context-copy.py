@@ -9,9 +9,13 @@ path (`DARKBLOOM_QWEN4_MTP_CONTEXT_COPY=0`). Every arm runs the production CBv2
 slot with embedded MTP enabled.
 
 For each prompt the harness checks that the generated token IDs are identical
-across arms and repeats, derives acceptance and timing metrics from the
-provider's JSON report, and writes raw reports plus a summary (JSON and
-Markdown). See docs/qwen4/context-copy-bench.md for the measurement protocol.
+across arms and repeats under greedy decoding (sampled runs preserve the target
+distribution, not token identity), validates model/backend/weight/runtime
+constancy, excludes failed cells from stats while keeping a partial summary,
+derives acceptance and timing metrics from the provider's JSON report, and
+writes raw reports plus a summary (JSON and Markdown) after scrubbing inherited
+DARKBLOOM_* variables. It also gates on a copy witness and records host/env
+pins. See docs/qwen4/context-copy-bench.md for the measurement protocol.
 
 The default command is:
 
@@ -23,8 +27,9 @@ Use --mode generation for the single-request report (exact per-request MTP
 metrics, no warmup batch) or --bench-cmd to substitute another invocation that
 prints one of the two provider JSON report schemas.
 
-`--self-test` exercises parsing, ABBA ordering, parity and summary logic end to
-end against a stub benchmark command; it needs no model, GPU or provider build.
+`--self-test` exercises parsing, ABBA ordering, guard/env handling, run
+validation, parity and summary logic end to end against a stub benchmark
+command; it needs no model, GPU or provider build.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -57,7 +63,6 @@ EXIT_BENCH = 6
 
 ARMS = ("default", "off")
 SWITCH_KEY = "DARKBLOOM_QWEN4_MTP_CONTEXT_COPY"
-SCRUBBED_KEYS = (SWITCH_KEY, "DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES")
 CONTENT_COPY_FALLBACK = "context_copy"
 
 DEFAULT_MODEL = "qwen4-35b-a3b"
@@ -120,18 +125,21 @@ class PromptCase:
     prompt_id: str
 
 
+SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 def discover_prompts(args: argparse.Namespace) -> list[PromptCase]:
     files: list[Path] = []
     for entry in args.prompt or []:
-        path = Path(entry)
+        path = Path(entry).expanduser().resolve()
         if not path.is_file():
             raise HarnessError(f"prompt file does not exist: {path}", EXIT_USAGE)
         files.append(path)
     if args.prompts_dir:
-        directory = Path(args.prompts_dir)
+        directory = Path(args.prompts_dir).expanduser().resolve()
         if not directory.is_dir():
             raise HarnessError(f"prompts directory does not exist: {directory}", EXIT_USAGE)
-        found = sorted(directory.rglob("*.txt"))
+        found = sorted(path.resolve() for path in directory.rglob("*.txt"))
         if not found:
             raise HarnessError(f"no .txt prompt files under {directory}", EXIT_USAGE)
         files.extend(found)
@@ -148,8 +156,11 @@ def discover_prompts(args: argparse.Namespace) -> list[PromptCase]:
             stratum, prompt_id = stem.split("__", 1)
         else:
             stratum, prompt_id = "default", stem
-        if not stratum or not prompt_id:
-            raise HarnessError(f"invalid prompt file name: {path.name}", EXIT_USAGE)
+        if not stratum or not prompt_id or not SAFE_NAME.fullmatch(stratum) or not SAFE_NAME.fullmatch(prompt_id):
+            raise HarnessError(
+                f"invalid stratum or prompt id (use letters, digits, ._- only): {path.name}",
+                EXIT_USAGE,
+            )
         if path.stat().st_size > 4 << 20:
             raise HarnessError(f"prompt file exceeds 4 MiB: {path}", EXIT_USAGE)
         try:
@@ -169,24 +180,84 @@ def discover_prompts(args: argparse.Namespace) -> list[PromptCase]:
 # MARK: - Guard, lock and environment
 
 
+GUARD_EXACT_NAMES = frozenset({
+    "darkbloom", "darkbloom-dev", "darkbloom-watchdog", "darkbloom-fan-helper",
+    "darkbloom-publish", "darkbloom-enclave", "omlx", "omlx-server", "omlx-serve",
+})
+
+
+def _basename(token: str) -> str:
+    cleaned = token.strip().strip("\"'")
+    return cleaned.rsplit("/", 1)[-1]
+
+
+def matches_guard_process(comm: str, argv: str) -> bool:
+    """True for a provider/oMLX executable, not for paths that merely contain
+    the word (e.g. a log under ~/darkbloom-work/) or for a benchmark script."""
+    tokens = argv.split()
+    if not tokens:
+        return False
+    comm_name = _basename(comm).lower()
+    argv0 = _basename(tokens[0]).lower()
+    for name in (comm_name, argv0):
+        if not name:
+            continue
+        if name in GUARD_EXACT_NAMES:
+            return True
+        if name.startswith("darkbloom-") or name.startswith("omlx"):
+            return True
+    for token in tokens[1:]:
+        base = _basename(token)
+        if base in GUARD_EXACT_NAMES or base == "oMLX":
+            return True
+    return False
+
+
+def _ancestor_pids() -> set[int]:
+    pids: set[int] = set()
+    pid = os.getpid()
+    while pid > 0 and pid not in pids:
+        pids.add(pid)
+        try:
+            out = subprocess.run(
+                ["ps", "-o", "ppid=", "-p", str(pid)],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            pid = int(out.split()[0]) if out else 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    return pids
+
+
 def guard_check(allow_contended: bool) -> str:
-    pgrep = shutil.which("pgrep") or ("/usr/bin/pgrep" if Path("/usr/bin/pgrep").exists() else "")
-    if not pgrep:
-        return "pgrep unavailable; guard not evaluated"
     try:
         result = subprocess.run(
-            [pgrep, "-fl", "darkbloom|omlx"], capture_output=True, text=True, timeout=15
+            ["ps", "-axo", "pid=,comm=,args="], capture_output=True, text=True, timeout=15
         )
     except (OSError, subprocess.SubprocessError) as error:
         raise HarnessError(f"guard check failed: {error}", EXIT_GUARD) from error
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    if result.stdout.strip() and not allow_contended:
-        summary = "; ".join(lines[:3])
+    ancestors = _ancestor_pids()
+    matches: list[str] = []
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        if pid in ancestors:
+            continue
+        comm, argv = parts[1], parts[2]
+        if matches_guard_process(comm, argv):
+            matches.append(f"pid {pid} {_basename(argv.split()[0])}")
+    if matches and not allow_contended:
         raise HarnessError(
-            "running darkbloom/omlx process found (stop or use --allow-contended): " + summary,
+            "running darkbloom/omlx provider process found "
+            "(stop it or use --allow-contended): " + "; ".join(matches[:3]),
             EXIT_GUARD,
         )
-    return "clear" if not lines else f"contended: {len(lines)} matching process(es)"
+    return "clear" if not matches else f"contended: {len(matches)} provider process(es)"
 
 
 class FileLock:
@@ -224,8 +295,9 @@ def host_lock_check(path: str | None) -> None:
 
 def build_env(args: argparse.Namespace, arm: str, extra_env: list[str]) -> dict[str, str]:
     env = os.environ.copy()
-    for key in SCRUBBED_KEYS:
-        env.pop(key, None)
+    for key in list(env):
+        if key.startswith("DARKBLOOM_"):
+            env.pop(key)
     env["MLX_ENABLE_TF32"] = "0"
     if arm == "off":
         env[SWITCH_KEY] = "0"
@@ -243,8 +315,24 @@ def build_env(args: argparse.Namespace, arm: str, extra_env: list[str]) -> dict[
             raise HarnessError(
                 f"--env must not set {SWITCH_KEY}; the harness owns the arms", EXIT_USAGE
             )
+        if key == "MLX_ENABLE_TF32" and value != "0":
+            raise HarnessError("--env must not enable MLX_ENABLE_TF32", EXIT_USAGE)
         env[key] = value
     return env
+
+
+def env_controls(args: argparse.Namespace, extra_env: list[str]) -> dict[str, Any]:
+    scrubbed = sorted(key for key in os.environ if key.startswith("DARKBLOOM_"))
+    applied = {
+        entry.split("=", 1)[0]: entry.split("=", 1)[1]
+        for entry in extra_env
+    }
+    return {
+        "scrubbed_inherited_darkbloom_keys": scrubbed,
+        "forced_defaults": {"MLX_ENABLE_TF32": "0"},
+        "extra_env": applied,
+        "arm_env": {"default": f"{SWITCH_KEY} unset", "off": f"{SWITCH_KEY}=0"},
+    }
 
 
 def default_bench_argv(
@@ -425,6 +513,8 @@ def normalize_report(report: dict[str, Any]) -> dict[str, Any]:
             "total_ms": total_ms,
             "decode_tps": decode_tps,
             "e2e_tps": e2e_tps,
+            "e2e_tps_source": "derived_from_ttft_and_decode_tps",
+            "peak_mlx_memory_bytes": finite_number(report.get("peakMLXMemoryBytes")),
             "mtp_requested": bool(report.get("mtpRequested")),
             "mtp_active": bool(cell.get("mtpActive")),
             "mtp": mtp,
@@ -467,6 +557,8 @@ def normalize_report(report: dict[str, Any]) -> dict[str, Any]:
             "total_ms": total_ms,
             "decode_tps": decode_tps,
             "e2e_tps": e2e_tps,
+            "e2e_tps_source": "measured_total_ms",
+            "peak_mlx_memory_bytes": finite_number(report.get("peakMLXMemoryBytes")),
             "mtp_requested": bool(report.get("mtpRequested")),
             "mtp_active": bool(report.get("mtpActive")),
             "mtp": mtp,
@@ -500,10 +592,17 @@ def run_bench(
     return completed.stdout, completed.stderr, completed.returncode
 
 
-def validate_run(record: dict[str, Any]) -> list[str]:
+def validate_run(record: dict[str, Any], expected_model: str, expected_backend: str) -> list[str]:
     reasons: list[str] = []
     if record["failures"]:
         reasons.extend(record["failures"])
+    if record.get("model_id") != expected_model:
+        reasons.append(f"modelID {record.get('model_id')!r} != expected {expected_model!r}")
+    backend = record.get("resolved_backend")
+    if not isinstance(backend, str) or backend.lower() != expected_backend.lower():
+        reasons.append(f"resolvedBackend {backend!r} != expected {expected_backend!r}")
+    if not record.get("weight_hash"):
+        reasons.append("verifiedModelAggregateSHA256 missing")
     if not record["mtp_requested"]:
         reasons.append("mtpRequested is false")
     if not record["mtp_active"]:
@@ -526,6 +625,9 @@ def validate_run(record: dict[str, Any]) -> list[str]:
 
 def compare_runs(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Exact token identity across every arm and repeat for one prompt."""
+    records = [record for record in records if "generated_tokens" in record]
+    if not records:
+        return {"prompt_parity": "pass", "mismatches": []}
     baseline = next(
         (record for record in records if record["arm"] == "default"), records[0]
     )
@@ -602,6 +704,8 @@ def compare_runs(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def aggregate_stats(records: list[dict[str, Any]]) -> dict[str, Any]:
+    records = [record for record in records if record.get("valid", False)]
+
     def summarize_subset(subset: list[dict[str, Any]]) -> dict[str, Any]:
         return {
             "runs": len(subset),
@@ -746,12 +850,19 @@ def summary_markdown(summary: dict[str, Any]) -> str:
         )
     overall = summary["overall"]
     off, on = overall["arms"]["off"], overall["arms"]["default"]
+    manifest = summary.get("manifest", {})
+    host = manifest.get("host") or {}
+    witness = summary.get("copy_witness") or {}
     lines.extend(
         [
             "",
+            f"- Host: {manifest.get('host', {}).get('nodename')} chip={host.get('chip')} "
+            f"memory_bytes={host.get('memory_bytes')} os={host.get('os_version')} "
+            f"loadavg={host.get('loadavg')}",
+            f"- Constancy: {json.dumps(summary.get('constancy') or {}, sort_keys=True)}",
             f"- Paired ratios (default/off) median: decode TPS "
             f"{format_metric(overall['paired_ratio_median']['decode_tps'])}, "
-            f"e2e TPS {format_metric(overall['paired_ratio_median']['e2e_tps'])}, "
+            f"e2e TPS (derived in concurrency mode) {format_metric(overall['paired_ratio_median']['e2e_tps'])}, "
             f"TTFT {format_metric(overall['paired_ratio_median']['ttft_ms'])}, "
             f"acceptance {format_metric(overall['paired_ratio_median']['acceptance_rate'])}, "
             f"committed/round {format_metric(overall['paired_ratio_median']['committed_per_round'])}",
@@ -759,16 +870,20 @@ def summary_markdown(summary: dict[str, Any]) -> str:
             f"default {format_metric(on['acceptance_rate_median'])}; committed/round: "
             f"off {format_metric(off['committed_per_round_median'])}, "
             f"default {format_metric(on['committed_per_round_median'])}",
-            f"- Copy-proposal witness (`controllerFallbacks.context_copy`): "
-            f"{on['copy_rounds_total']} copied rounds of "
-            f"{sum(r['mtp']['rounds'] for r in summary.get('records', []) if r['arm'] == 'default')} "
-            f"default-arm rounds (share {format_metric(on['copy_round_share'])}); "
-            "the off arm should report 0. Positive counts on copy-heavy strata prove the copy path ran.",
+            f"- Copy-proposal witness (`controllerFallbacks.context_copy`): ok={witness.get('ok')} "
+            f"default={witness.get('default_arm_copy_rounds')} copied rounds, "
+            f"off={witness.get('off_arm_copy_rounds')} (must be 0)"
+            + (f"; reasons: {witness.get('reasons')}" if witness.get("reasons") else ""),
             "- Decode TPS excludes prefill: `(tokens - 1) / (last - first token)`; concurrency "
-            "mode warms one batch before the measured batch (MTP metrics include the warmup); "
-            "generation mode derives decode TPS from total minus first-token time.",
-            "- Lab measurement only; raw reports contain generated token IDs/text and prompt token IDs. "
-            "Do not publish raw reports from private prompts.",
+            "mode warms one batch (32-token quota, MTP metrics include the warmup) and reports "
+            "decodeTokensPerSecond; generation mode derives decode TPS from total minus first-token "
+            "time. e2e TPS in concurrency mode is derived as completionTokens/(TTFT+decode window).",
+            "- Stats exclude invalid runs; invalid-run details are listed below. Provider benchmark "
+            "runs with prefix cache disabled: these are cold-request numbers, and restored-prefix "
+            "requests currently lose copy history (R1), so cold-only gain cannot justify default-on.",
+            "- PRIVACY: raw reports/, runs.jsonl, summary.json and logs/ contain generated token IDs, "
+            "raw generated text, provider prompt token IDs/text, and env values (--env). Keep them in "
+            "lab-private scratch; do not publish or pass secrets via --env.",
         ]
     )
     if summary.get("invalid_runs"):
@@ -785,6 +900,41 @@ def summary_markdown(summary: dict[str, Any]) -> str:
 
 
 # MARK: - Measurement driver
+
+
+def sha256_optional(path_text: str | None) -> str | None:
+    if not path_text:
+        return None
+    path = Path(path_text).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        return sha256_file(path)
+    except OSError:
+        return None
+
+
+def host_snapshot() -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "nodename": os.uname().nodename,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+    }
+    try:
+        info["loadavg"] = list(os.getloadavg())
+    except OSError:
+        info["loadavg"] = None
+    for key, cmd in (
+        ("chip", ["sysctl", "-n", "machdep.cpu.brand_string"]),
+        ("memory_bytes", ["sysctl", "-n", "hw.memsize"]),
+        ("os_version", ["sw_vers", "-productVersion"]),
+    ):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout.strip()
+            info[key] = out or None
+        except (OSError, subprocess.SubprocessError):
+            info[key] = None
+    return info
 
 
 def run_measurement(args: argparse.Namespace) -> int:
@@ -804,6 +954,7 @@ def run_measurement(args: argparse.Namespace) -> int:
     guard_status = guard_check(args.allow_contended)
     host_lock_check(args.host_lock)
     extra_env = list(args.env or [])
+    controls = env_controls(args, extra_env)
 
     records: list[dict[str, Any]] = []
     invalid_runs: list[str] = []
@@ -811,36 +962,32 @@ def run_measurement(args: argparse.Namespace) -> int:
     with FileLock(Path(args.lock_file), enabled=not args.no_lock):
         for case in cases:
             prompt_records: list[dict[str, Any]] = []
+            prompt_file_sha = sha256_file(case.path)
             for cycle in range(args.cycles):
                 for arm, position in run_order(cycle):
                     argv = bench_argv(args, case.path, render_date)
                     env = build_env(args, arm, extra_env)
+                    try:
+                        load_before = list(os.getloadavg())
+                    except OSError:
+                        load_before = None
                     stdout, stderr, code = run_bench(argv, env, args.timeout, args.cwd)
+                    try:
+                        load_after = list(os.getloadavg())
+                    except OSError:
+                        load_after = None
                     stem = f"{case.stratum}__{case.prompt_id}__{arm}__c{cycle}__{position}"
                     raw_path = reports_dir / f"{stem}.json"
                     log_path = logs_dir / f"{stem}.log"
                     raw_path.write_text(stdout, encoding="utf-8")
                     log_path.write_text(stderr, encoding="utf-8")
-                    if code != 0:
-                        raise HarnessError(
-                            f"benchmark failed (exit {code}) for {case.stratum}/{case.prompt_id} "
-                            f"arm={arm} cycle={cycle}; see {log_path}",
-                            EXIT_BENCH,
-                        )
-                    try:
-                        report = parse_json_output(stdout)
-                        normalized = normalize_report(report)
-                    except (ValueError, json.JSONDecodeError) as error:
-                        raise HarnessError(
-                            f"could not parse benchmark JSON for {case.stratum}/{case.prompt_id} "
-                            f"arm={arm} cycle={cycle}: {error}; see {raw_path}",
-                            EXIT_BENCH,
-                        ) from error
-                    record = {
+                    base_record = {
+                        "loadavg_before": load_before,
+                        "loadavg_after": load_after,
                         "stratum": case.stratum,
                         "prompt_id": case.prompt_id,
                         "prompt_file": str(case.path),
-                        "prompt_sha256": sha256_file(case.path),
+                        "prompt_file_sha256": prompt_file_sha,
                         "arm": arm,
                         "cycle": cycle,
                         "position": position,
@@ -848,15 +995,38 @@ def run_measurement(args: argparse.Namespace) -> int:
                         "log": str(log_path),
                         "command": shlex.join(argv),
                     }
-                    record.update(normalized)
-                    reasons = validate_run(record)
-                    record["valid"] = not reasons
-                    record["invalid_reasons"] = reasons
-                    if reasons:
+                    failure_reason: str | None = None
+                    normalized: dict[str, Any] | None = None
+                    if code != 0:
+                        failure_reason = f"benchmark exited {code}; see {log_path}"
+                    else:
+                        try:
+                            report = parse_json_output(stdout)
+                            normalized = normalize_report(report)
+                        except (ValueError, json.JSONDecodeError) as error:
+                            failure_reason = (
+                                f"could not parse benchmark JSON: {error}; see {raw_path}"
+                            )
+                    if normalized is None or failure_reason is not None:
+                        record = base_record
+                        record["valid"] = False
+                        record["invalid_reasons"] = [failure_reason or "benchmark failed"]
+                        record["error"] = failure_reason or "benchmark failed"
                         invalid_runs.append(
                             f"{case.stratum}/{case.prompt_id} arm={arm} cycle={cycle}: "
-                            + "; ".join(reasons)
+                            + record["error"]
                         )
+                    else:
+                        record = base_record
+                        record.update(normalized)
+                        reasons = validate_run(record, args.model, args.expect_backend)
+                        record["valid"] = not reasons
+                        record["invalid_reasons"] = reasons
+                        if reasons:
+                            invalid_runs.append(
+                                f"{case.stratum}/{case.prompt_id} arm={arm} cycle={cycle}: "
+                                + "; ".join(reasons)
+                            )
                     prompt_records.append(record)
                     records.append(record)
             parity = compare_runs(prompt_records)
@@ -867,23 +1037,83 @@ def run_measurement(args: argparse.Namespace) -> int:
                     mismatch["prompt_id"] = case.prompt_id
                     mismatches.append(mismatch)
 
+    parseable = [record for record in records if "generated_tokens" in record]
+    constancy: dict[str, Any] = {}
+    for field in ("model_id", "weight_hash", "resolved_backend", "kv_quantization"):
+        values = sorted({str(record.get(field)) for record in parseable})
+        constancy[field] = values
+        if len(values) > 1:
+            invalid_runs.append(f"constancy failure: {field} varies across runs: {values}")
+    runtime_values = sorted(
+        {json.dumps(record.get("runtime_identity") or {}, sort_keys=True) for record in parseable}
+    )
+    constancy["runtime_identity_distinct"] = len(runtime_values)
+    if len(runtime_values) > 1:
+        invalid_runs.append(
+            f"constancy failure: runtimeIdentity varies across runs ({len(runtime_values)} distinct)"
+        )
+
+    valid_records = [record for record in records if record.get("valid")]
+    default_copy = sum(
+        record["mtp"]["copy_rounds"] for record in valid_records if record["arm"] == "default"
+    )
+    off_copy = sum(
+        record["mtp"]["copy_rounds"] for record in valid_records if record["arm"] == "off"
+    )
+    witness = {
+        "default_arm_copy_rounds": default_copy,
+        "off_arm_copy_rounds": off_copy,
+        "require_copy_witness": bool(args.require_copy_witness),
+        "ok": True,
+        "reasons": [],
+    }
+    if not valid_records:
+        witness["ok"] = False
+        witness["reasons"].append("no valid runs")
+    if off_copy > 0:
+        witness["ok"] = False
+        witness["reasons"].append(
+            f"off arm recorded {off_copy} context_copy rounds; switch was not applied"
+        )
+    if args.require_copy_witness and valid_records and default_copy == 0:
+        witness["ok"] = False
+        witness["reasons"].append(
+            "default arm recorded zero context_copy rounds; copy path was not shown to fire"
+        )
+    for reason in witness["reasons"]:
+        invalid_runs.append("copy witness: " + reason)
+
     stats = aggregate_stats(records)
-    first = records[0]
+    first = parseable[0] if parseable else {}
+    peak_memory = [
+        record["peak_mlx_memory_bytes"]
+        for record in valid_records
+        if record.get("peak_mlx_memory_bytes") is not None
+    ]
     manifest = {
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "host": os.uname().nodename,
+        "host": host_snapshot(),
         "guard": guard_status,
         "switch": SWITCH_KEY,
         "arms": {"default": "unset (on for qwen4_moe*)", "off": f"{SWITCH_KEY}=0"},
         "model_id": args.model,
         "weight_hash": first.get("weight_hash"),
         "runtime_identity": first.get("runtime_identity"),
+        "constancy": constancy,
         "mode": args.mode,
         "max_tokens": args.max_tokens,
         "cycles": args.cycles,
         "render_date": render_date,
-        "extra_env": extra_env,
+        "expect_backend": args.expect_backend,
+        "require_copy_witness": bool(args.require_copy_witness),
+        "env": controls,
         "home": args.home,
+        "darkbloom_bin": args.darkbloom_bin,
+        "binary_sha256": sha256_optional(args.darkbloom_bin),
+        "config": args.config,
+        "config_sha256": sha256_optional(args.config),
+        "script_sha256": sha256_optional(__file__),
+        "peak_mlx_memory_bytes_max": max(peak_memory) if peak_memory else None,
         "command_template": args.bench_cmd
         or shlex.join(default_bench_argv(args, Path("<prompt>"), render_date)),
     }
@@ -900,11 +1130,17 @@ def run_measurement(args: argparse.Namespace) -> int:
         "valid": not invalid_runs,
         "mismatches": mismatches,
         "invalid_runs": invalid_runs,
+        "copy_witness": witness,
+        "constancy": constancy,
         "strata": stats["strata"],
         "overall": stats["overall"],
         "manifest": manifest,
         "records": [
-            {key: value for key, value in record.items() if key != "generated_tokens"}
+            {
+                key: value
+                for key, value in record.items()
+                if key not in ("generated_tokens", "prompt_tokens", "text")
+            }
             for record in records
         ],
     }
@@ -943,6 +1179,9 @@ args = parser.parse_args()
 text = open(args.prompt_file, encoding="utf-8").read()
 seed = hashlib.sha256(text.encode()).hexdigest()
 arm = os.environ.get("DARKBLOOM_QWEN4_MTP_CONTEXT_COPY", "unset")
+if os.environ.get("STUB_FAIL") == "1" and arm == "0":
+    print("stub failure", file=sys.stderr)
+    sys.exit(7)
 tokens = [int(seed[i * 2 : i * 2 + 2], 16) for i in range(min(args.max_tokens, 8))]
 tokens = (tokens * ((args.max_tokens + 7) // 8))[: args.max_tokens]
 if os.environ.get("STUB_BREAK") == "1" and arm == "0":
@@ -955,7 +1194,8 @@ rounds = max(1, len(tokens) // 2)
 proposed = rounds * 3
 accepted = rounds if arm == "unset" else max(1, rounds - 1)
 committed = len(tokens)
-fallbacks = {"context_copy": rounds if arm == "unset" else 0}
+copy_rounds = rounds if arm == "unset" and os.environ.get("STUB_NO_COPY") != "1" else 0
+fallbacks = {"context_copy": copy_rounds}
 metrics = {
     "active": active,
     "verificationMode": "rectangular",
@@ -1053,6 +1293,44 @@ def self_test() -> int:
             raise AssertionError(message)
         checks.append(message)
 
+    expect(matches_guard_process("/usr/local/bin/darkbloom", "darkbloom benchmark --runtime-mtp"), "guard matches provider binary")
+    expect(matches_guard_process("oMLX", "/Applications/oMLX.app/Contents/MacOS/oMLX"), "guard matches oMLX binary")
+    expect(
+        not matches_guard_process("/bin/zsh", "tee /Users/x/darkbloom-work/w6/logs/run.log"),
+        "guard ignores darkbloom-work log paths",
+    )
+    expect(
+        not matches_guard_process("/bin/zsh", "tee /tmp/omlx.log"),
+        "guard ignores omlx.log filenames",
+    )
+    expect(
+        not matches_guard_process("python3", "python3 scripts/omlx_bench.py"),
+        "guard ignores benchmark scripts",
+    )
+    expect(os.getpid() in _ancestor_pids(), "guard excludes ancestor pids")
+    environ_backup = os.environ.copy()
+    try:
+        os.environ["DARKBLOOM_MTP_ACCEPTANCE"] = "typical"
+        os.environ["DARKBLOOM_QWEN_MTP_MAX_DRAFT"] = "1"
+        env_args = build_parser().parse_args([])
+        off_env = build_env(env_args, "off", ["FOO=bar"])
+        default_env = build_env(env_args, "default", [])
+        expect("DARKBLOOM_MTP_ACCEPTANCE" not in off_env, "build_env scrubs inherited DARKBLOOM_*")
+        expect("DARKBLOOM_QWEN_MTP_MAX_DRAFT" not in off_env, "build_env scrubs inherited MTP depth env")
+        expect(off_env["MLX_ENABLE_TF32"] == "0", "build_env forces MLX_ENABLE_TF32=0")
+        expect(off_env[SWITCH_KEY] == "0" and SWITCH_KEY not in default_env, "build_env arms")
+        expect(off_env["FOO"] == "bar", "build_env applies extra env")
+        try:
+            build_env(env_args, "default", ["MLX_ENABLE_TF32=1"])
+            tf32_rejected = False
+        except HarnessError:
+            tf32_rejected = True
+        expect(tf32_rejected, "build_env rejects MLX_ENABLE_TF32 enable override")
+        controls = env_controls(env_args, ["FOO=bar"])
+        expect("DARKBLOOM_MTP_ACCEPTANCE" in controls["scrubbed_inherited_darkbloom_keys"], "env controls record scrubbed keys")
+    finally:
+        os.environ.clear()
+        os.environ.update(environ_backup)
     expect(run_order(0) == [("default", "p0"), ("off", "p1"), ("off", "p2"), ("default", "p3")], "ABBA order")
     expect(run_order(1) == [("off", "p0"), ("default", "p1"), ("default", "p2"), ("off", "p3")], "BAAB order")
     expect(median([1.0, 3.0, 2.0]) == 2.0, "median")
@@ -1108,19 +1386,51 @@ def self_test() -> int:
         expect(ratio is not None and abs(ratio - 50.0 / 47.5) < 1e-9, "paired decode TPS ratio")
         expect(summary["overall"]["arms"]["default"]["copy_rounds_total"] > 0, "copy rounds witness captured")
         expect(summary["overall"]["arms"]["off"]["copy_rounds_total"] == 0, "off arm has no copy rounds")
+        expect(summary["copy_witness"]["ok"] and summary["copy_witness"]["require_copy_witness"], "copy witness gate passes")
         expect((out / "summary.md").exists() and (out / "runs.jsonl").exists(), "summary and runs written")
         first_raw = Path(summary["records"][0]["raw_report"])
         expect(first_raw.exists(), "raw report saved")
+        concurrency_records = [
+            json.loads(line) for line in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        expect(all("prompt_file_sha256" in record and "prompt_sha256" in record for record in concurrency_records),
+               "prompt file and provider prompt hashes recorded separately")
+        expect("generated_tokens" in concurrency_records[0], "runs.jsonl retains generated tokens")
+        expect("generated_tokens" not in summary["records"][0] and "text" not in summary["records"][0],
+               "summary records omit generated tokens and text")
+        manifest = json.loads((out / "env.json").read_text(encoding="utf-8"))
+        expect(manifest["host"]["chip"] is not None or "platform" in manifest["host"], "host snapshot recorded")
+        expect(len(manifest["script_sha256"]) == 64 and manifest["constancy"]["model_id"] == ["qwen4-35b-a3b"],
+               "manifest pins script hash and constancy")
+        expect(manifest["env"]["forced_defaults"] == {"MLX_ENABLE_TF32": "0"}, "manifest records forced env defaults")
+        valid_record = dict(concurrency_records[0])
+        expect(validate_run(valid_record, "qwen4-35b-a3b", "paged") == [], "valid record passes validation")
+        bad_model = dict(valid_record, model_id="other-model")
+        expect(validate_run(bad_model, "qwen4-35b-a3b", "paged") != [], "model mismatch invalidates run")
+        bad_backend = dict(valid_record, resolved_backend="contiguous")
+        expect(validate_run(bad_backend, "qwen4-35b-a3b", "paged") != [], "backend mismatch invalidates run")
+        bad_weight = dict(valid_record, weight_hash=None)
+        expect(validate_run(bad_weight, "qwen4-35b-a3b", "paged") != [], "missing weight hash invalidates run")
+        failed_record = {"arm": "off", "cycle": 0, "position": "p1", "valid": False}
+        expect(compare_runs([valid_record, failed_record])["mismatches"] == [], "compare ignores failed records")
+        filtered = [dict(record) for record in concurrency_records]
+        filtered[1]["valid"] = False
+        expect(aggregate_stats(filtered)["overall"]["runs"] == 7, "aggregate excludes invalid runs")
 
         code, out = run_case("generation", ["--mode", "generation"])
         expect(code == EXIT_OK, f"generation run exits 0 (got {code})")
         gen_summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
         expect(gen_summary["parity"] == "pass", "generation parity passes")
         record = gen_summary["records"][0]
-        expected_decode = (128 - 1) * 1000.0 / (10000.0 - 200.0)
+        expected_decode = (128 - 1) * 1000.0 / (10000.0 -200.0)
         expect(abs(record["decode_tps"] - expected_decode) < 1e-6, "generation decode TPS excludes prefill")
         expect(abs(record["e2e_tps"] - 128 * 1000.0 / 10000.0) < 1e-6, "generation e2e TPS")
-        expect(record["prompt_tokens"] == [1, 2, 3], "generation prompt token IDs parsed")
+        gen_runs = [
+            json.loads(line) for line in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        expect(gen_runs[0]["prompt_tokens"] == [1, 2, 3], "generation prompt token IDs parsed")
+        expect("prompt_tokens" not in record, "summary omits prompt token IDs")
+        expect(gen_runs[0]["e2e_tps_source"] == "measured_total_ms", "generation e2e source recorded")
 
         code, out = run_case("parity-break", ["--env", "STUB_BREAK=1"])
         expect(code == EXIT_PARITY, f"token mismatch exits 4 (got {code})")
@@ -1135,6 +1445,69 @@ def self_test() -> int:
 
         code, out = run_case("bad-env", ["--env", f"{SWITCH_KEY}=1"])
         expect(code == EXIT_USAGE, "env cannot override switch arm")
+
+        code, out = run_case("no-copy", ["--env", "STUB_NO_COPY=1"])
+        expect(code == EXIT_INVALID_RUN, f"zero copy witness exits 3 (got {code})")
+        no_copy = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        expect(no_copy["copy_witness"]["ok"] is False and any("copy witness" in item for item in no_copy["invalid_runs"]),
+               "zero copy witness recorded invalid")
+
+        code, out = run_case("no-copy-warn", ["--env", "STUB_NO_COPY=1", "--no-require-copy-witness"])
+        expect(code == EXIT_OK, f"copy witness can be downgraded to warning (got {code})")
+        no_copy_warn = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        expect(no_copy_warn["copy_witness"]["ok"] and not no_copy_warn["copy_witness"]["require_copy_witness"],
+               "downgraded copy witness recorded")
+
+        code, out = run_case("partial-fail", ["--env", "STUB_FAIL=1"])
+        expect(code == EXIT_INVALID_RUN, f"failed provider cell exits 3 with partial summary (got {code})")
+        partial = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        expect(len(partial["records"]) == 8 and len(partial["invalid_runs"]) == 4,
+               "partial summary keeps valid and failed records")
+        expect(partial["overall"]["arms"]["default"]["runs"] == 4 and partial["overall"]["arms"]["off"]["runs"] == 0,
+               "partial summary stats exclude failed arm runs")
+        expect((out / "summary.md").exists(), "partial summary markdown written")
+
+        bad_prompts = temp / "bad-prompts"
+        bad_prompts.mkdir()
+        (bad_prompts / "bad name.txt").write_text("unsafe filename", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad_name_code = main([
+                "--prompts-dir", str(bad_prompts), "--bench-cmd", bench_cmd,
+                "--out-dir", str(temp / "bad-name"), "--lock-file", str(temp / "bad-name.lock"),
+                "--no-nice", "--allow-contended",
+            ])
+        expect(bad_name_code == EXIT_USAGE, "unsafe prompt filename rejected")
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad_stratum_code = main([
+                "--prompt", str(prompts / "free-text__01.txt"), "--stratum", "../escape",
+                "--bench-cmd", bench_cmd, "--out-dir", str(temp / "bad-stratum"),
+                "--lock-file", str(temp / "bad-stratum.lock"), "--no-nice", "--allow-contended",
+            ])
+        expect(bad_stratum_code == EXIT_USAGE, "stratum cannot escape out-dir")
+
+        rel_dir = temp / "rel-prompts"
+        rel_dir.mkdir()
+        (rel_dir / "rel.txt").write_text("relative prompt text", encoding="utf-8")
+        rel_cwd = temp / "rel-cwd"
+        rel_cwd.mkdir()
+        saved_cwd = os.getcwd()
+        try:
+            os.chdir(rel_dir)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rel_code = main([
+                    "--prompt", "rel.txt", "--stratum", "relative",
+                    "--cwd", str(rel_cwd),
+                    "--bench-cmd", bench_cmd,
+                    "--out-dir", str(temp / "relative-out"),
+                    "--lock-file", str(temp / "relative.lock"),
+                    "--no-nice", "--allow-contended",
+                    "--max-tokens", "128", "--render-date", "2026-12-16",
+                ])
+        finally:
+            os.chdir(saved_cwd)
+        expect(rel_code == EXIT_OK, f"relative prompt works with --cwd (got {rel_code})")
+        rel_record = json.loads((temp / "relative-out" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        expect(Path(rel_record["prompt_file"]).is_absolute(), "prompt path resolved absolute before --cwd")
 
     print(f"self-test OK: {len(checks)} checks passed")
     return EXIT_OK
@@ -1155,6 +1528,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", default="qwen4-context-copy-out", help="output directory")
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"provider model ID (default {DEFAULT_MODEL})")
     parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="generated tokens per cell")
+    parser.add_argument("--expect-backend", default="paged", help="required resolvedBackend (default paged)")
+    parser.add_argument("--require-copy-witness", dest="require_copy_witness", action="store_true", default=True,
+                        help="fail when the default arm records zero context_copy rounds (default)")
+    parser.add_argument("--no-require-copy-witness", dest="require_copy_witness", action="store_false",
+                        help="downgrade a zero copy witness to a recorded warning")
     parser.add_argument("--cycles", type=int, default=1, help="ABBA cycles per prompt (1 = 4 runs)")
     parser.add_argument("--mode", choices=("concurrency", "generation"), default="concurrency",
                         help="provider report schema: warmed B=1 concurrency (default) or single generation")

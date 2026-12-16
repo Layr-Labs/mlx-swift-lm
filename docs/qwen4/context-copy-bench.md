@@ -15,9 +15,9 @@ production behavior, default or switch.
 | Concern | Contract | Source |
 |---|---|---|
 | Drafter | 3-gram index over committed host tokens; longest backward match up to 64 tokens over the 32 newest occurrences of the tail's 3-gram; proposes the tokens that followed the earlier match. Enters at a 12-token match, copies at least 2 tokens, up to the caller's limit. Four copied rounds with zero accepted drafts pause copy for 8 proposals. Pure `propose`; `record` is idempotent at a position, ignores gaps, and rebuilds on a changed token. Target verifies every draft exactly, so committed tokens do not change; only acceptance changes. | `Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift:20-132` |
-| Default and switch | `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY` is parsed by `parseSwitch` (trim/lowercase: `1/true/yes/on` = true, `0/false/no/off` = false, unset/blank/garbage = nil). `usesContextCopy = override ?? isMoETarget(modelType:)` and `isMoETarget` is `hasPrefix("qwen4_moe")`. Unset: **on for `qwen4_moe`/`qwen4_moe_text`**, off for Flash-Next (`qwen4_exp*`). An on/off word forces every Qwen4 target. Read once per process (`static let`); each arm needs a fresh process. | `Libraries/MLXLLM/Models/Qwen4ExpMTP.swift:1275-1287, 2139-2157` |
+| Default and switch | `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY` is parsed by `parseSwitch` (trim/lowercase: `1/true/yes/on` = true, `0/false/no/off` = false, unset/blank/garbage = nil). `usesContextCopy = override ?? isMoETarget(modelType:)` and `isMoETarget` is `hasPrefix("qwen4_moe")`. Unset: **on for `qwen4_moe`/`qwen4_moe_text`**, off for Flash-Next (`qwen4_exp*`). An on/off word forces every Qwen4 target. Read once per process (`static let`); each arm needs a fresh process. Not part of `prefixCheckpointCodecID`, so cache identity does not distinguish the arms. | `Libraries/MLXLLM/Models/Qwen4ExpMTP.swift:1275-1287, 2139-2157`; `Qwen4ExpMTP+PrefixCheckpoint.swift:45-51` |
 | Draft cap | `qwen4_moe*` targets cap a round at 3 draft tokens (`qwen4MoEMaximumDraftTokens`); Flash-Next/default is 4; `DARKBLOOM_QWEN_MTP_MAX_DRAFT=1...5` overrides. `copiedDraftCount` takes `min(limit, maximumDraftTokens)`. | `Qwen4ExpMTP.swift:1037-1069, 2127-2132` |
-| Depth policy | `CBv2MTPRoundDriver.marginalDepth` asks `copiedDraftDepth` first; a non-nil copied count becomes the round depth (bounded by offered depth, remaining tokens and verification limit), bypasses the cost curve/probe, and records `controllerFallbacks["context_copy"]`. The path only runs when the controller offers depth > 0 (`usesMarginalPolicy`, non-exploration). | `Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/CBv2MTPRoundDriver.swift:1014-1081`; `EngineLoopV2+MTPPlanning.swift:398-424` |
+| Depth policy | `CBv2MTPRoundDriver.marginalDepth` asks `copiedDraftDepth` first; a non-nil copied count becomes the round depth (bounded by offered depth, remaining tokens and verification limit), bypasses the cost curve/probe, and records `controllerFallbacks["context_copy"]`. The path only runs when the controller offers depth > 0 (`usesMarginalPolicy`, non-exploration). For B>1, `batchMarginalDepth` never calls `copiedDraftDepth`; copy only changes acceptance at batch, not depth. | `Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/CBv2MTPRoundDriver.swift:1014-1081, 1130-1177`; `EngineLoopV2+MTPPlanning.swift:398-424` |
 | Hooks | Host tokens are observed at prefill, decode and verify (`observeCommittedHostTokens`) and recorded into the copy index. `prepareRoundCopyIfNeeded` runs at the first draft step (and row step in cohorts); copied tokens are emitted directly with no head chain; finalize reports `observe(accepted:)`. Discarded rounds do not call `observe`. | `Qwen4ExpMTP.swift:2116-2137, 2190-2201, 2344-2380, 2414-2423, 2458-2466, 2903-2905, 2946-2959`; `EngineLoopV2+MTPExecution.swift:182-219, 814-831`; `EngineLoopV2+MTPFinalize.swift:607-628, 706-727` |
 | Cost accounting | A round with a pending copy proposal is excluded from prefill/cost samples unless `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES=1` (default false). Copied rounds still contribute to `rounds`, `proposedTokens`, `acceptedTokens` and `emittedTokens`, but do not train request acceptance (`observeRequestAcceptance` skipped). | `Qwen4ExpMTP.swift:923-938, 2144-2150`; `EngineLoopV2+MTPFinalize.swift:711-727`; `EngineLoopV2+MTPExecution.swift:829-831` |
 | Admission state | `stateAllocationSpecs(contextCopy: true)` declares 160 bytes/token (`contextCopyBytesPerToken`) for the host index. The legacy `stateBytesPerToken` fallback and `materializedBytes` do not include it. | `Qwen4ExpMTP.swift:1317-1326, 1641, 1695-1757` |
@@ -28,33 +28,50 @@ production behavior, default or switch.
 
 These come from source review at the base above; none changes committed tokens.
 
-1. **Prefix restore drops copy history.** `snapshotRequestState` saves caches,
-   backlog and frontiers, not the copy index; `restoreRequestState` creates an
-   empty `Qwen4ExpMTPContextCopy` and resets `maximumHostToken`.
-   `record` drops positions beyond the recorded count, so tokens observed at an
-   absolute position > 0 after a restore are not indexed. Unless some restore
-   caller replays prompt tokens from position 0, a restored prefix request
-   silently runs without context-copy drafts (tokens unchanged, speed policy
-   reset). Verify on the engine restore path and fix separately with a
-   snapshot/restore test; measure cold requests first and restored requests
-   after the fix.
-2. **Pause advances only when a draft round starts.** `notePausedProposal`
-   runs from `prepareRoundCopyIfNeeded`; depth-0 plain spans do not decrement
-   the 8-proposal quiet window (observably the same: no copy while paused).
-3. **Control tokens are indexed for copy.** `observeCommittedHostTokens`
-   filters control tokens for `maximumHostToken` only; a repeated control
-   sequence can propose drafts (target verification decides, wasted drafts
-   only).
-4. **Admission under-pricing outside the default posture.** With
+1. **Prefix restore drops copy history — confirmed on the production warm
+   restore path.** `snapshotRequestState` saves caches, backlog and frontiers,
+   not the copy index; `restoreRequestState` creates an empty
+   `Qwen4ExpMTPContextCopy` and resets `maximumHostToken`. Production prefix
+   checkpoint warm restore (`restorePrefixCheckpoint` -> `makeRequestState()`)
+   goes through this path; the snapshot/restore methods themselves have no
+   other production callers. `record` drops positions beyond the recorded
+   count, so tokens observed at an absolute position > 0 after a restore are
+   not indexed. A restored-prefix request therefore silently runs without
+   context-copy drafts (tokens unchanged, speed policy reset). Fix separately
+   (persist/rebuild the copy state on checkpoint restore/snapshot) with a
+   snapshot/restore test; measure cold requests first and warm restored
+   prefixes after the fix. Cold-only gains cannot justify default-on.
+2. **Pause advances only when a draft round starts (scope-limited).**
+   `notePausedProposal` runs from `prepareRoundCopyIfNeeded`; depth-0 plain
+   spans do not decrement the 8-proposal quiet window. No copy runs while
+   paused either way, so no behavioral defect; at most the pause lasts a
+   little longer than intended.
+3. **Control tokens are indexed for copy (not a defect).**
+   `observeCommittedHostTokens` filters control tokens for
+   `maximumHostToken` only; a repeated control sequence can propose drafts,
+   but the target verifies every token, so correctness is unchanged and the
+   cost is bounded wasted draft work.
+4. **Admission under-pricing outside the default posture (P3).** With
    `DARKBLOOM_QWEN4_MTP_STATE_SPECS=0` or context copy forced on for
    Flash-Next, the 160 B/token copy index is not in `stateBytesPerToken`.
 5. **B>1 and policy interactions.** `marginalDepth` is per row and batch depth
-   takes the minimum; fixed-depth configurations skip the depth policy, so
-   context copy only changes acceptance there, not depth. `hasPendingPrefillForCostAccounting`
-   calls `propose` on cost checks: bounded at 32 candidates x 64 tokens and
-   pure, but it is host work per check.
+   takes the minimum, but `batchMarginalDepth` never calls
+   `copiedDraftDepth`, so B>1 context copy does not pick depth from copy
+   (fixed-depth configurations likewise); it only changes acceptance there.
+   `hasPendingPrefillForCostAccounting` calls `propose` on cost checks:
+   bounded at 32 candidates x 64 tokens and pure, but it is host work per
+   check.
 6. **21-bit 3-gram key packing.** Keys alias if a token id reaches 2,097,152;
    current Qwen4 ids (below about 248,320) fit.
+
+Acceptance wording: `.exact` acceptance is token-exact only for greedy
+decoding. Under sampling, the drafter preserves the target distribution
+(verified drafts are accepted by the target's sampling rule, rejected ones
+fall back), not token identity across runs. The provider benchmark honors
+`DARKBLOOM_MTP_ACCEPTANCE`, so the harness scrubs inherited
+`DARKBLOOM_*` (including `DARKBLOOM_MTP_ACCEPTANCE` and
+`DARKBLOOM_QWEN_MTP_MAX_DRAFT`) and records the scrubbed keys; keep the
+acceptance policy identical across both arms.
 
 ## What already exists to measure it
 
@@ -102,11 +119,36 @@ Arms:
 - `off`: `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY=0` (parent head-only MTP drafter;
   provider rollback value).
 
-The harness scrubs inherited copy switches, sets `MLX_ENABLE_TF32=0` unless
-overridden with `--env`, and refuses to run when `pgrep -fl "darkbloom|omlx"`
-finds a process (unless `--allow-contended`), when the shared bench lock
-`$TMPDIR/darkbloom-gpu-bench.lock` is held, or when `--host-lock` exists. It
+The harness scrubs every inherited `DARKBLOOM_*` variable (including
+`DARKBLOOM_MTP_ACCEPTANCE`, `DARKBLOOM_QWEN_MTP_MAX_DRAFT` and the copy
+switch), forces `MLX_ENABLE_TF32=0` (a conflicting `--env` value is
+rejected), records scrubbed keys and applied `--env`, and refuses `--env`
+entries for the copy switch. The process guard inspects
+`ps -axo pid=,comm=,args=`, matches only provider/oMLX executable names (not
+paths containing the word, `darkbloom-work` log files, or benchmark scripts),
+excludes the guard's own ancestors, and refuses to run on a match unless
+`--allow-contended`; it also refuses when the shared bench lock
+`$TMPDIR/darkbloom-gpu-bench.lock` is held or when `--host-lock` exists. It
 wraps each command with `taskpolicy -b nice -n 19` when available.
+
+Prompt and run validation: prompt files are resolved to absolute paths before
+any `--cwd` change (so a relative `--prompt` or `--prompts-dir` is safe),
+and stratum/prompt ids must match `[A-Za-z0-9][A-Za-z0-9._-]*` so
+`--stratum` cannot escape `--out-dir`. Each cell records the prompt file
+SHA-256 separately from the provider's prompt token hash (one never overwrites
+the other). A run is valid only when the benchmark exits 0, JSON parses,
+`modelID` equals `--model`, `resolvedBackend` equals `--expect-backend`
+(default `paged`), `verifiedModelAggregateSHA256` is present,
+`mtpRequested`/`mtpActive`/`mtpMetrics.active` are true, rounds > 0,
+proposedTokens > 0, generated tokens > 0, decode TPS > 0 and TTFT > 0.
+Manifest-level constancy across all parseable runs also requires identical
+model id, weight hash, resolved backend, KV quantization and
+`runtimeIdentity`. Failed or unparseable cells are kept as invalid records,
+do not enter stats or parity comparisons, and still produce a partial summary
+(exit 3) rather than discarding completed cells. The copy witness gate fails
+when the default arm records zero `context_copy` rounds or the off arm records
+any positive count; pass `--no-require-copy-witness` only to downgrade a zero
+default-arm witness to a recorded warning.
 
 Prompt files: `<prompts-dir>/<stratum>__<id>.txt` (UTF-8, up to 4 MiB, chat
 message text; the provider applies the Qwen4 template). Suffix intake
@@ -145,10 +187,15 @@ Self-test (no model, GPU or provider build):
 python3 scripts/bench-qwen4-context-copy.py --self-test
 ```
 
-It runs 29 assertions against synthetic concurrency and generation reports,
+It runs 69 assertions against synthetic concurrency and generation reports,
 including ABBA/BAAB order, provider CLI argument order, parity, mismatch
-rejection, MTP-inactive rejection and env-arm protection (actual output:
-`self-test OK: 29 checks passed`).
+rejection, MTP-inactive rejection, guard process matching (provider binaries vs
+log paths and benchmark scripts, ancestor exclusion), env scrubbing of
+inherited `DARKBLOOM_*` and MTP controls, model/backend/weight validation,
+invalid-run exclusion from stats and parity, zero-copy witness gate and
+downgrade, failed-cell partial summary, prompt/stratum path safety, relative
+prompt resolution with `--cwd`, host/manifest pins and privacy-filtered
+summary records (actual output: `self-test OK: 69 checks passed`).
 
 Example pilot command (once the companion provider binary and a cleared lab
 config at `/path/lab-provider.toml` exist):
@@ -165,13 +212,20 @@ python3 scripts/bench-qwen4-context-copy.py \
 ```
 
 Outputs: `reports/<stratum>__<id>__<arm>__c<cycle>__<pos>.json` (raw provider
-reports; contain generated token ids/text and prompt token ids - keep in lab
-scratch, do not publish), `logs/`, `runs.jsonl`, `env.json` (host, guard,
-weights aggregate hash, runtime identity, command template), `summary.json`
-and `summary.md` (parity verdict, per-stratum and paired ratios for decode
-TPS, e2e TPS, TTFT, acceptance rate, accepted/committed per round, copy-round
-witness). Exit codes: 0 ok, 2 usage, 3 invalid run (MTP inactive or run
-failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
+reports), `logs/`, `runs.jsonl`, `env.json` (manifest: host chip, memory,
+OS, loadavg, per-run loadavg, guard status, weights aggregate hash,
+`runtimeIdentity`, constancy checks, binary/config/script SHA-256, env
+controls, command template), `summary.json` and `summary.md` (parity verdict,
+per-stratum and paired ratios for decode TPS, derived concurrency e2e TPS,
+TTFT, acceptance rate, accepted/committed per round, copy-round witness,
+invalid runs). **Privacy:** `reports/`, `runs.jsonl`, `summary.json`
+(records in `summary.json` omit `generated_tokens`, `prompt_tokens` and
+`text`, but `runs.jsonl` and raw reports retain token IDs/text) and
+`env.json` (which records `--env` values) are lab-private; do not publish
+them, and never pass credentials via `--env`. Exit codes: 0 ok, 2 usage,
+3 invalid run (MTP inactive, validation/constancy/copy-witness failure or
+provider cell failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark
+launch/timeout failure.
 
 ## Qualification protocol
 
@@ -186,11 +240,15 @@ failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
    builds and live `darkbloom` cluster services; M5 lanes are used by parallel
    queues and must be cleared by the owner/Captain. Do not stop owner services
    or start a second GPU/Swift job.
-2. **Preflight gate (per host).** `pgrep -fl "darkbloom|omlx"` must be empty
-   for a real run; record `uptime`, `pmset -g therm`, free disk, repo/binary
-   SHAs, metallib SHA, weights path/hash, env and load. Own scratch directory
-   (`~/darkbloom-work/<issue>/` on remote hosts), private `HOME`, one GPU job
-   per Mac, honor any host lock (`~/w6-mega/.host.lock`) and the shared
+2. **Preflight gate (per host).** Confirm no provider or oMLX process runs
+   (inspect `ps -axo pid=,comm=,args=` by executable name; a bare
+   `pgrep -fl "darkbloom|omlx"` also matches `darkbloom-work` paths and log
+   filenames, so check the process names and the harness's own guard output);
+   for a real run the harness guard must report clear. Record `uptime`,
+   `pmset -g therm`, free disk, repo/binary SHAs, metallib SHA, weights
+   path/hash, env and load. Own scratch directory
+   (`~/darkbloom-work/<issue>/` on remote hosts), private `HOME`, one GPU
+   job per Mac, honor any host lock (`~/w6-mega/.host.lock`) and the shared
    `$TMPDIR/darkbloom-gpu-bench.lock`. Never point a provider at the
    production coordinator.
 3. **Companion provider build (not done for this branch).** The benchmark
@@ -203,18 +261,25 @@ failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
    present in `#610`/base).
 4. **Smoke and witness.** Run one prompt with `--cycles 1`, confirm
    `mtpRequested=true`, `mtpActive=true`, `mtpMetrics.rounds>0`,
-   `proposedTokens>0`, `resolvedBackend=paged`; on a quote-heavy prompt expect
-   `controllerFallbacks.context_copy > 0` in the default arm and 0 in the off
-   arm. A debug-build `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` probe (tiny repeated
-   text) can additionally count `copied=true` lines as a behavior witness; it
-   is not a speed measurement.
-5. **Parity oracle (pass/fail).** For every prompt, all arms and repeats must
-   produce identical `generatedTokens` arrays, `finishReason`, completion
-   count and prompt-token hash (and identical `promptTokens` when present).
-   Any difference fails the run (exit 4); record first differing index and
-   tokens. 100% identity is expected because the target verifies every draft
-   exactly. Optional stronger check: fixed-seed sampled prompts must also
-   match token ids (the concurrency row seeds row+1).
+   `proposedTokens>0`, `resolvedBackend=paged`, and that `summary.json`
+   reports constancy over model/weights/backend/KV/runtime identity; on a
+   quote-heavy prompt expect `controllerFallbacks.context_copy > 0` in the
+   default arm and 0 in the off arm. The harness gates this by default
+   (`copy_witness.ok`); a zero default-arm witness fails the run (exit 3)
+   because it means the copy path was not shown to fire. A debug-build
+   `DARKBLOOM_QWEN4_MTP_ROUND_LOG=1` probe (tiny repeated text) can additionally
+   count `copied=true` lines as a behavior witness; it is not a speed
+   measurement.
+5. **Parity oracle (pass/fail).** For every prompt, all valid arms and
+   repeats must produce identical `generatedTokens` arrays, `finishReason`,
+   completion count and prompt-token hash (and identical `promptTokens` when
+   present). Any difference fails the run (exit 4); record first differing
+   index and tokens. 100% identity is expected for greedy decoding because
+   the target verifies every draft token-exactly. Under fixed-seed sampling,
+   `.exact` acceptance preserves the target distribution, not token identity;
+   do not require identical sampled token ids across arms — run greedy for the
+   token-parity gate, and keep sampling temperature/top-p/top-k (and
+   `DARKBLOOM_MTP_ACCEPTANCE`) the same across arms via `--bench-cmd`.
 6. **Sample sizes and timing.** Pilot: 4 prompts/stratum x 6 strata x 4 runs =
    96 process cells. Full: 20 prompts/stratum x 6 x 4 = 480 cells (add
    `--cycles 2` for ABBA+BAAB counterbalancing if time allows). Each cell
@@ -222,14 +287,20 @@ failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
    so budget load time per cell (tens of seconds, model-cache dependent) plus
    128-512 tokens of decode; run the pilot first. Keep prompt lengths within a
    stratum comparable. Use a fixed `--render-date` across arms.
-7. **Decision rule.** Keep context copy default-on only if (a) token identity
-   is 100% across every stratum, mode and repeat, (b) the `default` arm is not
-   worse than `off` on `free-text`/`thinking` beyond noise (e.g. paired decode
-   TPS ratio median >= 0.98 and no TTFT regression), and (c) copy-heavy/agentic
-   strata show higher acceptance and/or decode TPS. Otherwise roll back with
-   the provider kill switch `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY=0` (installed
-   service forwards exact `0` and keeps reviewed serving profiles). No code
-   default changes are made by this branch.
+7. **Decision rule.** The harness measures cold requests only: the provider
+   benchmark runs with prefix cache disabled, and restored-prefix requests
+   currently lose copy history (finding 1). Cold-only gain is **not sufficient**
+   to justify default-on. Keep context copy default-on only if (a) greedy
+   token identity is 100% across every valid cell and repeat (and sampled runs
+   show no distribution defect), (b) the `default` arm is not worse than `off`
+   on `free-text`/`thinking` beyond noise (e.g. paired decode TPS ratio
+   median >= 0.98 and no TTFT regression), (c) copy-heavy/agentic strata show
+   higher acceptance and/or decode TPS, and (d) after the prefix-restore fix,
+   a warm-prefix measurement shows no regression on restored requests.
+   Otherwise roll back with the provider kill switch
+   `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY=0` (installed service forwards exact
+   `0` and keeps reviewed serving profiles). No code default changes are made
+   by this branch.
 
 ## Expected factor, bounds and risks
 
@@ -248,12 +319,15 @@ failure), 4 token-identity mismatch, 5 guard/lock, 6 benchmark failure.
   small. Treat these as expectations to test, not results.
 - Risks: free-text verification cost of low-acceptance copied drafts and
   policy interaction; restored-prefix requests losing copy history (finding 1
-  above, likely common in production); cost/depth estimator effects if copy
+  above, confirmed on the production `restorePrefixCheckpoint` ->
+  `makeRequestState()` path); cost/depth estimator effects if copy
   rounds are counted vs excluded (`DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES` variants); host
   index memory admission; timing noise from one model load per process and
   from shared-host load; provider benchmark prefix cache is disabled, so
-  warm-prefix behavior is not covered. Only a cleared lab run answers whether
-  default-on is a net win.
+  warm-prefix behavior is not covered; copy switch absent from
+  `prefixCheckpointCodecID`; B>1 `batchMarginalDepth` never calls
+  `copiedDraftDepth`. Only a cleared lab run plus a warm-prefix measurement
+  after the R1 fix answers whether default-on is a net win.
 
 ## Exact commands (design-only; blocked until a lane is clear)
 
@@ -275,39 +349,62 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 m5u-sandiego '
   pgrep -fl "darkbloom|omlx" || echo GUARD_CLEAR; pmset -g therm | head -20'
 ```
 
-Then in an owned directory on that host, copy this script and the prompt
-strata into `$WORK`, build/prepare the companion provider release binary and
-lab `provider.toml` (absolute model cache path), stage a source-matched
-metallib, verify the Qwen4 snapshot hash, and run:
+Then in an owned directory on that host, create `$WORK` first, copy this
+script and the prompt strata into it, build/prepare the companion provider
+release binary and lab `provider.toml` (absolute model cache path), stage a
+source-matched metallib, verify the Qwen4 snapshot hash, and run:
 
 ```bash
-scp -o BatchMode=yes scripts/bench-qwen4-context-copy.py m5u-sandiego:darkbloom-work/p11-qwen4-draft/
-scp -o BatchMode=yes -r "$WORK/prompts" m5u-sandiego:darkbloom-work/p11-qwen4-draft/
+ssh -o BatchMode=yes -o ConnectTimeout=10 m5u-sandiego \
+  'mkdir -p ~/darkbloom-work/p11-qwen4-draft/prompts'
+scp -o BatchMode=yes scripts/bench-qwen4-context-copy.py \
+  m5u-sandiego:darkbloom-work/p11-qwen4-draft/
+scp -o BatchMode=yes -r "$WORK/prompts/." \
+  m5u-sandiego:darkbloom-work/p11-qwen4-draft/prompts/
 ```
 
 ```bash
 ssh -o BatchMode=yes -o ConnectTimeout=10 m5u-sandiego '
-  set -e
+  set -euo pipefail
   WORK=~/darkbloom-work/p11-qwen4-draft
+  HOSTLOCK=~/w6-mega/.host.lock
+  [[ ! -e "$HOSTLOCK" ]] || { echo "T3-HW host lock held"; exit 9; }
   mkdir -p "$WORK"/{home,out,prompts,logs}
-  [[ ! -e ~/w6-mega/.host.lock ]] || { echo "T3-HW host lock held"; exit 9; }
   export MLX_ENABLE_TF32=0 HOME="$WORK/home"
-  taskpolicy -b nice -n 19 python3 "$WORK/bench-qwen4-context-copy.py" \
+  unset DARKBLOOM_MTP_ACCEPTANCE DARKBLOOM_QWEN_MTP_MAX_DRAFT DARKBLOOM_QWEN4_MTP_CONTEXT_COPY || true
+  if taskpolicy -b nice -n 19 python3 "$WORK/bench-qwen4-context-copy.py" \
     --prompts-dir "$WORK/prompts" --out-dir "$WORK/out" \
     --darkbloom-bin "$WORK/wt/dinf/provider-swift/.build/release/darkbloom" \
     --config "$WORK/lab-provider.toml" --model qwen4-35b-a3b \
     --max-tokens 256 --cycles 1 --mode concurrency --render-date 2026-12-16 \
     --home "$WORK/home" --lock-file "${TMPDIR:-/tmp}/darkbloom-gpu-bench.lock" \
-    --host-lock "$HOME/w6-mega/.host.lock" 2>&1 | tee "$WORK/logs/run.log"'
+    --host-lock "$HOSTLOCK" >"$WORK/logs/run.log" 2>&1; then
+    rc=0
+  else
+    rc=$?
+  fi
+  cat "$WORK/logs/run.log"
+  exit "$rc"'
 ```
+
+Notes: capture `HOSTLOCK` before `export HOME` (the lock is under the login
+home, not the private benchmark HOME); redirect the harness output to the log
+and `cat` it afterwards so `set -o pipefail` is not defeated by a `tee` pipe
+and the harness exit code propagates; run one GPU job per Mac and do not start
+a second run while another provider/benchmark job or the host lock is active
+(the harness guard/ps and lock are a second line of defense, not permission to
+overlap). The harness itself scrubs all inherited `DARKBLOOM_*`, so the
+`unset` line is belt-and-suspenders.
 
 M3 (this local Mac) is usable only if the guard is clear in a free window and
 weights/config are staged; run the same script directly (never report M3 TPS
-as M5 evidence):
+as M5 evidence). Check the process list by executable name rather than a bare
+`pgrep` pattern, because `darkbloom-work` paths and log names false-positive;
+the harness performs the authoritative guard:
 
 ```bash
 WORK=~/.capy/work/P11-QWEN4-DRAFT/run
-pgrep -fl "darkbloom|omlx" && echo "guard failed: do not run"
+ps -axo pid=,comm=,args= | awk '''$2 ~ /(^|\/)(darkbloom|darkbloom-[^\/]*|oMLX|omlx)$/ {print}'''
 python3 ~/.capy/work/mega/wt/mlx-p11-qwen4-draft/scripts/bench-qwen4-context-copy.py \
   --prompts-dir "$WORK/prompts" --out-dir "$WORK/out" \
   --darkbloom-bin "$DINF/provider-swift/.build/release/darkbloom" \
