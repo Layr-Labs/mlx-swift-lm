@@ -90,6 +90,12 @@ enum Gemma4RowMappedNAXGroup32Oracle {
         }
     }
 
+    static func setParameters(_ module: Module, _ values: [(String, MLXArray)]) {
+        var params = ModuleParameters()
+        for (key, value) in values { params[key] = .value(value) }
+        module.update(parameters: params)
+    }
+
     static func child(
         _ bank: Bank, inputDims: Int, outputDims: Int, numExperts: Int = 128,
         groupSize: Int = 32, bits: Int = 4, custom: Bool = false, bias: MLXArray? = nil
@@ -355,7 +361,7 @@ extension KernelTests {
                     weight: dummy, scales: O.alias(base[0].scales),
                     biases: O.alias(base[0].biases), groupSize: 32, bits: bits)
                 bank.train(false)
-                bank.weight = O.alias(base[0].weight)
+                O.setParameters(bank, [("weight", O.alias(base[0].weight))])
                 eval(bank.weight, bank.scales, bank.biases!)
                 rejected(bank, "bits \(bits)")
             }
@@ -392,35 +398,43 @@ extension KernelTests {
             rejected(try O.child(fp32, index: 0, groupSize: 32), "float32 scales")
 
             let wrongWeightType = try O.child(base[0], index: 0, groupSize: 32)
-            wrongWeightType.weight = MLXArray.zeros([128, 704, 352], dtype: .int32)
+            O.setParameters(
+                wrongWeightType, [("weight", MLXArray.zeros([128, 704, 352], dtype: .int32))])
             eval(wrongWeightType.weight)
             rejected(wrongWeightType, "int32 weight")
 
             let wrongBiasType = try O.child(base[0], index: 0, groupSize: 32)
-            wrongBiasType.biases = MLXArray.zeros([128, 704, 88], dtype: .float16)
+            O.setParameters(
+                wrongBiasType, [("biases", MLXArray.zeros([128, 704, 88], dtype: .float16))])
             eval(wrongBiasType.biases!)
             rejected(wrongBiasType, "float16 biases")
 
             let wrongWeightShape = try O.child(base[0], index: 0, groupSize: 32)
-            wrongWeightShape.weight = MLXArray.zeros([128, 704, 176], dtype: .uint32)
+            O.setParameters(
+                wrongWeightShape, [("weight", MLXArray.zeros([128, 704, 176], dtype: .uint32))])
             eval(wrongWeightShape.weight)
             rejected(wrongWeightShape, "wrong weight shape")
 
             let wrongScalesShape = try O.child(base[0], index: 0, groupSize: 32)
-            wrongScalesShape.scales = MLXArray.zeros([128, 704, 44], dtype: .bfloat16)
+            O.setParameters(
+                wrongScalesShape, [("scales", MLXArray.zeros([128, 704, 44], dtype: .bfloat16))])
             eval(wrongScalesShape.scales)
             rejected(wrongScalesShape, "wrong scales shape")
 
             let wrongBiasesShape = try O.child(base[0], index: 0, groupSize: 32)
-            wrongBiasesShape.biases = MLXArray.zeros([128, 704, 44], dtype: .bfloat16)
+            O.setParameters(
+                wrongBiasesShape, [("biases", MLXArray.zeros([128, 704, 44], dtype: .bfloat16))])
             eval(wrongBiasesShape.biases!)
             rejected(wrongBiasesShape, "wrong biases shape")
 
             let dense = SwitchLinear(inputDims: 64, outputDims: 64, numExperts: 1, bias: false)
             let mxfp4 = QuantizedSwitchLinear(dense, groupSize: 32, bits: 4, mode: .mxfp4)
-            mxfp4.weight = O.alias(base[0].weight)
-            mxfp4.scales = O.alias(base[0].scales)
-            mxfp4.biases = O.alias(base[0].biases)
+            O.setParameters(
+                mxfp4,
+                [
+                    ("weight", O.alias(base[0].weight)), ("scales", O.alias(base[0].scales)),
+                    ("biases", O.alias(base[0].biases)),
+                ])
             mxfp4.train(false)
             eval(mxfp4.weight, mxfp4.scales, mxfp4.biases!)
             rejected(mxfp4, "mxfp4 mode")
@@ -464,14 +478,16 @@ extension KernelTests {
                 !Gemma4RowMappedNAX.supportsDownProjection(fp16Child, groupSize32: true))
 
             let wrongScalesShape = try O.child(banks32[2], index: 2, groupSize: 32)
-            wrongScalesShape.scales = MLXArray.zeros([128, 2816, 11], dtype: .bfloat16)
+            O.setParameters(
+                wrongScalesShape, [("scales", MLXArray.zeros([128, 2816, 11], dtype: .bfloat16))])
             eval(wrongScalesShape.scales)
             #expect(
                 !Gemma4RowMappedNAX.supportsDownProjection(
                     wrongScalesShape, groupSize32: true))
 
             let wrongWeightShape = try O.child(banks32[2], index: 2, groupSize: 32)
-            wrongWeightShape.weight = MLXArray.zeros([128, 2816, 44], dtype: .uint32)
+            O.setParameters(
+                wrongWeightShape, [("weight", MLXArray.zeros([128, 2816, 44], dtype: .uint32))])
             eval(wrongWeightShape.weight)
             #expect(
                 !Gemma4RowMappedNAX.supportsDownProjection(

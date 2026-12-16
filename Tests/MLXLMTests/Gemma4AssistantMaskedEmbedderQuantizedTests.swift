@@ -133,7 +133,8 @@ struct Gemma4AssistantMaskedEmbedderQuantizedTests {
         let dense = MLXRandom.normal([64, 64], key: MLXRandom.key(7))
         let quantized = QuantizedEmbedding(weight: dense, groupSize: 64, bits: 4)
         #expect(quantized.weight.shape == [64, 8])
-        drafter.model.embedTokens = quantized
+        drafter.model.update(
+            modules: ModuleChildren.unflattened([("embed_tokens", quantized as Module)]))
         eval(drafter)
 
         func kv() -> (MLXArray, MLXArray) {
