@@ -8,6 +8,16 @@
 import Foundation
 
 extension PagedKVBackend {
+    /// Shared-radix rows require an unquantized native causal layout with no
+    /// native/GLM binding and no step-owned attention. The cache constructor
+    /// rejects quantized/QSA/extra-storage/bidirectional layouts before this;
+    /// bindings attach after construction, so every row/publication entry
+    /// re-checks.
+    var sharedRadixLayoutEligible: Bool {
+        !usesQuantizedStorage && nativeModelBinding == nil
+            && glm5NextModelBinding == nil && !pool.usesStepOwnedAttention
+    }
+
     /// Reserve pages, relieving unpinned shared-radix leaves if the pool
     /// refuses for lack of capacity. Parent behavior (no shared cache) is the
     /// original single `pool.reserve` call.
@@ -54,7 +64,7 @@ extension PagedKVBackend {
         sharing match: CBv2PagedPrefixMatch, plan: CBv2PrefixReusePlan,
         layerKinds: [CBv2LayerKind], maxLength: Int
     ) throws -> [CBv2SequenceKV?] {
-        guard let sharedRadixIndex,
+        guard let sharedRadixIndex, sharedRadixLayoutEligible,
             let shared = sharedRadixIndex.resolve(constrainedBy: match)
         else {
             throw CBv2KVError.backendIneligible(
@@ -173,10 +183,9 @@ extension PagedKVBackend {
                 row.fastForward(to: plan.replayStart)
             case .full:
                 let pages = installed[index]!
-                let frozen = plan.strategy == .frozenFullReplay ? storedThrough : 0
                 row.adoptSharedPages(
                     pages, storedThrough: storedThrough, cursor: plan.replayStart,
-                    frozenThrough: frozen,
+                    frozenThrough: storedThrough,
                     sharedReservationCredit: credits[index] ?? 0)
             }
             states.append(row)
@@ -202,9 +211,11 @@ extension PagedKVBackend {
             throw CBv2KVError.backendIneligible(
                 reason: "shared radix prefix cache is not configured")
         }
-        guard !usesQuantizedStorage, nativeModelBinding == nil,
-            glm5NextModelBinding == nil, !pool.usesStepOwnedAttention
-        else {
+        guard sharedRadixIndex.acceptsOwnerSalt(cacheSalt) else {
+            throw CBv2KVError.backendIneligible(
+                reason: "shared radix fork requires a nonempty authenticated cacheSalt")
+        }
+        guard sharedRadixLayoutEligible else {
             throw CBv2KVError.backendIneligible(
                 reason: "shared radix fork requires unquantized native paged rows")
         }
@@ -339,9 +350,18 @@ extension PagedKVBackend {
                 maxLength: maxLength, reservedPages: totalReserved)
             let pages = adoptPages[index]!
             row.adoptSharedPages(
-                pages, storedThrough: tokenCount, cursor: tokenCount, frozenThrough: 0,
+                pages, storedThrough: tokenCount, cursor: tokenCount,
+                frozenThrough: tokenCount,
                 sharedReservationCredit: adoptCredits[index] ?? 0)
             states.append(row)
+        }
+        // The source rows now share their committed prefix with the fork or
+        // the cache; running `publish` already protected inserted blocks, and
+        // this also covers the conservative fallback path.
+        for (index, kind) in layerKinds.enumerated() where kind.sharesKVWithLayer == nil {
+            if let row = state[index] as? PagedSequenceKV {
+                row.protectSharedPrefix(through: tokenCount)
+            }
         }
         return states
     }
@@ -375,6 +395,28 @@ extension PagedKVBackend {
         return pagesOut
     }
 
+    /// Close the opt-in shared radix cache to new insertions and evict all
+    /// unpinned leaves. Pinned nodes remain until their rows release; row
+    /// release drains them automatically when the cache is closed.
+    @discardableResult
+    public func closeSharedRadixPrefixCache() -> (bytes: Int, nodes: Int) {
+        sharedRadixIndex?.close() ?? (0, 0)
+    }
+
+    /// Evict every unpinned shared-radix leaf (for example after draining rows
+    /// or to reclaim cache budget). No-op when the shared cache is not configured.
+    @discardableResult
+    public func evictUnpinnedSharedRadixLeaves() -> (bytes: Int, nodes: Int) {
+        sharedRadixIndex?.evictUnpinnedLeaves() ?? (0, 0)
+    }
+
+    /// Evict unpinned shared-radix leaves until at least `bytesNeeded` cache
+    /// bytes are returned. Returns bytes actually freed; no-op off-path.
+    @discardableResult
+    public func evictSharedRadixPrefixCache(bytesNeeded: Int) -> Int {
+        sharedRadixIndex?.evict(bytesNeeded: bytesNeeded) ?? 0
+    }
+
     /// Explicitly publish an already-materialized prefix (for example one
     /// restored from a complete SSD checkpoint) into shared radix nodes ahead
     /// of the first finalized step. Returns the number of contiguous blocks
@@ -384,7 +426,10 @@ extension PagedKVBackend {
         state: [CBv2SequenceKV?], tokens: [Int], through tokenCount: Int,
         cacheSalt: String? = nil
     ) -> Int {
-        guard let sharedRadixIndex, tokenCount > 0, tokens.count >= tokenCount else {
+        guard let sharedRadixIndex, sharedRadixLayoutEligible,
+            sharedRadixIndex.acceptsOwnerSalt(cacheSalt),
+            tokenCount > 0, tokens.count >= tokenCount
+        else {
             return 0
         }
         let blocks = tokenCount / sharedRadixIndex.config.blockSize

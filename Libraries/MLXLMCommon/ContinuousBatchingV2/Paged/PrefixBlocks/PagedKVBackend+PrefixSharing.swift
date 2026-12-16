@@ -9,6 +9,7 @@ import Foundation
 extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
     func preparePrefixProbe(tokens: [Int], cacheSalt: String?) -> CBv2PagedPrefixProbe? {
         if let sharedRadixIndex {
+            guard sharedRadixLayoutEligible else { return nil }
             return sharedRadixIndex.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
         }
         return residentPrefixIndex?.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
@@ -16,6 +17,7 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
 
     func longestResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch? {
         if let sharedRadixIndex {
+            guard sharedRadixLayoutEligible else { return nil }
             return sharedRadixIndex.longestResidentPrefix(for: probe)
         }
         return residentPrefixIndex?.longestResidentPrefix(for: probe)
@@ -23,6 +25,7 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
 
     func peekResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch? {
         if let sharedRadixIndex {
+            guard sharedRadixLayoutEligible else { return nil }
             return sharedRadixIndex.peekResidentPrefix(for: probe)
         }
         return residentPrefixIndex?.peekResidentPrefix(for: probe)
@@ -35,6 +38,10 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
         maxLength: Int
     ) throws -> [CBv2SequenceKV?] {
         if sharedRadixIndex != nil {
+            guard sharedRadixLayoutEligible else {
+                throw CBv2KVError.backendIneligible(
+                    reason: "shared radix adoption requires unquantized native paged rows")
+            }
             return try makeSharedRadixSequenceState(
                 sharing: match, plan: plan, layerKinds: layerKinds, maxLength: maxLength)
         }
@@ -165,6 +172,7 @@ extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
         state: [CBv2SequenceKV?], chainHashes: [Data], blockIndices: Range<Int>
     ) -> Int {
         if let sharedRadixIndex {
+            guard sharedRadixLayoutEligible else { return 0 }
             return sharedRadixIndex.publish(
                 state: state, chainHashes: chainHashes, blockIndices: blockIndices)
         }

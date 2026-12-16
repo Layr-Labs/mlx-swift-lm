@@ -13,6 +13,14 @@
   the existing `CBv2PagedPrefixSharingBackend` engine seam. Fork is limited to
   unquantized causal full-attention native layouts; other layouts fail closed
   to ordinary materialization. No engine-loop, kernel or model changes.
+- Enforces owner identity at the backend boundary: `requiresOwnerSalt` defaults
+  true (nil/empty `cacheSalt` gets no probe, publication or fork), and the
+  constructor rejects quantized/QSA/extra-storage/bidirectional layouts.
+  Physical-page identity conflicts quarantine involved pages without creating a
+  second unevictable alias; shared prefixes carry a protected/frozen rollback
+  floor; public backend lifecycle hooks (`closeSharedRadixPrefixCache`,
+  `evictUnpinnedSharedRadixLeaves`, `evictSharedRadixPrefixCache`) drain pinned
+  nodes when rows release.
 - With the cache off, the parent block index and pool paths are unchanged. SDK
   tests, harness/mutation evidence and the `.28` canary/qualification plan are
   documented in `docs/shared-kv-radix-prefix-cache.md`.

@@ -41,6 +41,9 @@ public struct CBv2PagedPrefixCacheStats: Sendable, Equatable {
     public var deduplicatedBlocks: Int = 0
     public var refusedBlocks: Int = 0
     public var pinnedEvictionSkips: Int = 0
+    /// Physical page handles quarantined after a content-identity conflict
+    /// (zero on the parent index).
+    public var quarantinedPages: Int = 0
 }
 
 struct CBv2PagedPrefixProbe: Sendable {

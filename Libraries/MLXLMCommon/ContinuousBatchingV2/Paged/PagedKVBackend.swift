@@ -900,6 +900,9 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
         }
         try nativeModelBinding.remove(state, backend: self)
         releaseRowsAfterValidation(state)
+        if sharedRadixIndex?.isClosed == true {
+            sharedRadixIndex?.evictUnpinnedLeaves()
+        }
     }
 
     /// Queue-only registration after a GLM complete checkpoint has transferred

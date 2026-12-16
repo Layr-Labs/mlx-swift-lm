@@ -206,11 +206,13 @@ def:
             A non-native checkpoint import grows its suffix backing as admission does (host-zeroed eligible segments when configured).
             An opt-in shared copy-on-write radix prefix cache (`sharedRadixPrefixCache`, default off,
             mutually exclusive with the non-owning resident index) owns page pins and reservation
-            charges per geometry-bound canonical chunk, adopts only the private suffix, evicts
-            unpinned leaves LRU-first, and exposes zero-copy live fork plus checkpoint-prefix
-            publication through the same `CBv2PagedPrefixSharingBackend` seam. With it disabled the
-            parent paths are unchanged; `docs/shared-kv-radix-prefix-cache.md` defines the identity,
-            ownership, rollback and qualification contract.
+            charges per geometry-bound canonical chunk, enforces owner salt and physical-page
+            conflict/quarantine, protects shared prefixes from rollback overwrite, adopts only the
+            private suffix, evicts unpinned leaves LRU-first, and exposes zero-copy live fork,
+            checkpoint-prefix publication and public lifecycle hooks through the same
+            `CBv2PagedPrefixSharingBackend` seam. With it disabled the parent paths are unchanged;
+            `docs/shared-kv-radix-prefix-cache.md` defines the identity, ownership, rollback and
+            qualification contract.
             `docs/runtime-kv-quantization.md` defines the storage and completion contracts.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"

@@ -57,6 +57,10 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// adopted from the cache). Release unreserves `reservedPages - credit`.
     /// Zero on every ordinary row, preserving the parent byte-for-byte.
     private(set) var sharedPageCredit: Int = 0
+    /// Token frontier through which this row's pages are shared with cache
+    /// nodes or a fork. Rollback may not cross it, so a public rollback cannot
+    /// overwrite an immutable shared page in place.
+    private(set) var sharedPrefixProtectedThrough: Int = 0
     /// The prompt length the row was admitted with (`PagedKVBackend
     /// .makeSequenceState`); nil for rows made another way. Read only by
     /// Qwen4's charged prefill mirror, which holds the prompt and nothing more.
@@ -175,6 +179,16 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
             !released && pages >= 0 && sharedPageCredit + pages <= reservedPages,
             "[PagedSequenceKV] shared page credit \(pages) exceeds reservation")
         sharedPageCredit += pages
+    }
+
+    /// Raise the immutable shared-prefix floor after caching pages through a
+    /// page-aligned token frontier. Writes above the frontier stay private;
+    /// rollback into it is refused.
+    func protectSharedPrefix(through tokenCount: Int) {
+        guard !released, tokenCount > 0,
+            tokenCount % pool.config.pageSize == 0, tokenCount <= maxLength
+        else { return }
+        sharedPrefixProtectedThrough = max(sharedPrefixProtectedThrough, tokenCount)
     }
 
     /// Raises the reservation once the pool reserved and backed the added
@@ -468,6 +482,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             absoluteOffset - n >= frozenHighWater,
             "rollback cannot cross the frozen high-water")
+        precondition(
+            absoluteOffset - n >= sharedPrefixProtectedThrough,
+            "rollback cannot cross the protected shared prefix")
         if let base = speculativeBase {
             // Confirmed history is NOT recoverable by rewinding the counter:
             // the round's writes already overwrote the ring slots behind the
@@ -1233,6 +1250,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         absoluteOffset = cursor
         writtenHighWater = storedThrough
         frozenHighWater = frozenThrough
+        sharedPrefixProtectedThrough = max(sharedPrefixProtectedThrough, storedThrough)
         if sharedReservationCredit > 0 {
             grantSharedPageCredit(sharedReservationCredit)
         }

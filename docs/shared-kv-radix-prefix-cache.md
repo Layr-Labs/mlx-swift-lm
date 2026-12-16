@@ -9,7 +9,10 @@ byte-for-byte. When configured, the cache owns a page reference and a
 reservation charge per canonical chunk, shares those immutable pages zero-copy
 between rows, forks a live committed prefix without copying KV, and evicts
 unpinned leaves in LRU order. It is mutually exclusive with
-`residentPrefixCache` and requires an unquantized causal paged backend.
+`residentPrefixCache`. Construction rejects quantized storage, auxiliary
+QSA/extra-storage layers, bidirectional layers, KV-sharing-only layouts and
+block/pool mismatches; adoption, publication and fork additionally reject
+native/GLM bindings and step-owned attention.
 
 The feature is an SDK seam: `EngineV2` already discovers a
 `CBv2PagedPrefixSharingBackend` whose `residentPrefixCacheStats` is non-nil,
@@ -63,6 +66,15 @@ invariant (`maxPrefillChunk + pageSize >= blockSize`). Lookups remain
 prefix-closed and honor `CBv2BlockHasher.maxLookupBlocks` (the leave-one-token
 rule).
 
+Owner salt is enforced at the backend boundary, not left to caller memory:
+`CBv2PagedSharedRadixConfig.requiresOwnerSalt` defaults to `true`, so a nil or
+whitespace-only `cacheSalt` yields no probe/hit, no publication and a refused
+fork. A provider that explicitly wants one unscoped single-owner cache may set
+`requiresOwnerSalt: false`; it must never be used where multiple authenticated
+owners share a backend. Public publish/fork APIs require a nonempty
+authenticated salt under the default policy and accept tokens only as the
+caller's finalized row prefix (the engine supplies its own bound cursor).
+
 ## Ownership and reservation conservation
 
 The tree is `CBv2SharedKVRadixTree<PageHandle, GroupKey>`. Each node carries the
@@ -107,6 +119,16 @@ protecting the ancestor chain an insert depends on. Capacity pressure on
 ordinary reserve/admission paths evicts unpinned leaves in bounded retries
 (`reserveWithSharedRadixRelief`) before returning `capacityExhausted`.
 
+A physical page handle belongs to at most one node/key. A bundle must contain
+unique pages; if a candidate reuses a page already owned by a different key,
+the insert is refused and both the candidate pages and the overlapping existing
+node pages are quarantined (`quarantinedPageCount`). Existing nodes are kept
+intact rather than unpinning a live row's reservation, so the affected pages
+remain valid for the existing key and evict normally once rows release; stale
+quarantined handles are pruned when allocator reuse advances their generation.
+This prevents the same physical page from becoming permanently unevictable
+under two keys and keeps reservation conservation intact.
+
 ## Zero-copy live fork and checkpoint publication
 
 `forkSharedRadixPrefix(from:tokens:through:maxLength:cacheSalt:)` forks a
@@ -116,7 +138,8 @@ block-aligned committed prefix from live full-attention rows:
   no step-owned attention; rejects layouts containing sliding-window layers.
 - Requires every source row to be committed through `tokenCount`
   (`tokenCount <= speculativeBase ?? absoluteOffset`), page-aligned and
-  block-aligned.
+  block-aligned, plus a nonempty authenticated `cacheSalt` under the default
+  owner-salt policy.
 - Publishes the prefix into the radix tree first, transferring reservation
   from the source rows to canonical nodes, then adopts the canonical pages
   zero-copy and reserves only the fork's private suffix. The fork and source
@@ -126,6 +149,13 @@ block-aligned committed prefix from live full-attention rows:
   fork still succeeds zero-copy from the source row pages with a conservative
   full-row reservation and zero shared credit. No evictable or stale cache node
   is required.
+- Shared prefixes are protected from in-place overwrite: adopted/forked rows
+  carry `frozenHighWater` through the shared frontier, publisher/fork source
+  rows record `sharedPrefixProtectedThrough` through every published/fallback
+  shared chunk, and `rollback` refuses to cross either floor. Appends above the
+  boundary write private pages normally; speculative rollback above the
+  boundary remains allowed. A public `rollback` into a shared prefix fails
+  closed instead of mutating cached KV.
 
 `publishSharedRadixPrefix(state:tokens:through:cacheSalt:)` explicitly
 publishes an already-materialized prefix (such as pages restored from a
@@ -143,17 +173,22 @@ uses ordinary row materialization.
 - Construction rejects an empty contract/scope, non-positive `maximumBytes`,
   negative `maximumNodes`, a block size outside `UInt32` or not a multiple of
   page size, a pool `prefixSharingBlockSize` mismatch, no cacheable
-  full-attention layer, any bidirectional layer, or simultaneous
-  `residentPrefixCache` configuration.
+  full-attention layer, any bidirectional layer, quantized storage,
+  QSA/extra-storage layers, or simultaneous `residentPrefixCache`
+  configuration.
 - `maximumBytes` budgets cache-owned node bytes; `maximumNodes > 0` adds a node
   count cap. The pool reservation remains the hard capacity bound.
 - `CBv2PagedPrefixCacheStats` keeps the parent fields and adds
   `ownedCacheBytes`, `evictions`, `evictedBytes`, `deduplicatedBlocks`,
-  `refusedBlocks` and `pinnedEvictionSkips`.
-- `close()` refuses future inserts and evicts every unpinned leaf. A node still
-  pinned by a live row stays until the row releases; call
-  `evictUnpinnedLeaves()` after rows drain if the caller needs the remaining
-  reservation returned. Ordinary engine shutdown releases rows first.
+  `refusedBlocks`, `pinnedEvictionSkips` and `quarantinedPages`.
+- Public lifecycle hooks on `PagedKVBackend` are reachable off the engine
+  loop: `closeSharedRadixPrefixCache()` refuses future inserts and evicts every
+  unpinned leaf, `evictUnpinnedSharedRadixLeaves()` reclaims unpinned leaves,
+  and `evictSharedRadixPrefixCache(bytesNeeded:)` evicts until a byte target is
+  met. A node still pinned by a live row stays after close; `release(_:)`
+  drains unpinned leaves automatically once the cache is closed, so releasing
+  rows after close returns the remaining reservation. Ordinary engine shutdown
+  releases rows first.
 - Lookups/probes are safe from the submit thread; all owner callbacks and all
   mutations run on the engine queue, matching `PagedKVPool`'s thread affinity.
 - Publishing/evicting does not read or write KV values; no kernel numerics
@@ -190,18 +225,21 @@ xcrun swiftc -O -o harness main.swift Oracle.swift TestSupport.swift CoreTests.s
 ./harness
 ```
 
-Latest run `RC=0`: identity 25 checks, tree 66, eviction 92, fork/COW 129,
-randomized model 312,968 checks, zero failures, `CORE ALL PASS`. Five mutation
-runs (drop geometry digest, MRU eviction, disable pin protection, drop ancestor
-protection, skip page retain) all fail or trap as intended; logs are in
-`~/.capy/work/ARCH-01/logs/mutation-M1..M5.log`.
+Latest run `RC=0`: per-section checks/failures identity 25/0, tree 41/0,
+eviction 26/0, fork/COW 37/0, page identity conflict/quarantine 15/0,
+randomized model 312,839/0; total 312,983 checks, zero failures, `CORE ALL
+PASS`. Five mutation runs (drop geometry digest, MRU eviction, disable pin
+protection, drop ancestor protection, skip page retain) fail or trap as
+intended; logs are in `~/.capy/work/ARCH-01/logs/mutation-M1..M5.log`
+(M1–M3 assertion failures; M4/M5 runtime precondition traps, RC133).
 
 The package suite `Tests/MLXLMTests/CBv2SharedRadixPrefixCacheTests.swift`
-covers config validation, canonical identity, owned pins, reservation credit,
-leaf-first eviction/pin refusal, zero-copy fork/fallback/refusals, checkpoint
-prefix publication and multi-layer borrowing at the metadata seam. These tests
-were added but not executed in the authoring lane; they must run in the gated
-SwiftPM/xcodebuild lane before qualification.
+covers config validation, canonical identity, owner-salt enforcement, owned
+pins, reservation credit, leaf-first eviction/pin refusal, zero-copy
+fork/fallback/refusals, checkpoint prefix publication, multi-layer borrowing,
+physical-page conflict/quarantine and public lifecycle hooks at the metadata
+seam. These tests were added; their SwiftPM/xcodebuild execution status is
+reported in the change handoff/report and must pass before qualification.
 
 An analytical simulator (`~/.capy/work/ARCH-01/harness/Simulation.swift`)
 exercises the actual tree/hasher against modeled workloads. These are
@@ -238,8 +276,10 @@ but does not establish production speed, TTFT, token parity or peak memory.
    backend with `sharedRadixPrefixCache` for one chosen model type/build and
    chip family only. Forward the switch through the LaunchAgent registry and
    document it; leave every other model/chip on the parent path. Do not enable
-   a shared default. Wire `forkSharedRadixPrefix` only after the basic adoption
-   path is qualified.
+   a shared default. Requests must carry an authenticated `cacheSalt` under the
+   default owner-salt policy; call `closeSharedRadixPrefixCache()` on backend
+   teardown after rows release. Wire `forkSharedRadixPrefix` only after the
+   basic adoption path is qualified.
 3. **M5 exactness on assigned hardware** (one GPU job, `taskpolicy -b nice -n
    19`, record load, binary/metallib/weights hashes):
    - plain vs MTP, greedy and fixed-seed sampled B=1–4, delayed arrivals,
@@ -268,6 +308,8 @@ but does not establish production speed, TTFT, token parity or peak memory.
    provider switch off (parent path byte-for-byte) or disabling the config;
    rollback does not require a deploy of new code if the switch is forwarded.
 6. **Known limits before broader rollout:** engine fork caller not wired;
-   quantized/sliding/hybrid forks unsupported; pinned nodes remain after
-   `close()` until rows drain; provider config and `d-inference` qualification
-   are not part of this SDK change.
+   quantized/sliding/hybrid forks unsupported (rejected at construction/entry);
+   pinned nodes remain after close until rows release (row release auto-drains);
+   public publish/fork still trust the caller's token vector as the row prefix;
+   provider config and `d-inference` qualification are not part of this SDK
+   change.

@@ -42,19 +42,26 @@ public struct CBv2PagedSharedRadixConfig: Sendable, Equatable {
     /// Optional node-count cap (`0` = unbounded; the byte budget and pool
     /// reservation still bound growth).
     public var maximumNodes: Int
+    /// Require every request/publication/owner salt to be a nonempty
+    /// authenticated identity (default true). `false` explicitly opts into a
+    /// single-owner unscoped policy and must never be used where multiple
+    /// authenticated owners share a backend.
+    public var requiresOwnerSalt: Bool
 
     public init(
         blockSize: Int = CBv2PagedDefaults.pageSize,
         promptContractID: String,
         scopeID: String,
         maximumBytes: Int,
-        maximumNodes: Int = 0
+        maximumNodes: Int = 0,
+        requiresOwnerSalt: Bool = true
     ) {
         self.blockSize = blockSize
         self.promptContractID = promptContractID
         self.scopeID = scopeID
         self.maximumBytes = maximumBytes
         self.maximumNodes = maximumNodes
+        self.requiresOwnerSalt = requiresOwnerSalt
     }
 }
 
@@ -104,6 +111,20 @@ final class PagedSharedRadixCache: @unchecked Sendable {
             throw CBv2KVError.backendIneligible(
                 reason: "shared radix requires causal layers; a bidirectional chunk "
                     + "changes prefix K/V with the chunk partition")
+        }
+        guard pool.config.quantization == nil,
+            !pool.groupKeys.contains(where: { $0.quantization != nil })
+        else {
+            throw CBv2KVError.backendIneligible(
+                reason: "shared radix requires unquantized native paged KV storage")
+        }
+        guard
+            layerKinds.allSatisfy({
+                $0.extraStorageBytesPerToken == 0 && $0.qwen4IndexerCompressRatio == nil
+            })
+        else {
+            throw CBv2KVError.backendIneligible(
+                reason: "shared radix does not cache auxiliary QSA/extra-storage state")
         }
         guard layerKinds.count == pool.layerDTypes.count else {
             throw CBv2KVError.backendIneligible(
@@ -180,6 +201,15 @@ final class PagedSharedRadixCache: @unchecked Sendable {
             + "|owner=\(cacheSalt.utf8.count):\(cacheSalt)"
     }
 
+    /// Owner identity is enforced at the backend/config boundary, not left to
+    /// callers to remember: when `requiresOwnerSalt` is true (default) a nil
+    /// or whitespace-only salt is rejected before hashing or publication.
+    func acceptsOwnerSalt(_ cacheSalt: String?) -> Bool {
+        guard config.requiresOwnerSalt else { return true }
+        guard let cacheSalt else { return false }
+        return !cacheSalt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func hasher(cacheSalt: String?) -> CBv2BlockHasher {
         CBv2BlockHasher(
             blockSize: config.blockSize,
@@ -198,7 +228,7 @@ final class PagedSharedRadixCache: @unchecked Sendable {
         lock.lock()
         let isClosed = closed
         lock.unlock()
-        guard !isClosed else { return nil }
+        guard !isClosed, acceptsOwnerSalt(cacheSalt) else { return nil }
         let requestHasher = hasher(cacheSalt: cacheSalt)
         let hashes = requestHasher.chainHashes(tokens: tokens)
         return CBv2PagedPrefixProbe(
@@ -318,6 +348,8 @@ final class PagedSharedRadixCache: @unchecked Sendable {
                 guard let row = state[layerIndex] as? PagedSequenceKV,
                     row.pool === pool, !row.isReleased, row.windowSize == nil,
                     row.groupKey == pool.groupKey(forLayer: layerIndex),
+                    row.absoluteOffset >= range.upperBound
+                        || row.frozenHighWater >= range.upperBound,
                     let handles = row.prefixPageHandles(tokens: range),
                     handles.count == pagesPerBlock
                 else { return 0 }
@@ -349,6 +381,7 @@ final class PagedSharedRadixCache: @unchecked Sendable {
                         reservedPages: reservedPages, rows: rows, bytes: bytes)))
         }
 
+        tree.pruneQuarantined { [pool = self.pool] handle in pool.isValid(handle) }
         var published = 0
         for action in actions {
             switch action {
@@ -364,8 +397,13 @@ final class PagedSharedRadixCache: @unchecked Sendable {
                 switch result {
                 case .inserted:
                     // The cache node now owns the transferred reservation;
-                    // the publishing row will unreserve this share less.
-                    for row in candidate.rows { row.grantSharedPageCredit(pagesPerBlock) }
+                    // the publishing row will unreserve this share less and
+                    // must not roll a write back into its cached prefix.
+                    let blockEnd = (candidate.blockIndex + 1) * config.blockSize
+                    for row in candidate.rows {
+                        row.grantSharedPageCredit(pagesPerBlock)
+                        row.protectSharedPrefix(through: blockEnd)
+                    }
                     published += 1
                 case .duplicate:
                     published += 1
@@ -391,11 +429,20 @@ final class PagedSharedRadixCache: @unchecked Sendable {
         tree.evictUnpinnedLeaves()
     }
 
-    func close() {
+    var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+
+    var quarantinedPageCount: Int { tree.quarantinedPageCount }
+
+    @discardableResult
+    func close() -> (bytes: Int, nodes: Int) {
         lock.lock()
         closed = true
         lock.unlock()
-        _ = tree.close()
+        return tree.close()
     }
 
     var stats: CBv2PagedPrefixCacheStats {
@@ -413,6 +460,7 @@ final class PagedSharedRadixCache: @unchecked Sendable {
             deduplicatedBlocks: treeStats.duplicates,
             refusedBlocks: treeStats.refusedBudget + treeStats.refusedMissingParent
                 + treeStats.refusedIdentity + treeStats.refusedPageRetention,
-            pinnedEvictionSkips: treeStats.pinnedEvictionSkips)
+            pinnedEvictionSkips: treeStats.pinnedEvictionSkips,
+            quarantinedPages: tree.quarantinedPageCount)
     }
 }

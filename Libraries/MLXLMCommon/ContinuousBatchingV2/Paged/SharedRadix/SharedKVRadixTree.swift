@@ -11,6 +11,11 @@
 //   * The cache holds exactly one page reference per node (acquired through
 //     `retain` at insert, returned through `release` at eviction), plus the
 //     reservation count passed with the bundle (returned through `unreserve`).
+//   * A physical page handle belongs to at most one node/key. A candidate
+//     reusing a page already owned by a different key is refused and every
+//     involved page is quarantined until allocator reuse advances its
+//     generation (`pruneQuarantined` drops invalid handles). Existing nodes are
+//     kept intact rather than unpinning a live row's reservation.
 //   * Branch/adopter references live outside the tree (in the pool refcounts).
 //     `isBranchRetained` reports any extra reference; a node with extra
 //     references is never evicted, and neither is a node with children.
@@ -150,6 +155,8 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
     private let lock = NSLock()
     private var nodes: [UInt64: Node] = [:]
     private var nodesByKey: [Data: UInt64] = [:]
+    private var nodeIDByPage: [PageHandle: UInt64] = [:]
+    private var quarantinedPages: Set<PageHandle> = []
     private var nextID: UInt64 = 1
     private var clock: UInt64 = 0
     private var indexedBytes = 0
@@ -240,7 +247,8 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
             return .refusedInvalidBundle
         }
         guard bundle.bytes >= 0,
-            bundle.reservedPages.values.allSatisfy({ $0 >= 0 })
+            bundle.reservedPages.values.allSatisfy({ $0 >= 0 }),
+            Set(bundle.allPages).count == bundle.allPages.count
         else { return .refusedInvalidBundle }
         let key = chainHashes[blockIndex]
         var parent: Node?
@@ -261,6 +269,26 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
             if let parent, parent.depth != blockIndex - 1 {
                 return .refusedMissingParent
             }
+        }
+        if bundle.allPages.contains(where: { quarantinedPages.contains($0) }) {
+            counters.refusedIdentity += 1
+            return .refusedIdentityConflict
+        }
+        var overlappingNodes: [Node] = []
+        var overlappingIDs: Set<UInt64> = []
+        for page in bundle.allPages {
+            if let id = nodeIDByPage[page], let node = nodes[id],
+                overlappingIDs.insert(id).inserted
+            {
+                overlappingNodes.append(node)
+            }
+        }
+        if overlappingNodes.contains(where: { $0.key != key }) {
+            var involved = Set(bundle.allPages)
+            for node in overlappingNodes { involved.formUnion(node.allPages) }
+            quarantinedPages.formUnion(involved)
+            counters.refusedIdentity += 1
+            return .refusedIdentityConflict
         }
         if let existingID = nodesByKey[key] {
             guard let existing = nodes[existingID], existing.depth == blockIndex,
@@ -287,6 +315,14 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
                 return .refusedBudget
             }
         }
+        guard
+            bundle.allPages.allSatisfy({
+                nodeIDByPage[$0] == nil && !quarantinedPages.contains($0)
+            })
+        else {
+            counters.refusedIdentity += 1
+            return .refusedIdentityConflict
+        }
         guard owner.retain(bundle.allPages) else {
             counters.refusedPageRetention += 1
             return .refusedPageRetention
@@ -299,6 +335,7 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
             lastUse: clock)
         nodes[id] = node
         nodesByKey[key] = id
+        for page in bundle.allPages { nodeIDByPage[page] = id }
         parent?.children.insert(id)
         for node in ancestors { node.lastUse = clock }
         indexedBytes += bundle.bytes
@@ -424,6 +461,23 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
         return node.depth == depth
     }
 
+    /// Number of physical pages currently quarantined after a content-identity
+    /// conflict. They become cacheable again only under a new page generation.
+    public var quarantinedPageCount: Int { lock.withLock { quarantinedPages.count } }
+
+    public func isQuarantined(_ page: PageHandle) -> Bool {
+        lock.withLock { quarantinedPages.contains(page) }
+    }
+
+    /// Drop quarantine entries whose handles are no longer current (the pool
+    /// generation advanced). Callers supply `keep` returning true for a live
+    /// handle.
+    public func pruneQuarantined(where keep: (PageHandle) -> Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        quarantinedPages = quarantinedPages.filter(keep)
+    }
+
     // MARK: - Locked helpers
 
     private func evictLocked(
@@ -459,6 +513,9 @@ public final class CBv2SharedKVRadixTree<PageHandle: Hashable, GroupKey: Hashabl
     private func removeLocked(_ node: Node) -> Int {
         nodes.removeValue(forKey: node.id)
         nodesByKey.removeValue(forKey: node.key)
+        for page in node.allPages where nodeIDByPage[page] == node.id {
+            nodeIDByPage.removeValue(forKey: page)
+        }
         if let parentID = node.parentID {
             nodes[parentID]?.children.remove(node.id)
         }

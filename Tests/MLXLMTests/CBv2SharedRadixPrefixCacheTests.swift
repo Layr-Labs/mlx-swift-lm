@@ -33,7 +33,8 @@ struct CBv2SharedRadixPrefixCacheTests {
         capacityBytes: Int = 512 << 10,
         contract: String = "shared-radix-tests",
         scope: String = "model-a|build-1",
-        dtype: DType = .float16
+        dtype: DType = .float16,
+        requiresOwnerSalt: Bool = true
     ) throws -> PagedKVBackend {
         let kinds = layerKinds ?? [fullKind()]
         let backend = try PagedKVBackend(
@@ -49,7 +50,8 @@ struct CBv2SharedRadixPrefixCacheTests {
                 blockSize: Self.blockSize,
                 promptContractID: contract,
                 scopeID: scope,
-                maximumBytes: maximumBytes ?? (16 * blockBytes)))
+                maximumBytes: maximumBytes ?? (16 * blockBytes),
+                requiresOwnerSalt: requiresOwnerSalt))
         // These tests exercise allocator/index metadata without Metal.
         backend.markSlabsWired()
         return backend
@@ -72,7 +74,7 @@ struct CBv2SharedRadixPrefixCacheTests {
     }
 
     private func probe(
-        _ backend: PagedKVBackend, tokens: [Int], salt: String? = nil
+        _ backend: PagedKVBackend, tokens: [Int], salt: String? = "owner-a"
     ) throws -> CBv2PagedPrefixProbe {
         try #require(backend.preparePrefixProbe(tokens: tokens, cacheSalt: salt))
     }
@@ -80,7 +82,7 @@ struct CBv2SharedRadixPrefixCacheTests {
     @discardableResult
     private func publish(
         _ backend: PagedKVBackend, state: [CBv2SequenceKV?], tokens: [Int],
-        salt: String? = nil, expectBlocks: Int? = nil
+        salt: String? = "owner-a", expectBlocks: Int? = nil
     ) throws -> Int {
         let probe = try probe(backend, tokens: tokens, salt: salt)
         let published = backend.publishResidentPrefixBlocks(
@@ -181,6 +183,19 @@ struct CBv2SharedRadixPrefixCacheTests {
                     maxBufferLength: Int.max),
                 sharedRadixPrefixCache: badConfig())
         }
+        // Auxiliary QSA/extra-storage state is not represented in cached pages.
+        let extraStorage = CBv2LayerKind(
+            attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2,
+            extraStorageBytesPerToken: 16)
+        #expect(throws: CBv2KVError.self) {
+            _ = try PagedKVBackend(
+                layerKinds: [extraStorage],
+                config: PagedKVPoolConfig(
+                    pageSize: Self.pageSize, capacityBytes: 1 << 20,
+                    maxPrefillChunk: Self.pageSize, nominalMaxSequenceLength: 128,
+                    maxBufferLength: Int.max),
+                sharedRadixPrefixCache: badConfig())
+        }
         // A block size too large for one prefill chunk plus a partial page is
         // refused by the pool's chunk-coverage guard now armed by the cache.
         #expect(throws: CBv2KVError.self) {
@@ -207,10 +222,10 @@ struct CBv2SharedRadixPrefixCacheTests {
         // Owner salt isolates chains while the model/build scope stays bound.
         let saltA = try probe(base, tokens: tokens, salt: "owner-a")
         let saltB = try probe(base, tokens: tokens, salt: "owner-b")
+        #expect(saltA.chainHashes == baseProbe.chainHashes)
         #expect(saltA.chainHashes != saltB.chainHashes)
-        #expect(saltA.chainHashes != baseProbe.chainHashes)
         #expect(saltA.hasher.scopeID != saltB.hasher.scopeID)
-        #expect(saltA.hasher.geometryDigest == baseProbe.hasher.geometryDigest)
+        #expect(saltB.hasher.geometryDigest == baseProbe.hasher.geometryDigest)
         // Different prompt contract / model build / geometry never share keys.
         let contractProbe = try probe(try makeBackend(contract: "other-contract"), tokens: tokens)
         let scopeProbe = try probe(try makeBackend(scope: "model-b|build-2"), tokens: tokens)
@@ -246,6 +261,7 @@ struct CBv2SharedRadixPrefixCacheTests {
             #expect(backend.pool.refCount(for: handle) == 2)
         }
         #expect(donor.row.sharedPageCredit == 4)
+        #expect(donor.row.sharedPrefixProtectedThrough == 64)
         backend.release(donor.state)
         for handle in donorHandles {
             #expect(backend.pool.refCount(for: handle) == 1)
@@ -268,6 +284,8 @@ struct CBv2SharedRadixPrefixCacheTests {
         let adopter = try adopt(backend, match: match, maxLength: maxLength)
         let row = try #require(adopter[0] as? PagedSequenceKV)
         #expect(row.sharedPageCredit == 4)
+        #expect(row.frozenHighWater == 64)
+        #expect(row.sharedPrefixProtectedThrough == 64)
         let adoptedHandles = try #require(row.prefixPageHandles(tokens: 0 ..< 64))
         #expect(adoptedHandles.map(\.page) == donorHandles.map(\.page))
         for handle in donorHandles {
@@ -305,6 +323,7 @@ struct CBv2SharedRadixPrefixCacheTests {
             backend.longestResidentPrefix(for: try probe(backend, tokens: oldTokens)))
         let pinned = try adopt(backend, match: match, maxLength: 32)
         #expect(backend.residentPrefixCacheStats?.blockCount == 1)
+        #expect((pinned[0] as? PagedSequenceKV)?.frozenHighWater == 32)
 
         let thirdTokens = Array(2000 ..< 2033)
         let third = try makeState(backend: backend, tokenCount: 32, maxLength: 32)
@@ -365,10 +384,14 @@ struct CBv2SharedRadixPrefixCacheTests {
         let groupKey = backend.pool.groupKey(forLayer: 0)
         let freeBefore = backend.pool.group(groupKey).freeList.count
         let forked = try backend.forkSharedRadixPrefix(
-            from: source.state, tokens: tokens, through: 64, maxLength: 96)
+            from: source.state, tokens: tokens, through: 64, maxLength: 96,
+            cacheSalt: "owner-a")
         let forkedRow = try #require(forked[0] as? PagedSequenceKV)
         #expect(forkedRow.table.prefix(4) == source.row.table.prefix(4))
         #expect(forkedRow.sharedPageCredit == 4)
+        #expect(forkedRow.frozenHighWater == 64)
+        #expect(forkedRow.sharedPrefixProtectedThrough == 64)
+        #expect(source.row.sharedPrefixProtectedThrough == 64)
         // Cache nodes own 4 pages, source retains its remaining 2 reservation
         // pages, fork reserves its 6 - 4 = 2 private pages.
         #expect(backend.pool.bytesReserved == 8 * pageBytes)
@@ -400,10 +423,14 @@ struct CBv2SharedRadixPrefixCacheTests {
         let tokens = Array(0 ..< 65)
         let source = try makeState(backend: backend, tokenCount: 64, maxLength: 64)
         let forked = try backend.forkSharedRadixPrefix(
-            from: source.state, tokens: tokens, through: 64, maxLength: 64)
+            from: source.state, tokens: tokens, through: 64, maxLength: 64,
+            cacheSalt: "owner-a")
         let forkedRow = try #require(forked[0] as? PagedSequenceKV)
         #expect(backend.residentPrefixCacheStats?.blockCount == 0)
         #expect(forkedRow.sharedPageCredit == 0)
+        #expect(forkedRow.frozenHighWater == 64)
+        #expect(forkedRow.sharedPrefixProtectedThrough == 64)
+        #expect(source.row.sharedPrefixProtectedThrough == 64)
         #expect(forkedRow.table == source.row.table)
         // Both rows conservatively reserve their full rows.
         #expect(backend.pool.bytesReserved == 8 * pageBytes)
@@ -424,19 +451,22 @@ struct CBv2SharedRadixPrefixCacheTests {
         // forked, even before the source rows are inspected.
         #expect(throws: CBv2KVError.self) {
             _ = try windowedBackend.forkSharedRadixPrefix(
-                from: noRows, tokens: tokens, through: 64, maxLength: 64)
+                from: noRows, tokens: tokens, through: 64, maxLength: 64,
+                cacheSalt: "owner-a")
         }
         let backend = try makeBackend()
         let source = try makeState(backend: backend, tokenCount: 64, maxLength: 64)
         // Unaligned prefix refused without mutation.
         #expect(throws: CBv2KVError.self) {
             _ = try backend.forkSharedRadixPrefix(
-                from: source.state, tokens: tokens, through: 48, maxLength: 64)
+                from: source.state, tokens: tokens, through: 48, maxLength: 64,
+                cacheSalt: "owner-a")
         }
         // Prefix longer than the destination row bound refused.
         #expect(throws: CBv2KVError.self) {
             _ = try backend.forkSharedRadixPrefix(
-                from: source.state, tokens: tokens, through: 64, maxLength: 32)
+                from: source.state, tokens: tokens, through: 64, maxLength: 32,
+                cacheSalt: "owner-a")
         }
         #expect(backend.residentPrefixCacheStats?.blockCount == 0)
         #expect(backend.pool.bytesReserved == 4 * pageBytes)
@@ -452,7 +482,7 @@ struct CBv2SharedRadixPrefixCacheTests {
         let imported = try makeState(backend: backend, tokenCount: 64, maxLength: 64)
         let handles = try #require(imported.row.prefixPageHandles(tokens: 0 ..< 64))
         let published = backend.publishSharedRadixPrefix(
-            state: imported.state, tokens: tokens, through: 64)
+            state: imported.state, tokens: tokens, through: 64, cacheSalt: "owner-a")
         #expect(published == 2)
         #expect(imported.row.sharedPageCredit == 4)
         #expect(backend.residentPrefixCacheStats?.blockCount == 2)
@@ -464,6 +494,8 @@ struct CBv2SharedRadixPrefixCacheTests {
         let row = try #require(adopter[0] as? PagedSequenceKV)
         #expect(row.table == handles.map(\.page))
         #expect(row.sharedPageCredit == 4)
+        #expect(row.frozenHighWater == 64)
+        #expect(row.sharedPrefixProtectedThrough == 64)
         // The complete prefix fits entirely in shared nodes: no private reserve.
         #expect(backend.pool.bytesReserved == 4 * pageBytes)
         backend.release(adopter)
@@ -519,9 +551,129 @@ struct CBv2SharedRadixPrefixCacheTests {
         #expect(adopter0.table == rows[0].table)
         #expect(adopter1.table == rows[1].table)
         #expect(adopter0.sharedPageCredit == 4 && adopter1.sharedPageCredit == 4)
+        #expect(adopter0.frozenHighWater == 64 && adopter1.frozenHighWater == 64)
+        #expect(adopter0.sharedPrefixProtectedThrough == 64)
+        #expect(adopter1.sharedPrefixProtectedThrough == 64)
         backend.release(adopter)
         backend.release(state)
         backend.sharedRadixIndex?.close()
         #expect(backend.pool.bytesReserved == 0)
+    }
+
+    @Test func pageIdentityConflictQuarantinesPagesWithoutPermanentPinning() throws {
+        let backend = try makeBackend()
+        let tokensA = Array(0 ..< 65)
+        let tokensB = Array(500 ..< 565)
+        // Two blocks are published (credit 4) while the row keeps a private
+        // suffix reservation, so a conflicting third-block proposal is not
+        // rejected by reservation accounting before reaching page identity.
+        let donor = try makeState(backend: backend, tokenCount: 64, maxLength: 128)
+        #expect(try publish(backend, state: donor.state, tokens: tokensA, expectBlocks: 2) == 2)
+        let statsBefore = try #require(backend.residentPrefixCacheStats)
+        #expect(statsBefore.blockCount == 2)
+
+        // The same physical pages proposed under a different key must not form
+        // a second node/alias; involved pages are quarantined without unpinning
+        // the existing live nodes.
+        let otherProbe = try probe(backend, tokens: tokensB, salt: "owner-a")
+        let publishedOther = backend.publishResidentPrefixBlocks(
+            state: donor.state, chainHashes: otherProbe.chainHashes,
+            blockIndices: 0 ..< 1)
+        #expect(publishedOther == 0)
+        let statsAfter = try #require(backend.residentPrefixCacheStats)
+        #expect(statsAfter.blockCount == 2)
+        #expect(statsAfter.refusedBlocks > statsBefore.refusedBlocks)
+        #expect(statsAfter.quarantinedPages == 2)
+        #expect(backend.sharedRadixIndex?.quarantinedPageCount == 2)
+        #expect(
+            backend.longestResidentPrefix(for: try probe(backend, tokens: tokensA))?
+                .matchedTokens == 64)
+
+        // Existing nodes remain evictable once the donor releases: no
+        // permanently unevictable node and no reservation leak.
+        backend.release(donor.state)
+        #expect(backend.pool.bytesReserved == 4 * pageBytes)
+        let closed = backend.closeSharedRadixPrefixCache()
+        #expect(closed.nodes == 2)
+        #expect(backend.pool.bytesReserved == 0)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 0)
+        let group = backend.pool.group(backend.pool.groupKey(forLayer: 0))
+        #expect(group.freeList.count == group.usablePageCount)
+
+        // Reusing the freed physical pages advances their generations and can
+        // be cached again (old quarantined handles are stale).
+        let fresh = try makeState(backend: backend, tokenCount: 32, maxLength: 32)
+        let freshProbe = try probe(backend, tokens: Array(900 ..< 933), salt: "owner-a")
+        #expect(
+            backend.publishResidentPrefixBlocks(
+                state: fresh.state, chainHashes: freshProbe.chainHashes,
+                blockIndices: 0 ..< freshProbe.chainHashes.count) == 1)
+        backend.release(fresh.state)
+        backend.closeSharedRadixPrefixCache()
+        #expect(backend.pool.bytesReserved == 0)
+    }
+
+    @Test func ownerSaltIsEnforcedByDefaultAtBackendBoundary() throws {
+        let tokens = Array(0 ..< 65)
+        let backend = try makeBackend()  // requiresOwnerSalt defaults true
+        #expect(backend.preparePrefixProbe(tokens: tokens, cacheSalt: nil) == nil)
+        #expect(backend.preparePrefixProbe(tokens: tokens, cacheSalt: "   ") == nil)
+        let accepted = try #require(
+            backend.preparePrefixProbe(tokens: tokens, cacheSalt: "owner-a"))
+        #expect(accepted.hasher.promptContractID == "shared-radix-tests")
+
+        let donor = try makeState(backend: backend, tokenCount: 64, maxLength: 64)
+        #expect(
+            backend.publishSharedRadixPrefix(
+                state: donor.state, tokens: tokens, through: 64, cacheSalt: nil) == 0)
+        #expect(
+            backend.publishSharedRadixPrefix(
+                state: donor.state, tokens: tokens, through: 64, cacheSalt: "  ") == 0)
+        #expect(throws: CBv2KVError.self) {
+            _ = try backend.forkSharedRadixPrefix(
+                from: donor.state, tokens: tokens, through: 64, maxLength: 64,
+                cacheSalt: nil)
+        }
+        #expect(
+            backend.publishSharedRadixPrefix(
+                state: donor.state, tokens: tokens, through: 64, cacheSalt: "owner-a") == 2)
+        backend.release(donor.state)
+        #expect(
+            backend.longestResidentPrefix(
+                for: try probe(backend, tokens: tokens, salt: "owner-a"))?
+                .matchedTokens == 64)
+        #expect(
+            backend.longestResidentPrefix(
+                for: try probe(backend, tokens: tokens, salt: "owner-b")) == nil)
+        backend.closeSharedRadixPrefixCache()
+
+        let unscoped = try makeBackend(requiresOwnerSalt: false)
+        let unscopedProbe = try #require(
+            unscoped.preparePrefixProbe(tokens: tokens, cacheSalt: nil))
+        #expect(unscopedProbe.hasher.promptContractID == "shared-radix-tests")
+    }
+
+    @Test func publicLifecycleHooksDrainPinnedNodesWhenRowsRelease() throws {
+        let backend = try makeBackend()
+        let tokens = Array(0 ..< 65)
+        let donor = try makeState(backend: backend, tokenCount: 64, maxLength: 64)
+        #expect(try publish(backend, state: donor.state, tokens: tokens, expectBlocks: 2) == 2)
+        backend.release(donor.state)
+        let match = try #require(
+            backend.longestResidentPrefix(for: try probe(backend, tokens: tokens)))
+        let adopter = try adopt(backend, match: match, maxLength: 64)
+        #expect(backend.pool.bytesReserved == 4 * pageBytes)
+
+        // Closing while an adopter still pins the chain evicts nothing pinned;
+        // releasing the row after close auto-drains the remaining nodes.
+        let closed = backend.closeSharedRadixPrefixCache()
+        #expect(closed.nodes == 0)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 2)
+        #expect(backend.pool.bytesReserved == 4 * pageBytes)
+        backend.release(adopter)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 0)
+        #expect(backend.pool.bytesReserved == 0)
+        #expect(backend.evictUnpinnedSharedRadixLeaves().nodes == 0)
+        #expect(backend.evictSharedRadixPrefixCache(bytesNeeded: 1) == 0)
     }
 }
