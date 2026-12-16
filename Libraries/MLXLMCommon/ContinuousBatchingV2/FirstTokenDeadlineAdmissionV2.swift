@@ -1559,7 +1559,7 @@ extension SchedulerV2 {
                 guard admissionHeadroom > 0 else { break }
                 let heldFinishingOnly: Bool
                 if promptWorkHeld {
-                    guard finishingPromptsMayPassPartialCap else { break }
+                    guard finishingPromptsMayPassDecodeHold else { break }
                     if row.isMultimodal {
                         waitingIndex += 1
                         continue

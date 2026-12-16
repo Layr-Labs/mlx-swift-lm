@@ -345,6 +345,10 @@ public final class SchedulerV2 {
             && prefillChunkAlignment == nil
     }
 
+    // Disabled even with the partial-cap lane on. Draft width can change the
+    // winning waiter and its KV cost, and arrivals can reload the hold forever.
+    var finishingPromptsMayPassDecodeHold: Bool { false }
+
     /// Starvation guard for block-sized vision chunks (PR#63 review): the id
     /// of a row whose next multimodal block, or prefill grid cell
     /// (`prefillChunkAlignment`), fits a FULL step budget (submit validates
@@ -1080,11 +1084,6 @@ public final class SchedulerV2 {
                 // budget): no later waiter could fit either, and stopping
                 // here preserves FCFS. Checked BEFORE chunk/snap so a
                 // quota-blocked row never arms the block starvation guard.
-                // Under an active finishing prompt lane
-                // (`finishingPromptsMayPassPartialCap`), a single-chunk text
-                // waiter that finishes its prompt in this step is exempt from
-                // the decode-only interleave hold (`promptWorkHeld`), while
-                // multi-chunk and multimodal waiters stay held.
                 let admissionHeadroom = prefillHeadroom()
                 guard admissionHeadroom > 0 else { break }
                 if let cap = config.maxPrefillRowsPerStep, cap > 0, prefillRowsAssigned >= cap {
@@ -1092,7 +1091,7 @@ public final class SchedulerV2 {
                 }
                 let heldFinishingOnly: Bool
                 if promptWorkHeld {
-                    guard finishingPromptsMayPassPartialCap else { break }
+                    guard finishingPromptsMayPassDecodeHold else { break }
                     if rec.request.multimodal != nil {
                         wIdx += 1
                         continue

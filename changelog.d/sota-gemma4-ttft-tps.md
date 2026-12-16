@@ -25,12 +25,10 @@
   - Conformed all three to `CBv2ModelCapabilityProviding` with
     `parallelArgMaxSampling = true`, routing 262K-vocab argmax and non-finite
     checks through `CBv2ParallelArgMax`.
-- **Single-chunk finishing waiter exemption from `promptWorkHeld` (`SchedulerV2`, `FirstTokenDeadlineAdmissionV2`)**:
-  - When `finishingPromptsMayPassPartialCap` (`DARKBLOOM_CBV2_FINISHING_PROMPT_LANE`)
-    is active, single-chunk text waiters that finish their prompt in one step
-    bypass the decode-only interleave hold (`promptWorkHeld`), while
-    multi-chunk and multimodal waiters remain held. The first-token deadline
-    projection mirrors the exact same rule.
+- **Finishing waiters:** The decode-hold exemption is disabled even when
+  `DARKBLOOM_CBV2_FINISHING_PROMPT_LANE` or the host enables partial-cap bypass.
+  Draft width can change the winning waiter and invalidate time and KV estimates.
+  Repeated admissions could also reset the hold and starve an older partial.
 - **Cached SSE `JSONEncoder` (`ServerSentEventEncoder`)**:
   - `ServerSentEventEncoder.encode(_:)` now reuses a per-thread cached
     `JSONEncoder` (stored in `Thread.current.threadDictionary`, configured with
