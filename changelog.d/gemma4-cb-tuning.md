@@ -14,13 +14,14 @@
   when a layer has no sinks (one allocation instead of one per layer and step);
   unset keeps fresh zeros.
 - `DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE=1` lets the switched `PagedLayerCache`
-  segmented decode and rectangular target-verification sites and the
-  `PagedMTPBatchedColumns` decode helper allocate the merge scratch as
-  uninitialized kernel outputs instead of zero-filling `partials` and `meta`
-  per layer and step. The merge reads only partitions written by the part
-  kernel; off keeps zero fill at every site (including the batched-column
-  fallback); paravirtual GPUs and the reference hook keep zero fill even when
-  the word is on. Unset keeps the parent zero-filled path.
+  segmented decode and rectangular target-verification sites allocate the merge
+  scratch as uninitialized kernel outputs instead of zero-filling `partials`
+  and `meta` per layer and step. The merge reads only partitions written by the
+  part kernel; off keeps the parent zero fill at those sites; paravirtual GPUs
+  and the reference hook keep zero fill even when the word is on. The
+  `PagedMTPBatchedColumns` decode fallback keeps its parent
+  uninitialized-scratch path when the switch is off and takes the zero-filled
+  guard only when the switch is on. Unset keeps the parent behavior.
 - Hotpath metadata readers fall back to parent derivation if a pool was built
   with the switch off or the cache is absent, and paged caches retain their
   sinks source array with identity comparison so heap address reuse cannot

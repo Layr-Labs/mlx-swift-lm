@@ -46,6 +46,14 @@ struct PagedKVScratchOptInTests {
         #expect(off)
         #expect(!on)
         #expect(referenceOn)
+        let batchedColumnsOff = PagedKVScratchOptIn.$overrideForTesting.withValue(false) {
+            PagedKVScratchOptIn.enabled
+        }
+        let batchedColumnsOn = PagedKVScratchOptIn.$overrideForTesting.withValue(true) {
+            PagedKVScratchOptIn.enabled
+        }
+        #expect(!batchedColumnsOff)
+        #expect(batchedColumnsOn)
     }
 
     private struct RunResult {

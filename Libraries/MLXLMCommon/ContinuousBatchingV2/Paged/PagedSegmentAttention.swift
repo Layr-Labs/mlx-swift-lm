@@ -15,7 +15,9 @@ import Metal
 /// anything other than `1`, `true`, `yes`, `on` (trimmed, case-insensitive)
 /// keeps the parent zero-filled scratch. Read once per process. Paravirtual
 /// GPUs keep the parent path because CI observed batched rows diverging there
-/// with uninitialized scratch. No arithmetic changes.
+/// with uninitialized scratch. The `PagedMTPBatchedColumns` decode fallback
+/// keeps its parent uninitialized-scratch path when the switch is off and takes
+/// the zero-filled guard only when it is on. No arithmetic changes.
 enum PagedKVScratchOptIn {
     static let environmentKey = "DARKBLOOM_CBV2_PAGED_SCRATCH_REUSE"
 
@@ -136,7 +138,7 @@ enum PagedSegmentAttention {
         group: PagedKVGroup, rows: [PagedSegmentDispatchPlan.Row],
         sinks: MLXArray?, params: MLXArray, softcap: Bool, source: String,
         dispatchCache: PagedSegmentDispatchCache? = nil,
-        zeroFilledScratch: Bool = true,
+        zeroFilledScratch: Bool = false,
         seqinfoCache: PagedSegmentSeqinfoCache? = nil
     ) -> MLXArray {
         var q = queries.ndim == 4 ? queries.squeezed(axis: 2) : queries
@@ -346,7 +348,7 @@ enum PagedMTPBatchedColumns {
             queries: batch, newKeys: nil, newValues: nil,
             group: group, rows: descriptors, sinks: sinks, params: params, softcap: softcap,
             source: source, dispatchCache: dispatchCache,
-            zeroFilledScratch: PagedKVScratchOptIn.usesZeroFilledScratch(reference: false))
+            zeroFilledScratch: PagedKVScratchOptIn.enabled)
         let output = result.reshaped(1, count, heads, width).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
     }
