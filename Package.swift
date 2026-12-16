@@ -324,6 +324,17 @@ let package = Package(
             ],
             path: "Sources/BenchLoad"
         ),
+        // Offline converter and inspector for the packed quantized weight store.
+        .executableTarget(
+            name: "PackWeights",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                "MLXVLM",
+                "BenchmarkHelpers",
+            ],
+            path: "Sources/PackWeights"
+        ),
         // WS-G (engine-v2) benchmark harness: tiny-model v2-style step loop
         // (CI-runnable) + `--model <path>` legacy-engine baseline for real
         // weights. Reports land as markdown next to the other benchmarks/
