@@ -295,6 +295,8 @@ public final class SchedulerV2 {
     /// `prefillChunkAlignment` is set.
     public var fixedPrefillChunkGrid: Int?
     var mixedPrefillLayers = 0
+    /// Retry one already-reserved cell alone after a mixed scratch refusal.
+    var suspendedScratchRetry: CBv2RequestID?
 
     /// Admission and execution must use the actual scheduled width, after grid rounding.
     func canSlicePrefill(
@@ -466,6 +468,18 @@ public final class SchedulerV2 {
     /// - `numComputedTokens` advances optimistically at plan time; use
     ///   `rollback(_:)` if the planned step is never executed.
     public func plan() -> CBv2StepPlan {
+        if let id = suspendedScratchRetry {
+            suspendedScratchRetry = nil
+            if let row = byID[id], let slice = row.prefillSlice,
+                !row.cancelRequested, !row.isPaused
+            {
+                row.numComputedTokens += slice.width
+                var retry = CBv2StepPlan(assignments: [(id, slice.width)], preemptions: [])
+                retry.decodeOnlyStepsOwedBefore = decodeOnlyStepsOwed
+                decodeOnlyStepsOwed = 0
+                return retry
+            }
+        }
         if !finishingClaimsPassed.isEmpty {
             let midPrefill = Set(running.filter { !$0.isDecodeReady }.map(\.id))
             finishingClaimsPassed = finishingClaimsPassed.filter { midPrefill.contains($0.key) }
@@ -602,7 +616,7 @@ public final class SchedulerV2 {
         // arrives or capacity shrinks. Bound that wait, then discard the
         // checkpoint and cold-prefill through the ordinary scheduler.
         for rec in running + waiting
-        where rec.recurrentChunkWaits >= 3 && rec.pendingSamples == 0 {
+        where rec.recurrentChunkWaits >= 3 && rec.pendingSamples == 0 && rec.prefillSlice == nil {
             if running.contains(where: { $0 === rec }) {
                 preempt(
                     rec, assignments: &assignments, assignmentIndex: &assignmentIndex,
@@ -774,7 +788,7 @@ public final class SchedulerV2 {
 
         // 1. RUNNING first, in order.
         var idx = 0
-        while idx < running.count,
+        runningPass: while idx < running.count,
             budget > 0 || (fixedGrid != nil && !gridChunkAssigned), !stopScheduling
         {
             let rec = running[idx]
@@ -964,6 +978,11 @@ public final class SchedulerV2 {
                             victim, assignments: &assignments,
                             assignmentIndex: &assignmentIndex, budget: &budget)
                         preemptions.append(victim.id)
+                        // The requester left at idx. Let an already-paid cell
+                        // behind it advance instead of returning an empty plan.
+                        if running.dropFirst(idx).contains(where: { $0.prefillSlice != nil }) {
+                            continue runningPass
+                        }
                         stopScheduling = true  // victim == requester ⇒ stop
                         break
                     }
@@ -1488,7 +1507,7 @@ public final class SchedulerV2 {
 
     /// Victim = LOWEST priority; tie → YOUNGEST (largest arrivalSeq).
     private func preemptionVictim() -> CBv2ScheduledRequest? {
-        running.min(by: Self.isPreemptedBefore)
+        running.lazy.filter { $0.prefillSlice == nil }.min(by: Self.isPreemptedBefore)
     }
 
     /// Preemption order: `a` is evicted before `b` (lower priority, then
@@ -1506,6 +1525,7 @@ public final class SchedulerV2 {
         assignmentIndex: inout [CBv2RequestID: Int],
         budget: inout Int
     ) {
+        precondition(victim.prefillSlice == nil)
         // Refund an assignment the victim received earlier in this same plan
         // (vLLM scheduler.py:550-567).
         if let aIdx = assignmentIndex.removeValue(forKey: victim.id) {
@@ -1518,7 +1538,6 @@ public final class SchedulerV2 {
         // Full restart: keep generated tokens, recompute everything (the
         // prefix cache makes re-prefill cheap once WS-D lands).
         victim.numComputedTokens = 0
-        victim.prefillSlice = nil
         victim.prefixReusePlan = nil
         victim.prefixReplayBoundarySplits = 0
         victim.status = .preempted
@@ -1532,14 +1551,15 @@ public final class SchedulerV2 {
     /// released, front-of-class requeue) instead of error-finishing, so an
     /// ACCEPTED request waits for room rather than failing when several
     /// same-step admissions race for the last bytes (PR#62 review, paged
-    /// admission alignment). Returns false when the id is not running.
+    /// admission alignment). Suspended cells retain their reservation.
     public func requeueOnCapacity(_ id: CBv2RequestID) -> Bool {
-        guard let rec = running.first(where: { $0.id == id }) else { return false }
+        guard let rec = running.first(where: { $0.id == id }), rec.prefillSlice == nil else {
+            return false
+        }
         capacity?.releaseAll(id: rec.id)
         running.removeAll { $0 === rec }
         admissionHeld = false
         rec.numComputedTokens = 0
-        rec.prefillSlice = nil
         rec.prefixReusePlan = nil
         rec.prefixReplayBoundarySplits = 0
         rec.status = .preempted

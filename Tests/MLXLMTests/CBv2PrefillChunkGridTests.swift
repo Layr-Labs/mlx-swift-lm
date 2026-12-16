@@ -554,6 +554,52 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         XCTAssertEqual(tokens(s.plan(), request.id), width)
     }
 
+    private func pressureScheduler(grid: Int, tokens: Int) -> (SchedulerV2, AdmissionV2) {
+        let ledger = AdmissionV2(
+            layerKinds: [.init(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)],
+            bytesCapacity: tokens * 4, config: .init(watermarkFraction: 0))
+        let s = SchedulerV2(
+            config: .init(
+                maxConcurrentRequests: 2, maxBatchedTokensPerStep: grid,
+                prefillChunkSize: grid, maxConcurrentPartialPrefills: 1), capacity: ledger)
+        s.fixedPrefillChunkGrid = grid
+        s.disarmsSoloStripe = true
+        s.mixedPrefillLayers = 2
+        s.speculationPlanner = { _ in 0 }
+        s.speculationDraftTokenUpperBound = 3
+        return (s, ledger)
+    }
+
+    func testPressureOnTurnTenCannotEvictSuspendedCell() throws {
+        for grid in [2_048, 4_096] {
+            let (s, ledger) = pressureScheduler(grid: grid, tokens: 340)
+            let decoder = try decodingRow(s, maxTokens: 100)
+            let target = try enqueue(s, length: 321)
+            let row = try XCTUnwrap(s.record(for: target.id))
+            let slice = CBv2PrefillLayerSlice(width: 321)
+            for turn in 1 ... 10 {
+                let plan = s.plan()
+                XCTAssertEqual(tokens(plan, target.id), 321)
+                XCTAssertEqual(plan.preemptions, turn == 10 ? [decoder.id] : [])
+                if turn == 10 {
+                    XCTAssertTrue(row.prefillSlice === slice)
+                    XCTAssertTrue(ledger.hasHeadroom(additionalTokens: 19))
+                    XCTAssertFalse(ledger.hasHeadroom(additionalTokens: 20))
+                    break
+                }
+                row.prefillSlice = slice
+                row.numComputedTokens = 0
+                XCTAssertFalse(s.requeueOnCapacity(target.id))
+                s.markPendingSamples(ids: [decoder.id])
+                s.recordSampled(id: decoder.id, token: 4)
+            }
+            XCTAssertEqual(row.preemptionCount, 0)
+            row.prefillSlice = nil
+            XCTAssertTrue(s.requeueOnCapacity(target.id))
+            XCTAssertTrue(ledger.hasHeadroom(additionalTokens: 340))
+        }
+    }
+
     func testSuspendedCellKeepsOneReservationAcrossRetries() throws {
         let capacity = CBv2SchedMockCapacity(tokenLimit: 4096)
         let scheduler = SchedulerV2(

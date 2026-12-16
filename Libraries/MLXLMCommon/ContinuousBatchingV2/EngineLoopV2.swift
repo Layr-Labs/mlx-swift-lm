@@ -3807,7 +3807,12 @@ public final class EngineLoopV2: @unchecked Sendable {
         let newcomers = rows.filter { waitingBeforePlan.contains($0.id) }
         let requeue: [CBv2ScheduledRequest]
         if newcomers.isEmpty {
-            requeue = rows.count > 1 ? rows.min(by: evictedFirst).map { [$0] } ?? [] : []
+            let candidates = rows.filter { $0.prefillSlice == nil }
+            if rows.count > 1, candidates.isEmpty {
+                scheduler.suspendedScratchRetry = rows[0].id
+                return true
+            }
+            requeue = rows.count > 1 ? candidates.min(by: evictedFirst).map { [$0] } ?? [] : []
         } else if newcomers.count == rows.count, let oldest = newcomers.max(by: evictedFirst) {
             // Never requeue the whole step: the oldest newcomer retries alone.
             requeue = newcomers.filter { $0 !== oldest }
