@@ -1271,6 +1271,10 @@ def:
         `FORKDIFF.md` records the bounded qualification lifetimes and the protected hosted
         Pages publisher. The reusable route and watchdog files remain available unchanged.
         Parallel jobs then run every test in the package once, in the shards of `.github/test-shards.json`.
+        On 2026-12-16 the 16-shard map was re-planned from the 9,198 base tests and the durations of green
+        run 49841740631 (all base tests mapped; predicted 298 to 303 s per shard against 207 to 462 s),
+        and `test_shards.py run` stops a run at its timeout with a timer that kills the process group even
+        when the test prints no output.
         A last job writes the line coverage of the fork's sources to the job summary.
         Its scripts build the full MLX Metal library with cmake and copy it next to the test binaries.
         A strict suite fails when it executes zero tests or skips a test.
@@ -1306,6 +1310,7 @@ def:
         - "CONTRIBUTING.md"
         - "FORKDIFF.md"
         - "README.md"
+        - "changelog.d/mlx-ci-shard-balance.md"
     - title: "Upstream tests adapted to the fork"
       description: |
         Upstream tests that check code the fork changed run against the fork's equivalent code. No case is skipped.
