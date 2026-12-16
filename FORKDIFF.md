@@ -61,6 +61,28 @@ earlier 16-shard run the 12x32 build was placed after all of its shards
 places jobs round robin, the build of a 16-shard run started 39 s after it
 was queued, before any of its shards (run 44937126105).
 
+By 2026-12-16 the suite had grown to 9,198 tests on the base while the map
+still carried its 169 to 170 s estimates: 960 of those tests were in no shard
+and ran in the rest runs, split by test count rather than duration. In the
+green run 49841740631 (PR #621, 16 native shards on 4x24) the measured "Run
+the shard" was 160 to 490 s, longest shard 2 at 490 s (shard 16 379 s, shard
+15 364 s), and the old map's durations plus process overhead predicted 207 to
+462 s. A new `test_shards.py plan --shards 16` from that run's durations of
+the 9,198 base tests maps every base test and predicts 298 to 303 s per
+shard (its `estimated_seconds` is 308) against 207 to 462 s before; the
+longest predicted shard drops from 462 s to 303 s. The plan keeps the 16
+native shards, merges groups with the default settings into one process,
+and leaves every rest run selecting zero tests for the base list. Every
+test still runs exactly once; groups, extra passes, settings, timeouts and
+the hosted audio shard do not change.
+
+Each run's timeout is enforced by a timer in `test_shards.py run` that
+kills the run's process group even when the test process prints no output.
+Before, the deadline was checked only when a line arrived, so a silent hang
+could hold a shard until its 45-minute job timeout and lose its results.
+Killing the group also stops the child test runner; the retry after a
+stopped process and the exactly-once and strict checks are unchanged.
+
 Every native shard ends with a rest run. The rest runs share the tests that
 no shard names, which are mostly the new suites of a pull request, until a
 new plan adds them to the map. The map has no durations for them, so
