@@ -1,0 +1,370 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CBv2 engine profile receipt",
+  "description": "Versioned receipt emitted by CBv2EngineProfileReceipt.jsonData(). Engine counters are monotonic engine-lifetime values; phases, events, planned rows/tokens, dropped samples, and scope reset at beginEngineProfileObservation(). No token ids, prompts, text, or request ids are present.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "enabled",
+    "complete",
+    "scope",
+    "scopeElapsedNanos",
+    "phases",
+    "events",
+    "counters",
+    "bounds",
+    "provenance"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Receipt schema version; CBv2EngineProfileReceipt.currentSchemaVersion."
+    },
+    "enabled": {
+      "type": "boolean",
+      "description": "False only for CBv2EngineProfileReceipt.disabled."
+    },
+    "complete": {
+      "type": "boolean",
+      "description": "True only when the snapshot was taken at an idle engine boundary, so no in-flight step can still mutate the sampled scope."
+    },
+    "scope": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic profile scope id; 0 for the disabled receipt."
+    },
+    "scopeElapsedNanos": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "DispatchTime uptime nanoseconds from the scope start to this snapshot."
+    },
+    "phases": {
+      "type": "array",
+      "description": "Observed phases in ascending phase-name order. Empty for a fresh scope or disabled profiler.",
+      "items": {
+        "$ref": "#/$defs/phaseSummary"
+      }
+    },
+    "events": {
+      "type": "array",
+      "description": "Nonzero event counters in ascending event-name order.",
+      "items": {
+        "$ref": "#/$defs/eventCount"
+      }
+    },
+    "counters": {
+      "$ref": "#/$defs/counters"
+    },
+    "mtp": {
+      "$ref": "#/$defs/mtpCounters"
+    },
+    "packedPrefill": {
+      "$ref": "#/$defs/packedPrefillCounters"
+    },
+    "bounds": {
+      "$ref": "#/$defs/bounds"
+    },
+    "provenance": {
+      "$ref": "#/$defs/provenance"
+    }
+  },
+  "$defs": {
+    "phase": {
+      "type": "string",
+      "enum": [
+        "engine.finalize",
+        "engine.finalize.readback",
+        "engine.launch.chained",
+        "engine.launch.general",
+        "engine.launch.mtp",
+        "engine.plan",
+        "engine.step"
+      ]
+    },
+    "event": {
+      "type": "string",
+      "enum": [
+        "engine.finalize.entered",
+        "engine.finalize.readback.completed",
+        "engine.launch.chained",
+        "engine.launch.failed",
+        "engine.launch.general",
+        "engine.launch.mtp",
+        "engine.plan.empty",
+        "engine.preemption",
+        "engine.tick"
+      ]
+    },
+    "phaseSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "count",
+        "retainedSamples",
+        "totalNanos",
+        "minNanos",
+        "maxNanos",
+        "meanNanos",
+        "p50Nanos",
+        "p95Nanos",
+        "p99Nanos",
+        "samplesComplete"
+      ],
+      "properties": {
+        "phase": {
+          "$ref": "#/$defs/phase"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "All observations in this scope, including observations whose sample was dropped at the cap."
+        },
+        "retainedSamples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65536
+        },
+        "totalNanos": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minNanos": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxNanos": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "meanNanos": {
+          "type": "number",
+          "minimum": 0,
+          "description": "totalNanos / count."
+        },
+        "p50Nanos": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nearest-rank percentile over retained samples."
+        },
+        "p95Nanos": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nearest-rank percentile over retained samples."
+        },
+        "p99Nanos": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Nearest-rank percentile over retained samples."
+        },
+        "samplesComplete": {
+          "type": "boolean",
+          "description": "False when at least one sample for this phase was dropped; percentiles then describe the retained prefix."
+        }
+      }
+    },
+    "eventCount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "count"],
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/event"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "counters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plannedRows",
+        "plannedTokens",
+        "stepsExecuted",
+        "chainedSteps",
+        "preemptions",
+        "stepWallNanosTotal",
+        "decodeRowsTotal",
+        "layerSubmissionScopeSteps",
+        "layerSubmissionPromptStepsKept",
+        "certifiedTokenSteps",
+        "certifiedTokenRows",
+        "offsetChainEvalSteps"
+      ],
+      "properties": {
+        "plannedRows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Scope-local sum of planned assignment rows."
+        },
+        "plannedTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Scope-local sum of planned assignment tokens."
+        },
+        "stepsExecuted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "chainedSteps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preemptions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stepWallNanosTotal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "decodeRowsTotal": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layerSubmissionScopeSteps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layerSubmissionPromptStepsKept": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "certifiedTokenSteps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "certifiedTokenRows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "offsetChainEvalSteps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "packedPrefillCounters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supported", "groupsExecuted", "rowsExecuted"],
+      "properties": {
+        "supported": {
+          "type": "boolean"
+        },
+        "groupsExecuted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rowsExecuted": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "mtpCounters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "rounds",
+        "seedSteps",
+        "draftedTokens",
+        "acceptedTokens",
+        "emittedTokens",
+        "earlyDraftSubmissions",
+        "batchedDraftSteps",
+        "prefoldWindows",
+        "rectangularVerificationRounds",
+        "serialVerificationRounds"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seedSteps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "draftedTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "acceptedTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "emittedTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "earlyDraftSubmissions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "batchedDraftSteps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "prefoldWindows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rectangularVerificationRounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "serialVerificationRounds": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxSamplesPerPhase", "droppedPhaseSamples"],
+      "properties": {
+        "maxSamplesPerPhase": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65536,
+          "description": "0 only for the disabled receipt."
+        },
+        "droppedPhaseSamples": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Scope-local count of observations whose raw sample exceeded maxSamplesPerPhase."
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["clock", "percentile", "disabledOverhead"],
+      "properties": {
+        "clock": {
+          "type": "string",
+          "const": "dispatch_time.uptime_nanoseconds"
+        },
+        "percentile": {
+          "type": "string",
+          "const": "nearest-rank over retained samples"
+        },
+        "disabledOverhead": {
+          "type": "string",
+          "const": "one optional check per hook; no clock read, allocation, lock, or counter update when disabled"
+        }
+      }
+    }
+  }
+}

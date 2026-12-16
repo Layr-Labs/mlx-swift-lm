@@ -497,6 +497,10 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// work. false keeps it to decode work (MTP rounds, decode-only steps).
     /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL` (unset: false; `1`: true).
     public var layerSubmissionIncludesPrefill: Bool? = nil
+    /// Per-engine phase profiler and counters (`EngineProfilerV2`). nil takes
+    /// `DARKBLOOM_CBV2_ENGINE_PROFILE` (unset: off); an explicit config
+    /// with `enabled == false` forces it off.
+    public var engineProfile: CBv2EngineProfileConfig? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
@@ -1126,6 +1130,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     let mtp: CBv2MTPRoundDriver?
     let config: CBv2EngineLoopConfig
     let gauges: CBv2EngineGauges
+    /// Nil unless profiling is explicitly configured or enabled by environment.
+    let engineProfiler: CBv2EngineProfiler?
 
     private let engineQueue = DispatchQueue(
         label: "com.eigen.cbv2.engine", qos: .userInitiated)
@@ -1522,6 +1528,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.mtp = mtp
         self.config = config
         self.gauges = gauges
+        self.engineProfiler =
+            (config.engineProfile ?? CBv2EngineProfileConfig.processEnvironment)
+            .flatMap { $0.enabled ? CBv2EngineProfiler(configuration: $0) : nil }
         engineQueue.setSpecific(key: nativePrefixQueueKey, value: 1)
         // MTP: the scheduler consults the loop for 1+k decode assignments.
         // `unowned` is safe (and cycle-free): the loop owns the scheduler
@@ -3229,6 +3238,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             scheduleIdleRecheck()
             return
         }
+        let profileStepStart = engineProfiler.beginProfile(.engineStep)
+        engineProfiler.noteProfileEvent(.tick)
         let stepStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         markStepStarted()
         // Instruments-only step interval: both ends gated on `isEnabled`, so
@@ -3242,6 +3253,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 CBv2StepProfiler.record(
                     "v2.step.wall", seconds: CFAbsoluteTimeGetCurrent() - stepStart)
             }
+            engineProfiler.endProfile(.engineStep, startedAt: profileStepStart)
         }
 
         // One monotonic clock read per step, reused for lease expiry, admission
@@ -3324,8 +3336,11 @@ public final class EngineLoopV2: @unchecked Sendable {
                         + rec.capacityTokensForChunk(start: rec.numComputedTokens, count: 1)
                 }) ?? true
         {
+            let profilePlanStart = engineProfiler.beginProfile(.plan)
             beginMTPPlan()
             let plan = scheduler.plan()
+            engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
+            noteProfilePlan(plan)
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
                     CBv2StepProfiler.record(
@@ -3338,16 +3353,21 @@ public final class EngineLoopV2: @unchecked Sendable {
                 let launched: CBv2InFlightStep?
                 let nativeMark = nativeShutdownState?.rootMark
                 releaseNativeCommit()  // graph submission/readback never holds the outcome lock
+                let profileChainStart = engineProfiler.beginProfile(.launchChained)
+                engineProfiler.noteProfileEvent(.launchChained)
                 do {
                     launched = try withDecodeCommandBuffers(plan) {
                         try launchChainedDecode(plan, feeding: previous.sampledTokens!)
                     }
+                    engineProfiler.endProfile(.launchChained, startedAt: profileChainStart)
                 } catch is CBv2StepScratchRefusal {
+                    engineProfiler.noteProfileEvent(.launchFailed)
                     // Refused before anything was built, beside a valid step
                     // still in flight: fall through to the plan-mismatch
                     // rollback and re-plan after that step's finalization.
                     launched = nil
                 } catch {
+                    engineProfiler.noteProfileEvent(.launchFailed)
                     handlePagedWriteFailure(
                         error, plan: plan, boundary: boundary, now: stepNow,
                         nativeRootMark: nativeMark)
@@ -3406,6 +3426,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             leasePreemptionsPendingFinalize.append(contentsOf: plan.preemptions)
             for id in plan.preemptions {
                 preemptionCount += 1
+                engineProfiler.noteProfileEvent(.preemption)
                 // A preempted request recomputes from scratch — any adopted
                 // prefix credit no longer describes work that was skipped.
                 invalidateAdoptedPrefix(id)
@@ -3480,6 +3501,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeIdleSinceNanos = nil
         nativeNextIdleReleaseNanos = 0
 
+        let profilePlanStart = engineProfiler.beginProfile(.plan)
         let planStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         CBv2StepProfiler.time("v2.plan.mtp") { beginMTPPlan() }
         // Snapshot the waiting set BEFORE plan() so re-admissions (rows this
@@ -3490,6 +3512,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
+        engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
+        noteProfilePlan(plan)
         handlePreemptions(plan.preemptions, now: stepNow)
         guard !plan.assignments.isEmpty else {
             publishGauges()
@@ -3514,17 +3538,23 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseNativeCommit()
         do {
             let speculative = mtpRoundNeeded(plan)
+            let profileLaunchStart = engineProfiler.beginProfile(
+                speculative ? .launchMTP : .launchGeneral)
+            engineProfiler.noteProfileEvent(speculative ? .launchMTP : .launchGeneral)
             let launched = try withDecodeCommandBuffers(plan, speculative: speculative) {
                 try withLayerSubmission(promptWork: planCarriesPromptWork(plan)) {
                     try (speculative ? executeMTPRound(plan) : executeMixed(plan))
                 }
             }
+            engineProfiler.endProfile(
+                speculative ? .launchMTP : .launchGeneral, startedAt: profileLaunchStart)
             if let launched, let handle = retainNativeWork([], owners: [launched]) {
                 launched.nativeRootIDs.append(handle)
             }
             guard acquireNativeCommit() else { return }
             inFlight = launched
         } catch let refusal as CBv2StepScratchRefusal {
+            engineProfiler.noteProfileEvent(.launchFailed)
             if !deferStepAfterScratchRefusal(
                 refusal, plan: plan, plannedEnds: plannedEnds,
                 admittedFrom: waitingBeforePlan, now: stepNow, nativeRootMark: nativeMark)
@@ -3535,6 +3565,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             guard acquireNativeCommit() else { return }
         } catch {
+            engineProfiler.noteProfileEvent(.launchFailed)
             handlePagedWriteFailure(
                 error, plan: plan, boundary: boundary, now: stepNow, nativeRootMark: nativeMark)
             guard acquireNativeCommit() else { return }
@@ -5444,6 +5475,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                     "v2.finalize.total", seconds: CFAbsoluteTimeGetCurrent() - finalizeStart)
             }
         }
+        let profileFinalizeStart = engineProfiler.beginProfile(.finalize)
+        engineProfiler.noteProfileEvent(.finalizeEntered)
+        defer { engineProfiler.endProfile(.finalize, startedAt: profileFinalizeStart) }
         if nativeShutdownState != nil { nativeRetirementGroupDepth += 1 }
         defer { if nativeShutdownState != nil { nativeRetirementGroupDepth -= 1 } }
         // Associate real range work before any completion/retirement decision.
@@ -5460,6 +5494,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // THE host sync — overlapped with the successor step's GPU work when
         // chained. All-prefill steps block on their eval targets instead so
         // graph pipelining stays bounded at two steps.
+        let profileReadbackStart = engineProfiler.beginProfile(.finalizeReadback)
         let readbackStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         var host: [Int32] = []
         var nonFiniteIndices = Set<Int>()
@@ -5569,6 +5604,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         // finishes driven by this finalize reuse it (no per-row reads).
         let readbackDoneNanos = DispatchTime.now().uptimeNanoseconds
         step.readbackDoneNanos = readbackDoneNanos
+        engineProfiler.endProfile(
+            .finalizeReadback, startedAt: profileReadbackStart, endedAt: readbackDoneNanos)
+        engineProfiler.noteProfileEvent(.readbackCompleted)
         for observation in step.cancelledPrefillCompletions {
             observation.publish(readbackDoneNanos: readbackDoneNanos)
         }
@@ -6843,6 +6881,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // read for the preemption instant.
         for id in ids {
             preemptionCount += 1
+            engineProfiler.noteProfileEvent(.preemption)
             releaseForRestart(id, now: now)
         }
     }
