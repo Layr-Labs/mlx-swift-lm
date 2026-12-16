@@ -16,20 +16,22 @@ row-owned top-8 finalizer in one launch instead.
 - `Qwen4ExpPrefillRouter.route(_:)` in
   `Libraries/MLXLLM/Models/Qwen4ExpDecodeRouting.swift` is the prompt-window
   entry. It calls `Qwen4ExpFusedRouter.applyPrefill`, which requires the
-  main `DARKBLOOM_QWEN4_FUSED_ROUTER` switch on, exact
-  `DARKBLOOM_QWEN4_ROUTER_PREFILL=1`, BF16 logits of last dimension 256, and
-  more than 16 rows; otherwise it returns nil and the parent precise
-  softmax plus stock route runs byte for byte.
+  main `DARKBLOOM_QWEN4_FUSED_ROUTER` switch on, `DARKBLOOM_QWEN4_ROUTER_PREFILL`
+  set to `1` after trimming whitespace and lowercasing, and a single-request
+  BF16 shape `[1, rows, 256]` with `rows > 16`; otherwise it returns nil and
+  the parent precise softmax plus stock route runs byte for byte.
 - `Qwen4ExpSparseMoePrefill.apply` (A3B prompt windows, `T > 32` on the
   default path) calls `Qwen4ExpPrefillRouter.route(block.gate(x))` for its
   `moe.router` substage, so the default A3B prefill router takes the opt-in.
 - `Qwen35SparseMoeBlock.forwardBody` already calls
   `Qwen4ExpFusedRouter.apply(gates)` for Qwen4 E256/K8 blocks. With the
-  opt-in on, `apply` accepts rows wider than 16 as well, so wider prefill
-  windows that do not take `Qwen4ExpSparseMoePrefill` (for example rows
-  17...32 or fallback dispatch) also use the fused launch. Decode, batched
-  decode, MTP verify, Flash-Next E512/K10, non-BF16 rows and non-Qwen4
-  models keep the parent path.
+  opt-in on, `apply` accepts single-request prompt windows `[1, rows, 256]`
+  wider than 16 as well, so wider prefill windows that do not take
+  `Qwen4ExpSparseMoePrefill` (for example rows 17...32 or fallback dispatch)
+  also use the fused launch. Decode, batched decode, MTP verify and
+  multi-row cohort-verify windows (`[B > 1, S, 256]`, including `B * S > 16`),
+  Flash-Next E512/K10, non-BF16 rows and non-Qwen4 models keep the parent
+  path.
 
 ## Exactness
 
@@ -49,9 +51,10 @@ identity changes. The switch is not part of cache identity.
 
 ## Rollback
 
-Unset `DARKBLOOM_QWEN4_ROUTER_PREFILL` (or set anything other than exact
-`1`): `prefillEnabled` is false, `applyPrefill` returns nil before any
-kernel launch, `apply` rejects rows wider than 16, and
+Unset `DARKBLOOM_QWEN4_ROUTER_PREFILL` (or set any value whose trimmed,
+lowercased form is not `1`): `prefillEnabled` is false, `applyPrefill`
+returns nil before any kernel launch, `apply` rejects wide single-request
+rows, and
 `Qwen4ExpPrefillRouter.route` builds the parent `softmax` and
 `qwen35A3BStockRoute` ops. `DARKBLOOM_QWEN4_FUSED_ROUTER=0` also keeps the
 parent route. `Qwen4ExpFusedRouter.prefillCallCount()` stays zero with the
@@ -61,11 +64,15 @@ switch off.
 
 - Swift Testing suite: `Tests/MLXLMTests/Qwen4PrefillRouterTests.swift`
   (GPU; needs the staged Metal library and a GPU-capable runner).
-  - switch parsing (exact `1` only; trimmed whitespace accepted);
-  - default-off parent parity and zero feature-ran counter;
+  - switch parsing (trimmed, lowercased `1` only; other case/whitespace
+    variants stay off);
+  - default-off parent parity, `apply` wide-row nil and zero feature-ran
+    counter;
   - wide-row parity through 4,096 rows: quarter-grid tie logits at
     magnitudes 0.05/1/4/30, constant rows, boundary ties, shape and
     counter checks through `Qwen4ExpPrefillRouter.route`;
+  - multi-row shapes `[B > 1, S, 256]`, non-BF16 and wrong-last-dim inputs
+    keep the parent path under the opt-in;
   - decode-lane waterlines 1...16 unchanged and prefill flag does not count
     them; main kill switch restores the parent route;
   - source dispatch guard for `Qwen4ExpSparseMoePrefill` and

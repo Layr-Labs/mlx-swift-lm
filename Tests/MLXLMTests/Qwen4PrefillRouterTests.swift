@@ -71,6 +71,12 @@ struct Qwen4PrefillRouterTests {
                 }
             }
             #expect(fused == nil)
+            let direct = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(false) {
+                    Qwen4ExpFusedRouter.apply(logits)
+                }
+            }
+            #expect(direct == nil)
         }
         #expect(Qwen4ExpFusedRouter.prefillCallCount() == 0)
     }
@@ -174,6 +180,57 @@ struct Qwen4PrefillRouterTests {
         eval(killed.expertIDs, killed.routeScores)
         #expect(Self.idsEqual(killed.expertIDs, parent.expertIDs))
         #expect(Self.bitIdentical(killed.routeScores, parent.routeScores))
+        #expect(Qwen4ExpFusedRouter.prefillCallCount() == 0)
+    }
+
+    @Test func wideMultirowAndUnsupportedShapesKeepParentPath() throws {
+        Qwen4ExpFusedRouter.resetPrefillCallCount()
+        for shape in [[2, 9, 256], [4, 8, 256], [8, 8, 256]] {
+            let seed = UInt64(32_000 + shape[0] * 10 + shape[1])
+            let logits = Self.tieLogits(rows: shape[0] * shape[1], magnitude: 4, seed: seed)
+                .reshaped(shape)
+            eval(logits)
+            let parent = Self.parentRoute(logits)
+            let routed = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(true) {
+                    Qwen4ExpPrefillRouter.route(logits)
+                }
+            }
+            eval(parent.expertIDs, parent.routeScores, routed.expertIDs, routed.routeScores)
+            #expect(Self.idsEqual(routed.expertIDs, parent.expertIDs), "ids \(shape)")
+            #expect(Self.bitIdentical(routed.routeScores, parent.routeScores), "scores \(shape)")
+            let fused = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(true) {
+                    Qwen4ExpFusedRouter.apply(logits)
+                }
+            }
+            let prefill = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(true) {
+                    Qwen4ExpFusedRouter.applyPrefill(logits)
+                }
+            }
+            #expect(fused == nil, "apply \(shape)")
+            #expect(prefill == nil, "applyPrefill \(shape)")
+        }
+        for logits in [
+            Self.tieLogits(rows: 33, magnitude: 4, seed: 32_100).asType(.float16),
+            Self.tieLogits(rows: 33, magnitude: 4, seed: 32_101)[0..., 0..., 0 ..< 128],
+            Self.tieLogits(rows: 33, magnitude: 4, seed: 32_102).reshaped(33, 256),
+        ] {
+            eval(logits)
+            let fused = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(true) {
+                    Qwen4ExpFusedRouter.apply(logits)
+                }
+            }
+            let prefill = Qwen4ExpFusedRouter.$enabledOverride.withValue(true) {
+                Qwen4ExpFusedRouter.$prefillOverride.withValue(true) {
+                    Qwen4ExpFusedRouter.applyPrefill(logits)
+                }
+            }
+            #expect(fused == nil, "shape \(logits.shape) \(logits.dtype)")
+            #expect(prefill == nil, "prefill shape \(logits.shape) \(logits.dtype)")
+        }
         #expect(Qwen4ExpFusedRouter.prefillCallCount() == 0)
     }
 

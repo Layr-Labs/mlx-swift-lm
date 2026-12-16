@@ -112,7 +112,9 @@ enum Qwen4ExpFusedRouter {
         guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
         else { return nil }
         let rows = logits.size / 256
-        let prefill = rows > 16 && isPrefillEnabled
+        // Wide rows are single-request prompt windows only; batched/cohort
+        // shapes stay on the parent path.
+        let prefill = rows > 16 && isPrefillEnabled && logits.ndim == 3 && logits.dim(0) == 1
         guard rows >= 1, rows <= 16 || prefill else { return nil }
         if prefill { prefillLock.withLock { prefillCalls += 1 } }
         let outputs = kernel(
@@ -128,8 +130,8 @@ enum Qwen4ExpFusedRouter {
     /// Prompt-window rows (`rows > 16`) only; nil outside the opt-in or the
     /// A3B router lane.
     static func applyPrefill(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
-        guard isEnabled, isPrefillEnabled, logits.dtype == .bfloat16, logits.ndim >= 1,
-            logits.dim(-1) == 256, logits.size / 256 > 16
+        guard isEnabled, isPrefillEnabled, logits.dtype == .bfloat16, logits.ndim == 3,
+            logits.dim(0) == 1, logits.dim(-1) == 256, logits.size / 256 > 16
         else { return nil }
         return apply(logits)
     }
