@@ -25,21 +25,28 @@ public enum CBv2PagedDefaults {
     public static let pageSize = 16
 }
 
-/// Process-wide request for segmented pools to drop retained free segments
-/// (`PagedKVPoolConfig.retainedFreeSegmentBytes`). That backing is live
-/// allocator memory outside every grant, so a cache flush cannot reclaim it.
+/// Process-wide request to drop parked backing and idle cached segments.
+/// Both are live allocator memory, so a cache flush cannot reclaim them.
 /// Pools are engine-queue confined: a reclaimer only advances this epoch, and
 /// each pool drops its backing at its engine's next step.
 public enum CBv2RetainedKVSegments {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var epoch: UInt64 = 0
     private nonisolated(unsafe) static var bytes = 0
+    private nonisolated(unsafe) static var cachedPools = 0
 
     public static func requestRelease() { lock.withLock { epoch &+= 1 } }
 
-    /// Retained backing across every pool: allocator-active memory that load
-    /// admission may count as reclaimable once a release request lands.
+    /// Parked backing only. Committed cached segments already count toward the physical floor.
     public static var retainedBytes: Int { lock.withLock { bytes } }
+
+    /// Use for both the release guard and bounded wait. Re-adoption can make a
+    /// candidate live before the engine checks it; resample memory for admission.
+    public static var hasReleaseCandidates: Bool { lock.withLock { bytes > 0 || cachedPools > 0 } }
+
+    fileprivate static func recordCachedPool(_ delta: Int) {
+        lock.withLock { cachedPools += delta }
+    }
 
     static var releaseEpoch: UInt64 { lock.withLock { epoch } }
 
@@ -48,6 +55,30 @@ public enum CBv2RetainedKVSegments {
 
 /// Configuration for a `PagedKVPool`.
 public struct PagedKVPoolConfig: Sendable {
+    /// Provider policy for retention-enabled pools. Pass the SDK-selected segment target.
+    /// Explicit `retainedFreeSegmentBytes` limits are never silently increased.
+    public static func retentionAllowance(
+        admittedGrantBytes: Int, segmentBytes: Int, modelType: String?
+    ) -> Int {
+        retentionAllowance(
+            admittedGrantBytes: admittedGrantBytes, segmentBytes: segmentBytes,
+            modelType: modelType, gpu: Qwen4ExpInexactOptIn.gpuName,
+            environment: Qwen4ExpEnvironment.snapshot)
+    }
+
+    static func retentionAllowance(
+        admittedGrantBytes: Int, segmentBytes: Int, modelType: String?,
+        gpu: @autoclosure () -> String, environment: [String: String]
+    ) -> Int {
+        let baseline = max(0, min(2 << 30, admittedGrantBytes / 8))
+        guard segmentBytes == 512 << 20, admittedGrantBytes >= segmentBytes,
+            let modelType, Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu()),
+            let mib = Int(environment["DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB"] ?? "512"),
+            (1 ... 512).contains(mib)
+        else { return baseline }
+        return max(baseline, min(mib << 20, admittedGrantBytes / 4))
+    }
+
     /// Tokens per page. Must divide the decode kernel's expectations; keep
     /// at `CBv2PagedDefaults.pageSize` unless benchmarks say otherwise.
     public var pageSize: Int
@@ -227,6 +258,9 @@ public final class PagedKVPool {
     var synchronizeEmptyRetirement: (MLX.Stream) -> Void = { $0.synchronize() }
     /// Last time retained segment backing was parked, preserved, or reinstalled.
     var retainedSegmentsTouchedNanos: UInt64 = 0
+    // Indexed pools do not carry model identity. Keep idle physical-floor retention opt-in.
+    var preserveIdlePrefixes =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX"] == "1"
     /// Committed idle segment bytes kept live across turns for resident prefix reuse.
     private(set) var retainedCachedPrefixSegmentBytes = 0
     /// Last process-wide retained-segment release request this pool honored.
@@ -871,7 +905,7 @@ public final class PagedKVPool {
         guard config.segmentSizeBytes != nil else { return }
         let previousBytes = bytesMaterialized
         let preserveCached =
-            allowCachedPrefixRetention && pageReuseObserver != nil
+            allowCachedPrefixRetention && preserveIdlePrefixes && pageReuseObserver != nil
             && config.retainedFreeSegmentBytes > 0
         var cachedBudget = 0
         if preserveCached {
@@ -884,7 +918,10 @@ public final class PagedKVPool {
                 max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes),
                 grantHeadroom)
         }
-        var retainable = max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes)
+        // Forced retirement must not turn cached backing into parked backing.
+        var retainable =
+            allowCachedPrefixRetention
+            ? max(0, config.retainedFreeSegmentBytes - retainedSegmentBytes) : 0
         var totalKeptCachedBytes = 0
         var dropped = false
         let isCached: ((PagedKVPageHandle) -> Bool)? =
@@ -909,7 +946,6 @@ public final class PagedKVPool {
             cachedBudget = min(cachedBudget, remainingRetainedBudget)
             dropped = dropped || result.dropped
         }
-        retainedCachedPrefixSegmentBytes = totalKeptCachedBytes
         let remainingBytes = bytesMaterialized
         if remainingBytes < previousBytes || totalKeptCachedBytes > 0 {
             retainedSegmentsTouchedNanos = Self.uptimeNanos()
@@ -923,6 +959,13 @@ public final class PagedKVPool {
             synchronizeEmptyRetirement(StreamOrDevice.default.stream)
         }
         physicalLease?.release(to: remainingBytes)
+        // Acknowledge only after the forced trim has fenced releases and refunded the floor.
+        let wasCandidate = retainedCachedPrefixSegmentBytes > 0
+        let isCandidate = totalKeptCachedBytes > 0
+        retainedCachedPrefixSegmentBytes = totalKeptCachedBytes
+        if wasCandidate != isCandidate {
+            CBv2RetainedKVSegments.recordCachedPool(isCandidate ? 1 : -1)
+        }
     }
 
     /// Free backing parked by `trimFreeSegments`; not committed or charged.
@@ -957,10 +1000,11 @@ public final class PagedKVPool {
             releaseRetainedSegments()
             return
         }
-        if retainedCachedPrefixSegmentBytes > 0, let grant = segmentGrant,
-            bytesMaterialized > grant.snapshot().bytes
+        if retainedCachedPrefixSegmentBytes > 0 || retainedSegmentBytes > 0,
+            let grant = segmentGrant,
+            bytesMaterialized > grant.snapshot().bytes - retainedSegmentBytes
         {
-            trimFreeSegments()
+            releaseRetainedSegments()
         }
     }
 
@@ -973,6 +1017,7 @@ public final class PagedKVPool {
         }
         groups.removeAll()
         physicalLease?.close()
+        if retainedCachedPrefixSegmentBytes > 0 { CBv2RetainedKVSegments.recordCachedPool(-1) }
         gatheredAttentionReservation?.release()
         // Unknown work owners quarantine their roots and C on destruction;
         // successfully completed owners have already closed their permits.

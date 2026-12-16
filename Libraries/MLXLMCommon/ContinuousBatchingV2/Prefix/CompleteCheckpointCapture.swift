@@ -70,8 +70,9 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     var historicalCheckpointStrideTokens = CBv2RecurrentCheckpointGeometry
         .historicalCheckpointStrideTokens
     /// Test seam: counts how many times `manifestFits` fell through to exact
-    /// `storageEncoding()` instead of deciding via the O(1) / zero-alloc bound.
+    /// `storageEncoding()` instead of deciding via a conservative bound.
     var manifestFitsExactEncodeCountForTesting = 0
+    var useManifestBounds: Bool
     // Deterministic native construction/evaluation fault seam, engine-queue
     // only. Production always uses the ordinary private historical owner.
     var makeHistoricalWindow: (PagedSequenceKV, Int, AdmissionV2) throws -> CBv2HistoricalWindow = {
@@ -117,6 +118,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     init(codec: CBv2CompleteCheckpointCodec, store: any CBv2CompletePrefixCache) {
         self.codec = codec
         self.store = store
+        useManifestBounds = CBv2CheckpointStoragePolicy(
+            modelType: codec.qwen4Geometries.first?.storageModelType).manifestBounds
     }
 
     func setPublicationHandler(_ handler: (@Sendable (CBv2RequestID, [Int]) -> Void)?) {
@@ -668,11 +671,9 @@ extension CBv2CompleteCheckpointCapture {
     /// would write. Without a prefix (callers that predate it) nothing is
     /// checked.
     ///
-    /// Fast path: computes a conservative O(1) byte-size upper bound (and for
-    /// long/packed prefixes, a zero-allocation integer range bound) before
-    /// copying `prefix.tokens` or running `JSONEncoder` synchronously on the
-    /// engine queue. Falls back to exact `storageEncoding()` only when the
-    /// upper bound exceeds `store.maximumManifestBytes`.
+    /// Only the loose unpacked bound is constant in token count. Packed and
+    /// tight unpacked bounds scan the prefix once without copying it. Encode
+    /// exactly when the bound is unavailable, disabled or inconclusive.
     func manifestFits(
         position: Int, chunkSize: Int, prefix: CBv2CheckpointManifestPrefix?,
         descriptors: [CBv2CheckpointTensorDescriptor],
@@ -684,9 +685,12 @@ extension CBv2CompleteCheckpointCapture {
         guard limit > 0 else { return false }
         let packsTokens = CBv2CompleteCheckpointManifest.packsPrefixTokens(
             backendLayout: codec.backendLayout, position: position)
-        let metadataBound = manifestMetadataUpperBoundBytes(
-            position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
-            mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+        let metadataBound =
+            useManifestBounds
+            ? manifestMetadataUpperBoundBytes(
+                position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
+                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+            : nil
         if !packsTokens, let metadataBound,
             let worstTokenBytes = Self.checkedMultiply(position, 21),
             let tokenFieldBound = Self.checkedAdd(18, worstTokenBytes),
@@ -759,7 +763,7 @@ extension CBv2CompleteCheckpointCapture {
         return encoded.count <= limit
     }
 
-    /// Conservative O(1) upper bound on all non-token fields of the manifest's
+    /// Token-count-independent upper bound on non-token fields of the manifest's
     /// JSON `storageEncoding()`. Returns nil on arithmetic overflow so callers
     /// fall back to exact encoding.
     func manifestMetadataUpperBoundBytes(

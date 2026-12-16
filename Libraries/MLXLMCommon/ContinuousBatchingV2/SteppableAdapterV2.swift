@@ -80,6 +80,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CompleteCheckpointKVTypeProvidi
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2CheckpointStorageModel {
+    package var checkpointStorageModelType: String? {
+        (model as? any CBv2CheckpointStorageModel)?.checkpointStorageModelType
+    }
+}
+
 extension CBv2SteppableLanguageModelAdapter: CBv2Qwen4CheckpointGeometryProviding {
     public var cbv2Qwen4CheckpointGeometries: [CBv2Qwen4CheckpointGeometry]? {
         guard let owner = model as? any CBv2Qwen4CheckpointGeometryProviding else { return [] }

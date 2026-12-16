@@ -1509,6 +1509,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.prefixCache = prefixCache
         self.residentPrefixBackend = residentPrefixBackend
         self.hybridPrefixCache = hybridPrefixCache
+        if let hybridPrefixCache {
+            let type = (model as? any CBv2CheckpointStorageModel)?.checkpointStorageModelType
+            hybridPrefixCache.leafFirst = CBv2CheckpointStoragePolicy(modelType: type).leafFirst
+        }
         self.completeCheckpointCapture = completeCheckpointCapture
         self.recurrentCheckpointChunkGrid = recurrentCheckpointChunkGrid
         self.causalMediaCheckpoints = causalMediaCheckpoints
@@ -6095,12 +6099,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             return
         }
         var hybridPublication = hybridPublicationIntent(for: rec, reason: reason)
-        let holdsCompleteExportReservation =
-            completeCheckpointCapture?.hasCheckpoints(requestID: id) == true
-            && hybridPublication != nil
-        if holdsCompleteExportReservation {
-            hybridPublication?.retiredReservation = completeCheckpointCapture?.codec.admission
-                .detachReservation(id: id)
+        // L1-only donors also read retired rows asynchronously, even when L2 refused capture.
+        if hybridPublication != nil,
+            let admission = completeCheckpointCapture?.codec.admission ?? (capacity as? AdmissionV2)
+        {
+            hybridPublication?.retiredReservation = admission.detachReservation(id: id)
         } else if nativeCompletePrefixContract != nil, let capture = completeCheckpointCapture {
             // Even cancellation/no-donation keeps target C until actual row
             // and prefix consumers retire. IDs cannot refund an older owner.
@@ -6259,7 +6262,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
         } else {
             releaseRecurrentState(recurrentStates.removeValue(forKey: id))
-            if holdsCompleteExportReservation || nativePrefixReservations[id] != nil {
+            if hybridPublication != nil || nativePrefixReservations[id] != nil {
                 ownershipReleaseDeferred = retire(
                     state: [], donating: nil, hybridPublication: hybridPublication,
                     nativeRequestID: id,
@@ -6396,6 +6399,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                         requestID: intent.requestID, tokens: intent.tokens,
                         cacheSalt: intent.cacheSalt, receiptID: intent.receiptID,
                         backingBytes: donor.bytes,
+                        requiresGather: donor.rows.contains { $0 is PagedSequenceKV },
                         kv: {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,

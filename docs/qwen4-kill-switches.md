@@ -52,6 +52,38 @@ below claims the bits of the launches it replaces, pinned by kernel tests;
 the Flash-Next exactness gate (plain == MTP == reference) is their
 end-to-end check.
 
+## CBv2 storage rollbacks
+
+These controls operate on already configured caches. For the first three, exact `1` opts
+in on any family, exact `0` rolls back, and other values use the default. Only loaded
+`qwen4_moe` and `qwen4_moe_text` models on Apple M5, Pro, Max or Ultra default on.
+Unknown models, standalone banks and other devices default off. The loaded model supplies
+the family, never a provider cache ID or an imported manifest.
+
+| switch | default | exact `=0` rollback |
+|---|---|---|
+| `DARKBLOOM_CBV2_AUX_VM_PAGES` | A3B/M5 host-zeroed paged imports with loaded QSA geometry; still requires aligned allocations | copied host zeros for auxiliary arrays; segment fills retain their separate policy |
+| `DARKBLOOM_CBV2_LEAF_FIRST` | A3B/M5 hybrid banks; changes which unpinned entries survive | ordinary unpinned LRU |
+| `DARKBLOOM_CBV2_MANIFEST_BOUNDS` | A3B/M5 complete stores with loaded QSA geometry; exact encoding on uncertainty | encode every candidate to measure it |
+| `DARKBLOOM_CBV2_RETAIN_CACHED_PREFIX` | off; exact `1` opts indexed segmented pools into keeping idle cached pages committed within the existing shared budget and grant | invalidate idle cached pages; ordinary free backing can still park |
+
+Only the loose unpacked manifest bound is constant in token count. Packed and tight
+unpacked bounds scan all prefix tokens. Leaf-first insertion compares each same-scope
+entry once (worst case entries × prefix length); victim selection scans entries once
+per eviction. Removal walks the radix index to update ancestors. Shrinking a full bank
+can still take quadratic total victim-selection work under the lock.
+
+## Idle segment sizing
+
+With retention enabled, providers call `PagedKVPoolConfig.retentionAllowance(admittedGrantBytes:segmentBytes:modelType:)`
+with the SDK-selected target. `DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB` (default `512`, range `1`–`512`)
+raises the per-pool allowance only for qualified A3B/M5 512 MiB pools, to at most the smaller
+of this target and one quarter of the grant. `=0` or invalid restores `min(2 GiB, grant/8)`;
+larger baseline allowances are never reduced. At 2 GiB a full 512 MiB fits; below that only
+smaller actual allocations fit. The uplift is at most 256 MiB per pool. Explicit SDK budgets
+still default to zero. Provider `DARKBLOOM_TTFT_SEGMENT_RETENTION=0` disables parking entirely.
+Parked bytes remain allocator-active until reuse, idle expiry or the next pressure hook.
+
 ## Exact multirow and batching
 
 | switch | default | turning it off restores | accepts | reach |

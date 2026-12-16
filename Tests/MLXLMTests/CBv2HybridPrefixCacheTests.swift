@@ -91,6 +91,23 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         XCTAssertEqual(cache.stats.retainedBytes, 0)
     }
 
+    func testOversizedPagedDonorNeverGathersWithoutReservation() async {
+        let cache = cache(bytes: 128)
+        stage(cache, id: 1, position: 4)
+        let done = expectation(description: "refusal drains staged roots")
+        cache.publish(
+            requestID: .init(1), tokens: Array(0 ..< 12), cacheSalt: nil,
+            backingBytes: 256, requiresGather: true,
+            kv: {
+                XCTFail("unreserved gather")
+                return nil
+            }, completion: { done.fulfill() })
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
+        XCTAssertEqual(cache.stats.capacityRefusals, 1)
+        XCTAssertEqual(cache.stats.entries, 0)
+    }
+
     func testOversizedDonorCompactsBothExactEndpointsWithoutChangingKVBits() async throws {
         let cache = cache(bytes: 192)
         stage(cache, id: 1, position: 4)
@@ -368,12 +385,35 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         XCTAssertEqual(cache.resizeReservation(to: 0), 0)
     }
 
+    func testLeafFirstTracksLateAncestorOfPinnedChild() async throws {
+        let cache = cache(bytes: 8192, entries: 3)
+        cache.leafFirst = true
+        let tokens = Array(0 ..< 10)
+        stage(cache, id: 1, position: 8)
+        await publish(cache, id: 1, tokens: tokens, salt: nil)
+        let child = try XCTUnwrap(cache.lookup(tokens: tokens, cacheSalt: nil, maximumChunkSize: 4))
+        stage(cache, id: 2, position: 4)
+        await publish(cache, id: 2, tokens: tokens, salt: nil)
+        for id: UInt64 in [3, 4] {
+            stage(cache, id: id, position: 4)
+            await publish(cache, id: id, tokens: tokens, salt: String(id))
+        }
+        XCTAssertNil(cache.candidate(tokens: tokens, cacheSalt: "3", maximumChunkSize: 4))
+        XCTAssertEqual(
+            cache.candidate(tokens: Array(tokens.prefix(6)), cacheSalt: nil, maximumChunkSize: 4)?
+                .matchedTokens, 4)
+        cache.endAdoption(pin: child.pin)
+        cache.close()
+        XCTAssertEqual(cache.stats.retainedBytes, 0)
+    }
+
     func testLeafFirstEvictionPreservesSharedRootAheadOfNewerLongerSuffix() async throws {
         // Capacity for 2 entries: publish shared root [0..<4], then a newer longer
         // descendant [0..<8] extending it, then an unrelated entry [100..<104].
         // Leaf-first eviction must evict the newer leaf [0..<8] and preserve the
         // shared root [0..<4] despite root having an older `lastUse`.
         let cache = cache(bytes: 8192, checkpoints: 2, entries: 2)
+        cache.leafFirst = true
         stage(cache, id: 1, position: 4)
         await publish(cache, id: 1, tokens: Array(0 ..< 6), salt: "tenant")
 
@@ -405,6 +445,54 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
             cache.candidate(tokens: Array(200 ..< 206), cacheSalt: "tenant", maximumChunkSize: 4))
         cache.close()
         XCTAssertEqual(cache.stats.retainedBytes, 0)
+    }
+
+    func testDelayedL1OnlyPublicationFencesAdmissionAndIDReuse() async throws {
+        let chunk = max(32, CBv2AttentionV1.queryBlockSize)
+        let kinds = [
+            CBv2LayerKind(
+                attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
+        ]
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 64 << 20, kvDType: .float32))
+        let engine = EngineV2(
+            model: CompleteCheckpointFixtureModel(), layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
+                prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0),
+            hybridPrefixCache: .init(
+                maximumBytes: 8 << 20, maximumEntries: 8, maximumCheckpointsPerRequest: 2,
+                modelID: "tiny-qwen", promptContractID: "same-template", buildID: "same-build"))
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        engine.setResidentPrefixPublicationHandler { _, _ in
+            entered.signal()
+            _ = resume.wait(timeout: .now() + 10)
+        }
+        var request = CBv2Request(
+            id: .init(500), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 2,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1500))
+        request.terminalPrecedesCheckpointPublication = true
+        let submitted = try engine.submitWithRetirement(request)
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 3)
+        XCTAssertEqual(result.finishReason, .length)
+        let blocked = await cbv2SchedWait { entered.wait(timeout: .now()) == .success }
+        XCTAssertTrue(blocked)
+        let admission = engine.admissionForTesting
+        XCTAssertGreaterThan(admission.bytesReserved, 0)
+        XCTAssertThrowsError(try admission.reserveTransient(bytes: admission.bytesCapacity))
+        XCTAssertThrowsError(try engine.submit(request))
+        resume.signal()
+        await submitted.retirement.wait()
+        XCTAssertEqual(admission.bytesReserved, 0)
+        XCTAssertEqual(backend.bytesReserved, 0)
+        let reused = await cbv2SchedCollect(
+            try engine.submit(.init(id: request.id, promptTokens: [2, 3], maxTokens: 1)))
+        XCTAssertEqual(reused.finishReason, .length)
+        await engine.shutdown()
     }
 
     func testEnginePrefersL1HybridRAMOverEqualL2SSDAndFallsBackWhenL2IsDeeper() async throws {

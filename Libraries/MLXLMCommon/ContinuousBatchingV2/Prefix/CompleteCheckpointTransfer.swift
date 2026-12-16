@@ -385,6 +385,8 @@ public final class CBv2CompleteCheckpointImport: @unchecked Sendable {
         self.stageLease = stageLease
         quantizedDecoder = plan.manifest.usesLossyNativeCheckpoint ? .forImport() : nil
         let hostZeroed = plan.codec.pagedConfig?.hostZeroedSegments == true
+        let auxiliaryPages = hostZeroed && CBv2CheckpointStoragePolicy(
+            modelType: plan.codec.qwen4Geometries.first?.storageModelType).auxiliaryPages
         if let storagePlan = plan.pagedStoragePlan {
             pagedStorage = try CBv2PagedCheckpointStorage(
                 plan: storagePlan, evaluate: { try plan.evaluateDestinations([$0]) },
@@ -406,7 +408,7 @@ public final class CBv2CompleteCheckpointImport: @unchecked Sendable {
             let values = try zip(plan.destinationShapes, destinationDescriptors).map {
                 shape, tensor in
                 try MLXArray.cbv2HostZeros(
-                    shape, dtype: tensor.dtype.mlxDType, preferZeroFilledPages: hostZeroed)
+                    shape, dtype: tensor.dtype.mlxDType, preferZeroFilledPages: auxiliaryPages)
             }
             do {
                 try fault.check()

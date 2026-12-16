@@ -1246,9 +1246,11 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
             assistant: nil, admission: admission)
 
         func makeCapture(maxBytes: Int) -> CBv2CompleteCheckpointCapture {
-            CBv2CompleteCheckpointCapture(
+            let capture = CBv2CompleteCheckpointCapture(
                 codec: codec,
                 store: CompleteCheckpointFixtureStore(maximumManifestBytes: maxBytes))
+            capture.useManifestBounds = true
+            return capture
         }
 
         func exactEncodedBytes(
@@ -1275,15 +1277,21 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         // under the default 1 MiB bound, and zero-alloc packed bound avoids
         // encoding at 65,538 and 200,000 tokens.
         let oneMiB = makeCapture(maxBytes: CBv2CompleteCheckpointManifest.maximumEncodedBytes)
+        let reference = makeCapture(maxBytes: CBv2CompleteCheckpointManifest.maximumEncodedBytes)
+        reference.useManifestBounds = false
         for position in [1_500, 32_000, 65_536, 65_538, 200_000] {
             let tokens = (0 ..< position).map { Int((UInt64($0) &* 2_654_435_761) % 201_024) }
             let prefix = CBv2CheckpointManifestPrefix(tokens: tokens, cacheSalt: "tenant-fixture")
             let descriptors = try codec.tensorDescriptors(position: position)
             XCTAssertTrue(
+                reference.manifestFits(
+                    position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors))
+            XCTAssertTrue(
                 oneMiB.manifestFits(
                     position: position, chunkSize: 4_096, prefix: prefix, descriptors: descriptors),
                 "position \(position) should fit 1 MiB")
         }
+        XCTAssertEqual(reference.manifestFitsExactEncodeCountForTesting, 5)
         XCTAssertEqual(
             oneMiB.manifestFitsExactEncodeCountForTesting, 0,
             "O(1) / zero-alloc fast path must skip storageEncoding() well under 1 MiB")

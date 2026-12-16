@@ -10,7 +10,7 @@ import Testing
 
 @testable import MLXLMCommon
 
-@Suite("CBv2 resident paged prefix cache")
+@Suite("CBv2 resident paged prefix cache", .serialized)
 struct CBv2PagedPrefixBlockCacheTests {
     private static let blockSize = 32
     private static let pageSize = 16
@@ -410,7 +410,7 @@ struct CBv2PagedPrefixBlockCacheTests {
     ) throws -> PagedKVBackend {
         let kind = fullKind()
         let pageBytes = 2 * Self.pageSize * kind.kvHeads * kind.headDim * DType.float16.size
-        return try PagedKVBackend(
+        let backend = try PagedKVBackend(
             layerKinds: [kind],
             config: PagedKVPoolConfig(
                 pageSize: Self.pageSize,
@@ -425,6 +425,8 @@ struct CBv2PagedPrefixBlockCacheTests {
                 blockSize: Self.blockSize,
                 promptContractID: "segmented-resident-cache-tests",
                 scopeID: "default-scope"))
+        backend.pool.preserveIdlePrefixes = true
+        return backend
     }
 
     private func makeSegmentedState(
@@ -446,6 +448,48 @@ struct CBv2PagedPrefixBlockCacheTests {
             _ = row.prepareDecodeWrite()
         }
         return (state, row)
+    }
+
+    @Test func disablingIdlePrefixesStillAllowsOrdinaryParking() throws {
+        let backend = try makeSegmentedBackend(
+            capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 2 << 20)
+        backend.pool.preserveIdlePrefixes = false
+        let donor = try makeSegmentedState(backend: backend, tokenCount: 64, maxLength: 64)
+        _ = try publish(backend, state: donor.state, tokens: Array(0 ..< 65))
+        backend.release(donor.state)
+        #expect(backend.bytesWired == 0)
+        #expect(backend.pool.retainedSegmentBytes > 0)
+        #expect(backend.residentPrefixCacheStats?.blockCount == 0)
+    }
+
+    @Test func cachedOnlyReleaseSignalProtectsReadoptedRowsAndClearsOnTeardown() throws {
+        let baseline = CBv2RetainedKVSegments.hasReleaseCandidates
+        let parked = CBv2RetainedKVSegments.retainedBytes
+        do {
+            let backend = try makeSegmentedBackend(
+                capacityBytes: 4 << 20, segmentPages: 5, retainedFreeSegmentBytes: 2 << 20)
+            let tokens = Array(0 ..< 65)
+            let donor = try makeSegmentedState(backend: backend, tokenCount: 64, maxLength: 64)
+            let wired = backend.bytesWired
+            _ = try publish(backend, state: donor.state, tokens: tokens)
+            backend.release(donor.state)
+            #expect(backend.pool.retainedCachedPrefixSegmentBytes == wired && wired > 0)
+            #expect(CBv2RetainedKVSegments.retainedBytes == parked)
+            #expect(CBv2RetainedKVSegments.hasReleaseCandidates)
+
+            // Adoption can race the provider between its guard and the next engine step.
+            CBv2RetainedKVSegments.requestRelease()
+            let match = try #require(
+                backend.longestResidentPrefix(for: try probe(backend, tokens: tokens)))
+            let live = try adoptResolvedPages(backend: backend, match: match, maxLength: 64)
+            backend.pool.releaseRetainedSegmentsIfRequested()
+            #expect(backend.bytesWired == wired)
+            #expect(backend.bytesReserved > 0)
+            #expect(CBv2RetainedKVSegments.hasReleaseCandidates == baseline)
+            backend.release(live)
+            #expect(CBv2RetainedKVSegments.hasReleaseCandidates)
+        }
+        #expect(CBv2RetainedKVSegments.hasReleaseCandidates == baseline)
     }
 
     @Test func segmentedPoolPreservesCachedPrefixSegmentsAcrossIdleTurns() throws {
@@ -494,8 +538,14 @@ struct CBv2PagedPrefixBlockCacheTests {
         #expect(backend.residentPrefixCacheStats?.blockCount == 2)
 
         // Process-wide release request retires idle cached segments cleanly.
+        try #require(CBv2RetainedKVSegments.hasReleaseCandidates)
+        weak var backing = backend.pool.group(backend.pool.groupKey(forLayer: 0))
+            .segments.values.first?.backing
+        #expect(backing != nil)
         CBv2RetainedKVSegments.requestRelease()
         backend.pool.releaseRetainedSegmentsIfRequested()
+        #expect(backing == nil)
+        #expect(backend.pool.retainedSegmentBytes == 0)
         #expect(backend.bytesWired == 0)
         #expect(backend.pool.retainedCachedPrefixSegmentBytes == 0)
         #expect(backend.residentPrefixCacheStats?.blockCount == 0)
@@ -518,6 +568,7 @@ struct CBv2PagedPrefixBlockCacheTests {
         shrinkable.updateBytesCapacity(0)
         shrinkable.pool.releaseRetainedSegmentsIfRequested()
         #expect(shrinkable.bytesWired == 0)
+        #expect(shrinkable.pool.retainedSegmentBytes == 0)
         #expect(shrinkable.pool.retainedCachedPrefixSegmentBytes == 0)
         #expect(shrinkable.residentPrefixCacheStats?.blockCount == 0)
 
