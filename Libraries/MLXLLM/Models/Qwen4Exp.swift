@@ -293,6 +293,10 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     }
 
     public var cbv2Capabilities: CBv2ModelCapabilities {
+        cbv2Capabilities(gpu: Qwen4ExpInexactOptIn.gpuName)
+    }
+
+    func cbv2Capabilities(gpu: String) -> CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.initialRecurrentTarget
         // Lightning MTP is a native CBv2 seam (Fusion Qwen4ExpMTPModule).
         // Compact GDN replay stays off so PLE and GDN share captured stacks.
@@ -316,7 +320,9 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
             hiddenSize == 2048, hiddenLayers == 40, numExperts == 256, numExpertsPerTok == 8
         {
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
-            let layers = raw.flatMap(Int.init) ?? 2
+            let defaultLayers =
+                Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu) ? 2 : 0
+            let layers = raw.flatMap(Int.init) ?? defaultLayers
             capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
         }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)

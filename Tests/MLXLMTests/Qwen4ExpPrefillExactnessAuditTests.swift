@@ -31,12 +31,19 @@ final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
             key: nil, Qwen4ExpMultirow.environmentKey: "1",
             "DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL": "1",
         ]) {
-            XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 2)
-            Qwen4ExpKernelSupport.withEnvironment([key: "0"]) {
-                XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 0)
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                XCTAssertEqual(config.cbv2Capabilities(gpu: gpu).mixedPrefillLayers, 2)
             }
-            config.hiddenLayers = 48
-            XCTAssertEqual(config.cbv2Capabilities.mixedPrefillLayers, 0)
+            XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 0)
+            XCTAssertEqual(config.cbv2Capabilities(gpu: "").mixedPrefillLayers, 0)
+            Qwen4ExpKernelSupport.withEnvironment([key: "0"]) {
+                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, 0)
+            }
+            Qwen4ExpKernelSupport.withEnvironment([key: "3"]) {
+                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 3)
+                config.hiddenLayers = 48
+                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, 0)
+            }
         }
     }
 
