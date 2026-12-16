@@ -337,7 +337,7 @@ launches back. **Accepts** codes as above.
 
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
-| `DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS` | 2 (Qwen4-35B-A3B) | `0` | Run whole prompt cells. On a 2,048 or 4,096 fixed grid, persistent-history MTP text prefill yields after 1–39 target layers only while a decoder waits. First cells up to 352 tokens and history-bearing tails under 128 run whole. Preserves the grid and arithmetic; does not roll back the stripe or kernels. |
+| `DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS` | 2 (Qwen4-35B-A3B) | `0` | Run whole prompt cells. On a 2,048 or 4,096 fixed grid, persistent-history MTP text prefill yields after 1–39 target layers only while a decoder waits. First cells up to 320 tokens and history-bearing tails under 128 run whole. Preserves the grid and arithmetic; does not roll back the stripe or kernels. |
 | `DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR` | on (A3B) | `off` | Off disables selector prechecks, batched selection and V2. Use native index scores, parent radix top-k, sort and cast. |
 | `DARKBLOOM_QWEN4_QSA_SELECTOR_V2` | on only for A3B on M5 Ultra with decode selector enabled | `off` | Off restores parent compact narrow scoring and 256-thread ascending top-k, gathered native selection, and legacy native top-k plus sort for prefill and fallback. On enables wide singleton scoring, parallel radix selection, ascending native IDs and gathered decode selection. |
 | `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH` | off | `on` | Opt in to batched sparse verify for widths 2–6 only with V2 and sparse row batching on M5 Ultra. Unset or `0` restores decode-only batching; `SPARSE_ROWS_BATCH=0` restores per-row execution at every width. |
