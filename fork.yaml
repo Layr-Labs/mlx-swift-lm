@@ -373,6 +373,26 @@ def:
             - "Tests/MLXLMTests/PenaltyLongPromptTests.swift"
             - "Tests/MLXLMTests/ContinuousBatchingTestPlan.md"
             - "Tests/MLXLMTests/Resources/**"
+        - title: "Prefix cache media binding, block alignment and ZDR gates"
+          description: |
+            Opt-in T4-MLX prefix-cache parity and safety gates: `T4MLX*.swift` cover
+            incremental block-boundary alignment, sub-block tail continuity and paged
+            increment publication, token-value and prompt-contract/scope parity,
+            repeated versus changed media-identity lookup binding, recency/pin eviction
+            retention, and ZDR `memory_only` non-read/non-write/non-consumption across
+            snapshot, hybrid RAM, complete-checkpoint and DiffusionGemma resident paths.
+            Wave-2 adds one serialized Swift Testing suite for ZDR parity and agentic
+            continuity, a schema-2 media block-key golden fixture and Swift vector test,
+            the cross-repo block-key v2 contract doc, Go/Python verifier/generator scripts
+            and a fixture-anchored host CPU bench. All opt-in switches default off; the v2
+            media layout remains a cross-repo proposal pending sibling adoption.
+          globs:
+            - "Tests/MLXLMTests/T4MLX*.swift"
+            - "changelog.d/cbv2-prefix-cache-media-lookup-parity.md"
+            - "changelog.d/prefix-cache-media-v2-golden-vectors.md"
+            - "docs/prefix-media-block-key-v2.md"
+            - "scripts/bench-prefix-media-block-keys.swift"
+            - "scripts/prefix-media-block-key-v2/**"
     - title: "Compiled cache copy ownership"
       description: |
         `CompilableKVCache.copy()` gives new arrays, so an update of the copy does not change the original.
@@ -908,6 +928,8 @@ def:
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
             - "changelog.d/qwen4-video-caps.md"
+            - "changelog.d/qwen4-long-context-scaling.md"
+            - "changelog.d/qwen4-ms-cache-hits.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
             - "Tests/MLXLMTests/KernelKeyScan.swift"

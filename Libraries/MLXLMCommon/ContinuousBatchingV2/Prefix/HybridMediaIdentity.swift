@@ -54,11 +54,35 @@ extension CBv2RecurrentCheckpoint {
     }
 }
 
+extension CBv2HybridSharedMediaPrefix {
+    /// Shared pre-image reuse trusts the original tenant scope carried by the
+    /// request. When the tenant-salt gate is on, a nil or whitespace-only salt
+    /// refuses both shared-index publication and shared lookup; with the gate
+    /// off the legacy nil/empty scope stays byte-identical.
+    var hasTenantScope: Bool {
+        !(CBv2Request.requireTenantSaltDefaultEnabled
+            && (cacheSalt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+}
+
 extension CBv2Request {
     /// The bridge must use this same resolved scope for staging and receipts.
     /// cacheSalt remains the original authenticated tenant scope.
     public var checkpointCacheSalt: String? {
         hybridPrefixIdentity?.binding(cacheSalt: cacheSalt) ?? cacheSalt
+    }
+
+    /// Cross-identity shared pre-image reuse restores state strictly before
+    /// any media span, so it admits only the same qualified causal media shape
+    /// as the media block-key path: bound identity, causal spans and no
+    /// out-of-band request/media positions or deepstack inputs.
+    var qualifiesForSharedMediaPrefixReuse: Bool {
+        guard let media = multimodal, !media.spans.isEmpty, media.attention == .causal,
+            hybridPrefixIdentity != nil, positionState == nil,
+            media.positionState == nil, media.deepstackEmbeddings == nil,
+            let first = hybridMediaFirstTokenOffset, first > 0
+        else { return false }
+        return true
     }
 
     var hasOutOfBandCheckpointInput: Bool { multimodal != nil || positionState != nil }

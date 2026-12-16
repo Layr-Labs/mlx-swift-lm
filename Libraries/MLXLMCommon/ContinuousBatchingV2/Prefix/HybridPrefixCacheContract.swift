@@ -85,6 +85,20 @@ struct CBv2RecurrentCheckpoint {
 struct CBv2HybridSharedMediaPrefix: Sendable, Equatable {
     let cacheSalt: String?
     let through: Int
+    /// Bound media identity of the request publishing or looking up the shared
+    /// prefix, when known. It validates the request's tenant binding and lets a
+    /// foreign-media pre-media checkpoint inherited from an evicted donor be
+    /// restamped into the adopter's scope on publication.
+    let mediaIdentity: CBv2HybridPrefixIdentity?
+
+    init(
+        cacheSalt: String?, through: Int,
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil
+    ) {
+        self.cacheSalt = cacheSalt
+        self.through = through
+        self.mediaIdentity = mediaIdentity
+    }
 }
 
 struct CBv2HybridPrefixHit {
@@ -173,7 +187,8 @@ struct CBv2RecurrentCheckpointGeometry {
     /// ranges.
     ///
     /// A `chunkGrid` (a model whose prefill output depends on the chunk
-    /// partition, `alignsRecurrentCheckpointsToPrefillChunks`) replaces the
+    /// partition, `alignsRecurrentCheckpointsToPrefillChunks` or
+    /// `requiresFixedPrefillChunkGrid`, fed by `EngineV2`) replaces the
     /// stride rule: every range must be one whole grid chunk starting on the
     /// grid (the prompt's last range may be shorter, never longer), and only
     /// grid multiples are boundaries. A cold run under the same fixed chunking

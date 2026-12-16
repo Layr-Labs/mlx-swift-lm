@@ -225,20 +225,24 @@ public struct CBv2BlockHasher: Sendable, Equatable {
 
 /// Media identity folded into a media-aware block chain: the provider's
 /// 32-byte identity digest (evaluated embeddings, spans, attention and
-/// positions) and the first prompt token covered by a media span.
+/// positions) and the first prompt token covered by a media span. The first
+/// media token is encoded as a big-endian u32 in the extra key, so tokens
+/// above `UInt32.max` are rejected at construction instead of clamped.
 public struct CBv2PrefixMediaKey: Sendable, Equatable, Hashable {
     public let identityDigest: Data
     public let firstMediaToken: Int
 
     public init?(identityDigest: Data, firstMediaToken: Int) {
-        guard identityDigest.count == 32, firstMediaToken >= 0 else { return nil }
+        guard identityDigest.count == 32, firstMediaToken >= 0,
+            firstMediaToken <= Int(UInt32.max)
+        else { return nil }
         self.identityDigest = identityDigest
         self.firstMediaToken = firstMediaToken
     }
 
     var extraKeyBytes: Data {
         var data = identityDigest
-        var little = UInt32(clamping: firstMediaToken).bigEndian
+        var little = UInt32(firstMediaToken).bigEndian
         withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
         return data
     }

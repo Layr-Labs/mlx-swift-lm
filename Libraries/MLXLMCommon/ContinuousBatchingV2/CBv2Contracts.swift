@@ -229,7 +229,11 @@ extension CBv2Request {
     /// tenant salt is required but absent.
     public var allowsSharedPrefixCache: Bool {
         guard prefixCacheEnabled, !memoryOnly else { return false }
-        if Self.requireTenantSaltDefaultEnabled, (cacheSalt ?? "").isEmpty { return false }
+        if Self.requireTenantSaltDefaultEnabled,
+            (cacheSalt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return false
+        }
         return true
     }
 
@@ -244,7 +248,7 @@ extension CBv2Request {
     /// text, unbound media, non-causal spans or out-of-band positions.
     public var prefixMediaBlockKey: CBv2PrefixMediaKey? {
         guard let media = multimodal, let identity = hybridPrefixIdentity,
-            media.attention == .causal, media.positionState == nil,
+            positionState == nil, media.attention == .causal, media.positionState == nil,
             media.deepstackEmbeddings == nil, let first = hybridMediaFirstTokenOffset
         else { return nil }
         return CBv2PrefixMediaKey(identityDigest: identity.digest, firstMediaToken: first)

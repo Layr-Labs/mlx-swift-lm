@@ -245,13 +245,29 @@ hash alignment on incrementally growing agentic prompts, sub-block continuity
 multiples reserve the final token for logits), token-value parity and scope /
 prompt-contract identity separation, repeated media-identity binding and
 digest distinctness, recency/pin eviction retention, and ZDR `memory_only`
-semantics: a request with `prefixCacheEnabled == false` or `memoryOnly == true`
-never reads, pins, publishes or consumes a staged shared prefix entry on the
-snapshot, hybrid RAM, complete-checkpoint and DiffusionGemma resident paths,
-and `memoryOnly` disables the DiffusionGemma deferred restore budget and its
-paged resident probe. The full resident paged publication loop under
-`memoryOnly` is gated in the same `allowsSharedPrefixCache` checks but is not
-separately exercised end to end by the host tests.
+semantics.
+
+`allowsSharedPrefixCache` gates shared prefix participation for ZDR
+(`memoryOnly`) and cache-disabled requests across the legacy snapshot
+lookup/donation path, the resident paged probe and publication path, the
+hybrid RAM bank, durable complete and historical checkpoints, MTP planning
+and execution, and the DiffusionGemma resident cache, persistence and
+deferred restore budget. A request with `memoryOnly == true` (even when
+`prefixCacheEnabled == true`) never reads, pins, publishes or consumes a
+staged shared prefix entry on those paths, and DiffusionGemma yields no cache
+identity so its resident lookup/capture, persistence and restore-budget
+admission fail closed. Host tests cover snapshot and hybrid/durable
+non-read/non-publish/non-consume with token parity, staged durable-ticket
+non-consumption, and DiffusionGemma resident/restore-budget rejection. Wave-2
+adds one serialized Swift Testing suite `T4MLXPrefixCacheV2Tests` (extensions
+in `T4MLXPrefixCacheV2ZDRParityTests.swift` and
+`T4MLXPrefixCacheV2ContinuityTests.swift`); exact per-tier assertions live in
+those test files. The tests use `@Suite`/`@Test`/`#expect`/`#require` (no
+XCTest) per `docs/async-xctest-recording.md`; one serialized suite keeps
+process-global `CBv2PrefixFeatureFlags` overrides reset per test without
+cross-suite interleaving. These are host/fixture witnesses only: GPU, M5 and real-weight
+parity were not run, and the resident paged publication loop under
+`memoryOnly` is gated in code but not qualified end to end on real weights.
 
 ## Opt-in media-aware block keys, pre-image sharing and sub-block prompt end
 
@@ -265,47 +281,107 @@ default-on media-compatible endpoint selection described in the previous
 section always runs and is not one of these switches. No numeric kernel or
 manifest format changes; token parity is preserved.
 
-- `DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS=1` (BlockHasher.swift, PagedPrefixBlockIndex,
-  EngineV2.makeResidentPrefixProbe, EngineLoopV2+PagedPrefix). Enables the
-  media-aware block chain for the resident paged prefix index. Blocks strictly
-  before the first media token keep the v1 hash byte-for-byte
-  (`darkbloom-block-chain-v1`, domain `darkbloom.prefix-block-chain.v1`); a
-  block overlapping or after the first media token hashes under
-  `darkbloom-block-chain-v2-media` with domain
+- `DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS=1` (BlockHasher.swift, CBv2Contracts.swift,
+  PagedPrefixBlockIndex, EngineV2.makeResidentPrefixProbe,
+  EngineLoopV2+PagedPrefix). Enables the media-aware block chain for the
+  resident paged prefix index. Blocks strictly before the first media token
+  keep the v1 hash byte-for-byte (`darkbloom-block-chain-v1`, domain
+  `darkbloom.prefix-block-chain.v1`); a block overlapping or after the first
+  media token hashes under `darkbloom-block-chain-v2-media` with domain
   `darkbloom.prefix-block-chain.v2.media`, adding one length-prefixed 36-byte
   extra key (`identityDigest` 32 bytes, then `u32be(firstMediaToken)`) after
   `u32be(blockIndex)` and before the block tokens. Every later block inherits
-  the binding through `parent32`. This v2 byte layout is an SDK proposal for a
-  future cross-repo media-key contract, not an agreed or golden-vector-locked
-  format yet; coordinator/platform and provider media-key paths must adopt and
-  verify identical vectors before the flag is enabled jointly with them. Media
-  requests qualify only when they bind a `CBv2HybridPrefixIdentity` digest and
-  use causal spans without out-of-band position/deepstack inputs; unbound or
+  the binding through `parent32`. A `firstMediaToken` outside
+  `0...UInt32.max` fails closed (`CBv2PrefixMediaKey` is nil) instead of
+  clamping. Media requests qualify only when they bind a
+  `CBv2HybridPrefixIdentity` digest and use causal spans with no request-level
+  `positionState`, media `positionState` or `deepstackEmbeddings`; unbound or
   bidirectional media stays cold.
 - `DARKBLOOM_PREFIX_SHARED_MEDIA_PREFIX=1` (HybridPrefixCache.lookup/publish,
   EngineV2+HybridPrefix, EngineLoopV2+HybridPrefix). The resident recurrent
-  bank indexes checkpoints at or before a bound media request's first media
-  token under its original tenant salt as well as its media-bound scope, and
-  lets another media identity (same tenant, same target-only class) restore a
-  checkpoint strictly before either request's first media token. Text requests
-  never see these endpoints; eviction/close removes both indexes.
+  bank indexes each bound media checkpoint in its media-bound scope as usual
+  and, under the flag, additionally inserts pre-media checkpoints ending at or
+  before the donor's first media token into the shared extra index under the
+  original tenant salt; another media identity (same tenant, same target-only
+  class) may restore one at or before its first-media token offset (state at
+  `p` covers tokens `[0, p)`). Hybrid RAM bank extra-index entries are inserted
+  only when the entry's media-bound scope equals the donor checkpoint
+  identity's `binding(cacheSalt:)` under the shared tenant salt, and looked up
+  only when both that donor equality holds and the lookup scope equals the
+  requester identity's `binding(cacheSalt:)` under the same tenant salt (plus
+  target-only class, non-nil donor/requester first-media offsets, and position
+  at or before both first-media offsets and `shared.through`). Cross-identity
+  shared reuse requires the same qualification as the media block-key path:
+  bound media identity, causal spans, and no request-level `positionState`,
+  media `positionState` or `deepstackEmbeddings`. When a request inherits a
+  foreign-media pre-media checkpoint through the shared index and later
+  republishes after the donor is evicted, publication restamps that checkpoint
+  to the adopter's media identity and first-media bound `min(donorFirst,
+  shared.through)` (production callers set `shared.through` to the requester's
+  first-media offset) inside the adopter's validated tenant-bound scope, so the
+  inherited checkpoint remains reusable by the adopter and same-tenant images
+  instead of becoming a dead entry. With
+  `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1`, shared media lookup/indexing
+  refuses nil, empty or whitespace-only salts. Text/non-media requests never
+  match media checkpoints: a lookup with default parameters accepts only
+  entries in its exact bound scope, so a text tenant scope cannot reach a
+  media-bound checkpoint through the shared extra index. Eviction/close removes
+  both indexes. Tenant isolation still requires distinct non-empty
+  authenticated salts: nil/empty salts keep the legacy unscoped namespace while
+  `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT` is off, and the media scope binding is
+  not a substitute for a tenant salt.
 - `DARKBLOOM_PREFIX_RECURRENT_PROMPT_END=1` (EngineLoopV2+HybridPrefix,
-  HybridPrefixCache.capture). The resident bank also captures a recurrent
-  checkpoint at an unaligned prompt end, so the next growing agentic turn
-  reuses the full previous prompt instead of the last 256-token boundary.
-  Models with `alignsRecurrentCheckpointsToPrefillChunks` / a recurrent
-  `chunkGrid` are refused: their prefill output depends on the partition and
-  the short final partial range is not a restore boundary. Durable complete
-  checkpoints still require aligned boundaries.
+  HybridPrefixCache.capture, CBv2RecurrentCheckpointGeometry). The resident bank
+  also captures a recurrent checkpoint at an unaligned prompt end, so the next
+  growing agentic turn restores the full previous prompt end instead of the
+  last 256-token boundary. Models flagged
+  `alignsRecurrentCheckpointsToPrefillChunks` (recurrent `chunkGrid`) or
+  `requiresFixedPrefillChunkGrid` are refused: their prefill output depends on
+  the partition and the short final partial range is not a restore boundary.
+  Partition-dependent architectures that currently set neither capability flag
+  (for example Qwen3.6-35B-A3B MoE as configured) are not qualified for this
+  opt-in; do not enable it on them until the model capability is set and
+  qualified. Capture is resident-bank only; durable complete checkpoints still
+  require aligned boundaries. Host tests include the geometry/refusal helper (chunk
+  grid), engine dispatch with flag-off versus flag-on matched tokens and
+  chunk-grid / fixed-grid suppression, and token-parity witnesses; Wave-2 adds
+  the continuity extension in `T4MLXPrefixCacheV2Tests`.
 - `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` and `CBv2Request.memoryOnly`.
   `memoryOnly` (default false, additive initializer parameter) forbids every
-  shared prefix cache read/write even when `prefixCacheEnabled` is true.
-  `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` additionally refuses shared caching
-  for nil/empty tenant salts, including in the engine snapshot path and the
-  DiffusionGemma resident cache/restore budget. Default off keeps legacy
+  shared prefix cache read/write even when `prefixCacheEnabled` is true, via
+  the engine-family and tier gates above. `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1`
+  additionally refuses shared caching for nil, empty and whitespace-only tenant
+  salts, including the engine snapshot path, hybrid shared-media lookup and
+  indexing, and the DiffusionGemma engine restore budget. The DiffusionGemma
+  resident cache itself refuses nil, empty and whitespace-only scopes
+  unconditionally, independently of this flag. Default off keeps legacy
   nil-salt local callers byte-identical. Provider bridges must map
-  `memory_only` to `memoryOnly` (or `prefixCacheEnabled=false`) and a non-empty
-  tenant `cacheSalt`.
+  `memory_only` to `memoryOnly` (or `prefixCacheEnabled=false`) and supply a
+  non-empty authenticated tenant `cacheSalt`.
+
+### Media block-key v2 agreement proposal
+
+The v2 byte layout is documented in
+[prefix-media-block-key-v2.md](prefix-media-block-key-v2.md) as a cross-repo
+agreement proposal, locked by shared golden vectors in
+`Tests/MLXLMTests/Resources/prefix_media_block_key_v2_vectors.json`, the
+standalone Go verifier [scripts/prefix-media-block-key-v2/main.go](../scripts/prefix-media-block-key-v2/main.go),
+and Swift host witnesses. The vectors
+pin v1/pre-media byte-identity, the
+`darkbloom.prefix-block-chain.v2.media` chain layout with its 36-byte
+length-prefixed extra key, and the `media-v1:` scope binding. This is not yet a
+jointly enabled contract: O2-MM and O2-DINF must adopt and pass the same
+vectors before enabling media keys jointly, and platform `cacheplan` HMAC media
+keys are a separate routing-key namespace until aligned with this block-chain
+format. All four switches above remain default OFF with exact rollback (unset
+the environment variable or revert the isolated hunks).
+
+`scripts/prefix-media-block-key-v2/generate_vectors.py` regenerates the schema-2
+fixture byte for byte for traceability. `scripts/bench-prefix-media-block-keys.swift`
+is a standalone lab-only host CPU microbenchmark of the v1 and v2-media chains
+(Foundation + CryptoKit only, no MLX); it anchors its duplicate hash layout to
+the committed v1 `block_hash_vectors.json` vector and a v2 media fixture block,
+and is not M5 or GPU qualification.
 
 The exact-256-token last-token boundary (provider/coordinator planner drops
 `(tokens-1)/256` blocks and an exact 256-token prompt plans zero boundaries)

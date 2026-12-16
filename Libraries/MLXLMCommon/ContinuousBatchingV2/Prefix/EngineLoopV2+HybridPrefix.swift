@@ -126,6 +126,7 @@ extension EngineLoopV2 {
                     mediaSideStateRequired: !causalMediaCheckpoints,
                     mediaFirstTokenOffset:
                         CBv2Request.sharedMediaPrefixDefaultEnabled
+                        && rec.request.qualifiesForSharedMediaPrefixReuse
                         ? rec.request.hybridMediaFirstTokenOffset : nil,
                     allowsSubBlockBoundary: promptEndSubBlock))
         }
@@ -229,10 +230,12 @@ extension EngineLoopV2 {
         intent.allowsCompletePublication = hasComplete && normalFinish
         intent.allowsHybridPublication = allowsHybrid
         if allowsHybrid, CBv2Request.sharedMediaPrefixDefaultEnabled,
-            rec.request.usesTargetOnlyMediaCheckpoint,
+            rec.request.qualifiesForSharedMediaPrefixReuse,
             let first = rec.request.hybridMediaFirstTokenOffset, first > 0
         {
-            intent.sharedMediaPrefix = .init(cacheSalt: rec.request.cacheSalt, through: first)
+            intent.sharedMediaPrefix = .init(
+                cacheSalt: rec.request.cacheSalt, through: first,
+                mediaIdentity: rec.request.hybridPrefixIdentity)
         }
         return intent
     }

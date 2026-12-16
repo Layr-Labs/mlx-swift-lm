@@ -38,10 +38,12 @@ extension EngineV2 {
             schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0)
         let sharedMediaPrefix: CBv2HybridSharedMediaPrefix? =
             if CBv2Request.sharedMediaPrefixDefaultEnabled,
-                request.usesTargetOnlyMediaCheckpoint,
+                request.qualifiesForSharedMediaPrefixReuse,
                 let first = request.hybridMediaFirstTokenOffset, first > 0
             {
-                .init(cacheSalt: request.cacheSalt, through: first)
+                .init(
+                    cacheSalt: request.cacheSalt, through: first,
+                    mediaIdentity: request.hybridPrefixIdentity)
             } else {
                 nil
             }
