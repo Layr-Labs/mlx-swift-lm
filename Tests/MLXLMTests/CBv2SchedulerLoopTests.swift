@@ -354,6 +354,42 @@ final class CBv2SchedulerLoopTests: XCTestCase {
             "chained overlap must engage for steady decode")
     }
 
+    /// Opt-in `chainPastDeferredWaiters`: a waiter held back by the zero mixed
+    /// prefill quota cannot join a decode step, so decode chaining keeps its
+    /// host-sync overlap for the decoder's whole output; tokens are unchanged.
+    func testChainedDecodeContinuesPastZeroMixedCapWaiter() async throws {
+        var base = CBv2SchedulerConfig(
+            maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64, prefillChunkSize: 16,
+            mixedStepPrefillTokenCap: 0, maxWaiting: 8)
+        base.maxPrefillRowsPerStep = 1
+        var onConfig = base
+        onConfig.chainPastDeferredWaiters = true
+        let off = CBv2SchedHarness(schedulerConfig: base)
+        let on = CBv2SchedHarness(schedulerConfig: onConfig)
+
+        func run(_ harness: CBv2SchedHarness) async throws -> ([Int], [Int]) {
+            let decoder = CBv2SchedFixtures.request(prompt: [3], maxTokens: 16)
+            let waiter = CBv2SchedFixtures.request(prompt: Array(5 ..< 29), maxTokens: 4)
+            let decoderEvents = try harness.engine.submit(decoder)
+            let waiterEvents = try harness.engine.submit(waiter)
+            let decoderTokens = await cbv2SchedCollect(decoderEvents).tokens
+            let waiterTokens = await cbv2SchedCollect(waiterEvents).tokens
+            return (decoderTokens, waiterTokens)
+        }
+
+        let offTokens = try await run(off)
+        let onTokens = try await run(on)
+        XCTAssertEqual(onTokens.0, expectedTokens(prompt: [3], count: 16))
+        XCTAssertEqual(onTokens.0, offTokens.0, "deferred-waiter chaining must keep exact tokens")
+        XCTAssertEqual(onTokens.1, offTokens.1)
+        XCTAssertEqual(onTokens.1, expectedTokens(prompt: Array(5 ..< 29), count: 4))
+        XCTAssertGreaterThan(
+            on.engine.chainedStepCount, off.engine.chainedStepCount + 4,
+            "a waiter held by the zero mixed quota must not break decode chaining")
+        await off.engine.shutdown()
+        await on.engine.shutdown()
+    }
+
     func testStopTokenHonoredWithAtMostOneWastedStepAndKVTailRollback() async throws {
         let harness = CBv2SchedHarness()
         // Scripted tokens: 4, 5, 6, ... — stop at 6.
