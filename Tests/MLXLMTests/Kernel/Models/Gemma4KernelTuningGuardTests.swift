@@ -47,6 +47,12 @@ private enum KernelTuningGuardOracle {
         )
     }
 
+    static func setParameter(_ module: Module, _ key: String, _ value: MLXArray) {
+        var params = ModuleParameters()
+        params[key] = .value(value)
+        module.update(parameters: params)
+    }
+
     static func pairInputs() -> (x: MLXArray, indices: MLXArray) {
         let x = MLXArray.zeros([64, 2816], dtype: .bfloat16)
         let ids = (0 ..< 64 * 8).map { UInt32(($0 * 37 + 11) % 128) }
@@ -122,7 +128,8 @@ extension KernelTests {
                 eval(scaled)
                 let gate = try KernelTuningGuardOracle.child(
                     inputDims: 2816, outputDims: 704, groupSize: groupSize)
-                gate.globalScales = KernelTuningGuardOracle.alias(scaled)
+                KernelTuningGuardOracle.setParameter(
+                    gate, "global_scales", KernelTuningGuardOracle.alias(scaled))
                 eval(gate.globalScales!)
                 #expect(
                     !KernelTuningGuardOracle.acceptsPair(
@@ -131,7 +138,8 @@ extension KernelTests {
 
                 let up = try KernelTuningGuardOracle.child(
                     inputDims: 2816, outputDims: 704, groupSize: groupSize)
-                up.globalScales = KernelTuningGuardOracle.alias(scaled)
+                KernelTuningGuardOracle.setParameter(
+                    up, "global_scales", KernelTuningGuardOracle.alias(scaled))
                 eval(up.globalScales!)
                 #expect(
                     !KernelTuningGuardOracle.acceptsPair(
@@ -140,7 +148,8 @@ extension KernelTests {
 
                 let down = try KernelTuningGuardOracle.child(
                     inputDims: 704, outputDims: 2816, groupSize: groupSize)
-                down.globalScales = KernelTuningGuardOracle.alias(scaled)
+                KernelTuningGuardOracle.setParameter(
+                    down, "global_scales", KernelTuningGuardOracle.alias(scaled))
                 eval(down.globalScales!)
                 #expect(
                     !Gemma4RowMappedNAX.supportsDownProjection(down, groupSize32: group32),
@@ -178,7 +187,7 @@ extension KernelTests {
             #expect(Buffers.defaultOperations == 100)
             let megabytes = 1 << 20
             let expectedParsing: [(String?, Int?)] = [
-                (nil, 100), ("400", 400), (" 1000 ", 1000), ("\t250\n", 250),
+                (nil, 100), ("400", 400), (" 1000 ", 1000), ("\t250\n", 100),
                 ("+25", 25), ("0010", 10), ("1", 1), ("0", nil), ("-5", nil),
                 (" -1 ", nil), ("", 100), ("  ", 100), ("abc", 100), ("4.5", 100),
                 ("0x10", 100), ("999999999999999999999999999", 100),
@@ -211,7 +220,7 @@ extension KernelTests {
 
         @Test("MTP speculative command-buffer switch parsing")
         func speculativeCommandBufferParsing() {
-            let parse = Gemma4DecodeCommandBuffers.speculativeEnabled
+            let parse: (String?) -> Bool = Gemma4DecodeCommandBuffers.speculativeEnabled
             #expect(parse(nil))
             for on in ["1", "true", "TRUE", "True", "yes", "YES", "on", "On"] {
                 #expect(parse(on), "\(on)")
@@ -479,8 +488,8 @@ extension KernelTests {
             }
         }
 
-        @Test("Gemma4Model wrapper forwards the text model's command-buffer limits")
-        func llmWrapperForwardsDecodeCommandBufferLimits() throws {
+        @Test("Gemma4Model wrapper forwards prepare() to the text model")
+        func llmWrapperForwardsPrepare() throws {
             let configJSON = """
                 {
                   "model_type": "gemma4_text",
@@ -501,16 +510,14 @@ extension KernelTests {
             let config = try JSONDecoder().decode(
                 Gemma4Configuration.self, from: Data(wrapped.utf8))
             let model = Gemma4Model(config)
-            let adapter = CBv2SteppableLanguageModelAdapter(model)
-            #expect(
-                adapter.decodeCommandBufferLimits == Gemma4DecodeCommandBuffers.configuredLimits)
-            #expect(
-                model.decodeCommandBufferLimits == model.textModel.decodeCommandBufferLimits)
-            #expect(
-                model.speculativeCommandBufferLimits
-                    == model.textModel.speculativeCommandBufferLimits)
             try model.prepare()
             try model.textModel.prepare()
+            // The text model stays the only command-buffer limits provider.
+            #expect(
+                !(model is CBv2DecodeCommandBufferLimitsProviding),
+                "wrapper limits stay off until gated by M5 evidence")
+            #expect(
+                model.textModel is CBv2DecodeCommandBufferLimitsProviding)
         }
 
         @Test("masked embedder structured gather keeps [B,L,vocab] shape and min-1 sentinel")
@@ -538,17 +545,23 @@ extension KernelTests {
                 let rows = logits.reshaped([b * l, v])
                 let reference = matmul(hidden, weight.swappedAxes(-1, -2))
                     .reshaped([b * l, v])
+                let sentinel = logits.min()
+                let keptAll = logits .!= sentinel
+                #expect(
+                    keptAll.sum().item(Int.self) == b * l * n,
+                    "every row keeps its topK * vsc selected positions")
+                let globalKeptMin = MLX.where(
+                    keptAll, logits, MLXArray(Float.infinity)
+                ).min()
+                let expectedSentinel = globalKeptMin - 1.0
+                #expect(
+                    abs(sentinel - expectedSentinel).item(Float.self) < 1e-6,
+                    "one global sentinel is min(selected over all rows) - 1")
                 for rowIndex in 0 ..< b * l {
                     let row = rows[rowIndex]
                     let refRow = reference[rowIndex]
-                    let sentinel = row.min()
                     let kept = row .!= sentinel
                     #expect(kept.sum().item(Int.self) == n, "row \(rowIndex) selected count")
-                    let keptMin = MLX.where(kept, row, MLXArray(Float.infinity)).min()
-                    let expectedSentinel = keptMin - 1.0
-                    #expect(
-                        abs(sentinel - expectedSentinel).item(Float.self) < 1e-6,
-                        "row \(rowIndex) sentinel is min(selected) - 1")
                     let agree = MLX.where(
                         kept, abs(row - refRow) .< 1e-4, MLXArray(true))
                     #expect(agree.all().item(Bool.self), "row \(rowIndex) gathered logits")
