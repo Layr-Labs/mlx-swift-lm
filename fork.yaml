@@ -208,6 +208,8 @@ def:
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/**"
             - "changelog.d/paged-import-host-zeroed-growth.md"
+            - "changelog.d/cbv2-paged-segment-binding-cache.md"
+            - "Tests/MLXLMTests/CBv2PagedSegmentBindingCacheTests.swift"
             - "docs/runtime-kv-quantization.md"
         - title: "Prefix checkpoints"
           description: |
