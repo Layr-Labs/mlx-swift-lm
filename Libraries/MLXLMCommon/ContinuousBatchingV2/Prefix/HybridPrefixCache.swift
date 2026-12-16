@@ -330,6 +330,38 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             completion()
             return
         }
+        if config.deduplicateCoveredPublications, !closed, highest > 0,
+            highest <= tokens.count, backingBytes > 0,
+            let existing = coveredEntryLocked(
+                tokens: tokens, cacheSalt: cacheSalt, checkpoints: checkpoints, highest: highest)
+        {
+            let positions = checkpoints.map(\.position)
+            clock += 1
+            existing.lastUse = clock
+            for checkpoint in checkpoints {
+                checkpointOwnership.transfer(checkpoint, from: .staged, to: .publishing)
+            }
+            counters.deduplicatedPublications += 1
+            counters.deduplicatedBackingBytes += backingBytes
+            let handler = publicationHandler
+            let dropped = checkpoints
+            checkpoints.removeAll(keepingCapacity: false)
+            lock.unlock()
+            let handoff = CBv2HybridHandoff(value: dropped)
+            publicationQueue.async { [self] in
+                handoff.consume { dropped in
+                    eval(dropped.flatMap(\.evaluationRoots))
+                    lock.lock()
+                    for checkpoint in dropped {
+                        checkpointOwnership.release(checkpoint, from: .publishing)
+                    }
+                    lock.unlock()
+                }
+                if let receiptID { handler?(receiptID, positions) }
+                completion()
+            }
+            return
+        }
         for checkpoint in checkpoints {
             checkpointOwnership.transfer(checkpoint, from: .staged, to: .publishing)
         }
@@ -452,6 +484,31 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         // the removed checkpoint as available capacity.
         let checkpoint = publication.checkpoints.removeLast()
         checkpointOwnership.release(checkpoint, from: .publishing)
+    }
+
+    /// A resident entry in the same scope whose tokens and checkpoint geometry
+    /// cover the donor's published prefix and every staged endpoint. Only
+    /// called behind `deduplicateCoveredPublications`.
+    private func coveredEntryLocked(
+        tokens: [Int], cacheSalt: String?, checkpoints: [CBv2RecurrentCheckpoint], highest: Int
+    ) -> Entry? {
+        let scope = Scope(salt: cacheSalt)
+        var best: Entry?
+        for entry in entries.values where entry.scope == scope {
+            guard entry.tokens.count >= highest,
+                tokens.starts(with: entry.tokens.prefix(highest)),
+                checkpoints.allSatisfy({ checkpoint in
+                    entry.checkpoints.contains { resident in
+                        resident.position == checkpoint.position
+                            && resident.chunkSize == checkpoint.chunkSize
+                            && resident.mediaIdentity == checkpoint.mediaIdentity
+                            && resident.mediaTargetOnly == checkpoint.mediaTargetOnly
+                    }
+                })
+            else { continue }
+            if best == nil || entry.id < best!.id { best = entry }
+        }
+        return best
     }
 
     /// No new checkpoint: refresh an existing donor instead of duplicating its
