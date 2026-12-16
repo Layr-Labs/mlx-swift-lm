@@ -966,6 +966,16 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Keep chained decode on its overlap path while waiting rows cannot be
+    /// admitted this plan: every waiter paused, or the head waiter
+    /// cancel-pending or holding unconfirmed samples, or prompt work deferred
+    /// by `decodeStepsBetweenPrefillChunks` or a zero
+    /// `mixedStepPrefillTokenCap`, or decode rows filling the step budget.
+    /// The same pure-decode plan runs; only the host-sync overlap is kept.
+    /// Off unless `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS` is on; a host
+    /// may also set it here.
+    public var chainPastDeferredWaiters: Bool =
+        CBv2SchedulerConfig.envChainPastDeferredWaiters
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1012,6 +1022,20 @@ public struct CBv2SchedulerConfig: Sendable {
 
     static func finishingPromptLaneOnGrid(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_FINISHING_PROMPT_LANE_ON_GRID"] else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`: `1`, `true`, `yes` or `on`
+    /// (trimmed, any case) turns `chainPastDeferredWaiters` on; unset or any
+    /// other value leaves it off. Read once per process.
+    public static let envChainPastDeferredWaiters = chainPastDeferredWaitersOn(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func chainPastDeferredWaitersOn(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS"] else {
             return false
         }
         return ["1", "true", "yes", "on"].contains(

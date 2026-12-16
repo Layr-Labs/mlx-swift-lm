@@ -1518,9 +1518,40 @@ public final class SchedulerV2 {
         // A join would change membership: if any waiting request could be
         // admitted, the chain must break so the mixed step can run.
         if !waiting.isEmpty, running.count < config.maxConcurrentRequests, !admissionHoldActive {
+            if config.chainPastDeferredWaiters, waitingDeferredForPureDecode(ids: ids) {
+                return ids
+            }
             return nil
         }
         return ids
+    }
+
+    /// Whether a pure-decode plan for `ids` admits nothing from `waiting` this
+    /// step. Conservative: any uncertain admission returns false so the chain
+    /// breaks as it did before the opt-in.
+    private func waitingDeferredForPureDecode(ids: [CBv2RequestID]) -> Bool {
+        if deferredBlockRequestID != nil || fixedGridFinishingClaimID != nil { return false }
+        if (running + waiting).contains(where: {
+            $0.recurrentChunkWaits >= 3 && $0.pendingSamples == 0
+        }) {
+            return false
+        }
+        let hasDecodeRows = running.contains {
+            !$0.isPaused && !$0.cancelRequested && $0.isDecodeReady
+        }
+        if hasDecodeRows, decodeOnlyStepsOwed > 0 { return true }
+        if let cap = mixedStepPrefillTokenCap, max(0, cap) == 0 { return true }
+        let fixedGrid: Int? =
+            prefillChunkAlignment == nil
+            ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil }
+            : nil
+        if fixedGrid == nil,
+            ids.count >= max(config.maxBatchedTokensPerStep, prefillChunkAlignment ?? 0)
+        {
+            return true
+        }
+        guard let head = waiting.first(where: { !$0.isPaused }) else { return true }
+        return head.cancelRequested || head.pendingSamples != 0
     }
 
     // MARK: Preemption internals

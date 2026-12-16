@@ -165,6 +165,12 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
+            Opt-in `chainPastDeferredWaiters` (`DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`)
+            keeps chained decode on its overlap path while waiting rows cannot be admitted this
+            plan (decode-only interleave steps, a zero mixed prefill cap, all waiters paused, a
+            cancel-pending or pending-sample head waiter, or decode rows filling the step budget):
+            the same pure-decode plan runs and tokens are identical; default off restores the
+            earlier break.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -173,6 +179,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-chain-past-deferred-waiters.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
