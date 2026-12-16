@@ -136,7 +136,13 @@ struct Gemma4MTPRowWidthSplitTests {
         }
         #expect(splits[false] == 0)
         #expect((splits[true] ?? 0) > 0, "per-row widths were never committed")
-        #expect((accepted[true] ?? 0) > (accepted[false] ?? 0))
+        // `acceptedTokens` counts drafts observed accepted per verify round, not
+        // the committed width: the common-width run takes more one-token rounds
+        // (5), while the per-row run commits row 0's two tokens at once and
+        // finishes in fewer rounds (4). Exact counts pin the scheduling
+        // semantics without treating accepted observations as a split signal.
+        #expect(accepted[false] == 5)
+        #expect(accepted[true] == 4)
         #expect(outputs[true] == outputs[false])
     }
 }
