@@ -14,8 +14,10 @@ projection.
 **Default: off.** `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` unset or false is the parent
 path byte-for-byte: no head is built, no proxy is allocated, no work is done on
 a request and no offer is taken. v2 adds two **default-off** sub-switches for
-multi-row decode steps and temperature-only sampled rows; with them off, the
-certified path behaves as v1 (single greedy row only).
+multi-row decode steps and temperature-only sampled rows; with both off, only
+single-row greedy offers can certify (through the tightened v2 proof).
+With `_TEMPERATURE=1` alone, single-row sampled rows can certify; with
+`_MULTI_ROW=1` alone, multi-row greedy steps can certify.
 
 ## Switches and rollback
 
@@ -40,9 +42,11 @@ reading `CBv2CertifiedTokenRequest` or touching the head, and
 `cbv2SupportsCertifiedTokens` is false so `EngineV2` never calls
 `cbv2WarmCertifiedTokens()` and never offers a step. The parent projection and
 softcap then run unchanged, with no head/proxy allocation and no kernel work.
-With the parent gate on but `_MULTI_ROW` / `_TEMPERATURE` unset or `0`, v2 is
-v1: multi-row and sampled offers decline before the head runs and return the
-unchanged full projection. The forced-fallback switch is not a production
+With the parent gate on and both `_MULTI_ROW` and `_TEMPERATURE` unset or
+`0`, multi-row and sampled offers decline before the head runs and return the
+unchanged full projection; single-row greedy offers still use the tightened v2
+proof (token and flag equality to the full projection is proven, not assumed
+bit-identical to v1 arithmetic). The forced-fallback switch is not a production
 rollback switch: it still claims seam support and counts offers/fallbacks.
 Certification changes no cache or checkpoint state; tokens and flags are
 identical either way.
@@ -154,7 +158,8 @@ rows.
    computed on the host from the dequantized full row `w_j` and proxy row `p_j`:
    `coef_j = ||w_j - p_j|| + 1e-3 ||w_j|| + 1e-3 ||p_j||` and `norm_j = ||w_j||`
    (each rounded up with a `1.001`/`1e-6` safety margin and `nextUp`).
-   `coef` (`[N]` float32, about 2 MB) and the host `norm_j` array are kept.
+   `coef` (`[N]` float32, about 1 MB at 262,144 rows) and the host `norm_j`
+   array are kept (about 1 MB together).
 2. **Softcap envelope.** The final-logit transform is tabulated over all
    65,536 bf16 bit patterns through `Inkling2CertifiedHead.Envelope` (reused
    without editing Inkling2), giving a table and monotone lower/upper
@@ -172,10 +177,11 @@ rows.
    (`quantizedMM` on `[R, 1, K]`, one proxy read for all rows) gives `a_{r,j}`
    and the engine's pre-softcap product `A_engine_{r,j}` is bounded per row by
    `|A_engine_{r,j} - a_{r,j}| <= (coef_j * ||h_r|| * 1.004 + 0.008 * |a_{r,j}| / (1 - 0.004)) * 1.001 + 1e-6`.
-   Endpoints `a +/- radius` are widened by one extra bf16 ulp
-   (`pad = max(|rMin|, |rMax|) * 0.008 + 1e-6`), cast to bf16 and mapped
-   through the envelope (`lowerEnvelope[bits(rMin)]`, `upperEnvelope[bits(rMax)]`)
-   to full-logit bounds `L_{r,j} <= F_{r,j} <= U_{r,j}`.
+   Endpoints `a +/- radius` are widened outward by
+   `pad = max(|rMin|, |rMax|) * 0.008 + 1e-6` (a relative safety margin, not a
+   single ulp), cast to bf16 and mapped through the envelope
+   (`lowerEnvelope[bits(rMin - pad)]`, `upperEnvelope[bits(rMax + pad)]`) to
+   full-logit bounds `L_{r,j} <= F_{r,j} <= U_{r,j}`.
 4. **Row scores.**
    - Greedy rows score on the full logit: `lo = L`, `hi = U`, margin 0.
    - Temperature-only rows (`T_r >= 1e-5` divisor, `noise_{r,j}` in `[2^-33, 2^24]` Exp(1))
@@ -274,10 +280,10 @@ softcap run unchanged.
 - **Exactness depends on the running MLX kernel arithmetic and softcap.**
   The exact stage uses the same `quantizedMM` affine 8-bit row layout as the
   full head and a slack margin rather than assuming bit equality across kernels;
-  the host containment check catches an envelope/arithmetic mismatch and falls
-  back. The softcap envelope is built from the model's own compiled softcap
-  closure when constructed by the model; direct head construction uses the raw
-  float32 body. Unknown geometry or a failed self-check falls back.
+  the host containment check rejects any exacted candidate outside its stage-1
+  interval and falls the step back. The softcap envelope is built from the
+  model's own compiled softcap closure when constructed by the model; direct
+  head construction uses the raw float32 body. Unknown geometry falls back.
 - **Bandwidth is not free.** The 6-bit proxy is read per certified step (about
   600 MB for the 26B head vs 784 MB for the 8-bit head) plus the gathered
   candidate rows (`take` copies about 3 KB per candidate, read again by the
@@ -292,11 +298,12 @@ softcap run unchanged.
 ## Measurement status
 
 - **Swift/GPU tests and real 26B checkpoint (v2): not yet measured in this
-  documentation pass.** The implementation typechecks as part of the full
-  `MLXLLM` module, and the new tests/benchmark harness are written; running
-  them on the assigned M5 lane requires the shared release build (coordinated
-  with T3-HW/T3-VERIFY). Do not treat static/typecheck evidence as a test pass.
-  M5 numbers must come from M5 hardware.
+  documentation pass.** The implementation and new tests/benchmark harness are
+  written and have passed static parse/format checks plus the Python/bash
+  harness self-tests; a compiled release build/test run on the assigned M5 lane
+  is still required (coordinated with T3-HW/T3-VERIFY). Do not treat static or
+  harness-self-test evidence as a test pass. M5 numbers must come from M5
+  hardware.
 - **v1 M3 Ultra Python-MLX prototype (lab-labelled, not the compiled Swift
   path):** on an M3 Ultra with `mlx 0.32.0.dev`, synthetic `N=262144, K=2816`
   affine 8-bit group-64 weights, one bf16 hidden row: full 8-bit head product
@@ -342,13 +349,14 @@ softcap run unchanged.
     `EngineV2` + `CBv2DefaultSampler` streams for rows=4 greedy and rows=2
     T=0.7 fixed seeds match the parent and certify through the seam.
 - `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2` (opt-in):
-  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1` and
-  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B 8-bit dir>` plus the
-  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*` cell environment from
-  `benchmarks/gemma4-certified-lm-head-v2.sh`; it prints one
-  `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line for the ABBA report. The v1
-  `Gemma4CertifiedHeadRealModelTests` remain opt-in for prompts/seeds parity
-  and the v1 single-row receipt.
+  set `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`,
+  `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=<26B 8-bit dir>`, the parent/sub-switch
+  gates (`DARKBLOOM_GEMMA4_CERTIFIED_HEAD`, `..._MULTI_ROW`, `..._TEMPERATURE`,
+  `..._FORCE_FALLBACK`) and the full `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_*`
+  cell environment exactly as `benchmarks/gemma4-certified-lm-head-v2.sh` does
+  (or use the script); it prints one `GEMMA4_CERTIFIED_HEAD_RECEIPT` JSON line
+  for the ABBA report. The v1 `Gemma4CertifiedHeadRealModelTests` remain opt-in
+  for prompts/seeds parity and the v1 single-row receipt.
 
 Commands for the tiny suites (one suite at a time, from the package root):
 
@@ -391,8 +399,10 @@ the prefix, adds the shell fields below, and appends the object to its
 results JSONL. `benchmarks/gemma4_report_v2.py` reads that file plus a separate
 meta JSON. The tables below describe the fields emitted by
 `Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2`; `config`,
-`cell`, `label`, `order` and `repetition` are added by the shell, and the
-dry-run/self-test simulator mirrors the same schema.
+`cell`, `label`, `order` and `repetition` are added by the shell. The
+dry-run/self-test simulator emits the same required validation fields and
+config geometry; the informational token hashes and `head_built` are emitted
+only by the real test.
 
 **Test-emitted receipt fields**
 

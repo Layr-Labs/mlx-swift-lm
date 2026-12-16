@@ -12,8 +12,10 @@
 - A step is certified only when every row's proof succeeds; any candidate
   union cap overflow, invalid temperature/noise, non-finite bound, tie,
   containment or margin miss declines the whole step and runs the unchanged
-  full projection. With either sub-switch off, v2 behavior is v1 (rows == 1
-  greedy only); with the parent gate off nothing runs.
+  full projection. With both sub-switches off, only rows == 1 greedy offers can
+  certify; `_TEMPERATURE=1` alone enables single-row sampled certification and
+  `_MULTI_ROW=1` alone enables multi-row greedy certification. With the parent
+  gate off nothing runs.
 - Tightened math: the softcap envelope is built from the model's own compiled
   softcap closure; the heuristic greedy winner margin is replaced by a strict
   proof-backed comparison using candidate upper bounds `min(sHi, exact +
