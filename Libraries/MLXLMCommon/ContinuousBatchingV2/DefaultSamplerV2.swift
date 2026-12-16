@@ -193,18 +193,16 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     /// guards `certifiedSample`, so an offer can never reach a row that transforms its logits.
     func planCertifiedTokens(
         vocab: Int, requestIDs: [CBv2RequestID], pendingSampledTokens: MLXArray?,
-        decodePhase: Bool = true,
         rowContext: () -> [CBv2SamplerRow]
     ) -> CBv2CertifiedTokenRequest? {
         let pipeline = configure(
             vocab: vocab, requestIDs: requestIDs, pendingSampledTokens: pendingSampledTokens,
             rowContext: rowContext)
         certifiedPlan = nil
-        guard decodePhase, pipeline.appliesOnlyTemperature, !masksLogits else { return nil }
+        guard pipeline.appliesOnlyTemperature, !masksLogits else { return nil }
         let request = CBv2CertifiedTokenRequest(
             vocabularySize: vocab, greedy: sampler.greedyRows,
-            temperature: pipeline.temperatureColumn, noise: sampler.pendingNoise(vocab: vocab),
-            decodePhase: decodePhase)
+            temperature: pipeline.temperatureColumn, noise: sampler.pendingNoise(vocab: vocab))
         certifiedPlan = request
         return request
     }
