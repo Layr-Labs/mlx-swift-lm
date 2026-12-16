@@ -49,6 +49,7 @@ public enum CBv2SchedulerError: Error, Equatable, Sendable {
 /// - `numComputedTokens` — tokens fed through the model, advanced
 ///   OPTIMISTICALLY at plan time and rolled back on failure/rejection.
 public final class CBv2ScheduledRequest {
+    var prefillSlice: CBv2PrefillLayerSlice?
     public let request: CBv2Request
     /// Monotonic admission sequence — FCFS tie-break within a priority class.
     public let arrivalSeq: UInt64
@@ -291,6 +292,7 @@ public final class SchedulerV2 {
     /// the block snapping (not covered by the grid). Suppressed when
     /// `prefillChunkAlignment` is set.
     public var fixedPrefillChunkGrid: Int?
+    var mixedPrefillLayers = 0
     /// Set with `fixedPrefillChunkGrid` for models whose prompt partition must
     /// not depend on company (`CBv2ModelCapabilities.prefillPartitionIgnoresCompany`):
     /// no solo stripe arms, and every text prompt row may take a whole grid
@@ -895,8 +897,11 @@ public final class SchedulerV2 {
                 rec.prefixReusePlan?.capacityBytesForChunk(
                     start: rec.numComputedTokens,
                     count: n) ?? 0
+            // A suspended cell already owns its entire reservation.
+            if let slice = rec.prefillSlice { n = slice.width }
             var reserved =
-                capacity == nil || (reservationTokens == 0 && reservationBytes == 0)
+                rec.prefillSlice != nil || capacity == nil
+                || (reservationTokens == 0 && reservationBytes == 0)
             while !reserved {
                 do {
                     let reserveStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
@@ -1339,6 +1344,7 @@ public final class SchedulerV2 {
                     start: start,
                     count: n) ?? 0
             rec.numComputedTokens = start
+            if rec.prefillSlice != nil { continue }
             capacity?.unreserve(
                 id: id, tokens: reservationTokens, bytes: reservationBytes)
         }
@@ -1407,6 +1413,7 @@ public final class SchedulerV2 {
         if rec.status == .running { admissionHeld = false }
         running.removeAll { $0 === rec }
         waiting.removeAll { $0 === rec }
+        rec.prefillSlice = nil
         rec.status = .finished(reason)
         return rec
     }
@@ -1498,6 +1505,7 @@ public final class SchedulerV2 {
         // Full restart: keep generated tokens, recompute everything (the
         // prefix cache makes re-prefill cheap once WS-D lands).
         victim.numComputedTokens = 0
+        victim.prefillSlice = nil
         victim.prefixReusePlan = nil
         victim.prefixReplayBoundarySplits = 0
         victim.status = .preempted
@@ -1518,6 +1526,7 @@ public final class SchedulerV2 {
         running.removeAll { $0 === rec }
         admissionHeld = false
         rec.numComputedTokens = 0
+        rec.prefillSlice = nil
         rec.prefixReusePlan = nil
         rec.prefixReplayBoundarySplits = 0
         rec.status = .preempted

@@ -104,15 +104,16 @@ extension EngineLoopV2 {
             }
             mtp.recordSeedSteps(graph.seedRows.count)
 
+            let completed = work.filter { $0.rec.prefillSlice == nil }
             let step = CBv2InFlightStep(
-                assignments: work.map { (id: $0.rec.id, numTokens: $0.count) },
+                assignments: completed.map { (id: $0.rec.id, numTokens: $0.count) },
                 participants: Set(work.map(\.rec.id)),
                 sampledRows: graph.sampledRows,
                 sampledTokens: graph.sampledTokens,
                 sampledReadback: graph.sampledReadback,
                 evalTargets: graph.prefillEvalTargets,
                 computedRanges: Dictionary(
-                    uniqueKeysWithValues: work.map {
+                    uniqueKeysWithValues: completed.map {
                         ($0.rec.id, $0.start ..< ($0.start + $0.count))
                     }),
                 wallStartedNanos: wallStartedNanos)

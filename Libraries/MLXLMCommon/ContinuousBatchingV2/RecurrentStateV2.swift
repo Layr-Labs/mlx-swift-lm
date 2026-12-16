@@ -45,6 +45,9 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     public var prefillPartitionIgnoresCompany = false
     package var authenticatesCheckpointGrid = false
     package var dualTierCheckpoints = false
+
+    /// Target layers per mixed MTP turn. Zero keeps whole-cell execution.
+    package var mixedPrefillLayers = 0
     /// The sampler's argmaxes (sampled draws, greedy rows beside sampled ones,
     /// MTP verify windows) and the decode step's non-finite flags run through
     /// `CBv2ParallelArgMax` (MLX's `ArgMax` comparator and the same flag, on
@@ -603,6 +606,22 @@ public final class CBv2RecurrentRequestState {
 /// then calls `evaluate()` before submitting the arrays to MLX and later
 /// chooses exactly one of `commit()` or `rollback()` at finalization.
 public final class CBv2RecurrentStateEvaluation {
+    package var layerSlice: CBv2PrefillLayerSlice?
+
+    func resume(_ slice: CBv2PrefillLayerSlice) {
+        layerSlice = slice
+        swap(&staged, &slice.states)
+    }
+
+    func suspend(_ slice: CBv2PrefillLayerSlice) -> [MLXArray] {
+        precondition(!evaluated && !isCaptured)
+        swap(&staged, &slice.states)
+        owner.abandonBinding()
+        evaluated = true
+        return sliceRoots
+    }
+
+    private var sliceRoots: [MLXArray] = []
     private unowned let owner: CBv2RecurrentRequestState
     private let generation: UInt64
     private let input: [Int: CBv2RecurrentLayerState]
@@ -656,6 +675,7 @@ public final class CBv2RecurrentStateEvaluation {
                 "duplicate recurrent stage for layer \(modelLayerIndex)")
         }
         staged[modelLayerIndex] = CBv2RecurrentLayerState(conv: conv, ssm: ssm)
+        if layerSlice != nil { sliceRoots += [conv, ssm] }
     }
 
     /// Stage one layer's CAPTURED per-position states for an MTP verify

@@ -90,6 +90,69 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
 
     // MARK: Cuts
 
+    func testMixedLayerBudgetDistinguishesShortPromptsFromRestoredTails() {
+        XCTAssertFalse(CBv2PrefillLayerSlice.exceedsBudget(start: 0, width: 320))
+        XCTAssertTrue(CBv2PrefillLayerSlice.exceedsBudget(start: 0, width: 321))
+        for grid in [2048, 4096] {
+            XCTAssertTrue(CBv2PrefillLayerSlice.exceedsBudget(start: 0, width: grid))
+            XCTAssertFalse(CBv2PrefillLayerSlice.exceedsBudget(start: grid, width: 127))
+            XCTAssertTrue(CBv2PrefillLayerSlice.exceedsBudget(start: grid, width: 128))
+        }
+    }
+
+    func testProjectionRefusesUnpricedLayerTurnsOnBothGrids() throws {
+        for grid in [2_048, 4_096] {
+            for width in [320, 321] {
+                let s = scheduler(alignment: nil, budget: grid, chunk: grid, partialPrefills: 1)
+                s.fixedPrefillChunkGrid = grid
+                s.disarmsSoloStripe = true
+                s.projectsCheckpointGrid = true
+                s.mixedPrefillLayers = 2
+                _ = try decodingRow(s)
+                let prompt = try enqueue(s, length: width)
+                let forecast = s.firstTokenWorkProjection(for: prompt.id)
+                if width == 320 {
+                    guard case .bounded(let work, _) = forecast else {
+                        return XCTFail("a short first cell stays whole")
+                    }
+                    XCTAssertEqual(work.scheduledSteps, 1)
+                } else {
+                    XCTAssertEqual(forecast, .unbounded(reason: .unsupportedScheduler))
+                    _ = s.plan()
+                    let row = try XCTUnwrap(s.record(for: prompt.id))
+                    row.numComputedTokens = 0
+                    row.prefillSlice = CBv2PrefillLayerSlice(width: width)
+                    XCTAssertEqual(
+                        s.firstTokenWorkProjection(for: row.id),
+                        .unbounded(reason: .unsupportedScheduler))
+                }
+            }
+        }
+    }
+
+    func testSuspendedCellKeepsOneReservationAcrossRetries() throws {
+        let capacity = CBv2SchedMockCapacity(tokenLimit: 4096)
+        let scheduler = SchedulerV2(
+            config: .init(maxBatchedTokensPerStep: 2048, prefillChunkSize: 2048),
+            capacity: capacity)
+        scheduler.fixedPrefillChunkGrid = 2048
+        let prompt = try enqueue(scheduler, length: 4096)
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        let row = try XCTUnwrap(scheduler.record(for: prompt.id))
+        row.prefillSlice = CBv2PrefillLayerSlice(width: 2048)
+        row.numComputedTokens = 0
+        let retry = scheduler.plan()
+        XCTAssertEqual(tokens(retry, prompt.id), 2048)
+        XCTAssertEqual(capacity.totalReserved, 2048)
+        scheduler.rollback(retry)
+        XCTAssertEqual(row.numComputedTokens, 0)
+        XCTAssertEqual(capacity.totalReserved, 2048)
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        row.prefillSlice = nil
+        XCTAssertEqual(tokens(scheduler.plan(), prompt.id), 2048)
+        XCTAssertEqual(capacity.totalReserved, 4096)
+    }
+
     func testCellEndsAtTheGridThePromptEndOrTheRowEnd() {
         func cell(_ start: Int, prompt: Int = 600, end: Int = 600) -> Int? {
             SchedulerV2.prefillGridCell(

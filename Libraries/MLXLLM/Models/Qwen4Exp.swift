@@ -317,7 +317,17 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         return CBv2RecurrentStateSpec(layers: layers)
     }
 
+    var isQwen4A3B: Bool {
+        (modelType == "qwen4_moe_text" || modelType == "qwen4_moe")
+            && hiddenSize == 2048 && hiddenLayers == 40 && numExperts == 256
+            && numExpertsPerTok == 8
+    }
+
     public var cbv2Capabilities: CBv2ModelCapabilities {
+        cbv2Capabilities(gpu: Qwen4ExpInexactOptIn.gpuName)
+    }
+
+    func cbv2Capabilities(gpu: String) -> CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.initialRecurrentTarget
         // Lightning MTP is a native CBv2 seam (Fusion Qwen4ExpMTPModule).
         // Compact GDN replay stays off so PLE and GDN share captured stacks.
@@ -336,10 +346,17 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
-        let checkpoints = Qwen4CheckpointPolicy(modelType: modelType)
+        let checkpoints = Qwen4CheckpointPolicy(modelType: modelType, gpu: gpu)
         capabilities.authenticatesCheckpointGrid =
             capabilities.prefillPartitionIgnoresCompany && checkpoints.grid
         capabilities.dualTierCheckpoints = checkpoints.dualTier
+        if capabilities.prefillPartitionIgnoresCompany, isQwen4A3B {
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
+            let defaultLayers =
+                Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu) ? 2 : 0
+            let layers = raw.flatMap(Int.init) ?? defaultLayers
+            capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
+        }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
         capabilities.topKFirstDrawVocabulary =
             Qwen4ExpTopKFirstDraw.applies(modelType: modelType) ? vocabularySize : 0
@@ -2549,9 +2566,12 @@ final class Qwen4ExpTextModelInner: Module {
         precondition(
             caches.count == layers.filter({ !$0.isLinear }).count,
             "Qwen4 CBv2 requires only QSA caches")
-        var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
-        }
+        let slice = recurrentState.first?.layerSlice
+        var hiddenStates =
+            slice?.pending?.0
+            ?? Qwen4ExpDecodeProfile.stage("embed+mask") {
+                embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            }
         let layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
@@ -2565,7 +2585,22 @@ final class Qwen4ExpTextModelInner: Module {
             Qwen4ExpDecodeProfile.dumpDirectory == nil
             || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
-        for (modelLayerIndex, layer) in layers.enumerated() {
+        if let slice, let pending = slice.pending {
+            residual = .pending(branch: pending.0, hyper: pending.1, injection: pending.2)
+            attentionIndex = slice.attention
+            slice.pending = nil
+        }
+        let first = slice?.next ?? 0
+        for modelLayerIndex in first ..< layers.count {
+            if let slice, modelLayerIndex - first >= slice.limit,
+                case .pending(let branch, let hyper, let injection) = residual
+            {
+                slice.pending = (branch, hyper, injection)
+                slice.next = modelLayerIndex
+                slice.attention = attentionIndex
+                return branch
+            }
+            let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
                 attentionCache = nil
@@ -3654,6 +3689,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
+        if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             model.hyperConnectionMixer.mix(residual)
         }

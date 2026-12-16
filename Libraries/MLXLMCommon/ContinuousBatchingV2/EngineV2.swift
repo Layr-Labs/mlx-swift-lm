@@ -955,6 +955,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 schedulerConfig.resolvedSoloPrefillStripeTokens(isMultimodal: false)
                 ?? schedulerConfig.prefillChunkSize
             scheduler.disarmsSoloStripe = true
+            if mtpDriver != nil,
+                scheduler.fixedPrefillChunkGrid == 2048 || scheduler.fixedPrefillChunkGrid == 4096
+            {
+                scheduler.mixedPrefillLayers = modelCapabilities.mixedPrefillLayers
+            }
         }
         if schedulerConfig.mixedStepPrefillTokenCap == nil,
             let raw = ProcessInfo.processInfo.environment[

@@ -5,6 +5,45 @@
 import Foundation
 import MLX
 
+/// One reserved cell. Only the final slice advances the prompt frontier.
+package final class CBv2PrefillLayerSlice {
+    // On both A3B grids 320 stayed under 60 ms; 352 crossed it on the 2K grid.
+    // Suffixes may also gather restored history.
+    static func exceedsBudget(start: Int, width: Int) -> Bool {
+        start == 0 ? width > 320 : width >= 128
+    }
+
+    let width: Int
+    let diagnosticOffset: Int
+    var inputs: MLXArray?
+    var states: [Int: CBv2RecurrentLayerState] = [:]
+    package var limit = 0
+    package var next = 0
+    package var attention = 0
+    package var pending: (MLXArray, MLXArray, MLXArray)?
+
+    init(width: Int, diagnosticOffset: Int = 0) {
+        self.width = width
+        self.diagnosticOffset = diagnosticOffset
+    }
+
+    func appendSubmissionRoots(
+        _ residual: (MLXArray, MLXArray, MLXArray), recurrent: [MLXArray],
+        caches: [CBv2AttendingLayerCache], to roots: inout [MLXArray]
+    ) {
+        roots += [residual.0, residual.1, residual.2]
+        roots += recurrent
+        // A seed-only neighbor won't collect the prompt's later write fence or sidecars.
+        for cache in caches {
+            if let paged = cache as? PagedLayerCache {
+                roots += paged.innerState(suspendedPrefill: true)
+            } else if let kv = cache as? KVCache {
+                roots += kv.innerState()
+            }
+        }
+    }
+}
+
 struct CBv2MTPRowWork {
     let rec: CBv2ScheduledRequest
     let start: Int
@@ -423,11 +462,15 @@ extension EngineLoopV2 {
             && work.filter { !$0.isDecode && $0.samples }.count == 1
         for row in work where !row.isDecode && row.carry == nil {
             let rec = row.rec
-            let slice = rec.tokens[row.start ..< row.start + row.count]
-            let inputs = MLXArray(slice.map(Int32.init)).reshaped([1, row.count])
+            let inputs =
+                rec.prefillSlice?.inputs
+                ?? MLXArray(
+                    rec.tokens[row.start ..< row.start + row.count].map(Int32.init)
+                ).reshaped([1, row.count])
             let caches = eagerCaches(rowStates: [kvStates[rec.id]!])
             let diagnosticOffset =
-                logitDiagnostic == nil ? 0 : Self.positionOffset(kvStates[rec.id]!)
+                rec.prefillSlice?.diagnosticOffset
+                ?? (logitDiagnostic == nil ? 0 : Self.positionOffset(kvStates[rec.id]!))
             let requirement: CBv2PrefillRequirement =
                 row.samples ? .lastPositionLogits : .evaluationOnly
             let output: MLXArray
@@ -438,10 +481,12 @@ extension EngineLoopV2 {
             // rides the same binding (mirrors `executeMixed`).
             let multimodal = multimodalByID[rec.id]
             let visionChunk = multimodal?.hasSpans(start: row.start, count: row.count) ?? false
-            rec.stampPrefillChunkLaunch(
-                tokens: row.count, packed: false, vision: visionChunk,
-                stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
-                launchNanos: launchNanos)
+            if rec.prefillSlice == nil {
+                rec.stampPrefillChunkLaunch(
+                    tokens: row.count, packed: false, vision: visionChunk,
+                    stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
+                    launchNanos: launchNanos)
+            }
             if visionChunk, let multimodal {
                 let forward = try multimodalChunkForward(
                     tokens: inputs, start: row.start, count: row.count,
@@ -485,6 +530,22 @@ extension EngineLoopV2 {
                 }
                 let positions = rec.request.positionState?.promptSlice(
                     row.start ..< row.start + row.count)
+                let stride = scheduler.mixedPrefillLayers
+                let sharing = stride > 0 && work.contains { $0.isDecode || $0.carry != nil }
+                if rec.prefillSlice != nil
+                    || (sharing
+                        && CBv2PrefillLayerSlice.exceedsBudget(start: row.start, width: row.count)
+                        && positions == nil
+                        && multimodal == nil
+                        && CBv2NativePagedMTPWork.current == nil)
+                {
+                    let slice =
+                        rec.prefillSlice
+                        ?? CBv2PrefillLayerSlice(
+                            width: row.count, diagnosticOffset: diagnosticOffset)
+                    slice.limit = sharing ? stride : Int.max
+                    evaluation.resume(slice)
+                }
                 let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: positions) {
                     try checkedModelForward(phase: .prefill) {
                         recurrentModel.forwardWithHiddenForPrefill(
@@ -492,6 +553,19 @@ extension EngineLoopV2 {
                             positionIds: positions, requirement: requirement)
                     }
                 }
+                if let slice = evaluation.layerSlice, let pending = slice.pending {
+                    slice.inputs = inputs
+                    rec.prefillSlice = slice
+                    rec.timing.prefillLayerSuspensions &+= 1
+                    rec.numComputedTokens = row.start
+                    // Submit with this turn's decode. Its readback is the fence;
+                    // don't also synchronously eval the suspended prompt.
+                    slice.appendSubmissionRoots(
+                        pending, recurrent: evaluation.suspend(slice), caches: caches,
+                        to: &cacheInnerState)
+                    continue
+                }
+                rec.prefillSlice = nil
                 output = narrowPrefillOutput(forward.logits, requirement: requirement)
                 observedHidden = forward.lastHidden
                 do {
@@ -556,7 +630,8 @@ extension EngineLoopV2 {
                     let packet = makeLogitDiagnostic(
                         logits: output[0], requestID: rec.id, outputIndex: rec.generatedTokenCount,
                         phase: "prefill", batchIndex: 0, batchSize: 1,
-                        seedToken: slice.last, cacheOffset: diagnosticOffset)
+                        seedToken: rec.tokens[row.start + row.count - 1],
+                        cacheOffset: diagnosticOffset)
                 {
                     diagnostics.append(packet)
                 }

@@ -348,6 +348,11 @@ extension SchedulerV2 {
         guard record(for: id) != nil else {
             return .unbounded(reason: .targetMissing)
         }
+        // A suspended row already owns its reservation, but its unfinished
+        // layers are absent from the in-flight completed assignments.
+        if running.contains(where: { $0.prefillSlice != nil }) {
+            return .unbounded(reason: .unsupportedScheduler)
+        }
         // A grid cell that did not fit holds a first claim on the next step
         // (`prefillChunkAlignment`); the projection does not model the claim.
         guard prefillChunkAlignment == nil || deferredBlockRequestID == nil else {
@@ -1330,6 +1335,17 @@ extension SchedulerV2 {
                 guard decodeReadyIDs.allSatisfy({ decoded.contains($0) }) else {
                     return .unbounded(reason: .invalidProjectionAssignment)
                 }
+            }
+            // The token-only forecast cannot bound repeated layer turns.
+            // A one-token prompt tail can also be an MTP seed beside a cell.
+            if mixedPrefillLayers > 0, assignments.count > 1,
+                assignments.contains(where: { $0.decodeCount > 0 || $0.count == 1 }),
+                assignments.contains(where: {
+                    CBv2PrefillLayerSlice.exceedsBudget(
+                        start: $0.startComputedTokens, width: $0.prefillCount)
+                })
+            {
+                return .unbounded(reason: .unsupportedScheduler)
             }
             for assignment in assignments {
                 guard

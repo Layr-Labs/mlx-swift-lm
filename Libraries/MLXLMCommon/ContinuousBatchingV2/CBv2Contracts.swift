@@ -1112,6 +1112,8 @@ public struct CBv2RequestTiming: Sendable, Equatable {
     public var capacityRequeues: UInt32 = 0
     /// Prefill chunk forwards launched for this row (all shapes).
     public var prefillChunks: UInt32 = 0
+    /// Layer-group yields before a mixed MTP prompt cell completed.
+    public var prefillLayerSuspensions: UInt32 = 0
     /// Of `prefillChunks`, those that rode a rectangular `[B, chunk]` cohort.
     public var packedPrefillChunks: UInt32 = 0
     /// Of `prefillChunks`, those carrying image spans.
