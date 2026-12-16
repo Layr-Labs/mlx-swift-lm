@@ -64,7 +64,8 @@ enum Qwen4ExpCompiledMoE {
 }
 
 /// The E256/K8 router's precise softmax and the row-owned top-8 finalizer in
-/// one launch for 1...16 BF16 logit rows. The softmax is MLX's
+/// one launch for 1...16 BF16 logit rows, and for wider prompt-window rows
+/// under `DARKBLOOM_QWEN4_ROUTER_PREFILL=1`. The softmax is MLX's
 /// `block_softmax_precise` for a 256-wide row (64 threads, four values a
 /// lane in float, `fast::exp`, two SIMD reductions, `T(e * (1 / sum))`),
 /// written to threadgroup memory at the activation dtype; the selection
@@ -74,16 +75,36 @@ enum Qwen4ExpCompiledMoE {
 /// and scores. Diagnostic only: `DARKBLOOM_QWEN4_FUSED_ROUTER=0`.
 enum Qwen4ExpFusedRouter {
     static let flag = "DARKBLOOM_QWEN4_FUSED_ROUTER"
+    static let prefillFlag = "DARKBLOOM_QWEN4_ROUTER_PREFILL"
 
     static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }
 
+    /// Exact-`1` opt-in for prompt-window rows wider than the 16-row lane.
+    static func prefillEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[prefillFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "1"
+    }
+
     static let enabledByEnvironment = enabled()
+    static let prefillEnabledByEnvironment = prefillEnabled()
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var enabledOverride: Bool?
+    @TaskLocal static var prefillOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+    static var isPrefillEnabled: Bool { prefillOverride ?? prefillEnabledByEnvironment }
+
+    private static let prefillLock = NSLock()
+    nonisolated(unsafe) private static var prefillCalls = 0
+
+    /// Prompt-window launches taken by `apply` (test witness).
+    static func prefillCallCount() -> Int { prefillLock.withLock { prefillCalls } }
+    static func resetPrefillCallCount() { prefillLock.withLock { prefillCalls = 0 } }
 
     /// `(ids, scores)` `[..., 8]` from router logits `[..., 256]`; nil where
     /// not covered.
@@ -91,7 +112,9 @@ enum Qwen4ExpFusedRouter {
         guard isEnabled, logits.dtype == .bfloat16, logits.ndim >= 1, logits.dim(-1) == 256
         else { return nil }
         let rows = logits.size / 256
-        guard rows >= 1, rows <= 16 else { return nil }
+        let prefill = rows > 16 && isPrefillEnabled
+        guard rows >= 1, rows <= 16 || prefill else { return nil }
+        if prefill { prefillLock.withLock { prefillCalls += 1 } }
         let outputs = kernel(
             [logits],
             grid: (rows * 64, 1, 1),
@@ -100,6 +123,15 @@ enum Qwen4ExpFusedRouter {
             outputDTypes: [.uint32, .bfloat16])
         let shape = Array(logits.shape.dropLast()) + [8]
         return (outputs[0].reshaped(shape), outputs[1].reshaped(shape))
+    }
+
+    /// Prompt-window rows (`rows > 16`) only; nil outside the opt-in or the
+    /// A3B router lane.
+    static func applyPrefill(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray)? {
+        guard isEnabled, isPrefillEnabled, logits.dtype == .bfloat16, logits.ndim >= 1,
+            logits.dim(-1) == 256, logits.size / 256 > 16
+        else { return nil }
+        return apply(logits)
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -224,6 +256,19 @@ enum Qwen4ExpFusedRouter {
             }
             """,
         ensureRowContiguous: true)
+}
+
+/// Prompt-window router at the A3B E256/K8 geometry: the fused exact launch
+/// when the opt-in covers the rows, else the parent precise softmax and stock
+/// top-8 route.
+enum Qwen4ExpPrefillRouter {
+    static func route(_ logits: MLXArray) -> (expertIDs: MLXArray, routeScores: MLXArray) {
+        if let fused = Qwen4ExpFusedRouter.applyPrefill(logits) {
+            return (fused.expertIDs, fused.routeScores)
+        }
+        let probabilities = MLX.softmax(logits, axis: -1, precise: true)
+        return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
+    }
 }
 
 /// The unquantized BF16 router projection `x @ W^T` of one request's 1...16
