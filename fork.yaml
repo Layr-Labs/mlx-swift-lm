@@ -165,6 +165,9 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
+            A Foundation-only allocator cache/graph memory proof model, verifier and receipt schema
+            (`CBv2AllocatorGraphMemoryProof`, default inert, no engine call site) backs the
+            deterministic and GPU-lane evidence harness in `benchmarks/allocator-graph-memory-proof`.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -173,6 +176,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-allocator-graph-memory-proof.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
