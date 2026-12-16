@@ -1271,11 +1271,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         // (kept), or nothing (dropped); the decoding row's went at its first step.
         XCTAssertEqual(kept.mirrorBytesAfterSteps, [2 * 60 * 64 * 2, 2 * 60 * 64 * 2])
         XCTAssertEqual(dropped.mirrorBytesAfterSteps, [0, 0])
-        XCTAssertEqual(dropped.gathers, 2, "dropped: chunk 2 reseeds, final chunk gathers directly")
-        XCTAssertEqual(
-            dropped.taken, 1 + 2,
-            "dropped: chunks 1 and 2 mirror; final chunk without a mirror refuses a throwaway mirror"
-        )
+        XCTAssertEqual(dropped.gathers, 2, "dropped: chunks 2 and 3 reseed")
+        XCTAssertEqual(dropped.taken, 1 + 3, "dropped: a new mirror for every chunk")
         let keys = concatenated(chunks.map(\.0), axis: 2)
         let values = concatenated(chunks.map(\.1), axis: 2)
         assertBits(kept.views, keys, values, "kept")
@@ -1354,11 +1351,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         // first write.
         XCTAssertEqual(kept.mirrorBytesAfterSteps, [2 * 60 * 64 * 2, 2 * 60 * 64 * 2])
         XCTAssertEqual(dropped.mirrorBytesAfterSteps, [0, 0])
-        XCTAssertEqual(dropped.gathers, 2, "dropped: chunk 2 reseeds, final chunk gathers directly")
-        XCTAssertEqual(
-            dropped.taken, 1 + 2,
-            "dropped: chunks 1 and 2 mirror; final chunk without a mirror refuses a throwaway mirror"
-        )
+        XCTAssertEqual(dropped.gathers, 2, "dropped: chunks 2 and 3 reseed")
+        XCTAssertEqual(dropped.taken, 1 + 3, "dropped: a new mirror for every chunk")
         let keys = concatenated(chunks.map(\.0), axis: 2)
         let values = concatenated(chunks.map(\.1), axis: 2)
         assertBits(kept.views, keys, values, "kept")
@@ -1603,98 +1597,10 @@ extension Qwen4PrefillMirrorTests {
             views, concatenated(chunks.map(\.0), axis: 2), concatenated(chunks.map(\.1), axis: 2),
             "refused by admission")
     }
+}
 
-    /// A single/final warm-hit suffix chunk (`row.absoluteOffset > 0` and
-    /// `row.absoluteOffset + L >= row.admittedPromptLength`) without an
-    /// existing mirror must refuse mirror arming (even when another concurrent
-    /// row holds a kept mirror on the same cache), while a multi-chunk warm
-    /// suffix or a multi-chunk cold prompt whose mirror was already created
-    /// continues to admit it.
-    func testFinalWarmSuffixWithoutMirrorRefusesArming() throws {
-        let model = model()
-        let (backend, rows, caches) = try chargedCaches(model, prompts: [60, 80, 96])
-        defer {
-            Stream.gpu.synchronize()
-            for cache in caches { cache.setRows([]) }
-            for row in rows { backend.release(row) }
-        }
-        let cache = caches[0]
-        let prefix60 = randomKV(60, 405)
-        let kv20 = randomKV(20, 411)
-
-        // Row 1: restored warm prefix at offset 60, final 20-token suffix completes prompt 80.
-        try bind(caches, rows[1])
-        let warmFinal = try XCTUnwrap(rows[1][0] as? PagedSequenceKV)
-        warmFinal.write(keys: prefix60.0.squeezed(axis: 0), values: prefix60.1.squeezed(axis: 0))
-        eval(cache.innerState())
-        XCTAssertFalse(
-            Qwen4ExpPrefillMirror.admits(
-                cache, keys: kv20.0, charged: true, environment: [:],
-                physicalMemory: 64 << 30))
-        XCTAssertFalse(
-            Qwen4ExpPrefillMirror.admits(
-                cache, keys: kv20.0, charged: false, environment: [:],
-                physicalMemory: 64 << 30))
-
-        // Row 2: restored warm prefix at offset 60, non-final 20-token chunk (80 < 96) admits.
-        try bind(caches, rows[2])
-        let warmMulti = try XCTUnwrap(rows[2][0] as? PagedSequenceKV)
-        warmMulti.write(keys: prefix60.0.squeezed(axis: 0), values: prefix60.1.squeezed(axis: 0))
-        eval(cache.innerState())
-        XCTAssertTrue(
-            Qwen4ExpPrefillMirror.admits(
-                cache, keys: kv20.0, charged: true, environment: [:],
-                physicalMemory: 64 << 30))
-
-        // Row 0: multi-chunk cold prompt (60 = 20 + 20 + 20) builds a mirror on
-        // chunk 0; while Row 0's mirror is live (`prefillMirrorBytes > 0`),
-        // Row 1's final warm suffix STILL refuses arming, whereas Row 0's own
-        // final chunk reuses its live mirror.
-        let ledger = ReservationLedger()
-        try PagedLayerCache.$qwen4MirrorReservationOverride.withValue({ try ledger.reserve($0) }) {
-            let coldChunks = (0 ..< 3).map { randomKV(20, 421 + 2 * UInt64($0)) }
-            try bind(caches, rows[0])
-            Qwen4ExpPrefillMirror.arm(cache, keys: coldChunks[0].0, charged: true, environment: [:])
-            XCTAssertTrue(cache.prefillMirrorAllowed)
-            _ = cache.updateKVAndAdvanceOffsets(keys: coldChunks[0].0, values: coldChunks[0].1)
-            XCTAssertGreaterThan(cache.prefillMirrorBytes, 0)
-
-            try bind(caches, rows[1])
-            XCTAssertFalse(
-                Qwen4ExpPrefillMirror.admits(
-                    cache, keys: kv20.0, charged: true, environment: [:],
-                    physicalMemory: 64 << 30),
-                "another row's mirror must not arm a final warm suffix")
-
-            try bind(caches, rows[0])
-            for chunk in coldChunks.dropFirst() {
-                Qwen4ExpPrefillMirror.arm(cache, keys: chunk.0, charged: true, environment: [:])
-                XCTAssertTrue(cache.prefillMirrorAllowed)
-                _ = cache.updateKVAndAdvanceOffsets(keys: chunk.0, values: chunk.1)
-            }
-            XCTAssertEqual(cache.prefillMirrorChunks, 3)
-            XCTAssertEqual(cache.prefillHistoryGathers, 0)
-        }
-    }
-
-    /// Short warm-hit suffixes (`L` in `7...64` at `offset >= 16_384` with
-    /// `L * 2051 < offset + L`) tile `Qwen4ExpCompactQSA.attend` in `<= 6`-token
-    /// micro-batches, staying bit-exact with full-history native sparse GQA
-    /// while avoiding any full-history paged gather or mirror allocation.
-    func testTiledCompactQSAEligibilityAndBitExactness() throws {
-        XCTAssertEqual(Qwen4ExpCompactQSA.tiledSuffixMaxQueryTokens, 64)
-        XCTAssertEqual(Qwen4ExpCompactQSA.tiledSuffixMinOffset, 16_384)
-        XCTAssertFalse(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 16_383, width: 7))
-        XCTAssertFalse(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 16_384, width: 6))
-        XCTAssertTrue(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 16_384, width: 7))
-        XCTAssertFalse(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 16_384, width: 8))
-        XCTAssertTrue(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 32_768, width: 15))
-        XCTAssertTrue(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 65_536, width: 31))
-        XCTAssertFalse(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 65_536, width: 32))
-        XCTAssertTrue(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 70_000, width: 32))
-        XCTAssertTrue(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 200_000, width: 64))
-        XCTAssertFalse(Qwen4ExpCompactQSA.tiledSuffixEligible(offset: 200_000, width: 65))
-
+extension Qwen4PrefillMirrorTests {
+    func testPrefillSuffixDeclinesCompactVerifyBeforePageWrites() throws {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
 
@@ -1733,9 +1639,6 @@ extension Qwen4PrefillMirrorTests {
             ).asType(.bfloat16)
             eval(prefixK, prefixV, suffixQ, suffixK, suffixV, indexQueries, pooled)
 
-            let fullK = concatenated([prefixK, suffixK], axis: 2)
-            let fullV = concatenated([prefixV, suffixV], axis: 2)
-            var tiledOutputs: [Bool: [UInt32]] = [:]
             for selectorV2 in [false, true] {
                 let rows = try backend.makeSequenceState(
                     layerKinds: backend.layerKinds, promptLength: total, maxLength: maxLength)
@@ -1757,7 +1660,7 @@ extension Qwen4PrefillMirrorTests {
                 cache.qwen4PooledIndexBlocks = total / 4
                 let gathersBefore = cache.prefillHistoryGathers
 
-                let tiled = try XCTUnwrap(
+                XCTAssertNil(
                     Qwen4ExpCompactQSA.attend(
                         queries: suffixQ, keys: suffixK, values: suffixV,
                         indexQueries: indexQueries,
@@ -1766,32 +1669,9 @@ extension Qwen4PrefillMirrorTests {
                         decodeSelector: true, selectorV2: selectorV2, fusedGather: true,
                         decodeCore: true, decodeQK: true,
                         incrementalDecode: false, environment: [:]))
-                eval([tiled] + cache.innerState())
-                XCTAssertEqual(row.absoluteOffset, total)
-                XCTAssertEqual(
-                    cache.prefillHistoryGathers, gathersBefore, "zero full-history gather")
-                XCTAssertEqual(cache.prefillMirrorBytes, 0, "zero mirror allocation")
-
-                let selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
-                    indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: total,
-                    indexerHeadDim: 128, maxBlocks: total / 4, blockBudget: 512, ratio: 4,
-                    decodeSelector: true, selectorV2: selectorV2)
-                let reference = try XCTUnwrap(
-                    Qwen4ExpNativeSparseGQA.attend(
-                        queries: suffixQ, keys: fullK, values: fullV,
-                        selectedBlocks: selected, qOffset: item.offset, outputPartitions: 1))
-                eval(reference)
-                let tiledBits = Qwen4ExpKernelSupport.bitPatterns(tiled)
-                tiledOutputs[selectorV2] = tiledBits
-                XCTAssertEqual(
-                    tiledBits,
-                    Qwen4ExpKernelSupport.bitPatterns(reference),
-                    "offset=\(item.offset) width=\(item.width) selectorV2=\(selectorV2)")
+                XCTAssertEqual(row.absoluteOffset, item.offset)
+                XCTAssertEqual(cache.prefillHistoryGathers, gathersBefore)
             }
-            XCTAssertEqual(
-                tiledOutputs[true], tiledOutputs[false],
-                "selectorV2 parity offset=\(item.offset) width=\(item.width)")
-            Memory.clearCache()
         }
     }
 }
