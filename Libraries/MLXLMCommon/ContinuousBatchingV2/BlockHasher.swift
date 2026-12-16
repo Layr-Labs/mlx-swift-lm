@@ -42,7 +42,9 @@ public struct CBv2BlockHasher: Sendable, Equatable {
         return ["1", "true", "on", "yes"].contains(raw ?? "")
     }
 
-    public static let mediaBlockKeysDefaultEnabled = mediaBlockKeysEnabled()
+    public static var mediaBlockKeysDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.mediaBlockKeys)
+    }
 
     /// Tokens per block. 256 matches the legacy checkpoint tier and the
     /// coarsest common divisor of the fleet's checkpoint ladders.
@@ -220,7 +222,6 @@ public struct CBv2BlockHasher: Sendable, Equatable {
         withUnsafeBytes(of: &bigEndian) { output.append(contentsOf: $0) }
     }
 }
-
 
 /// Media identity folded into a media-aware block chain: the provider's
 /// 32-byte identity digest (evaluated embeddings, spans, attention and

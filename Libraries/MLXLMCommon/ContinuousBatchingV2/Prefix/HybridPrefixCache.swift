@@ -48,7 +48,9 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "on", "yes"].contains(raw ?? "")
     }
-    public static let promptEndSubBlockDefaultEnabled = promptEndSubBlockEnabled()
+    public static var promptEndSubBlockDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.recurrentPromptEnd)
+    }
 
     public let config: CBv2HybridPrefixCacheConfig
     private let lock = NSLock()
@@ -479,7 +481,8 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                                 where checkpoint.mediaIdentity != nil
                                     && checkpoint.mediaTargetOnly
                                     && (checkpoint.mediaFirstTokenOffset.map {
-                                        checkpoint.position <= $0 && checkpoint.position <= shared.through
+                                        checkpoint.position <= $0
+                                            && checkpoint.position <= shared.through
                                     } ?? false)
                                 {
                                     sharedIndex.insert(

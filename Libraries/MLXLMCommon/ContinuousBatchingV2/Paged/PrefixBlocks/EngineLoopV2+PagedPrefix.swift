@@ -16,11 +16,12 @@ extension EngineLoopV2 {
     func residentReusePlan(
         for match: CBv2PagedPrefixMatch, request: CBv2Request
     ) -> CBv2PrefixReusePlan? {
-        guard let plan = prefixReuseCapability.plan(
-            matchedBoundary: match.matchedTokens,
-            maximumSequenceLength: request.promptTokens.count + max(request.maxTokens, 1),
-            nominalFullKVBytesPerToken: nominalFullKVBytesPerToken,
-            reserveFullSequenceTokens: scheduler.reserveFullSequenceTokens),
+        guard
+            let plan = prefixReuseCapability.plan(
+                matchedBoundary: match.matchedTokens,
+                maximumSequenceLength: request.promptTokens.count + max(request.maxTokens, 1),
+                nominalFullKVBytesPerToken: nominalFullKVBytesPerToken,
+                reserveFullSequenceTokens: scheduler.reserveFullSequenceTokens),
             plan.prefillTokensSaved > 0
         else { return nil }
         return plan
@@ -105,7 +106,7 @@ extension EngineLoopV2 {
             let rec = scheduler.record(for: requestID),
             let state = explicitState ?? kvStates[requestID],
             rec.request.allowsSharedPrefixCache,
-            (rec.request.multimodal == nil || cursor.mediaKey != nil)
+            rec.request.multimodal == nil || cursor.mediaKey != nil
         else { return }
 
         let safeEnd = min(max(0, safeComputedEnd), rec.tokens.count)

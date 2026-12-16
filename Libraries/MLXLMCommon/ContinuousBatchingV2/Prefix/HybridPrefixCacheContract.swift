@@ -218,6 +218,22 @@ struct CBv2RecurrentCheckpointGeometry {
         return stride > 0 && position % stride == 0 && (block <= 0 || position % block == 0)
     }
 
+    /// Opt-in prompt-end sub-block capture is sound only for a model whose
+    /// prefill output is partition-independent (`chunkGrid == nil`). A grid
+    /// model's shorter final partial range is deliberately accepted by
+    /// `record` but is not a restore boundary: restoring a state computed
+    /// under that partial chunk would continue from a different partition.
+    static func shouldCapturePromptEndSubBlock(
+        geometry: CBv2RecurrentCheckpointGeometry, range: Range<Int>, cap: Int,
+        promptLength: Int, chunkGrid: Int?, enabled: Bool, boundaryCaptured: Bool
+    ) -> Bool {
+        guard enabled, !boundaryCaptured, chunkGrid == nil, geometry.isArmed,
+            !range.isEmpty, range.upperBound == promptLength,
+            !isRecurrentBoundary(range.upperBound, chunkSize: cap)
+        else { return false }
+        return true
+    }
+
     private mutating func disarm(_ reason: DisarmReason) -> Bool {
         isArmed = false
         disarmReason = reason
