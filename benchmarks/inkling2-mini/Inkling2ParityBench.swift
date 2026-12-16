@@ -73,7 +73,7 @@ func tokenSHA256(_ tokens: [Int]) -> String {
     return digest.map { String(format: "%02x", $0) }.joined()
 }
 
-struct LogprobBitRecord: Equatable {
+struct LogprobBitRecord: Equatable, Sendable {
     let token: Int
     let logprobBits: UInt32
     let topTokens: [Int]
@@ -363,13 +363,81 @@ final class BenchCompleteCheckpointStore: CBv2CompletePrefixCache, @unchecked Se
 
 // MARK: - Engine Execution Helpers
 
+enum StreamTerminationError: Error, Equatable, CustomStringConvertible {
+    case missingFinishEvent(context: String)
+    case unexpectedFinishReason(context: String, reason: CBv2FinishReason)
+
+    var description: String {
+        switch self {
+        case .missingFinishEvent(let context):
+            return "Error: \(context) stream ended without a .finished event."
+        case .unexpectedFinishReason(let context, let reason):
+            return "Error: \(context) terminated unsuccessfully with finish reason \(reason)."
+        }
+    }
+}
+
+struct CollectedEventStream: Sendable {
+    let tokens: [Int]
+    let logprobs: [LogprobBitRecord]
+    let stamps: [Double]
+    let finishReason: CBv2FinishReason
+}
+
+func validateSuccessfulFinishReason(
+    _ finishReason: CBv2FinishReason?, context: String
+) throws -> CBv2FinishReason {
+    guard let reason = finishReason else {
+        throw StreamTerminationError.missingFinishEvent(context: context)
+    }
+    switch reason {
+    case .stop, .length:
+        return reason
+    case .cancelled, .error, .terminal:
+        throw StreamTerminationError.unexpectedFinishReason(context: context, reason: reason)
+    }
+}
+
+func collectVerifiedEventStream(
+    _ stream: AsyncStream<CBv2Event>,
+    start: ContinuousClock.Instant,
+    context: String,
+    captureLogprobs: Bool = false
+) async throws -> CollectedEventStream {
+    var tokens: [Int] = []
+    var logprobs: [LogprobBitRecord] = []
+    var stamps: [Double] = []
+    var finishReason: CBv2FinishReason?
+    for await event in stream {
+        switch event {
+        case .delta(_, let newTokens, let newLogprobs):
+            let now = elapsedSeconds(since: start)
+            for t in newTokens {
+                stamps.append(now)
+                tokens.append(t)
+            }
+            if captureLogprobs, let newLogprobs {
+                logprobs.append(contentsOf: newLogprobs.map(LogprobBitRecord.init))
+            }
+        case .finished(let reason, _):
+            finishReason = reason
+        }
+    }
+    let verified = try validateSuccessfulFinishReason(finishReason, context: context)
+    return CollectedEventStream(
+        tokens: tokens,
+        logprobs: logprobs,
+        stamps: stamps,
+        finishReason: verified)
+}
+
 struct RunResult {
     let tokens: [Int]
     let logprobs: [LogprobBitRecord]
     let stamps: [Double]
     let ttft: Double
     let totalSeconds: Double
-    let finishReason: CBv2FinishReason?
+    let finishReason: CBv2FinishReason
     let mtpMetrics: CBv2MTPMetrics?
     let peakMemBytes: Int
     let activeMemBytes: Int
@@ -475,27 +543,14 @@ func runSingleRequest(
 
     Memory.peakMemory = 0
     let start = ContinuousClock.now
-    var stamps: [Double] = []
-    var tokens: [Int] = []
-    var logprobs: [LogprobBitRecord] = []
-    var finishReason: CBv2FinishReason?
+    let collected: CollectedEventStream
     do {
         let stream = try engine.submit(request)
-        for await event in stream {
-            switch event {
-            case .delta(_, let newTokens, let newLogprobs):
-                let now = elapsedSeconds(since: start)
-                for t in newTokens {
-                    stamps.append(now)
-                    tokens.append(t)
-                }
-                if let newLogprobs {
-                    logprobs.append(contentsOf: newLogprobs.map(LogprobBitRecord.init))
-                }
-            case .finished(let reason, _):
-                finishReason = reason
-            }
-        }
+        collected = try await collectVerifiedEventStream(
+            stream,
+            start: start,
+            context: "single_request(\(drafter == nil ? "target" : "dspark"))",
+            captureLogprobs: true)
     } catch {
         await engine.shutdown()
         throw error
@@ -507,12 +562,12 @@ func runSingleRequest(
     let footprint = physFootprintBytes()
     await engine.shutdown()
     return RunResult(
-        tokens: tokens,
-        logprobs: logprobs,
-        stamps: stamps,
-        ttft: stamps.first ?? totalSeconds,
+        tokens: collected.tokens,
+        logprobs: collected.logprobs,
+        stamps: collected.stamps,
+        ttft: collected.stamps.first ?? totalSeconds,
         totalSeconds: totalSeconds,
-        finishReason: finishReason,
+        finishReason: collected.finishReason,
         mtpMetrics: metrics,
         peakMemBytes: peak,
         activeMemBytes: active,
@@ -573,26 +628,29 @@ func runConcurrentBatch(
         let lastStamp: Double
     }
 
-    let stats: [ReqStat] = await withTaskGroup(of: ReqStat.self) { group in
-        for stream in streams {
-            group.addTask {
-                var count = 0
-                var first = -1.0
-                var last = 0.0
-                for await event in stream {
-                    if case .delta(_, let newTokens, _) = event {
-                        let now = elapsedSeconds(since: start)
-                        if first < 0 && !newTokens.isEmpty { first = now }
-                        count += newTokens.count
-                        last = now
-                    }
+    let roleLabel = drafter == nil ? "target" : "dspark"
+    let stats: [ReqStat]
+    do {
+        stats = try await withThrowingTaskGroup(of: ReqStat.self) { group in
+            for (idx, stream) in streams.enumerated() {
+                group.addTask {
+                    let collected = try await collectVerifiedEventStream(
+                        stream,
+                        start: start,
+                        context: "concurrent_batch(\(roleLabel),c=\(c),req=\(idx + 1))")
+                    let first = collected.stamps.first ?? 0.0
+                    let last = collected.stamps.last ?? first
+                    return ReqStat(
+                        count: collected.tokens.count, firstStamp: first, lastStamp: last)
                 }
-                return ReqStat(count: count, firstStamp: first < 0 ? last : first, lastStamp: last)
             }
+            var out: [ReqStat] = []
+            for try await s in group { out.append(s) }
+            return out
         }
-        var out: [ReqStat] = []
-        for await s in group { out.append(s) }
-        return out
+    } catch {
+        await engine.shutdown()
+        throw error
     }
     let wall = elapsedSeconds(since: start)
     let minFirst = stats.map(\.firstStamp).min() ?? 0
@@ -909,7 +967,7 @@ struct Inkling2ParityBench {
             selfTestRequested: selfTestRequested)
     }
 
-    static func runSelfTest() -> Bool {
+    static func runSelfTest() async -> Bool {
         var failures: [String] = []
         func check(_ cond: Bool, _ msg: String) {
             if !cond { failures.append(msg) }
@@ -1014,18 +1072,82 @@ struct Inkling2ParityBench {
         check(computeDecodeTokS(stamps: [1.0, 2.0]) > 0.9, "2 stamps must compute positive tok/s")
         let emptyResult = RunResult(
             tokens: [], logprobs: [], stamps: [], ttft: 0.1, totalSeconds: 0.2,
-            finishReason: nil, mtpMetrics: nil, peakMemBytes: 0, activeMemBytes: 0,
+            finishReason: .length, mtpMetrics: nil, peakMemBytes: 0, activeMemBytes: 0,
             footprintBytes: 0)
         let oneTokResult = RunResult(
             tokens: [42], logprobs: [], stamps: [0.1], ttft: 0.1, totalSeconds: 0.2,
-            finishReason: nil, mtpMetrics: nil, peakMemBytes: 0, activeMemBytes: 0,
+            finishReason: .stop, mtpMetrics: nil, peakMemBytes: 0, activeMemBytes: 0,
             footprintBytes: 0)
         check(emptyResult.decodeTokS == 0.0, "0-token RunResult.decodeTokS must be 0.0")
         check(oneTokResult.decodeTokS == 0.0, "1-token RunResult.decodeTokS must be 0.0")
         check(safeRate(count: 0, seconds: 1.0) == 0.0, "safeRate(0, 1.0) must be 0.0")
         check(safeRate(count: 10, seconds: 0.0) == 0.0, "safeRate(10, 0.0) must be 0.0")
 
-        // 5. Env snapshot captures INKLING2_* and INK2_*.
+        // 5. Stream finish-reason validation accepts .stop/.length and rejects .error/.terminal/.cancelled/missing.
+        let sampleUsage = CBv2Usage(promptTokens: 8, completionTokens: 2)
+        func makeStream(_ events: [CBv2Event]) -> AsyncStream<CBv2Event> {
+            AsyncStream { continuation in
+                for ev in events { continuation.yield(ev) }
+                continuation.finish()
+            }
+        }
+
+        for goodReason in [CBv2FinishReason.stop, .length] {
+            do {
+                let collected = try await collectVerifiedEventStream(
+                    makeStream([
+                        .delta(text: "hi", tokens: [10, 20], logprobs: nil),
+                        .finished(reason: goodReason, usage: sampleUsage),
+                    ]),
+                    start: ContinuousClock.now,
+                    context: "self_test_good")
+                check(
+                    collected.tokens == [10, 20] && collected.finishReason == goodReason,
+                    "valid finish reason \(goodReason) should pass stream collection")
+            } catch {
+                failures.append("valid finish reason \(goodReason) threw unexpectedly: \(error)")
+            }
+        }
+
+        let badReasons: [(String, CBv2FinishReason)] = [
+            ("error", .error("synthetic failure")),
+            ("terminal", .terminal(cause: .decodeStall, message: "synthetic stall")),
+            ("cancelled", .cancelled),
+        ]
+        for (tag, badReason) in badReasons {
+            do {
+                _ = try await collectVerifiedEventStream(
+                    makeStream([
+                        .delta(text: "partial", tokens: [10], logprobs: nil),
+                        .finished(reason: badReason, usage: sampleUsage),
+                    ]),
+                    start: ContinuousClock.now,
+                    context: "self_test_\(tag)")
+                failures.append("unsuccessful finish reason \(tag) must throw")
+            } catch let err as StreamTerminationError {
+                check(
+                    err == .unexpectedFinishReason(context: "self_test_\(tag)", reason: badReason),
+                    "unexpected error for \(tag) finish reason: \(err)")
+            } catch {
+                failures.append("wrong error type for \(tag) finish reason: \(error)")
+            }
+        }
+
+        do {
+            _ = try await collectVerifiedEventStream(
+                makeStream([.delta(text: "partial", tokens: [10], logprobs: nil)]),
+                start: ContinuousClock.now,
+                context: "self_test_missing")
+            failures.append("stream ending without .finished event must throw")
+        } catch let err as StreamTerminationError {
+            check(
+                err == .missingFinishEvent(context: "self_test_missing"),
+                "unexpected error for missing .finished event: \(err)")
+        } catch {
+            failures.append("wrong error type for missing .finished event: \(error)")
+        }
+
+        // 6. Env snapshot captures INKLING2_* and INK2_*.
         let snap = activeInklingEnvSnapshot([
             "INKLING2_DSPARK_BITS": "4",
             "INK2_PREFILL_TUNE_GRID": "1",
@@ -1058,7 +1180,7 @@ struct Inkling2ParityBench {
         }
 
         if cli.selfTestRequested {
-            Foundation.exit(runSelfTest() ? 0 : 1)
+            Foundation.exit(await runSelfTest() ? 0 : 1)
         }
 
         let mode = cli.mode
@@ -1437,20 +1559,22 @@ struct Inkling2ParityBench {
                     cacheSalt: salt,
                     prefixCacheReceiptID: receiptID,
                     prefixCheckpointTargetTokens: chunk)
-                var out: [Int] = []
+                let collected: CollectedEventStream
                 let staged: Bool
                 do {
                     staged = stageFromStore ? try store.stage(engine: engine, request: req) : false
-                    for await ev in try engine.submit(req) {
-                        if case .delta(_, let ts, _) = ev { out.append(contentsOf: ts) }
-                    }
+                    let stream = try engine.submit(req)
+                    collected = try await collectVerifiedEventStream(
+                        stream,
+                        start: ContinuousClock.now,
+                        context: "prefix_cache(\(useDrafter ? "dspark" : "target"),req=\(id))")
                 } catch {
                     await engine.shutdown()
                     throw error
                 }
                 await engine.shutdown()
                 store.drainDonations()
-                return (out, staged, store.wasConsumed(receiptID: receiptID))
+                return (collected.tokens, staged, store.wasConsumed(receiptID: receiptID))
             }
 
             let coldA = try await submitAndCollect(id: 1, prompt: promptA, stageFromStore: false)
@@ -1561,20 +1685,29 @@ struct Inkling2ParityBench {
                 await engine.shutdown()
                 throw error
             }
+            let requestNames = ["text", "receipt", "swatch"]
+            let roleLabel = useDrafter ? "dspark" : "target"
             var outputs = Array(repeating: [Int](), count: streams.count)
-            await withTaskGroup(of: (Int, [Int]).self) { group in
-                for (index, stream) in streams.enumerated() {
-                    group.addTask {
-                        var toks: [Int] = []
-                        for await ev in stream {
-                            if case .delta(_, let ts, _) = ev { toks.append(contentsOf: ts) }
+            do {
+                let start = ContinuousClock.now
+                try await withThrowingTaskGroup(of: (Int, [Int]).self) { group in
+                    for (index, stream) in streams.enumerated() {
+                        let reqName = requestNames[index]
+                        group.addTask {
+                            let collected = try await collectVerifiedEventStream(
+                                stream,
+                                start: start,
+                                context: "vision_mixed(\(roleLabel),\(reqName))")
+                            return (index, collected.tokens)
                         }
-                        return (index, toks)
+                    }
+                    for try await (index, toks) in group {
+                        outputs[index] = toks
                     }
                 }
-                for await (index, toks) in group {
-                    outputs[index] = toks
-                }
+            } catch {
+                await engine.shutdown()
+                throw error
             }
             let metrics = engine.mtpMetricsSnapshot()
             await engine.shutdown()
