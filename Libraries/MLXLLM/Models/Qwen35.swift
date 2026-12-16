@@ -2043,6 +2043,10 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     let normTopkProb: Bool
     let numExperts: Int
     let topK: Int
+    private let qwen4ModelType: String?
+    private let qwen4HiddenSize: Int
+    private let qwen4MoeIntermediateSize: Int
+    private let qwen4SharedExpertIntermediateSize: Int
     private let useQwen4AffineQMM: Bool
     private let routerFinalizer: Qwen35A3BRouterFinalizer
     private let compiledQwen4DecodeLock = NSLock()
@@ -2066,11 +2070,16 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     init(
         _ args: Qwen35TextConfiguration,
         fuseGateUp: Bool = true,
-        weightedReductionProfile: SwitchGLUWeightedReductionProfile = .qwen35ProductionSwiGLU
+        weightedReductionProfile: SwitchGLUWeightedReductionProfile = .qwen35ProductionSwiGLU,
+        qwen4ModelType: String? = nil
     ) {
         self.normTopkProb = args.normTopkProb
         self.numExperts = args.numExperts
         self.topK = args.numExpertsPerTok
+        self.qwen4ModelType = qwen4ModelType
+        self.qwen4HiddenSize = args.hiddenSize
+        self.qwen4MoeIntermediateSize = args.moeIntermediateSize
+        self.qwen4SharedExpertIntermediateSize = args.sharedExpertIntermediateSize
         self.useQwen4AffineQMM = weightedReductionProfile == .qwen4ProductionSwiGLU
         self.routerFinalizer =
             weightedReductionProfile == .qwen4ProductionSwiGLU
@@ -2257,6 +2266,19 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         let flatX = flattened.x
         let flatIndices = flattened.indices
         let flatScores = flattened.scores
+        // Flash-Next folds only where the parent takes the `weightedExpertSum`
+        // branch (`flatIndices.size < 64`); wider rows stay on the parent path.
+        // With the switch off `flashNextQualified` returns false without any
+        // geometry or hardware-family check.
+        let allowFlashNext =
+            flatIndices.size < 64
+            && Qwen4ExpMoEDecodeFolds.flashNextQualified(
+                modelType: qwen4ModelType, hidden: qwen4HiddenSize,
+                intermediate: qwen4MoeIntermediateSize, experts: numExperts, topK: topK,
+                sharedIntermediate: qwen4SharedExpertIntermediateSize)
+        let foldIndices =
+            allowFlashNext && flatIndices.dtype == .int32
+            ? flatIndices.asType(.uint32) : flatIndices
         func routedExperts() -> MLXArray {
             switchMLP.callAndWeightedReduce(
                 flatX, flatIndices, weights: flatScores.asType(x.dtype),
@@ -2276,13 +2298,15 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                     multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices,
-                multirow: qwen4BatchedDecode || qwen4CohortVerify),
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: foldIndices,
+                multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                allowFlashNext: allowFlashNext),
             let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
-                down: front.down, flatIndices: flatIndices,
+                down: front.down, flatIndices: foldIndices,
                 weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
-                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify)
+                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                allowFlashNext: allowFlashNext)
         {
             return tail
         }
@@ -2301,8 +2325,9 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             let weights = flatScores.asType(x.dtype)
             if let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, switchMLP: switchMLP,
-                flatX: flatX, flatIndices: flatIndices, weights: weights,
-                gateLogit: front.gateLogit, outputShape: tokenShape)
+                flatX: flatX, flatIndices: foldIndices, weights: weights,
+                gateLogit: front.gateLogit, outputShape: tokenShape,
+                allowFlashNext: allowFlashNext)
             {
                 return tail
             }
@@ -2310,7 +2335,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             let routedRows = switchMLP(flatX, flatIndices)
             if let folded = Qwen4ExpMoEDecodeFolds.combine(
                 routed: routedRows, scores: weights, sharedGate: front.gateLogit,
-                shared: sharedY, outputShape: tokenShape)
+                shared: sharedY, outputShape: tokenShape,
+                allowFlashNext: allowFlashNext)
             {
                 return folded
             }
