@@ -1274,7 +1274,7 @@ private func gemma4V2TextModel(from model: any LanguageModel) throws -> Gemma4Te
 }
 
 private func gemma4V2RealEngine(
-    model: CBv2SteppableModel, layerKinds: [CBv2LayerKind], kvBytes: Int = 256 << 20
+    model: CBv2SteppableModel, layerKinds: [CBv2LayerKind], kvBytes: Int = 4 << 30
 ) -> EngineV2 {
     EngineV2(
         model: model,
