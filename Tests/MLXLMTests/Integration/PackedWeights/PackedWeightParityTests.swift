@@ -19,7 +19,7 @@ private final class PackedTestWeight: Module {
 private final class PackedTestSwitchMLP: Module {
     @ModuleInfo(key: "gate_up_proj") var gateUpProj: PackedTestWeight
 
-    init() {
+    override init() {
         _gateUpProj.wrappedValue = PackedTestWeight(shape: [2, 64, 128], dtype: .bfloat16)
         super.init()
     }
@@ -28,7 +28,7 @@ private final class PackedTestSwitchMLP: Module {
 private final class PackedTestMLP: Module {
     @ModuleInfo(key: "switch_mlp") var switchMLP: PackedTestSwitchMLP
 
-    init() {
+    override init() {
         _switchMLP.wrappedValue = PackedTestSwitchMLP()
         super.init()
     }
@@ -38,7 +38,7 @@ private final class PackedTestLayer: Module {
     @ModuleInfo(key: "mlp") var mlp: PackedTestMLP
     @ModuleInfo(key: "proj") var proj: Linear
 
-    init() {
+    override init() {
         _mlp.wrappedValue = PackedTestMLP()
         _proj.wrappedValue = Linear(16, 16, bias: false)
         super.init()
@@ -49,7 +49,7 @@ private final class PackedTestInner: Module {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "layers") var layers: [PackedTestLayer]
 
-    init() {
+    override init() {
         _embedTokens.wrappedValue = Embedding(embeddingCount: 32, dimensions: 16)
         _layers.wrappedValue = [PackedTestLayer()]
         super.init()
@@ -60,7 +60,7 @@ private final class PackedTestModel: Module, BaseLanguageModel {
     @ModuleInfo(key: "model") var model: PackedTestInner
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
-    init() {
+    override init() {
         _model.wrappedValue = PackedTestInner()
         _lmHead.wrappedValue = Linear(16, 32, bias: false)
         super.init()
