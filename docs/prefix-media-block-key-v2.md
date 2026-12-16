@@ -175,6 +175,9 @@ its vectors cover the SDK/provider block keys.
 Validation:
 
 ```sh
+python3 scripts/prefix-media-block-key-v2/generate_vectors.py /tmp/vectors.json
+cmp /tmp/vectors.json Tests/MLXLMTests/Resources/prefix_media_block_key_v2_vectors.json
+
 cd scripts/prefix-media-block-key-v2
 go run . ../../Tests/MLXLMTests/Resources/prefix_media_block_key_v2_vectors.json
 
@@ -187,10 +190,12 @@ The Swift test is host-only (no model weights, GPU or Metal backend). It
 loads the fixture through `Bundle.module`; the MLXLMTests resource list in
 `Package.swift` registers it with
 `.process("Resources/prefix_media_block_key_v2_vectors.json")` alongside
-`block_hash_vectors.json`. The vectors have been cross-checked with three
-independent implementations of this byte layout (a Python hashlib generator,
-the Go verifier and a standalone Swift CryptoKit verifier outside the
-package) as well as the production `CBv2BlockHasher` source.
+`block_hash_vectors.json`. The checked-in generators and verifiers are
+`scripts/prefix-media-block-key-v2/generate_vectors.py` (Python hashlib
+generator; regenerates the fixture byte for byte), the Go verifier `main.go`,
+and the Swift XCTest. A standalone Swift CryptoKit verifier and a second
+Python implementation were also used as one-off local cross-checks of the
+same byte layout during authoring; they are not required for reproduction.
 
 ## Enabling guidance
 

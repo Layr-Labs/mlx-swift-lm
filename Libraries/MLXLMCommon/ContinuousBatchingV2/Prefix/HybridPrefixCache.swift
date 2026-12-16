@@ -213,7 +213,9 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         // the flag-off legacy nil/empty scope remains allowed.
         let sharedMedia: CBv2HybridSharedMediaPrefix? =
             if let sharedMediaPrefix, sharedMediaPrefix.through > 0,
-                sharedMediaPrefix.hasTenantScope
+                sharedMediaPrefix.hasTenantScope,
+                sharedMediaPrefix.mediaIdentity == nil
+                    || sharedMediaPrefix.mediaIdentity == mediaIdentity
             {
                 sharedMediaPrefix
             } else {
@@ -426,6 +428,23 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             completion()
             return
         }
+        let sharedMedia = Self.validatedSharedMediaPrefix(
+            sharedMediaPrefix, cacheSalt: cacheSalt)
+        if let shared = sharedMedia, let adopter = shared.mediaIdentity {
+            for index in checkpoints.indices {
+                let checkpoint = checkpoints[index]
+                guard let donor = checkpoint.mediaIdentity, donor != adopter,
+                    checkpoint.mediaTargetOnly, checkpoint.assistant == nil,
+                    let donorFirst = checkpoint.mediaFirstTokenOffset,
+                    checkpoint.position <= donorFirst,
+                    checkpoint.position <= shared.through
+                else { continue }
+                var restamped = checkpoint
+                restamped.mediaIdentity = adopter
+                restamped.mediaFirstTokenOffset = min(donorFirst, shared.through)
+                checkpoints[index] = restamped
+            }
+        }
         for checkpoint in checkpoints {
             checkpointOwnership.transfer(checkpoint, from: .staged, to: .publishing)
         }
@@ -499,7 +518,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                                 value: Endpoint(entry: entry.id, checkpoint: offset))
                         }
                         indexes[entry.scope] = index
-                        if let shared = sharedMediaPrefix, shared.through > 0,
+                        if let shared = sharedMedia, shared.through > 0,
                             shared.hasTenantScope
                         {
                             let sharedScope = Scope(salt: shared.cacheSalt)
@@ -641,6 +660,21 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         for entry in Array(entries.values) where entry.pins == 0 { removeLocked(entry) }
         lock.unlock()
         for id in stagedIDs { dropStaged(requestID: id) }
+    }
+
+    /// Shared publication requires a tenant-scoped prefix and, when the
+    /// caller supplies the adopter's identity, that the publication scope is
+    /// that identity's binding under the shared tenant salt.
+    private static func validatedSharedMediaPrefix(
+        _ shared: CBv2HybridSharedMediaPrefix?, cacheSalt: String?
+    ) -> CBv2HybridSharedMediaPrefix? {
+        guard let shared, shared.through > 0, shared.hasTenantScope else { return nil }
+        if let adopter = shared.mediaIdentity,
+            cacheSalt != adopter.binding(cacheSalt: shared.cacheSalt)
+        {
+            return nil
+        }
+        return shared
     }
 
     private func reserveLocked(_ bytes: Int, recordRefusal: Bool = true) -> Bool {

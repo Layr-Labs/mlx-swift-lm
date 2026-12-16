@@ -34,7 +34,9 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     /// not depend on what else runs in its steps: the scheduler cuts every
     /// prompt into the fixed grid of `prefillChunkSize` from position 0
     /// (`SchedulerV2.fixedPrefillChunkGrid`) instead of shortening a chunk to
-    /// the budget left by other rows.
+    /// the budget left by other rows. The engine also feeds that grid to
+    /// recurrent checkpoint geometry, so prompt-end sub-block capture is
+    /// refused.
     public var requiresFixedPrefillChunkGrid: Bool
     /// A row's prompt must be cut into the same chunks whatever else the
     /// engine runs (exact multirow serving: a batched row's output equals the

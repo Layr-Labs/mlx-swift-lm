@@ -55,14 +55,14 @@ func makeExtraKey(firstMediaToken: Int) -> Data {
 }
 
 func blockHash(
+    contract: Data = Data(promptContractID.utf8),
+    scope: Data = Data(scopeID.utf8),
     parent: Data?,
     blockTokens: ArraySlice<UInt32>,
     blockIndex: UInt32,
     extraKey: Data?,
     domain: Data
 ) -> Data {
-    let contract = Data(promptContractID.utf8)
-    let scope = Data(scopeID.utf8)
     let extraBytes = extraKey?.count ?? 0
     var input = Data()
     input.reserveCapacity(
@@ -219,6 +219,47 @@ print(
 print(
     "sanity mixed_boundary block15_end=\((15 + 1) * blockSize) block16_start=\(16 * blockSize) "
         + "block16_uses_media=\((16 + 1) * blockSize > firstMediaToken)")
+
+func fixtureAnchorsPass() -> Bool {
+    let v1Contract = Data(String(repeating: "a", count: 64).utf8)
+    let v1Scope = Data("scope-fixture".utf8)
+    let v1Tokens = (0 ..< 256).map { UInt32($0) }
+    let v1Hash = blockHash(
+        contract: v1Contract, scope: v1Scope, parent: nil,
+        blockTokens: v1Tokens[...], blockIndex: 0, extraKey: nil, domain: domainV1)
+    let v1Expected = "894a8814bbf72461b5d58716020e3f487162a4e6b81928f7ddbe134b6051b050"
+    let v1OK = hex(v1Hash) == v1Expected
+
+    let v2Contract = Data("agentic/v1".utf8)
+    let v2Scope = Data("tenant-golden".utf8)
+    let v2Digest = Data([
+        0xb6, 0xdd, 0xd5, 0x8f, 0x2d, 0x21, 0xa9, 0x65,
+        0x50, 0x6d, 0x89, 0xc3, 0xa4, 0x23, 0x41, 0xa3,
+        0x5a, 0x45, 0x29, 0x2f, 0xdb, 0x02, 0x19, 0x72,
+        0x1e, 0xb6, 0xe7, 0x7f, 0xe2, 0x0a, 0x89, 0x45,
+    ])
+    let v2Tokens: [UInt32] = [0, 4_294_967_295, 2, 3, 4, 5, 6, 7]
+    let preMedia = blockHash(
+        contract: v2Contract, scope: v2Scope, parent: nil,
+        blockTokens: v2Tokens[0 ..< 4], blockIndex: 0, extraKey: nil, domain: domainV1)
+    var extraKey = v2Digest
+    appendUInt32BE(4, to: &extraKey)
+    let media = blockHash(
+        contract: v2Contract, scope: v2Scope, parent: preMedia,
+        blockTokens: v2Tokens[4 ..< 8], blockIndex: 1, extraKey: extraKey, domain: domainMedia)
+    let preExpected = "d5528af8d881f44e278379d0b1d0a08f2b8955b3fd5ee0de29e538b46a526bdd"
+    let mediaExpected = "fb56194eae80b239fa0da4109a37214c9d7595d49d7bd615ecdc8e80ee8a7177"
+    let v2OK = hex(preMedia) == preExpected && hex(media) == mediaExpected
+    print(
+        "fixture_anchor block_hash_vectors_v1=\(v1OK) prefix_media_block_key_v2=\(v2OK) "
+            + "v1_block0=\(hex(v1Hash)) v2_block0=\(hex(preMedia)) v2_block1=\(hex(media))")
+    return v1OK && v2OK
+}
+
+if !fixtureAnchorsPass() {
+    print("fixture_anchor_failed: benchmark layout drifted from committed golden fixtures")
+    exit(1)
+}
 
 let pureV1 = measure(label: "pure-v1", mediaFirstToken: nil)
 let pureV2 = measure(label: "pure-v2", mediaFirstToken: 0)

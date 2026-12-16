@@ -259,9 +259,13 @@ identity so its resident lookup/capture, persistence and restore-budget
 admission fail closed. Host tests cover snapshot and hybrid/durable
 non-read/non-publish/non-consume with token parity, staged durable-ticket
 non-consumption, and DiffusionGemma resident/restore-budget rejection. Wave-2
-adds host/fixture suites `T4MLXPrefixCacheV2ZDRParityTests` and
-`T4MLXPrefixCacheV2ContinuityTests`; exact per-tier assertions live in those
-test files. These are host/fixture witnesses only: GPU, M5 and real-weight
+adds one serialized Swift Testing suite `T4MLXPrefixCacheV2Tests` (extensions
+in `T4MLXPrefixCacheV2ZDRParityTests.swift` and
+`T4MLXPrefixCacheV2ContinuityTests.swift`); exact per-tier assertions live in
+those test files. The tests use `@Suite`/`@Test`/`#expect`/`#require` (no
+XCTest) per `docs/async-xctest-recording.md`; one serialized suite keeps
+process-global `CBv2PrefixFeatureFlags` overrides reset per test without
+cross-suite interleaving. These are host/fixture witnesses only: GPU, M5 and real-weight
 parity were not run, and the resident paged publication loop under
 `memoryOnly` is gated in code but not qualified end to end on real weights.
 
@@ -306,7 +310,17 @@ manifest format changes; token parity is preserved.
   only when both that donor equality holds and the lookup scope equals the
   requester identity's `binding(cacheSalt:)` under the same tenant salt (plus
   target-only class, non-nil donor/requester first-media offsets, and position
-  at or before both first-media offsets and `shared.through`). With
+  at or before both first-media offsets and `shared.through`). Cross-identity
+  shared reuse requires the same qualification as the media block-key path:
+  bound media identity, causal spans, and no request-level `positionState`,
+  media `positionState` or `deepstackEmbeddings`. When a request inherits a
+  foreign-media pre-media checkpoint through the shared index and later
+  republishes after the donor is evicted, publication restamps that checkpoint
+  to the adopter's media identity and first-media bound `min(donorFirst,
+  shared.through)` (production callers set `shared.through` to the requester's
+  first-media offset) inside the adopter's validated tenant-bound scope, so the
+  inherited checkpoint remains reusable by the adopter and same-tenant images
+  instead of becoming a dead entry. With
   `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1`, shared media lookup/indexing
   refuses nil, empty or whitespace-only salts. Text/non-media requests never
   match media checkpoints: a lookup with default parameters accepts only
@@ -320,22 +334,28 @@ manifest format changes; token parity is preserved.
   HybridPrefixCache.capture, CBv2RecurrentCheckpointGeometry). The resident bank
   also captures a recurrent checkpoint at an unaligned prompt end, so the next
   growing agentic turn restores the full previous prompt end instead of the
-  last 256-token boundary. Only partition-independent models qualify: models
-  with `alignsRecurrentCheckpointsToPrefillChunks` / a recurrent `chunkGrid`
-  are refused because their prefill output depends on the partition and the
-  short final partial range is not a restore boundary. Capture is resident-bank
-  only; durable complete checkpoints still require aligned boundaries. Host
-  tests include the geometry/refusal helper, engine dispatch with flag-off
-  versus flag-on matched tokens and chunk-grid suppression, and token-parity
-  witnesses; Wave-2 adds `T4MLXPrefixCacheV2ContinuityTests`.
+  last 256-token boundary. Models flagged
+  `alignsRecurrentCheckpointsToPrefillChunks` (recurrent `chunkGrid`) or
+  `requiresFixedPrefillChunkGrid` are refused: their prefill output depends on
+  the partition and the short final partial range is not a restore boundary.
+  Partition-dependent architectures that currently set neither capability flag
+  (for example Qwen3.6-35B-A3B MoE as configured) are not qualified for this
+  opt-in; do not enable it on them until the model capability is set and
+  qualified. Capture is resident-bank only; durable complete checkpoints still
+  require aligned boundaries. Host tests include the geometry/refusal helper (chunk
+  grid), engine dispatch with flag-off versus flag-on matched tokens and
+  chunk-grid / fixed-grid suppression, and token-parity witnesses; Wave-2 adds
+  the continuity extension in `T4MLXPrefixCacheV2Tests`.
 - `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1` and `CBv2Request.memoryOnly`.
   `memoryOnly` (default false, additive initializer parameter) forbids every
   shared prefix cache read/write even when `prefixCacheEnabled` is true, via
   the engine-family and tier gates above. `DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT=1`
   additionally refuses shared caching for nil, empty and whitespace-only tenant
   salts, including the engine snapshot path, hybrid shared-media lookup and
-  indexing, and the DiffusionGemma resident cache/restore budget. Default off
-  keeps legacy nil-salt local callers byte-identical. Provider bridges must map
+  indexing, and the DiffusionGemma engine restore budget. The DiffusionGemma
+  resident cache itself refuses nil, empty and whitespace-only scopes
+  unconditionally, independently of this flag. Default off keeps legacy
+  nil-salt local callers byte-identical. Provider bridges must map
   `memory_only` to `memoryOnly` (or `prefixCacheEnabled=false`) and supply a
   non-empty authenticated tenant `cacheSalt`.
 
@@ -356,9 +376,12 @@ keys are a separate routing-key namespace until aligned with this block-chain
 format. All four switches above remain default OFF with exact rollback (unset
 the environment variable or revert the isolated hunks).
 
-`scripts/bench-prefix-media-block-keys.swift` is a standalone lab-only host CPU
-microbenchmark of the v1 and v2-media chains (Foundation + CryptoKit only, no
-MLX); it is not M5 or GPU qualification.
+`scripts/prefix-media-block-key-v2/generate_vectors.py` regenerates the schema-2
+fixture byte for byte for traceability. `scripts/bench-prefix-media-block-keys.swift`
+is a standalone lab-only host CPU microbenchmark of the v1 and v2-media chains
+(Foundation + CryptoKit only, no MLX); it anchors its duplicate hash layout to
+the committed v1 `block_hash_vectors.json` vector and a v2 media fixture block,
+and is not M5 or GPU qualification.
 
 The exact-256-token last-token boundary (provider/coordinator planner drops
 `(tokens-1)/256` blocks and an exact 256-token prompt plans zero boundaries)

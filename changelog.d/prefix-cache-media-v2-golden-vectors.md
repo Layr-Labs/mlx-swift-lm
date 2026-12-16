@@ -31,15 +31,26 @@
 - `CBv2Request.prefixMediaBlockKey` also fails closed when a request carries a
   request-level `positionState`, matching the documented no-out-of-band-position
   qualification for the opt-in media block chain.
+- Cross-identity shared pre-image reuse requires the same bound causal media
+  qualification with no request/media `positionState` or `deepstackEmbeddings`
+  in `EngineV2+HybridPrefix` / `EngineLoopV2+HybridPrefix`; inherited
+  foreign-media pre-media checkpoints are restamped into the adopter's
+  media-bound scope on publication so reuse survives donor eviction. Proving
+  tests cover both paths.
 - ZDR and tenant gates (`allowsSharedPrefixCache` / `memoryOnly`) cover legacy
   snapshot lookup/donation, resident paged probe/publication, the hybrid RAM
   bank, durable complete/historical checkpoints, MTP planning/execution and
-  the DiffusionGemma resident cache/persistence/restore budget. Recurrent
-  prompt-end sub-block capture stays resident-bank only and refuses
-  `chunkGrid` / partition-dependent models; durable checkpoints remain
-  aligned. Added host/fixture tests for gated feature parity and continuity,
-  including `T4MLXPrefixCacheV2ZDRParityTests` and
-  `T4MLXPrefixCacheV2ContinuityTests`, plus a standalone lab-only host CPU
+  the DiffusionGemma resident cache/persistence/restore budget (the
+  DiffusionGemma resident identity refuses blank scopes independently of the
+  tenant-salt flag; its restore budget follows `allowsSharedPrefixCache`).
+  Recurrent prompt-end sub-block capture stays resident-bank only and refuses
+  models flagged `chunkGrid` / `alignsRecurrentCheckpointsToPrefillChunks` or
+  `requiresFixedPrefillChunkGrid`; models without those flags (e.g.
+  Qwen3.6-35B-A3B MoE as configured) are not qualified for the opt-in, and
+  durable checkpoints remain aligned. Added host/fixture tests for gated
+  feature parity and continuity in one serialized Swift Testing suite
+  `T4MLXPrefixCacheV2Tests` (`T4MLXPrefixCacheV2ZDRParityTests.swift` and
+  `T4MLXPrefixCacheV2ContinuityTests.swift` extensions), plus a standalone lab-only host CPU
   microbenchmark `scripts/bench-prefix-media-block-keys.swift`. No GPU, M5 or
   real-weight qualification is claimed.
 - All four opt-in switches (`DARKBLOOM_PREFIX_MEDIA_BLOCK_KEYS`,

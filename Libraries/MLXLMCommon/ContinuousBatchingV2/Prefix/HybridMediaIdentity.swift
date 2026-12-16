@@ -72,6 +72,19 @@ extension CBv2Request {
         hybridPrefixIdentity?.binding(cacheSalt: cacheSalt) ?? cacheSalt
     }
 
+    /// Cross-identity shared pre-image reuse restores state strictly before
+    /// any media span, so it admits only the same qualified causal media shape
+    /// as the media block-key path: bound identity, causal spans and no
+    /// out-of-band request/media positions or deepstack inputs.
+    var qualifiesForSharedMediaPrefixReuse: Bool {
+        guard let media = multimodal, !media.spans.isEmpty, media.attention == .causal,
+            hybridPrefixIdentity != nil, positionState == nil,
+            media.positionState == nil, media.deepstackEmbeddings == nil,
+            let first = hybridMediaFirstTokenOffset, first > 0
+        else { return false }
+        return true
+    }
+
     var hasOutOfBandCheckpointInput: Bool { multimodal != nil || positionState != nil }
     var hasBoundCheckpointInput: Bool {
         !hasOutOfBandCheckpointInput || hybridPrefixIdentity != nil

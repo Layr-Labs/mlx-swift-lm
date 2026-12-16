@@ -1207,8 +1207,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             residentPrefixBackend: residentPrefixBackend,
             hybridPrefixCache: self.hybridPrefixCache,
             completeCheckpointCapture: self.completeCheckpointCapture,
-            recurrentCheckpointChunkGrid: modelCapabilities
+            recurrentCheckpointChunkGrid: (modelCapabilities
                 .alignsRecurrentCheckpointsToPrefillChunks
+                || modelCapabilities.requiresFixedPrefillChunkGrid)
                 ? schedulerConfig.prefillChunkSize : nil,
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
