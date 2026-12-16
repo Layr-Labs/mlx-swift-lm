@@ -210,21 +210,28 @@ struct CBv2PagedSegmentBindingCacheTests {
         #expect(bytes(blockOn.values) == bytes(blockOff.values), "block values")
         #expect(PagedSegmentBindingCache.snapshotForTesting().hits > 0)
 
-        let (batchOff, batchOn) =
-            PagedSegmentBindingCache.$enabledOverride.withValue(true) {
-                let off = PagedSelectedBlockBatch(capacity: 1)
-                let offSlot = PagedSelectedBlockGather.gather(
-                    group: group, plan: plan, selected: blockSelection,
-                    queryOffset: offset, keyTokens: length, length: length,
-                    into: off, vectorized: true)
-                let on = PagedSelectedBlockBatch(capacity: 1)
-                let onSlot = PagedSelectedBlockGather.gather(
-                    group: group, plan: plan, selected: blockSelection,
-                    queryOffset: offset, keyTokens: length, length: length,
-                    into: on, vectorized: true)
-                #expect(offSlot == onSlot && offSlot == 0)
-                return (off.gathered()!, on.gathered()!)
-            }
+        let statsBeforeOffBatch = PagedSegmentBindingCache.snapshotForTesting()
+        let batchOff = PagedSegmentBindingCache.$enabledOverride.withValue(false) {
+            let off = PagedSelectedBlockBatch(capacity: 1)
+            let offSlot = PagedSelectedBlockGather.gather(
+                group: group, plan: plan, selected: blockSelection,
+                queryOffset: offset, keyTokens: length, length: length,
+                into: off, vectorized: true)
+            #expect(offSlot == 0)
+            return off.gathered()!
+        }
+        let statsAfterOffBatch = PagedSegmentBindingCache.snapshotForTesting()
+        #expect(statsAfterOffBatch.hits == statsBeforeOffBatch.hits)
+        #expect(statsAfterOffBatch.misses == statsBeforeOffBatch.misses)
+        let batchOn = PagedSegmentBindingCache.$enabledOverride.withValue(true) {
+            let on = PagedSelectedBlockBatch(capacity: 1)
+            let onSlot = PagedSelectedBlockGather.gather(
+                group: group, plan: plan, selected: blockSelection,
+                queryOffset: offset, keyTokens: length, length: length,
+                into: on, vectorized: true)
+            #expect(onSlot == 0)
+            return on.gathered()!
+        }
         #expect(bytes(batchOn.keys) == bytes(batchOff.keys), "batch keys")
         #expect(bytes(batchOn.values) == bytes(batchOff.values), "batch values")
     }
