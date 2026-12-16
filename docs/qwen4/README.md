@@ -5,6 +5,8 @@ the native Qwen4 port. Model weights are not included in this repository.
 
 - [Qualification scope](qualification.md): recorded checks, remaining limits
   and reproduction guidance.
+- [Context-copy drafter benchmark](context-copy-bench.md): current scope gate,
+  paired ABBA measurement harness and runbook (`Qwen4ExpMTPContextCopy`).
 - [Composition record](composition.md): historical source selection and
   excluded experiments; it is not a live qualification status.
 - [Implementation references](implementation-references.md): upstream

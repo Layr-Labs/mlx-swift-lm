@@ -914,6 +914,7 @@ def:
             - "changelog.d/qwen4-ple-residency.md"
             - "changelog.d/qwen4-a3b-fast-paths.md"
             - "changelog.d/qwen4-concurrent-mtp.md"
+            - "changelog.d/qwen4-context-copy-bench.md"
             - "changelog.d/qwen4-a3b-reserved-token-mask.md"
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
@@ -924,6 +925,7 @@ def:
             - "Tests/MLXLMTests/HybridMedia*.swift"
             - "docs/qwen4/**"
             - "docs/qwen4-kill-switches.md"
+            - "scripts/bench-qwen4-context-copy.py"
         - title: "OLMo 3 sliding-window cache"
           description: |
             Upstream #462 now carries the model fix: generation gives the sliding layers a `RotatingKVCache`, as mlx-lm `olmo3.py` does.
