@@ -319,16 +319,16 @@ extension UnitTests {
 
         @Test func pageAlignedRangesSplitAtMaxRangeBytes() throws {
             let page = 16
-            let payload = Data(count: 4 * page)
+            let payload = Data(count: 160)
             let header: [String: Any] = [
                 "a": ["dtype": "U8", "shape": [page], "data_offsets": [0, page]],
-                "b": ["dtype": "U8", "shape": [page], "data_offsets": [page, 2 * page]],
-                "c": ["dtype": "U8", "shape": [page], "data_offsets": [2 * page, 3 * page]],
+                "b": ["dtype": "U8", "shape": [page], "data_offsets": [64, 64 + page]],
+                "c": ["dtype": "U8", "shape": [page], "data_offsets": [128, 128 + page]],
             ]
             let index = try parse(header: header, payload: payload)
             let ranges = index.pageAlignedRanges(
                 for: index.tensors, pageSize: page, maxRangeBytes: 2 * page)
-            #expect(ranges.count == 2)
+            #expect(ranges.count == 3)
             #expect(ranges.allSatisfy { $0.length <= 2 * page })
             #expect(ranges.flatMap(\.tensors).map(\.name) == ["a", "b", "c"])
         }
