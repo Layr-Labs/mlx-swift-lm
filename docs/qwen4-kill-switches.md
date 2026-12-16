@@ -287,6 +287,7 @@ value does.
 |---|---|---|---|---|
 | `DARKBLOOM_QWEN_GDN_FROZEN_TREE_WALK` | off | `on`: the fused GDN input projection's frozen check walks the layer's trainable parameters again, instead of reading each projection's `noGrad` set | `on` | **every Qwen 3.5/3.6 and Qwen4 GDN layer** |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT`, `_SERIAL`, `_DOUBLE_FORWARD`, `_SHORTLIST` | per family | read by both the Qwen 3.5/3.6 and the Qwen4 MTP assistants | integer / `on` | both families |
+| `DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION` | off | `on`: verifies a Qwen 3.5/3.6 row's window on paged full-attention layers with one multi-query pass (`PagedMTPBatchedColumns`) instead of one decode dispatch per column; unset or off keeps the parent per-column dispatches | `on` | Qwen 3.5/3.6 inline MTP rectangular verify, paged full-attention layers |
 
 ## Changes without a switch
 
