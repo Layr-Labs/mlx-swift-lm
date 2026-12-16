@@ -19,6 +19,7 @@ CONFIGS = {
     "greedy-r1": dict(rows=1, bench_temperature=0, multi_row=0, treatment="certified"),
     "greedy-r2": dict(rows=2, bench_temperature=0, multi_row=1, treatment="certified"),
     "greedy-r4": dict(rows=4, bench_temperature=0, multi_row=1, treatment="certified"),
+    "greedy-r8": dict(rows=8, bench_temperature=0, multi_row=1, treatment="certified"),
     "temp-r1": dict(rows=1, bench_temperature=1, multi_row=0, treatment="certified"),
     "temp-r4": dict(rows=4, bench_temperature=1, multi_row=1, treatment="certified"),
     "fallback-r1": dict(rows=1, bench_temperature=0, multi_row=0, treatment="fallback"),
@@ -59,6 +60,10 @@ def make_receipt(cfg_name, cell, order=1, repetition=1, steps=16, seed=1729):
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),
+        "embedding_quantized": True,
+        "embedding_bits": 8,
+        "embedding_group_size": 64,
+        "head_geometry_supported": True,
         "multi_row_enabled": cell == "certified" and bool(multi),
         "temperature_enabled": cell == "certified" and bool(temp),
         "greedy_rows_tokens": greedy_tokens,
@@ -173,16 +178,21 @@ META = {
     "pins": "seed PINS.txt",
     "steps": "128",
     "prompt_tokens": "64",
-    "repeats": "1",
+    "repeats": 1,
     "filter": "Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2",
     "dry_run": False,
+    "configs": sorted(CONFIGS),
 }
+
+
+def meta_for(configs=None, repeats=1):
+    return dict(META, configs=list(configs or CONFIGS), repeats=repeats)
 
 
 class ParserTests(unittest.TestCase):
     def test_valid_matrix_passes(self):
         rows = make_matrix(reps=2)
-        report, errors, mismatches = rep.build_report(rows, META)
+        report, errors, mismatches = rep.build_report(rows, meta_for(repeats=2))
         self.assertEqual(errors, [])
         self.assertEqual(mismatches, [])
         self.assertIn("**PASS**", report)
@@ -275,7 +285,7 @@ class ParserTests(unittest.TestCase):
         # Ensure a syntactically valid but non-mirrored sequence is rejected.
         bad = make_matrix(configs=["greedy-r1"])
         bad[0]["cell"], bad[1]["cell"] = "certified", "baseline"
-        _, errors, _ = rep.build_report(bad, META)
+        _, errors, _ = rep.build_report(bad, meta_for(["greedy-r1"]))
         self.assertTrue(any("mirrored" in e or "orders" in e for e in errors))
 
     def test_row_count_mismatch_rejected(self):
@@ -366,6 +376,95 @@ class ParserTests(unittest.TestCase):
                 capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
             self.assertIn("token mismatch", proc.stderr)
+
+
+    def test_incomplete_matrix_and_meta_repeats_rejected(self):
+        rows = make_matrix(reps=2)
+        rows = [r for r in rows if not (r["config"] == "greedy-r4" and r["repetition"] == 2)]
+        _, errors, _ = rep.build_report(rows, meta_for(repeats=2))
+        self.assertTrue(any("missing complete ABBA group" in e for e in errors))
+        rows2 = make_matrix()
+        rows2 = [
+            r for r in rows2
+            if not (r["config"] == "greedy-r1" and r["repetition"] == 1 and r["order"] in (2, 3))
+        ]
+        _, errors2, _ = rep.build_report(rows2, META)
+        self.assertTrue(any("expected 4 cells" in e for e in errors2))
+        _, errors3, _ = rep.build_report(make_matrix(), dict(META, repeats=2))
+        self.assertTrue(any("missing complete ABBA group" in e for e in errors3))
+        _, errors4, _ = rep.build_report(make_matrix(), dict(META, configs=[]))
+        self.assertTrue(any("meta configs" in e for e in errors4))
+
+    def test_missing_matrix_keys_rejected_without_crash(self):
+        for key in ("config", "cell", "order", "repetition"):
+            rows = make_matrix()
+            del rows[0][key]
+            report, errors, _ = rep.build_report(rows, META)
+            self.assertTrue(errors, f"missing {key} must produce validity errors")
+            self.assertIn("omitted", report)
+
+    def test_baseline_equality_is_per_repetition(self):
+        rows = make_matrix(reps=2)
+        target = next(
+            r for r in rows
+            if r["config"] == "greedy-r1" and r["repetition"] == 2
+            and r["cell"] == "certified" and r["order"] == 2)
+        target["greedy_rows_tokens"][0][0] += 1
+        _, errors, mismatches = rep.build_report(rows, meta_for(repeats=2))
+        self.assertEqual(errors, [])
+        self.assertTrue(any(m[1] == 2 and m[3] == "certified" for m in mismatches))
+        rows2 = make_matrix(reps=2)
+        base2 = next(
+            r for r in rows2
+            if r["config"] == "greedy-r1" and r["repetition"] == 2
+            and r["cell"] == "baseline" and r["order"] == 4)
+        base2["sampled_rows_tokens"][0][0] += 3
+        _, errors2, mismatches2 = rep.build_report(rows2, meta_for(repeats=2))
+        self.assertEqual(errors2, [])
+        self.assertTrue(any(m[1] == 2 and m[3] == "baseline" for m in mismatches2))
+
+    def test_expected_ineligible_four_bit_matrix_passes(self):
+        rows = make_matrix(configs=["greedy-r2", "temp-r4", "fallback-r1"])
+        for r in rows:
+            r["embedding_bits"] = 4
+            r["head_geometry_supported"] = False
+            if r["cell"] != "baseline":
+                r["certified_support"] = False
+                for key in rep.EXPECT_INELIGIBLE_ZERO_KEYS:
+                    r[key] = 0
+        _, errors, mismatches = rep.build_report(rows, meta_for(["greedy-r2", "temp-r4", "fallback-r1"]))
+        self.assertEqual(errors, [])
+        self.assertEqual(mismatches, [])
+
+    def test_embedding_geometry_and_support_inconsistency_rejected(self):
+        rows = make_matrix(configs=["greedy-r1"])
+        target = next(r for r in rows if r["cell"] == "certified")
+        target["certified_support"] = False
+        _, errors, _ = rep.build_report(rows, meta_for(["greedy-r1"]))
+        self.assertTrue(any("gate-on 8-bit geometry" in e for e in errors))
+        rows2 = make_matrix(configs=["greedy-r1"])
+        target2 = next(r for r in rows2 if r["cell"] == "certified")
+        target2["embedding_bits"] = 4
+        _, errors2, _ = rep.build_report(rows2, meta_for(["greedy-r1"]))
+        self.assertTrue(any("head_geometry_supported" in e for e in errors2))
+        rows3 = make_matrix(configs=["greedy-r1"])
+        target3 = next(r for r in rows3 if r["cell"] == "certified")
+        target3["certified_support"] = False
+        target3["embedding_bits"] = 4
+        target3["head_geometry_supported"] = False
+        _, errors3, _ = rep.build_report(rows3, meta_for(["greedy-r1"]))
+        self.assertTrue(any("expected-ineligible certified cell" in e for e in errors3))
+
+    def test_legacy_single_row_receipt_passes_full_matrix(self):
+        rows = make_matrix(configs=["greedy-r1"])
+        target = next(r for r in rows if r["cell"] == "certified")
+        target["greedy_tokens"] = target["greedy_rows_tokens"][0]
+        target["sampled_tokens"] = target["sampled_rows_tokens"][0]
+        del target["greedy_rows_tokens"]
+        del target["sampled_rows_tokens"]
+        _, errors, mismatches = rep.build_report(rows, meta_for(["greedy-r1"]))
+        self.assertEqual(errors, [])
+        self.assertEqual(mismatches, [])
 
 
 if __name__ == "__main__":

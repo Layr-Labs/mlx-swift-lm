@@ -20,6 +20,7 @@ CONFIG_SPECS = {
     "greedy-r1": dict(rows=1, bench_temperature=False, multi_row=False, treatment="certified"),
     "greedy-r2": dict(rows=2, bench_temperature=False, multi_row=True, treatment="certified"),
     "greedy-r4": dict(rows=4, bench_temperature=False, multi_row=True, treatment="certified"),
+    "greedy-r8": dict(rows=8, bench_temperature=False, multi_row=True, treatment="certified"),
     "temp-r1": dict(rows=1, bench_temperature=True, multi_row=False, treatment="certified"),
     "temp-r4": dict(rows=4, bench_temperature=True, multi_row=True, treatment="certified"),
     "fallback-r1": dict(rows=1, bench_temperature=False, multi_row=False, treatment="fallback"),
@@ -28,6 +29,7 @@ CONFIG_SPECS = {
 BOOL_FIELDS = (
     "bench_temperature", "multi_row", "gate_enabled", "force_fallback",
     "certified_support", "multi_row_enabled", "temperature_enabled",
+    "embedding_quantized", "head_geometry_supported",
 )
 INT_FIELDS = (
     "rows", "seed", "prompt_tokens", "steps", "sampled_steps",
@@ -38,6 +40,7 @@ INT_FIELDS = (
     "certified_steps", "certified_rows", "offers", "certified", "fallbacks",
     "head_builds", "mlx_peak_memory_bytes", "greedy_token_count",
     "sampled_token_count", "candidate_rows_last", "candidate_rows_sum",
+    "embedding_bits", "embedding_group_size",
 )
 TIMING_FIELDS = (
     "greedy_decode_tps", "sampled_decode_tps",
@@ -46,10 +49,11 @@ TIMING_FIELDS = (
 )
 
 REQUIRED_FIELDS = [
-    "config", "cell", "mode", "seed", "rows", "bench_temperature", "multi_row",
+    "config", "cell", "mode", "order", "repetition",
+    "embedding_quantized", "embedding_bits", "embedding_group_size",
+    "head_geometry_supported", "seed", "rows", "bench_temperature", "multi_row",
     "gate_enabled", "force_fallback", "certified_support", "multi_row_enabled",
     "temperature_enabled", "prompt_tokens", "steps", "sampled_steps",
-    "greedy_rows_tokens", "sampled_rows_tokens",
     "greedy_token_count", "sampled_token_count",
     "greedy_decode_tps", "sampled_decode_tps",
     "greedy_per_row_decode_tps", "sampled_per_row_decode_tps",
@@ -94,6 +98,15 @@ def token_rows(row, kind):
     return None, f"missing {key}"
 
 
+EXPECT_INELIGIBLE_ZERO_KEYS = (
+    "certified_steps", "certified_rows", "offers", "certified", "fallbacks",
+    "greedy_offers", "greedy_certified", "greedy_fallbacks",
+    "sampled_offers", "sampled_certified", "sampled_fallbacks",
+    "greedy_certified_steps", "greedy_certified_rows",
+    "sampled_certified_steps", "sampled_certified_rows", "head_builds",
+)
+
+
 def validate_cell(r, configs):
     """Validate one cell (a script-augmented receipt). Returns a list of error strings."""
     errors = []
@@ -121,6 +134,12 @@ def validate_cell(r, configs):
         type_errors.append("flag fields must be JSON booleans")
     if not isinstance(r["mode"], str) or not r["mode"]:
         type_errors.append("mode must be a non-empty string")
+    if not isinstance(r["cell"], str) or r["cell"] not in ("baseline", "certified", "fallback"):
+        type_errors.append("cell must be baseline, certified or fallback")
+    if not _is_int(r["order"]) or r["order"] not in (1, 2, 3, 4):
+        type_errors.append("order must be a JSON int in 1..4")
+    if not _is_int(r["repetition"]) or r["repetition"] < 1:
+        type_errors.append("repetition must be a positive JSON int")
     if not all(
         isinstance(r[f], (int, float)) and not isinstance(r[f], bool)
         and math.isfinite(r[f]) and r[f] >= 0
@@ -147,6 +166,21 @@ def validate_cell(r, configs):
             f"sampled_steps {r['sampled_steps']} != min(steps, 64) = {min(r['steps'], 64)}")
     if any(r[f] < 0 for f in INT_FIELDS):
         errors.append("integer counter fields must be non-negative")
+    if r["embedding_quantized"]:
+        if r["embedding_bits"] not in (4, 8) or r["embedding_group_size"] != 64:
+            errors.append("quantized embedding must be affine 4-bit or 8-bit group-64")
+    elif r["embedding_bits"] != 0 or r["embedding_group_size"] != 0:
+        errors.append("unquantized embedding must report bits=0 group=0")
+    geometry_supported = (
+        r["embedding_quantized"] and r["embedding_bits"] == 8
+        and r["embedding_group_size"] == 64
+    )
+    if r["head_geometry_supported"] != geometry_supported:
+        errors.append("head_geometry_supported does not match embedding bits/group")
+    if r["certified_support"] and not geometry_supported:
+        errors.append("certified_support requires affine 8-bit group-64 embedding")
+    if geometry_supported and r["cell"] != "baseline" and not r["certified_support"]:
+        errors.append("gate-on 8-bit geometry must report certified_support true")
 
     if r["bench_temperature"] != r["temperature_enabled"] and r["cell"] == "certified":
         errors.append("temperature_enabled does not match bench_temperature")
@@ -206,132 +240,198 @@ def validate_cell(r, configs):
         if r["multi_row_enabled"] or r["temperature_enabled"]:
             errors.append("baseline cell must keep new sub-switches off")
     elif cell == "fallback":
-        if not (r["gate_enabled"] and r["force_fallback"] and r["certified_support"]):
-            errors.append("fallback cell must have gate on, force-fallback on, support true")
-        if r["certified_steps"] != 0 or r["certified_rows"] != 0 or r["certified"] != 0:
-            errors.append("fallback cell certified a step or row")
-        for key in (
-            "greedy_certified_steps", "greedy_certified_rows",
-            "sampled_certified_steps", "sampled_certified_rows",
-        ):
-            if r[key] != 0:
-                errors.append(f"fallback cell {key} must be 0")
+        if not (r["gate_enabled"] and r["force_fallback"]):
+            errors.append("fallback cell must have gate on and force-fallback on")
         if r["head_builds"] != 0:
             errors.append("fallback cell built a certified head")
-        if r["offers"] <= 0 or r["offers"] != r["fallbacks"]:
-            errors.append("fallback cell must count offers == fallbacks > 0")
-        if r["greedy_offers"] != r["greedy_fallbacks"] or r["greedy_certified"] != 0:
-            errors.append("fallback greedy offers must all fall back")
-        if r["sampled_offers"] != r["sampled_fallbacks"] or r["sampled_certified"] != 0:
-            errors.append("fallback sampled offers must all fall back")
-        if r["greedy_offers"] + r["sampled_offers"] != r["offers"]:
-            errors.append("fallback offers != greedy + sampled")
-        if r["greedy_fallbacks"] + r["sampled_fallbacks"] != r["fallbacks"]:
-            errors.append("fallback fallbacks != greedy + sampled")
+        if not r["certified_support"]:
+            for key in EXPECT_INELIGIBLE_ZERO_KEYS:
+                if r[key] != 0:
+                    errors.append(f"expected-ineligible fallback cell {key} must be 0")
+        else:
+            if r["certified_steps"] != 0 or r["certified_rows"] != 0 or r["certified"] != 0:
+                errors.append("fallback cell certified a step or row")
+            for key in (
+                "greedy_certified_steps", "greedy_certified_rows",
+                "sampled_certified_steps", "sampled_certified_rows",
+            ):
+                if r[key] != 0:
+                    errors.append(f"fallback cell {key} must be 0")
+            if r["offers"] <= 0 or r["offers"] != r["fallbacks"]:
+                errors.append("fallback cell must count offers == fallbacks > 0")
+            if r["greedy_offers"] != r["greedy_fallbacks"] or r["greedy_certified"] != 0:
+                errors.append("fallback greedy offers must all fall back")
+            if r["sampled_offers"] != r["sampled_fallbacks"] or r["sampled_certified"] != 0:
+                errors.append("fallback sampled offers must all fall back")
+            if r["greedy_offers"] + r["sampled_offers"] != r["offers"]:
+                errors.append("fallback offers != greedy + sampled")
+            if r["greedy_fallbacks"] + r["sampled_fallbacks"] != r["fallbacks"]:
+                errors.append("fallback fallbacks != greedy + sampled")
         if r["multi_row_enabled"] or r["temperature_enabled"]:
             errors.append("force-fallback cell must keep new sub-switches off")
     elif cell == "certified":
-        if not (r["gate_enabled"] and not r["force_fallback"] and r["certified_support"]):
-            errors.append("certified cell must have gate on, force-fallback off, support true")
-        if r["head_builds"] != 1:
-            errors.append("certified cell must build the certified head once")
-        for key in ("offers", "certified", "fallbacks"):
-            if r[f"greedy_{key}"] + r[f"sampled_{key}"] != r[key]:
-                errors.append(f"total {key} != greedy {key} + sampled {key}")
-        for key in ("certified_steps", "certified_rows"):
-            if r[f"greedy_{key}"] + r[f"sampled_{key}"] != r[key]:
-                errors.append(f"total {key} != greedy + sampled")
-        if r["certified"] == 0 or r["certified_steps"] == 0 or r["certified_rows"] == 0:
-            errors.append("certified cell certified nothing")
-        if r["greedy_certified_steps"] <= 0 or r["greedy_certified"] <= 0:
-            errors.append("greedy path did not certify in a certified cell")
-        if r["greedy_certified_rows"] <= 0:
-            errors.append("greedy path certified zero rows")
-        if r["greedy_offers"] != r["greedy_certified"] + r["greedy_fallbacks"]:
-            errors.append("greedy_offers != greedy_certified + greedy_fallbacks")
-        if r["sampled_offers"] != r["sampled_certified"] + r["sampled_fallbacks"]:
-            errors.append("sampled_offers != sampled_certified + sampled_fallbacks")
-        if r["bench_temperature"]:
-            if r["sampled_certified_steps"] <= 0 or r["sampled_certified"] <= 0:
-                errors.append("temperature-only path did not certify with TEMPERATURE=1")
-            if r["sampled_certified_rows"] <= 0:
-                errors.append("temperature-only path certified zero rows")
+        if not (r["gate_enabled"] and not r["force_fallback"]):
+            errors.append("certified cell must have gate on and force-fallback off")
+        if not r["certified_support"]:
+            for key in EXPECT_INELIGIBLE_ZERO_KEYS:
+                if r[key] != 0:
+                    errors.append(f"expected-ineligible certified cell {key} must be 0")
+            if r["multi_row"] != r["multi_row_enabled"]:
+                errors.append("multi_row_enabled does not match multi_row")
+            if r["bench_temperature"] != r["temperature_enabled"]:
+                errors.append("temperature_enabled does not match bench_temperature")
         else:
-            if r["sampled_certified_steps"] != 0 or r["sampled_certified"] != 0:
-                errors.append("temperature-only path certified while TEMPERATURE=0")
-            if r["sampled_offers"] > 0 and r["sampled_fallbacks"] != r["sampled_offers"]:
-                errors.append("temperature-only rows must all fall back when TEMPERATURE=0")
-        if r["rows"] > 1 and not r["multi_row_enabled"]:
-            errors.append("rows > 1 certified cell requires MULTI_ROW=1")
-        if r["rows"] == 1 and r["multi_row_enabled"]:
-            errors.append("rows == 1 must not set MULTI_ROW=1")
-        if r["rows"] > 1:
-            if r["greedy_certified_rows"] <= r["greedy_certified_steps"]:
-                errors.append("multi-row greedy cell certified no multi-row steps")
-            if r["bench_temperature"] and (
-                r["sampled_certified_rows"] <= r["sampled_certified_steps"]
-            ):
-                errors.append("multi-row sampled cell certified no multi-row steps")
+            if r["head_builds"] != 1:
+                errors.append("certified cell must build the certified head once")
+            for key in ("offers", "certified", "fallbacks"):
+                if r[f"greedy_{key}"] + r[f"sampled_{key}"] != r[key]:
+                    errors.append(f"total {key} != greedy {key} + sampled {key}")
+            for key in ("certified_steps", "certified_rows"):
+                if r[f"greedy_{key}"] + r[f"sampled_{key}"] != r[key]:
+                    errors.append(f"total {key} != greedy + sampled")
+            if r["certified"] == 0 or r["certified_steps"] == 0 or r["certified_rows"] == 0:
+                errors.append("certified cell certified nothing")
+            if r["greedy_certified_steps"] <= 0 or r["greedy_certified"] <= 0:
+                errors.append("greedy path did not certify in a certified cell")
+            if r["greedy_certified_rows"] <= 0:
+                errors.append("greedy path certified zero rows")
+            if r["greedy_offers"] != r["greedy_certified"] + r["greedy_fallbacks"]:
+                errors.append("greedy_offers != greedy_certified + greedy_fallbacks")
+            if r["sampled_offers"] != r["sampled_certified"] + r["sampled_fallbacks"]:
+                errors.append("sampled_offers != sampled_certified + sampled_fallbacks")
+            if r["bench_temperature"]:
+                if r["sampled_certified_steps"] <= 0 or r["sampled_certified"] <= 0:
+                    errors.append("temperature-only path did not certify with TEMPERATURE=1")
+                if r["sampled_certified_rows"] <= 0:
+                    errors.append("temperature-only path certified zero rows")
+            else:
+                if r["sampled_certified_steps"] != 0 or r["sampled_certified"] != 0:
+                    errors.append("temperature-only path certified while TEMPERATURE=0")
+                if r["sampled_offers"] > 0 and r["sampled_fallbacks"] != r["sampled_offers"]:
+                    errors.append("temperature-only rows must all fall back when TEMPERATURE=0")
+            if r["rows"] > 1 and not r["multi_row_enabled"]:
+                errors.append("rows > 1 certified cell requires MULTI_ROW=1")
+            if r["rows"] == 1 and r["multi_row_enabled"]:
+                errors.append("rows == 1 must not set MULTI_ROW=1")
+            if r["rows"] > 1:
+                if r["greedy_certified_rows"] <= r["greedy_certified_steps"]:
+                    errors.append("multi-row greedy cell certified no multi-row steps")
+                if r["bench_temperature"] and (
+                    r["sampled_certified_rows"] <= r["sampled_certified_steps"]
+                ):
+                    errors.append("multi-row sampled cell certified no multi-row steps")
     else:
         errors.append(f"unknown cell {cell!r}")
     return errors
 
 
-def validate_order(rows):
-    """Mirrored ABBA per config and repetition: baseline, treatment, treatment, baseline."""
+def validate_order(rows, meta):
+    """Require the complete mirrored ABBA matrix from meta configs/repeats."""
     errors = []
+    expected_configs = meta.get("configs") if isinstance(meta, dict) else None
+    if isinstance(expected_configs, str):
+        expected_configs = [c for c in expected_configs.split(",") if c]
+    if not isinstance(expected_configs, list) or not expected_configs:
+        errors.append("meta configs must list the expected configs")
+        expected_configs = []
+    else:
+        seen_cfgs = set()
+        for cfg in expected_configs:
+            if not isinstance(cfg, str) or cfg not in CONFIG_SPECS:
+                errors.append(f"meta configs contains unknown config {cfg!r}")
+            elif cfg in seen_cfgs:
+                errors.append(f"meta configs contains duplicate config {cfg!r}")
+            else:
+                seen_cfgs.add(cfg)
+    raw_repeats = meta.get("repeats") if isinstance(meta, dict) else None
+    repeats = None
+    if _is_int(raw_repeats):
+        repeats = raw_repeats
+    elif isinstance(raw_repeats, str) and raw_repeats.isdigit():
+        repeats = int(raw_repeats)
+    if repeats is None or repeats < 1:
+        errors.append("meta repeats must be a positive integer")
+        repeats = 0
     groups = {}
-    for r in rows:
-        groups.setdefault((r["config"], r["repetition"]), []).append(r)
-    for (cfg, rep), cells in sorted(groups.items()):
-        cells = sorted(cells, key=lambda x: x.get("order", -1))
-        orders = [c.get("order") for c in cells]
-        if orders != [1, 2, 3, 4]:
-            errors.append(f"config {cfg} rep {rep}: orders {orders} != [1,2,3,4]")
+    for index, r in enumerate(rows):
+        if not isinstance(r, dict):
+            errors.append(f"row {index}: receipt is not a JSON object")
             continue
-        kinds = [c["cell"] for c in cells]
-        spec = CONFIG_SPECS.get(cfg)
-        treatment = spec["treatment"] if spec else (
-            "fallback" if any(k == "fallback" for k in kinds) else "certified")
-        expected = ["baseline", treatment, treatment, "baseline"]
-        if kinds != expected:
-            errors.append(f"config {cfg} rep {rep}: cell order {kinds} != mirrored {expected}")
-        for c in cells:
-            if c["cell"] not in ("baseline", "certified", "fallback"):
-                errors.append(f"config {cfg} rep {rep}: unknown cell {c['cell']!r}")
+        cfg = r.get("config")
+        rep = r.get("repetition")
+        order = r.get("order")
+        cell = r.get("cell")
+        if (
+            not isinstance(cfg, str) or not isinstance(cell, str)
+            or not _is_int(rep) or rep < 1 or not _is_int(order)
+            or order not in (1, 2, 3, 4)
+        ):
+            errors.append(f"row {index}: missing/invalid config/cell/order/repetition")
+            continue
+        groups.setdefault((cfg, rep), []).append(r)
+    expected_keys = set()
+    for cfg in expected_configs:
+        if cfg not in CONFIG_SPECS:
+            continue
+        for rep in range(1, repeats + 1):
+            expected_keys.add((cfg, rep))
+            cells = groups.get((cfg, rep), [])
+            if not cells:
+                errors.append(f"config {cfg} rep {rep}: missing complete ABBA group")
+                continue
+            if len(cells) != 4:
+                errors.append(f"config {cfg} rep {rep}: expected 4 cells, got {len(cells)}")
+                continue
+            cells = sorted(cells, key=lambda x: x["order"])
+            orders = [c["order"] for c in cells]
+            if orders != [1, 2, 3, 4]:
+                errors.append(f"config {cfg} rep {rep}: orders {orders} != [1,2,3,4]")
+                continue
+            kinds = [c["cell"] for c in cells]
+            treatment = CONFIG_SPECS[cfg]["treatment"]
+            expected = ["baseline", treatment, treatment, "baseline"]
+            if kinds != expected:
+                errors.append(f"config {cfg} rep {rep}: cell order {kinds} != mirrored {expected}")
+    for (cfg, rep) in sorted(groups):
+        if (cfg, rep) not in expected_keys:
+            errors.append(f"config {cfg} rep {rep}: unexpected config/repetition group")
     return errors
 
 
 def equality_check(rows):
-    """Compare every cell's greedy and sampled row tokens against its config baseline."""
+    """Compare every cell's row tokens against its config+repetition baseline."""
     mismatches = []
     references = {}
     for r in rows:
-        if r["cell"] == "baseline":
-            key = (r["config"], "baseline")
-            if key not in references:
-                references[key] = r
+        if not isinstance(r, dict) or r.get("cell") != "baseline":
+            continue
+        cfg = r.get("config")
+        rep = r.get("repetition")
+        if isinstance(cfg, str) and _is_int(rep) and rep >= 1:
+            references.setdefault((cfg, rep), r)
     for r in rows:
-        ref = references.get((r["config"], "baseline"))
+        if not isinstance(r, dict):
+            continue
+        cfg = r.get("config")
+        rep = r.get("repetition")
+        order = r.get("order")
+        cell = r.get("cell")
+        ref = references.get((cfg, rep))
         if ref is None:
-            mismatches.append((r["config"], r["repetition"], r["order"], r["cell"],
-                               "missing-baseline", 0, 0))
+            mismatches.append((cfg, rep, order, cell, "missing-baseline", 0, 0))
             continue
         for kind in ("greedy", "sampled"):
             ref_rows, _ = token_rows(ref, kind)
             got_rows, _ = token_rows(r, kind)
             if ref_rows is None or got_rows is None:
-                mismatches.append((r["config"], r["repetition"], r["order"], r["cell"],
-                                   f"{kind}-invalid", 0, 0))
+                mismatches.append((cfg, rep, order, cell, f"{kind}-invalid", 0, 0))
                 continue
             if len(ref_rows) != len(got_rows):
-                mismatches.append((r["config"], r["repetition"], r["order"], r["cell"],
-                                   f"{kind}-rowcount", len(ref_rows), len(got_rows)))
+                mismatches.append((cfg, rep, order, cell, f"{kind}-rowcount", len(ref_rows), len(got_rows)))
                 continue
             for row_index, (a, b) in enumerate(zip(ref_rows, got_rows)):
                 if a != b:
-                    mismatches.append((r["config"], r["repetition"], r["order"], r["cell"],
-                                       f"{kind}-row{row_index}", len(a), len(b)))
+                    mismatches.append((cfg, rep, order, cell, f"{kind}-row{row_index}", len(a), len(b)))
     return mismatches
 
 
@@ -342,7 +442,7 @@ def build_report(rows, meta):
         for e in validate_cell(r, configs):
             errors.append(f"config={r.get('config')} rep={r.get('repetition')} "
                           f"order={r.get('order')} cell={r.get('cell')}: {e}")
-    order_errors = validate_order(rows)
+    order_errors = validate_order(rows, meta)
     errors.extend(order_errors)
     mismatches = equality_check(rows)
     dry_run = bool(meta.get("dry_run"))
@@ -406,6 +506,11 @@ def build_report(rows, meta):
                      f"{len(rows)} cells.")
     lines.append("")
 
+    if errors:
+        lines.append("## Results")
+        lines.append("")
+        lines.append("Results omitted because receipt/matrix validity errors were found.")
+        return "\n".join(lines) + "\n", errors, mismatches
     lines.append("## Results")
     lines.append("")
     lines.append("| config | rep | ord | cell | rows | T-mode | greedy agg TPS | greedy per-row TPS | "

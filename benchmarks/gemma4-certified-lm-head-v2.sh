@@ -14,6 +14,7 @@
 #   greedy-r1    rows=1 greedy                     baseline vs certified
 #   greedy-r2    rows=2 greedy, MULTI_ROW=1        baseline vs certified
 #   greedy-r4    rows=4 greedy, MULTI_ROW=1        baseline vs certified
+#   greedy-r8    rows=8 greedy, MULTI_ROW=1        baseline vs certified
 #   temp-r1      rows=1 temperature-only, TEMPERATURE=1        baseline vs certified
 #   temp-r4      rows=4 temperature-only, TEMPERATURE=1,
 #                MULTI_ROW=1                       baseline vs certified
@@ -33,7 +34,7 @@
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE=0|1 new v2 sub-switch
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MODE=baseline|certified|fallback
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_CONFIG=<config name>
-#   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_ROWS=1|2|4
+#   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_ROWS=1|2|4|8
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_TEMPERATURE=0|1
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_MULTI_ROW=0|1
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_BENCH_SEED=1729
@@ -50,7 +51,7 @@
 # Usage:
 #   DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL=/path/to/gemma-4-26b-8bit \
 #     benchmarks/gemma4-certified-lm-head-v2.sh [--steps 128] [--prompt-tokens 64]
-#       [--repeats 2] [--configs greedy-r1,greedy-r2,greedy-r4,temp-r1,temp-r4,fallback-r1]
+#       [--repeats 2] [--configs greedy-r1,greedy-r2,greedy-r4,greedy-r8,temp-r1,temp-r4,fallback-r1]
 #       [--out benchmarks/reports/gemma4-certified-lm-head-v2-<UTC>.md] [-- --extra swift args]
 #   benchmarks/gemma4-certified-lm-head-v2.sh --dry-run
 #   benchmarks/gemma4-certified-lm-head-v2.sh --report-self-test
@@ -79,7 +80,7 @@ OUT=""
 ROOT=${DARKBLOOM_BENCH_REPO:-}
 MODEL_DIR=${DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MODEL:-}
 FILTER="Gemma4CertifiedHeadRealModelV2Tests/testRealModelABBAReceiptV2"
-CONFIGS_ARG="greedy-r1,greedy-r2,greedy-r4,temp-r1,temp-r4,fallback-r1"
+CONFIGS_ARG="greedy-r1,greedy-r2,greedy-r4,greedy-r8,temp-r1,temp-r4,fallback-r1"
 ALLOW_BUSY=${DARKBLOOM_BENCH_ALLOW_BUSY:-0}
 SEED=1729
 EXTRA_ARGS=()
@@ -125,6 +126,7 @@ config_spec() {
         greedy-r1)   echo "1 0 0 certified" ;;
         greedy-r2)   echo "2 0 1 certified" ;;
         greedy-r4)   echo "4 0 1 certified" ;;
+        greedy-r8)   echo "8 0 1 certified" ;;
         temp-r1)     echo "1 1 0 certified" ;;
         temp-r4)     echo "4 1 1 certified" ;;
         fallback-r1) echo "1 0 0 fallback" ;;
@@ -135,7 +137,7 @@ config_spec() {
 IFS=',' read -r -a CONFIGS <<< "$CONFIGS_ARG"
 for cfg in "${CONFIGS[@]}"; do
     if ! spec=$(config_spec "$cfg"); then
-        echo "error: unknown config '$cfg' (allowed: greedy-r1 greedy-r2 greedy-r4 temp-r1 temp-r4 fallback-r1)" >&2
+        echo "error: unknown config '$cfg' (allowed: greedy-r1 greedy-r2 greedy-r4 greedy-r8 temp-r1 temp-r4 fallback-r1)" >&2
         exit 2
     fi
 done
@@ -397,6 +399,10 @@ def simulate(entry, bump=False):
         "gate_enabled": cell in ("certified", "fallback"),
         "force_fallback": cell == "fallback",
         "certified_support": cell in ("certified", "fallback"),
+        "embedding_quantized": True,
+        "embedding_bits": 8,
+        "embedding_group_size": 64,
+        "head_geometry_supported": True,
         "multi_row_enabled": cell == "certified" and bool(multi),
         "temperature_enabled": cell == "certified" and bool(temp),
         "greedy_rows_tokens": greedy, "sampled_rows_tokens": sampled,
@@ -461,19 +467,20 @@ python3 - "$TMPDIR/meta.json" \
     "$SWIFT_VERSION" "$GIT_REV" "$GIT_BRANCH" "$GIT_DIRTY" "$LOAD" \
     "$MODEL_DIR" "$WEIGHTS_HASH" "$WEIGHTS_FILES" "$STEPS" "$PROMPT_TOKENS" \
     "$TIMESTAMP" "$REPEATS" "$PINS" "$METALLIB_SHA" "$FILTER" \
-    "$(( DRY_RUN || SELF_TEST ))" "$BUSY_PROVIDER" <<'PY'
+    "$(( DRY_RUN || SELF_TEST ))" "$BUSY_PROVIDER" "$CONFIGS_ARG" <<'PY'
 import json, sys
 (args, chip, gpu_cores, ram_gb, os_version, swift_version, git_rev, git_branch,
  git_dirty, load, model_dir, weights_hash, weights_files, steps, prompt_tokens,
- timestamp, repeats, pins, metallib_sha, filt, dry_run, busy) = sys.argv[1:]
+ timestamp, repeats, pins, metallib_sha, filt, dry_run, busy, configs) = sys.argv[1:]
 meta = {
     "timestamp": timestamp, "chip": chip, "gpu_cores": gpu_cores, "ram_gb": ram_gb,
     "os_version": os_version, "swift_version": swift_version, "git_rev": git_rev,
     "git_branch": git_branch, "git_dirty": git_dirty, "load": load,
     "model_dir": model_dir or "(dry-run)", "weights_hash": weights_hash,
     "weights_files": weights_files, "steps": steps, "prompt_tokens": prompt_tokens,
-    "repeats": repeats, "pins": pins, "metallib_sha": metallib_sha,
+    "repeats": int(repeats), "pins": pins, "metallib_sha": metallib_sha,
     "filter": filt, "dry_run": bool(int(dry_run)), "busy_provider": busy,
+    "configs": [c for c in configs.split(",") if c],
 }
 with open(args, "w", encoding="utf-8") as fh:
     json.dump(meta, fh, indent=2, sort_keys=True)
