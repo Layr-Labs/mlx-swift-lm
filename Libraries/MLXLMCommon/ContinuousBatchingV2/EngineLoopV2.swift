@@ -2721,53 +2721,34 @@ public final class EngineLoopV2: @unchecked Sendable {
                                 >= (prefixLookup.adoption?.matched ?? 0)
                         let previewPlan = useResident ? residentPlan : prefixLookup.adoption?.plan
                         let hasPrefixPreview = previewPlan != nil
-                        if let previewPlan {
-                            // Projection needs only immutable plan metadata.
-                            // Installing KV here would wire a deferred paged
-                            // pool even when the deadline verdict rejects.
-                            record.numComputedTokens = previewPlan.replayStart
+                        let start = previewPlan?.replayStart ?? 0
+                        func project() -> CBv2FirstTokenProjectedWork {
+                            // Both forecasts preview the same cursor. Only adoption installs KV.
+                            record.numComputedTokens = start
                             record.prefixReusePlan = previewPlan
+                            defer {
+                                record.numComputedTokens = 0
+                                record.prefixReusePlan = nil
+                            }
+                            let projection = scheduler.firstTokenWorkProjection(
+                                for: request.id,
+                                inFlightAssignments: inFlight?.assignments ?? [],
+                                inFlightAllowsChainedSuccessor:
+                                    inFlight?.permitsChainedSuccessor ?? true,
+                                unmaterializedPrefixAdoption: hasPrefixPreview,
+                                mirrorsSpeculationDepth: admission.mirrorsSpeculationDepth)
+                            return firstTokenProjectedWork(
+                                projection, request: request, reusedPrefix: start > 0,
+                                targetComputedTokens: start, admission: admission,
+                                hasInFlightWork: inFlight != nil)
                         }
-
-                        let projection = scheduler.firstTokenWorkProjection(
-                            for: request.id,
-                            inFlightAssignments: inFlight?.assignments ?? [],
-                            inFlightAllowsChainedSuccessor:
-                                inFlight?.permitsChainedSuccessor ?? true,
-                            unmaterializedPrefixAdoption: hasPrefixPreview,
-                            mirrorsSpeculationDepth: admission.mirrorsSpeculationDepth)
-                        let projectedWork = firstTokenProjectedWork(
-                            projection,
-                            request: request,
-                            reusedPrefix: record.numComputedTokens > 0,
-                            targetComputedTokens: record.numComputedTokens,
-                            admission: admission,
-                            hasInFlightWork: inFlight != nil)
-                        if hasPrefixPreview {
-                            // `applyAdoption` owns the real cursor transition.
-                            // Clear the projection-only view before either
-                            // materializing or discarding the scheduler row.
-                            record.numComputedTokens = 0
-                            record.prefixReusePlan = nil
+                        var projectedWork = project()
+                        func reachable() -> Bool {
+                            scheduler.selectDeadlinePrefill(
+                                for: record, start: start, admission: admission, clock: config.clock,
+                                work: &projectedWork, reproject: project)
                         }
-                        let reachable: Bool
-                        switch projectedWork {
-                        case .bounded(_, let serviceDuration):
-                            // Authoritative monotonic clock read at the atomic
-                            // verdict. Queue wait and projection CPU time have
-                            // consumed the original absolute budget.
-                            let now = config.clock.now()
-                            reachable = admission.canFinish(serviceDuration, at: now)
-                        case .unbounded:
-                            reachable = false
-                        case .unmeasuredNativeMedia:
-                            reachable =
-                                config.clock.now() < admission.deadline
-                                && admission.nativeTargetPrefill?.bootstrap?.isValid(
-                                    request: request, clock: config.clock) == true
-                        }
-
-                        guard reachable else {
+                        guard reachable() else {
                             releaseAbandonedAdoption(prefixLookup.adoption)
                             discardDeadlineRejectedRequest(request.id)
                             complete(.deadlineUnreachable(projectedWork))
@@ -2817,10 +2798,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                             }
                             // Real preparation time consumed the ORIGINAL
                             // absolute deadline; never silently use nil/reset it.
-                            let now = config.clock.now()
-                            guard case .bounded(_, let duration) = projectedWork,
-                                now < admission.deadline, duration <= admission.deadline - now
-                            else {
+                            guard reachable() else {
                                 releaseAbandonedAdoption(prefixLookup.adoption)
                                 discardDeadlineRejectedRequest(request.id)
                                 complete(.deadlineUnreachable(projectedWork))

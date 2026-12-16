@@ -339,6 +339,133 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
+    func testDeadlineChoosesSlicingThenWholeCellsThenRefusal() throws {
+        for grid in [2_048, 4_096] {
+            for warm in [false, true] {
+                for seconds in [60, 5, 1] {
+                    try checkDeadlineChoice(grid: grid, warm: warm, seconds: seconds)
+                }
+            }
+        }
+    }
+
+    private func checkDeadlineChoice(grid: Int, warm: Bool, seconds: Int) throws {
+        let s = scheduler(alignment: nil, budget: grid, chunk: grid, partialPrefills: 1)
+        s.fixedPrefillChunkGrid = grid
+        s.disarmsSoloStripe = true
+        s.projectsCheckpointGrid = true
+        s.speculationPlanner = { _ in 0 }
+        s.speculationDraftTokenUpperBound = 3
+        let start = warm ? grid : 0
+        let target = try enqueue(s, length: start + 2 * grid + 321)
+        let row = try XCTUnwrap(s.record(for: target.id))
+        let plan =
+            warm
+            ? CBv2PrefixReuseCapability.derive(
+                layerKinds: CBv2SchedFixtures.tinyLayerKinds(), backend: .pagedFP16
+            ).plan(matchedBoundary: grid) : nil
+        if warm { XCTAssertNotNil(plan) }
+        let clock = CBv2SchedFakeClock()
+        let admission = CBv2FirstTokenDeadlineAdmission(
+            deadline: clock.clock.now() + .seconds(seconds),
+            conservativePrefillTokensPerSecond: Double(grid), conservativeDecodeTokensPerSecond: 100
+        )
+        func project() -> CBv2FirstTokenProjectedWork {
+            row.numComputedTokens = start
+            row.prefixReusePlan = plan
+            defer {
+                row.numComputedTokens = 0
+                row.prefixReusePlan = nil
+            }
+            guard
+                case .bounded(let work, _) = s.firstTokenWorkProjection(
+                    for: target.id, unmaterializedPrefixAdoption: warm)
+            else { return .unbounded(reason: .unsupportedScheduler) }
+            return EngineLoopV2.priceFirstTokenWork(
+                work, request: target, reusedPrefix: warm, targetComputedTokens: start,
+                admission: admission, calibratedSeconds: nil, idle: true, clock: clock.clock)
+        }
+        let parent = project()
+        s.mixedPrefillLayers = 2
+        let sliced = project()
+        var work = sliced
+        let accepted = s.selectDeadlinePrefill(
+            for: row, start: start, admission: admission,
+            clock: clock.clock, work: &work, reproject: project)
+        XCTAssertEqual(accepted, seconds != 1)
+        XCTAssertEqual(work, seconds == 60 ? sliced : parent)
+        XCTAssertEqual(row.timing.deadlineWholePrefill, seconds == 5)
+        XCTAssertEqual(row.requiresWholePrefill, seconds == 5)
+        guard accepted else { return }
+
+        // Restore after the verdict, retry, then discard the KV and restart cold.
+        row.numComputedTokens = start
+        row.prefixReusePlan = plan
+        let first = s.plan()
+        XCTAssertEqual(tokens(first, target.id), grid)
+        s.rollback(first)
+        XCTAssertEqual(
+            s.canSlicePrefill(row, start: start, width: grid, sharing: true), seconds == 60)
+        XCTAssertTrue(s.requeueOnCapacity(target.id))
+        XCTAssertTrue(s.record(for: target.id) === row)
+        XCTAssertEqual(row.numComputedTokens, 0)
+        XCTAssertNil(row.prefixReusePlan)
+        for offset in stride(from: 0, to: target.promptTokens.count, by: grid) {
+            let step = s.plan()
+            let width = tokens(step, target.id)
+            XCTAssertEqual(width, min(grid, target.promptTokens.count - offset))
+            XCTAssertEqual(
+                s.canSlicePrefill(row, start: offset, width: width, sharing: true),
+                seconds == 60)
+            CBv2SchedSim.confirm(s, plan: step)
+        }
+        XCTAssertEqual(row.timing.deadlineWholePrefill, seconds == 5)
+        let ordinary = try enqueue(s, length: grid)
+        XCTAssertTrue(
+            s.canSlicePrefill(
+                try XCTUnwrap(s.record(for: ordinary.id)),
+                start: 0, width: grid, sharing: true))
+    }
+
+    func testDeadlineFallbackUsesRemainingBudgetAndKeepsPeerSlicing() throws {
+        let s = scheduler(alignment: nil, budget: 2_048, chunk: 2_048, partialPrefills: 1)
+        s.fixedPrefillChunkGrid = 2_048
+        s.disarmsSoloStripe = true
+        s.mixedPrefillLayers = 2
+        let peer = try enqueue(s, length: 321)
+        let target = try enqueue(s, length: 321)
+        let row = try XCTUnwrap(s.record(for: target.id))
+        let clock = CBv2SchedFakeClock()
+        let policy = CBv2FirstTokenDeadlineAdmission(
+            deadline: clock.clock.now() + .seconds(3),
+            conservativePrefillTokensPerSecond: 1_000, conservativeDecodeTokensPerSecond: 100)
+        func project() -> CBv2FirstTokenProjectedWork {
+            guard case .bounded(let work, _) = s.firstTokenWorkProjection(for: target.id) else {
+                return .unbounded(reason: .unsupportedScheduler)
+            }
+            return EngineLoopV2.priceFirstTokenWork(
+                work, request: target, reusedPrefix: false,
+                targetComputedTokens: 0, admission: policy, calibratedSeconds: nil, idle: false,
+                clock: clock.clock)
+        }
+        var work = project()
+        func fits() -> Bool {
+            s.selectDeadlinePrefill(
+                for: row, start: 0, admission: policy,
+                clock: clock.clock, work: &work, reproject: project)
+        }
+        XCTAssertTrue(fits())
+        XCTAssertFalse(row.requiresWholePrefill)
+        clock.advance(seconds: 1)
+        XCTAssertTrue(fits())
+        XCTAssertTrue(row.requiresWholePrefill)
+        XCTAssertFalse(try XCTUnwrap(s.record(for: peer.id)).requiresWholePrefill)
+        guard case .bounded(let selected, _) = work else { return XCTFail("missing fallback") }
+        XCTAssertEqual(selected.decodeTokens, 100)
+        clock.advance(seconds: 1)
+        XCTAssertFalse(fits())
+    }
+
     func testShortDeadlineCannotIgnoreRunnableSliceEligiblePeer() throws {
         let s = scheduler(alignment: nil, budget: 2_048, chunk: 2_048, partialPrefills: 1)
         s.fixedPrefillChunkGrid = 2_048

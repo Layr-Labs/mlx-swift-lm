@@ -50,6 +50,8 @@ public enum CBv2SchedulerError: Error, Equatable, Sendable {
 ///   OPTIMISTICALLY at plan time and rolled back on failure/rejection.
 public final class CBv2ScheduledRequest {
     var prefillSlice: CBv2PrefillLayerSlice?
+    /// Admission policy belongs to the request, not its current KV allocation.
+    var requiresWholePrefill = false
     public let request: CBv2Request
     /// Monotonic admission sequence — FCFS tie-break within a priority class.
     public let arrivalSeq: UInt64
@@ -298,7 +300,8 @@ public final class SchedulerV2 {
     func canSlicePrefill(
         _ row: CBv2ScheduledRequest, start: Int, width: Int, sharing: Bool
     ) -> Bool {
-        mixedPrefillLayers > 0 && sharing && row.request.positionState == nil
+        mixedPrefillLayers > 0 && sharing && !row.requiresWholePrefill
+            && row.request.positionState == nil
             && row.request.multimodal == nil
             && CBv2PrefillLayerSlice.exceedsBudget(start: start, width: width)
     }

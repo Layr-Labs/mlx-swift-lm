@@ -306,6 +306,43 @@ private struct CBv2ProjectionAssignment {
 }
 
 extension SchedulerV2 {
+    /// Engine queue only, before activation. Recheck the original deadline after
+    /// each projection, including when native checkpoint preparation spent time.
+    func selectDeadlinePrefill(
+        for row: CBv2ScheduledRequest, start: Int,
+        admission: CBv2FirstTokenDeadlineAdmission, clock: CBv2Clock,
+        work: inout CBv2FirstTokenProjectedWork,
+        reproject: () -> CBv2FirstTokenProjectedWork
+    ) -> Bool {
+        switch work {
+        case .bounded(_, let duration):
+            if admission.canFinish(duration, at: clock.now()) { return true }
+        case .unbounded:
+            break
+        case .unmeasuredNativeMedia:
+            return clock.now() < admission.deadline
+                && admission.nativeTargetPrefill?.bootstrap?.isValid(
+                    request: row.request, clock: clock) == true
+        }
+
+        // Reprice only this row. Other requests may still be mid-slice.
+        guard config.maxConcurrentRequests > 1, row.prefillSlice == nil,
+            canSlicePrefill(
+                row, start: start, width: row.request.promptTokens.count - start,
+                sharing: true)
+        else { return false }
+        row.requiresWholePrefill = true
+        work = reproject()
+        guard case .bounded(_, let duration) = work,
+            admission.canFinish(duration, at: clock.now())
+        else {
+            row.requiresWholePrefill = false
+            return false
+        }
+        row.timing.deadlineWholePrefill = true
+        return true
+    }
+
     /// Project scheduler work through `id`'s first sampled token.
     ///
     /// This method is pure: it does not call `plan()`, reserve capacity, read a

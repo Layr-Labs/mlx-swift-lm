@@ -1114,6 +1114,8 @@ public struct CBv2RequestTiming: Sendable, Equatable {
     public var prefillChunks: UInt32 = 0
     /// Layer-group yields before a mixed MTP prompt cell completed.
     public var prefillLayerSuspensions: UInt32 = 0
+    /// Strict admission selected whole cells because the sliced forecast did not fit.
+    public internal(set) var deadlineWholePrefill = false
     /// Of `prefillChunks`, those that rode a rectangular `[B, chunk]` cohort.
     public var packedPrefillChunks: UInt32 = 0
     /// Of `prefillChunks`, those carrying image spans.
