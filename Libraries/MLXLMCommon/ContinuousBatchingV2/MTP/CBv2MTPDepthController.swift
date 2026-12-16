@@ -1185,14 +1185,15 @@ enum CBv2MTPFastAdaptiveConfig {
     static let maximumDepth = CBv2MTPRequestAcceptanceState.maximumDepth
 
     /// Compile-time default switch. Kept `false` so fixed-depth A/B sweeps
-    /// (`k = 2...7`) remain bit-identical unless `INKLING2_ADAPTIVE_DEPTH=1`
+    /// (`k = 2...7`) remain bit-identical unless `DARKBLOOM_INKLING2_ADAPTIVE_DEPTH=1`
     /// is set or this constant is flipped to `true`.
     static let defaultAdaptiveDepth = false
 
-    /// `INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
+    /// `DARKBLOOM_INKLING2_ADAPTIVE_DEPTH` environment override (`1/true/yes/on` enables,
     /// `0/false/no/off` disables, unset uses `defaultAdaptiveDepth`). Read once.
     static let envAdaptiveDepth: Bool? = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_DEPTH"] else {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_DEPTH"]
+        else {
             return nil
         }
         let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1207,18 +1208,21 @@ enum CBv2MTPFastAdaptiveConfig {
     }
 
     /// Lower bound on selected draft depth when output budget allows
-    /// (`INKLING2_ADAPTIVE_MIN_DEPTH`, default `2`, clamped to `1...maximumDepth`).
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_MIN_DEPTH`, default `2`, clamped to `1...maximumDepth`).
     static let minDepth: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_MIN_DEPTH"],
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_MIN_DEPTH"],
             let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
         else { return 2 }
         return min(max(value, 1), maximumDepth)
     }()
 
     /// Prior pseudocount strength for the per-position Beta-EWMA estimator
-    /// (`INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `2.0`).
+    /// (`DARKBLOOM_INKLING2_ADAPTIVE_PRIOR_STRENGTH`, default `2.0`).
     static let priorStrength: Double = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_PRIOR_STRENGTH"],
+        guard
+            let raw = ProcessInfo.processInfo.environment[
+                "DARKBLOOM_INKLING2_ADAPTIVE_PRIOR_STRENGTH"],
             let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
             value.isFinite, value > 0
         else { return 2.0 }
@@ -1226,11 +1230,13 @@ enum CBv2MTPFastAdaptiveConfig {
     }()
 
     /// Calibrated relative per-round wall cost `cost(k)` for `k = 1...7`
-    /// (index `k - 1`), overridable via `INKLING2_ADAPTIVE_COST_CURVE`.
+    /// (index `k - 1`), overridable via `DARKBLOOM_INKLING2_ADAPTIVE_COST_CURVE`.
     static let defaultCostCurve: [Double] = [1.00, 1.10, 1.21, 1.33, 1.46, 1.60, 1.75]
 
     static let costCurve: [Double] = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_ADAPTIVE_COST_CURVE"] else {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_ADAPTIVE_COST_CURVE"]
+        else {
             return defaultCostCurve
         }
         let parsed = raw.split(separator: ",").compactMap {

@@ -6,11 +6,9 @@ import MLXLMCommon
 enum Inkling2RowSkip {
     static func parseBoolEnv(
         _ name: String, default fallback: Bool,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Bool {
-        guard let raw = environment[name] else { return fallback }
-        return !["0", "false", "off", "no"].contains(
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        Inkling2Env.bool(name, default: fallback, environment: environment)
     }
 
     private static let envEnabled: Bool = parseBoolEnv(
@@ -49,17 +47,12 @@ enum Inkling2RowSkip {
     }
 
     private static func parseThreshold(_ name: String) -> Float? {
-        guard let raw = ProcessInfo.processInfo.environment[name],
-            let parsed = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
-            parsed.isFinite
-        else { return nil }
+        guard let parsed = Inkling2Env.float(name), parsed.isFinite else { return nil }
         return parsed
     }
 
     static let threshold1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
-    static let threshold2: Float =
-        parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2")
-        ?? parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_THRESHOLD") ?? 0.35
+    static let threshold2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2") ?? 0.35
     static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
     static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
     static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00

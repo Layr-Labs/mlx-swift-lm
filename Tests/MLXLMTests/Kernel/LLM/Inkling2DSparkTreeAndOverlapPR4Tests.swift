@@ -1251,6 +1251,7 @@ extension KernelTests {
             var supportsRequestStatefulMTP: Bool { true }
             var supportsCapturedVerifyWindow: Bool { true }
             var cbv2SupportsCertifiedTokens: Bool { true }
+            var cbv2SupportsPrefillCertifiedTokens: Bool { true }
             var cbv2CertifiedVocabularySize: Int { 32 }
 
             private func recordPrefillIfNeeded(_ tokens: MLXArray) {

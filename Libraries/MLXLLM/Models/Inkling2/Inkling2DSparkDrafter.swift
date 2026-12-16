@@ -58,17 +58,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     /// Default-on switches: "0", "false", "off" or "no" turn one off; unset is on.
     static func environmentSwitchDefaultOn(_ name: String) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        Inkling2Env.bool(name, default: true)
     }
 
-    /// Zero-copy contiguous KV buffers for non-checkpointed requests (`INKLING2_DSPARK_CONTIGUOUS_KV`,
+    /// Zero-copy contiguous KV buffers for non-checkpointed requests (`DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV`,
     /// default ON). Replaces `PagedState` snapshot + concatenation with in-place buffer updates and
     /// fused FlashDecoding SDPA.
-    static let contiguousKVEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_CONTIGUOUS_KV")
+    static let contiguousKVEnabled = environmentSwitchDefaultOn(
+        "DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV")
     /// Flush queued prompt context rows during `observeCommittedTarget` when > 8 rows are queued
-    /// (`INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
-    static let prefillFlushEnabled = environmentSwitchDefaultOn("INKLING2_DSPARK_PREFILL_FLUSH")
+    /// (`DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH`, default ON), keeping Round 1 decode free of prompt-context work.
+    static let prefillFlushEnabled = environmentSwitchDefaultOn(
+        "DARKBLOOM_INKLING2_DSPARK_PREFILL_FLUSH")
     /// Warm the drafter's per-layer context-K/V path for fewer than 32 rows at load
     /// (`DARKBLOOM_INKLING2_WARM_CTXKV`, default ON): `mix_features`, the context-K/V projection
     /// (sym-Q6 `NSG 1` / `SK 4`, or its Q8 form) and `ctx_kv_norm_rope`, which a decode window would
@@ -1437,11 +1438,8 @@ extension Inkling2DSparkDrafter: CBv2MTPCoupledBlockDrafter {
 extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
     /// `DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC`: unset = on; "0"/"off"/"false"/"no" = off.
     /// Also gated by master rollback switch `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=0`.
-    private static let postVerifySpecEnvEnabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
-    }()
+    private static let postVerifySpecEnvEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC", default: true)
 
     static var postVerifySpeculationEnabled: Bool {
         CBv2MTPPostVerifyOverlap.enabled && postVerifySpecEnvEnabled

@@ -16,17 +16,13 @@ import MLXLMCommon
 public enum Inkling2SiblingVerify {
     static func parseBoolEnv(
         _ name: String, default fallback: Bool,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = Inkling2Env.current
     ) -> Bool {
-        guard let raw = environment[name] else { return fallback }
-        return !["0", "false", "off", "no"].contains(
-            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        Inkling2Env.bool(name, default: fallback, environment: environment)
     }
 
     private static func floatEnv(_ name: String, _ fallback: Float) -> Float {
-        guard let raw = ProcessInfo.processInfo.environment[name],
-            let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite
-        else { return fallback }
+        guard let v = Inkling2Env.float(name), v.isFinite else { return fallback }
         return v
     }
 
@@ -122,15 +118,13 @@ public enum Inkling2SiblingVerify {
 
     /// Device-only `p1`-gated fork-vs-chain mode (`DARKBLOOM_INKLING2_P1_FORK=0..3`, default `0`).
     public static let p1ForkMode: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_P1_FORK"],
-            let v = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)), (0 ... 3).contains(v)
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_P1_FORK"), (0 ... 3).contains(v)
         else { return 0 }
         return v
     }()
 
     public static let p1ForkGateEnv: Float? = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_P1_FORK_GATE"],
-            let v = Float(raw.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite
+        guard let v = Inkling2Env.float("DARKBLOOM_INKLING2_P1_FORK_GATE"), v.isFinite
         else { return nil }
         return v
     }()

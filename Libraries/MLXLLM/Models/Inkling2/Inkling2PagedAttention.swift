@@ -1108,7 +1108,7 @@ public enum Inkling2PagedAttention {
         let rowLimited = liveRows != nil && b == 1 && l > 1
         let doPrepack =
             prep.prepackOProj && prep.gateOffset != nil && dtype == .bfloat16
-            && b * l <= 4 && (!Inkling2RowSkip.enabled || rowLimited || b * l == 1)
+            && b * l <= 4
         // All prior pages are visible and fit the table. At most one new page can follow them.
         let row = plan.rows[0]
         let end = row.queryStart + l

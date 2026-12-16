@@ -68,6 +68,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
         (model as? any CBv2CertifiedTokenModel)?.cbv2SupportsCertifiedTokens ?? false
     }
 
+    public var cbv2SupportsPrefillCertifiedTokens: Bool {
+        (model as? any CBv2CertifiedTokenModel)?.cbv2SupportsPrefillCertifiedTokens ?? false
+    }
+
     public var cbv2CertifiedVocabularySize: Int {
         (model as? any CBv2CertifiedTokenModel)?.cbv2CertifiedVocabularySize ?? 0
     }

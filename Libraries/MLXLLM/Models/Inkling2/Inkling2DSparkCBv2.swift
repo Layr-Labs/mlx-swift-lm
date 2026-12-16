@@ -46,8 +46,8 @@ extension Inkling2Model {
     }
 
     /// Set `DARKBLOOM_INKLING2_FEATURES_ONE_COPY=0` to restore the four concatenation copies.
-    static let featuresOneCopyEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FEATURES_ONE_COPY"] != "0"
+    static let featuresOneCopyEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FEATURES_ONE_COPY", default: true)
 
     private static let featuresOneCopyKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_features_one_copy",

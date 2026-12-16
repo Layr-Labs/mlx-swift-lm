@@ -4098,7 +4098,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             rec.request.sampling.logitBias.isEmpty,
             sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler,
             let certifying = model as? any CBv2CertifiedTokenModel,
-            certifying.cbv2SupportsCertifiedTokens
+            certifying.cbv2SupportsCertifiedTokens,
+            certifying.cbv2SupportsPrefillCertifiedTokens
         else { return nil }
         return CBv2CertifiedTokenRequest(
             vocabularySize: certifying.cbv2CertifiedVocabularySize,

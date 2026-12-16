@@ -35,13 +35,14 @@ public struct Inkling2DSparkShortlist {
     let bits: Int
 
     static func parseEnabled(_ raw: String?) -> Bool {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trimmed.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        Inkling2Env.bool(
+            "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: true,
+            environment: raw.map { ["DARKBLOOM_INKLING2_DSPARK_SHORTLIST": $0] } ?? [:])
     }
 
     /// `DARKBLOOM_INKLING2_DSPARK_SHORTLIST=0` drafts from the full vocabulary.
-    private static let envEnabled: Bool = parseEnabled(
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SHORTLIST"])
+    private static let envEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_SHORTLIST", default: true)
 
     private static let overrideLock = NSLock()
     private nonisolated(unsafe) static var _enabledOverrideForTesting: Bool? = nil

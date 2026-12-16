@@ -4818,8 +4818,8 @@ extension Inkling2Kernels {
         inline int ink2_load_live_rows(const volatile device int* rows) { return rows[0]; }
         """
 
-    private static let tokensParamsOne =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE"] != "0"
+    private static let tokensParamsOne = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE", default: true)
 
     /// Token-count params `[rows, sibling flag, 0...]` for a sibling verify window (3 or 4 rows).
     private static func tokensParamsSibKernel(rows: Int) -> MLXFast.MLXFastKernel.Launch {

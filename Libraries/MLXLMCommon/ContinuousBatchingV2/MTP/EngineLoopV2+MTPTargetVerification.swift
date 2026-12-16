@@ -538,22 +538,21 @@ extension EngineLoopV2 {
             } else {
                 // Flag the model's logits before a host sampler sees them.
                 nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
-                if mtp.usesRequestStatefulDrafter
-                    && (mtp.usesMarginalPolicy || recurrentModel == nil)
-                {
-                    guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
+                if mtp.usesRequestStatefulDrafter {
+                    if let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding {
+                        let batch = output.logits.dim(0)
+                        let width = output.logits.dim(1)
+                        let vocabulary = output.logits.dim(2)
+                        let flat = output.logits.reshaped([1, batch * width, vocabulary])
+                        let topTwo = provider.cbv2MTPTopTwo(flat)
+                        policyTopTwo = (
+                            topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
+                            topTwo.values.reshaped([batch, width, 2]).asType(.float32)
+                        )
+                    } else if mtp.usesMarginalPolicy {
                         preconditionFailure(
                             "CBv2 request-stateful rectangular MTP target lacks top-two provider")
                     }
-                    let batch = output.logits.dim(0)
-                    let width = output.logits.dim(1)
-                    let vocabulary = output.logits.dim(2)
-                    let flat = output.logits.reshaped([1, batch * width, vocabulary])
-                    let topTwo = provider.cbv2MTPTopTwo(flat)
-                    policyTopTwo = (
-                        topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
-                        topTwo.values.reshaped([batch, width, 2]).asType(.float32)
-                    )
                 }
                 if useTargetPrefix || spanSampler != nil {
                     let drafts: MLXArray? =

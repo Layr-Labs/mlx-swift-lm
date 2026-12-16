@@ -487,74 +487,72 @@ public final class Inkling2DSparkModel: Module {
     // MARK: Environment switches (A/B knobs)
 
     private static func parseBitsEnv(_ name: String, allowed: [Int], default fallback: Int) -> Int {
-        guard let raw = ProcessInfo.processInfo.environment[name], let v = Int(raw),
-            allowed.contains(v)
-        else { return fallback }
+        guard let v = Inkling2Env.int(name), allowed.contains(v) else { return fallback }
         return v
     }
 
     private static func boolEnvDefaultOn(_ name: String) -> Bool {
-        let raw = ProcessInfo.processInfo.environment[name]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
+        Inkling2Env.bool(name, default: true)
     }
 
-    /// Explicit `INKLING2_DSPARK_BITS` override (`4`, `5`, `6`, `8`, or `16`) sets all MLP projections.
+    /// Explicit `DARKBLOOM_INKLING2_DSPARK_BITS` override (`4`, `5`, `6`, `8`, or `16`) sets all MLP projections.
     private static let explicitDsparkBits: Int? = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_BITS"],
-            let v = Int(raw), [4, 5, 6, 8, 16].contains(v)
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_DSPARK_BITS"),
+            [4, 5, 6, 8, 16].contains(v)
         else { return nil }
         return v
     }()
-    /// Quantization bit-width for DSpark layer-0 MLP weights (`INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 6).
+    /// Quantization bit-width for DSpark layer-0 MLP weights (`DARKBLOOM_INKLING2_DSPARK_BITS`: 4, 5, 6, 8, or 16; default 5).
     static let dsparkBits: Int = parseBitsEnv(
-        "INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
-    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits` = 6).
+        "DARKBLOOM_INKLING2_DSPARK_BITS", allowed: [4, 5, 6, 8, 16], default: 5)
+    /// Quantization bit-width for deeper DSpark layers (L1..L2) MLP weights (`DARKBLOOM_INKLING2_DSPARK_DEEP_MLP_BITS`: 4, 5, 6, 8, or 16; default `dsparkBits`).
     static let dsparkDeepMlpBits: Int = parseBitsEnv(
-        "INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
+        "DARKBLOOM_INKLING2_DSPARK_DEEP_MLP_BITS", allowed: [4, 5, 6, 8, 16],
         default: dsparkBits)
     /// Mixed-precision `gateUp` (`DARKBLOOM_INKLING2_DSPARK_GU4`, default ON -> 4-bit 2-step LS aff-Q4; 0 -> layer `mlpBits`).
     static let dsparkGateUpBits: Int? = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_GU4"] {
-            let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return ["0", "false", "off", "no"].contains(low) ? nil : 4
+        if Inkling2Env.isSet("DARKBLOOM_INKLING2_DSPARK_GU4") {
+            return Inkling2Env.bool("DARKBLOOM_INKLING2_DSPARK_GU4", default: true) ? 4 : nil
         }
         return explicitDsparkBits == nil ? 4 : nil
     }()
-    /// Quantization bit-width for DSpark attention and context projections (`INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
+    /// Quantization bit-width for DSpark attention and context projections (`DARKBLOOM_INKLING2_DSPARK_ATTN_BITS`: 4, 6, 8, or 16; default 6).
     static let dsparkAttnBits: Int = parseBitsEnv(
-        "INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
-    /// Quantization bit-width for `foldWeight` (`INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 4 for 1TPR shortlist).
+        "DARKBLOOM_INKLING2_DSPARK_ATTN_BITS", allowed: [4, 6, 8, 16], default: 6)
+    /// Quantization bit-width for `foldWeight` (`DARKBLOOM_INKLING2_DSPARK_FOLD_BITS`: 2, 4, 8, or 16; default 2 for 1TPR shortlist).
     static let dsparkFoldBits: Int = parseBitsEnv(
-        "INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
-    /// Bit-width for DSpark base logits (`INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 6).
-    /// `INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
+        "DARKBLOOM_INKLING2_DSPARK_FOLD_BITS", allowed: [2, 4, 8, 16], default: 2)
+    /// Bit-width for DSpark base logits (`DARKBLOOM_INKLING2_DSPARK_BASE_BITS`: 4, 6, 8, or 16; default 4).
+    /// `DARKBLOOM_INKLING2_DSPARK_APPROX_BASE=0` maps to 16 (full bf16 unembedding).
     static let dsparkBaseBits: Int = {
-        guard boolEnvDefaultOn("INKLING2_DSPARK_APPROX_BASE") else { return 16 }
-        return parseBitsEnv("INKLING2_DSPARK_BASE_BITS", allowed: [4, 6, 8, 16], default: 4)
+        guard boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_APPROX_BASE") else { return 16 }
+        return parseBitsEnv(
+            "DARKBLOOM_INKLING2_DSPARK_BASE_BITS", allowed: [4, 6, 8, 16], default: 4)
     }()
     /// Use shared `Inkling2CertifiedHead.approximateBaseLogits` (int4, int6, or int8) when available.
     static var approxBaseEnabled: Bool {
         dsparkBaseBits == 4 || dsparkBaseBits == 6 || dsparkBaseBits == 8
     }
     /// Exact BF16 top-K refinement count for approximate DSpark draft argmax
-    /// (`INKLING2_DSPARK_TOPK_REFINE`: 0 = off, default 16, max 64).
+    /// (`DARKBLOOM_INKLING2_DSPARK_TOPK_REFINE`: 0 = off, default 16, max 64).
     static let topKRefine: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_TOPK_REFINE"]
+        guard let low = Inkling2Env.lowercased("DARKBLOOM_INKLING2_DSPARK_TOPK_REFINE")
         else { return 16 }
-        if ["false", "off", "no"].contains(raw.lowercased()) { return 0 }
-        guard let v = Int(raw) else { return 16 }
+        if ["false", "off", "no"].contains(low) { return 0 }
+        guard let v = Int(low) else { return 16 }
         return max(0, min(v, 64))
     }()
-    /// Enable custom fused Metal kernels for DSpark (`INKLING2_DSPARK_FUSED_KERNELS`, default ON).
-    static let fusedKernelsEnabled: Bool = boolEnvDefaultOn("INKLING2_DSPARK_FUSED_KERNELS")
+    /// Enable custom fused Metal kernels for DSpark (`DARKBLOOM_INKLING2_DSPARK_FUSED_KERNELS`, default ON).
+    static let fusedKernelsEnabled: Bool = boolEnvDefaultOn(
+        "DARKBLOOM_INKLING2_DSPARK_FUSED_KERNELS")
     /// Trim final-layer Q, SDPA, O, MLP, and final norm to `1 ... activeDepth` (`DARKBLOOM_INKLING2_DSPARK_LAST_TRIM`, default ON).
     static let lastLayerTrimEnabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_LAST_TRIM")
     /// In-memory quantization of `markovContext` weight (`DARKBLOOM_INKLING2_DSPARK_CTX_Q8`, default ON).
     static let contextQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_CTX_Q8")
-    /// Quantization bit-width for `markovContext` weight (`INKLING2_DSPARK_CTX_BITS`: 6, 8, or 16; default 8).
+    /// Quantization bit-width for `markovContext` weight (`DARKBLOOM_INKLING2_DSPARK_CTX_BITS`: 6, 8, or 16; default 6).
     static let dsparkContextBits: Int =
         contextQ8Enabled
-        ? parseBitsEnv("INKLING2_DSPARK_CTX_BITS", allowed: [6, 8, 16], default: 6) : 16
+        ? parseBitsEnv("DARKBLOOM_INKLING2_DSPARK_CTX_BITS", allowed: [6, 8, 16], default: 6) : 16
     /// In-memory sym-Q8 quantization of `rnnStateW` in `markovStep` (`DARKBLOOM_INKLING2_DSPARK_GRU_Q8`, default ON).
     static let gruQ8Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GRU_Q8")
     /// Final-step latent-only sym-Q8 Markov GRU (`DARKBLOOM_INKLING2_DSPARK_GRU_LATENT_ONLY`, default ON:
@@ -567,16 +565,10 @@ public final class Inkling2DSparkModel: Module {
     /// Fused 3-layer batched native-BF16 prefill `contextKV` (`DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED`, default ON).
     static let fusedPrefillCtxEnabled: Bool = boolEnvDefaultOn(
         "DARKBLOOM_INKLING2_DSPARK_PREFILL_CTX_FUSED")
-    /// Direct `simdgroup_load` for aligned drafter attention KV tiles (`DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT`;
-    /// defaults ON on M5/NAX GPUs where direct matrix loads avoid TG staging, OFF on M3/M4 where GQA=3 TG reuse is faster).
-    static let sdpaDirectKVEnabled: Bool = {
-        if let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT"]?
-            .lowercased()
-        {
-            return !["0", "false", "off", "no"].contains(raw)
-        }
-        return Inkling2PagedAttention.neuralAcceleratorsAvailable
-    }()
+    /// Direct `simdgroup_load` for aligned drafter attention KV tiles (`DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT`,
+    /// default OFF; opt-in `=1` for M5/NAX direct matrix loads without TG staging).
+    static let sdpaDirectKVKey = "DARKBLOOM_INKLING2_DSPARK_SDPA_DIRECT"
+    static let sdpaDirectKVEnabled: Bool = Inkling2Env.bool(sdpaDirectKVKey, default: false)
     /// Pre-convert bf16 activations to `half4` and precompute per-group `half2` sums once per
     /// `affQ4Gemm` call (`DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4`, default ON).
     static let prepAffQ4Enabled: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_PREP_AFFQ4")
@@ -585,13 +577,22 @@ public final class Inkling2DSparkModel: Module {
     /// The symQ5 / symQ6 single-split GEMMs use it for decode rows only (`m < 32`); the drafter's prompt pass keeps `NSG=8`.
     static let dsparkGemmNSG1: Bool = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_GEMM_NSG1")
     /// Fuse DSpark L0/L1 post-attention add-norm with affine Q4 activation packing.
-    private static let fuseAddNormQ4 =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4"] != "0"
+    private static let fuseAddNormQ4 = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_FUSE_ADDNORM_Q4", default: true)
 
     private static let q2Hoist = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_Q2_HOIST")
     private static let slcTouch = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH")
     private static let slcTouchQKV = boolEnvDefaultOn("DARKBLOOM_INKLING2_DSPARK_SLC_TOUCH_QKV")
-    static let dsparkNaxMlpActive: Bool = Inkling2PagedAttention.neuralAcceleratorsAvailable
+    /// M5 NAX `matmul2d(8, 32, 64)` DSpark MLP path (`DARKBLOOM_INKLING2_DSPARK_NAX_MLP=1`,
+    /// default OFF; opt-in on M5+ GPUs with neural accelerators).
+    static let dsparkNaxMlpKey = "DARKBLOOM_INKLING2_DSPARK_NAX_MLP"
+    static let dsparkNaxMlpEnabledFromEnvironment: Bool = Inkling2Env.bool(
+        dsparkNaxMlpKey, default: false)
+    @TaskLocal static var dsparkNaxMlpOverride: Bool? = nil
+    static var dsparkNaxMlpActive: Bool {
+        (dsparkNaxMlpOverride ?? dsparkNaxMlpEnabledFromEnvironment)
+            && Inkling2PagedAttention.neuralAcceleratorsAvailable
+    }
 
     /// Exact threadgroup memory (bytes) for every non-NAX Metal kernel in `Inkling2DSparkModel`
     /// at worst-case admitted template instantiation (`SK <= 8`, `NSG <= 8`, `D <= 4096`,
@@ -2434,17 +2435,16 @@ public final class Inkling2DSparkModel: Module {
             kOut[oBase + i + HALF] = static_cast<bfloat16_t>(n1 * s + n2 * c);
             """)
 
-    private static let sdpaSeparateProbabilitiesEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SEPARATE_PROBABILITIES"]
-        .map { $0 == "1" } ?? true
+    private static let sdpaSeparateProbabilitiesEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_SEPARATE_PROBABILITIES", default: true)
 
-    private static let sdpaLaneOperandsEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_LANE_OPERANDS"] != "0"
+    private static let sdpaLaneOperandsEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_LANE_OPERANDS", default: true)
 
     /// Extend `LANE_OPERANDS` direct KV loads to ragged short tiles and context/block seams
     /// (`DARKBLOOM_INKLING2_DSPARK_NOSTG=0` restores `tgKV` staging; default ON, 0-ULP).
-    private static let sdpaNoKVStagingEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_NOSTG"] != "0"
+    private static let sdpaNoKVStagingEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_NOSTG", default: true)
 
     /// Fused FlashDecoding Stage 1 (`B = 1`, `Q_ROWS ∈ 2...8`, `BLOCK = 8`, `D = 128`, `2 * GQA`
     /// simdgroups splitting `D` in half; `DIRECT_KV` enables direct device `simdgroup_load` for
@@ -5340,8 +5340,8 @@ public final class Inkling2DSparkModel: Module {
         return (q, k, v)
     }
 
-    private static let seedTableEnabled =
-        ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_SEED_TABLE"] != "0"
+    private static let seedTableEnabled = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_SEED_TABLE", default: true)
     private var seedTable:
         (key: Inkling2BytesProjection.ActivationKey, rows: MLXArray, residentBytes: Int)?
     private var rowExactSeedTable:

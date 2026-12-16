@@ -344,6 +344,34 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         return result
     }
 
+    /// Exact worst-case threadgroup memory (bytes) parsed directly from every PR 4 DSpark
+    /// non-NAX Metal kernel source registered in `Inkling2CertifiedHead` (`<= 24,576 B` ceiling).
+    static func dsparkNonNAXKernelThreadgroupBytes() -> [String: Int] {
+        _ = (
+            dsparkBaseGemvKernel, packShortlistQ3Kernel, prepShortlistFWHTKernel,
+            packShortlistVQKernel, dsparkShortlistVQGemvKernel, dsparkBaseQ3GemvKernel,
+            dsparkBaseTileKernel
+        )
+        let specs: [(name: String, constants: [String: Int])] = [
+            ("inkling2_dspark_base_gemv", [:]),
+            ("inkling2_dspark_pack_shortlist_q3", ["K": 4096]),
+            ("inkling2_dspark_prep_shortlist_fwht", ["K": 4096]),
+            ("inkling2_dspark_pack_shortlist_vq", [:]),
+            ("inkling2_dspark_shortlist_vq_gemv", [:]),
+            ("inkling2_dspark_base_q3_gemv", [:]),
+            ("inkling2_dspark_base", [:]),
+        ]
+        var result: [String: Int] = [:]
+        for spec in specs {
+            guard let source = nonNAXKernelRegistry.source(for: spec.name) else {
+                preconditionFailure("Missing registered MSL source for \(spec.name)")
+            }
+            result[spec.name] = threadgroupBytes(
+                inKernelSource: source, constants: spec.constants)
+        }
+        return result
+    }
+
     private struct ShortlistQ4 {
         let list: MLXArray
         let codes4: MLXArray
@@ -386,11 +414,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     }
 
     private static var dsparkShortlistVQEnabled: Bool { dsparkVQActive }
-    private static let dsparkQ4EnabledFromEnvironment: Bool = Inkling2DecodeSwitches.envFlag(
-        "INKLING2_CERTIFIED_DSPARK_Q4")
+    private static let dsparkQ4EnabledFromEnvironment: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_CERTIFIED_DSPARK_Q4", default: true)
     private static var dsparkQ4Enabled: Bool { dsparkVQActive && dsparkQ4EnabledFromEnvironment }
     private static let dsparkShortlistBits: Int = parseIntSwitch(
-        "INKLING2_CERTIFIED_DSPARK_BITS", default: 3, valid: { $0 == 3 || $0 == 4 })
+        "DARKBLOOM_INKLING2_CERTIFIED_DSPARK_BITS", default: 3, valid: { $0 == 3 || $0 == 4 })
 
     public let softcapEnvelope: Envelope
     let softcapTable: MLXArray
@@ -2087,7 +2115,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Load-time GPU packer for shortlist-only 3-bit Gaussian Lloyd-Max (`LM8-g32-s4`, `3.125 bpw`,
     /// `58.2 MB` for 64,370 rows, 4-row coalesced 96-uint/chunk layout, 51 GPR / 0 B spill on g17s).
-    private static let packShortlistQ3Kernel = MLXFast.metalKernel(
+    private static let packShortlistQ3Kernel = nonNAXMetalKernel(
         name: "inkling2_dspark_pack_shortlist_q3",
         inputNames: ["w", "list"],
         outputNames: ["codes3", "scales3", "rowScale3"],
@@ -2233,7 +2261,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Input prep for FWHT-256 4D-VQ shortlist: transforms `[R, K]` bf16 into normalized `[R, K]` half
     /// `xRot` (`|xRot| <= 16`) plus `[R, 2]` float32 `(xScale, xDotWBar)`.
-    private static let prepShortlistFWHTKernel = MLXFast.metalKernel(
+    private static let prepShortlistFWHTKernel = nonNAXMetalKernel(
         name: "inkling2_dspark_prep_shortlist_fwht",
         inputNames: ["x", "wBar"],
         outputNames: ["xRot", "xMeta"],
@@ -2278,7 +2306,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             """, header: dsparkVQHeader)
 
     /// Load-time GPU packer for FWHT-256 antipodal 4D-VQ shortlist (`2.25 bpw`, 256 centroids + 1 sign bit).
-    private static let packShortlistVQKernel = MLXFast.metalKernel(
+    private static let packShortlistVQKernel = nonNAXMetalKernel(
         name: "inkling2_dspark_pack_shortlist_vq",
         inputNames: ["w", "list", "wBar"],
         outputNames: ["codes", "hiBits", "rowScale"],
@@ -2365,7 +2393,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Peak-bandwidth FWHT-256 antipodal 4D-VQ (`2.25 bpw`) shortlist base unembed with split-row
     /// weight decoding (low GPR footprint, pure `half4` FMA accumulation, exact `xDotWBar` epilogue).
-    private static let dsparkShortlistVQGemvKernel = MLXFast.metalKernel(
+    private static let dsparkShortlistVQGemvKernel = nonNAXMetalKernel(
         name: "inkling2_dspark_shortlist_vq_gemv",
         inputNames: ["codes", "hiBits", "rowScale", "xRot", "xMeta"],
         outputNames: ["out"],
@@ -2457,24 +2485,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Single-pass 3-bit LM8-g32-s4 DSpark shortlist base unembed (`R_CONST = 1...5`, `BM = 8`,
     /// coalesced 4-row 96-uint/chunk + FP16 FMA; `P2_LUT` decodes 2 codes/lookup, `LOWREG` drops prefetch at R=3/4).
-    private static let dsparkQ3P2Lut: Bool = {
-        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_P2"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
-    private static let dsparkQ3LowReg: Bool = {
-        let raw = ProcessInfo.processInfo.environment["INKLING2_DSPARK_Q3_LOWREG"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    private static let dsparkQ3P2Lut: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_Q3_P2", default: true)
+    private static let dsparkQ3LowReg: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_DSPARK_Q3_LOWREG", default: true)
     /// Simdgroups per TG for `dsparkBaseQ3GemvKernel` (`DARKBLOOM_INKLING2_DSPARK_Q3_BM=1|2|4|8`, default `2`; 0-ULP).
     /// `BM=2` eliminates `BM=8` register-pressure occupancy collapse (`102 -> 261 GB/s`, `diffs=0`).
     private static let dsparkQ3BM: Int = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DSPARK_Q3_BM"],
-            let v = Int(raw), v == 1 || v == 2 || v == 4 || v == 8
+        guard let v = Inkling2Env.int("DARKBLOOM_INKLING2_DSPARK_Q3_BM"),
+            v == 1 || v == 2 || v == 4 || v == 8
         else { return 2 }
         return v
     }()
 
-    private static let dsparkBaseQ3GemvKernel = MLXFast.metalKernel(
+    private static let dsparkBaseQ3GemvKernel = nonNAXMetalKernel(
         name: "inkling2_dspark_base_q3_gemv",
         inputNames: ["codes3", "scales3", "rowScale3", "x"],
         outputNames: ["out"],
@@ -2586,7 +2610,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     /// Single-pass LM16 int4 / int8 approximate unembedding for DSpark drafter (`V = 2...64`, bfloat MMA).
     /// `SK = 1, NSG = 4`, `RB in {1, 2}` + `tgp.y` (`<= 48 GPR / 0 B spill` on M5M & M3U), zero TG mem.
-    private static let dsparkBaseTileKernel = MLXFast.metalKernel(
+    private static let dsparkBaseTileKernel = nonNAXMetalKernel(
         name: "inkling2_dspark_base",
         inputNames: ["codes", "scales", "rowScale", "x", "list"],
         outputNames: ["out"],
@@ -6003,6 +6027,8 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     static let certifiedRaceRowLimit: Int = parseCertifiedRaceRowLimit()
 
     public var cbv2SupportsCertifiedTokens: Bool { Self.certifiedEnabled }
+
+    public var cbv2SupportsPrefillCertifiedTokens: Bool { Self.certifiedEnabled }
 
     public var cbv2CertifiedVocabularySize: Int { lmHead.weight.dim(0) }
 

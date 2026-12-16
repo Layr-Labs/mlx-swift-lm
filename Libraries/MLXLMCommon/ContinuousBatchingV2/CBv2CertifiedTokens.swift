@@ -13,6 +13,10 @@ import MLX
 public protocol CBv2CertifiedTokenModel: AnyObject {
     /// False keeps every step on the full product (the model's own switch).
     var cbv2SupportsCertifiedTokens: Bool { get }
+    /// True when the model can also fulfill a single-row greedy certified-token
+    /// offer on a sampling prefill chunk. Defaults to `false` so decode-only
+    /// conformers never receive unfulfillable prefill offers.
+    var cbv2SupportsPrefillCertifiedTokens: Bool { get }
     /// The vocabulary size of the model's logits (the sampler is configured for it before the
     /// forward).
     var cbv2CertifiedVocabularySize: Int { get }
@@ -22,6 +26,7 @@ public protocol CBv2CertifiedTokenModel: AnyObject {
 }
 
 extension CBv2CertifiedTokenModel {
+    public var cbv2SupportsPrefillCertifiedTokens: Bool { false }
     public func cbv2WarmCertifiedTokens() {}
 }
 
