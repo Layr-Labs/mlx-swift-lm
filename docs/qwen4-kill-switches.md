@@ -65,6 +65,7 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_QMV_INTERLEAVE` | on | multirow QMV on the row-major grid | `off` | multirow |
 | `DARKBLOOM_QWEN4_GDN_ROW_BATCH` | on | each step concatenates the rows' recurrent states | `off` | Qwen4 GDN with several rows |
 | `DARKBLOOM_CBV2_PAGED_SHARED_ROW_TRANSFERS` | on | one K/V write and one gather per row (decode and cohort verify) | `off` | generic CBv2 paged layer; today only Qwen4 sparse-attention rows qualify |
+| `DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2` | off | ON selects copy-free chunked page metadata/layout map, sparse cached queue, indexed placement heaps and hole-staying when no fully free run exists; OFF keeps parent arrays, parent placement order and exact rollback | `on` | segmented paged-KV pools (all models and chips; fixed slabs unaffected) |
 
 ## MTP
 
