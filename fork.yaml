@@ -352,6 +352,7 @@ def:
           globs:
             - "Tests/MLXLMTests/CBv2*"
             - "Tests/MLXLMTests/Integration/Engine/**"
+            - "Tests/MLXLMTests/Integration/Replay/**"
             - "Tests/MLXLMTests/Integration/ContinuousBatchingV2/CBv2ReasoningBudgetTests.swift"
             - "Tests/MLXLMTests/Integration/ContinuousBatchingV2/CBv2ReasoningBudgetNativeMiMoTests.swift"
             - "Tests/MLXLMTests/DeadlineAdmission/**"
