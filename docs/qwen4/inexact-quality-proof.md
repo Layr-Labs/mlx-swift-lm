@@ -25,6 +25,11 @@ real weights.
 A candidate must be registered in `proof/registry.py` with its model types,
 chip family and a probe invocation counter. Anything unregistered, another
 model type, or another chip is refused before a plan or round is evaluated.
+The only registered target is Qwen4-35B-A3B (`qwen4_moe`, `qwen4_moe_text`).
+Flash-Next (`qwen4_exp`, `qwen4_exp_text`) is out of scope and is refused by
+the registry, plan validation, `compute_pins`, and the real-model fixture/probe;
+expanding to Flash-Next would be a separate reviewed numerics change to
+`Qwen4ExpInexactOptIn.qualified`.
 
 | flag | models | chips | probe counter |
 | --- | --- | --- | --- |
@@ -67,8 +72,15 @@ can use this lane.
 - Non-finite logits/NLLs, logit-sample hash tampering, a sample whose
   full-vocabulary logits disagree with its recorded argmax/NLL beyond
   `nll_recompute_tolerance`, or missing/extra logit samples are refused/rejected.
-  A missing or extra arm field, unknown plan key or mismatched corpus/arm shape
-  is a hard refusal.
+  Exact key sets are required for plan, candidate, machine, arm, host, corpus,
+  samples and receipt objects: a missing or extra field, unknown key or
+  mismatched corpus/arm shape is a hard refusal.
+- Receipts are recomputed, never trusted from their digest alone: `verify-receipt`
+  requires both `--plan` and `--round`, validates the exact receipt key set and
+  complete 14-gate set, checks the canonical digest, and recomputes the round
+  from the plan. There is no standalone digest-only `OK` path; a minimal fake
+  real receipt, a forged synthetic-as-real receipt, or a receipt with an extra
+  field is refused.
 
 ## Corpus and round layout
 
@@ -97,7 +109,10 @@ Scored positions are token indices `prefix_tokens - 1 ... len(ids) - 2`, each
 predicting `ids[index + 1]`. Keep the round directory (tokens, arm JSON with
 forced token ids, and sampled logit binaries) local and private; never commit
 raw tokens or sampled logits to git. Only the compact receipt (hashes, counts,
-metrics and gate decisions) is shareable.
+metrics and gate decisions) is shareable: it contains no raw token ids,
+argmax ids, forced-token ids or logits. Divergence and mismatch records carry
+opaque `detail_sha256` digests, bucketed positions, margins and boolean flags
+instead; raw ids stay only in the private round directory.
 
 A round directory has this layout:
 
@@ -108,8 +123,8 @@ A round directory has this layout:
   logits at each plan `logit_samples` position, referenced by relative path
   and SHA-256 in the arm JSON.
 
-Each arm observation has `schema: "inexact-quality-proof-arm-v1"`, `arm`,
-`synthetic`, `host` (`chip`, optional `os`), `pins`, `model_type`,
+Each arm observation has exactly `schema: "inexact-quality-proof-arm-v1"`,
+`arm`, `synthetic`, `host` (`chip`, `os`), `pins`, `model_type`,
 `vocabulary_size`, `logit_dtype`, `flags`, `route_counters`, and `documents`.
 Each document carries `name`, `kind`, `prefix_tokens`, `token_count`, compact
 column arrays under `columns` (`first_index`, `forced_tokens`, `arg_max_ids`,
@@ -121,7 +136,7 @@ column arrays under `columns` (`first_index`, `forced_tokens`, `arg_max_ids`,
 
 ## Plan and thresholds
 
-`plan.json` has `schema: "inexact-quality-proof-plan-v1"`, `plan_id`,
+`plan.json` has exactly `schema: "inexact-quality-proof-plan-v1"`, `plan_id`,
 `evidence_kind`, `candidate` (`name`, `model_type`, `flags`), `machine` (`chip`,
 `lane`, `gpu_lock_owner`), `pins`, `thresholds`, `corpus` minimums, `samples`
 minimums and `logit_samples`. Thresholds are explicit and pinned; the harness
@@ -142,7 +157,13 @@ does not invent a tolerance:
 ```
 
 Those values are a starting policy example for the owner/reviewer to set per
-candidate, not a universal quality claim. `max_abs_mean_nll_delta` and
+candidate, not a universal quality claim. **No policy ceiling is enforced by
+schema validation on finite nonnegative thresholds**: a plan can set a huge
+value such as `max_abs_logit_error = 1e9`, and the receipt echoes the thresholds
+used so this is transparent rather than hidden. Reviewers and the owner must
+inspect the receipt thresholds and reject lax limits; huge thresholds are not
+acceptable ON evidence and cannot by themselves justify an ON flip.
+`max_abs_mean_nll_delta` and
 `max_abs_bucket_nll_delta` bound `candidate - legacy` teacher-forced NLL in
 nats/token (both directions; the candidate must not silently improve NLL by
 changing the task either). `max_abs_logit_error` bounds the maximum absolute
@@ -152,7 +173,8 @@ mismatches above it are counted separately against
 `max_non_near_tie_argmax_mismatches`. `first_greedy_divergence` is the first
 teacher-forced argmax mismatch in corpus order (identical contexts before it,
 so it is the first place a free-running greedy decode could diverge); it is
-always reported in the receipt.
+always reported in the receipt as position/bucket/margin/near-tie metadata plus
+an opaque `detail_sha256` (never raw token or argmax ids).
 
 ## Commands
 
@@ -171,7 +193,7 @@ python3 scripts/quality-proof/quality_proof.py pins \
 python3 scripts/quality-proof/quality_proof.py prove \
   --plan <plan.json> --round <round dir> --out <receipt.json>
 
-# Verify receipt digest and optionally recompute from plan + round
+# Verify receipt schema/digest and freshly recompute from the required plan + round
 python3 scripts/quality-proof/quality_proof.py verify-receipt \
   --receipt <receipt.json> --plan <plan.json> --round <round dir>
 
@@ -183,8 +205,11 @@ python3 -m unittest discover -s scripts/quality-proof/tests -v
 
 `prove` exits 0 when all gates pass, 3 when valid evidence is rejected or
 inconclusive, and 2 on a fail-closed refusal (bad schema, pin/hash/flag
-mismatch). Receipts have a deterministic `receipt_sha256` over the canonical
-body and contain no raw token ids or logits.
+mismatch). `verify-receipt` requires both `--plan` and `--round` (its argparse
+marks both required); it checks the exact receipt key set and full gate set,
+verifies `receipt_sha256`, and requires the receipt to equal a fresh `prove_round`
+of the supplied plan and round. Receipts have a deterministic `receipt_sha256`
+over the canonical body and contain no raw token ids or logits.
 
 ## Real M5 lane procedure (UNRUN until T3-HW assigns a lane)
 
@@ -193,7 +218,14 @@ shared or provider Mac, and check that no `darkbloom`/`omlx` process is running
 first. Use one GPU job and one process per arm: `Qwen4ExpEnvironment.snapshot`
 fixes flags at launch, so never change flags inside a process.
 
-1. Prepare a real-token corpus following the schema above (three or more
+1. Use the real Qwen4-35B-A3B artifact only (`qwen4_moe` / `qwen4_moe_text`);
+   the probe selects the fixture `.moeA3B` mode, which requires
+   `Qwen4ExpInexactOptIn.qualified(modelType: text.modelType)`, memory PLE
+   residency, and the qualified A3B geometry guards (KV heads 2, head dim 256,
+   16/24 attention heads, indexer 4/128/ratio 4, linear key head dim 128,
+   linear value head dim multiple of 16, one MTP layer, linear + sparse layer
+   types). Flash-Next configs (`qwen4_exp` / `qwen4_exp_text`) are refused.
+   Prepare a real-token corpus following the schema above (three or more
    documents, at least 32,768 scored tokens, late-bucket contexts above 8,192,
    and at least one sample position in each bucket). Document lengths must fit
    the probe fixture cap (`DARKBLOOM_QWEN4_QUALITY_PROOF_MAX_LENGTH`, default
@@ -202,10 +234,19 @@ fixes flags at launch, so never change flags inside a process.
 2. Build the test binary with the normal mlx gate prefix (`MLX_ENABLE_TF32=0`,
    `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`, one suite at a time, debug/QoS
    `taskpolicy -b nice -n 19` and `-j 4`). Compute and pin `round/pins.json`.
-3. Create `plan.json` with the candidate flag list, model type, intended chip,
-   lane name from T3-HW, pins, thresholds, and `logit_samples`.
+3. Create `plan.json` with the candidate flag list, intended chip, lane name
+   from T3-HW, pins, thresholds, and `logit_samples`. Set
+   `candidate.model_type` to the effective text model type that the fixture
+   reports (`configuration.textConfig.modelType`, e.g. `qwen4_moe_text` for a
+   wrapper config with top-level `qwen4_moe`); `compute_pins` derives
+   `pins.model_type` from `text_config.model_type` (defaulting to the
+   out-of-scope `qwen4_exp_text` when missing), validates it against the
+   registry, and the probe refuses any mismatch with the fixture effective
+   type or an unqualified type.
 4. Run each arm as its own process with `swift test --filter
-   Qwen4InexactQualityProofProbeTests` and the common environment:
+   Qwen4InexactQualityProofProbeTests` and the common environment (leave
+   `DARKBLOOM_QWEN4_PLE_RESIDENCY` unset or `memory`; the A3B fixture refuses
+   SSD residency):
    `MLX_ENABLE_TF32=0 DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1
    DARKBLOOM_QWEN4_QUALITY_PROOF_PROBE=1 DARKBLOOM_QWEN4_REAL_MODEL=<dir>
    DARKBLOOM_PREFIX_CACHE=0 DARKBLOOM_PREFIX_CACHE_MEMORY=0
@@ -225,10 +266,12 @@ fixes flags at launch, so never change flags inside a process.
 
 The probe writes teacher-forced per-position NLL/argmax/top-two records and
 full-vocabulary float32 logit samples, reports host chip and invocation
-counters, and refuses to run outside the M5-family allowlist or without
-`DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`. The harness's synthetic tests cover
-every gate and refusal path offline; the real-model receipt is UNRUN until a
-lane assignment exists.
+counters, and refuses synthetic plans/tokens, a host chip mismatch, a plan
+model type mismatch, an unqualified model type, or a missing/off-host M5 lane
+or missing `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`. It requires explicit values
+for all three registry flags. The harness's synthetic tests cover every gate,
+receipt-forgery and refusal path offline; the real-model receipt is UNRUN
+until a T3-HW lane assignment exists.
 
 ## Limitations
 

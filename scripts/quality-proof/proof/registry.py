@@ -38,6 +38,16 @@ INEXACT_CANDIDATES = {
 }
 
 COUNTER_KEYS = tuple(entry["counter"] for entry in INEXACT_CANDIDATES.values())
+REGISTERED_MODEL_TYPES = tuple(dict.fromkeys(
+    model for entry in INEXACT_CANDIDATES.values() for model in entry["models"]))
+
+
+def validate_registered_model_type(model_type):
+    require(
+        isinstance(model_type, str) and model_type in REGISTERED_MODEL_TYPES,
+        f"model_type must be one of registered inexact models {REGISTERED_MODEL_TYPES}, not {model_type!r}",
+    )
+    return model_type
 
 
 def validate_candidate_flags(flags):

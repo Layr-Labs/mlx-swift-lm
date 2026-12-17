@@ -19,6 +19,11 @@ from .registry import COUNTER_KEYS, INEXACT_CANDIDATES, flag_counter
 
 SCHEMA = "inexact-quality-proof-arm-v1"
 ARM_NAMES = ("candidate", "legacy", "control")
+ARM_KEYS = {
+    "schema", "arm", "synthetic", "host", "pins", "model_type",
+    "vocabulary_size", "logit_dtype", "flags", "route_counters", "documents",
+}
+HOST_KEYS = {"chip", "os"}
 UINT32_MAX = 0xFFFFFFFF
 
 COLUMN_KEYS = (
@@ -155,12 +160,16 @@ def load_arm(path, arm_name, plan, corpus):
     path = Path(path)
     raw = read_json(path)
     require(isinstance(raw, dict), f"arm {arm_name} must be a JSON object")
+    require(set(raw) == ARM_KEYS, f"arm {arm_name} keys must be exactly {sorted(ARM_KEYS)}")
     require(raw.get("schema") == SCHEMA, f"arm {arm_name} schema must be {SCHEMA}")
     require(raw.get("arm") == arm_name, f"arm file {path} declares arm {raw.get('arm')!r}")
     require(isinstance(raw.get("synthetic"), bool) and raw["synthetic"] == plan["synthetic"],
             f"arm {arm_name}.synthetic must match plan.evidence_kind")
     host = raw.get("host")
     require(isinstance(host, dict), f"arm {arm_name}.host must be an object")
+    require(set(host) == HOST_KEYS, f"arm {arm_name}.host keys must be exactly {sorted(HOST_KEYS)}")
+    require(isinstance(host.get("os"), str) and host["os"].strip() != "",
+            f"arm {arm_name}.host.os must be a nonempty string")
     require(host.get("chip") == plan["machine"]["chip"],
             f"arm {arm_name}.host.chip {host.get('chip')!r} does not match plan chip {plan['machine']['chip']!r}")
     require(raw.get("pins") == plan["pins"], f"arm {arm_name}.pins do not match the plan pins")

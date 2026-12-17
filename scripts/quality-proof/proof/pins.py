@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .common import ProofError, require, require_sha256, sha256_file
 from .plan import validate_pins
+from .registry import validate_registered_model_type
 
 
 def weights_digest(model_dir):
@@ -53,9 +54,15 @@ def compute_pins(repo, model, tokens, test_binary, metallibs, mlx_swift_commit, 
     import json
 
     config = json.loads(config_path.read_text(encoding="utf-8"))
-    text_config = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    model_type = config.get("model_type") or text_config.get("model_type")
-    require(isinstance(model_type, str) and model_type.strip(), "model config.json must declare model_type")
+    text_config = config.get("text_config") if isinstance(config.get("text_config"), dict) else None
+    if text_config is not None:
+        model_type = text_config.get("model_type")
+        if not isinstance(model_type, str) or not model_type.strip():
+            model_type = "qwen4_exp_text"
+    else:
+        model_type = config.get("model_type")
+        require(isinstance(model_type, str) and model_type.strip(), "model config.json must declare model_type")
+    validate_registered_model_type(model_type)
     tokenizer_path = Path(tokenizer) if tokenizer else model / "tokenizer.json"
     require(tokenizer_path.is_file(), f"missing tokenizer file: {tokenizer_path}")
     require(Path(tokens).is_file(), f"missing tokens file: {tokens}")

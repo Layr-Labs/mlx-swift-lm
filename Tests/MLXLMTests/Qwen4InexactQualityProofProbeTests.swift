@@ -26,12 +26,17 @@ private struct ProbePlan: Decodable {
         let model_type: String
         let flags: [String]
     }
+    struct Machine: Decodable {
+        let chip: String
+    }
     struct Sample: Decodable {
         let doc: String
         let index: Int
     }
     let plan_id: String
+    let evidence_kind: String
     let candidate: Candidate
+    let machine: Machine
     let logit_samples: [Sample]
 }
 
@@ -92,6 +97,12 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         guard let pins = try JSONSerialization.jsonObject(with: Data(contentsOf: pinsURL)) as? [String: Any] else {
             throw ProbeFailure("pins JSON must be an object")
         }
+        guard plan.evidence_kind == "real_model", !tokens.synthetic else {
+            throw ProbeFailure("the real-model probe requires a real_model plan and real tokens")
+        }
+        guard plan.machine.chip == chip else {
+            throw ProbeFailure("plan machine chip \(plan.machine.chip) does not match host \(chip)")
+        }
         let chunk = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_CHUNK"] ?? "") ?? 128
         let maximumLength = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_MAX_LENGTH"] ?? "") ?? 12288
         let capacity = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_KV_BYTES"] ?? "") ?? (4 << 30)
@@ -118,8 +129,17 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         }
 
         let fixture = try Qwen4RealStateFixture(
-            chunk: chunk, maximumLength: maximumLength, diagnosticKVCapacityBytes: capacity)
+            chunk: chunk, maximumLength: maximumLength, diagnosticKVCapacityBytes: capacity,
+            artifactKind: .moeA3B)
         defer { fixture.close() }
+        guard plan.candidate.model_type == fixture.effectiveModelType else {
+            throw ProbeFailure(
+                "plan model_type \(plan.candidate.model_type) does not match fixture effective model type \(fixture.effectiveModelType)")
+        }
+        guard Qwen4ExpInexactOptIn.qualified(modelType: fixture.effectiveModelType) else {
+            throw ProbeFailure(
+                "fixture effective model type \(fixture.effectiveModelType) is not qualified for inexact candidates on \(chip)")
+        }
         let qsaBefore = Qwen4ExpQSANaxInvocation.snapshot()
         let indexerBefore = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let gdnLock = OSAllocatedUnfairLock(initialState: 0)
@@ -146,8 +166,8 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
             }
             return (documents, vocabularySize, logitDType)
         }
-        let flags = Dictionary(uniqueKeysWithValues: Self.registryFlags.map { flag in
-            (flag, environment[flag] ?? "1")
+        let flags = Dictionary(uniqueKeysWithValues: try Self.registryFlags.map { flag in
+            (flag, try Self.required(environment, flag))
         })
         let counters: [String: Int] = [
             "qsa_nax": Qwen4ExpQSANaxInvocation.snapshot() - qsaBefore,
@@ -160,7 +180,7 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
             "synthetic": tokens.synthetic,
             "host": ["chip": chip, "os": ProcessInfo.processInfo.operatingSystemVersionString],
             "pins": pins,
-            "model_type": plan.candidate.model_type,
+            "model_type": fixture.effectiveModelType,
             "vocabulary_size": run.vocabularySize,
             "logit_dtype": run.logitDType,
             "flags": flags,
@@ -169,7 +189,7 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         ]
         let data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
         try data.write(to: outURL, options: .atomic)
-        print("quality-proof probe arm=\(arm) plan=\(plan.plan_id) docs=\(run.documents.count) vocab=\(run.vocabularySize) counters=\(counters)")
+        print("quality-proof probe arm=\(arm) plan=\(plan.plan_id) model_type=\(fixture.effectiveModelType) docs=\(run.documents.count) vocab=\(run.vocabularySize) counters=\(counters)")
     }
 
     private static func runDocument(

@@ -19,6 +19,50 @@ from .registry import flag_counter
 
 RECEIPT_SCHEMA = "inexact-quality-proof-receipt-v1"
 
+GATE_NAMES = (
+    "corpus_min_scored_tokens",
+    "corpus_min_documents",
+    "bucket_coverage",
+    "logit_sample_coverage",
+    "weights_and_flags_pinned",
+    "nonfinite_free",
+    "logit_recompute_consistent",
+    "route_counters_executed",
+    "control_exact",
+    "mean_nll_delta",
+    "bucket_nll_delta",
+    "max_logit_error",
+    "argmax_mismatch_rate",
+    "non_near_tie_argmax_mismatches",
+)
+
+RECEIPT_KEYS = (
+    "schema",
+    "plan_id",
+    "plan_sha256",
+    "evidence_kind",
+    "synthetic",
+    "synthetic_harness_only",
+    "verdict",
+    "quality_proven",
+    "qualifies_real_weights",
+    "on_ready",
+    "model_type",
+    "candidate",
+    "flags",
+    "machine",
+    "pins",
+    "thresholds",
+    "corpus",
+    "input_digests",
+    "metrics",
+    "gates",
+    "notes",
+    "receipt_sha256",
+)
+
+GATE_KEYS = ("name", "passed", "observed", "limit", "detail")
+
 
 def _gate(name, passed, observed, limit, detail):
     return {
@@ -316,32 +360,48 @@ def prove_and_write(plan_path, round_dir, out_path):
     return receipt
 
 
-def verify_receipt(receipt, plan_path=None, round_dir=None):
+def _validate_receipt_shape(receipt):
     require(isinstance(receipt, dict), "receipt must be a JSON object")
+    require(set(receipt) == set(RECEIPT_KEYS),
+            f"receipt keys must be exactly {list(RECEIPT_KEYS)}")
     require(receipt.get("schema") == RECEIPT_SCHEMA, f"receipt schema must be {RECEIPT_SCHEMA}")
-    require("receipt_sha256" in receipt, "receipt missing receipt_sha256")
-    body = dict(receipt)
-    recorded = body.pop("receipt_sha256")
-    require(canonical_sha256(body) == recorded, "receipt_sha256 does not match receipt body")
-    require(receipt.get("qualifies_real_weights") is False, "receipt must not claim real-weight qualification")
-    require(receipt.get("on_ready") is False, "receipt must not claim ON-readiness")
-    if plan_path is not None and round_dir is not None:
-        rebuilt = prove_round(plan_path, round_dir)
-        require(rebuilt == receipt, "receipt does not match a fresh proof of the supplied plan and round")
-        return True
+    require(isinstance(receipt.get("plan_id"), str) and receipt["plan_id"].strip() != "",
+            "receipt.plan_id must be a nonempty string")
+    require(isinstance(receipt.get("plan_sha256"), str) and len(receipt["plan_sha256"]) == 64,
+            "receipt.plan_sha256 must be 64 hex")
+    require(isinstance(receipt.get("machine"), dict) and set(receipt["machine"]) == {"chip", "lane", "gpu_lock_owner"},
+            "receipt.machine must carry chip, lane and gpu_lock_owner")
+    require(isinstance(receipt.get("pins"), dict), "receipt.pins must be an object")
+    require(isinstance(receipt.get("corpus"), dict), "receipt.corpus must be an object")
+    require(isinstance(receipt.get("metrics"), dict), "receipt.metrics must be an object")
+    require(isinstance(receipt.get("thresholds"), dict), "receipt.thresholds must be an object")
+    require(isinstance(receipt.get("flags"), list) and receipt["flags"], "receipt.flags must be a nonempty list")
+    require(isinstance(receipt.get("qualifies_real_weights"), bool) and receipt["qualifies_real_weights"] is False,
+            "receipt must not claim real-weight qualification")
+    require(isinstance(receipt.get("on_ready"), bool) and receipt["on_ready"] is False,
+            "receipt must not claim ON-readiness")
     synthetic = receipt.get("synthetic")
     require(isinstance(synthetic, bool), "receipt.synthetic must be bool")
-    gates = receipt.get("gates")
-    require(isinstance(gates, list) and gates, "receipt.gates must be a nonempty list")
     require(receipt.get("evidence_kind") == ("synthetic" if synthetic else "real_model"),
             "receipt.evidence_kind disagrees with synthetic flag")
-    control = next((gate for gate in gates if gate.get("name") == "control_exact"), None)
-    require(control is not None and isinstance(control.get("passed"), bool), "receipt missing control_exact gate")
-    control_ok = control["passed"]
-    all_ok = all(gate.get("passed") is True for gate in gates)
+    require(receipt.get("synthetic_harness_only") is synthetic,
+            "receipt.synthetic_harness_only disagrees with synthetic flag")
+    gates = receipt.get("gates")
+    require(isinstance(gates, list) and len(gates) == len(GATE_NAMES), "receipt.gates has the wrong length")
+    names = []
+    for gate in gates:
+        require(isinstance(gate, dict) and set(gate) == set(GATE_KEYS),
+                f"each receipt gate must have exactly {list(GATE_KEYS)}")
+        require(isinstance(gate["name"], str), "gate.name must be a string")
+        require(isinstance(gate["passed"], bool), "gate.passed must be bool")
+        names.append(gate["name"])
+    require(len(set(names)) == len(names) and set(names) == set(GATE_NAMES),
+            f"receipt.gates must name the complete gate set exactly {list(GATE_NAMES)}")
+    control = next(gate for gate in gates if gate["name"] == "control_exact")
+    all_ok = all(gate["passed"] is True for gate in gates)
     expected = (
         ("SYNTHETIC_HARNESS_INCONCLUSIVE" if synthetic else "INCONCLUSIVE_UNSTABLE_CONTROL")
-        if not control_ok
+        if control["passed"] is False
         else ("SYNTHETIC_HARNESS_PASS" if synthetic else "QUALITY_NEUTRAL")
         if all_ok
         else ("SYNTHETIC_HARNESS_REJECT" if synthetic else "QUALITY_REJECTED")
@@ -349,5 +409,16 @@ def verify_receipt(receipt, plan_path=None, round_dir=None):
     require(receipt.get("verdict") == expected, "receipt.verdict disagrees with its gates")
     require(receipt.get("quality_proven") is (expected == "QUALITY_NEUTRAL"),
             "receipt.quality_proven disagrees with verdict")
-    require(receipt.get("synthetic_harness_only") is synthetic, "receipt.synthetic_harness_only disagrees with synthetic flag")
+
+
+def verify_receipt(receipt, plan_path, round_dir):
+    require(plan_path is not None and round_dir is not None,
+            "verify-receipt requires both --plan and --round for fresh recomputation")
+    _validate_receipt_shape(receipt)
+    require("receipt_sha256" in receipt, "receipt missing receipt_sha256")
+    body = dict(receipt)
+    recorded = body.pop("receipt_sha256")
+    require(canonical_sha256(body) == recorded, "receipt_sha256 does not match receipt body")
+    rebuilt = prove_round(plan_path, round_dir)
+    require(rebuilt == receipt, "receipt does not match a fresh proof of the supplied plan and round")
     return True

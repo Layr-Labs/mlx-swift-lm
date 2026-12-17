@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from .arms import COLUMN_KEYS
-from .common import bits_to_f32
+from .common import bits_to_f32, sha256_text
 from .corpus import BUCKET_NAMES, bucket_for_context
 
 
@@ -137,8 +137,8 @@ def recompute_logit_checks(arm, corpus, tolerance):
                 argmax_mismatches.append({
                     "doc": sample["doc"],
                     "index": sample["index"],
-                    "logit_argmax": recomputed_argmax,
-                    "record_argmax": cols["arg_max_ids"][offset],
+                    "detail_sha256": sha256_text(
+                        f"{recomputed_argmax}:{cols['arg_max_ids'][offset]}"),
                 })
                 inconsistent += 1
             docs[(sample["doc"], sample["index"])] = {
@@ -210,11 +210,11 @@ def compare_records(candidate, legacy, plan, corpus):
                     "index": index,
                     "context_length": context_length,
                     "scored_position": cumulative,
-                    "forced_token": l_cols["forced_tokens"][offset],
-                    "legacy_argmax": l_top,
-                    "candidate_argmax": c_top,
+                    "bucket": bucket,
                     "legacy_top_two_margin": margin,
                     "near_tie": is_near,
+                    "detail_sha256": sha256_text(
+                        f"{l_cols['forced_tokens'][offset]}:{l_top}:{c_top}"),
                 }
                 if first_divergence is None:
                     first_divergence = entry
@@ -285,8 +285,8 @@ def compare_logit_samples(candidate, legacy, plan, corpus):
                 examples.append({
                     "doc": key[0],
                     "index": key[1],
-                    "legacy_argmax": l_argmax,
-                    "candidate_argmax": c_argmax,
+                    "bucket": c_sample["bucket"],
+                    "detail_sha256": sha256_text(f"{l_argmax}:{c_argmax}"),
                 })
         sum_abs += sample_abs
         per_sample.append({

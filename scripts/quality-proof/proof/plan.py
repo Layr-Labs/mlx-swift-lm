@@ -50,6 +50,13 @@ MIN_DOCUMENTS = 3
 MIN_BUCKET_TOKENS = 1024
 MIN_LOGIT_SAMPLES = 3
 
+PLAN_KEYS = {
+    "schema", "plan_id", "evidence_kind", "candidate", "machine",
+    "pins", "thresholds", "corpus", "samples", "logit_samples",
+}
+CANDIDATE_KEYS = {"name", "model_type", "flags"}
+MACHINE_KEYS = {"chip", "lane", "gpu_lock_owner"}
+
 
 def validate_pins(pins, name="pins"):
     require(isinstance(pins, dict), f"{name} must be an object")
@@ -94,6 +101,7 @@ def validate_thresholds(thresholds):
 
 def validate_plan(raw):
     require(isinstance(raw, dict), "plan must be a JSON object")
+    require(set(raw) == PLAN_KEYS, f"plan keys must be exactly {sorted(PLAN_KEYS)}")
     require(raw.get("schema") == SCHEMA, f"plan.schema must be {SCHEMA}")
     require_nonempty(raw.get("plan_id"), "plan.plan_id")
     evidence_kind = raw.get("evidence_kind")
@@ -102,12 +110,14 @@ def validate_plan(raw):
 
     candidate = raw.get("candidate")
     require(isinstance(candidate, dict), "plan.candidate must be an object")
+    require(set(candidate) == CANDIDATE_KEYS, f"plan.candidate keys must be exactly {sorted(CANDIDATE_KEYS)}")
     require_nonempty(candidate.get("name"), "candidate.name")
     flags = validate_candidate_flags(candidate.get("flags"))
     model_type = require_nonempty(candidate.get("model_type"), "candidate.model_type")
 
     machine = raw.get("machine")
     require(isinstance(machine, dict), "plan.machine must be an object")
+    require(set(machine) == MACHINE_KEYS, f"plan.machine keys must be exactly {sorted(MACHINE_KEYS)}")
     chip = require_nonempty(machine.get("chip"), "machine.chip")
     lane = require_nonempty(machine.get("lane"), "machine.lane")
     gpu_lock_owner = require_nonempty(machine.get("gpu_lock_owner"), "machine.gpu_lock_owner")

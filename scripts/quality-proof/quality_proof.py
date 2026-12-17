@@ -73,8 +73,6 @@ def cmd_prove(args):
 
 def cmd_verify_receipt(args):
     receipt = read_json(args.receipt)
-    if bool(args.plan) != bool(args.round):
-        raise ProofError("--plan and --round must be supplied together")
     verify_receipt(receipt, args.plan, args.round)
     print(f"OK receipt_sha256={receipt['receipt_sha256']} verdict={receipt['verdict']}")
     return 0
@@ -117,10 +115,10 @@ def build_parser():
     prove.add_argument("--json", action="store_true")
     prove.set_defaults(func=cmd_prove)
 
-    verify = sub.add_parser("verify-receipt", help="verify a receipt digest and optional fresh recomputation")
+    verify = sub.add_parser("verify-receipt", help="verify a receipt by fresh recomputation from plan and round")
     verify.add_argument("--receipt", required=True)
-    verify.add_argument("--plan")
-    verify.add_argument("--round")
+    verify.add_argument("--plan", required=True)
+    verify.add_argument("--round", required=True)
     verify.set_defaults(func=cmd_verify_receipt)
 
     synth = sub.add_parser("make-synthetic", help="generate a deterministic synthetic round for self-tests")
