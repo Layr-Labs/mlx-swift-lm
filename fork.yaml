@@ -678,6 +678,7 @@ def:
             - "docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/**"
             - "changelog.d/gemma4-mtp-drafter-fused.md"
             - "docs/benchmarks/gemma4-mtp-drafter-fused-2026-12-16/**"
+            - "docs/qwen4-kill-switches.md"
             - "scripts/gemma4_mtp_drafter_fused_lab.py"
         - title: "AfMoE sliding-window mask"
           description: |

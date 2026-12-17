@@ -85,6 +85,7 @@ end-to-end check.
 | `DARKBLOOM_QWEN4_MTP_CB_OPS` | 400 dispatches per command buffer | `0` or less: MLX's defaults | integer | Qwen4 |
 | `DARKBLOOM_QWEN4_MTP_ROUND_LOG` | off | `1`: one stderr line per round with its token ids. **DEBUG-only**: a release build refuses it with one stderr line | `exact 1` | diagnostic |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_PROFILE` (`_WARMUP` 8, `_INTERVAL` 16) | off | `1`: draft-step timing; `stages`: also synchronized per-stage samples | `1` / `stages` | diagnostic |
+| `DARKBLOOM_GEMMA4_MTP_DRAFTER_FUSED` | off | `1`: the dense shared-KV layers of Gemma 4's MTP assistant drafter run their norm chains through `Gemma4FusedNorms.forwardFusedNorms`, folding the final norm into the last layer; unset or any other value keeps the unchanged parent loop | `exact 1` | Gemma 4 MTP drafter (dense, GPU family 17) |
 
 ## Decode and verify kernels
 
