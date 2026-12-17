@@ -17,12 +17,18 @@ public struct CBv2HybridPrefixCacheConfig: Sendable, Equatable {
     /// to the pool, and adoption writes the prefix into fresh pages. Off keeps
     /// the contiguous-only rule.
     public var permitsPagedStorage: Bool
+    /// Opt-in: skip a new KV copy when a resident entry already covers the
+    /// donor's token prefix and every staged checkpoint position. Default off
+    /// (takes `CBv2HybridPrefixPublicationDedup.current`); off keeps every
+    /// publication and byte unchanged.
+    public var deduplicateCoveredPublications: Bool
 
     public init(
         maximumBytes: Int, maximumEntries: Int = 32,
         maximumCheckpointsPerRequest: Int = 2,
         modelID: String, promptContractID: String, buildID: String,
-        permitsPagedStorage: Bool = false
+        permitsPagedStorage: Bool = false,
+        deduplicateCoveredPublications: Bool = CBv2HybridPrefixPublicationDedup.current
     ) {
         self.maximumBytes = maximumBytes
         self.maximumEntries = maximumEntries
@@ -31,6 +37,7 @@ public struct CBv2HybridPrefixCacheConfig: Sendable, Equatable {
         self.promptContractID = promptContractID
         self.buildID = buildID
         self.permitsPagedStorage = permitsPagedStorage
+        self.deduplicateCoveredPublications = deduplicateCoveredPublications
     }
 
     var isValid: Bool {
@@ -54,6 +61,9 @@ public struct CBv2HybridPrefixCacheStats: Sendable, Equatable {
     /// Cumulative compact-copy attempts and reserved destination bytes.
     public var kvCompactions: Int = 0
     public var kvCompactionBytes: Int = 0
+    /// Opt-in covered publications that kept an existing resident backing.
+    public var deduplicatedPublications: Int = 0
+    public var deduplicatedBackingBytes: Int = 0
 
     public var retainedBytes: Int { residentBytes + stagedBytes + publishingBytes }
 }
