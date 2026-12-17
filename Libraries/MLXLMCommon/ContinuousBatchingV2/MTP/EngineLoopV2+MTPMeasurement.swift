@@ -23,13 +23,18 @@ extension EngineLoopV2 {
                 multimodalByID[assignment.id]?.containsSpan(at: rec.tokens.count - 1) ?? false
             return !finalTokenIsImageSpan && rec.effectiveTokenCount - before == 1
         }
+        let plannedVerifyWidth =
+            mtp.verifyWidthPlannerEnabled
+            ? plan.assignments.reduce(0) { $0 + $1.numTokens }
+            : 0
         return CBv2MTPStepMeasurement(
             decision: mtp.planDecision,
             actualDepth: 0,
             costEligible: pureDecode,
             chained: false,
             seedOnly: false,
-            workloadGeneration: mtp.workloadGeneration)
+            workloadGeneration: mtp.workloadGeneration,
+            plannedVerifyWidth: plannedVerifyWidth)
     }
 
     func attachMTPMeasurement(
@@ -45,7 +50,8 @@ extension EngineLoopV2 {
             costEligible: measurement.costEligible,
             chained: chained,
             seedOnly: seedOnly,
-            workloadGeneration: measurement.workloadGeneration)
+            workloadGeneration: measurement.workloadGeneration,
+            plannedVerifyWidth: measurement.plannedVerifyWidth)
         step.mtpMeasurement = attached.excludingAssistantPrefill(
             step.mtpRound?.verify?.includesAssistantPrefill ?? false)
     }
