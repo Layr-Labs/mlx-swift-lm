@@ -26,12 +26,25 @@ import os
 /// mismatched kind, another GPU, or a row the shared gather cannot take
 /// (quantized or unsegmented pools) keeps today's per-row path.
 ///
-/// Decode rows only: MTP verify windows (2 ... 6 query rows) and every other
-/// path keep today's per-row attention in stage A.
+/// Decode and MTP verify windows (1 ... 6 query rows) past the budget defer
+/// into the batch, flattening `B * L` queries so each query runs its exact
+/// one-row instructions; every other path keeps today's per-row attention.
 /// `DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH=0` (also `false/no/off`, read once)
 /// keeps today's per-row attention; an on word extends it to Flash-Next.
 enum Qwen4ExpBatchedSparseQSA {
     static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH"
+    static let verifyKey = "DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH"
+
+    static func verifyEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool
+    {
+        let raw = environment[verifyKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+
+    static func batches(width: Int, verify: Bool) -> Bool {
+        width == 1 || (verify && (2 ... 6).contains(width))
+    }
 
     /// Tests only: the switch for models built in this scope (nil: the
     /// environment's).
@@ -54,14 +67,15 @@ enum Qwen4ExpBatchedSparseQSA {
 
     // MARK: Scope
 
-    /// One multirow attention call's deferred sparse decode rows.
+    /// One multirow attention call's deferred sparse decode or MTP verify rows
+    /// (`width` = 1 ... 6 query columns per row).
     final class Collector: @unchecked Sendable {
         struct Entry {
             /// The row of the multirow call.
             let row: Int
-            /// `[1, H, 1, D]`, roped.
+            /// `[1, H, width, D]`, roped.
             let queries: MLXArray
-            /// `[1, 1, 512]`, chronological; nil while the selection is
+            /// `[1, width, 512]`, chronological; nil while the selection is
             /// deferred too (`selects`).
             let selected: MLXArray?
             let offset: Int
@@ -71,7 +85,7 @@ enum Qwen4ExpBatchedSparseQSA {
 
         /// A stage B row's selection inputs and its window's K/V write.
         struct PendingWrite {
-            /// `[1, 1, 4, 128]`.
+            /// `[1, width, 4, 128]`.
             let indexQueries: MLXArray
             /// The logical pooled index keys `[1, N, 128]`.
             let pooled: MLXArray
@@ -80,6 +94,10 @@ enum Qwen4ExpBatchedSparseQSA {
             let cache: PagedLayerCache
         }
 
+        /// Maximum batch rows (`B`) of the multirow call.
+        let rows: Int
+        /// Query columns per row (`L`, 1 for decode or 2 ... 6 for MTP verify).
+        let width: Int
         let batch: PagedSelectedBlockBatch
         /// Stage B (`Qwen4ExpBatchedSparseSelect`): rows defer before their
         /// selection; `resolve` selects every row in one launch pair, then
@@ -91,15 +109,18 @@ enum Qwen4ExpBatchedSparseQSA {
         private(set) var entries: [Entry] = []
         private(set) var kind: Kind?
 
-        init(rows: Int, selects: Bool = false, wide: Bool = false) {
-            batch = PagedSelectedBlockBatch(capacity: rows)
+        init(rows: Int, width: Int = 1, selects: Bool = false, wide: Bool = false) {
+            precondition(rows >= 1 && (1 ... 6).contains(width))
+            self.rows = rows
+            self.width = width
+            batch = PagedSelectedBlockBatch(capacity: rows * width)
             self.selects = selects
             self.wide = selects && wide
         }
 
         fileprivate func append(_ entry: Entry, slot: Int?, kind: Kind) {
             precondition(
-                selects ? slot == nil && entry.pendingWrite != nil : slot == entries.count,
+                selects ? slot == nil && entry.pendingWrite != nil : slot == entries.count * width,
                 "deferred rows out of slot order")
             precondition(self.kind == nil || self.kind == kind)
             self.kind = kind
@@ -109,7 +130,7 @@ enum Qwen4ExpBatchedSparseQSA {
         /// Stage B: every deferred row's blocks in one score and one top-k
         /// launch, then each row's K/V write and selected-row gather into
         /// `batch`, in row order (each the same write and gather as its own
-        /// call's). The blocks `[1, rows, 512]`; nil where a row's pool
+        /// call's). The blocks `[1, rows * width, 512]`; nil where a row's pool
         /// faulted after it deferred (the engine rejects this graph; the
         /// placeholders stand).
         private func selectWriteAndGather() -> MLXArray? {
@@ -125,11 +146,13 @@ enum Qwen4ExpBatchedSparseQSA {
                     write.cache.qwen4CanGatherSelectedBlocks(
                         keys: write.keys, values: write.values, into: batch)
                 else { return nil }
+                let base = index * width
                 let slot = write.cache.qwen4UpdateAndGatherSelectedBlocks(
                     keys: write.keys, values: write.values,
-                    selectedBlocks: selected[0..., index ..< index + 1], queryOffset: entry.offset,
+                    selectedBlocks: selected[0..., base ..< base + width],
+                    queryOffset: entry.offset,
                     into: batch)
-                precondition(slot == index, "deferred rows out of slot order")
+                precondition(slot == base, "deferred rows out of slot order")
                 // The row's one-row call harvested its index history when it
                 // returned, before this write advanced its KV frontier (so
                 // capped below this window). Harvest again now that the
@@ -143,36 +166,53 @@ enum Qwen4ExpBatchedSparseQSA {
             return selected
         }
 
-        /// The deferred rows' attention (one `attendRows`): `rows` with each
-        /// deferred row's placeholder replaced by its `[1, 1, H * D]` output
-        /// in `dtype`, and the whole `[B, 1, H * D]` when every row deferred,
-        /// in row order. `rows` unchanged when none deferred.
+        /// The deferred rows' attention (one `attendRows` over `entries.count * width`
+        /// flattened queries): `rows` with each deferred row's placeholder replaced
+        /// by its `[1, width, H * D]` output in `dtype`, and the whole
+        /// `[B, width, H * D]` when every row deferred, in row order. `rows`
+        /// unchanged when none deferred.
         func resolve(rows: [MLXArray], dtype: DType) -> (rows: [MLXArray], whole: MLXArray?) {
             guard let kind, !entries.isEmpty else { return (rows, nil) }
+            let totalQueries = entries.count * width
             let blocks: MLXArray
             if selects {
                 guard let selected = selectWriteAndGather() else { return (rows, nil) }
                 blocks = selected.asType(.uint32).reshaped(
-                    [entries.count, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
+                    [totalQueries, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
             } else {
                 blocks = concatenated(
                     entries.map {
                         $0.selected!.asType(.uint32).reshaped(
-                            [1, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
+                            [width, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
                     },
                     axis: 0)
             }
             guard let gathered = batch.gathered() else { return (rows, nil) }
-            precondition(gathered.keys.dim(0) == entries.count)
-            let queries = concatenated(entries.map(\.queries), axis: 0)
+            precondition(gathered.keys.dim(0) == totalQueries)
+            let queries: MLXArray
+            if width == 1 {
+                queries = concatenated(entries.map(\.queries), axis: 0)
+            } else {
+                queries = concatenated(
+                    entries.map {
+                        $0.queries.transposed(0, 2, 1, 3).reshaped(
+                            [width, $0.queries.dim(1), 1, Qwen4ExpBatchedSparseQSA.headDim])
+                    },
+                    axis: 0)
+            }
             let offsets = MLXArray(
-                entries.flatMap { [Int32($0.offset), Int32($0.offset + 1)] }, [entries.count, 2])
+                entries.flatMap { entry in
+                    (0 ..< width).flatMap { col in
+                        [Int32(entry.offset + col), Int32(entry.offset + width)]
+                    }
+                }, [totalQueries, 2])
             let attended = Qwen4ExpBatchedSparseQSA.attendRows(
                 queries: queries, keys: gathered.keys, values: gathered.values, blocks: blocks,
                 offsets: offsets, gqa: kind.gqa, partitions: kind.partitions)
-            let flat = attended.transposed(0, 2, 1, 3).reshaped(entries.count, 1, -1).asType(dtype)
+            let flat = attended.transposed(0, 2, 1, 3).reshaped(entries.count, width, -1)
+                .asType(dtype)
             for _ in entries {
-                Qwen4ExpParallelQSAInvocation.record(width: 1, partitions: kind.partitions)
+                Qwen4ExpParallelQSAInvocation.record(width: width, partitions: kind.partitions)
             }
             Qwen4ExpBatchedSparseQSAInvocation.record(rows: entries.count)
             if entries.count == rows.count,
@@ -206,7 +246,7 @@ enum Qwen4ExpBatchedSparseQSA {
 
         /// Writes the row's K/V, gathers its selected rows into the batch and
         /// defers its attention. Returns a shape-only stand-in for the row's
-        /// `[1, 1, H, D]` attention, which the multirow call replaces
+        /// `[1, width, H, D]` attention, which the multirow call replaces
         /// (`Collector.resolve`) and never evaluates.
         func gatherAndDefer(
             keys: MLXArray, values: MLXArray, queries: MLXArray, selected: MLXArray, offset: Int
@@ -219,7 +259,8 @@ enum Qwen4ExpBatchedSparseQSA {
                     row: pending.row, queries: queries, selected: selected, offset: offset,
                     pendingWrite: nil),
                 slot: slot, kind: kind)
-            return MLXArray.zeros([1, 1, queries.dim(1), queries.dim(3)], dtype: queries.dtype)
+            return MLXArray.zeros(
+                [1, queries.dim(2), queries.dim(1), queries.dim(3)], dtype: queries.dtype)
         }
 
         /// Stage B (`selects`): defers the row's selection, its K/V write
@@ -235,26 +276,30 @@ enum Qwen4ExpBatchedSparseQSA {
                         indexQueries: indexQueries, pooled: pooled, keys: keys, values: values,
                         cache: cache)),
                 slot: nil, kind: kind)
-            return MLXArray.zeros([1, 1, queries.dim(1), queries.dim(3)], dtype: queries.dtype)
+            return MLXArray.zeros(
+                [1, queries.dim(2), queries.dim(1), queries.dim(3)], dtype: queries.dtype)
         }
 
         /// Whether the row defers before its selection (stage B).
         var selects: Bool { pending.collector.selects }
     }
 
-    /// The deferral of a decode row whose one-row call would take the
-    /// compact fused-gather decode on the parallel, unpipelined kernels (the
-    /// caller checks that); nil, before any write, wherever today's per-row
-    /// attention must run.
+    /// The deferral of a decode or MTP verify row (`width` = 1 ... 6) whose
+    /// one-row call would take the compact fused-gather attention on the
+    /// parallel, unpipelined kernels (the caller checks that); nil, before any
+    /// write, wherever today's per-row attention must run.
     static func deferral(
         queries: MLXArray, keys: MLXArray, values: MLXArray, cache: any CBv2Qwen4SelectedKVCache,
         selection: Selection? = nil,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Deferral? {
         guard let pending, architectureVerified,
-            queries.ndim == 4, queries.dim(0) == 1, queries.dim(2) == 1,
+            queries.ndim == 4, queries.dim(0) == 1,
+            (1 ... 6).contains(queries.dim(2)),
+            queries.dim(2) == pending.collector.width,
             queries.dim(3) == headDim, keys.ndim == 4, keys.dim(1) == kvHeads,
-            keys.dim(2) == 1, queries.dim(1) % kvHeads == 0,
+            keys.dim(2) == queries.dim(2), values.ndim == 4, values.dim(1) == kvHeads,
+            values.dim(2) == queries.dim(2), queries.dim(1) % kvHeads == 0,
             qwen4SparseGQAGroups.contains(queries.dim(1) / kvHeads),
             Qwen4ExpParallelQSA.enabled(environment: environment),
             Qwen4ExpNativeSparseGQA.steelEnabled(environment: environment),
@@ -262,10 +307,14 @@ enum Qwen4ExpBatchedSparseQSA {
             Qwen4ExpNativeSparseGQA.resolvedSteelTiles(environment: environment).dimensionTile
                 == 64
         else { return nil }
+        let width = queries.dim(2)
+        let fallback =
+            width == 1
+            ? Qwen4ExpGatheredQSA.decodeOutputPartitions(environment: environment)
+            : Qwen4ExpGatheredQSA.verifyOutputPartitions(
+                queryTokens: width, environment: environment)
         let partitions = Qwen4ExpParallelQSA.valuePartitions(
-            requested: nil,
-            fallback: Qwen4ExpGatheredQSA.decodeOutputPartitions(environment: environment),
-            compactKV: true, environment: environment)
+            requested: nil, fallback: fallback, compactKV: true, environment: environment)
         let kind = Kind(
             gqa: queries.dim(1) / kvHeads, dtype: String(describing: queries.dtype),
             partitions: partitions)
@@ -280,14 +329,15 @@ enum Qwen4ExpBatchedSparseQSA {
         // other row keeps today's per-row path.
         if pending.collector.selects {
             guard let selection,
+                selection.indexQueries.ndim == 4, selection.indexQueries.dim(1) == width,
                 Qwen4ExpBatchedSparseSelect.eligible(
                     decodeSelector: selection.decodeSelector,
                     indexQueries: selection.indexQueries, pooled: selection.pooled,
-                    maskQOffset: selection.keyTokens - 1,
+                    maskQOffset: selection.keyTokens - width,
                     indexerHeadDim: selection.indexerHeadDim, environment: environment),
                 Qwen4ExpBatchedSparseSelect.verified(
                     dtype: Qwen4ExpNativeSparseGQA.activationType(selection.indexQueries.dtype),
-                    rows: pending.collector.batch.capacity)
+                    rows: pending.collector.rows)
             else { return nil }
         }
         return Deferral(pending: pending, cache: paged, kind: kind)
@@ -404,9 +454,14 @@ enum Qwen4ExpBatchedSparseQSA {
 
     // MARK: Self-check
 
-    /// GPUs the batched kernels were measured on (Apple M5 Ultra); any other
-    /// keeps the per-row path.
-    static let verifiedArchitectures: Set<String> = ["applegpu_g17d"]
+    /// Check the chip name too: an architecture alone cannot qualify a Pro.
+    private static let verifiedChips = [
+        "applegpu_g17d": "Apple M5 Ultra", "applegpu_g17s": "Apple M5 Max",
+    ]
+    static let verifiedArchitectures = Set(verifiedChips.keys)
+    static func verified(architecture: String, gpu: String) -> Bool {
+        verifiedChips[architecture] == gpu
+    }
     /// Tests only (nil: the running GPU).
     @TaskLocal static var architectureOverride: String?
     static var architectureVerified: Bool {
@@ -414,8 +469,8 @@ enum Qwen4ExpBatchedSparseQSA {
             ?? runningArchitectureVerified
     }
     /// The running GPU's verdict, read once (every deferral asks).
-    private static let runningArchitectureVerified =
-        verifiedArchitectures.contains(GPU.deviceInfo().architecture)
+    private static let runningArchitectureVerified = verified(
+        architecture: GPU.deviceInfo().architecture, gpu: Qwen4ExpInexactOptIn.gpuName)
 
     struct Kind: Hashable, Sendable {
         let gqa: Int
@@ -434,49 +489,77 @@ enum Qwen4ExpBatchedSparseQSA {
     static func resetVerdictsForTesting() { lock.withLock { verdicts = [:] } }
 
     /// The batched kernels against the one-row ones (`Qwen4ExpParallelQSA
-    /// .attend`, compact, unpipelined) on three rows with fixed random inputs
-    /// (distinct offsets, tails and selections), bit for bit, twice.
+    /// .attend`, compact, unpipelined) on rows with fixed random inputs
+    /// (distinct offsets, tails and selections, and query window `width` = 1 ... 6),
+    /// bit for bit, twice.
     static func check(
-        gqa: Int, dtype: DType, partitions: Int, rowOffsets: [Int] = [9_000, 30_001, 61_442]
+        gqa: Int, dtype: DType, partitions: Int, rowOffsets: [Int] = [9_000, 30_001, 61_442],
+        width: Int = 1
     ) -> Bool {
+        precondition((1 ... 6).contains(width))
         let heads = gqa * kvHeads
         let slots = Qwen4ExpCompactQSA.slotsPerQuery
         for (seed, magnitude) in [(UInt64(31), Float(1)), (UInt64(37), Float(6))] {
             let n = rowOffsets.count
-            let queries =
-                (MLXRandom.normal([n, heads, 1, headDim], key: MLXRandom.key(seed))
+            let totalQueries = n * width
+            let rowQueries =
+                (MLXRandom.normal([n, heads, width, headDim], key: MLXRandom.key(seed))
                 * magnitude).asType(dtype)
-            let keys = MLXRandom.normal([n, kvHeads, slots, headDim], key: MLXRandom.key(seed + 1))
-                .asType(dtype)
-            let values = MLXRandom.normal(
-                [n, kvHeads, slots, headDim], key: MLXRandom.key(seed + 2)
+            let rowKeys = MLXRandom.normal(
+                [n, kvHeads, width * slots, headDim], key: MLXRandom.key(seed + 1)
+            ).asType(dtype)
+            let rowValues = MLXRandom.normal(
+                [n, kvHeads, width * slots, headDim], key: MLXRandom.key(seed + 2)
             ).asType(dtype)
             var selected: [UInt32] = []
+            selected.reserveCapacity(totalQueries * blockBudget)
             for (row, offset) in rowOffsets.enumerated() {
-                let complete = (offset + 1) / 4
-                let draws = MLXRandom.randInt(
-                    Int32(0) ..< Int32(complete), [blockBudget],
-                    key: MLXRandom.key(seed + 10 + UInt64(row)))
-                selected += sorted(draws).asType(.uint32).asArray(UInt32.self)
+                for col in 0 ..< width {
+                    let complete = (offset + col + 1) / 4
+                    let draws = MLXRandom.randInt(
+                        Int32(0) ..< Int32(complete), [blockBudget],
+                        key: MLXRandom.key(seed + 10 + UInt64(row * width + col)))
+                    selected += sorted(draws).asType(.uint32).asArray(UInt32.self)
+                }
             }
-            let blocks = MLXArray(selected, [n, 1, 1, blockBudget])
-            let offsets = MLXArray(
-                rowOffsets.flatMap { [Int32($0), Int32($0 + 1)] }, [n, 2])
+            let flatQueries =
+                width == 1
+                ? rowQueries
+                : rowQueries.transposed(0, 2, 1, 3).reshaped([totalQueries, heads, 1, headDim])
+            let flatKeys =
+                width == 1
+                ? rowKeys
+                : rowKeys.reshaped([n, kvHeads, width, slots, headDim]).transposed(0, 2, 1, 3, 4)
+                    .reshaped([totalQueries, kvHeads, slots, headDim])
+            let flatValues =
+                width == 1
+                ? rowValues
+                : rowValues.reshaped([n, kvHeads, width, slots, headDim]).transposed(0, 2, 1, 3, 4)
+                    .reshaped([totalQueries, kvHeads, slots, headDim])
+            let flatBlocks = MLXArray(selected, [totalQueries, 1, 1, blockBudget])
+            let flatOffsets = MLXArray(
+                rowOffsets.flatMap { offset in
+                    (0 ..< width).flatMap { col in [Int32(offset + col), Int32(offset + width)] }
+                }, [totalQueries, 2])
             let batched = attendRows(
-                queries: queries, keys: keys, values: values, blocks: blocks, offsets: offsets,
-                gqa: gqa, partitions: partitions)
+                queries: flatQueries, keys: flatKeys, values: flatValues, blocks: flatBlocks,
+                offsets: flatOffsets, gqa: gqa, partitions: partitions
+            ).transposed(0, 2, 1, 3).reshaped([n, width, heads, headDim])
+            let rowBlocks = MLXArray(selected, [n, 1, width, blockBudget])
+            let rowOffsetArray = MLXArray(
+                rowOffsets.flatMap { [Int32($0), Int32($0 + width)] }, [n, 2])
             var references: [MLXArray] = []
             for row in 0 ..< n {
                 let slice = row ..< row + 1
-                references.append(
-                    Qwen4ExpParallelQSA.attend(
-                        inputs: [
-                            queries[slice], keys[slice], values[slice], blocks[slice],
-                            offsets[row],
-                        ],
-                        queryTokens: 1, outputPartitions: 1, valuePartitions: partitions,
-                        compactKV: true, outputShape: [1, heads, 1, headDim], dtype: dtype,
-                        gqa: gqa))
+                let attended = Qwen4ExpParallelQSA.attend(
+                    inputs: [
+                        rowQueries[slice], rowKeys[slice], rowValues[slice], rowBlocks[slice],
+                        rowOffsetArray[row],
+                    ],
+                    queryTokens: width, outputPartitions: 1, valuePartitions: partitions,
+                    compactKV: true, outputShape: [1, heads, width, headDim], dtype: dtype,
+                    gqa: gqa)
+                references.append(attended.transposed(0, 2, 1, 3))
             }
             let reference = concatenated(references, axis: 0)
             eval(batched, reference)
@@ -492,7 +575,8 @@ enum Qwen4ExpBatchedSparseQSA {
     /// (`dtypes`, the configured value partitions). Returns (kinds checked,
     /// failed); nothing on another GPU or when off.
     static func preCheck(
-        gqa: Int, dtypes: [DType], environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        gqa: Int, dtypes: [DType], verify: Bool = false,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> (checked: Int, failed: Int) {
         guard architectureVerified, Device.defaultDevice().deviceType == .gpu,
             qwen4SparseGQAGroups.contains(gqa)
@@ -504,17 +588,21 @@ enum Qwen4ExpBatchedSparseQSA {
         var failed = 0
         for dtype in dtypes {
             let kind = Kind(gqa: gqa, dtype: String(describing: dtype), partitions: partitions)
-            if let known = verdict(kind) {
+            if !verify, let known = verdict(kind) {
                 if !known { failed += 1 }
                 continue
             }
             // Three rows pass the offsets in constant memory, five in device
-            // memory: both kernel variants.
+            // memory: both kernel variants, plus a multi-column verify check.
             let same =
                 check(gqa: gqa, dtype: dtype, partitions: partitions)
                 && check(
                     gqa: gqa, dtype: dtype, partitions: partitions,
                     rowOffsets: [2_051, 4_442, 9_003, 16_389, 33_000])
+                && (!verify
+                    || check(
+                        gqa: gqa, dtype: dtype, partitions: partitions,
+                        rowOffsets: [2_051, 16_389], width: 4))
             lock.withLock { verdicts[kind] = same }
             if !same { failed += 1 }
         }

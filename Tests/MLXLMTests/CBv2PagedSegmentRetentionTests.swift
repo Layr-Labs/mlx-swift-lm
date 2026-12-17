@@ -7,6 +7,87 @@ import Testing
 
 @Suite("CBv2 paged segment retention", .serialized)
 struct CBv2PagedSegmentRetentionTests {
+    @Test func storageDefaultsRequireLoadedA3BOnM5AndRespectIndividualOverrides() {
+        let keys = [
+            "DARKBLOOM_CBV2_AUX_VM_PAGES", "DARKBLOOM_CBV2_LEAF_FIRST",
+            "DARKBLOOM_CBV2_MANIFEST_BOUNDS",
+        ]
+        for model: String? in [
+            nil, "gemma4", "qwen3_6", "inkling", "qwen4_exp", "qwen4_moe",
+            "qwen4_moe_text",
+        ] {
+            for gpu in ["Apple M4 Max", "Apple M5", "Apple M5 Ultra", "Apple M5 Unknown"] {
+                let qualified =
+                    (model == "qwen4_moe" || model == "qwen4_moe_text")
+                    && (gpu == "Apple M5" || gpu == "Apple M5 Ultra")
+                for (index, key) in keys.enumerated() {
+                    for value: String? in [nil, "0", "1", "invalid"] {
+                        var environment: [String: String] = [:]
+                        environment[key] = value
+                        let policy = CBv2CheckpointStoragePolicy(
+                            modelType: model, gpu: gpu, environment: environment)
+                        var expected = Array(repeating: qualified, count: 3)
+                        if value == "0" || value == "1" { expected[index] = value == "1" }
+                        #expect(
+                            [policy.auxiliaryPages, policy.leafFirst, policy.manifestBounds]
+                                == expected)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func retentionSizingRespectsQualificationAndPeerHeadroom() {
+        func mib(
+            _ grant: Int, target: Int = 512, model: String = "qwen4_moe",
+            gpu: String = "Apple M5 Ultra", limit: String? = nil
+        ) -> Int {
+            var env: [String: String] = [:]
+            env["DARKBLOOM_QWEN4_RETAIN_SEGMENT_MIB"] = limit
+            return PagedKVPoolConfig.retentionAllowance(
+                admittedGrantBytes: grant << 20, segmentBytes: target << 20,
+                modelType: model, gpu: gpu, environment: env) >> 20
+        }
+        #expect(mib(512) == 128)
+        #expect(mib(1024) == 256)
+        #expect(mib(2048, model: "qwen4_moe_text") == 512)
+        #expect(mib(4096) == 512)
+        #expect(mib(32768) == 2048)
+        #expect(mib(2048, target: 64) == 256)
+        #expect(mib(2048, gpu: "Apple M4 Max") == 256)
+        #expect(mib(2048, model: "qwen4_exp") == 256)
+        #expect(mib(2048, limit: "0") == 256)
+        #expect(mib(2048, limit: "384") == 384)
+        #expect(mib(2048, limit: "99999") == 256)
+    }
+
+    @Test func failedWrapReclaimsMappingWithOrWithoutDestructor() {
+        for callsDestructor in [false, true] {
+            var releases = 0
+            let pages = CBv2HostPages(onRelease: { releases += 1 })
+            pages.transfer { payload in
+                if callsDestructor { CBv2HostPages.destroy(payload) }
+                return false
+            }
+            #expect(releases == 1)
+        }
+    }
+
+    @Test func successfulWrapTransfersUntilDestructorOrCopyFallback() {
+        for copied in [false, true] {
+            var releases = 0
+            var token: UnsafeMutableRawPointer?
+            CBv2HostPages(onRelease: { releases += 1 }).transfer { payload in
+                token = payload
+                if copied { CBv2HostPages.destroy(payload) }
+                return true
+            }
+            #expect(releases == (copied ? 1 : 0))
+            if !copied { CBv2HostPages.destroy(token!) }
+            #expect(releases == 1)
+        }
+    }
+
     private func kind(_ dim: Int = 64, kvHeads: Int = 1) -> CBv2LayerKind {
         CBv2LayerKind(attention: .full, headDim: dim, kvHeads: kvHeads, queryHeads: 2 * kvHeads)
     }

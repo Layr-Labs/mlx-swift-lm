@@ -23,10 +23,10 @@ import MLXLMCommon
 /// kernels at load, on the GPUs stage A runs on; an unchecked or mismatched
 /// kind keeps the per-row selection (and the row today's path).
 ///
-/// Decode rows only (MTP verify windows stay per-row); requires stage A.
-/// `DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH=0` (also `false/no/off`, read
-/// once) keeps each row's selection in its own call; an on word extends it
-/// to Flash-Next where stage A runs.
+/// Decode and MTP verify windows (1 ... 6 query columns per row); requires
+/// stage A. `DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH=0` (also
+/// `false/no/off`, read once) keeps each row's selection in its own call; an
+/// on word extends it to Flash-Next where stage A runs.
 enum Qwen4ExpBatchedSparseSelect {
     static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH"
 
@@ -41,6 +41,7 @@ enum Qwen4ExpBatchedSparseSelect {
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
         guard let modelType, modelType.hasPrefix("qwen4_"),
+            Qwen4ExpDecodeSelector.enabled(environment: environment),
             Qwen4ExpBatchedSparseQSA.applies(modelType: modelType, environment: environment)
         else { return false }
         if let enabledOverride { return enabledOverride && modelType.hasPrefix("qwen4_moe") }
@@ -58,10 +59,11 @@ enum Qwen4ExpBatchedSparseSelect {
 
     static func bindingClass(rows: Int) -> Int? { bindingClasses.first { $0 >= rows } }
 
-    /// Whether today's selection of this decode row is the narrow score
-    /// kernel then the ascending top-k (`Qwen4ExpGatheredQSA
-    /// .decodeSelectedBlocks` with `decodeSelector`): `indexQueries`
-    /// `[1, 1, 4, 128]`, `pooled` `[1, N, 128]` with N >= 512.
+    /// Whether today's selection of this decode or MTP verify row is the
+    /// narrow score kernel then the ascending top-k (`Qwen4ExpGatheredQSA
+    /// .decodeSelectedBlocks` / `.verifySelectedBlocks` with `decodeSelector`):
+    /// `indexQueries` `[1, L, 4, 128]` (`L = 1 ... 8`), `pooled` `[1, N, 128]`
+    /// with `N >= 512` (and past the 512-block budget for `L > 1`).
     static func eligible(
         decodeSelector: Bool, indexQueries: MLXArray, pooled: MLXArray, maskQOffset: Int,
         indexerHeadDim: Int, environment: [String: String] = Qwen4ExpEnvironment.snapshot
@@ -73,9 +75,12 @@ enum Qwen4ExpBatchedSparseSelect {
             Qwen4ExpNativeIndexer.scoresEnabled(environment: environment),
             !Qwen4ExpSteelIndexer.isEnabled(environment: environment),
             Qwen4ExpNativeIndexer.topKEnabled(environment: environment),
-            maskQOffset >= 0, indexQueries.shape == [1, 1, heads, headDim],
+            maskQOffset >= 0, indexQueries.ndim == 4, indexQueries.dim(0) == 1,
+            (1 ... Qwen4ExpDecodeSelector.maxQueries).contains(indexQueries.dim(1)),
+            indexQueries.dim(2) == heads, indexQueries.dim(3) == headDim,
             pooled.ndim == 3, pooled.dim(0) == 1, pooled.dim(2) == headDim,
-            pooled.dim(1) >= topK
+            pooled.dim(1) >= topK,
+            indexQueries.dim(1) == 1 || (pooled.dim(1) > topK && (maskQOffset + 1) / 4 > topK)
         else { return false }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(indexQueries.dtype)
         return Qwen4ExpNativeSparseGQA.matchesDtype(dtype)
@@ -87,10 +92,12 @@ enum Qwen4ExpBatchedSparseSelect {
 
     /// The narrow score source with threadgroup y as the batch row: the
     /// row's pooled binding (`pooled0 ...`), its block count and mask
-    /// offset (`row_params[1 + 2 row ...]`), its queries and its output row
-    /// (`row_params[0]` floats a row), then the one-row code unchanged.
-    /// Every size is a runtime value: a template per width would compile a
-    /// new kernel whenever the widest row gains a block.
+    /// offset (`row_params[1 + 2 row ...]`), its queries (`M = queries_shape[2]`
+    /// query columns scored together from one pooled-key read) and its output
+    /// rows (`M * row_params[0]` floats per batch row, stride `row_params[0]`),
+    /// then the one-row code unchanged. Every size is a runtime value: a
+    /// template per width would compile a new kernel whenever the widest row
+    /// gains a block.
     static func scoresSource(bindings: Int) -> String {
         var text = qwen4NarrowScoreSource
         func replace(_ old: String, _ new: String) {
@@ -111,7 +118,7 @@ enum Qwen4ExpBatchedSparseSelect {
                     const device T* pooled = pooled0;
             \(select)
                     queries += size_t(batch_row) * size_t(queries_strides[0]);
-                    scores += size_t(batch_row) * size_t(row_params[0]);
+                    scores += size_t(batch_row) * size_t(queries_shape[2]) * size_t(row_params[0]);
             """)
         replace(
             "const int N = int(pooled_shape[2]);",
@@ -123,6 +130,11 @@ enum Qwen4ExpBatchedSparseSelect {
         // as the one-row input is: these are its strides.
         replace("const ulong k_n = ulong(pooled_strides[2]);", "const ulong k_n = ulong(D);")
         replace("const ulong k_d = ulong(pooled_strides[3]);", "const ulong k_d = 1;")
+        // Output scores are `[1, rows * M, maxBlocks]`, so each query column's
+        // row stride is `maxBlocks` (`row_params[0]`), not the row's own `N`.
+        replace(
+            "scores[size_t(row) * size_t(N) + size_t(col)] =",
+            "scores[size_t(row) * size_t(row_params[0]) + size_t(col)] =")
         return text
     }
 
@@ -161,9 +173,10 @@ enum Qwen4ExpBatchedSparseSelect {
     /// wide kernels', `Qwen4ExpWideSelect`).
     struct Operands {
         let rows: Int
+        let queryTokens: Int
         let bindings: Int
         let dtype: DType
-        /// `[rows, 4, 1, 128]`.
+        /// `[rows, 4, queryTokens, 128]`.
         let queries: MLXArray
         /// One `[1, 1, N_r, 128]` view per row, padded to `bindings` by
         /// repeating row 0's.
@@ -173,8 +186,14 @@ enum Qwen4ExpBatchedSparseSelect {
         let blocks: [Int]
         let maxBlocks: Int
 
-        /// `[N_0, N_1, ...]` int32 (the top-k's block counts).
-        var rowBlocks: MLXArray { MLXArray(blocks.map { Int32($0) }) }
+        /// Total flattened query rows across the batch (`rows * queryTokens`).
+        var totalQueries: Int { rows * queryTokens }
+
+        /// `[N_0, ..., N_1, ...]` int32 (each row's block count repeated
+        /// `queryTokens` times, for the flattened top-k input).
+        var rowBlocks: MLXArray {
+            MLXArray(blocks.flatMap { repeatElement(Int32($0), count: queryTokens) })
+        }
     }
 
     /// The one-row calls' operands (`Qwen4ExpDecodeSelector.scores`), every
@@ -186,6 +205,11 @@ enum Qwen4ExpBatchedSparseSelect {
         guard let bindings = bindingClass(rows: rows), pooled.count == rows,
             maskQOffsets.count == rows, rows > 0
         else { preconditionFailure("Qwen4 batched sparse select: \(rows) rows") }
+        let queryTokens = indexQueries[0].dim(1)
+        precondition(
+            (1 ... Qwen4ExpDecodeSelector.maxQueries).contains(queryTokens)
+                && indexQueries.allSatisfy { $0.shape == [1, queryTokens, heads, headDim] },
+            "Qwen4 batched sparse select: mismatched query shapes")
         let dtype = Qwen4ExpNativeSparseGQA.activationType(indexQueries[0].dtype)
         let queries = concatenated(
             indexQueries.map { $0.transposed(0, 2, 1, 3).asType(dtype) }, axis: 0)
@@ -197,16 +221,16 @@ enum Qwen4ExpBatchedSparseSelect {
             [Int32(maxBlocks)]
                 + zip(blocks, maskQOffsets).flatMap { [Int32($0), Int32(clamping: $1)] })
         return Operands(
-            rows: rows, bindings: bindings, dtype: dtype, queries: queries, keys: keys,
-            params: params, blocks: blocks, maxBlocks: maxBlocks)
+            rows: rows, queryTokens: queryTokens, bindings: bindings, dtype: dtype,
+            queries: queries, keys: keys, params: params, blocks: blocks, maxBlocks: maxBlocks)
     }
 
-    /// Every row's narrow scores `[1, rows, maxBlocks]` fp32 (row r's first
-    /// `N_r` columns are its scores; the rest are never written or read)
-    /// and its 512 blocks `[1, rows, 512]` int32 ascending. `indexQueries`
-    /// `[1, 1, 4, 128]`, `pooled` `[1, N_r, 128]`, each `eligible`. `wide`
-    /// (`Qwen4ExpWideSelect`, opt-in): the wide kernels where their kind is
-    /// verified, the same scores and blocks.
+    /// Every row's narrow scores `[1, rows * L, maxBlocks]` fp32 (row r, query
+    /// col's first `N_r` columns are its scores; the rest are never written or
+    /// read) and its 512 blocks `[1, rows * L, 512]` int32 ascending.
+    /// `indexQueries` `[1, L, 4, 128]`, `pooled` `[1, N_r, 128]`, each
+    /// `eligible`. `wide` (`Qwen4ExpWideSelect`, opt-in): the wide kernels
+    /// where their kind is verified, the same scores and blocks.
     static func select(
         indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int], wide: Bool = false
     ) -> (scores: MLXArray, selected: MLXArray) {
@@ -226,17 +250,18 @@ enum Qwen4ExpBatchedSparseSelect {
         let tiles =
             (operands.maxBlocks + Qwen4ExpDecodeSelector.scoreBlocksPerThreadgroup - 1)
             / Qwen4ExpDecodeSelector.scoreBlocksPerThreadgroup
+        let totalQueries = operands.totalQueries
         let scores = scoreKernel(bindings: operands.bindings)(
             [operands.queries] + operands.keys + [operands.params],
             template: [("T", operands.dtype)],
             grid: (tiles * Qwen4ExpDecodeSelector.scoreThreads, operands.rows, 1),
             threadGroup: (Qwen4ExpDecodeSelector.scoreThreads, 1, 1),
-            outputShapes: [[1, operands.rows, operands.maxBlocks]], outputDTypes: [.float32])[0]
+            outputShapes: [[1, totalQueries, operands.maxBlocks]], outputDTypes: [.float32])[0]
         let selected = topKKernel(
             [scores, operands.rowBlocks],
-            grid: (Qwen4ExpDecodeSelector.topKThreads * operands.rows, 1, 1),
+            grid: (Qwen4ExpDecodeSelector.topKThreads * totalQueries, 1, 1),
             threadGroup: (Qwen4ExpDecodeSelector.topKThreads, 1, 1),
-            outputShapes: [[1, operands.rows, topK]], outputDTypes: [.int32])[0]
+            outputShapes: [[1, totalQueries, topK]], outputDTypes: [.int32])[0]
         return (scores, selected)
     }
 
@@ -276,34 +301,41 @@ enum Qwen4ExpBatchedSparseSelect {
 
     /// The batched kernels against the one-row ones (`Qwen4ExpDecodeSelector
     /// .scores` then `.ascendingTopK`), bit for bit (each row's scores and
-    /// blocks), on fixed random rows of distinct block counts and tails.
-    static func check(dtype: DType, blocks: [Int], seed: UInt64) -> Bool {
+    /// blocks), on fixed random rows of distinct block counts, tails and query
+    /// window `queryTokens` (`1 ... 8`).
+    static func check(
+        dtype: DType, blocks: [Int], seed: UInt64, queryTokens: Int = 1
+    ) -> Bool {
+        precondition((1 ... Qwen4ExpDecodeSelector.maxQueries).contains(queryTokens))
         var queries: [MLXArray] = []
         var pooled: [MLXArray] = []
         var offsets: [Int] = []
         for (row, count) in blocks.enumerated() {
             let key = seed + UInt64(row) * 3
             queries.append(
-                MLXRandom.normal([1, 1, heads, headDim], key: MLXRandom.key(key)).asType(dtype))
+                MLXRandom.normal([1, queryTokens, heads, headDim], key: MLXRandom.key(key))
+                    .asType(dtype))
             pooled.append(
                 MLXRandom.normal([1, count, headDim], key: MLXRandom.key(key + 1)).asType(dtype))
-            offsets.append(count * 4 - 1 + row % 4)
+            offsets.append(count * 4 - queryTokens + row % 4)
         }
         let batched = select(indexQueries: queries, pooled: pooled, maskQOffsets: offsets)
         var references: [(MLXArray, MLXArray)] = []
         for row in blocks.indices {
             guard
                 let scores = Qwen4ExpDecodeSelector.scores(
-                    queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row]),
-                let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores)
+                    queries: queries[row], pooledKeys: pooled[row], maskQOffset: offsets[row],
+                    v2: false),
+                let selected = Qwen4ExpDecodeSelector.ascendingTopK(scores, v2: false)
             else { return false }
             references.append((scores, selected))
         }
         eval(batched.scores, batched.selected)
         for reference in references { eval(reference.0, reference.1) }
         for (row, count) in blocks.enumerated() {
-            let scores = batched.scores[0, row, 0 ..< count]
-            let selected = batched.selected[0, row]
+            let base = row * queryTokens
+            let scores = batched.scores[0, base ..< base + queryTokens, 0 ..< count]
+            let selected = batched.selected[0, base ..< base + queryTokens]
             guard
                 scores.asArray(Float.self).map(\.bitPattern)
                     == references[row].0.asArray(Float.self).map(\.bitPattern),
@@ -315,7 +347,7 @@ enum Qwen4ExpBatchedSparseSelect {
 
     /// Load-time self-check of every binding class at `dtypes`. Returns
     /// (kinds checked, failed); nothing on another GPU.
-    static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+    static func preCheck(dtypes: [DType], verify: Bool = false) -> (checked: Int, failed: Int) {
         guard Qwen4ExpBatchedSparseQSA.architectureVerified,
             Device.defaultDevice().deviceType == .gpu
         else { return (0, 0) }
@@ -326,15 +358,20 @@ enum Qwen4ExpBatchedSparseSelect {
             for bindings in bindingClasses {
                 let kind = Kind(dtype: String(describing: dtype), bindings: bindings)
                 checked += 1
-                if let known = verdict(kind) {
+                if !verify, let known = verdict(kind) {
                     if !known { failed += 1 }
                     continue
                 }
-                let same = checkRows(bindings: bindings).allSatisfy { rows in
-                    check(
-                        dtype: dtype, blocks: Array(counts.prefix(rows)),
-                        seed: 41 + UInt64(bindings * 10 + rows))
-                }
+                let same =
+                    checkRows(bindings: bindings).allSatisfy { rows in
+                        check(
+                            dtype: dtype, blocks: Array(counts.prefix(rows)),
+                            seed: 41 + UInt64(bindings * 10 + rows))
+                    }
+                    && (!verify
+                        || check(
+                            dtype: dtype, blocks: Array(counts.prefix(bindings)),
+                            seed: 97 + UInt64(bindings * 10), queryTokens: 4))
                 lock.withLock { verdicts[kind] = same }
                 if !same { failed += 1 }
             }

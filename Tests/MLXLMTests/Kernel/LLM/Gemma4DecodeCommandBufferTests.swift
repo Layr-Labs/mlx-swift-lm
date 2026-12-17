@@ -63,7 +63,7 @@ extension KernelTests {
         @Test func operationsKnob() {
             #expect(Gemma4DecodeCommandBuffers.defaultOperations == 100)
             #expect(Gemma4DecodeCommandBuffers.operations(nil) == 100)
-            for (raw, expected) in [("400", 400), (" 1000 ", 1000), ("1", 1)] {
+            for (raw, expected) in [("100", 100), ("400", 400), (" 1000 ", 1000), ("1", 1)] {
                 #expect(Gemma4DecodeCommandBuffers.operations(raw) == expected, "\(raw)")
             }
             for raw in ["0", "-5"] {

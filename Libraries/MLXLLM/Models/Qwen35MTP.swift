@@ -1363,16 +1363,18 @@ extension Qwen35InlineMTPAssistant: CBv2MTPRequestStatefulDrafter {
         return ["1", "true", "yes", "on"].contains(raw.lowercased())
     }()
     public var submitsEveryDraftStepEarly: Bool { Self.earlyDrafts }
-    /// Measurement switch (default off): `DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION=1`
+    /// Opt in with `DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION=1/true/yes/on`:
     /// verifies each row's window on paged full-attention layers with one
     /// multi-query pass (`PagedMTPBatchedColumns`) instead of one decode
-    /// dispatch per column.
-    static let batchedAttention: Bool = {
+    /// dispatch per column. Unset or off keeps the parent per-column path.
+    static let batchedAttention: Bool = batchedAttentionEnabled(
+        environment: ProcessInfo.processInfo.environment)
+    static func batchedAttentionEnabled(environment: [String: String]) -> Bool {
         guard
-            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION"]
+            let raw = environment["DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION"]
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw.lowercased())
-    }()
+    }
     public var prefersBatchedRectangularAttention: Bool { Self.batchedAttention }
     /// A verify window of a few rows' 1 + k tokens keeps the target's unsorted
     /// expert route (no argsort, gather and unsort per routed layer):

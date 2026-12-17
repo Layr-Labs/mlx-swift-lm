@@ -10,7 +10,8 @@
 // from memory once. The fp32 dot products accumulate in the tensor unit's
 // order instead of the 8x8 simdgroup MMA's, so a score can differ from the
 // JIT kernel's in its last bits and the top-512 selection can differ at a
-// near tie: a rounding change, opt-in with DARKBLOOM_QWEN4_QSA_INDEXER_NAX=1.
+// near tie. Enabled by default for prefill query tiles (>= 32 rows) on GPUs
+// with Neural Accelerators; kill with DARKBLOOM_QWEN4_QSA_INDEXER_NAX=0.
 
 import Foundation
 import MLX
@@ -32,12 +33,18 @@ enum Qwen4ExpQSAIndexerNax {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
     }
 
+    static func supportsCompression(_ ratio: Int) -> Bool {
+        ratio == Qwen4ExpNativeIndexer.maskRatio
+    }
+
     /// `[1, M, N]` fp32 for queries `[1, 4, M, 128]` and pooled keys
     /// `[1, 1, N, 128]` of one 16-bit dtype; nil where it does not apply.
-    static func scores(queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray)
-        -> MLXArray?
-    {
-        guard isEnabled(), Qwen4ExpHCPrefillNax.available,
+    static func scores(
+        queries: MLXArray, pooled: MLXArray, maskQOffset: MLXArray, compressRatio: Int,
+        environment: [String: String]
+    ) -> MLXArray? {
+        guard supportsCompression(compressRatio), isEnabled(environment: environment),
+            Qwen4ExpHCPrefillNax.available,
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 4, queries.dim(3) == 128,
             pooled.ndim == 4, pooled.dim(0) == 1, pooled.dim(1) == 1, pooled.dim(3) == 128,
             queries.dtype == pooled.dtype,
@@ -48,7 +55,10 @@ enum Qwen4ExpQSAIndexerNax {
         let n = pooled.dim(2)
         let output = kernel(
             [queries, pooled, maskQOffset],
-            template: [("T", queries.dtype)],
+            template: [
+                ("T", queries.dtype),
+                ("SKIP_MASKED", environment["DARKBLOOM_QWEN4_QSA_INDEXER_NAX_SKIP_MASKED"] == "1"),
+            ],
             grid: (((m + 63) / 64) * 128, (n + 63) / 64, 1),
             threadGroup: (128, 1, 1),
             outputShapes: [[1, m, n]],
@@ -81,6 +91,17 @@ enum Qwen4ExpQSAIndexerNax {
                 const ushort lane = ushort(thread_index_in_simdgroup);
                 const int c_row = int(threadgroup_position_in_grid.x) * 64;
                 const int c_col = int(threadgroup_position_in_grid.y) * 64;
+                const int mask_off = int(mask_q_offset[0]);
+                const int row_end = c_row + 64 < M ? c_row + 64 : M;
+                if (SKIP_MASKED && c_col >= (mask_off + row_end) / 4) {
+                    const int col_end = c_col + 64 < N ? c_col + 64 : N;
+                    for (int r = c_row + int(t); r < row_end; r += 128) {
+                        for (int col = c_col; col < col_end; ++col) {
+                            scores[(size_t)r * (size_t)N + (size_t)col] = kSentinel;
+                        }
+                    }
+                    return;
+                }
                 for (int i = int(t); i < 64 * (D / 8); i += 128) {
                     const int r = i / (D / 8);
                     const int c8 = (i % (D / 8)) * 8;
@@ -122,7 +143,6 @@ enum Qwen4ExpQSAIndexerNax {
                         }
                     }
                 }
-                const int mask_off = int(mask_q_offset[0]);
                 for (short mm = 0; mm < 2; ++mm) {
                     for (short r = 0; r < 2; ++r) {
                         const int row = c_row + tm + mm * 16 + fc.y + r * 8;

@@ -886,8 +886,23 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
             return true
         }
 
+        typealias Balances = [CBv2RequestID: Int]
+        var saved: (Balances, Balances, Balances, Int, Int, Int)?
         for operation in projectedOperations {
             switch operation {
+            case .beginAlternative:
+                guard saved == nil else { return false }
+                saved = (
+                    simulatedTokens, simulatedExactBytes, simulatedRetained,
+                    simulatedLedgerBytes, simulatedNominalBytes, simulatedPhysicalBytes
+                )
+            case .endAlternative:
+                guard let prior = saved else { return false }
+                (
+                    simulatedTokens, simulatedExactBytes, simulatedRetained, simulatedLedgerBytes,
+                    simulatedNominalBytes, simulatedPhysicalBytes
+                ) = prior
+                saved = nil
             case .reserve(let reservation):
                 guard applyReservation(reservation) == true else { return false }
 
@@ -972,7 +987,7 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
                 simulatedLedgerBytes = after
             }
         }
-        return true
+        return saved == nil
     }
 
     // MARK: CBv2StepCapacity

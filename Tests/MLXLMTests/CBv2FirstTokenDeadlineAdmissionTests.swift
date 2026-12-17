@@ -88,15 +88,14 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         let secondRecord = try scheduler.enqueue(second, now: tPlusTwo)
         XCTAssertEqual(secondRecord.submittedAt, tPlusTwo)
 
-        // The first 4-token assignment is optimistic and still in flight. It
-        // is charged in full, then A's final 4 and B's 4 share the next step.
-        // No Date/submission-age credit is applied at T+2.
+        // Charge the in-flight four in full. Neither prompt can become a decoder.
         assertBounded(
             scheduler.firstTokenWorkProjection(
                 for: second.id,
                 inFlightAssignments: inFlight.assignments),
             tokens: 12,
-            steps: 2)
+            steps: 3,
+            prefillTokens: 12)
     }
 
     func testPrefixReplayStartIsTheConfirmedCursor() throws {
@@ -141,16 +140,15 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         try scheduler.enqueue(target)
         try scheduler.enqueue(trailing)
 
-        // One mixed decode + target's final 4-token prompt + the lower-
-        // priority one-token waiter all ride one asyncEval. Target TTFT waits
-        // for the full six-token step.
+        // Only the running decoder can share either turn.
         assertBounded(
             scheduler.firstTokenWorkProjection(for: target.id),
-            tokens: 6,
-            steps: 1,
+            tokens: 7,
+            steps: 2,
             prefillTokens: 5,
-            decodeTokens: 1,
-            mixedSteps: 1)
+            decodeTokens: 2,
+            mixedSteps: 2)
+        XCTAssertEqual(scheduler.plan().assignments.map(\.numTokens), [1, 4, 1])
     }
 
     func testPreemptedReplayCancelledRowAndFinalChunkSlotRelease() throws {
@@ -178,14 +176,16 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         scheduler.requestCancel(cancelled.id)
         try scheduler.enqueue(target)
 
-        // The preempted row must replay prompt + confirmed output from zero.
-        // Its first 2-token chunk leaves one known token, which is decode-
-        // ready and therefore releases the partial-prefill slot in the SAME
-        // plan; the cancelled row is removed and target consumes token 3.
+        // Bound the replay and target separately. The cancelled row contributes
+        // no work, but the live plan can stop before reaching the target.
         assertBounded(
             scheduler.firstTokenWorkProjection(for: target.id),
-            tokens: 3,
-            steps: 1)
+            tokens: 5,
+            steps: 2,
+            prefillTokens: 3,
+            decodeTokens: 2,
+            mixedSteps: 2)
+        XCTAssertEqual(scheduler.plan().assignments.map(\.numTokens), [2])
     }
 
     func testFullSlotTerminalSampleChargesOneStepLateChain() throws {
@@ -1276,7 +1276,8 @@ final class CBv2FirstTokenDeadlineEngineTests: XCTestCase {
             XCTFail("full in-flight assignment must make the 11s budget unreachable")
             return
         }
-        assertBounded(work, tokens: 12, steps: 2, duration: .seconds(12))
+        // Charge the launch and both prompt turns. Neither row can decode after sampling.
+        assertBounded(work, tokens: 12, steps: 3, duration: .seconds(12))
 
         let firstOutput = await cbv2SchedCollect(firstStream)
         XCTAssertEqual(firstOutput.finishReason, .length)

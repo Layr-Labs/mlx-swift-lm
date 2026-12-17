@@ -27,6 +27,15 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         case fixed(Int)
         case recompute
 
+        static func select(
+            _ config: CBv2SchedulerConfig, needsGrid: Bool, hasMTP: Bool,
+            quantizedCheckpoint: Bool, quantizedPages: Bool
+        ) -> Self {
+            guard needsGrid else { return .ordinary }
+            guard !hasMTP, !quantizedCheckpoint, !quantizedPages else { return .recompute }
+            return widthOneText(config)
+        }
+
         static func widthOneText(_ config: CBv2SchedulerConfig) -> Self {
             // An optional stripe is selected anew every step. A younger waiter
             // can change even the first cold forward that a restore would skip.
@@ -365,10 +374,8 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             manifest.mediaTargetOnly == request.usesTargetOnlyMediaCheckpoint,
             manifest.position < request.promptTokens.count,
             manifest.prefixTokens.elementsEqual(request.promptTokens.prefix(manifest.position)),
-            // Every adopter resumes at the manifest position under ordinary
-            // chunking (`completeCheckpointLookup`); the recorded `chunkSize`
-            // is provenance and position alignment, never a stride this
-            // engine must be able to schedule.
+            // Codec changes are cold misses in both directions, even when a
+            // short prefix gives the old and new codecs identical shapes.
             manifest.assistantCodecID
                 == (manifest.mediaTargetOnly ? nil : assistant?.prefixCheckpointCodecID),
             manifest.attentionLayers
@@ -442,7 +449,7 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         guard sources.count == descriptors.count,
             zip(sources, descriptors).allSatisfy({ $0.0.matches($0.1) })
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
-        let manifest = CBv2CompleteCheckpointManifest(
+        var manifest = CBv2CompleteCheckpointManifest(
             schemaVersion: CBv2CompleteCheckpointManifest.currentSchemaVersion, identity: identity,
             backendLayout: backendLayout, position: checkpoint.position,
             chunkSize: checkpoint.chunkSize,
@@ -454,6 +461,7 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             metadata: .init(
                 tokens: Array(tokens.prefix(checkpoint.position)), tensors: descriptors,
                 permit: metadataPermit))
+        manifest.historicalPrefillGrid = historicalPrefillGrid
         _ = try manifest.validateStructure()
         return .init(
             manifest: manifest, sources: sources,

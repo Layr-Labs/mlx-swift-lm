@@ -150,6 +150,14 @@ struct CBv2RecurrentCheckpointGeometry {
         self.chunkSize = chunkSize
     }
 
+    func permitsGeneratedBoundary(range: Range<Int>, promptLength: Int, chunkGrid: Int?) -> Bool {
+        // Decode cannot prove a cold grid cell. Ordinary decode disarms record()
+        // after the prompt, but a donor disarmed during prefill never reached it.
+        chunkGrid == nil && position == promptLength && disarmReason != .packed
+            && range.lowerBound >= promptLength && range.count == 1
+            && range.upperBound.isMultiple(of: Self.recurrentCheckpointStrideTokens)
+    }
+
     /// Advance over one computed range and say whether its end is a
     /// boundary: contiguous with the previous range, inside the prompt
     /// (the prompt end included), and aligned to the attention query block

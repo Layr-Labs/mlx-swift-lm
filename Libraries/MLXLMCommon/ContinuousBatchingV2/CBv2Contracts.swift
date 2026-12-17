@@ -881,6 +881,17 @@ public struct CBv2SchedulerConfig: Sendable {
     /// least this many tokens past the range's start. Nil keeps the existing
     /// geometry. See docs/prefix-checkpoint-retention.md.
     public var demandedLatestCheckpointMinimumTokens: Int? = nil
+
+    /// Only schedule near-end fixed-grid cuts with explicit provider demand.
+    /// The checkpoint codec still requires the original partition proof.
+    public var nearEndCheckpointOnGrid = CBv2SchedulerConfig.nearEndCheckpointEnabled(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func nearEndCheckpointEnabled(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_QWEN4_NEAR_END_CHECKPOINT"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
     /// Optional ceiling for ANY actual multimodal request, including causal
     /// media with no bidirectional blocks. Nil preserves existing semantics.
     /// Automatic MiMo widening captures the previous media stripe here only
@@ -949,8 +960,8 @@ public struct CBv2SchedulerConfig: Sendable {
     /// chunk grid (`SchedulerV2.fixedPrefillChunkGrid` with `disarmsSoloStripe`,
     /// e.g. Qwen4-35B-A3B's), where a cell runs whole or waits and the lone
     /// cell of a step is the mid-prefill row's, so a short prompt would wait
-    /// for the long prompt's whole remainder. A waiting text prompt (no media,
-    /// no prefix reuse) whose WHOLE remainder lies in one grid cell, behind a
+    /// for the long prompt's whole remainder. A waiting text prompt (no media)
+    /// whose WHOLE remainder fits one grid cell after any reuse clamp, behind a
     /// full complement of partial prefills, claims the next step's cell: it is
     /// admitted first, beside one token for every live decode row (else the
     /// claim is dropped and it waits as before), and finishes its prompt in
@@ -1112,6 +1123,10 @@ public struct CBv2RequestTiming: Sendable, Equatable {
     public var capacityRequeues: UInt32 = 0
     /// Prefill chunk forwards launched for this row (all shapes).
     public var prefillChunks: UInt32 = 0
+    /// Layer-group yields before a mixed MTP prompt cell completed.
+    public var prefillLayerSuspensions: UInt32 = 0
+    /// Strict admission selected whole cells because the sliced forecast did not fit.
+    public internal(set) var deadlineWholePrefill = false
     /// Of `prefillChunks`, those that rode a rectangular `[B, chunk]` cohort.
     public var packedPrefillChunks: UInt32 = 0
     /// Of `prefillChunks`, those carrying image spans.

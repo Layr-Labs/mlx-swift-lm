@@ -157,6 +157,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     package var mtpBatchesRectangularColumnsAsRows = false
     /// Rounds attended as decode rows (test hook).
     public private(set) var mtpColumnsAsRowsCalls = 0
+    var beforeRectangularReservationForTesting: ((Int) throws -> Void)?
     /// Diagnosis (`DARKBLOOM_PAGED_ENGINE_TRACE=1`): segment dispatch plan
     /// hits/rebuilds and host nanoseconds, nil when tracing is off.
     public static let engineTrace =
@@ -253,6 +254,14 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// bank no longer drops it), until the row's first decode or verification
     /// window releases it, the row is released, or the cache goes.
     public var qwen4ChargedMirror = false
+    private var boundedMirror = false
+    private(set) var qwen4IndexCapacityV2 = false
+
+    func configureQwen4Cache(_ policy: Qwen4CachePolicy) {
+        boundedMirror = policy.mirror
+        qwen4IndexCapacityV2 = policy.index
+        for row in pagedRows { row.gatherV2 = policy.gather }
+    }
     /// Qwen4 (`Qwen4ExpPrefillMirror.arm`): a charged mirror needs the pool's
     /// admission (`PagedKVPool.memoryAdmission`). On a pool with none bound the
     /// reservation is refused, so the chunk takes the bounded gather (the same
@@ -311,17 +320,32 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     }()
     package static let mirrorMinimumTokens = 16384
     package static let mirrorGranuleTokens = 4096
+    /// Above this capacity, grow in bounded `mirrorLargeStepTokens` increments
+    /// rather than doubling (`2 * needed`), avoiding 128K -> 256K 2x cliffs.
+    package static let mirrorLargeThresholdTokens = 32768
+    package static let mirrorLargeStepTokens = 16384
     /// Tests only: (minimum, granule) in place of the two constants.
     @TaskLocal package static var mirrorGrowthOverride: (Int, Int)?
 
     static func mirrorCapacity(
-        needed: Int, maximum: Int, growth: Bool = PagedLayerCache.mirrorGrowthEnabled
+        needed: Int, maximum: Int, growth: Bool = PagedLayerCache.mirrorGrowthEnabled,
+        bounded: Bool = false
     ) -> Int {
         guard growth else { return maximum }
         let (minimum, granule) = mirrorGrowthOverride ?? (mirrorMinimumTokens, mirrorGranuleTokens)
-        let wanted = max(2 * needed, minimum)
-        let rounded = (wanted + granule - 1) / granule * granule
-        return min(maximum, max(needed, rounded))
+        let wanted: Int
+        if bounded && mirrorGrowthOverride == nil && needed > mirrorLargeThresholdTokens / 2 {
+            let step = mirrorLargeStepTokens
+            let stepped =
+                needed > Int.max - (step - 1)
+                ? maximum
+                : ((needed + step - 1) / step) * step
+            wanted = max(mirrorLargeThresholdTokens, stepped)
+        } else {
+            let doubled = max(2 * needed, minimum)
+            wanted = (doubled + granule - 1) / granule * granule
+        }
+        return min(maximum, max(needed, wanted))
     }
     /// Test/telemetry hooks: history gathers issued by prompt chunks, and
     /// chunks served from a mirror.
@@ -662,6 +686,23 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 keys: keys, values: values, expected: pool.layerDTypes[layerIndex],
                 layerIndex: layerIndex)
         else { return faultOutput(queries) }
+        // Validate every owner before any column can advance, including serial fallback.
+        if mtpSerializesRectangularAttention, queries.ndim == 4 {
+            let columns = queries.dim(2)
+            guard columns > 0, Set(pagedRows.map(\.serial)).count == pagedRows.count,
+                pagedRows.allSatisfy({ row in
+                    let used = row.absoluteOffset - (row.speculativeBase ?? row.absoluteOffset)
+                    return !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+                        && (row.speculativeBase == nil || columns <= row.speculativeHeadroom - used)
+                        && row.absoluteOffset <= row.maxLength - columns
+                })
+            else {
+                pool.writeValidation.refuse(
+                    "invalid rectangular KV write range or duplicate/released owner",
+                    expected: pool.layerDTypes[layerIndex], layerIndex: layerIndex)
+                return faultOutput(queries)
+            }
+        }
         CBv2LayerSubmission.layerBoundary(layer: layerIndex, [queries, keys, values])
         guard
             pool.writeValidation.validateShape(
@@ -680,6 +721,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         let b = queries.dim(0)
         let l = queries.dim(2)
         precondition(b == pagedRows.count, "queries batch \(b) != rows \(pagedRows.count)")
+        // Stage native COW before selecting a serial, gathered or batched writer.
+        // Step-owned gathers use their own preplanned page reservations.
+        let packed = pool.groupKey(forLayer: layerIndex).quantization != nil
+        if mtpSerializesRectangularAttention, !packed,
+            !(pool.usesStepOwnedAttention && usesGatheredNativeDecode),
+            !stageRectangle(pagedRows, columns: l)
+        {
+            return faultOutput(queries)
+        }
         // Sinks apply only to layers that declare them (same gate as
         // CBv2AttentionV1) — a sink-free layer must ignore a passed array.
         let effectiveSinks = kind.hasSinks ? sinks : nil
@@ -691,7 +741,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             cache: self, queries: queries, keys: keys, values: values, scale: scale,
             sinks: sinks, softcap: attentionSoftcap, spans: boundSpanContext != nil)
         let output: MLXArray
-        if pool.groupKey(forLayer: layerIndex).quantization != nil {
+        if packed {
             guard boundSpanContext == nil || b == 1 else {
                 pool.writeValidation.refuse(
                     "packed vision spans require a single source row",
@@ -730,7 +780,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 // Decode: reserve each row's destination host-side; the kernel
                 // writes the tiles IN PLACE before attending (fused write —
                 // the slabs are never versioned through MLX ops).
-                let targets = pagedRows.map { $0.prepareDecodeWrite() }
+                let targets: [(page: Int32, slot: Int)]
+                if mtpSerializesRectangularAttention {
+                    targets = pagedRows.map { $0.commitDecodeWrite() }
+                } else {
+                    targets = pagedRows.map { $0.prepareDecodeWrite() }
+                }
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
                 output = dispatchDecode(
                     queries: queries,
                     newKeys: keys.squeezed(axis: 2),
@@ -807,6 +863,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
             retainedPrefillKV = retainsChunkForBorrowers ? views : []
         }
+        guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
         // Advance offsets ON-DEVICE (uniform L for every row in the call:
         // decode is [B,1], a prompt chunk is [1,chunk], and a packed group
         // is [B,chunk] with one common chunk length) — the rows just
@@ -951,19 +1008,20 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2))
     }
 
-    /// `qwen4CanGatherSelectedBlocks` for one decode token whose gather goes
-    /// into `batch` (`PagedSelectedBlockBatch`). Checked before any write.
+    /// `qwen4CanGatherSelectedBlocks` for 1...6 query columns (decode or MTP
+    /// verify) whose gather goes into `batch` (`PagedSelectedBlockBatch`).
+    /// Checked before any write.
     public func qwen4CanGatherSelectedBlocks(
         keys: MLXArray, values: MLXArray, into batch: PagedSelectedBlockBatch
     ) -> Bool {
-        qwen4CanGatherSelectedBlocks(keys: keys, values: values) && keys.dim(2) == 1
-            && pagedRows[0].canGatherSelectedBlocks(into: batch)
+        qwen4CanGatherSelectedBlocks(keys: keys, values: values)
+            && pagedRows[0].canGatherSelectedBlocks(queries: keys.dim(2), into: batch)
     }
 
-    /// `qwen4UpdateAndGatherSelectedBlocks` of one decode token (Qwen4 A3B
-    /// batched sparse rows): the same write and advance, then the same rows
-    /// gathered into the next slot of `batch` instead of arrays of its own.
-    /// Returns the slot.
+    /// `qwen4UpdateAndGatherSelectedBlocks` of 1...6 query columns (Qwen4 A3B
+    /// batched sparse decode or verify rows): the same write and advance, then
+    /// the same rows gathered into contiguous slots of `batch` instead of
+    /// arrays of its own. Returns the first slot.
     public func qwen4UpdateAndGatherSelectedBlocks(
         keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int,
         into batch: PagedSelectedBlockBatch
@@ -1572,19 +1630,17 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
             return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
         }
-        if mtpBatchesRectangularColumnsAsRows, tableProvider == nil, let keys, let values,
-            let output = attendColumnsAsDecodeRows(
-                queries: queries, keys: keys, values: values, rows: rows, scale: scale,
-                sinks: sinks)
-        {
-            return output
-        }
-        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, rows.count > 1,
-            let keys, let values
+        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, tableProvider == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil,
+            rows.count > 1, let keys, let values,
+            keys.dim(0) == rows.count, keys.dim(2) == l, values.shape == keys.shape
         {
             // A cohort: each row's window as its own batched-columns call (one
             // chunk write and one multi-query pass per row instead of one
-            // decode dispatch per column).
+            // decode dispatch per column). Checked before `attendColumnsAsDecodeRows`
+            // so full-attention layers share one KV scan per row when a drafter
+            // opts into both paths.
             let groups = rows.map { pool.group($0.groupKey) }
             let perRow = rows.indices.map { index in
                 (
@@ -1594,51 +1650,64 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 )
             }
             if rows.indices.allSatisfy({
-                PagedMTPBatchedColumns.eligible(
-                    queries: perRow[$0].queries, row: rows[$0], group: groups[$0])
+                keys.dtype == groups[$0].dtype && values.dtype == groups[$0].dtype
+                    && PagedMTPBatchedColumns.eligible(
+                        queries: perRow[$0].queries, row: rows[$0], group: groups[$0])
             }) {
                 var outputs: [MLXArray] = []
                 outputs.reserveCapacity(rows.count)
                 for index in rows.indices {
                     mtpBatchedAttentionCalls += 1
-                    let before = PagedMultiQueryAttention.dispatches
-                    outputs.append(
-                        PagedMTPBatchedColumns.attend(
-                            queries: perRow[index].queries, keys: perRow[index].keys,
-                            values: perRow[index].values,
-                            row: rows[index], group: groups[index],
-                            sinks: preparedSinks(sinks),
-                            params: params(scale: scale),
-                            softcap: attentionSoftcap != nil, source: pool.kernelSource,
-                            dispatchCache: segmentDispatchCache))
-                    if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
+                    let result = PagedMTPBatchedColumns.attend(
+                        queries: perRow[index].queries, keys: perRow[index].keys,
+                        values: perRow[index].values,
+                        row: rows[index], group: groups[index],
+                        sinks: preparedSinks(sinks),
+                        params: params(scale: scale),
+                        softcap: attentionSoftcap != nil, source: pool.kernelSource,
+                        dispatchCache: segmentDispatchCache)
+                    if pool.writeValidation.isFaulted { return faultOutput(queries) }
+                    outputs.append(result.output)
+                    if result.multiQuery { mtpMultiQueryCalls += 1 }
                 }
                 return concatenated(outputs, axis: 0)
             }
         }
-        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, rows.count == 1,
-            let keys, let values
+        if mtpBatchesRectangularAttention, PagedMTPBatchedColumns.enabled, tableProvider == nil,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            boundSpanContext == nil, attentionMetadata == nil, attentionPacket == nil,
+            rows.count == 1, let keys, let values,
+            keys.dim(0) == 1, keys.dim(2) == l, values.shape == keys.shape
         {
             let group = pool.group(rows[0].groupKey)
-            if PagedMTPBatchedColumns.eligible(queries: queries, row: rows[0], group: group) {
+            if keys.dtype == group.dtype, values.dtype == group.dtype,
+                PagedMTPBatchedColumns.eligible(queries: queries, row: rows[0], group: group)
+            {
                 mtpBatchedAttentionCalls += 1
-                let before = PagedMultiQueryAttention.dispatches
-                defer {
-                    if PagedMultiQueryAttention.dispatches != before { mtpMultiQueryCalls += 1 }
-                }
-                return PagedMTPBatchedColumns.attend(
+                let result = PagedMTPBatchedColumns.attend(
                     queries: queries, keys: keys, values: values,
                     row: rows[0], group: group, sinks: preparedSinks(sinks),
                     params: params(scale: scale),
                     softcap: attentionSoftcap != nil, source: pool.kernelSource,
                     dispatchCache: segmentDispatchCache)
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
+                if result.multiQuery { mtpMultiQueryCalls += 1 }
+                return result.output
             }
+        }
+        if mtpBatchesRectangularColumnsAsRows, tableProvider == nil, let keys, let values,
+            let output = attendColumnsAsDecodeRows(
+                queries: queries, keys: keys, values: values, rows: rows, scale: scale,
+                sinks: sinks)
+        {
+            return output
         }
         outputs.reserveCapacity(l)
         for t in 0 ..< l {
             let column = queries[0..., 0..., t ..< (t + 1), 0...]
             if let newKeys = keys, let newValues = values {
-                let targets = rows.map { $0.prepareDecodeWrite() }
+                guard !pool.writeValidation.isFaulted else { return faultOutput(queries) }
+                let targets = rows.map { $0.commitDecodeWrite() }
                 outputs.append(
                     dispatchDecode(
                         queries: column,
@@ -1655,6 +1724,18 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             }
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+
+    private func stageRectangle(_ rows: [PagedSequenceKV], columns: Int) -> Bool {
+        do {
+            try PagedSequenceKV.stageRectangularWrites(
+                rows, columns: columns,
+                beforeReservation: beforeRectangularReservationForTesting)
+            return true
+        } catch {
+            pool.writeValidation.record(error)
+            return false
+        }
     }
 
     /// `mtpBatchesRectangularColumnsAsRows`: `[B, QH, L, D]` as `B * L`
@@ -2024,7 +2105,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             return nil
         }
         if let existing = mirror, existing.keys.dim(2) < end - start {
-            let grown = Self.mirrorCapacity(needed: end - start, maximum: maximum)
+            let grown = Self.mirrorCapacity(
+                needed: end - start, maximum: maximum, bounded: boundedMirror)
             let held = existing.count
             let keys = MLXArray.zeros(
                 [1, chunkKeys.dim(1), grown, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
@@ -2058,7 +2140,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             let capacity =
                 qwen4ChargedMirror
                 ? min(maximum, max(end - start, Self.qwen4MirrorPromptEnd(row) - start))
-                : Self.mirrorCapacity(needed: end - start, maximum: maximum)
+                : Self.mirrorCapacity(needed: end - start, maximum: maximum, bounded: boundedMirror)
             let keys = MLXArray.zeros(
                 [1, chunkKeys.dim(1), capacity, chunkKeys.dim(3)], dtype: chunkKeys.dtype)
             let values = MLXArray.zeros(
@@ -2078,7 +2160,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 // One gather seeds the history this row already holds.
                 prefillHistoryGathers += 1
                 let (historyKeys, historyValues) = row.gatherRange(
-                    start: start, count: queryStart - start)
+                    start: start, count: queryStart - start,
+                    views: qwen4PrefillGatherViews)
                 made.keys[0..., 0..., 0 ..< (queryStart - start), 0...] = historyKeys
                 made.values[0..., 0..., 0 ..< (queryStart - start), 0...] = historyValues
                 made.count = queryStart - start
@@ -2436,6 +2519,10 @@ extension PagedLayerCache: KVCache {
     /// lazy fence can retain source/segment arrays after the row is retired.
     /// The position chain also rides this set so it cannot grow with steps.
     public func innerState() -> [MLXArray] {
+        innerState(suspendedPrefill: false)
+    }
+
+    func innerState(suspendedPrefill: Bool) -> [MLXArray] {
         guard !pool.writeValidation.isFaulted else { return [] }
         guard kind.sharesKVWithLayer == nil, !pagedRows.isEmpty else {
             return [cachedPositionOffsets]
@@ -2451,6 +2538,16 @@ extension PagedLayerCache: KVCache {
         }
         if pagedRows.count > 1 {
             arrays.append(contentsOf: pagedRows.flatMap(CBv2Qwen4IndexerFrontier.evaluationState))
+        } else if qwen4IndexCapacityV2 || suspendedPrefill {
+            // Dense prompt attention can leave the index unused when a slice yields.
+            let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
+                $0
+            }
+            if !local.isEmpty {
+                arrays.append(contentsOf: local)
+            } else {
+                arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(pagedRows[0]))
+            }
         }
         arrays.append(contentsOf: pagedRows.flatMap(\.nativeRecentEvaluationRoots))
         return arrays

@@ -98,13 +98,14 @@ enum Qwen4ExpNativeIndexer: Sendable {
         enabled(environment[stagedScoreEnvFlag])
     }
 
-    /// The top-512 kernel finds the same 32-bit threshold in two 12-bit
-    /// passes and one 8-bit pass (the canonical one: four 8-bit passes) and
-    /// keeps the rows matching its top 24 bits in threadgroup memory, so the
-    /// per-thread counts need no extra pass: four reads of the score row
-    /// instead of six (five if that bucket overflows). The selected set, the
-    /// highest-index tie rule and the output order are the canonical ones.
-    /// Kill: DARKBLOOM_QWEN4_QSA_TOPK_COMPACT=0.
+    /// The top-512 kernel finds the same 32-bit threshold in two 11-bit
+    /// passes and one 10-bit pass with coalesced stride-1 reads, caches the
+    /// threshold bucket in threadgroup memory (3 DRAM reads on the common
+    /// path, falling back to a coalesced reverse-chunk gather on tie splits
+    /// or bucket overflow), and bitonic-sorts the 512 selected block IDs
+    /// ascending in threadgroup memory. The selected set and highest-index
+    /// tie rule match `qwen4IndexerTopKKernel` bit for bit (both emit
+    /// ascending uint32 block IDs). Kill: DARKBLOOM_QWEN4_QSA_TOPK_COMPACT=0.
     static let compactTopKEnvFlag = "DARKBLOOM_QWEN4_QSA_TOPK_COMPACT"
 
     static func compactTopKEnabled(
@@ -122,6 +123,7 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// mask_ratio=4. Writes fp32 `[1,M,N]`.
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
+        compressRatio: Int = 4, inexactPrefill: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
         guard scoresEnabled(environment: environment), !isScoreDisabled else { return nil }
@@ -142,7 +144,11 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let q = queries.transposed(0, 2, 1, 3).asType(dtype)
         let k = pooledKeys.reshaped([1, 1, blocks, headDim]).asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
-        if let nax = Qwen4ExpQSAIndexerNax.scores(queries: q, pooled: k, maskQOffset: offset) {
+        if inexactPrefill,
+            let nax = Qwen4ExpQSAIndexerNax.scores(
+                queries: q, pooled: k, maskQOffset: offset, compressRatio: compressRatio,
+                environment: environment)
+        {
             return nax
         }
         if let steel = Qwen4ExpSteelIndexer.scores(
@@ -183,12 +189,12 @@ enum Qwen4ExpNativeIndexer: Sendable {
     /// columns where `k` is 512 (A3B's and Flash-Next's 2,048-token budget at
     /// ratio 4), nil otherwise, so a smaller budget takes the generic top-k
     /// instead of 512 columns.
-    static func topKIndices(_ scores: MLXArray, k: Int) -> MLXArray? {
-        k == topK ? topKIndices(scores) : nil
+    static func topKIndices(_ scores: MLXArray, k: Int, v2: Bool = false) -> MLXArray? {
+        k == topK ? topKIndices(scores, v2: v2) : nil
     }
 
     /// Fusion `qwen4_qsa_topk_indices`: fp32 `[1,M,N>=512]` → uint32 `[1,M,512]`.
-    static func topKIndices(_ scores: MLXArray) -> MLXArray? {
+    static func topKIndices(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
         guard topKEnabled(), !isTopKDisabled else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32
         else { return nil }
@@ -196,7 +202,9 @@ enum Qwen4ExpNativeIndexer: Sendable {
         let cols = scores.dim(2)
         guard rows >= 1, cols >= topK else { return nil }
         let kernel =
-            compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel
+            v2
+            ? (compactTopKEnabled() ? qwen4IndexerTopKCompactKernel : qwen4IndexerTopKKernel)
+            : (compactTopKEnabled() ? qwen4LegacyTopKCompactKernel : qwen4LegacyTopKKernel)
         let output = kernel(
             [scores],
             grid: (topKThreads * rows, 1, 1),
@@ -654,18 +662,21 @@ private let qwen4IndexerScoreStagedKernel = MLXFast.metalKernel(
     ensureRowContiguous: true
 )
 
-/// `qwen4IndexerTopKKernel` with four reads of the score row
-/// (`compactTopKEnabled`): the same threshold, set and output order.
+/// `qwen4IndexerTopKKernel` with coalesced stride-1 3-pass 11-bit radix
+/// (`shift = 21, 10, 0`) and in-threadgroup ascending bitonic sort
+/// (`compactTopKEnabled`): the exact same threshold, `(key desc, index desc)`
+/// tie rule, selected set, and ascending uint32 output order.
 private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices_compact",
+    name: "darkbloom_qwen4_qsa_topk_indices_compact_v2",
     inputNames: ["scores"],
     outputNames: ["indices"],
     source: """
             constexpr int TOPK = 512;
             constexpr int THREADS = 256;
             constexpr uint kSimdgroups = THREADS / 32;
-            constexpr int BINS = 4096;
-            constexpr int CAP = 1536;
+            constexpr int BINS = 2048;
+            constexpr int LOW_BINS = 1024;
+            constexpr int CAP = 768;
 
             const uint tid = thread_position_in_threadgroup.x;
             const uint row = threadgroup_position_in_grid.x;
@@ -675,34 +686,30 @@ private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
                 return;
             }
 
+            // 8 KB hist + 2 KB sel_idx + 4.5 KB candidate cache = ~14.6 KB (< 16 KB: 2 TGs/core).
             threadgroup atomic_uint hist[BINS];
+            threadgroup uint sel_idx[TOPK];
+            threadgroup uint cand_idx[CAP];
+            threadgroup ushort cand_low[CAP];
             threadgroup uint state[4];
             threadgroup uint partial_a[kSimdgroups];
             threadgroup uint partial_b[kSimdgroups];
+            threadgroup atomic_uint out_count;
             threadgroup atomic_uint cand_count;
-            threadgroup uint cand_low[CAP];
-            threadgroup uint cand_idx[CAP];
-            threadgroup atomic_uint seg_greater[THREADS];
-            threadgroup atomic_uint seg_ties[THREADS];
 
             const uint lane = tid & 31u;
             const uint simd = tid >> 5;
-            const uint logical_tid = THREADS - 1 - tid;
-            const uint segment = (K + THREADS - 1) / THREADS;
-            const uint start = logical_tid * segment;
-            const uint stop = metal::min(start + segment, K);
-            const uint count = start < K ? stop - start : 0u;
             const device float* row_scores =
                 scores + size_t(row) * size_t(scores_strides[1]);
 
-            // Pass 1: the top 12 bits.
+            // Pass 1: top 11 bits (shift = 21, 2048 bins), stride-1 coalesced.
             for (int b = int(tid); b < BINS; b += THREADS) {
                 atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint step = 0; step < count; ++step) {
-                const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                atomic_fetch_add_explicit(&hist[key >> 20], 1, memory_order_relaxed);
+            for (uint index = tid; index < K; index += uint(THREADS)) {
+                const uint key = qwen4_ordered_key_32(row_scores[index]);
+                atomic_fetch_add_explicit(&hist[key >> 21], 1, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             qsa_find_bin(hist, BINS, 0u, tid, lane, simd, partial_a, partial_b, state);
@@ -710,104 +717,135 @@ private let qwen4IndexerTopKCompactKernel = MLXFast.metalKernel(
             const uint above1 = state[1];
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Pass 2: the next 12 bits of the keys in that bucket.
+            // Pass 2: middle 11 bits (shift = 10, 2048 bins), stride-1 coalesced.
             for (int b = int(tid); b < BINS; b += THREADS) {
                 atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint step = 0; step < count; ++step) {
-                const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                if ((key >> 20) == d1) {
-                    atomic_fetch_add_explicit(&hist[(key >> 8) & 0xFFFu], 1, memory_order_relaxed);
+            for (uint index = tid; index < K; index += uint(THREADS)) {
+                const uint key = qwen4_ordered_key_32(row_scores[index]);
+                if ((key >> 21) == d1) {
+                    atomic_fetch_add_explicit(&hist[(key >> 10) & 0x7FFu], 1, memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             qsa_find_bin(hist, BINS, above1, tid, lane, simd, partial_a, partial_b, state);
-            const uint prefix24 = (d1 << 12) | state[0];
+            const uint prefix22 = (d1 << 11) | state[0];
             const uint above2 = state[1];
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Pass 3: the low byte of the keys sharing the top 24 bits, which
-            // are kept (low byte and index) when they fit; keys above that
-            // bucket are greater than the threshold whatever its low byte.
-            for (int b = int(tid); b < 256; b += THREADS) {
+            // Pass 3: low 10 bits (shift = 0, 1024 bins), stride-1 coalesced.
+            // Keys with (key >> 10) > prefix22 are guaranteed winners (< 512 total)
+            // and written into sel_idx immediately; keys matching prefix22 are
+            // cached in cand_low/cand_idx so the common path needs no 4th read.
+            for (int b = int(tid); b < LOW_BINS; b += THREADS) {
                 atomic_store_explicit(&hist[b], 0, memory_order_relaxed);
             }
-            atomic_store_explicit(&seg_greater[tid], 0, memory_order_relaxed);
-            atomic_store_explicit(&seg_ties[tid], 0, memory_order_relaxed);
-            if (tid == 0) {
+            if (tid == 0u) {
+                atomic_store_explicit(&out_count, 0, memory_order_relaxed);
                 atomic_store_explicit(&cand_count, 0, memory_order_relaxed);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint local_above = 0;
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
+            for (uint index = tid; index < K; index += uint(THREADS)) {
                 const uint key = qwen4_ordered_key_32(row_scores[index]);
-                const uint top = key >> 8;
-                if (top > prefix24) {
-                    local_above += 1;
-                } else if (top == prefix24) {
-                    atomic_fetch_add_explicit(&hist[key & 0xFFu], 1, memory_order_relaxed);
-                    const uint slot = atomic_fetch_add_explicit(&cand_count, 1, memory_order_relaxed);
-                    if (slot < uint(CAP)) {
-                        cand_low[slot] = key & 0xFFu;
-                        cand_idx[slot] = index;
+                const uint top = key >> 10;
+                if (top > prefix22) {
+                    const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                    if (slot < uint(TOPK)) {
+                        sel_idx[slot] = index;
+                    }
+                } else if (top == prefix22) {
+                    const uint lo = key & 0x3FFu;
+                    atomic_fetch_add_explicit(&hist[lo], 1, memory_order_relaxed);
+                    const uint cslot = atomic_fetch_add_explicit(&cand_count, 1, memory_order_relaxed);
+                    if (cslot < uint(CAP)) {
+                        cand_low[cslot] = ushort(lo);
+                        cand_idx[cslot] = index;
                     }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin(hist, 256, above2, tid, lane, simd, partial_a, partial_b, state);
-            const uint threshold = (prefix24 << 8) | state[0];
-            const uint greater_total = state[1];
+            qsa_find_bin(hist, LOW_BINS, above2, tid, lane, simd, partial_a, partial_b, state);
             const uint low = state[0];
+            const uint greater_total = state[1];
+            const uint eq_total = state[2];
+            const uint threshold = (prefix22 << 10) | low;
+            const uint tie_budget = uint(TOPK) - greater_total;
             const uint candidates = atomic_load_explicit(&cand_count, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            uint local_greater = 0;
-            uint local_ties = 0;
-            if (candidates <= uint(CAP)) {
-                for (uint c = tid; c < candidates; c += THREADS) {
-                    const uint owner = uint(THREADS - 1) - cand_idx[c] / segment;
-                    if (cand_low[c] > low) {
-                        atomic_fetch_add_explicit(&seg_greater[owner], 1, memory_order_relaxed);
-                    } else if (cand_low[c] == low) {
-                        atomic_fetch_add_explicit(&seg_ties[owner], 1, memory_order_relaxed);
+            if (candidates <= uint(CAP) && eq_total <= tie_budget) {
+                // Fast path: no tie split and every prefix22 candidate is in TG mem.
+                for (uint c = tid; c < candidates; c += uint(THREADS)) {
+                    if (uint(cand_low[c]) >= low) {
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                        sel_idx[slot] = cand_idx[c];
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                local_greater = local_above
-                    + atomic_load_explicit(&seg_greater[tid], memory_order_relaxed);
-                local_ties = atomic_load_explicit(&seg_ties[tid], memory_order_relaxed);
             } else {
-                for (uint step = 0; step < count; ++step) {
-                    const uint key = qwen4_ordered_key_32(row_scores[stop - 1 - step]);
-                    local_greater += key > threshold ? 1u : 0u;
-                    local_ties += key == threshold ? 1u : 0u;
+                // Tie split at cutoff or candidate overflow: exact coalesced gather.
+                if (tid == 0u) {
+                    atomic_store_explicit(&out_count, 0, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (eq_total <= tie_budget) {
+                    for (uint index = tid; index < K; index += uint(THREADS)) {
+                        if (qwen4_ordered_key_32(row_scores[index]) >= threshold) {
+                            const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                            sel_idx[slot] = index;
+                        }
+                    }
+                } else {
+                    // Exact (key desc, index desc) tie-breaking via reverse-chunk coalesced walk.
+                    uint tie_remaining = tie_budget;
+                    const int num_chunks = int((K + uint(THREADS) - 1u) / uint(THREADS));
+                    for (int c = num_chunks - 1; c >= 0; --c) {
+                        const uint index = uint(c) * uint(THREADS) + tid;
+                        const bool valid = index < K;
+                        const uint key = valid ? qwen4_ordered_key_32(row_scores[index]) : 0u;
+                        if (valid && key > threshold) {
+                            const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                            sel_idx[slot] = index;
+                        }
+                        if (tie_remaining > 0u) {
+                            const bool is_eq = valid && (key == threshold);
+                            const uint pre_inc = qsa_inclusive_scan_256(
+                                is_eq ? 1u : 0u, lane, simd, partial_a, partial_b, state[3]);
+                            const uint chunk_eq = state[3];
+                            if (is_eq && (chunk_eq - pre_inc) < tie_remaining) {
+                                const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                                sel_idx[slot] = index;
+                            }
+                            tie_remaining = chunk_eq >= tie_remaining ? 0u : (tie_remaining - chunk_eq);
+                            if (tie_remaining == 0u && greater_total == 0u) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // In-TG bitonic sort of the 512 selected block IDs ascending (256 threads).
+            for (uint k = 2u; k <= uint(TOPK); k <<= 1) {
+                for (uint j = k >> 1; j > 0u; j >>= 1) {
+                    const uint i = ((tid & ~(j - 1u)) << 1) | (tid & (j - 1u));
+                    const uint ixj = i | j;
+                    const bool asc = (i & k) == 0u;
+                    const uint a = sel_idx[i];
+                    const uint b = sel_idx[ixj];
+                    if ((a > b) == asc) {
+                        sel_idx[i] = b;
+                        sel_idx[ixj] = a;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
 
-            // Output: the canonical kernel's counts, tie rule and order.
-            uint pre_ties = qsa_exclusive_scan(local_ties, lane, simd, partial_a, partial_b);
-            const uint tie_budget = uint(TOPK) - greater_total;
-            const uint selected_ties = pre_ties >= tie_budget
-                ? 0u
-                : metal::min(local_ties, tie_budget - pre_ties);
-            const uint local_selected = local_greater + selected_ties;
-            uint output_pos = qsa_exclusive_scan(local_selected, lane, simd, partial_a, partial_b);
-            uint ties_seen = pre_ties;
             device uint* row_out = indices + size_t(row) * size_t(TOPK);
-            for (uint step = 0; step < count; ++step) {
-                const uint index = stop - 1 - step;
-                const uint key = qwen4_ordered_key_32(row_scores[index]);
-                bool selected = key > threshold;
-                if (key == threshold) {
-                    selected = ties_seen < tie_budget;
-                    ties_seen++;
-                }
-                if (selected) {
-                    row_out[output_pos++] = index;
-                }
-            }
+            row_out[tid] = sel_idx[tid];
+            row_out[tid + uint(THREADS)] = sel_idx[tid + uint(THREADS)];
         """,
     header: qwen4IndexerScoreHeader + qwen4TopKCompactHeader,
     ensureRowContiguous: true
@@ -839,9 +877,36 @@ private let qwen4TopKCompactHeader = """
             return result;
         }
 
+        // Inclusive prefix of `value` over the 256 threads, also writing the grand total.
+        inline uint qsa_inclusive_scan_256(
+            uint value, uint lane, uint simd,
+            threadgroup uint* partial_a, threadgroup uint* partial_b,
+            threadgroup uint& total_out) {
+            constexpr uint kSimdgroups = 8;
+            uint pre = metal::simd_prefix_exclusive_sum(value);
+            if (lane == 31u) {
+                partial_a[simd] = pre + value;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd == 0u) {
+                const uint group = lane < kSimdgroups ? partial_a[lane] : 0u;
+                const uint group_pre = metal::simd_prefix_exclusive_sum(group);
+                if (lane < kSimdgroups) {
+                    partial_b[lane] = group_pre;
+                }
+                if (lane == kSimdgroups - 1u) {
+                    total_out = group_pre + group;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint result = pre + value + partial_b[simd];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            return result;
+        }
+
         // The bin (of `bins`, highest first) holding the 512th largest key, given
-        // `above` keys in higher buckets: state[0] = bin, state[1] = keys above it.
-        // Thread t sums bins bins-1-16t down (bins / 256 each), in order.
+        // `above` keys in higher buckets: state[0] = bin, state[1] = keys above it,
+        // state[2] = count in that bin.
         inline void qsa_find_bin(
             threadgroup atomic_uint* hist, int bins, uint above,
             uint tid, uint lane, uint simd,
@@ -861,6 +926,7 @@ private let qwen4TopKCompactHeader = """
                     if (greater + bucket >= kTopK) {
                         state[0] = uint(b);
                         state[1] = greater;
+                        state[2] = bucket;
                         break;
                     }
                     greater += bucket;
@@ -871,7 +937,7 @@ private let qwen4TopKCompactHeader = """
     """
 
 private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
-    name: "darkbloom_qwen4_qsa_topk_indices",
+    name: "darkbloom_qwen4_qsa_topk_indices_v2",
     inputNames: ["scores"],
     outputNames: ["indices"],
     source: """
@@ -1013,7 +1079,10 @@ private let qwen4IndexerTopKKernel = MLXFast.metalKernel(
                     ties_seen++;
                 }
                 if (selected) {
-                    row_out[output_pos++] = index;
+                    // Positions run in strictly descending block order; slot
+                    // TOPK - 1 - output_pos emits ascending block IDs directly.
+                    row_out[uint(TOPK) - 1u - output_pos] = index;
+                    output_pos++;
                 }
             }
         """,

@@ -37,10 +37,14 @@ extension CBv2SchedulerConfig {
     /// Shared by authoritative scheduling and pure deadline projection.
     /// A long split remembers this actual proposed range's end; it never
     /// reconstructs a global grid or increases a stripe or token/byte grant.
+    /// `latestMinimumGainTokens` optionally overrides the minimum gain from
+    /// `computedTokens` to the end-of-prompt boundary (clamped to at least
+    /// `demandedBoundaryAlignment` while keeping `latest >= minimum`).
     func demandedCheckpointRange(
         promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
         armedSoloStripeTokens: Int?, hasPrefixReuse: Bool, requestAllowsCheckpoint: Bool,
-        continuation: CBv2DemandedCheckpointContinuation?
+        continuation: CBv2DemandedCheckpointContinuation?,
+        latestMinimumGainTokens: Int? = nil
     ) -> CBv2DemandedCheckpointRange {
         let ordinary = CBv2DemandedCheckpointRange(count: proposed, continuation: nil)
         if demandedCaptureBoundaryMinimumTokens != nil {
@@ -57,7 +61,8 @@ extension CBv2SchedulerConfig {
         return demandedLatestCheckpointRange(
             promptTokens: promptTokens, hintTokens: hintTokens,
             computedTokens: computedTokens, proposed: short.count,
-            requestAllowsCheckpoint: requestAllowsCheckpoint) ?? short
+            requestAllowsCheckpoint: requestAllowsCheckpoint,
+            minimumGainTokens: latestMinimumGainTokens) ?? short
     }
 
     /// The short-checkpoint partition (`demandedShortCheckpointMinimumTokens`).
@@ -101,11 +106,24 @@ extension CBv2SchedulerConfig {
                 soloStripeTokens: stripe))
     }
 
+    /// Only the cell crossing the near-end boundary changes. This never
+    /// authorizes capture or restore of an off-grid checkpoint.
+    func demandedLatestCheckpointCut(
+        promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
+        requestAllowsCheckpoint: Bool
+    ) -> Int? {
+        guard nearEndCheckpointOnGrid else { return nil }
+        return demandedLatestCheckpointRange(
+            promptTokens: promptTokens, hintTokens: hintTokens,
+            computedTokens: computedTokens, proposed: proposed,
+            requestAllowsCheckpoint: requestAllowsCheckpoint)?.count
+    }
+
     /// The end-of-prompt partition (`demandedLatestCheckpointMinimumTokens`).
     /// Nil without write demand: a hint below the floor marks a fleet-novel prompt.
     private func demandedLatestCheckpointRange(
         promptTokens: Int, hintTokens: Int?, computedTokens: Int, proposed: Int,
-        requestAllowsCheckpoint: Bool
+        requestAllowsCheckpoint: Bool, minimumGainTokens: Int? = nil
     ) -> CBv2DemandedCheckpointRange? {
         guard enablePrefixCache, let minimum = demandedLatestCheckpointMinimumTokens, minimum > 0,
             requestAllowsCheckpoint, computedTokens >= 0, proposed > 0,
@@ -116,7 +134,9 @@ extension CBv2SchedulerConfig {
         let reach = promptTokens - 1 - Self.demandedLatestPromptEndMarginTokens
         guard !overflow, reach > 0 else { return nil }
         let latest = reach / alignment * alignment
-        guard latest >= minimum, latest < end, latest - computedTokens >= minimum else {
+        let minimumGain =
+            minimumGainTokens.map { max(alignment, min(minimum, $0)) } ?? minimum
+        guard latest >= minimum, latest < end, latest - computedTokens >= minimumGain else {
             return nil
         }
         return .init(count: latest - computedTokens, continuation: nil)

@@ -84,6 +84,44 @@ struct Qwen4ExpWideSelectTests {
         #expect(triple, "ties in every row of a three-row call")
     }
 
+    /// 2-stage multi-TG wide Top-K across ragged short+long rows (where the
+    /// short row has `< 512` elements per slice alongside a 50,000-block row),
+    /// including heavy ties and multi-column (`L = 2, 4, 6`) verify windows.
+    @Test func wideSelectionTwoStageRaggedAndMultiColumnKeepTheBits() {
+        let heads = Select.heads
+        let width = Select.headDim
+        // Ragged 2-stage with short row (513 blocks -> slice_count <= 512) beside 50K blocks.
+        #expect(
+            Wide.check(dtype: .bfloat16, blocks: [513, 50_000], seed: 970),
+            "ragged 513 + 50,000")
+        #expect(
+            Wide.check(dtype: .bfloat16, blocks: [513, 8_192, 8_193, 50_000], seed: 971),
+            "ragged across 8,192 threshold")
+        // Multi-column verify windows across both 1-stage and 2-stage.
+        for queryTokens in [2, 4, 6] {
+            #expect(
+                Wide.check(
+                    dtype: .bfloat16, blocks: [513, 9_217, 2_049, 16_385],
+                    seed: 980 + UInt64(queryTokens), queryTokens: queryTokens),
+                "bf16 L=\(queryTokens)")
+        }
+        #expect(
+            Wide.check(
+                dtype: .float16, blocks: [700, 12_001], seed: 990, queryTokens: 4),
+            "fp16 L=4")
+        // Tie-heavy 2-stage ragged rows (all-zero queries -> all scores == 0.0).
+        let zeroQueries = MLXArray.zeros([1, 1, heads, width], dtype: .bfloat16)
+        let shortPooled = MLXRandom.normal([1, 513, width], key: MLXRandom.key(991))
+            .asType(.bfloat16)
+        let longPooled = MLXRandom.normal([1, 16_385, width], key: MLXRandom.key(992))
+            .asType(.bfloat16)
+        #expect(
+            Wide.check(
+                queries: [zeroQueries, zeroQueries], pooled: [shortPooled, longPooled],
+                offsets: [513 * 4 - 1, 16_385 * 4 - 1]),
+            "2-stage ragged all-zero ties")
+    }
+
     /// Three rows decoding 21 steps; row 0's pooled bank (`Qwen4ExpPooledIndex
     /// .extend`, as decode extends it) grows from its 2,048-block allocation
     /// to a larger one mid-test. Every step, every row's wide scores and
@@ -211,12 +249,13 @@ struct Qwen4ExpWideSelectTests {
         let topKThreads: Int = Wide.topKThreads
         #expect(scoreThreads == 128)
         #expect(topKThreads == 1_024)
-        // The top-k source is stage B's with the thread count and the walk's
-        // guard changed.
+        // The wide top-k is 1,024-thread 3-pass 11-bit coalesced radix (2,048
+        // bins), with a 2-stage multi-TG stage-1 kernel for N > 8,192.
         #expect(Wide.topKSource.contains("constexpr int THREADS = 1024;"))
+        #expect(Wide.topKSource.contains("constexpr int BINS = 2048;"))
         #expect(!Wide.topKSource.contains("constexpr int THREADS = 256;"))
         #expect(Select.topKSource.contains("constexpr int THREADS = 256;"))
-        #expect(Wide.topKSource.contains("const bool walker = tid < 256u;"))
+        #expect(Wide.topKStage1Source.contains("const uint K = uint(row_blocks[row]);"))
         let narrowGroups: Int = Wide.threadgroupsPerRow(maxBlocks: 513, subtilesPerSimdgroup: 2)
         let wideGroups: Int = Wide.threadgroupsPerRow(maxBlocks: 8_192, subtilesPerSimdgroup: 2)
         #expect(narrowGroups == 3)

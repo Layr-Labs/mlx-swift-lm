@@ -4,6 +4,21 @@ extension PagedKVBackend {
     /// Backing grows in segments of this many bytes as admitted demand grows.
     public static let servingSegmentBytes = PagedKVSegmentLayout.defaultTargetBytes
 
+    /// Ten full A3B layers can exceed 17 bindings at 32K tokens with 64 MiB segments.
+    static func segmentTarget(
+        modelType: String?, maxLength: Int, grant: Int,
+        gpu: @autoclosure () -> String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
+        guard let modelType, maxLength >= 32_768, grant >= 512 << 20,
+            Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu())
+        else { return servingSegmentBytes }
+        switch environment["DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB"] {
+        case nil, "512": return 512 << 20
+        default: return servingSegmentBytes
+        }
+    }
+
     /// The serving pool, built one way for every owner (the provider's engine
     /// and the cluster's stage hosts). The caller has already admitted this
     /// grant: the pool starts empty and follows it, with no second
@@ -20,7 +35,8 @@ extension PagedKVBackend {
         maxBufferLength: Int,
         quantization: PagedKVQuantizationConfig? = nil,
         nativeLayerIndices: Set<Int> = [],
-        residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil
+        residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
+        modelType: String? = nil
     ) throws -> PagedKVBackend {
         try PagedKVBackend(
             layerKinds: layerKinds,
@@ -30,7 +46,9 @@ extension PagedKVBackend {
                 maxPrefillChunk: maxPrefillChunk,
                 nominalMaxSequenceLength: nominalMaxSequenceLength,
                 maxBufferLength: maxBufferLength,
-                segmentSizeBytes: servingSegmentBytes,
+                segmentSizeBytes: segmentTarget(
+                    modelType: quantization == nil ? modelType : nil,
+                    maxLength: nominalMaxSequenceLength, grant: admittedGrantBytes),
                 layerDTypes: layerDTypes,
                 quantization: quantization,
                 nativeLayerIndices: nativeLayerIndices),
