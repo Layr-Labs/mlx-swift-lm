@@ -254,6 +254,8 @@ enum Qwen4ExpMoEGroupedPrefill {
         """
     }
 
+    static var tileValueSource: String { qwen4MoEGroupedTileValueWrapper }
+
     private static let rowMapTileKernel = MLXFast.metalKernel(
         name: "qwen4_moe_grouped_tiles_rowmap",
         inputNames: ["x", "w", "scales", "biases", "descriptors", "count", "order", "K", "N"],

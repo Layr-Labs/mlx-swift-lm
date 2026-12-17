@@ -125,6 +125,7 @@ final class Qwen4ExpMoEGroupedPrefillTests: XCTestCase {
     func testTileSourcesCarryTheExactGridAndRowMap() {
         let rowMap = Qwen4ExpMoEGroupedPrefill.tileSource(rowMap: true)
         let contiguous = Qwen4ExpMoEGroupedPrefill.tileSource(rowMap: false)
+        let value = Qwen4ExpMoEGroupedPrefill.tileValueSource
         XCTAssertTrue(rowMap.contains("constexpr bool ROW_MAP = true;"))
         XCTAssertTrue(contiguous.contains("constexpr bool ROW_MAP = false;"))
         for source in [rowMap, contiguous] {
@@ -134,15 +135,14 @@ final class Qwen4ExpMoEGroupedPrefillTests: XCTestCase {
             XCTAssertTrue(source.contains("constexpr int group_size = 64;"))
             XCTAssertTrue(source.contains("constexpr int bits = 4;"))
             XCTAssertTrue(source.contains("constexpr int TOPK = 10;"))
-            XCTAssertTrue(source.contains("constexpr int bits = 4;"))
             XCTAssertTrue(source.contains("qwen4_moe_grouped_tile_qmm"))
             XCTAssertTrue(source.contains("const uint4 desc"))
-            XCTAssertTrue(source.contains("mma_op.store_result_safe"))
-            XCTAssertTrue(source.contains("num_els < BM || num_outs < BN"))
-            XCTAssertTrue(source.contains("threadgroup_barrier"))
         }
-        XCTAssertTrue(rowMap.contains("order[sorted_row_base + uint(bi)] / uint32_t(TOPK)"))
-        XCTAssertTrue(rowMap.contains("if constexpr (ROW_MAP)"))
+        XCTAssertTrue(value.contains("mma_op.store_result_safe"))
+        XCTAssertTrue(value.contains("num_els < BM || num_outs < BN"))
+        XCTAssertTrue(value.contains("threadgroup_barrier"))
+        XCTAssertTrue(value.contains("order[sorted_row_base + uint(bi)] / uint32_t(TOPK)"))
+        XCTAssertTrue(value.contains("if constexpr (ROW_MAP)"))
         XCTAssertFalse(rowMap.contains("atomic"), "the route order must stay deterministic")
     }
 
