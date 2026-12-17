@@ -8,10 +8,13 @@
   the shortest remaining prompt with at most `maxWaitingBypasses` passes before
   the head is forced, and lets a single-chunk finishing text prompt pass a full
   `maxConcurrentPartialPrefills` complement. With the policy nil the parent
-  planner runs unchanged; rollback restores the fair accounting and waiting
-  order alongside optimistic advance. First-token work projection fails closed
+  planner runs unchanged; rollback restores the fair accounting (including a
+  prefill-completing plan's served tokens), running-relative and waiting order
+  after undoing optimistic advance. Bypass counters charge reordering even when
+  a step admits nothing and at-bound/protected waiters block candidates behind
+  them. First-token work projection fails closed
   under the policy (`unsupportedScheduler`). Pure scheduler tests and a
   deterministic replay harness cover parent parity, decode protection, prefill
-  share rotation, bounded bypass/aging/priority, preemption/rollback,
-  speculation and CPU step-level fairness metrics; real-model token parity and
-  speed are unrun qualification gates.
+  share rotation, bounded bypass/aging/priority, churn/no-admission reorders,
+  preemption/rollback, speculation and CPU step-level fairness metrics;
+  real-model token parity and speed are unrun qualification gates.

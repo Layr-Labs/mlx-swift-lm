@@ -1405,7 +1405,6 @@ public final class SchedulerV2 {
     /// and unreserved — nothing was marked pending yet).
     public func rollback(_ plan: CBv2StepPlan) {
         decodeOnlyStepsOwed = plan.decodeOnlyStepsOwedBefore
-        if let undo = plan.fairBatchUndo { restoreFairBatchUndo(undo) }
         for (id, n) in plan.assignments {
             guard let rec = byID[id] else { continue }
             if let undo = plan.demandedCheckpointContinuationUndo[id] {
@@ -1423,6 +1422,7 @@ public final class SchedulerV2 {
             capacity?.unreserve(
                 id: id, tokens: reservationTokens, bytes: reservationBytes)
         }
+        if let undo = plan.fairBatchUndo { restoreFairBatchUndo(undo) }
     }
 
     // MARK: Post-execution accounting (engine → scheduler)

@@ -20,9 +20,13 @@
 //      instead of always shortening the same younger prompt.
 //   3. Within one priority class, waiting rows may admit the shortest
 //      remaining prompt first, bounded: a waiter is passed over at most
-//      `maxWaitingBypasses` times, then it is forced to the front. Preempted
-//      rows, paused rows and rows with unconfirmed samples are never bypassed.
-//      Priority order between classes is unchanged.
+//      `maxWaitingBypasses` times, then it is forced to the front and blocks
+//      any candidate behind it from passing it again. Preempted rows, paused
+//      rows and rows with unconfirmed samples are barriers too and are never
+//      bypassed. Priority order between classes is unchanged. Passing is
+//      charged when the waiting order moves a shorter row ahead of a waiter,
+//      even if the step admits nothing, so persisted reordering cannot carry a
+//      waiter past the bound without consuming its budget.
 //   4. A single-chunk finishing text prompt may pass a full
 //      `maxConcurrentPartialPrefills` complement (the existing finishing-lane
 //      eligibility), so short prompts do not wait behind a long prefill's
@@ -83,18 +87,18 @@ struct CBv2FairBatchUndo: Sendable {
     let waitingBypasses: [CBv2RequestID: Int]
     let prefillBefore: Set<CBv2RequestID>
     let waitingBefore: [CBv2RequestID]
-    let waitingPriorityBefore: [CBv2RequestID: Int]
+    let runningBefore: [CBv2RequestID]
 }
 
 extension SchedulerV2 {
-    /// Reorder only; no assignment, reservation, advance or counter mutation.
+    /// Reorder running/waiting and charge bounded-pass counters for waiting
+    /// rows moved behind a shorter candidate; no assignment, reservation or
+    /// optimistic advance.
     func prepareFairBatchPlan(policy: CBv2FairBatchPolicy) -> CBv2FairBatchUndo {
         let servedBefore = fairPrefillServedTokens
         let bypassesBefore = fairWaitingBypasses
         let waitingOrderBefore = waiting.map(\.id)
-        var prioritiesBefore: [CBv2RequestID: Int] = [:]
-        prioritiesBefore.reserveCapacity(waiting.count)
-        for rec in waiting { prioritiesBefore[rec.id] = rec.request.priority }
+        let runningBefore = running.map(\.id)
         let prefillBefore = Set(
             (running + waiting).filter { rec in
                 rec.remainingTokens > 1 && !rec.isDecodeReady
@@ -121,16 +125,21 @@ extension SchedulerV2 {
         running = deferredHead + decodes + prefills + inactive
 
         if policy.maxWaitingBypasses > 0, waiting.count > 1 {
-            waiting = Self.fairOrderedWaiting(
+            let ordered = Self.fairOrderedWaiting(
                 waiting, bypasses: fairWaitingBypasses,
                 maxBypasses: policy.maxWaitingBypasses)
+            waiting = ordered.rows
+            for (id, passed) in ordered.passed {
+                let total = (fairWaitingBypasses[id] ?? 0) + passed
+                fairWaitingBypasses[id] = min(policy.maxWaitingBypasses, total)
+            }
         }
         return CBv2FairBatchUndo(
             prefillServedTokens: servedBefore,
             waitingBypasses: bypassesBefore,
             prefillBefore: prefillBefore,
             waitingBefore: waitingOrderBefore,
-            waitingPriorityBefore: prioritiesBefore)
+            runningBefore: runningBefore)
     }
 
     /// Waiting order within each priority class: shortest remaining prompt
@@ -139,30 +148,34 @@ extension SchedulerV2 {
         _ rows: [CBv2ScheduledRequest],
         bypasses: [CBv2RequestID: Int],
         maxBypasses: Int
-    ) -> [CBv2ScheduledRequest] {
-        guard rows.count > 1, maxBypasses > 0 else { return rows }
+    ) -> (rows: [CBv2ScheduledRequest], passed: [CBv2RequestID: Int]) {
+        guard rows.count > 1, maxBypasses > 0 else { return (rows, [:]) }
         var ordered: [CBv2ScheduledRequest] = []
         ordered.reserveCapacity(rows.count)
+        var passed: [CBv2RequestID: Int] = [:]
         var start = 0
         while start < rows.count {
             let priority = rows[start].request.priority
             var end = start + 1
             while end < rows.count, rows[end].request.priority == priority { end += 1 }
-            ordered.append(
-                contentsOf: fairOrderedWaitingClass(
-                    Array(rows[start ..< end]), bypasses: bypasses,
-                    maxBypasses: maxBypasses))
+            let classOrder = fairOrderedWaitingClass(
+                Array(rows[start ..< end]), bypasses: bypasses,
+                maxBypasses: maxBypasses)
+            ordered.append(contentsOf: classOrder.rows)
+            for (id, count) in classOrder.passed {
+                passed[id, default: 0] += count
+            }
             start = end
         }
-        return ordered
+        return (ordered, passed)
     }
 
     private static func fairOrderedWaitingClass(
         _ rows: [CBv2ScheduledRequest],
         bypasses: [CBv2RequestID: Int],
         maxBypasses: Int
-    ) -> [CBv2ScheduledRequest] {
-        guard rows.count > 1, maxBypasses > 0 else { return rows }
+    ) -> (rows: [CBv2ScheduledRequest], passed: [CBv2RequestID: Int]) {
+        guard rows.count > 1, maxBypasses > 0 else { return (rows, [:]) }
         var remaining = rows
         var ordered: [CBv2ScheduledRequest] = []
         ordered.reserveCapacity(rows.count)
@@ -178,12 +191,29 @@ extension SchedulerV2 {
                 remaining.removeFirst()
                 continue
             }
-            var bestIndex = 0
-            var bestRemaining = head.remainingTokens
+            // A non-bypassable row or a waiter already at its bound is a
+            // barrier: no candidate behind it may pass it in this ordering.
+            var limit = remaining.count
             if remaining.count > 1 {
                 for index in 1 ..< remaining.count {
+                    let row = remaining[index]
+                    guard fairBypassCandidate(row) else {
+                        limit = index
+                        break
+                    }
+                    let count =
+                        bypasses[row.id, default: 0] + projected[row.id, default: 0]
+                    if count >= maxBypasses {
+                        limit = index
+                        break
+                    }
+                }
+            }
+            var bestIndex = 0
+            var bestRemaining = head.remainingTokens
+            if limit > 1 {
+                for index in 1 ..< limit {
                     let candidate = remaining[index]
-                    guard fairBypassCandidate(candidate) else { continue }
                     let tokens = candidate.remainingTokens
                     if tokens < bestRemaining {
                         bestRemaining = tokens
@@ -198,13 +228,11 @@ extension SchedulerV2 {
             }
             let chosen = remaining.remove(at: bestIndex)
             for index in 0 ..< bestIndex {
-                let passed = remaining[index]
-                guard fairBypassCandidate(passed) else { continue }
-                projected[passed.id, default: 0] += 1
+                projected[remaining[index].id, default: 0] += 1
             }
             ordered.append(chosen)
         }
-        return ordered
+        return (ordered, projected)
     }
 
     private static func fairBypassCandidate(_ rec: CBv2ScheduledRequest) -> Bool {
@@ -215,9 +243,9 @@ extension SchedulerV2 {
         return true
     }
 
-    /// Update the policy's accounting after a plan was built. Called even when
-    /// the plan assigns nothing; bypasses only advance when a row was actually
-    /// admitted ahead of another waiting row.
+    /// Update the policy's accounting after a plan was built. Reorder charges
+    /// were already applied by prepareFairBatchPlan; finalize records served
+    /// prompt tokens and prunes bypass counters for rows that left waiting.
     func finalizeFairBatchPlan(
         policy: CBv2FairBatchPolicy,
         undo: CBv2FairBatchUndo,
@@ -240,53 +268,32 @@ extension SchedulerV2 {
             fairWaitingBypasses = [:]
             return
         }
-        let waitingNow = Dictionary(
-            uniqueKeysWithValues: waiting.map { ($0.id, $0) })
-        var updated: [CBv2RequestID: Int] = [:]
-        for (index, id) in undo.waitingBefore.enumerated() {
-            guard waitingNow[id] != nil, let priority = undo.waitingPriorityBefore[id]
-            else { continue }
-            var passed = 0
-            let later = index + 1
-            if later < undo.waitingBefore.count {
-                for otherIndex in later ..< undo.waitingBefore.count {
-                    let otherID = undo.waitingBefore[otherIndex]
-                    guard waitingNow[otherID] == nil,
-                        undo.waitingPriorityBefore[otherID] == priority,
-                        let other = record(for: otherID),
-                        other.status == .running
-                    else { continue }
-                    passed += 1
-                }
-            }
-            if passed > 0 {
-                let total = (undo.waitingBypasses[id] ?? 0) + passed
-                updated[id] = min(policy.maxWaitingBypasses, total)
-            } else if let old = undo.waitingBypasses[id] {
-                updated[id] = old
-            }
+        let waitingNow = Set(waiting.map(\.id))
+        fairWaitingBypasses = fairWaitingBypasses.filter {
+            waitingNow.contains($0.key) && $0.value > 0
         }
-        fairWaitingBypasses = updated
     }
 
     /// Restore the fair policy state captured before a plan that never ran.
     /// Admitted rows stay in `running` (parent rollback invariant); a row
     /// preempted during the plan keeps its front-of-class waiting position.
     func restoreFairBatchUndo(_ undo: CBv2FairBatchUndo) {
-        var livePrefill: Set<CBv2RequestID> = []
-        for rec in running + waiting {
-            guard rec.remainingTokens > 1, !rec.isDecodeReady, !rec.cancelRequested
-            else { continue }
-            if case .preempted = rec.status { continue }
-            livePrefill.insert(rec.id)
+        let runningByID = Dictionary(
+            uniqueKeysWithValues: running.map { ($0.id, $0) })
+        var restoredRunning: [CBv2ScheduledRequest] = []
+        restoredRunning.reserveCapacity(running.count)
+        var placedRunning: Set<CBv2RequestID> = []
+        for id in undo.runningBefore {
+            if let rec = runningByID[id] {
+                restoredRunning.append(rec)
+                placedRunning.insert(id)
+            }
         }
-        fairPrefillServedTokens = undo.prefillServedTokens.filter {
-            livePrefill.contains($0.key)
+        for rec in running where !placedRunning.contains(rec.id) {
+            restoredRunning.append(rec)
         }
-        let waitingIDs = Set(waiting.map(\.id))
-        fairWaitingBypasses = undo.waitingBypasses.filter {
-            waitingIDs.contains($0.key)
-        }
+        running = restoredRunning
+
         let current = Dictionary(
             uniqueKeysWithValues: waiting.map { ($0.id, $0) })
         var restored: [CBv2ScheduledRequest] = []
@@ -305,5 +312,20 @@ extension SchedulerV2 {
             restored.insert(rec, at: index)
         }
         waiting = restored
+
+        var livePrefill: Set<CBv2RequestID> = []
+        for rec in running + waiting {
+            guard rec.remainingTokens > 1, !rec.isDecodeReady, !rec.cancelRequested
+            else { continue }
+            if case .preempted = rec.status { continue }
+            livePrefill.insert(rec.id)
+        }
+        fairPrefillServedTokens = undo.prefillServedTokens.filter {
+            livePrefill.contains($0.key)
+        }
+        let waitingIDs = Set(waiting.map(\.id))
+        fairWaitingBypasses = undo.waitingBypasses.filter {
+            waitingIDs.contains($0.key)
+        }
     }
 }

@@ -176,11 +176,11 @@ extension UnitTests {
         }
 
         @Test func waitingOrderBypassesShortestWithBoundedPassesAndPriority() throws {
-            for (maxBypasses, expected) in [
-                (0, [1, 2, 3] as [UInt64]),
-                (1, [2, 1, 3]),
-                (2, [2, 3, 1]),
-                (5, [2, 3, 1]),
+            for (maxBypasses, expected, expectedBypass) in [
+                (0, [1, 2, 3] as [UInt64], 0),
+                (1, [2, 1, 3], 1),
+                (2, [2, 3, 1], 2),
+                (5, [2, 3, 1], 2),
             ] {
                 let scheduler = SchedulerV2(
                     config: Self.config(
@@ -193,12 +193,17 @@ extension UnitTests {
                 try scheduler.enqueue(Self.request(2, prompt: 16, maxTokens: 4))
                 try scheduler.enqueue(Self.request(3, prompt: 16, maxTokens: 4))
                 let blocked = scheduler.plan()
-                // The decode slot is full, so no waiter was admitted: the
-                // fair order is visible in the waiting queue and no bypass
-                // counter was charged without an admission.
+                // The decode slot is full, so no waiter was admitted; the
+                // reorder still charges each waiter that moved behind a
+                // shorter candidate.
                 #expect(blocked.assignments.map(\.id.raw) == [99])
                 #expect(scheduler.waiting.map(\.id.raw) == expected, "maxBypasses \(maxBypasses)")
-                #expect(scheduler.fairWaitingBypasses.isEmpty)
+                #expect(
+                    scheduler.fairWaitingBypasses[CBv2RequestID(1)]
+                        == (expectedBypass == 0 ? nil : expectedBypass),
+                    "maxBypasses \(maxBypasses) bypass count")
+                #expect(
+                    scheduler.fairWaitingBypasses.count == (expectedBypass == 0 ? 0 : 1))
             }
 
             let priorityScheduler = SchedulerV2(
@@ -250,6 +255,21 @@ extension UnitTests {
             #expect(pausedPlan.assignments.map(\.id.raw) == [99])
             #expect(scheduler.waiting.map(\.id.raw) == [1, 2])
 
+            let pending = SchedulerV2(
+                config: Self.config(
+                    policy: CBv2FairBatchPolicy(maxWaitingBypasses: 5),
+                    budget: 100, chunk: 100, maxConcurrent: 1))
+            try pending.enqueue(Self.request(98, prompt: 1, maxTokens: 10))
+            Self.confirm(pending, pending.plan())
+            try pending.enqueue(Self.request(21, prompt: 5000, maxTokens: 4))
+            try pending.enqueue(Self.request(22, prompt: 5000, maxTokens: 4))
+            pending.markPendingSamples(ids: [CBv2RequestID(22)])
+            try pending.enqueue(Self.request(23, prompt: 16, maxTokens: 4))
+            let pendingPlan = pending.plan()
+            #expect(pendingPlan.assignments.map(\.id.raw) == [98])
+            #expect(pending.waiting.map(\.id.raw) == [21, 22, 23])
+            #expect(pending.fairWaitingBypasses.isEmpty)
+
             var maxRowsConfig = Self.config(
                 policy: CBv2FairBatchPolicy(maxWaitingBypasses: 5),
                 budget: 100, chunk: 100, maxConcurrent: 2)
@@ -263,6 +283,90 @@ extension UnitTests {
             #expect(preemptPlan.assignments.map(\.id.raw).contains(41))
             #expect(!preemptPlan.assignments.map(\.id.raw).contains(42))
             #expect(postPreempt.record(for: CBv2RequestID(42))?.status == .waiting)
+        }
+
+        @Test func reorderChargesBypassesWithoutAdmissionAndChurnForcesHead() throws {
+            var config = Self.config(
+                policy: CBv2FairBatchPolicy(maxWaitingBypasses: 2),
+                budget: 100, chunk: 100, maxConcurrent: 1)
+            config.maxPrefillRowsPerStep = 1
+            let scheduler = SchedulerV2(config: config)
+            try scheduler.enqueue(Self.request(99, prompt: 1, maxTokens: 10))
+            Self.confirm(scheduler, scheduler.plan())
+            try scheduler.enqueue(Self.request(1, prompt: 4096, maxTokens: 4))
+            try scheduler.enqueue(Self.request(2, prompt: 16, maxTokens: 4))
+            let blocked1 = scheduler.plan()
+            #expect(Self.assignmentIDs(blocked1) == [99])
+            #expect(scheduler.fairWaitingBypasses[CBv2RequestID(1)] == 1)
+            #expect(scheduler.waiting.map(\.id.raw) == [2, 1])
+            Self.confirm(scheduler, blocked1)
+
+            try scheduler.enqueue(Self.request(3, prompt: 16, maxTokens: 4))
+            let blocked2 = scheduler.plan()
+            #expect(Self.assignmentIDs(blocked2) == [99])
+            #expect(scheduler.fairWaitingBypasses[CBv2RequestID(1)] == 2)
+            #expect(scheduler.waiting.map(\.id.raw) == [2, 3, 1])
+            Self.confirm(scheduler, blocked2)
+
+            try scheduler.enqueue(Self.request(4, prompt: 16, maxTokens: 4))
+            let blocked3 = scheduler.plan()
+            #expect(Self.assignmentIDs(blocked3) == [99])
+            #expect(scheduler.waiting.map(\.id.raw) == [2, 3, 1, 4])
+            #expect(scheduler.fairWaitingBypasses[CBv2RequestID(1)] == 2)
+            Self.confirm(scheduler, blocked3)
+
+            scheduler.finish(id: CBv2RequestID(99), reason: .length)
+            var longAssigned = false
+            var churnAssignedBeforeLong = false
+            for _ in 0 ..< 12 {
+                let plan = scheduler.plan()
+                let assigned = Set(plan.assignments.map(\.id.raw))
+                if assigned.contains(4), !longAssigned { churnAssignedBeforeLong = true }
+                if assigned.contains(1) { longAssigned = true }
+                Self.confirm(scheduler, plan)
+                for (id, _) in plan.assignments {
+                    guard let rec = scheduler.record(for: id),
+                        rec.generatedTokenCount >= rec.request.maxTokens
+                    else { continue }
+                    scheduler.finish(id: id, reason: .length)
+                }
+            }
+            #expect(longAssigned)
+            #expect(!churnAssignedBeforeLong)
+        }
+
+        @Test func atCapOrProtectedWaiterBlocksShorterCandidateBehindIt() throws {
+            let scheduler = SchedulerV2(
+                config: Self.config(
+                    policy: CBv2FairBatchPolicy(maxWaitingBypasses: 1),
+                    budget: 100, chunk: 100, maxConcurrent: 1))
+            try scheduler.enqueue(Self.request(1, prompt: 4096, maxTokens: 4))
+            try scheduler.enqueue(Self.request(2, prompt: 2048, maxTokens: 4))
+            try scheduler.enqueue(Self.request(3, prompt: 16, maxTokens: 4))
+            let ordered = SchedulerV2.fairOrderedWaiting(
+                scheduler.waiting,
+                bypasses: [CBv2RequestID(2): 1],
+                maxBypasses: 1)
+            #expect(ordered.rows.map(\.id.raw) == [1, 2, 3])
+            #expect(ordered.passed.isEmpty)
+        }
+
+        @Test func rollbackAfterPrefillCompletingPlanRestoresServedTokens() throws {
+            let scheduler = SchedulerV2(
+                config: Self.config(
+                    policy: CBv2FairBatchPolicy(), budget: 100, chunk: 100, maxConcurrent: 4))
+            try scheduler.enqueue(Self.request(10, prompt: 150, maxTokens: 4))
+            let first = scheduler.plan()
+            #expect(first.assignments.map(\.id.raw) == [10])
+            #expect(first.assignments.map(\.numTokens) == [100])
+            #expect(scheduler.fairPrefillServedTokens[CBv2RequestID(10)] == 100)
+            let second = scheduler.plan()
+            #expect(second.assignments.map(\.numTokens) == [50])
+            #expect(scheduler.fairPrefillServedTokens.isEmpty)
+            scheduler.rollback(second)
+            #expect(scheduler.record(for: CBv2RequestID(10))?.numComputedTokens == 100)
+            #expect(scheduler.fairPrefillServedTokens[CBv2RequestID(10)] == 100)
+            #expect(scheduler.running.map(\.id.raw) == [10])
         }
 
         @Test func finishingPromptPassesPartialCapOnlyUnderFairPolicy() throws {

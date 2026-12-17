@@ -42,12 +42,15 @@ which admissible rows are visited:
    of always shortening the same younger prompt. The counters are cleared when
    a row leaves prefill (finishes its prompt, is preempted, or finishes).
 3. **Bounded shortest-remaining waiting admission.** Within one priority class,
-   waiting rows may admit the shortest remaining prompt first. A waiter may be
+   waiting rows may move the shortest remaining prompt ahead. A waiter may be
    passed over at most `maxWaitingBypasses` times (default 2); after that it is
-   forced to the front. Preempted rows, paused rows and rows with unconfirmed
-   samples are never bypassed, and priority classes are never crossed. A bypass
-   counter advances only when another waiter was actually admitted ahead of
-   the row during the plan.
+   forced to the front and acts as a barrier so no candidate behind it can pass
+   it again. Preempted rows, paused rows and rows with unconfirmed samples are
+   barriers too and are never bypassed, and priority classes are never crossed.
+   A pass is charged whenever the waiting order moves a shorter row ahead of the
+   waiter, even if the step admits nothing, so persisted reordering cannot carry
+   a waiter past the bound without consuming its budget; a row's counter is
+   cleared when it is admitted or leaves waiting.
 4. **Single-chunk finishing prompt past a full partial-prefill cap.** When
    `letsFinishingPromptsPassPartialCap` is true (default), a text prompt whose
    whole remaining prompt fits one chunk may pass a full
@@ -63,12 +66,14 @@ rows.
 ## Rollback of an unexecuted plan
 
 `CBv2StepPlan` carries the fair-policy state snapshot from before the plan.
-`rollback(_:)` restores the served-token counters, bypass counters and waiting
-relative order together with the parent optimistic-advance undo, except that:
+`rollback(_:)` subtracts the plan's optimistic advance first, then restores the
+served-token counters (filtered to live mid-prefill rows after the advance is
+undone), bypass counters, relative order of `running` rows that remain running,
+and waiting relative order together with the parent rollback, except that:
 
 - preemptions are not undone, as in the parent;
 - rows admitted from waiting stay in `running` with zero progress, as in the
-  parent;
+  parent, and appear after the restored pre-plan running rows;
 - a row preempted during the plan keeps its front-of-class waiting position.
 
 ## Limits and qualification
