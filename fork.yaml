@@ -253,6 +253,31 @@ def:
             - "Tests/MLXLMTests/CompleteCheckpointLongPrefixTests.swift"
             - "docs/prefix-checkpoint-retention.md"
             - "Libraries/MLXLMCommon/README.md"
+        - title: "Hybrid radix synthesis"
+          description: |
+            Default-off metadata synthesis for hybrid prefix reuse
+            (`HybridRadix/`). One compressed exact-token radix index per
+            `(modelID, promptContractID, buildID, layoutDigest, cacheSalt)`
+            scope unifies explicit `residentHybrid` recurrent checkpoints,
+            prefix-closed `residentPaged` block chains and `durableCheckpoint`
+            endpoints. Lookup returns a deterministic deepest-prefix plan with
+            resident-first tie order, a bounded fallback chain and the
+            leave-one-token ceiling; hits pin the primary backing until
+            `endAdoption`. Publication validates tier geometry, reports and
+            skips endpoints already covered in the same tier and constraints,
+            refuses conflicting live storage identities, and admits only when
+            an atomic leaf-first LRU plan fits the tier byte budget (paged
+            chains evict leaves only). `DARKBLOOM_CBV2_HYBRID_RADIX_SYNTHESIS`
+            plus config opt-in gate construction; no engine call site exists
+            yet and with the switch off parent paths are unchanged. The
+            offline CPU harness and XCTest suite cover contracts, eviction,
+            dedup, exact UTF-8 scope/salt isolation and randomized oracle parity; hardware evidence is UNRUN.
+          globs:
+            - "Libraries/MLXLMCommon/ContinuousBatchingV2/HybridRadix/**"
+            - "Tests/MLXLMTests/CBv2HybridRadixSynthesisTests.swift"
+            - "scripts/hybrid-radix-synthesis-harness.swift"
+            - "docs/hybrid-radix-synthesis.md"
+            - "changelog.d/hybrid-radix-synthesis.md"
         - title: "MTP speculative decoding (engine side)"
           description: |
             Frozen-KV multi-token prediction inside the v2 loop: round driver, depth controller,
