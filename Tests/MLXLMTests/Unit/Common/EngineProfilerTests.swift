@@ -215,9 +215,10 @@ extension UnitTests {
                 if key == "phases" || key == "events" {
                     let property = try #require(properties[key] as? [String: Any])
                     let items = try #require(property["items"] as? [String: Any])
-                    let itemObject = try #require(items["properties"] as? [String: Any])
+                    #expect(items["$ref"] as? String == "#/$defs/\(defName)")
                     let first = try #require((object[key] as? [[String: Any]])?.first)
-                    #expect(Set(first.keys) == Set(itemObject.keys))
+                    #expect(Set(first.keys) == Set(defProperties.keys))
+                    #expect(Set(defRequired).isSubset(of: Set(first.keys)))
                 } else {
                     let value = try #require(object[key] as? [String: Any])
                     #expect(Set(value.keys) == Set(defProperties.keys))
