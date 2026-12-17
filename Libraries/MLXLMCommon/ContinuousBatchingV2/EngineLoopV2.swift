@@ -1205,6 +1205,15 @@ public final class EngineLoopV2: @unchecked Sendable {
     var idleHeartbeatStepMark = -1
     var idleHeartbeatCount = 0
     var idleHeartbeatScratch: MLXArray?
+    /// Whole-process idle MLX buffer-cache trim
+    /// (`CBv2IdleAllocatorCacheTrimConfig`): 0 is off.
+    var idleAllocatorCacheTrimNanos: UInt64 =
+        CBv2IdleAllocatorCacheTrimConfig.processEnabled
+        ? CBv2IdleAllocatorCacheTrimConfig.idleDelayNanoseconds : 0
+    var idleAllocatorCacheTrimRegistered = false
+    var idleAllocatorCacheTrimCount = 0
+    var idleAllocatorCacheTrimDelayForTesting: UInt64?
+    var idleAllocatorCacheTrimForTesting: (() -> Void)?
     /// `CBv2PromptLayerSubmissionModel` (Qwen4 A3B,
     /// `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT`): steps carrying prompt work submit
     /// their layers early when neither the config nor the shared environment set
@@ -1684,6 +1693,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             nativeShutdownState?.captureStreams()
             guard !running else { return }
             running = true
+            ensureIdleAllocatorCacheTrimRegistered(
+                nowNanos: DispatchTime.now().uptimeNanoseconds)
             startWatchdog()
             engineQueue.async { [weak self] in self?.engineStep() }
         }
@@ -2051,6 +2062,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         attentionMetadata = nil
         attentionPacket?.discardPendingForward()
         attentionPacket = nil
+        unregisterIdleAllocatorCacheTrim()
         running = false
         draining = false
         stopWatchdog()
@@ -3351,6 +3363,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
+        if idleAllocatorCacheTrimNanos > 0, draining || inFlight != nil || scheduler.hasWork {
+            noteIdleAllocatorCacheTrimBusy(nowNanos: DispatchTime.now().uptimeNanoseconds)
+        }
         if let suspendedAt = suspendStepExecutionAtCountForTesting,
             stepCount >= suspendedAt
         {
@@ -3593,7 +3608,23 @@ public final class EngineLoopV2: @unchecked Sendable {
             // No-op after the first call while idle.
             (cacheProvider as? CBv2CompositionInvalidating)?.releaseBoundRows()
             // Retained free KV segments return to the allocator once idle.
-            (backend as? PagedKVBackend)?.pool.releaseRetainedSegmentsIfIdle()
+            let pagedPool = (backend as? PagedKVBackend)?.pool
+            let retainedBefore =
+                idleAllocatorCacheTrimNanos > 0
+                ? (pagedPool?.retainedSegmentBytes ?? 0)
+                    + (pagedPool?.retainedCachedPrefixSegmentBytes ?? 0) : 0
+            pagedPool?.releaseRetainedSegmentsIfIdle()
+            if idleAllocatorCacheTrimNanos > 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let retainedAfter =
+                    (pagedPool?.retainedSegmentBytes ?? 0)
+                    + (pagedPool?.retainedCachedPrefixSegmentBytes ?? 0)
+                if retainedAfter < retainedBefore {
+                    CBv2IdleAllocatorCacheTrimCoordinator.shared.resetIdleSpan(nowNanos: now)
+                }
+                idleAllocatorCacheTrimIfDue(
+                    draining: draining, hasInFlight: inFlight != nil, nowNanos: now)
+            }
             if idleHeartbeatNanos > 0 { idleResidencyHeartbeatIfDue() }
             // An issued GLM pool keeps every segment it ever committed; return
             // the free ones once the engine has idled `nativeSegmentReleaseIdleNanos`.
@@ -7703,6 +7734,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     deinit {
         watchdogTimer?.cancel()
+        unregisterIdleAllocatorCacheTrim()
     }
 
     private func startWatchdog() {
