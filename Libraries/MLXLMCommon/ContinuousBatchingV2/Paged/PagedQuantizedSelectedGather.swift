@@ -153,16 +153,26 @@ enum PagedQuantizedSelectedGather {
             var storage = segments.map(\.storage)
             storage.append(
                 contentsOf: repeatElement(storage[0], count: bindingCount - storage.count))
-            var bounds = segments.flatMap {
-                [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+            let boundsArray: MLXArray
+            let offsetsArray: MLXArray
+            if PagedSegmentBindingCache.isEnabled {
+                let metadata = PagedSegmentBindingCache.metadata(
+                    bindingCount: bindingCount, segments: segments)
+                boundsArray = metadata.bounds
+                offsetsArray = metadata.valueOffsets
+            } else {
+                var bounds = segments.flatMap {
+                    [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+                }
+                bounds.append(
+                    contentsOf: repeatElement(
+                        Int32(0), count: 2 * (bindingCount - segments.count)))
+                var offsets = segments.map { Int64($0.valueOffset) }
+                offsets.append(
+                    contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
+                boundsArray = MLXArray(bounds)
+                offsetsArray = MLXArray(offsets)
             }
-            bounds.append(
-                contentsOf: repeatElement(Int32(0), count: 2 * (bindingCount - segments.count)))
-            var offsets = segments.map { Int64($0.valueOffset) }
-            offsets.append(
-                contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
-            let boundsArray = MLXArray(bounds)
-            let offsetsArray = MLXArray(offsets)
             lease.retainAdditional(storage + [boundsArray, offsetsArray])
             fence =
                 kernel(bindings: bindingCount)(

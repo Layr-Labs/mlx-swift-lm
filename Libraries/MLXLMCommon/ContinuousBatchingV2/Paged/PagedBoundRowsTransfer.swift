@@ -60,11 +60,21 @@ enum PagedBoundRowsTransfer {
         }
         var storage = segments.map(\.storage)
         storage.append(contentsOf: repeatElement(storage[0], count: count - storage.count))
-        var bounds = segments.flatMap { [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)] }
-        bounds.append(contentsOf: repeatElement(Int32(0), count: 2 * (count - segments.count)))
-        var valueOffsets = segments.map { Int64($0.valueOffset) }
-        valueOffsets.append(contentsOf: repeatElement(Int64(0), count: count - segments.count))
-        return (count, storage, [MLXArray(bounds), MLXArray(valueOffsets)])
+        let tail: [MLXArray]
+        if PagedSegmentBindingCache.isEnabled {
+            let metadata = PagedSegmentBindingCache.metadata(
+                bindingCount: count, segments: segments)
+            tail = [metadata.bounds, metadata.valueOffsets]
+        } else {
+            var bounds = segments.flatMap {
+                [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+            }
+            bounds.append(contentsOf: repeatElement(Int32(0), count: 2 * (count - segments.count)))
+            var valueOffsets = segments.map { Int64($0.valueOffset) }
+            valueOffsets.append(contentsOf: repeatElement(Int64(0), count: count - segments.count))
+            tail = [MLXArray(bounds), MLXArray(valueOffsets)]
+        }
+        return (count, storage, tail)
     }
 
     // MARK: - Write
