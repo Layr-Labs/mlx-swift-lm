@@ -1,6 +1,6 @@
 # Gemma 4 multi-row quantized projection (LM head)
 
-Date: 2026-12-16. Status: **default-off candidate; M5 unrun**.
+Date: 2026-12-16. Status: **default-off candidate; M5 per-geometry probe PASS; M5 ABBA/real-model unrun**.
 Base: `feat/qwen4-ms-cache-hits` @ `70a1522f847e706f9e9bb7052df9cfe4f2cb2d48`.
 
 ## What changes
@@ -77,8 +77,10 @@ paths are unchanged for every model, chip and dtype.
 - Parity (Python MLX harness against the parent `qmv`/`qmv_fast` source
   extracted from the pinned `quantized.h`): **252/252 cases bit-exact**:
   4-bit (R=4, MB=2) and 8-bit (R=2, MB=4), groups 64 and 32, `bfloat16` and
-  `float16`, blocks 4-bit `[512,2560,5376]`/8-bit `[256,2816,5376]`, rows
-  `N = 64/704/512/4096`, input rows `M = 1,2,3,4,5,8,13`. Command:
+  `float16`, the five `(N,K)` pairs in the script (`(4096,2816)`, `(704,2816)`,
+  `(512,2560)`, `(512,5376)`, `(64,256)`), skipping 4-bit `K % 512 == 0`
+  (tested widths 4-bit `K = 2816, 5376, 256`; 8-bit
+  `K = 2816, 2560, 5376, 256`), input rows `M = 1,2,3,4,5,8,13`. Command:
 
   ```bash
   MLX_ENABLE_TF32=0 python3 scripts/gemma4_multirow_qmv_lab.py --parity \
@@ -113,7 +115,8 @@ paths are unchanged for every model, chip and dtype.
    `Gemma4PrefillProjectionScope` for bits 4/8 × group 64/32 × bf16/fp16 ×
    M 2/3/4/8, and that the readiness probe refuses a kernel that fails to
    compile or writes different bytes. The production readiness probe must be
-   green for every geometry before any timing.
+   green for every geometry before any timing. (The per-geometry probe suite
+   above has since passed on M5 both arms; the ABBA steps below remain unrun.)
 2. **Kernel ABBA.** Run `scripts/gemma4_multirow_qmv_lab.py --bench` on the
    same host with the pinned `quantized.h`; same weights/host, 8 ABBA rounds,
    report min per arm for bits 4/8 × group 64/32 × K 2816/5376 × M 2/4/8.
@@ -132,11 +135,72 @@ paths are unchanged for every model, chip and dtype.
    SDK-only; the provider LaunchAgent allowlist / `SDKFeatureDefaults` does not
    forward it. Do not forward until M5 token parity and ABBA pass.
 
+## Per-geometry probe suite
+
+`Tests/MLXLMTests/Kernel/Models/Gemma4MultiRowQMVProbeTests.swift` expands the
+first-use readiness check into a full matrix on the GPU. Every case compares
+the new route's output bytes with the parent broadcast `quantizedMM` and
+prints a `GEMMA4_QMV_PROBE key=value ...` receipt line:
+
+| Group | Matrix |
+|---|---|
+| Readiness | Production kernels for `(bits, group, dtype)` = 4/8 × 32/64 × BF16/FP16 (8 geometries), plus a broken-kernel isolation check that marks only its own bits unavailable. |
+| Parity matrix | 8 geometries × widths `K = 256, 2816, 5376` × input rows `M = 2, 3, 4, 5, 7, 8, 9, 13` at `N = 64` (192 cases, including both kernels' odd-tile tails). |
+| Production shapes | `N = 65,536` (the default minimum output rows) × `K = 2,816` × `M = 5` for all 8 geometries; `N = 262,144` × `K = 256` × `M = 5` for all 8; and the production head geometry `N = 262,144` × `K = 2,816` × `M = 5` for 4-bit and 8-bit group 64 BF16. |
+| Dispatch frames | Decode-frame `linear` and `embedding` for 8 geometries × `M = 2, 3, 4, 5, 7, 8`; prefill-frame `linear` for 8 geometries × `M = 2, 3, 5, 8, 13` (group 64 BF16 on the new route, the other geometries on the parent route). |
+| Guards | Switch off, `M < 2`, threshold and `N % 8`, width alignment (4-bit `K % 512 != 0`, 8-bit `K % 256 == 0`), unsupported bits/groups, nil biases, weight/scales/biases shape and dtype, input ndim/shape/dtype, CPU device, custom GPU stream, non-nil `globalScale` parity, and a quantized-linear subclass override. |
+| Environment arm | The real process environment switch (`=1` versus unset) plus exact parent-byte rollback through the decode frame; the script runs both arms. |
+
+`scripts/gemma4_multirow_qmv_geometry_probe.py` runs the suite in both arms,
+verifies every expected receipt line (389 per arm, all `status=pass`), and
+writes a JSON/Markdown receipt with host, git head, file hashes and per-case
+rows. CPU-only checks need no GPU:
+
+```bash
+python3 scripts/gemma4_multirow_qmv_geometry_probe.py --self-test
+python3 scripts/gemma4_multirow_qmv_geometry_probe.py --plan
+```
+
+Hardware run (one GPU job on an assigned M5/T3-HW lane, package built):
+
+```bash
+MLX_ENABLE_TF32=0 python3 scripts/gemma4_multirow_qmv_geometry_probe.py \
+  --run --arms both --package-dir . --output gemma4-qmv-probe.json \
+  --markdown gemma4-qmv-probe.md
+```
+
+The script leaves the switch and weights untouched; the on arm sets
+`DARKBLOOM_GEMMA4_MULTIROW_QMV=1`, the off arm removes it. Local checks:
+the Swift probe suite typechecks (`swiftc -typecheck` with the Testing macro
+plugin) and the script's CPU self-test/plan pass.
+
+M5 hardware (T3-HW IMP-568, M5 Ultra macOS 27.2.1, 2026-12-16T23:44Z): the
+patch was applied clean on `e2a0439e`, debug `--build-tests` built RC0, and
+the probe script passed both arms — **on 389/389 receipt lines, exit 0,
+34.899 s; off 389/389, exit 0, 27.022 s**. The existing
+`Gemma4MultiRowQMVTests` regression passed 5 tests / 0 failures (0.680 s).
+Receipts are in the Captain artifact `handoffs/W2-11/receipts/m5/`. This is
+synthetic-tensor device parity/readiness evidence only; it is not an
+ON-enablement, real-model token parity or throughput claim. The docs-only
+wording update that records these receipts does not change tests or scripts.
+
+### Known residual (pre-existing SW-26 behavior, not fixed here)
+
+The `packed.globalScale == nil` guard in
+`Gemma4BatchDecodeProjection.linear`/`embedding` is skipped when the hook
+falls through to `supports` -> `project` -> `Gemma4MultiRowQMV.project`, which
+takes no `globalScale`; the parent `project` path ignores `globalScale` too.
+The probe's `globalScale_linear`/`globalScale_embedding` cases assert on/off
+byte parity only, not that the new route is skipped. Affine weights with a
+non-nil `globalScale` are not a serving configuration, and this unit changes
+no production code.
+
 ## Unrun items
 
-- Swift build/link and `Gemma4MultiRowQMVTests` on device (local typecheck
-  only; heavy Swift bundle not built on the loaded M3 host).
-- M5 readiness/parity, M5 ABBA and real-model token parity (no M5 or weights
-  on this device).
+- M3 local full Swift build/link and GPU runs (typecheck + script CPU checks
+  only on the loaded M3 host); M5 build and probe/regression runs passed via
+  T3-HW above.
+- M5 ABBA timing and real-model token parity (not part of the probe suite;
+  still required before ON).
 - All-model end-to-end throughput, CI shard map registration (T6-INTEG owns
   manifests), provider forwarding and LaunchAgent allowlist.
