@@ -1400,6 +1400,21 @@ def:
         - "changelog.d/nax-chip-enablement-proof.md"
         - "docs/nax-chip-enablement.md"
         - "Executables/nax-proof-probe/**"
+        - "Libraries/MLXLMCommon/NAXKernelEnablement.swift"
+        - "Libraries/MLXLMCommon/NAXProofProbe.swift"
+        - "Tests/MLXLMTests/Unit/Kernel/NAXKernelEnablementTests.swift"
+        - "Libraries/MLXLMCommon/Qwen4ExpNAXGateUp.swift"
+        - "Libraries/MLXLMCommon/Gemma4RowMappedNAX.swift"
+        - "Libraries/MLXLLM/Models/Qwen4ExpHCPrefillNax.swift"
+        - "Libraries/MLXLLM/Models/Qwen4ExpQSANax.swift"
+        - "Libraries/MLXLLM/Models/Qwen4ExpQSAIndexerNax.swift"
+        - "Libraries/MLXLLM/Models/GLM5NextExecutionPolicy.swift"
+        - "Libraries/MLXLMCommon/Quantization/ModelOptNAXDenseLinear.swift"
+        - "Libraries/MLXLMCommon/Quantization/ModelOptNVFP4NAXExperts.swift"
+        - "Libraries/MLXLMCommon/Models/MiMo/MiMoV26NAXGatherQMM.swift"
+        - "Libraries/MLXLMCommon/Models/MiMo/MiMoV26NAXGateUp.swift"
+        - "Libraries/MLXLMCommon/Models/MiMo/MiMoV26NAXAttention.swift"
+        - "Libraries/MLXLLM/Models/NemotronSuperMambaPrefill.swift"
 
 # ignored globally, does not count towards line count
 ignore:

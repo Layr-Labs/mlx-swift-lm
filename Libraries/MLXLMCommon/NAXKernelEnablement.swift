@@ -154,59 +154,107 @@ public enum NAXKernel: String, CaseIterable, Codable, Sendable {
 }
 
 public struct NAXKernelDescriptor: Equatable, Sendable {
-    public enum ParentDefault: String, Codable, Sendable {
+    public enum ParentDefault: String, Codable, Sendable, Equatable {
         case onWhereAvailable
         case offOptIn
+    }
+
+    /// How the parent kernel's environment switch decides enablement.
+    public enum ParentSwitch: Equatable, Sendable {
+        case always
+        /// Unset or any word other than `0`/`false`/`no`/`off` is on.
+        case onUnlessOffWord
+        /// Unset or `1` is on; any other value is off.
+        case defaultOnExactOne
+        /// Unset is on; `1`/`true`/`yes`/`on`/`auto` is on; any other value is off.
+        case defaultOnOnWordOrAuto
+        /// Off unless the value is `1`/`true`/`yes`/`on`.
+        case optInOnWord
+
+        func enabled(key: String?, environment: [String: String]) -> Bool {
+            guard let key else { return true }
+            let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch self {
+            case .always:
+                return true
+            case .onUnlessOffWord:
+                return !["0", "false", "no", "off"].contains(raw ?? "")
+            case .defaultOnExactOne:
+                return (raw ?? "1") == "1"
+            case .defaultOnOnWordOrAuto:
+                guard let raw else { return true }
+                return ["1", "true", "yes", "on", "auto"].contains(raw)
+            case .optInOnWord:
+                return ["1", "true", "yes", "on"].contains(raw ?? "")
+            }
+        }
     }
 
     public let kernel: NAXKernel
     public let modelScopes: [String]
     public let environmentSwitches: [String]
+    public let enableSwitch: String?
+    public let switchPolicy: ParentSwitch
     public let parentPath: String
     public let parentDefault: ParentDefault
 
     public init(
         kernel: NAXKernel, modelScopes: [String], environmentSwitches: [String],
+        enableSwitch: String? = nil, switchPolicy: ParentSwitch = .always,
         parentPath: String, parentDefault: ParentDefault
     ) {
         self.kernel = kernel
         self.modelScopes = modelScopes
         self.environmentSwitches = environmentSwitches
+        self.enableSwitch = enableSwitch
+        self.switchPolicy = switchPolicy
         self.parentPath = parentPath
         self.parentDefault = parentDefault
+    }
+
+    public func parentSwitchEnabled(environment: [String: String]) -> Bool {
+        switchPolicy.enabled(key: enableSwitch, environment: environment)
     }
 }
 
 extension NAXKernel {
     public var descriptor: NAXKernelDescriptor {
+        let qwen4Scopes = ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"]
+        let mimoScopes = ["mimo_v2_flash"]
+        let modelOptScopes = ["nemotron_h", "glm5_next", "glm5_next_text", "muse_glimmer"]
         switch self {
         case .qwen4MoEPrefillNAXGateUp:
             return .init(
-                kernel: self, modelScopes: ["qwen4_moe", "qwen4_moe_text"],
+                kernel: self, modelScopes: qwen4Scopes,
                 environmentSwitches: [
                     "DARKBLOOM_QWEN4_MOE_NAX_GATEUP", "DARKBLOOM_QWEN4_MOE_NAX_ROWMAP",
                     "DARKBLOOM_QWEN4_MOE_NAX_SWIGLU", "DARKBLOOM_QWEN4_MOE_NAX_DOWN",
                 ],
+                enableSwitch: "DARKBLOOM_QWEN4_MOE_NAX_GATEUP", switchPolicy: .onUnlessOffWord,
                 parentPath: "MLX sorted gather QMM", parentDefault: .onWhereAvailable)
         case .qwen4HCPrefillNAX:
             return .init(
-                kernel: self, modelScopes: ["qwen4_moe", "qwen4_moe_text"],
+                kernel: self, modelScopes: qwen4Scopes,
                 environmentSwitches: ["DARKBLOOM_QWEN4_HC_PREFILL_NAX"],
+                enableSwitch: "DARKBLOOM_QWEN4_HC_PREFILL_NAX", switchPolicy: .onUnlessOffWord,
                 parentPath: "canonical prefill mixer", parentDefault: .onWhereAvailable)
         case .qwen4QSANAX:
             return .init(
-                kernel: self, modelScopes: ["qwen4_moe", "qwen4_moe_text"],
+                kernel: self, modelScopes: qwen4Scopes,
                 environmentSwitches: ["DARKBLOOM_QWEN4_QSA_NAX"],
+                enableSwitch: "DARKBLOOM_QWEN4_QSA_NAX", switchPolicy: .onUnlessOffWord,
                 parentPath: "legacy sparse attention", parentDefault: .onWhereAvailable)
         case .qwen4QSAIndexerNAX:
             return .init(
-                kernel: self, modelScopes: ["qwen4_moe", "qwen4_moe_text"],
+                kernel: self, modelScopes: qwen4Scopes,
                 environmentSwitches: ["DARKBLOOM_QWEN4_QSA_INDEXER_NAX"],
+                enableSwitch: "DARKBLOOM_QWEN4_QSA_INDEXER_NAX", switchPolicy: .onUnlessOffWord,
                 parentPath: "legacy MMA indexer", parentDefault: .onWhereAvailable)
         case .gemma4RowMappedNAX:
             return .init(
                 kernel: self, modelScopes: ["gemma4", "gemma4_text"],
                 environmentSwitches: ["DARKBLOOM_GEMMA4_NAX_ROW_MAP"],
+                enableSwitch: "DARKBLOOM_GEMMA4_NAX_ROW_MAP", switchPolicy: .defaultOnExactOne,
                 parentPath: "MLX gather QMM", parentDefault: .onWhereAvailable)
         case .glm5NextNAX:
             return .init(
@@ -215,41 +263,50 @@ extension NAXKernel {
                 parentPath: "MLX non-NAX GLM5 kernels", parentDefault: .onWhereAvailable)
         case .modelOptDenseLinearNAX:
             return .init(
-                kernel: self, modelScopes: ["nemotron_h", "glm5_next", "muse_glimmer"],
+                kernel: self, modelScopes: modelOptScopes,
                 environmentSwitches: [],
                 parentPath: "MLX graph path", parentDefault: .onWhereAvailable)
         case .modelOptNVFP4ExpertsNAX:
             return .init(
-                kernel: self, modelScopes: ["nemotron_h", "glm5_next", "muse_glimmer"],
+                kernel: self, modelScopes: modelOptScopes,
                 environmentSwitches: [],
                 parentPath: "MLX sorted gatherQuantizedMM and scaledCast",
                 parentDefault: .onWhereAvailable)
         case .mimoV26NAXGather:
             return .init(
-                kernel: self, modelScopes: ["mimo_v2_flash", "mimo_v26"],
+                kernel: self, modelScopes: mimoScopes,
                 environmentSwitches: ["DARKBLOOM_MIMO_V26_NAX_GATHER"],
+                enableSwitch: "DARKBLOOM_MIMO_V26_NAX_GATHER", switchPolicy: .optInOnWord,
                 parentPath: "MLX gatherQuantizedMM", parentDefault: .offOptIn)
         case .mimoV26NAXGateUp:
             return .init(
-                kernel: self, modelScopes: ["mimo_v2_flash", "mimo_v26"],
-                environmentSwitches: ["DARKBLOOM_MIMO_V26_NAX_GATE_UP"],
+                kernel: self, modelScopes: mimoScopes,
+                environmentSwitches: [
+                    "DARKBLOOM_MIMO_V26_NAX_GATE_UP", "DARKBLOOM_MIMO_V26_NAX_SWIGLU",
+                    "DARKBLOOM_MIMO_V26_NAX_ROW_MAP",
+                ],
+                enableSwitch: "DARKBLOOM_MIMO_V26_NAX_GATE_UP", switchPolicy: .optInOnWord,
                 parentPath: "MLX gate/up projection", parentDefault: .offOptIn)
         case .mimoV26NAXAttention:
             return .init(
-                kernel: self, modelScopes: ["mimo_v2_flash", "mimo_v26"],
+                kernel: self, modelScopes: mimoScopes,
                 environmentSwitches: ["DARKBLOOM_MIMO_V26_NAX_ATTENTION"],
-                parentPath: "MLX Steel SDPA", parentDefault: .offOptIn)
+                enableSwitch: "DARKBLOOM_MIMO_V26_NAX_ATTENTION",
+                switchPolicy: .defaultOnOnWordOrAuto,
+                parentPath: "MLX Steel SDPA", parentDefault: .onWhereAvailable)
         case .nemotronSuperSSDChunkedNAX:
             return .init(
-                kernel: self, modelScopes: ["nemotron_h", "nemotron_super"],
+                kernel: self, modelScopes: ["nemotron_h"],
                 environmentSwitches: [],
-                parentPath: "generic SSD chunked layout", parentDefault: .onWhereAvailable)
+                parentPath: "existing non-chunked Nemotron prefill path",
+                parentDefault: .onWhereAvailable)
         }
     }
 }
 
-/// One proof record as stored in the ledger JSON. All fields decode as strings
-/// so a malformed record is reported by validation instead of hiding the rest.
+/// One proof record as stored in the ledger JSON. The kernel stays a raw string
+/// so an unknown kernel is reported by validation; a missing or wrong-typed
+/// field still fails the whole ledger closed.
 public struct NAXProofRecord: Codable, Equatable, Sendable {
     public let kernel: String
     public let chip: String
@@ -390,11 +447,10 @@ public struct NAXProofLedger: Equatable, Sendable {
         where modelType.trimmingCharacters(in: .whitespaces).isEmpty {
             return .failure("modelTypes contains an empty value")
         }
-        if !descriptor.modelScopes.isEmpty,
-            !uniqueModels.isSubset(of: Set(descriptor.modelScopes))
-        {
+        let scope = Set(descriptor.modelScopes)
+        guard uniqueModels == scope else {
             return .failure(
-                "modelTypes \(record.modelTypes) are outside \(kernel.rawValue) scope \(descriptor.modelScopes)"
+                "modelTypes \(record.modelTypes) must equal the full \(kernel.rawValue) scope \(descriptor.modelScopes)"
             )
         }
         guard record.verdict == "qualified" else {
@@ -436,7 +492,13 @@ public struct NAXProofLedger: Equatable, Sendable {
                 $0.kernel == kernel && $0.chip.family == chip.family && $0.osMajor == osMajor
             })
         else { return nil }
-        if let modelType, !match.modelTypes.contains(modelType) { return nil }
+        if let modelType {
+            guard match.modelTypes.contains(modelType) else { return nil }
+        } else {
+            guard Set(match.modelTypes).isSuperset(of: Set(kernel.descriptor.modelScopes)) else {
+                return nil
+            }
+        }
         return match
     }
 
@@ -478,23 +540,38 @@ extension NAXKernelEnablement {
         ledger: NAXProofLedger, modelType: String? = nil, hardwareAvailable: Bool = true
     ) -> NAXResolution {
         let enforcing = enforcing(environment: environment)
+        let descriptor = kernel.descriptor
         let proof = ledger.proof(
             for: kernel, chip: host.chip, osMajor: host.osMajor, modelType: modelType)
+        let parentSwitch = descriptor.parentSwitchEnabled(environment: environment)
+        let switchKey = descriptor.enableSwitch ?? "parent switch"
         guard enforcing else {
             guard hardwareAvailable else {
                 return NAXResolution(
                     kernel: kernel, outcome: .parentFallback, reason: "hardware NAX is unavailable",
                     proofFound: proof != nil)
             }
+            guard parentSwitch else {
+                return NAXResolution(
+                    kernel: kernel, outcome: .parentFallback,
+                    reason: "\(switchKey) disables the parent kernel; parent path",
+                    proofFound: proof != nil)
+            }
             return NAXResolution(
                 kernel: kernel, outcome: .parentDefault,
                 reason:
-                    "\(enforcementEnvironmentKey) is unset or not 1: parent \(kernel.descriptor.parentPath) predicate decides",
+                    "\(enforcementEnvironmentKey) is unset or not 1: parent \(descriptor.parentPath) predicate decides",
                 proofFound: proof != nil)
         }
         guard hardwareAvailable else {
             return NAXResolution(
                 kernel: kernel, outcome: .parentFallback, reason: "hardware NAX is unavailable",
+                proofFound: proof != nil)
+        }
+        guard parentSwitch else {
+            return NAXResolution(
+                kernel: kernel, outcome: .parentFallback,
+                reason: "\(switchKey) disables the parent kernel; parent path",
                 proofFound: proof != nil)
         }
         guard host.chip.isKnown else {

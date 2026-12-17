@@ -188,10 +188,9 @@ public enum NAXProofProbeCLI {
     }
 
     public static func run(
-        arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment
-    )
-        -> Int32
-    {
+        arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment,
+        emitData: ((Data) -> Void)? = nil
+    ) -> Int32 {
         guard let options = parse(arguments) else {
             standardError("nax-proof-probe: invalid arguments\n\(helpText)\n")
             return 2
@@ -199,6 +198,26 @@ public enum NAXProofProbeCLI {
         if options.help {
             print(helpText)
             return 0
+        }
+        if options.requireProof && (options.template || options.validateLedger) {
+            standardError(
+                "nax-proof-probe: --require-proof cannot be combined with --template or --validate-ledger\n"
+            )
+            return 2
+        }
+        let ledgerPath =
+            options.ledgerPath
+            ?? environment[NAXKernelEnablement.ledgerEnvironmentKey]
+        if options.validateLedger {
+            guard let ledgerPath else {
+                standardError(
+                    "nax-proof-probe: --validate-ledger needs --ledger or \(NAXKernelEnablement.ledgerEnvironmentKey)\n"
+                )
+                return 2
+            }
+            let validation = NAXProofProbe.validateLedger(path: ledgerPath)
+            writeJSON(validation, to: options.outputPath, emitData: emitData)
+            return validation.valid ? 0 : 1
         }
         let host: NAXHostFacts
         let hardwareAvailable: Bool
@@ -210,27 +229,15 @@ public enum NAXProofProbeCLI {
             host = NAXProofProbe.liveHost
             hardwareAvailable = NAXProofProbe.liveHardwareAvailable
         }
-        let ledgerPath =
-            options.ledgerPath
-            ?? environment[NAXKernelEnablement.ledgerEnvironmentKey]
         let ledger: NAXProofLedger
-        if options.validateLedger {
-            guard let ledgerPath else {
-                standardError(
-                    "nax-proof-probe: --validate-ledger needs --ledger or \(NAXKernelEnablement.ledgerEnvironmentKey)\n"
-                )
-                return 2
-            }
-            let validation = NAXProofProbe.validateLedger(path: ledgerPath)
-            writeJSON(validation, to: options.outputPath)
-            return validation.valid ? 0 : 1
-        }
         if options.template {
             guard host.chip.isKnown else {
                 standardError("nax-proof-probe: unknown chip architecture \(host.architecture)\n")
                 return 2
             }
-            writeJSON(NAXProofProbe.templateLedger(host: host), to: options.outputPath)
+            writeJSON(
+                NAXProofProbe.templateLedger(host: host), to: options.outputPath, emitData: emitData
+            )
             return 0
         }
         if let ledgerPath,
@@ -243,7 +250,7 @@ public enum NAXProofProbeCLI {
         let report = NAXProofProbe.report(
             host: host, environment: environment, ledger: ledger,
             hardwareAvailable: hardwareAvailable, modelType: options.modelType)
-        writeJSON(report, to: options.outputPath)
+        writeJSON(report, to: options.outputPath, emitData: emitData)
         if options.requireProof {
             guard report.enforcing else {
                 standardError(
@@ -253,6 +260,10 @@ public enum NAXProofProbeCLI {
             }
             guard host.chip.isKnown else {
                 standardError("nax-proof-probe: unknown chip architecture \(host.architecture)\n")
+                return 1
+            }
+            guard hardwareAvailable else {
+                standardError("nax-proof-probe: hardware NAX is unavailable\n")
                 return 1
             }
             let missing = NAXProofProbe.missingProofs(
@@ -269,7 +280,9 @@ public enum NAXProofProbeCLI {
         return 0
     }
 
-    private static func writeJSON<T: Encodable>(_ value: T, to path: String?) {
+    private static func writeJSON<T: Encodable>(
+        _ value: T, to path: String?, emitData: ((Data) -> Void)?
+    ) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = (try? encoder.encode(value)) ?? Data()
@@ -280,8 +293,12 @@ public enum NAXProofProbeCLI {
                 standardError("nax-proof-probe: cannot write \(path): \(error)\n")
             }
         }
-        FileHandle.standardOutput.write(data)
-        FileHandle.standardOutput.write(Data("\n".utf8))
+        if let emitData {
+            emitData(data)
+        } else {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data("\n".utf8))
+        }
     }
 
     private static func standardError(_ text: String) {
