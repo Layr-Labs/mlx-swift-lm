@@ -641,6 +641,18 @@ def:
             the form that matches MLX's prebuilt norm for the row width, on GPU family 17 (M5), and once
             they have written the unfused ops' bytes on the rows that separate the forms (a Metal error or
             a difference keeps the unfused ops and logs once). `DARKBLOOM_GEMMA4_FUSED_NORMS=0` is the rollback.
+            The MTP assistant drafter's dense shared-KV layers have their own default-off fused norm-chain
+            path (`Gemma4MTPDrafterFused`): with exact `DARKBLOOM_GEMMA4_MTP_DRAFTER_FUSED=1`, each
+            drafter layer runs through `Gemma4FusedNorms.forwardFusedNorms` and the final `model.norm`
+            folds into the last layer, replacing the parent loop's norm/residual/scalar launches with the
+            already verified `attentionTail` and `feedforwardTail` kernels (29 to 8 norm-chain launches a
+            four-layer draft step). Unset, `0` or any other value leaves `forwardProjected` on the unchanged
+            parent loop with no new checks or warm-ups. Guards require dense non-training shared-KV layers,
+            rows up to 16, GPU family 17 (M5), measured `RMSNormMeanForm`, and the existing per-width/dtype
+            readiness check; a readiness decline keeps the parent path and logs once. Outputs keep their
+            bits; `Gemma4MTPDrafterFusedTests` and `scripts/gemma4_mtp_drafter_fused_lab.py` cover the switch,
+            guards, CPU fallback, exact bytes and a synthetic parity bench. Swift GPU tests, M5 timing and
+            real-model measurement remain unrun.
             The same decode-shaped forwards run each paged attention layer's q/k/v norms and RoPE as one
             kernel, and the expert routing after the router's projection (MLX's stable-sort top k,
             softmax and per-expert scale) as one kernel per row, where `RoPEForm` and `SoftmaxForm` have
@@ -664,6 +676,10 @@ def:
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4CheckpointRowMapProductionTests.swift"
             - "Tests/MLXLMTests/Integration/Gemma/Gemma4RowMapCheckpointStateTests.swift"
             - "docs/benchmarks/gemma4-row-mapped-nax-2026-10-26/**"
+            - "changelog.d/gemma4-mtp-drafter-fused.md"
+            - "docs/benchmarks/gemma4-mtp-drafter-fused-2026-12-16/**"
+            - "docs/qwen4-kill-switches.md"
+            - "scripts/gemma4_mtp_drafter_fused_lab.py"
         - title: "AfMoE sliding-window mask"
           description: |
             Without a cache, the sliding-window layers of AfMoE get a causal mask with the window.

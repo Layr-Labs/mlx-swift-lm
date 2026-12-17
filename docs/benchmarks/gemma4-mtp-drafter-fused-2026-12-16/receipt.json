@@ -1,0 +1,22 @@
+{
+  "kind": "synthetic-python-lab",
+  "date": "2026-12-16",
+  "width": 256,
+  "intermediate": 2048,
+  "heads": 4,
+  "kv_heads": 1,
+  "kv_length": 512,
+  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+  "head_dims": [256, 256, 256, 512],
+  "parity_matched": 9,
+  "parity_total": 9,
+  "norm_chain_ops_parent": 29,
+  "norm_chain_ops_fused": 8,
+  "norm_chain_ops_saved": 21,
+  "note": "Python host wall time includes graph construction and shared host load; no speedup claimed. Swift GPU, M5 and real-model measurements unrun.",
+  "timing_ms_median_iters_20": {
+    "float32": {"1": {"parent": 2.244, "fused": 2.178, "ratio": 1.030}, "2": {"parent": 2.411, "fused": 2.384, "ratio": 1.011}, "4": {"parent": 2.296, "fused": 2.574, "ratio": 0.892}},
+    "float16": {"1": {"parent": 1.919, "fused": 1.989, "ratio": 0.965}, "2": {"parent": 2.132, "fused": 2.070, "ratio": 1.030}, "4": {"parent": 2.547, "fused": 3.977, "ratio": 0.640}},
+    "bfloat16": {"1": {"parent": 2.617, "fused": 3.104, "ratio": 0.843}, "2": {"parent": 2.603, "fused": 2.242, "ratio": 1.161}, "4": {"parent": 2.093, "fused": 2.362, "ratio": 0.886}}
+  }
+}

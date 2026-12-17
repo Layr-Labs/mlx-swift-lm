@@ -1116,6 +1116,12 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         masks: Gemma4DrafterMasks
     ) -> (lastHidden: MLXArray, logits: MLXArray) {
         let textCfg = config.textConfig
+        if let fused = Gemma4MTPDrafterFused.forward(
+            projected, sharedKV: sharedKV, positionOffset: positionOffset,
+            masks: masks, model: model, textConfig: textCfg)
+        {
+            return (postProjection(fused), applyLMHead(fused))
+        }
         var h = projected
         // Run each drafter layer with the appropriate shared-KV + mask.
         for (i, layer) in model.layers.enumerated() {
