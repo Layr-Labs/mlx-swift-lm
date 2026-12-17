@@ -811,6 +811,8 @@ public struct CBv2StepPlan: Sendable {
     /// The scheduler's decode-only step debt before this plan; rollback
     /// restores it.
     internal var decodeOnlyStepsOwedBefore = 0
+    /// Fair-policy accounting before this plan; rollback restores it.
+    internal var fairBatchUndo: CBv2FairBatchUndo? = nil
     public init(
         assignments: [(id: CBv2RequestID, numTokens: Int)] = [],
         preemptions: [CBv2RequestID] = [],
@@ -966,6 +968,11 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Opt-in fair batch formation (`CBv2FairBatchPolicy`, default off).
+    /// `DARKBLOOM_CBV2_FAIR_BATCH` on-word selects the default policy; a host
+    /// may also set it here (nil keeps the parent scheduler unchanged).
+    public var fairBatchPolicy: CBv2FairBatchPolicy? =
+        CBv2FairBatchPolicy.environmentDefault
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
