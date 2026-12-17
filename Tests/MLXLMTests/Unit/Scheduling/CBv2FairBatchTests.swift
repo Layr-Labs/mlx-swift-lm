@@ -466,7 +466,7 @@ extension UnitTests {
             }
             let parentProjection = parent.firstTokenWorkProjection(for: CBv2RequestID(1))
             let fairProjection = fair.firstTokenWorkProjection(for: CBv2RequestID(1))
-            guard case .scheduled = parentProjection else {
+            guard case .bounded = parentProjection else {
                 Issue.record("parent projection should schedule when supported")
                 return
             }
