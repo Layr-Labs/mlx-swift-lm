@@ -112,9 +112,12 @@ public struct MLXOpenAIService: Sendable {
         try await streamChatCompletionFrames(request: request, frameGenerationErrors: false)
     }
 
+    /// A relay that already streams to its client can report a final format
+    /// miss instead of interrupting delivered output. Collectors omit the hook.
     public func streamChatCompletionFrames(
         request: OpenAIChatCompletionRequest,
-        frameGenerationErrors: Bool
+        frameGenerationErrors: Bool,
+        onCommittedFormatFailure: (@Sendable (ResponseFormatFailureRule) -> Void)? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
         var generationRequest = try OpenAIRequestValidation.preparedRequest(request)
@@ -133,6 +136,7 @@ public struct MLXOpenAIService: Sendable {
                 var finishReason = "stop"
                 var nextToolCallIndex = 0
                 var structuredText: String? = responseFormat?.requiresJSONOutput == true ? "" : nil
+                var emittedReasoning = false
                 var logprobs = ChatLogprobsBuffer()
                 // Engine delta index -> wire index, and calls not yet completed.
                 var streamedToolCallIndices: [Int: Int] = [:]
@@ -166,6 +170,7 @@ public struct MLXOpenAIService: Sendable {
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
                         structuredText?.append(parsed.content)
+                        if parsed.reasoningContent?.isEmpty == false { emittedReasoning = true }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         continuation.yield(
@@ -288,9 +293,16 @@ public struct MLXOpenAIService: Sendable {
                     }
                     // A token cut ends the stream with its partial text and usage.
                     if finishReason != "length", let structuredText {
-                        try OpenAIResponseFormatSupport.validateAssistantText(
-                            structuredText, for: responseFormat,
-                            hasToolCalls: nextToolCallIndex > 0)
+                        do {
+                            try OpenAIResponseFormatSupport.validateAssistantText(
+                                structuredText, for: responseFormat,
+                                hasToolCalls: nextToolCallIndex > 0)
+                        } catch MLXOpenAIServiceError.invalidResponseFormatOutput(let reason) {
+                            guard let onCommittedFormatFailure,
+                                !structuredText.isEmpty || emittedReasoning || nextToolCallIndex > 0
+                            else { throw MLXOpenAIServiceError.invalidResponseFormatOutput(reason) }
+                            onCommittedFormatFailure(.init(reason: reason, text: structuredText))
+                        }
                     }
 
                     continuation.yield(
