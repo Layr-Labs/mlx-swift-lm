@@ -20,10 +20,10 @@ enum PagedQuantizedTransfers {
         constexpr int VDATA = D * VB / 8;
         constexpr int KROW = KDATA + 8 * GROUPS;
         constexpr int VROW = VDATA + 8 * GROUPS;
-        threadgroup float k[D];
-        threadgroup float v[D];
-        threadgroup float scales[2 * GROUPS];
-        threadgroup float offsets[2 * GROUPS];
+        alignas(16) threadgroup float k[D];
+        alignas(16) threadgroup float v[D];
+        alignas(16) threadgroup float scales[2 * GROUPS];
+        alignas(16) threadgroup float offsets[2 * GROUPS];
         const int64_t key_source = (int64_t)h * keys_strides[0] + (int64_t)token * keys_strides[1] + (int64_t)d * keys_strides[2];
         const int64_t value_source = (int64_t)h * values_strides[0] + (int64_t)token * values_strides[1] + (int64_t)d * values_strides[2];
         const float raw = float(keys[key_source]);
@@ -87,6 +87,8 @@ enum PagedQuantizedTransfers {
                 vb[d] = uchar(packed);
             }
         }
+        // The threadgroup is (D, 1, 1): every thread reaches this clear.
+        threadgroup_clear(d, D, k, v, scales, offsets);
         if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         """
 
@@ -103,7 +105,7 @@ enum PagedQuantizedTransfers {
         constexpr int KROW = D * KB / 8 + 8 * (D / G);
         constexpr int VROW = D * VB / 8 + 8 * (D / G);
         const size_t row = ((size_t)page * H + h) * S + slot;
-        threadgroup float k[D];
+        alignas(16) threadgroup float k[D];
         k[d] = cbv2::quant_load<KB, D, G>(storage + row * KROW, d);
         const float value = cbv2::quant_load<VB, D, G>(storage + size_t(value_base[0]) + row * VROW, d);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -120,6 +122,8 @@ enum PagedQuantizedTransfers {
         device T* destination = const_cast<device T*>(output);
         destination[target] = T(key);
         destination[(size_t)H * count * D + target] = T(value);
+        // The threadgroup is (D, 1, 1): every thread reaches this clear.
+        threadgroup_clear(d, D, k);
         if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         """
 }
