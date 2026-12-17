@@ -125,8 +125,8 @@ extension UnitTests {
                 try scheduler.enqueue(Self.request(1, prompt: 100, maxTokens: 4))
                 try scheduler.enqueue(Self.request(2, prompt: 100, maxTokens: 4))
             }
-            var parentFirst: [[Int]] = []
-            var fairFirst: [[Int]] = []
+            var parentFirst: [[String]] = []
+            var fairFirst: [[String]] = []
             for step in 0 ..< 4 {
                 let parentPlan = parent.plan()
                 let fairPlan = fair.plan()
@@ -140,8 +140,10 @@ extension UnitTests {
                     #expect(Self.assignmentIDs(fairPlan) == [2, 1])
                     #expect(fairPlan.assignments.map(\.numTokens) == [16, 4])
                 }
-                parentFirst.append(parentPlan.assignments.map(\.numTokens))
-                fairFirst.append(fairPlan.assignments.map(\.numTokens))
+                parentFirst.append(
+                    parentPlan.assignments.map { "\($0.id.raw):\($0.numTokens)" })
+                fairFirst.append(
+                    fairPlan.assignments.map { "\($0.id.raw):\($0.numTokens)" })
                 Self.confirm(parent, parentPlan)
                 Self.confirm(fair, fairPlan)
             }
