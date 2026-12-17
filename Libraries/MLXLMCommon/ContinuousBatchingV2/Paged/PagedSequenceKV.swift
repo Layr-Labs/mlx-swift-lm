@@ -52,6 +52,15 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var reservedPages: Int
     /// Hard bound on `absoluteOffset` (from the request's maxLength).
     public let maxLength: Int
+    /// Pages of this row's reservation whose charge was transferred to a
+    /// shared-radix cache node on publication (or credited for a shared prefix
+    /// adopted from the cache). Release unreserves `reservedPages - credit`.
+    /// Zero on every ordinary row, preserving the parent byte-for-byte.
+    private(set) var sharedPageCredit: Int = 0
+    /// Token frontier through which this row's pages are shared with cache
+    /// nodes or a fork. Rollback may not cross it, so a public rollback cannot
+    /// overwrite an immutable shared page in place.
+    private(set) var sharedPrefixProtectedThrough: Int = 0
     /// The prompt length the row was admitted with (`PagedKVBackend
     /// .makeSequenceState`); nil for rows made another way. Read only by
     /// Qwen4's charged prefill mirror, which holds the prompt and nothing more.
@@ -159,6 +168,27 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     var pagesAtMaximumLength: Int {
         let pages = (maxLength + pool.config.pageSize - 1) / pool.config.pageSize
         return ringPages.map { min(pages, $0) } ?? pages
+    }
+
+    /// Transfer part of this row's reservation charge to a cache-owned node
+    /// (or record a prefix credited by the cache on adoption). The pool
+    /// reservation itself is conserved until release/eviction; this is only
+    /// the row-side bookkeeping that keeps release balanced.
+    func grantSharedPageCredit(_ pages: Int) {
+        precondition(
+            !released && pages >= 0 && sharedPageCredit + pages <= reservedPages,
+            "[PagedSequenceKV] shared page credit \(pages) exceeds reservation")
+        sharedPageCredit += pages
+    }
+
+    /// Raise the immutable shared-prefix floor after caching pages through a
+    /// page-aligned token frontier. Writes above the frontier stay private;
+    /// rollback into it is refused.
+    func protectSharedPrefix(through tokenCount: Int) {
+        guard !released, tokenCount > 0,
+            tokenCount % pool.config.pageSize == 0, tokenCount <= maxLength
+        else { return }
+        sharedPrefixProtectedThrough = max(sharedPrefixProtectedThrough, tokenCount)
     }
 
     /// Raises the reservation once the pool reserved and backed the added
@@ -452,6 +482,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             absoluteOffset - n >= frozenHighWater,
             "rollback cannot cross the frozen high-water")
+        precondition(
+            absoluteOffset - n >= sharedPrefixProtectedThrough,
+            "rollback cannot cross the protected shared prefix")
         if let base = speculativeBase {
             // Confirmed history is NOT recoverable by rewinding the counter:
             // the round's writes already overwrote the ring slots behind the
@@ -1192,7 +1225,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// handle and releases it through the normal table lifecycle.
     func adoptSharedPages(
         _ handles: [PagedKVPageHandle], storedThrough: Int, cursor: Int,
-        frozenThrough: Int
+        frozenThrough: Int, sharedReservationCredit: Int = 0,
+        protectSharedPrefixThrough: Int? = nil
     ) {
         precondition(windowSize == nil, "shared-page adoption is full-attention only")
         precondition(
@@ -1204,9 +1238,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(cursor >= 0 && cursor <= storedThrough)
         precondition(frozenThrough == 0 || frozenThrough == storedThrough)
         precondition(frozenThrough == 0 ? cursor == storedThrough : cursor <= frozenThrough)
+        precondition(
+            protectSharedPrefixThrough.map { $0 > 0 && $0 <= storedThrough } ?? true)
         for handle in handles {
             precondition(handle.group == groupKey && pool.isValid(handle))
         }
+        precondition(
+            sharedReservationCredit >= 0
+                && sharedReservationCredit <= reservedPages)
         table = handles.map(\.page)
         rebuildSegmentRefCounts()
         invalidateDevicePageTable()
@@ -1214,6 +1253,13 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         absoluteOffset = cursor
         writtenHighWater = storedThrough
         frozenHighWater = frozenThrough
+        if let protectSharedPrefixThrough {
+            sharedPrefixProtectedThrough = max(
+                sharedPrefixProtectedThrough, protectSharedPrefixThrough)
+        }
+        if sharedReservationCredit > 0 {
+            grantSharedPageCredit(sharedReservationCredit)
+        }
     }
 
     /// Imported pages have one exclusive owner. Their final page may be
@@ -1322,7 +1368,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         selectedGatherPlanVersion = -1
         invalidateDevicePageTable()
         tableVersion += 1
-        pool.unreserve([groupKey: reservedPages])
+        pool.unreserve([groupKey: reservedPages - sharedPageCredit])
         immutableCopyScratch = nil
     }
 }
