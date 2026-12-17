@@ -109,8 +109,9 @@ event arrays are sorted by name and omit unobserved entries.
 round-trip, bounds, saturation, percentile math, and disabled receipt.
 `CBv2EngineProfilerEngineTests` checks the disabled path, exact token parity
 with profiling off/on on the scripted engine harness, scope reset, the
-`complete` receipt boundary, and recorded phases/counters against the engine's
-own counters.
+`complete` flag on a post-shutdown receipt, and recorded phases/counters
+against the engine's own counters. `engineBusy` and `scopeExhausted` are
+currently source-verified only; the scripted harness does not exercise them.
 
 Host-level microbenchmark measurements of the disabled hooks and schema are in
 the W2-83 report; GPU/end-to-end engine overhead on real model weights requires
