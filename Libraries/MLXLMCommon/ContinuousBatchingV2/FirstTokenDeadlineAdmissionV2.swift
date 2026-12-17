@@ -345,6 +345,11 @@ extension SchedulerV2 {
         else {
             return .unbounded(reason: .unsupportedScheduler)
         }
+        // The projection does not model fixed-grid prefill fair share, so it
+        // refuses to forecast under the switch.
+        guard !config.fixedGridPrefillFairShare else {
+            return .unbounded(reason: .unsupportedScheduler)
+        }
         guard record(for: id) != nil else {
             return .unbounded(reason: .targetMissing)
         }

@@ -165,6 +165,14 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
+            Opt-in fixed-grid prefill fair share (`DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE`)
+            rotates the step's prompt grid slice among live plain-text prompt rows by fewest
+            slices served on a company-invariant fixed prefill grid whose cell fills the step
+            token limit. Each row keeps its own company-invariant grid cells (same partition and
+            arithmetic); decode rows keep their tokens (including speculation width), one prompt
+            row receives prompt work per plan, and a waiting row claims its first cell directly
+            on its turn. Off restores the parent plan byte for byte; unsupported rows keep the
+            parent path.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -173,6 +181,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-grid-prefill-fair-share.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
