@@ -2219,7 +2219,10 @@ final class Qwen4ExpDecoderLayer: Module {
                 branch: attnBranch, hyper: attnHyper, injection: attnInject)
             (mlpMixed, mlpHyper, mlpInject) = mlpHyperConnection(hiddenStates)
         }
-        let mlpBranch = Qwen4ExpSparseMoePrefill.apply(mlp, mlpMixed) ?? mlp(mlpMixed)
+        let mlpBranch =
+            Qwen4ExpSparseMoePrefill.apply(mlp, mlpMixed)
+            ?? Qwen4ExpMoEGroupedPrefill.apply(mlp, mlpMixed)
+            ?? mlp(mlpMixed)
         return applyHyperInjection(branch: mlpBranch, hyper: mlpHyper, injection: mlpInject)
     }
 
@@ -2412,7 +2415,9 @@ final class Qwen4ExpDecoderLayer: Module {
         guard exactMultirow, Qwen4ExpMultirow.isMultirowWindow(x) else {
             // Prompt windows (`[1, T, H]`, T > 16): the Qwen4 MoE prefill
             // dispatch (`Qwen4ExpSparseMoePrefill`), else the shared block.
-            return Qwen4ExpSparseMoePrefill.apply(mlp, x) ?? mlp(x)
+            return Qwen4ExpSparseMoePrefill.apply(mlp, x)
+                ?? Qwen4ExpMoEGroupedPrefill.apply(mlp, x)
+                ?? mlp(x)
         }
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
