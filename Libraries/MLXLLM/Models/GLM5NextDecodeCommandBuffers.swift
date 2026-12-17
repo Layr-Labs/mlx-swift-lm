@@ -19,13 +19,14 @@ public enum GLM5NextDecodeCommandBuffers {
     public static let parentOperations = 100
 
     /// `DARKBLOOM_GLM5NEXT_DECODE_CB_OPS`: operations per command buffer for
-    /// plain decode steps. Unset or unparseable keeps `parentOperations`; 0 or
-    /// less keeps MLX's defaults. Read once per process.
+    /// plain decode steps. A positive integer sets the limit; unset,
+    /// unparseable, zero or negative keeps `parentOperations`. Read once per
+    /// process.
     public static let decodeOperationsKey = "DARKBLOOM_GLM5NEXT_DECODE_CB_OPS"
     /// `DARKBLOOM_GLM5NEXT_MTP_CB_OPS`: operations per command buffer for MTP
-    /// rounds (decode and verification rows). Unset or unparseable keeps
-    /// `parentOperations`; 0 or less keeps MLX's defaults. Read once per
-    /// process.
+    /// rounds (decode and verification rows). A positive integer sets the
+    /// limit; unset, unparseable, zero or negative keeps `parentOperations`.
+    /// Read once per process.
     public static let speculativeOperationsKey = "DARKBLOOM_GLM5NEXT_MTP_CB_OPS"
 
     static func resolvedDecodeOperations(environment: [String: String]) -> Int? {

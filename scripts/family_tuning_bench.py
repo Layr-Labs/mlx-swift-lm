@@ -1,20 +1,32 @@
 #!/usr/bin/env python3
-"""ABBA TTFT/decode benchmark for the family inference tuning switches.
+"""ABBA TTFT/decode benchmark for the model-level family tuning switch.
 
-Starts its own local mlx-server for each profile (fresh process, because the
-switches are read once at first use), waits for /health, runs fixed streaming
-chat-completion requests and writes one JSON object per request to --out.
+This harness starts its own local mlx-server for each profile (fresh process,
+because the switches are read once at first use), waits for /health, runs fixed
+streaming chat-completion requests and writes one JSON object per request to
+--out.
 
-The parent profile unsets every family tuning variable in this script's table.
-The tuned profile sets the selected family's candidate variables (override with
-repeated --tuned KEY=VALUE). Default order is ABBA: parent, tuned, tuned,
-parent, repeated --runs times. This harness never talks to a running provider:
-it only stops the server process it started itself.
+Scope: mlx-server uses the single-request MLXModelContainerEngine. It reaches
+model-level switches such as DeepSeek V4's
+DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE, but it does not reach CBv2 adapters,
+MTP round drivers or the native model adapters used by Inkling 2, GLM5 Next,
+Muse Glimmer and MiMo V2.6. Those command-buffer/draft-cap switches need a CBv2
+engine benchmark runner and are rejected here rather than measured through the
+wrong engine.
+
+The parent profile unsets every family tuning variable in the table. The tuned
+profile sets the selected family's candidate variables (override with repeated
+--tuned KEY=VALUE). Default order is ABBA: parent, tuned, tuned, parent,
+repeated --runs times. The response text SHA-256 is recorded for every request
+and the summary reports whether parent and tuned text matched. This harness
+never talks to a running provider: it only stops the server process it started
+itself.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -49,6 +61,9 @@ FAMILY_PROFILES = {
         "DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE": "1",
     },
 }
+
+# Families whose switch is exercised by mlx-server's model-level forward.
+MODEL_LEVEL_FAMILIES = {"deepseek"}
 
 TUNING_KEYS = sorted(
     {
@@ -137,7 +152,6 @@ def start_server(args, env: dict[str, str]) -> subprocess.Popen:
         args.model,
         "--port",
         str(args.port),
-        "--no-prefix-cache",
         *args.server_arg,
     ]
     proc = subprocess.Popen(
@@ -181,6 +195,7 @@ def stream_request(
     completion_tokens = None
     prompt_tokens = None
     finish_reason = None
+    hasher = hashlib.sha256()
     with urllib.request.urlopen(request, timeout=args.request_timeout) as response:
         for raw in response:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -208,6 +223,7 @@ def stream_request(
                         first_content = time.perf_counter()
                     chunks += 1
                     content_chars += len(piece)
+                    hasher.update(piece.encode("utf-8"))
     ended = time.perf_counter()
     tokens = completion_tokens if completion_tokens else chunks
     ttft_ms = ((first_content if first_content is not None else ended) - started) * 1000.0
@@ -228,6 +244,7 @@ def stream_request(
         "prompt_tokens": prompt_tokens,
         "stream_chunks": chunks,
         "content_chars": content_chars,
+        "content_sha256": hasher.hexdigest(),
         "decode_tps": round(decode_tps, 3),
         "e2e_tps": round(e2e_tps, 3),
         "finish_reason": finish_reason,
@@ -237,6 +254,18 @@ def stream_request(
 
 def main() -> int:
     args = parser().parse_args()
+    if args.family not in MODEL_LEVEL_FAMILIES:
+        print(
+            f"{args.family}: mlx-server serves one request through "
+            "MLXModelContainerEngine and never reaches the CBv2 adapters, MTP "
+            "round drivers or native model adapters for Inkling 2, GLM5 Next, "
+            "Muse Glimmer or MiMo V2.6. Their command-buffer/draft-cap switches "
+            "need a CBv2 engine benchmark runner; this harness supports only "
+            "model-level switches (DeepSeek V4). Row is UNRUN.",
+            file=sys.stderr,
+        )
+        return 2
+
     tuned = dict(FAMILY_PROFILES[args.family])
     for item in args.tuned:
         key, sep, value = item.partition("=")
@@ -244,9 +273,20 @@ def main() -> int:
             print(f"invalid --tuned item: {item!r}", file=sys.stderr)
             return 2
         tuned[key] = value
-    for key in tuned:
+    for key, value in tuned.items():
         if key not in TUNING_KEYS:
             TUNING_KEYS.append(key)
+        if key.endswith("_CB_OPS"):
+            try:
+                operations = int(value)
+            except ValueError:
+                operations = 0
+            if operations > 4096:
+                print(
+                    f"warning: {key}={value} is a large command-buffer operation "
+                    "limit; measure peak GPU memory before using it",
+                    file=sys.stderr,
+                )
 
     # Fail before starting a server if the selected port is already in use.
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -288,6 +328,7 @@ def main() -> int:
                 finally:
                     stop_server(proc)
 
+    summary_hashes = {}
     for profile in ("parent", "tuned"):
         rows = [r for r in records if r["profile"] == profile]
         if not rows:
@@ -295,10 +336,17 @@ def main() -> int:
         ttft = statistics.median(r["ttft_ms"] for r in rows)
         decode = statistics.median(r["decode_tps"] for r in rows if r["decode_tps"] > 0)
         e2e = statistics.median(r["e2e_tps"] for r in rows)
+        summary_hashes[profile] = sorted({r["content_sha256"] for r in rows})
         print(
             f"{profile}: n={len(rows)} median_ttft_ms={ttft:.2f} "
             f"median_decode_tps={decode:.2f} median_e2e_tps={e2e:.2f}"
         )
+    if "parent" in summary_hashes and "tuned" in summary_hashes:
+        parity = (
+            "MATCH" if len(summary_hashes["parent"]) == 1
+            and summary_hashes["parent"] == summary_hashes["tuned"] else "MISMATCH"
+        )
+        print(f"text_parity={parity}")
     print(f"wrote {len(records)} samples to {args.out}")
     return 0
 

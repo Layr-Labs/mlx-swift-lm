@@ -12,13 +12,24 @@ import MLXLMCommon
 /// `attn_sink`; the selected branch and all arithmetic are unchanged.
 public enum DeepseekV4Tuning {
     public static let attentionSinkFlagCacheKey = "DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE"
-    public static let attentionSinkFlagCacheEnabled = FamilyInferenceTuning.isEnabled(
+
+    private static let environmentEnabled = FamilyInferenceTuning.isEnabled(
         ProcessInfo.processInfo.environment[attentionSinkFlagCacheKey])
+
+    /// Tests only: replaces the environment choice while no engine runs. Test
+    /// runs that use it must not run in parallel with model forwards (CI runs
+    /// shards with `--no-parallel`); restore nil when done.
+    nonisolated(unsafe) static var overrideForTesting: Bool?
+
+    public static var attentionSinkFlagCacheEnabled: Bool {
+        overrideForTesting ?? environmentEnabled
+    }
 }
 
 protocol DeepseekV4AttentionSinkFlagCaching: AnyObject {
     var attn_sink: MLXArray { get }
     var attnSinkNonZeroCache: Bool? { get set }
+    var attnSinkCacheLock: NSLock { get }
 }
 
 extension DeepseekV4AttentionSinkFlagCaching {
@@ -28,6 +39,8 @@ extension DeepseekV4AttentionSinkFlagCaching {
         guard cacheEnabled else {
             return attn_sink.sum().item(Float.self) != 0
         }
+        attnSinkCacheLock.lock()
+        defer { attnSinkCacheLock.unlock() }
         if let cached = attnSinkNonZeroCache { return cached }
         let value = attn_sink.sum().item(Float.self) != 0
         attnSinkNonZeroCache = value
@@ -40,6 +53,8 @@ extension DeepseekV4AttentionSinkFlagCaching {
         guard cacheEnabled,
             keys.contains(where: { $0 == "attn_sink" || $0.hasPrefix("attn_sink.") })
         else { return }
+        attnSinkCacheLock.lock()
         attnSinkNonZeroCache = nil
+        attnSinkCacheLock.unlock()
     }
 }

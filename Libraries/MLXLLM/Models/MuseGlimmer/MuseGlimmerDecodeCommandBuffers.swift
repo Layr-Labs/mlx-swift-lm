@@ -17,8 +17,9 @@ public enum MuseGlimmerDecodeCommandBuffers {
     public static let parentOperations = 100
 
     /// `DARKBLOOM_MUSE_GLIMMER_DECODE_CB_OPS`: operations per command buffer
-    /// for plain decode steps. Unset or unparseable keeps `parentOperations`;
-    /// 0 or less keeps MLX's defaults. Read once per process.
+    /// for plain decode steps. A positive integer sets the limit; unset,
+    /// unparseable, zero or negative keeps `parentOperations`. Read once per
+    /// process.
     public static let decodeOperationsKey = "DARKBLOOM_MUSE_GLIMMER_DECODE_CB_OPS"
     /// `DARKBLOOM_MUSE_GLIMMER_MTP_CB_OPS`: positive operations per command
     /// buffer for speculative rounds. Unset or non-positive keeps the parent

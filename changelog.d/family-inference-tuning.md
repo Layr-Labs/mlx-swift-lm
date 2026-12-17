@@ -15,8 +15,12 @@
   (`DARKBLOOM_INKLING2_MTP_MAX_DRAFT`); unset keeps the checkpoint block.
 - DeepSeek V4 can cache its attention-sink flag
   (`DARKBLOOM_DEEPSEEK_V4_SINK_FLAG_CACHE=1`) instead of reading
-  `attn_sink.sum().item(Float.self)` in every attention forward; parameter
-  updates invalidate the cached flag, and unset keeps the parent host read.
+  `attn_sink.sum().item(Float.self)` in every attention forward; the cache uses
+  a per-module lock, parameter updates on the model, block or MTP block
+  invalidate it, and unset keeps the parent host read.
 - Tests: `FamilyInferenceTuningTests` (unit) and `DeepseekV4SinkCacheTests`
-  (kernel); bench harness `scripts/family_tuning_bench.py`. Hardware runs are
-  UNRUN without an assigned GPU lane. Docs: `docs/family-inference-tuning.md`.
+  (kernel, including real tiny-model update/invalidation and logit parity);
+  bench harness `scripts/family_tuning_bench.py` scoped to model-level
+  DeepSeek V4 through `mlx-server` (CBv2 families need a CBv2 runner). Hardware
+  runs are UNRUN without an assigned GPU lane. Docs:
+  `docs/family-inference-tuning.md`.

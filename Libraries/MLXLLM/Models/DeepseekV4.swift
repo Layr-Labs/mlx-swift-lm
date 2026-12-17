@@ -1117,6 +1117,7 @@ private func applyOutputProjection(
 /// Uses ropeTheta=10000.
 final class LocalAttention: Module, ParameterUpdateObserving, DeepseekV4AttentionSinkFlagCaching {
     var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
 
     @discardableResult
     override func update(
@@ -1227,6 +1228,7 @@ final class CompressedAttention: Module, ParameterUpdateObserving,
     DeepseekV4AttentionSinkFlagCaching
 {
     var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
 
     @discardableResult
     override func update(
@@ -1363,6 +1365,7 @@ final class SparseCompressedAttention: Module, ParameterUpdateObserving,
     DeepseekV4AttentionSinkFlagCaching
 {
     var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
 
     @discardableResult
     override func update(

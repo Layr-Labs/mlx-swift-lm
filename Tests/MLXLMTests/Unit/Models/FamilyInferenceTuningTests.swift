@@ -11,7 +11,8 @@ extension UnitTests {
             #expect(FamilyInferenceTuning.commandBufferOperations(nil, parent: nil) == nil)
             #expect(FamilyInferenceTuning.commandBufferOperations(" 400 ", parent: 100) == 400)
             #expect(FamilyInferenceTuning.commandBufferOperations("7", parent: nil) == 7)
-            #expect(FamilyInferenceTuning.commandBufferOperations("0", parent: 100) == nil)
+            #expect(FamilyInferenceTuning.commandBufferOperations("0", parent: 100) == 100)
+            #expect(FamilyInferenceTuning.commandBufferOperations("-5", parent: 100) == 100)
             #expect(FamilyInferenceTuning.commandBufferOperations("-5", parent: nil) == nil)
             #expect(FamilyInferenceTuning.commandBufferOperations("lots", parent: 100) == 100)
             #expect(FamilyInferenceTuning.commandBufferOperations("lots", parent: nil) == nil)
@@ -48,7 +49,7 @@ extension UnitTests {
             #expect(
                 GLM5NextDecodeCommandBuffers.resolvedDecodeOperations(environment: [
                     GLM5NextDecodeCommandBuffers.decodeOperationsKey: "0"
-                ]) == nil)
+                ]) == 100)
             #expect(
                 GLM5NextDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [
                     GLM5NextDecodeCommandBuffers.speculativeOperationsKey: "250"
@@ -56,7 +57,7 @@ extension UnitTests {
             #expect(
                 GLM5NextDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [
                     GLM5NextDecodeCommandBuffers.speculativeOperationsKey: "-1"
-                ]) == nil)
+                ]) == 100)
         }
 
         @Test func museGlimmerCommandBufferSwitchesKeepTheParentSpeculativePath() {
@@ -76,6 +77,10 @@ extension UnitTests {
                 MuseGlimmerDecodeCommandBuffers.resolvedDecodeOperations(environment: [
                     MuseGlimmerDecodeCommandBuffers.decodeOperationsKey: "400"
                 ]) == 400)
+            #expect(
+                MuseGlimmerDecodeCommandBuffers.resolvedDecodeOperations(environment: [
+                    MuseGlimmerDecodeCommandBuffers.decodeOperationsKey: "0"
+                ]) == 100)
             #expect(
                 MuseGlimmerDecodeCommandBuffers.resolvedSpeculativeOperations(environment: [
                     MuseGlimmerDecodeCommandBuffers.speculativeOperationsKey: "400"
