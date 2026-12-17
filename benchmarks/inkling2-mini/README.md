@@ -52,13 +52,17 @@ DARKBLOOM_INKLING2_L0_PRECOMPUTE=1 BENCH_LABEL=ks-l0on \
 # Opt in to compile-only PR 5 prewarm hooks (default OFF)
 DARKBLOOM_PREWARM_ALL=1 BENCH_LABEL=ks-prewarm1 \
   .build/release/Inkling2ParityBench diag-parity
+
+# Verify provider kill switch overrides DARKBLOOM_PREWARM_ALL=1 back to OFF
+DARKBLOOM_PREWARM_ALL=1 DARKBLOOM_TTFT_SHAPE_WARMUP=0 BENCH_LABEL=ks-prewarm-killed \
+  .build/release/Inkling2ParityBench diag-parity
 ```
 
-Note: `parity-suite`, `diag-parity`, and `concurrency-suite` emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, missing/inactive speculation, or unstaged/unconsumed prefix cache). PR 1–5 opt-in M5 NAX, resident-memory, DSpark optimization, and prewarm switches (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_*`, `DARKBLOOM_PREWARM_ALL`) default OFF and require explicit env opt-in on bare-metal M5 runs.
+Note: `parity-suite`, `diag-parity`, and `concurrency-suite` (`SWEEP_KIND=both`) emit a final `parity_summary` JSON record and exit non-zero (`1`) if any parity check fails (`exact_parity: false`, `exact_logprobs_bits: false`, missing/inactive speculation, or unstaged/unconsumed prefix cache). `concurrency-suite` also fails closed (exit `2`) on empty/invalid `CONCURRENCY_LEVELS`, unknown `SWEEP_KIND` (only `both`, `target`, `dspark`), invalid `SWEEP_MAX_TOKENS`, or `--no-drafter` / `INKLING2_NO_DRAFTER=1` unless `SWEEP_KIND=target`; `SWEEP_KIND=dspark` emits `speculation_summary` with `token_parity_checked: false` instead of `parity_summary`. PR 1–5 opt-in M5 NAX, resident-memory, DSpark optimization, and prewarm switches (`RegNax`, lossless decode codecs, `CERTIFIED_NAX`, `L0_PRECOMPUTE`, `DSPARK_*`, `DARKBLOOM_PREWARM_ALL`) default OFF and require explicit env opt-in on bare-metal M5 runs.
 
 ### 3. Single-Stream & Concurrency Parity + Throughput Sweeps (`c=1/2/4/8`)
 
-`concurrency-suite` runs all target-only levels before loading/prewarming the drafter (keeping `physFootprintBytes()` uncontaminated), retains per-request tokens in deterministic request order (`0 ..< c`), compares DSpark against target for **every request at every `c`** (`c=1/2/4/8`), asserts speculation was active (`draftedTokens > 0 && rounds > 0`), emits per-`c` parity fields (`exact_parity`, `matched_requests`, `per_req_exact_parity`, `per_req_first_diff_idx`, per-request SHA-256 hashes) plus a final `parity_summary`, and exits non-zero (`1`) on any per-request token mismatch or inactive speculation.
+`concurrency-suite` runs all target-only levels before loading/prewarming the drafter (keeping `physFootprintBytes()` uncontaminated), retains per-request tokens in deterministic request order (`0 ..< c`), compares DSpark against target for **every request at every `c`** (`c=1/2/4/8`), asserts speculation was active (`draftedTokens > 0 && rounds > 0`), emits per-`c` parity fields (`exact_parity`, `matched_requests`, `per_req_exact_parity`, `per_req_first_diff_idx`, per-request SHA-256 hashes) plus a final `parity_summary` (`token_parity_checked: true`), and exits non-zero (`1`) on any per-request token mismatch or inactive speculation.
 
 Set `REQUIRE_NOMINAL_THERMAL=1` to wait for `ProcessInfo.processInfo.thermalState == .nominal` before each measured leg:
 

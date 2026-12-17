@@ -788,11 +788,27 @@ struct Inkling2ParityBench {
         let selfTestRequested: Bool
     }
 
+    enum SweepKind: String, Equatable {
+        case both
+        case target
+        case dspark
+    }
+
+    struct ConcurrencySuiteConfig: Equatable {
+        let levels: [Int]
+        let sweepKind: SweepKind
+        let maxTokens: Int
+    }
+
     enum CLIParseError: Error, Equatable, CustomStringConvertible {
         case missingFlagValue(String)
         case unknownFlag(String)
         case unexpectedPositional(String)
         case invalidBenchChunk(String)
+        case invalidConcurrencyLevels(String)
+        case invalidSweepKind(String)
+        case invalidSweepMaxTokens(String)
+        case drafterRequiredForConcurrencySuite(String)
 
         var description: String {
             switch self {
@@ -804,6 +820,17 @@ struct Inkling2ParityBench {
                 return "Error: unexpected positional argument '\(arg)'."
             case .invalidBenchChunk(let raw):
                 return "Error: INKLING2_BENCH_CHUNK must be a positive integer (got '\(raw)')."
+            case .invalidConcurrencyLevels(let raw):
+                return
+                    "Error: CONCURRENCY_LEVELS must be a non-empty comma-separated list of positive integers (got '\(raw)')."
+            case .invalidSweepKind(let raw):
+                return
+                    "Error: SWEEP_KIND must be one of 'both', 'target', or 'dspark' (got '\(raw)')."
+            case .invalidSweepMaxTokens(let raw):
+                return "Error: SWEEP_MAX_TOKENS must be a positive integer (got '\(raw)')."
+            case .drafterRequiredForConcurrencySuite(let kind):
+                return
+                    "Error: concurrency-suite with SWEEP_KIND=\(kind) requires the inline DSpark drafter (unset --no-drafter / INKLING2_NO_DRAFTER, or set SWEEP_KIND=target)."
             }
         }
     }
@@ -987,6 +1014,77 @@ struct Inkling2ParityBench {
             throw CLIParseError.invalidBenchChunk(raw)
         }
         return value
+    }
+
+    static func parseConcurrencySuiteConfig(
+        env: [String: String], noDrafter: Bool
+    ) throws -> ConcurrencySuiteConfig {
+        let rawSweepKind = env["SWEEP_KIND"] ?? "both"
+        let trimmedSweepKind = rawSweepKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sweepKind = SweepKind(rawValue: trimmedSweepKind) else {
+            throw CLIParseError.invalidSweepKind(rawSweepKind)
+        }
+
+        if noDrafter, sweepKind != .target {
+            throw CLIParseError.drafterRequiredForConcurrencySuite(sweepKind.rawValue)
+        }
+
+        let rawLevels = env["CONCURRENCY_LEVELS"] ?? "1,2,4,8"
+        let trimmedLevels = rawLevels.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLevels.isEmpty else {
+            throw CLIParseError.invalidConcurrencyLevels(rawLevels)
+        }
+        var levels: [Int] = []
+        for piece in trimmedLevels.split(separator: ",", omittingEmptySubsequences: false) {
+            let tok = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let val = Int(tok), val >= 1 else {
+                throw CLIParseError.invalidConcurrencyLevels(rawLevels)
+            }
+            levels.append(val)
+        }
+        guard !levels.isEmpty else {
+            throw CLIParseError.invalidConcurrencyLevels(rawLevels)
+        }
+
+        let rawMaxTok = env["SWEEP_MAX_TOKENS"] ?? "192"
+        let trimmedMaxTok = rawMaxTok.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let maxTokens = Int(trimmedMaxTok), maxTokens > 0 else {
+            throw CLIParseError.invalidSweepMaxTokens(rawMaxTok)
+        }
+
+        return ConcurrencySuiteConfig(
+            levels: levels, sweepKind: sweepKind, maxTokens: maxTokens)
+    }
+
+    static func concurrencySummaryRecord(
+        label: String, sweepKind: SweepKind, tracker: ParityFailureTracker
+    ) -> [String: Any]? {
+        switch sweepKind {
+        case .both:
+            return [
+                "kind": "parity_summary",
+                "suite": "concurrency-suite",
+                "sweep_kind": sweepKind.rawValue,
+                "label": label,
+                "token_parity_checked": true,
+                "passed": tracker.passed,
+                "failed_count": tracker.failures.count,
+                "failed_cases": tracker.failures,
+            ]
+        case .dspark:
+            return [
+                "kind": "speculation_summary",
+                "suite": "concurrency-suite",
+                "sweep_kind": sweepKind.rawValue,
+                "label": label,
+                "token_parity_checked": false,
+                "speculation_passed": tracker.passed,
+                "failed_count": tracker.failures.count,
+                "failed_cases": tracker.failures,
+            ]
+        case .target:
+            return nil
+        }
     }
 
     static func parseCLI(args: [String], env: [String: String]) throws -> CLIOptions {
@@ -1319,7 +1417,117 @@ struct Inkling2ParityBench {
                 && c2NilTracker.failures == ["concurrency/c=2:mtp_metrics=nil"],
             "nil mtpMetrics at c=2 must fail tracker with exit code 1")
 
-        // 7. Env snapshot captures INKLING2_* and INK2_*.
+        // 7. Concurrency suite config validation & summary contract fail closed.
+        do {
+            let defaults = try parseConcurrencySuiteConfig(env: [:], noDrafter: false)
+            check(
+                defaults
+                    == ConcurrencySuiteConfig(
+                        levels: [1, 2, 4, 8], sweepKind: .both, maxTokens: 192),
+                "default concurrency-suite config mismatch: \(defaults)")
+
+            let targetNoDrafter = try parseConcurrencySuiteConfig(
+                env: [
+                    "SWEEP_KIND": "target", "CONCURRENCY_LEVELS": "2, 4", "SWEEP_MAX_TOKENS": "64",
+                ],
+                noDrafter: true)
+            check(
+                targetNoDrafter
+                    == ConcurrencySuiteConfig(levels: [2, 4], sweepKind: .target, maxTokens: 64),
+                "SWEEP_KIND=target should allow --no-drafter: \(targetNoDrafter)")
+
+            let dsparkOnly = try parseConcurrencySuiteConfig(
+                env: ["SWEEP_KIND": "dspark", "CONCURRENCY_LEVELS": "4"],
+                noDrafter: false)
+            check(
+                dsparkOnly
+                    == ConcurrencySuiteConfig(levels: [4], sweepKind: .dspark, maxTokens: 192),
+                "SWEEP_KIND=dspark with drafter should parse cleanly")
+        } catch {
+            failures.append("valid concurrency-suite config threw: \(error)")
+        }
+
+        for kind in ["both", "dspark"] {
+            do {
+                _ = try parseConcurrencySuiteConfig(
+                    env: ["SWEEP_KIND": kind], noDrafter: true)
+                failures.append("SWEEP_KIND=\(kind) with noDrafter=true must throw")
+            } catch let err as CLIParseError {
+                check(
+                    err == .drafterRequiredForConcurrencySuite(kind),
+                    "unexpected error for SWEEP_KIND=\(kind) with noDrafter: \(err)")
+            } catch {
+                failures.append("wrong error type for SWEEP_KIND=\(kind) noDrafter: \(error)")
+            }
+        }
+
+        for badLevels in ["", "   ", "0", "-2", "abc", "1,foo", "1,,4", "0,4"] {
+            do {
+                _ = try parseConcurrencySuiteConfig(
+                    env: ["CONCURRENCY_LEVELS": badLevels], noDrafter: false)
+                failures.append("CONCURRENCY_LEVELS='\(badLevels)' must throw")
+            } catch let err as CLIParseError {
+                check(
+                    err == .invalidConcurrencyLevels(badLevels),
+                    "unexpected error for CONCURRENCY_LEVELS='\(badLevels)': \(err)")
+            } catch {
+                failures.append("wrong error type for CONCURRENCY_LEVELS='\(badLevels)': \(error)")
+            }
+        }
+
+        for badKind in ["", "dpsark", "all", "BOTH", "none"] {
+            do {
+                _ = try parseConcurrencySuiteConfig(
+                    env: ["SWEEP_KIND": badKind], noDrafter: false)
+                failures.append("SWEEP_KIND='\(badKind)' must throw")
+            } catch let err as CLIParseError {
+                check(
+                    err == .invalidSweepKind(badKind),
+                    "unexpected error for SWEEP_KIND='\(badKind)': \(err)")
+            } catch {
+                failures.append("wrong error type for SWEEP_KIND='\(badKind)': \(error)")
+            }
+        }
+
+        for badMaxTok in ["", "0", "-16", "abc"] {
+            do {
+                _ = try parseConcurrencySuiteConfig(
+                    env: ["SWEEP_MAX_TOKENS": badMaxTok], noDrafter: false)
+                failures.append("SWEEP_MAX_TOKENS='\(badMaxTok)' must throw")
+            } catch let err as CLIParseError {
+                check(
+                    err == .invalidSweepMaxTokens(badMaxTok),
+                    "unexpected error for SWEEP_MAX_TOKENS='\(badMaxTok)': \(err)")
+            } catch {
+                failures.append("wrong error type for SWEEP_MAX_TOKENS='\(badMaxTok)': \(error)")
+            }
+        }
+
+        let bothSummary = concurrencySummaryRecord(
+            label: "test", sweepKind: .both, tracker: c4PassTracker)
+        check(
+            (bothSummary?["kind"] as? String) == "parity_summary"
+                && (bothSummary?["token_parity_checked"] as? Bool) == true
+                && (bothSummary?["passed"] as? Bool) == true,
+            "SWEEP_KIND=both summary must emit parity_summary with token_parity_checked=true")
+
+        let dsparkSummary = concurrencySummaryRecord(
+            label: "test", sweepKind: .dspark, tracker: c4PassTracker)
+        check(
+            (dsparkSummary?["kind"] as? String) == "speculation_summary"
+                && (dsparkSummary?["token_parity_checked"] as? Bool) == false
+                && (dsparkSummary?["speculation_passed"] as? Bool) == true
+                && dsparkSummary?["passed"] == nil,
+            "SWEEP_KIND=dspark must emit speculation_summary with token_parity_checked=false, never parity_summary passed:true"
+        )
+
+        let targetSummary = concurrencySummaryRecord(
+            label: "test", sweepKind: .target, tracker: c4PassTracker)
+        check(
+            targetSummary == nil,
+            "SWEEP_KIND=target must not emit a parity_summary record")
+
+        // 8. Env snapshot captures INKLING2_* and INK2_*.
         let snap = activeInklingEnvSnapshot([
             "INKLING2_DSPARK_BITS": "4",
             "INK2_PREFILL_TUNE_GRID": "1",
@@ -1392,6 +1600,18 @@ struct Inkling2ParityBench {
             fputs("\(error)\n", stderr)
             Foundation.exit(2)
         }
+        let concurrencyConfig: ConcurrencySuiteConfig?
+        if mode == "concurrency-suite" {
+            do {
+                concurrencyConfig = try parseConcurrencySuiteConfig(
+                    env: env, noDrafter: cli.noDrafter)
+            } catch {
+                fputs("\(error)\n", stderr)
+                Foundation.exit(2)
+            }
+        } else {
+            concurrencyConfig = nil
+        }
         let modelURL = URL(fileURLWithPath: modelDirPath, isDirectory: true)
 
         let configData = try Data(contentsOf: modelURL.appendingPathComponent("config.json"))
@@ -1432,9 +1652,15 @@ struct Inkling2ParityBench {
                 model: model, modelURL: modelURL, noDrafter: cli.noDrafter, tokenizer: tokenizer,
                 label: label, chunk: chunk, env: env)
         case "concurrency-suite":
+            let cfg: ConcurrencySuiteConfig
+            if let concurrencyConfig {
+                cfg = concurrencyConfig
+            } else {
+                cfg = try parseConcurrencySuiteConfig(env: env, noDrafter: cli.noDrafter)
+            }
             try await runConcurrencySuite(
                 model: model, modelURL: modelURL, noDrafter: cli.noDrafter, tokenizer: tokenizer,
-                label: label, chunk: chunk, env: env)
+                label: label, chunk: chunk, config: cfg, env: env)
         default:
             fputs(
                 "Unknown mode '\(mode)'. Expected: describe | parity-suite | diag-parity | bench-single | concurrency-suite\n",
@@ -2104,22 +2330,20 @@ struct Inkling2ParityBench {
         tokenizer: any MLXLMCommon.Tokenizer,
         label: String,
         chunk: Int,
+        config: ConcurrencySuiteConfig,
         env: [String: String]
     ) async throws {
         let allPrompts = try concurrencyPrompts.map {
             try renderTextPrompt($0, tokenizer: tokenizer)
         }
-        let levelsStr = env["CONCURRENCY_LEVELS"] ?? "1,2,4,8"
-        let levels = levelsStr.split(separator: ",").compactMap {
-            Int($0.trimmingCharacters(in: .whitespaces))
-        }.filter { $0 >= 1 }
-        let sweepKind = env["SWEEP_KIND"] ?? "both"
-        let maxTok = Int(env["SWEEP_MAX_TOKENS"] ?? "192") ?? 192
+        let levels = config.levels
+        let sweepKind = config.sweepKind
+        let maxTok = config.maxTokens
 
         // Run all target-only concurrency levels BEFORE loading/prewarming drafter so
         // `physFootprintBytes()` is uncontaminated by drafter weights/prewarm.
         var targetTokensByLevelIndex: [Int: [[Int]]] = [:]
-        if sweepKind == "both" || sweepKind == "target" {
+        if sweepKind == .both || sweepKind == .target {
             _ = try await runSingleRequest(
                 model: model, drafter: nil, promptTokens: allPrompts[0], maxTokens: 32,
                 chunk: chunk)
@@ -2151,10 +2375,16 @@ struct Inkling2ParityBench {
             }
         }
 
-        if sweepKind == "both" || sweepKind == "dspark",
-            let drafter = try loadDrafterIfNeeded(
-                modelURL: modelURL, model: model, noDrafter: noDrafter, chunk: chunk)
-        {
+        if sweepKind == .both || sweepKind == .dspark {
+            guard
+                let drafter = try loadDrafterIfNeeded(
+                    modelURL: modelURL, model: model, noDrafter: noDrafter, chunk: chunk)
+            else {
+                fputs(
+                    "\(CLIParseError.drafterRequiredForConcurrencySuite(sweepKind.rawValue))\n",
+                    stderr)
+                Foundation.exit(2)
+            }
             var tracker = ParityFailureTracker()
             _ = try await runSingleRequest(
                 model: model, drafter: drafter, promptTokens: allPrompts[0], maxTokens: 32,
@@ -2192,7 +2422,7 @@ struct Inkling2ParityBench {
                     "peak_gib": gib(r.peakMemBytes),
                     "footprint_gib": gib(r.footprintBytes),
                 ]
-                if sweepKind == "both" {
+                if sweepKind == .both {
                     let targetTokens = targetTokensByLevelIndex[levelIdx] ?? []
                     let outcome = evaluateConcurrencyParity(
                         concurrency: c,
@@ -2213,17 +2443,14 @@ struct Inkling2ParityBench {
                 }
                 emitJSON(record)
             }
-            emitJSON([
-                "kind": "parity_summary",
-                "suite": "concurrency-suite",
-                "label": label,
-                "passed": tracker.passed,
-                "failed_count": tracker.failures.count,
-                "failed_cases": tracker.failures,
-            ])
+            if let summary = concurrencySummaryRecord(
+                label: label, sweepKind: sweepKind, tracker: tracker)
+            {
+                emitJSON(summary)
+            }
             if !tracker.passed {
                 fputs(
-                    "Concurrency parity suite FAILED (\(tracker.failures.count) check(s)): "
+                    "Concurrency \(sweepKind == .both ? "parity" : "speculation") suite FAILED (\(tracker.failures.count) check(s)): "
                         + tracker.failures.joined(separator: ", ") + "\n",
                     stderr)
                 Foundation.exit(tracker.exitCode)

@@ -150,13 +150,36 @@ extension KernelTests {
             return model
         }
 
+        private struct SpeculativeDecodeOutcome {
+            let tokens: [Int]
+            let finishReason: CBv2FinishReason?
+            let mtpMetrics: CBv2MTPMetrics?
+        }
+
+        private final class StepCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
         private static func runSpeculativeDecode(
             target: Inkling2Model,
             drafter: Inkling2DSparkDrafter,
             prompt: [Int],
             prefillChunkSize: Int,
             maxTokens: Int
-        ) async throws -> [Int] {
+        ) async throws -> SpeculativeDecodeOutcome {
             let kinds = target.cbv2LayerKinds
             let paged = try PagedKVBackend(
                 layerKinds: kinds,
@@ -185,6 +208,7 @@ extension KernelTests {
                 mtpDrafter: drafter,
                 mtpConfig: Inkling2DSparkDrafter.defaultMTPConfig(adaptive: false))
             var tokens: [Int] = []
+            var finishReason: CBv2FinishReason?
             do {
                 let stream = try engine.submit(
                     CBv2Request(
@@ -194,19 +218,24 @@ extension KernelTests {
                         maxTokens: maxTokens,
                         prefixCacheEnabled: false))
                 for await event in stream {
-                    if case .delta(_, let ts, _) = event {
+                    switch event {
+                    case .delta(_, let ts, _):
                         tokens.append(contentsOf: ts)
+                    case .finished(let reason, _):
+                        finishReason = reason
                     }
                 }
             } catch {
                 await engine.shutdown()
                 throw error
             }
+            let mtpMetrics = engine.mtpMetricsSnapshot()
             await engine.shutdown()
-            return tokens
+            return SpeculativeDecodeOutcome(
+                tokens: tokens, finishReason: finishReason, mtpMetrics: mtpMetrics)
         }
 
-        @Test("Default-OFF prewarm performs zero GPU work across all 5 hooks")
+        @Test("Default-OFF prewarm short-circuits all 5 hooks")
         func defaultOffRunsZeroGPUWork() throws {
             try Self.requireMetalDevice()
             #expect(!CBv2PrewarmAll.parseEnabled(environment: [:]))
@@ -446,50 +475,92 @@ extension KernelTests {
             let warmedBucket = 32
             let prompt = SyntheticModel.tokens(count: warmedBucket, vocabularySize: 200, seed: 55)
 
-            let baseline: (tokens: [Int], activeAfter: Int) =
-                try await CBv2PrewarmAll.$enabledOverride.withValue(false) {
-                    let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(seed: 91)
-                    let drafter = Inkling2DSparkDrafter(
-                        model: dsparkModel,
-                        target: target,
-                        requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
-                        commitsAcceptedPrefixPerRow: true)
-                    drafter.prewarm(promptRows: [warmedBucket, 64])
-                    let active = Memory.activeMemory
-                    let tokens = try await Self.runSpeculativeDecode(
-                        target: target, drafter: drafter, prompt: prompt,
-                        prefillChunkSize: warmedBucket, maxTokens: 20)
-                    return (tokens, active)
-                }
-
-            let prewarmedTokens: [Int] = try await Inkling2Model.$featuresOneCopyOverride.withValue(
-                true
-            ) {
-                try await CBv2PrewarmAll.$enabledOverride.withValue(true) {
-                    let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(seed: 91)
-                    let beforeInitActive = Memory.activeMemory
-                    let drafter = Inkling2DSparkDrafter(
-                        model: dsparkModel,
-                        target: target,
-                        requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
-                        commitsAcceptedPrefixPerRow: true)
-                    // Also verify empty promptRows clears MLX's cache without retaining buffers.
-                    drafter.prewarm(promptRows: [])
-                    drafter.prewarm(promptRows: [warmedBucket, 64, warmedBucket, -4, 99_999])
-                    let afterPrewarmActive = Memory.activeMemory
-                    #expect(
-                        afterPrewarmActive <= max(beforeInitActive, baseline.activeAfter)
-                            + (256 << 10),
-                        "prewarm must remain compile-only (beforeInit=\(beforeInitActive), baseline=\(baseline.activeAfter), after=\(afterPrewarmActive))"
-                    )
-                    return try await Self.runSpeculativeDecode(
-                        target: target, drafter: drafter, prompt: prompt,
-                        prefillChunkSize: warmedBucket, maxTokens: 20)
+            let baselineStepScope: @Sendable (() -> Void) -> Void = { body in
+                Inkling2Model.$featuresOneCopyOverride.withValue(false) {
+                    body()
                 }
             }
 
-            #expect(baseline.tokens.count == 20)
-            #expect(prewarmedTokens == baseline.tokens)
+            let baseline: (outcome: SpeculativeDecodeOutcome, activeAfter: Int) =
+                try await CBv2PrewarmAll.$enabledOverride.withValue(false) {
+                    try await EngineLoopV2.$stepTaskLocalScopeForTesting.withValue(
+                        baselineStepScope
+                    ) {
+                        let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(seed: 91)
+                        let drafter = Inkling2DSparkDrafter(
+                            model: dsparkModel,
+                            target: target,
+                            requiredVerificationMode: Inkling2DSparkDrafter.servingVerificationMode,
+                            commitsAcceptedPrefixPerRow: true)
+                        drafter.prewarm(promptRows: [warmedBucket, 64])
+                        let active = Memory.activeMemory
+                        let outcome = try await Self.runSpeculativeDecode(
+                            target: target, drafter: drafter, prompt: prompt,
+                            prefillChunkSize: warmedBucket, maxTokens: 20)
+                        return (outcome, active)
+                    }
+                }
+
+            let oneCopySteps = StepCounter()
+            let prewarmedStepScope: @Sendable (() -> Void) -> Void = { body in
+                Inkling2Model.$featuresOneCopyOverride.withValue(true) {
+                    if Inkling2Model.featuresOneCopyEnabled {
+                        oneCopySteps.increment()
+                    }
+                    body()
+                }
+            }
+
+            let prewarmed: SpeculativeDecodeOutcome =
+                try await Inkling2Model.$featuresOneCopyOverride.withValue(true) {
+                    try await CBv2PrewarmAll.$enabledOverride.withValue(true) {
+                        try await EngineLoopV2.$stepTaskLocalScopeForTesting.withValue(
+                            prewarmedStepScope
+                        ) {
+                            let (target, dsparkModel) = try Self.makeTinyTargetAndDSparkModel(
+                                seed: 91)
+                            let beforeInitActive = Memory.activeMemory
+                            let drafter = Inkling2DSparkDrafter(
+                                model: dsparkModel,
+                                target: target,
+                                requiredVerificationMode: Inkling2DSparkDrafter
+                                    .servingVerificationMode,
+                                commitsAcceptedPrefixPerRow: true)
+                            // Also verify empty promptRows clears MLX's cache without retaining buffers.
+                            drafter.prewarm(promptRows: [])
+                            drafter.prewarm(
+                                promptRows: [warmedBucket, 64, warmedBucket, -4, 99_999])
+                            let afterPrewarmActive = Memory.activeMemory
+                            #expect(
+                                afterPrewarmActive <= max(beforeInitActive, baseline.activeAfter)
+                                    + (256 << 10),
+                                "prewarm must remain compile-only (beforeInit=\(beforeInitActive), baseline=\(baseline.activeAfter), after=\(afterPrewarmActive))"
+                            )
+                            return try await Self.runSpeculativeDecode(
+                                target: target, drafter: drafter, prompt: prompt,
+                                prefillChunkSize: warmedBucket, maxTokens: 20)
+                        }
+                    }
+                }
+
+            #expect(
+                baseline.outcome.finishReason == .length || baseline.outcome.finishReason == .stop)
+            #expect(prewarmed.finishReason == .length || prewarmed.finishReason == .stop)
+            let baselineMetrics = try #require(baseline.outcome.mtpMetrics)
+            let prewarmedMetrics = try #require(prewarmed.mtpMetrics)
+            #expect(
+                baselineMetrics.rounds > 0 && baselineMetrics.draftedTokens > 0,
+                "baseline decode must actively speculate (rounds=\(baselineMetrics.rounds), drafted=\(baselineMetrics.draftedTokens))"
+            )
+            #expect(
+                prewarmedMetrics.rounds > 0 && prewarmedMetrics.draftedTokens > 0,
+                "prewarmed decode must actively speculate (rounds=\(prewarmedMetrics.rounds), drafted=\(prewarmedMetrics.draftedTokens))"
+            )
+            #expect(
+                oneCopySteps.count > 0,
+                "featuresOneCopyOverride must propagate onto EngineV2 engineQueue")
+            #expect(baseline.outcome.tokens.count == 20)
+            #expect(prewarmed.tokens == baseline.outcome.tokens)
         }
     }
 }
