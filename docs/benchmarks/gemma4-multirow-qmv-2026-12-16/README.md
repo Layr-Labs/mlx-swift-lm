@@ -1,6 +1,6 @@
 # Gemma 4 multi-row quantized projection (LM head)
 
-Date: 2026-12-16. Status: **default-off candidate; M5 unrun**.
+Date: 2026-12-16. Status: **default-off candidate; M5 per-geometry probe PASS; M5 ABBA/real-model unrun**.
 Base: `feat/qwen4-ms-cache-hits` @ `70a1522f847e706f9e9bb7052df9cfe4f2cb2d48`.
 
 ## What changes
@@ -169,18 +169,37 @@ MLX_ENABLE_TF32=0 python3 scripts/gemma4_multirow_qmv_geometry_probe.py \
 ```
 
 The script leaves the switch and weights untouched; the on arm sets
-`DARKBLOOM_GEMMA4_MULTIROW_QMV=1`, the off arm removes it. At this commit the
-Swift probe suite typechecks (`swiftc -typecheck` with the Testing macro
-plugin) and the script's CPU self-test/plan pass; the Swift GPU build and both
-hardware arms are **UNRUN** here and queued for the T3-HW M5 lane.
+`DARKBLOOM_GEMMA4_MULTIROW_QMV=1`, the off arm removes it. Local checks:
+the Swift probe suite typechecks (`swiftc -typecheck` with the Testing macro
+plugin) and the script's CPU self-test/plan pass.
+
+M5 hardware (T3-HW IMP-568, M5 Ultra macOS 27.2.1, 2026-12-16T23:44Z): the
+patch was applied clean on `e2a0439e`, debug `--build-tests` built RC0, and
+the probe script passed both arms — **on 389/389 receipt lines, exit 0,
+34.899 s; off 389/389, exit 0, 27.022 s**. The existing
+`Gemma4MultiRowQMVTests` regression passed 5 tests / 0 failures (0.680 s).
+Receipts are in the Captain artifact `handoffs/W2-11/receipts/m5/`. This is
+synthetic-tensor device parity/readiness evidence only; it is not an
+ON-enablement, real-model token parity or throughput claim. The docs-only
+wording update that records these receipts does not change tests or scripts.
+
+### Known residual (pre-existing SW-26 behavior, not fixed here)
+
+The `packed.globalScale == nil` guard in
+`Gemma4BatchDecodeProjection.linear`/`embedding` is skipped when the hook
+falls through to `supports` -> `project` -> `Gemma4MultiRowQMV.project`, which
+takes no `globalScale`; the parent `project` path ignores `globalScale` too.
+The probe's `globalScale_linear`/`globalScale_embedding` cases assert on/off
+byte parity only, not that the new route is skipped. Affine weights with a
+non-nil `globalScale` are not a serving configuration, and this unit changes
+no production code.
 
 ## Unrun items
 
-- Swift build/link and the GPU suites `Gemma4MultiRowQMVTests` and
-  `Gemma4MultiRowQMVProbeTests` on device (local typecheck only; heavy Swift
-  bundle not built on the loaded M3 host).
-- M5 readiness/parity probes, M5 ABBA, real-model token parity and the probe
-  script's `--run` receipt (no M5 or weights on this device; requested via
-  T3-HW).
+- M3 local full Swift build/link and GPU runs (typecheck + script CPU checks
+  only on the loaded M3 host); M5 build and probe/regression runs passed via
+  T3-HW above.
+- M5 ABBA timing and real-model token parity (not part of the probe suite;
+  still required before ON).
 - All-model end-to-end throughput, CI shard map registration (T6-INTEG owns
   manifests), provider forwarding and LaunchAgent allowlist.

@@ -26,8 +26,13 @@
   nil biases, `globalScale` parity, subclass override); and real-environment
   on/off rollback. `scripts/gemma4_multirow_qmv_geometry_probe.py` runs both
   arms, verifies 389 receipt lines per arm and writes a JSON/Markdown receipt;
-  its `--self-test`/`--plan` are CPU-only. GPU device runs are unrun at this
-  commit.
+  its `--self-test`/`--plan` are CPU-only. On M5 Ultra (T3-HW, 2026-12-16)
+  the debug test build passed and the probe passed both env arms (389/389
+  lines each; existing `Gemma4MultiRowQMVTests` 5/5); M5 ABBA and real-model
+  parity remain unrun. Known residual (pre-existing SW-26): the hook's
+  `globalScale == nil` guard is bypassed on fallthrough to
+  `supports`→`project`→`Gemma4MultiRowQMV.project`; the probe checks on/off
+  parity only, no production code changed.
 - The M3 Ultra Python lab harness (`scripts/gemma4_multirow_qmv_lab.py`,
   `--parity`: 252/252 bit-exact against the pinned parent `qmv` source)
   measured 1.5–1.9x (4-bit) and 3.2–3.4x (8-bit) at M=4/8 on the 262,144-row
