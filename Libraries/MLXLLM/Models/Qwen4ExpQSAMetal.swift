@@ -351,11 +351,15 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
                 gqa == 8 && qL > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
                 && outputPartitions == 1 && compactLogicalKeyTokens == nil
                 && Qwen4ExpNativeSparseGQA.keyMajorPrefillEnabled
-            // ... with both simdgroups on the real rows (the same bits).
+            // ... with both simdgroups on the real rows (the same bits), or
+            // with values staged key-major when that opt-in switch is on.
             if keyMajor,
-                let split = Qwen4ExpQSASparseSplit.attend(
+                let split = Qwen4ExpQSASparseSplitVStage.attend(
                     queries: kernelQueries, keys: keys, values: values, blocks: blocks,
                     offset: offset)
+                    ?? Qwen4ExpQSASparseSplit.attend(
+                        queries: kernelQueries, keys: keys, values: values, blocks: blocks,
+                        offset: offset)
             {
                 output = split
             } else {
