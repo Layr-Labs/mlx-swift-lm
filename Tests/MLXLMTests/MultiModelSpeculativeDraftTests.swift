@@ -56,7 +56,7 @@ private final class LockedCounter: @unchecked Sendable {
 
 @Suite(.serialized)
 struct MultiModelSpeculativeDraftTests {
-    private func fixtureProcessor(_ id: String) -> (any UserInputProcessor, PseudoWordTokenizer) {
+    private func fixtureProcessor(_ id: String) -> (TestInputProcessor, PseudoWordTokenizer) {
         let tokenizer = PseudoWordTokenizer(vocabularySize: 100)
         let processor = TestInputProcessor(
             tokenizer: tokenizer,
@@ -96,11 +96,11 @@ struct MultiModelSpeculativeDraftTests {
         let container = makeContainer("disabled-coordinator")
         let coordinator = MultiModelSpeculativeDraftCoordinator(enabled: false, limitBytes: 10_000)
         await coordinator.register(
-            slot: "main", mainModelBytes: 500, estimatedDraftBytes: 100
-        ) {
-            calls.increment()
-            return container
-        }
+            slot: "main", mainModelBytes: 500, estimatedDraftBytes: 100,
+            loader: {
+                calls.increment()
+                return container
+            })
         let statuses = await coordinator.refresh()
         #expect(statuses["main"]?.decision == .disabled)
         #expect(statuses["main"]?.reservedDraftBytes == 0)
@@ -124,18 +124,18 @@ struct MultiModelSpeculativeDraftTests {
         let coordinator = MultiModelSpeculativeDraftCoordinator(enabled: true, limitBytes: 200)
         await coordinator.register(
             slot: "a", mainModelBytes: 100, estimatedDraftBytes: 40, priority: 2,
-            measureBytes: { _ in 40 }
-        ) {
-            aCalls.increment()
-            return container
-        }
+            measureBytes: { _ in 40 },
+            loader: {
+                aCalls.increment()
+                return container
+            })
         await coordinator.register(
             slot: "b", mainModelBytes: 50, estimatedDraftBytes: 40, priority: 1,
-            measureBytes: { _ in 40 }
-        ) {
-            bCalls.increment()
-            return container
-        }
+            measureBytes: { _ in 40 },
+            loader: {
+                bCalls.increment()
+                return container
+            })
         let first = await coordinator.refresh()
         #expect(first["a"]?.decision == .created)
         #expect(first["b"]?.decision == .deferredToParent)
@@ -160,16 +160,12 @@ struct MultiModelSpeculativeDraftTests {
         let coordinator = MultiModelSpeculativeDraftCoordinator(enabled: true, limitBytes: 100)
         await coordinator.register(
             slot: "large", mainModelBytes: 40, estimatedDraftBytes: 50, priority: 2,
-            measureBytes: { _ in 80 }
-        ) {
-            container
-        }
+            measureBytes: { _ in 80 },
+            loader: { container })
         await coordinator.register(
             slot: "small", mainModelBytes: 0, estimatedDraftBytes: 40, priority: 1,
-            measureBytes: { _ in 40 }
-        ) {
-            container
-        }
+            measureBytes: { _ in 40 },
+            loader: { container })
         let statuses = await coordinator.refresh()
         #expect(statuses["large"]?.decision == .overBudgetAfterLoad)
         #expect(statuses["small"]?.decision == .created)
@@ -183,16 +179,14 @@ struct MultiModelSpeculativeDraftTests {
         let coordinator = MultiModelSpeculativeDraftCoordinator(enabled: true, limitBytes: 100)
         await coordinator.register(
             slot: "failing", mainModelBytes: 0, estimatedDraftBytes: 50, priority: 2,
-            measureBytes: { _ in 50 }
-        ) {
-            throw SpeculativeDraftCreationError(slot: "failing", reason: .loadFailed)
-        }
+            measureBytes: { _ in 50 },
+            loader: {
+                throw SpeculativeDraftCreationError(slot: "failing", reason: .loadFailed)
+            })
         await coordinator.register(
             slot: "ok", mainModelBytes: 0, estimatedDraftBytes: 50, priority: 1,
-            measureBytes: { _ in 50 }
-        ) {
-            container
-        }
+            measureBytes: { _ in 50 },
+            loader: { container })
         let statuses = await coordinator.refresh()
         #expect(statuses["failing"]?.decision == .loadFailed)
         #expect(statuses["ok"]?.decision == .created)
@@ -208,9 +202,9 @@ struct MultiModelSpeculativeDraftTests {
     @Test func coordinatedDraftPreservesParentTokensAndReportsTelemetry() async throws {
         let container = makeContainer("coordinated-generation")
         let coordinator = MultiModelSpeculativeDraftCoordinator(enabled: true, limitBytes: 10_000)
-        await coordinator.register(slot: "main", mainModelBytes: 500, estimatedDraftBytes: 100) {
-            container
-        }
+        await coordinator.register(
+            slot: "main", mainModelBytes: 500, estimatedDraftBytes: 100,
+            loader: { container })
         let created = try await coordinator.loadOrCreateDraft(for: "main")
         let draftModel = await created.perform { context in
             SendableBox(context.model)
@@ -251,10 +245,12 @@ struct MultiModelSpeculativeDraftTests {
         let calls = LockedCounter()
         let container = makeContainer("coordinated-config")
         let disabled = MultiModelSpeculativeDraftCoordinator(enabled: false, limitBytes: 10_000)
-        await disabled.register(slot: "main", mainModelBytes: 100, estimatedDraftBytes: 10) {
-            calls.increment()
-            return container
-        }
+        await disabled.register(
+            slot: "main", mainModelBytes: 100, estimatedDraftBytes: 10,
+            loader: {
+                calls.increment()
+                return container
+            })
         let disabledConfig = SpeculativeDecodingConfig(coordinator: disabled, slot: "main")
         #expect(disabledConfig.draftModel == nil)
         do {
@@ -266,10 +262,12 @@ struct MultiModelSpeculativeDraftTests {
         #expect(calls.value == 0)
 
         let enabled = MultiModelSpeculativeDraftCoordinator(enabled: true, limitBytes: 10_000)
-        await enabled.register(slot: "main", mainModelBytes: 100, estimatedDraftBytes: 10) {
-            calls.increment()
-            return container
-        }
+        await enabled.register(
+            slot: "main", mainModelBytes: 100, estimatedDraftBytes: 10,
+            loader: {
+                calls.increment()
+                return container
+            })
         let enabledConfig = SpeculativeDecodingConfig(coordinator: enabled, slot: "main")
         _ = try await enabledConfig.loadDraftModel()
         _ = try await enabledConfig.loadDraftModel()
