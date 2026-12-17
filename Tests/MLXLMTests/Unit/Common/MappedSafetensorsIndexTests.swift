@@ -254,7 +254,8 @@ extension UnitTests {
             #expect(MappedWeightResidency.isEnabled(environment: [:]))
             for value in ["0", "false", "no", "off", " FALSE ", "Off\n"] {
                 #expect(
-                    !MappedWeightResidency.isEnabled(environment: ["DARKBLOOM_MMAP_WEIGHTS": value]))
+                    !MappedWeightResidency.isEnabled(environment: ["DARKBLOOM_MMAP_WEIGHTS": value])
+                )
             }
             for value in ["", " ", "1", "true", "on", " YES "] {
                 #expect(

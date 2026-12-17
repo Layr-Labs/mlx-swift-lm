@@ -125,8 +125,9 @@ extension UnitTests {
             for raw in ["0", "false", "no", "off", " FALSE ", "Off\n"] {
                 #expect(!CBv2CheckpointRowEncodeFastPath.enabled(environment: [key: raw]))
             }
-            for raw in ["", " ", "1", "true", "yes", "on", " TRUE ", "Yes", "ON", " 1 ", "on ", "on\n"]
-            {
+            for raw in [
+                "", " ", "1", "true", "yes", "on", " TRUE ", "Yes", "ON", " 1 ", "on ", "on\n",
+            ] {
                 #expect(CBv2CheckpointRowEncodeFastPath.enabled(environment: [key: raw]))
             }
         }
