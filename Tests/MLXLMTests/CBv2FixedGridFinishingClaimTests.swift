@@ -21,7 +21,8 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
     /// grid disarms the solo stripe (EngineV2).
     private func scheduler(
         claim: Bool, partialPrefills: Int? = 1, chunk: Int = grid, budget: Int = grid,
-        companyInvariant: Bool = true, slots: Int = 6, spacing: Int = 0
+        companyInvariant: Bool = true, slots: Int = 6, spacing: Int = 0,
+        capacity: CBv2StepCapacity? = nil
     ) -> SchedulerV2 {
         var config = CBv2SchedulerConfig(
             maxConcurrentRequests: slots, maxBatchedTokensPerStep: budget,
@@ -29,7 +30,7 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         config.finishingPromptsPassPartialCap = true
         config.finishingPromptsClaimUnderFixedGrid = claim
         config.decodeStepsBetweenPrefillChunks = spacing
-        let scheduler = SchedulerV2(config: config)
+        let scheduler = SchedulerV2(config: config, capacity: capacity)
         // As the engine installs it for a company-invariant model (EngineV2).
         scheduler.fixedPrefillChunkGrid = Self.grid
         scheduler.disarmsSoloStripe = companyInvariant
@@ -95,14 +96,46 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         return (long, short)
     }
 
+    func testDemandHintsPreserveColdGridAndForecastBesideDecoder() throws {
+        for grid in [2_048, 4_096] {
+            for claim in [false, true] {
+                var config = CBv2SchedulerConfig(
+                    maxConcurrentRequests: 4, maxBatchedTokensPerStep: grid,
+                    prefillChunkSize: grid, maxConcurrentPartialPrefills: 1, enablePrefixCache: true
+                )
+                config.finishingPromptsClaimUnderFixedGrid = claim
+                config.demandedLatestCheckpointMinimumTokens = 1_024
+                let s = SchedulerV2(config: config)
+                s.fixedPrefillChunkGrid = grid
+                s.disarmsSoloStripe = true
+                s.projectsCheckpointGrid = true
+                _ = try decodingRow(s, token: 1)
+                let row = CBv2Request(
+                    id: .init(99_999), promptTokens: Array(repeating: 7, count: grid + 1_500),
+                    maxTokens: 1, cacheSalt: "tenant")
+                try s.enqueue(row)
+                for (step, count) in [grid, 1_500].enumerated() {
+                    guard case .bounded(let work, _) = s.firstTokenWorkProjection(for: row.id)
+                    else { return XCTFail("expected a bounded grid forecast") }
+                    XCTAssertEqual(work.scheduledSteps, 2 - step)
+                    let plan = s.plan()
+                    XCTAssertEqual(tokens(plan, row.id), count)
+                    CBv2SchedSim.confirm(s, plan: plan)
+                }
+            }
+        }
+    }
+
     func testForecastChargesTheHeadAndDisplacedPromptWithoutSpendingTheClaim() throws {
         let s = scheduler(claim: true)
         let (long, short) = try longThenShort(s)
         guard case .bounded(let head, _) = s.firstTokenWorkProjection(for: short.id),
             case .bounded(let displaced, _) = s.firstTokenWorkProjection(for: long.id)
         else { return XCTFail("Expected finite fixed-grid projections") }
-        XCTAssertEqual(head.scheduledSteps, 2)
-        XCTAssertEqual(head.prefillTokens, 256 + 100)
+        // Admission includes the long row's unvisited suffix even if the
+        // short row claims the next step in the actual schedule.
+        XCTAssertEqual(head.scheduledSteps, 4)
+        XCTAssertEqual(head.prefillTokens, 1_000 - 256 + 100)
         XCTAssertEqual(displaced.scheduledSteps, 4)
         XCTAssertEqual(displaced.prefillTokens, 1_000 - 256 + 100)
         XCTAssertNil(s.fixedGridFinishingClaimID)
@@ -111,8 +144,8 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         guard case .bounded(let armed, _) = s.firstTokenWorkProjection(for: short.id) else {
             return XCTFail("Expected the armed claim to fit")
         }
-        XCTAssertEqual(armed.scheduledSteps, 1)
-        XCTAssertEqual(armed.prefillTokens, 100)
+        XCTAssertEqual(armed.scheduledSteps, 3)
+        XCTAssertEqual(armed.prefillTokens, 1_000 - 512 + 100)
         XCTAssertEqual(s.fixedGridFinishingClaimID, short.id)
         XCTAssertTrue(s.finishingClaimsPassed.isEmpty)
         let steps = run(s, long: long.id, short: short.id)
@@ -387,4 +420,161 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         XCTAssertFalse(SchedulerV2.claimsWholeCell(rec, grid: 64), "two cells of 64")
         _ = long
     }
+
+    // MARK: - Live MTP decode rows (T2-B3-2)
+
+    /// The decoder and long prompt can verify on the remaining prompt turns.
+    func testClaimProjectionStaysBoundedWithSpeculationPlanner() throws {
+        let slots = 6
+        let s = scheduler(claim: true, budget: Self.grid + 3, slots: slots)
+        _ = try decodingRow(s, token: 3)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        let first = s.plan()
+        XCTAssertEqual(tokens(first, long.id), Self.grid)
+        CBv2SchedSim.confirm(s, plan: first)
+        s.speculationPlanner = { _ in 3 }
+        s.speculationDraftTokenUpperBound = 3
+        s.speculationDepthCeiling = { _ in 3 }
+        let short = try enqueue(s, length: 100, token: 9)
+        let projection = s.firstTokenWorkProjection(
+            for: short.id, mirrorsSpeculationDepth: true)
+        guard case .bounded(let work, _) = projection else {
+            return XCTFail("Expected a bounded claim projection, got \(projection)")
+        }
+        let turns = 3 + 1  // Three remaining long cells and the short claim.
+        XCTAssertEqual(work.scheduledSteps, turns)
+        XCTAssertEqual(work.prefillTokens, 1_000 - Self.grid + 100)
+        XCTAssertEqual(work.decodeTokens, turns * 2 * (1 + 3))
+    }
+
+    // MARK: - Warm prefix-reuse rows (T2-B3-3)
+
+    /// A prefix-reuse row whose whole remainder survives its plan clamp claims
+    /// one cell like a cold text prompt.
+    private func warmRecord(
+        _ s: SchedulerV2, promptLength: Int, matched: Int, maxTokens: Int = 8,
+        maximumSequenceLength: Int? = nil, nominalBytesPerToken: Int? = nil
+    ) throws -> (CBv2Request, CBv2PrefixReusePlan) {
+        let request = CBv2SchedFixtures.request(
+            prompt: Array(repeating: 4, count: promptLength), maxTokens: maxTokens)
+        try s.enqueue(request)
+        let capability = CBv2PrefixReuseCapability.derive(
+            layerKinds: CBv2SchedFixtures.tinyLayerKinds(), backend: .contiguousUnquantized)
+        let plan = try XCTUnwrap(
+            capability.plan(
+                matchedBoundary: matched,
+                maximumSequenceLength: maximumSequenceLength,
+                nominalFullKVBytesPerToken: nominalBytesPerToken))
+        let record = try XCTUnwrap(s.record(for: request.id))
+        record.prefixReusePlan = plan
+        record.numComputedTokens = plan.replayStart
+        return (request, plan)
+    }
+
+    func testWarmPrefixReuseTargetProjectsBounded() throws {
+        let s = scheduler(claim: true)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        let (target, plan) = try warmRecord(s, promptLength: 1_000, matched: 768)
+        XCTAssertEqual(plan.replayStart, 768, "the complete-checkpoint resume cursor")
+        let projection = s.firstTokenWorkProjection(for: target.id)
+        guard case .bounded(let work, _) = projection else {
+            return XCTFail("Expected a bounded warm-prefix projection, got \(projection)")
+        }
+        XCTAssertEqual(work.prefillTokens, 1_000 - Self.grid + 232)
+        // Live scheduling runs just one long cell before the warm claim.
+        let second = s.plan()
+        XCTAssertEqual(tokens(second, long.id), Self.grid)
+        CBv2SchedSim.confirm(s, plan: second)
+        XCTAssertEqual(s.fixedGridFinishingClaimID, target.id)
+        let claimPlan = s.plan()
+        XCTAssertEqual(tokens(claimPlan, target.id), 232, "the warm remainder claims its cell")
+        XCTAssertEqual(tokens(claimPlan, long.id), 0, "the long prompt's cell waits one step")
+        CBv2SchedSim.confirm(s, plan: claimPlan)
+        XCTAssertTrue(promptDone(s, target.id))
+    }
+
+    func testPrefixReusingClaimNeedsAWholeClampedRemainder() throws {
+        let s = scheduler(claim: true)
+        let (target, plan) = try warmRecord(s, promptLength: 1_000, matched: 768)
+        let rec = try XCTUnwrap(s.record(for: target.id))
+        XCTAssertTrue(SchedulerV2.claimsWholeCell(rec, grid: Self.grid))
+        var forced = plan
+        forced.recurrentChunkSize = 232
+        forced.recurrentPromptLength = 1_000
+        rec.prefixReusePlan = forced
+        XCTAssertTrue(
+            SchedulerV2.claimsWholeCell(rec, grid: Self.grid),
+            "a recurrent stride equal to the remainder keeps the cell whole")
+        forced.recurrentChunkSize = 200
+        rec.prefixReusePlan = forced
+        XCTAssertFalse(
+            SchedulerV2.claimsWholeCell(rec, grid: Self.grid),
+            "a recurrent stride shorter than the remainder truncates it")
+    }
+
+    func testClaimedReuseRowRecordsItsAloneReuseChunkSize() throws {
+        let s = scheduler(claim: true)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        let (warm, plan) = try warmRecord(s, promptLength: 1_000, matched: 768)
+        var forced = plan
+        forced.recurrentChunkSize = 232
+        forced.recurrentPromptLength = 1_000
+        let rec = try XCTUnwrap(s.record(for: warm.id))
+        rec.prefixReusePlan = forced
+        var claimed: Int?
+        for _ in 0 ..< 4 where claimed == nil {
+            let p = s.plan()
+            if tokens(p, warm.id) == 232 {
+                claimed = s.record(for: warm.id)?.plannedPrefillChunkSize
+            }
+            CBv2SchedSim.confirm(s, plan: p)
+        }
+        XCTAssertEqual(try XCTUnwrap(claimed, "the warm row never claimed"), 232)
+        _ = long
+    }
+
+    func testPrefixReusingClaimReservesReuseBytes() throws {
+        let capacity = FixedGridClaimRecordingCapacity()
+        let s = scheduler(claim: true, capacity: capacity)
+        let long = try enqueue(s, length: 1_000, token: 5)
+        CBv2SchedSim.confirm(s, plan: s.plan())
+        let (warm, plan) = try warmRecord(
+            s, promptLength: 1_000, matched: 768, maximumSequenceLength: 768,
+            nominalBytesPerToken: 0)
+        let rec = try XCTUnwrap(s.record(for: warm.id))
+        let expectedTokens = rec.capacityTokensForChunk(start: 768, count: 232)
+        let expectedBytes = plan.capacityBytesForChunk(start: 768, count: 232)
+        XCTAssertGreaterThan(expectedBytes, 0, "the fixture plan charges native KV bytes")
+        var claimed = false
+        for _ in 0 ..< 4 where !claimed {
+            let p = s.plan()
+            claimed = tokens(p, warm.id) == 232
+            CBv2SchedSim.confirm(s, plan: p)
+        }
+        XCTAssertTrue(claimed)
+        XCTAssertTrue(
+            capacity.reserves.contains { $0.tokens == expectedTokens && $0.bytes == expectedBytes },
+            "got \(capacity.reserves)")
+        _ = long
+    }
+}
+
+private final class FixedGridClaimRecordingCapacity: CBv2StepCapacity {
+    private(set) var reserves: [(tokens: Int, bytes: Int)] = []
+
+    func reserve(id: CBv2RequestID, additionalTokens: Int) throws {
+        reserves.append((additionalTokens, 0))
+    }
+
+    func reserve(id: CBv2RequestID, additionalTokens: Int, additionalBytes: Int) throws {
+        reserves.append((additionalTokens, additionalBytes))
+    }
+
+    func unreserve(id: CBv2RequestID, tokens: Int) {}
+
+    func releaseAll(id: CBv2RequestID) {}
+
+    func hasHeadroom(additionalTokens: Int) -> Bool { true }
 }

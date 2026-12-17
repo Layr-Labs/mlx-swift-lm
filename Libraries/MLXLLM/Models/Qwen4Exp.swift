@@ -12,6 +12,31 @@ import MLXNN
 
 // MARK: - Configuration
 
+struct Qwen4CheckpointPolicy {
+    let grid: Bool
+    let dualTier: Bool
+    let tailCodec: Bool
+    let trim: Bool
+    let shortPrime: Bool
+    let restoreHostHistory: Bool
+
+    init(
+        modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        let qualified = Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+        func enabled(_ key: String) -> Bool {
+            qualified && Qwen4ExpInexactOptIn.isEnabled(key, environment: environment)
+        }
+        grid = enabled("DARKBLOOM_QWEN4_CHECKPOINT_GRID")
+        dualTier = enabled("DARKBLOOM_QWEN4_CHECKPOINT_DUAL_TIER")
+        tailCodec = enabled("DARKBLOOM_QWEN4_MTP_TAIL_V2")
+        trim = tailCodec && enabled("DARKBLOOM_QWEN4_MTP_TRIM_BACKLOG")
+        shortPrime = enabled("DARKBLOOM_QWEN4_MTP_SHORT_PRIME")
+        restoreHostHistory = enabled("DARKBLOOM_QWEN4_MTP_RESTORE_HOST")
+    }
+}
+
 public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public var modelType: String = "qwen4_exp_text"
     public var hiddenSize: Int = 2560
@@ -292,7 +317,20 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         return CBv2RecurrentStateSpec(layers: layers)
     }
 
+    static let defaultM5MixedPrefillLayers = 0
+
+    var isQwen4A3B: Bool {
+        (modelType == "qwen4_moe_text" || modelType == "qwen4_moe")
+            && hiddenSize == 2048 && hiddenLayers == CBv2PrefillLayerSlice.a3bLayerCount
+            && numExperts == 256
+            && numExpertsPerTok == 8
+    }
+
     public var cbv2Capabilities: CBv2ModelCapabilities {
+        cbv2Capabilities(gpu: Qwen4ExpInexactOptIn.gpuName)
+    }
+
+    func cbv2Capabilities(gpu: String) -> CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.initialRecurrentTarget
         // Lightning MTP is a native CBv2 seam (Fusion Qwen4ExpMTPModule).
         // Compact GDN replay stays off so PLE and GDN share captured stacks.
@@ -311,6 +349,17 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         capabilities.prefillPartitionIgnoresCompany =
             Qwen4ExpMultirow.isEnabled(modelType: modelType)
             && Qwen4ExpMultirow.companyInvariantPrefill
+        let checkpoints = Qwen4CheckpointPolicy(modelType: modelType, gpu: gpu)
+        capabilities.authenticatesCheckpointGrid =
+            capabilities.prefillPartitionIgnoresCompany && checkpoints.grid
+        capabilities.dualTierCheckpoints = checkpoints.dualTier
+        if capabilities.prefillPartitionIgnoresCompany, isQwen4A3B {
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
+            let qualified = Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
+            let layers =
+                raw.map { Int($0) ?? 0 } ?? (qualified ? Self.defaultM5MixedPrefillLayers : 0)
+            capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
+        }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
         capabilities.topKFirstDrawVocabulary =
             Qwen4ExpTopKFirstDraw.applies(modelType: modelType) ? vocabularySize : 0
@@ -996,6 +1045,8 @@ final class Qwen4ExpAttention: Module {
     /// Sparse prompt tiles shrink past 128K keys to bound their scores
     /// (`Qwen4ExpGatheredQSA.scoreTileApplies`: `qwen4_moe` by default).
     let scoreTile: Bool
+    let inexactPrefill: Bool
+    let cachePolicy: Qwen4CachePolicy
     /// Mirror-less prompt chunks gather one bounded range and end the layer
     /// (`Qwen4ExpPrefillMirror.boundedGatherApplies`: `qwen4_moe` by default).
     let boundedPrefillGather: Bool
@@ -1025,6 +1076,7 @@ final class Qwen4ExpAttention: Module {
     /// Sparse windows of at most eight query rows select their blocks with
     /// `Qwen4ExpDecodeSelector` (`qwen4_moe`).
     let decodeSelector: Bool
+    let selectorV2: Bool
     /// Sparse windows copy their selected K/V rows with one slot-computing
     /// gather (`Qwen4ExpCompactQSA.fusedGatherEnvFlag`, `qwen4_moe`).
     let fusedGather: Bool
@@ -1043,6 +1095,7 @@ final class Qwen4ExpAttention: Module {
     /// Exact multirow sparse decode rows attend in one batched launch pair
     /// (`Qwen4ExpBatchedSparseQSA`, `qwen4_moe` by default).
     let batchedSparseRows: Bool
+    let batchedSparseVerify: Bool
     /// ... and select their blocks in one score and one top-k launch
     /// (`Qwen4ExpBatchedSparseSelect`, `qwen4_moe` by default).
     let batchedSparseSelect: Bool
@@ -1073,12 +1126,17 @@ final class Qwen4ExpAttention: Module {
         self.tileProjectionFold = Qwen4ExpTileQMV.qsaFoldApplies(modelType: args.modelType)
         self.batchedQSAEnabled = Qwen4ExpBatchedQSA.isEnabled() || exactMultirow
         self.decodeSelector = Qwen4ExpDecodeSelector.applies(modelType: args.modelType)
+        self.selectorV2 =
+            args.indexerCompressRatio == Qwen4ExpNativeIndexer.maskRatio
+            && Qwen4ExpDecodeSelector.usesV2(modelType: args.modelType)
         self.fusedGather = Qwen4ExpCompactQSA.fusedGatherApplies(modelType: args.modelType)
         self.decodeCore = Qwen4ExpDecodePV.applies(modelType: args.modelType)
         self.decodeQK = Qwen4ExpDecodePV.qkApplies(modelType: args.modelType)
         self.pooledIncrementalDecode = Qwen4ExpPooledIndex.decodeEnabled(modelType: args.modelType)
         self.releasesPrefillMirror = Qwen4ExpPrefillMirror.releaseApplies(modelType: args.modelType)
         self.scoreTile = Qwen4ExpGatheredQSA.scoreTileApplies(modelType: args.modelType)
+        self.inexactPrefill = Qwen4ExpInexactOptIn.qualified(modelType: args.modelType)
+        self.cachePolicy = Qwen4CachePolicy(modelType: args.modelType)
         self.boundedPrefillGather = Qwen4ExpPrefillMirror.boundedGatherApplies(
             modelType: args.modelType)
         self.chargedPrefillMirror = Qwen4ExpPrefillMirror.chargedApplies(modelType: args.modelType)
@@ -1087,12 +1145,25 @@ final class Qwen4ExpAttention: Module {
         self.prefillGatherViews = Qwen4ExpPrefillMirror.gatherViewsApplies(
             modelType: args.modelType)
         self.compactVerify = Qwen4ExpCompactQSA.compactVerifyApplies(modelType: args.modelType)
+        let gpu = Qwen4ExpInexactOptIn.gpuName
+        func maxAllows(_ flag: String) -> Bool {
+            gpu != "Apple M5 Max"
+                || Qwen4CachePolicy.sparseEnabled(
+                    flag, modelType: args.modelType, gpu: gpu,
+                    environment: Qwen4ExpEnvironment.snapshot)
+        }
         self.batchedSparseRows =
-            exactMultirow && Qwen4ExpBatchedSparseQSA.applies(modelType: args.modelType)
+            exactMultirow && maxAllows(Qwen4ExpBatchedSparseQSA.environmentKey)
+            && Qwen4ExpBatchedSparseQSA.applies(modelType: args.modelType)
         self.batchedSparseSelect =
-            batchedSparseRows && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
+            decodeSelector && batchedSparseRows
+            && maxAllows(Qwen4ExpBatchedSparseSelect.environmentKey)
+            && Qwen4ExpBatchedSparseSelect.applies(modelType: args.modelType)
+        self.batchedSparseVerify =
+            selectorV2 && cachePolicy.gather && Qwen4ExpBatchedSparseQSA.verifyEnabled()
         self.wideSparseSelect =
-            batchedSparseSelect && Qwen4ExpWideSelect.applies(modelType: args.modelType)
+            selectorV2 && batchedSparseSelect && gpu == "Apple M5 Ultra"
+            && Qwen4ExpWideSelect.applies(modelType: args.modelType)
         self.denseDecodeRead = Qwen4ExpDenseDecodeRead.applies(modelType: args.modelType)
         self.denseRowsRead = Qwen4ExpDenseRowsRead.applies(modelType: args.modelType)
         self.asyncIndexerRelease = Qwen4ExpAsyncIndexerRelease.applies(modelType: args.modelType)
@@ -1177,6 +1248,7 @@ final class Qwen4ExpAttention: Module {
                 || ((batchedQSAEnabled ?? self.batchedQSAEnabled)
                     && B <= maximumBatchRows),
             "Qwen4 multirow QSA requires the explicit experimental batching capability")
+        cachePolicy.bind(cache)
         // Decode and verification windows end their rows' prefill mirrors
         // before any K/V write (`Qwen4ExpPrefillMirror.release`).
         if releasesPrefillMirror { Qwen4ExpPrefillMirror.release(cache, rows: L) }
@@ -1241,18 +1313,22 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure("Qwen4 batched QSA requires request-owned sparse cache views")
             }
             let scope = rowProvider.qwen4BeginBatchScope()
+            for view in scope.caches { cachePolicy.bind(view) }
             precondition(scope.caches.count == B, "Qwen4 QSA batch/cache row mismatch")
             let indexProjection = (folded?[3] ?? qwen4Linear(indexer.indexQKProj, x)).reshaped(
                 B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim)
             var rows: [MLXArray] = []
             rows.reserveCapacity(B)
             var bankAttended = false
-            // Decode rows past the budget defer their attention to one batched
-            // launch pair (`Qwen4ExpBatchedSparseQSA`, this call's collector).
+            // Decode and MTP verify rows (L = 1 ... 6) past the budget defer
+            // their attention to one batched launch pair
+            // (`Qwen4ExpBatchedSparseQSA`, this call's collector).
             let sparseRows =
-                batchedSparseRows && L == 1 && maximumBatchRows == Qwen4ExpMultirow.maximumRows
+                batchedSparseRows
+                    && Qwen4ExpBatchedSparseQSA.batches(width: L, verify: batchedSparseVerify)
+                    && maximumBatchRows == Qwen4ExpMultirow.maximumRows
                 ? Qwen4ExpBatchedSparseQSA.Collector(
-                    rows: B, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
+                    rows: B, width: L, selects: batchedSparseSelect, wide: wideSparseSelect) : nil
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache,
                 views: scope.caches, positionIds: positionIds, indexProjection: indexProjection,
@@ -1663,7 +1739,7 @@ final class Qwen4ExpAttention: Module {
                 applyIndexRope: { states, positions in
                     self.applyIndexRope(states, positions: positions)
                 },
-                decodeSelector: decodeSelector, fusedGather: fusedGather,
+                decodeSelector: decodeSelector, selectorV2: selectorV2, fusedGather: fusedGather,
                 decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
                 decodeQK: Qwen4ExpDecodePV.coreApplies(decodeQK, batchedRow: batchedRow),
                 incrementalDecode: pooledIncrementalDecode, compactVerify: compactVerify)
@@ -1776,7 +1852,7 @@ final class Qwen4ExpAttention: Module {
                 indexKeyNorm: indexKeyNorm,
                 applyIndexRope: applyIndexRope,
                 pooledIndexKeys: pooled,
-                scoreTile: scoreTile)
+                scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2)
             Qwen4ExpQSALayerSync.afterAttend(output, keyTokens: views[0].keys.dim(2))
             if boundedPrefillGather, let gathersBefore,
                 (cache as? PagedLayerCache)?.prefillHistoryGathers != gathersBefore
@@ -1824,7 +1900,8 @@ final class Qwen4ExpAttention: Module {
                     headDim: headDim,
                     indexerHeadDim: indexer.headDim,
                     compressRatio: indexer.compressRatio,
-                    tokenBudget: indexer.tokenBudget)
+                    tokenBudget: indexer.tokenBudget,
+                    decodeSelector: selectorV2)
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
         }
@@ -1882,10 +1959,14 @@ final class Qwen4ExpAttention: Module {
             headDim == Qwen4ExpBatchedSparseQSA.headDim
         else { return (0, 0) }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(qNorm.weight.dtype)
-        let rows = Qwen4ExpBatchedSparseQSA.preCheck(gqa: attentionHeads / kvHeads, dtypes: [dtype])
+        let rows = Qwen4ExpBatchedSparseQSA.preCheck(
+            gqa: attentionHeads / kvHeads, dtypes: [dtype], verify: batchedSparseVerify)
         guard batchedSparseSelect else { return rows }
-        let select = Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [dtype])
-        let wide = wideSparseSelect ? Qwen4ExpWideSelect.preCheck(dtypes: [dtype]) : (0, 0)
+        let select = Qwen4ExpBatchedSparseSelect.preCheck(
+            dtypes: [dtype], verify: batchedSparseVerify)
+        let wide =
+            wideSparseSelect
+            ? Qwen4ExpWideSelect.preCheck(dtypes: [dtype], verify: batchedSparseVerify) : (0, 0)
         return (
             rows.checked + select.checked + wide.0, rows.failed + select.failed + wide.1
         )
@@ -2145,7 +2226,8 @@ final class Qwen4ExpDecoderLayer: Module {
             _linearAttn.wrappedValue = Qwen35GatedDeltaNet(
                 bridge, qkNormalization: .qwen4L2, outputGate: try args.recurrentOutputGate(),
                 qwen4Tile: Qwen4ExpTileQMV.applies(modelType: args.modelType),
-                qwen4NarrowTile: Qwen4ExpNarrowQMV.applies(modelType: args.modelType))
+                qwen4NarrowTile: Qwen4ExpNarrowQMV.applies(modelType: args.modelType),
+                inexactPrefill: Qwen4ExpInexactOptIn.qualified(modelType: args.modelType))
         } else {
             _selfAttn.wrappedValue = Qwen4ExpAttention(args)
         }
@@ -2496,12 +2578,17 @@ final class Qwen4ExpTextModelInner: Module {
         precondition(
             caches.count == layers.filter({ !$0.isLinear }).count,
             "Qwen4 CBv2 requires only QSA caches")
-        var hiddenStates = Qwen4ExpDecodeProfile.stage("embed+mask") {
-            embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
-        }
+        let slice = recurrentState.first?.layerSlice
+        var hiddenStates =
+            slice?.pending?.0
+            ?? Qwen4ExpDecodeProfile.stage("embed+mask") {
+                embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
+            }
         let layerSubmission = Qwen4ExpLayerSubmission.plan(
             batchSize: inputs.dim(0), sequenceWidth: inputs.dim(1),
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
+            positionsAreCanonicalText: Qwen4ExpTextPositions.isReadbackFreeText(
+                positionIds, length: inputs.dim(1)),
             caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1)
         var attentionIndex = 0
         // A layer's MLP injection runs inside the next layer's attention mixer
@@ -2512,7 +2599,22 @@ final class Qwen4ExpTextModelInner: Module {
             Qwen4ExpDecodeProfile.dumpDirectory == nil
             || Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         var residual = Qwen4ExpDecoderLayer.Residual.hidden(hiddenStates)
-        for (modelLayerIndex, layer) in layers.enumerated() {
+        if let slice, let pending = slice.pending {
+            residual = .pending(branch: pending.0, hyper: pending.1, injection: pending.2)
+            attentionIndex = slice.attention
+            slice.pending = nil
+        }
+        let first = slice?.next ?? 0
+        for modelLayerIndex in first ..< layers.count {
+            if let slice, modelLayerIndex - first >= slice.limit,
+                case .pending(let branch, let hyper, let injection) = residual
+            {
+                slice.pending = (branch, hyper, injection)
+                slice.next = modelLayerIndex
+                slice.attention = attentionIndex
+                return branch
+            }
+            let layer = layers[modelLayerIndex]
             let attentionCache: (any CBv2AttendingLayerCache)?
             if layer.isLinear {
                 attentionCache = nil
@@ -2867,6 +2969,187 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         prepareHCSelfChecks()
         prepareNarrowTileSelfChecks()
         prepareSparseRowsSelfChecks()
+        prepareConcurrentMTPKernels()
+    }
+
+    /// `DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS`: on unless `0/false/no/off`.
+    /// Read once.
+    static let prepareMTPKernelsEnabled: Bool = preparesMTPKernels(
+        environment: Qwen4ExpEnvironment.snapshot)
+
+    static func preparesMTPKernels(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_PREPARE_MTP_KERNELS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    /// Decode rows the MTP warm-ups cover: every cohort that drafts under the
+    /// default cap (`moeDefaultCohortMaximumRows`, one to four rows). Larger
+    /// cohorts (cap raised or removed) compile on first use.
+    static var preparedCohortRows: Int {
+        Qwen4ExpInlineMTPAssistant.moeDefaultCohortMaximumRows - 1
+    }
+
+    /// Pre-compiles the bounded Metal kernels hit on solo and concurrent MTP
+    /// verify/draft paths so cold Metal pipeline caches (fresh signed binaries,
+    /// sandboxed runs) do not stall live generation for several seconds.
+    func prepareConcurrentMTPKernels() {
+        guard Self.prepareMTPKernelsEnabled,
+            configuration.modelType.hasPrefix("qwen4_moe"),
+            Device.defaultDevice().deviceType == .gpu
+        else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var warmed: [MLXArray] = []
+        let dtype = Qwen4ExpActivation.hiddenDType(from: model.embedTokens)
+        // Cohort shapes only where exact multirow decodes several rows.
+        let cohortRows = model.exactMultirow ? Self.preparedCohortRows : 1
+
+        // 1. GDN fused window step (B=1 solo & B>1 multirow rows, S=1...4).
+        if let gdn = model.layers.first(where: { $0.linearAttn != nil })?.linearAttn {
+            let channels = (2 * gdn.numKHeads + gdn.numVHeads) * 128
+            let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
+            let ssmOne = MLXArray.zeros([1, gdn.numVHeads, 128, 128], dtype: .float32)
+            let ssmTwo = [ssmOne, ssmOne]
+            Qwen4ExpGDNVecState.$scope.withValue(
+                Qwen4ExpGDNVecState.applies(modelType: configuration.modelType)
+            ) {
+                for steps in 1 ... 4 {
+                    let qkv1 = MLXArray.zeros([1, steps, channels], dtype: .bfloat16)
+                    let z1 = MLXArray.zeros([1, steps, gdn.numVHeads, 128], dtype: .bfloat16)
+                    let ab1 = MLXArray.zeros([1, steps, gdn.numVHeads], dtype: .bfloat16)
+                    let conv1 = MLXArray.zeros([1, 3, channels], dtype: .bfloat16)
+                    if let out = Qwen4ExpGDNFusedStep.apply(
+                        qkv: qkv1, z: z1, a: ab1, b: ab1, convState: conv1,
+                        convWeight: gdn.conv1d.weight, ssm: ssmOne, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads)
+                    {
+                        warmed.append(out.normed)
+                    }
+                    guard cohortRows > 1 else { continue }
+                    let qkv2 = MLXArray.zeros([2, steps, channels], dtype: .bfloat16)
+                    let z2 = MLXArray.zeros([2, steps, gdn.numVHeads, 128], dtype: .bfloat16)
+                    let ab2 = MLXArray.zeros([2, steps, gdn.numVHeads], dtype: .bfloat16)
+                    let conv2 = MLXArray.zeros([2, 3, channels], dtype: .bfloat16)
+                    if let out = Qwen4ExpGDNFusedStep.apply(
+                        qkv: qkv2, z: z2, a: ab2, b: ab2, convState: conv2,
+                        convWeight: gdn.conv1d.weight, ssmRows: ssmTwo, aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads)
+                    {
+                        warmed.append(out.normed)
+                    }
+                }
+            }
+        }
+
+        // 2. PLE shard gather (window = 1...4) and n-gram ID kernel.
+        if let ple = model.layers.first(where: { $0.ple != nil })?.ple {
+            let hcHidden = configuration.hcCount * configuration.hiddenSize
+            for batch in 1 ... cohortRows {
+                for width in 1 ... 4 {
+                    let y = ple(
+                        MLXArray.zeros([batch, width, hcHidden], dtype: dtype),
+                        inputIds: MLXArray.zeros([batch, width], dtype: .int32))
+                    warmed.append(y)
+                }
+            }
+        }
+
+        // 3. Hyper-connection fused kernels (solo T=1 and grouped T>1, with & without residual).
+        if let layer = model.layers.first {
+            let h = configuration.hiddenSize
+            let hc = configuration.hcCount
+            let hcHidden = hc * h
+            for (b, t) in [(1, 1), (1, 2), (2, 1), (2, 2)] where b <= cohortRows {
+                let hyper = MLXArray.zeros([b, t, hcHidden], dtype: dtype)
+                let (attnMixed, _, _) = layer.attnHyperConnection(hyper)
+                warmed.append(attnMixed)
+                let branch = MLXArray.zeros([b, t, h], dtype: dtype)
+                let injection = MLXArray.ones([b, t, hc], dtype: dtype)
+                if layer.mlpHyperConnection.canInjectThenProject(
+                    branch: branch, hyper: hyper, injection: injection)
+                {
+                    let (_, mlpMixed, _) = layer.mlpHyperConnection.injectThenProject(
+                        branch: branch, hyper: hyper, injection: injection)
+                    warmed.append(mlpMixed)
+                }
+            }
+        }
+
+        // 4. MoE routed decode/verify folds and router GEMV (B = 1 ... 4 rows of
+        // widths 1 ... 4: 1 ... 16 token rows).
+        if let moe = model.layers.first?.mlp {
+            let h = configuration.hiddenSize
+            for batch in 1 ... cohortRows {
+                for width in 1 ... 4 {
+                    let x = MLXArray.zeros([batch, width, h], dtype: dtype)
+                    let y = SwitchGLUSortScope.$minimumAssignments.withValue(
+                        batch > 1 ? Int.max : nil
+                    ) {
+                        moe(x)
+                    }
+                    warmed.append(y)
+                }
+            }
+        }
+
+        // 5. Draft vocabulary prefix QMV (solo rows=1 & multi-token rows=2,4,8) & TopTwo.
+        if let head = lmHead as? QuantizedLinear, head.mode == .affine, head.bias == nil,
+            let biases = head.biases
+        {
+            let h = configuration.hiddenSize
+            for tier in Qwen4ExpInlineMTPAssistant.qwen4MoEDraftVocabularyTiers
+            where tier < head.weight.dim(0) {
+                let w = head.weight[0 ..< tier]
+                let s = head.scales[0 ..< tier]
+                let b = biases[0 ..< tier]
+                if let y1 = Qwen4ExpAffineQMV.tryMatmul(
+                    x: MLXArray.zeros([1, 1, h], dtype: dtype),
+                    weight: w, scales: s, biases: b,
+                    bits: head.bits, groupSize: head.groupSize,
+                    multiToken: false, tile: false)
+                {
+                    warmed.append(y1)
+                }
+                for rows in [2, 4, 8] where cohortRows > 1 {
+                    if let y = Qwen4ExpAffineQMV.tryMatmul(
+                        x: MLXArray.zeros([rows, 1, h], dtype: dtype),
+                        weight: w, scales: s, biases: b,
+                        bits: head.bits, groupSize: head.groupSize,
+                        multiToken: true,
+                        multiTokenRows: Qwen4ExpMultirowHead.rowsPerSimdgroup,
+                        tile: false)
+                    {
+                        warmed.append(y)
+                    }
+                }
+            }
+            if let yFull = Qwen4ExpAffineQMV.tryMatmul(
+                x: MLXArray.zeros([1, 1, h], dtype: dtype),
+                weight: head.weight, scales: head.scales, biases: biases,
+                bits: head.bits, groupSize: head.groupSize,
+                multiToken: false, tile: false)
+            {
+                warmed.append(yFull)
+            }
+            for batch in [1, 2] where batch <= cohortRows {
+                let topTwo = cbv2MTPTopTwo(
+                    MLXArray.zeros([batch, 2, head.weight.dim(0)], dtype: dtype))
+                warmed.append(topTwo.ids)
+                warmed.append(topTwo.values)
+            }
+        }
+
+        if !warmed.isEmpty {
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            eval(warmed)
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            let message =
+                "[qwen4-mtp-prepare] pre-warmed \(warmed.count) bounded MTP/multirow pipelines,"
+                + " \(String(format: "%.0f", ms)) ms\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
     }
 
     /// The batched sparse rows' self-check (`Qwen4ExpBatchedSparseQSA`; one
@@ -3420,6 +3703,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false)
+        if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             model.hyperConnectionMixer.mix(residual)
         }

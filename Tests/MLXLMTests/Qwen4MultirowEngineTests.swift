@@ -621,18 +621,19 @@ struct Qwen4MultirowEngineTests {
         await together.shutdown()
     }
 
-    /// The static cohort cap (`DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS`): unset 4
-    /// on `qwen4_moe` and 5 otherwise, `0` or negative no cap, a positive
+    /// The static cohort cap (`DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS`): unset 5
+    /// on both `qwen4_moe` and Flash-Next, `0` or negative no cap, a positive
     /// count that count, anything else the default.
     @Test func testCohortMaximumRowsSetting() {
         let key = "DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS"
         typealias A = Qwen4ExpInlineMTPAssistant
-        #expect(A.cohortMaximumRows(modelType: "qwen4_moe_text", environment: [:]) == 4)
-        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [:]) == 4)
+        #expect(A.cohortMaximumRows(modelType: "qwen4_moe_text", environment: [:]) == 5)
+        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [:]) == 5)
         #expect(A.cohortMaximumRows(modelType: "qwen4_exp_text", environment: [:]) == 5)
-        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "5"]) == 5)
+        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "4"]) == 4)
+        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "2"]) == 2)
         #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "0"]) == nil)
-        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "x"]) == 4)
+        #expect(A.cohortMaximumRows(modelType: "qwen4_moe", environment: [key: "x"]) == 5)
         #expect(Qwen4ExpInlineMTPAssistant.cohortMaximumRows(environment: [:]) == 5)
         #expect(Qwen4ExpInlineMTPAssistant.cohortMaximumRows(environment: [key: "0"]) == nil)
         #expect(Qwen4ExpInlineMTPAssistant.cohortMaximumRows(environment: [key: "-1"]) == nil)
@@ -997,7 +998,8 @@ struct Qwen4MultirowEngineTests {
         let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
             productionAttentionModel()
         }
-        #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
+        let eligible = Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
+        #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == eligible)
         #expect(!off.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
         wide.prepareSparseRowsSelfChecks()
         let requests = Self.budgetRequests([
@@ -1013,7 +1015,7 @@ struct Qwen4MultirowEngineTests {
             let together = try await budgetRun(wide, depth: 0, rows: batch.count, batch)
             let after = Qwen4ExpWideSelectInvocation.snapshot()
             print("qwen4 wide sparse select rows \(batch.count): \(before) -> \(after)")
-            if Qwen4ExpBatchedSparseQSA.architectureVerified {
+            if eligible && Qwen4ExpBatchedSparseQSA.architectureVerified {
                 #expect(after > before)
             }
             for request in batch {

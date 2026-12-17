@@ -1,6 +1,10 @@
 import Foundation
 import MLX
 
+package protocol CBv2CheckpointHostHistoryRestoring {
+    func restoreHostHistory(_ prefix: ArraySlice<Int>, requestState: any CBv2MTPRequestState)
+}
+
 extension EngineLoopV2 {
     func captureRecurrentCheckpoints(_ step: CBv2InFlightStep) {
         guard hybridPrefixCache != nil || completeCheckpointCapture != nil else { return }
@@ -24,6 +28,42 @@ extension EngineLoopV2 {
                 let cap = step.recurrentCheckpointChunkSizes[id]
             else { continue }
             var geometry = recurrentCheckpointGeometry[id] ?? .init()
+            if let completeCheckpointCapture, completeCheckpointCapture.terminalGeneratedEnabled,
+                step.mtpRound == nil, completeCheckpointCapture.codec.assistant == nil,
+                completeCheckpointCapture.codec.contiguousLayout == nil,
+                !completeCheckpointCapture.codec.isNativePagedHistorical,
+                !completeCheckpointCapture.codec.isNativePagedGLM5Next,
+                !completeCheckpointCapture.codec.historicalRecurrent,
+                completeCheckpointCapture.codec.glm5NextLayout == nil,
+                rec.request.multimodal == nil,
+                rec.request.hybridPrefixIdentity == nil,
+                geometry.permitsGeneratedBoundary(
+                    range: range, promptLength: rec.request.promptTokens.count,
+                    chunkGrid: recurrentCheckpointChunkGrid),
+                rec.tokens.count == range.upperBound,
+                !step.packedPrefixRows.contains(id),
+                rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
+            {
+                if let layers = recurrentStates[id]?.confirmedStateSnapshot() {
+                    roots.append(
+                        contentsOf: completeCheckpointCapture.capture(
+                            requestID: id, position: range.upperBound,
+                            chunkSize: cap > 1
+                                ? cap
+                                : CBv2RecurrentCheckpointGeometry.recurrentCheckpointStrideTokens,
+                            layers: layers, assistantState: nil,
+                            rowStates: kvStates[id] ?? [],
+                            mediaIdentity: rec.request.hybridPrefixIdentity,
+                            mediaTargetOnly: rec.request.usesTargetOnlyMediaCheckpoint,
+                            hintTokens: rec.request.prefixCheckpointTargetTokens,
+                            resumedAt: rec.prefixReusePlan?.matchedBoundary ?? 0,
+                            prefix: .init(
+                                tokens: rec.tokens,
+                                cacheSalt: rec.request.checkpointCacheSalt),
+                            terminalGenerated: true))
+                }
+                continue
+            }
             let wasArmed = geometry.isArmed
             // The cap is provenance for the manifest; the boundary rule is
             // position alignment alone, whatever chunk produced the range,
@@ -46,18 +86,21 @@ extension EngineLoopV2 {
                     packedAt: range.lowerBound)
             }
             guard capture,
+                CBv2PrefixCheckpointStride.current.admits(
+                    boundary: range.upperBound, chunk: recurrentCheckpointChunkGrid ?? cap,
+                    promptLength: rec.request.promptTokens.count,
+                    forkTarget: rec.request.prefixCheckpointTargetTokens),
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
-            if let completeCheckpointCapture {
+            if let completeCheckpointCapture, !completeCheckpointCapture.codec.historicalRecurrent,
+                range.upperBound < rec.request.promptTokens.count,
+                rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
+            {
                 // Export refuses a checkpoint at the prompt end (it needs a
                 // token after it), so a terminal capture could only be
-                // staged but never written. The
-                // historical path filters `< promptTokens.count` the same
-                // way; the resident bank below keeps the endpoint. Only what
-                // the durable load accepts is captured.
-                guard range.upperBound < rec.request.promptTokens.count,
-                    rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
-                else { continue }
+                // staged but never written. The historical path filters
+                // `< promptTokens.count` the same way; the resident bank below
+                // keeps the endpoint and mirrors L1 RAM alongside L2 SSD.
                 if completeCheckpointCapture.codec.isNativePagedGLM5Next, nativeCaptureWork == nil {
                     do {
                         nativeCaptureWork = try completeCheckpointCapture.nativeWorkFactory?(nil)
@@ -86,7 +129,6 @@ extension EngineLoopV2 {
                         prefix: .init(
                             tokens: rec.request.promptTokens,
                             cacheSalt: rec.request.checkpointCacheSalt)))
-                continue
             }
             // The durable codec already owns the loaded recurrent geometry.
             // Resolve the resident codec's spec only for an actual capture:
@@ -160,9 +202,10 @@ extension EngineLoopV2 {
                 available: max(0, backend.bytesCapacity - backend.bytesReserved - existing))
         }
         if let mtp, mtp.tracksPersistentHistory, !checkpoint.mediaTargetOnly {
-            guard let checkpoint = checkpoint.assistant,
+            let position = checkpoint.position
+            guard let assistantCheckpoint = checkpoint.assistant,
                 let drafter = mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter,
-                let assistant = drafter.restorePrefixCheckpoint(checkpoint)
+                let assistant = drafter.restorePrefixCheckpoint(assistantCheckpoint)
             else {
                 try recurrent.release()
                 throw CBv2KVError.backendIneligible(
@@ -187,6 +230,18 @@ extension EngineLoopV2 {
                         reason: "restored assistant prefix does not match the prompt")
                 }
             }
+            // Both tiers have authenticated these tokens. Replay before any suffix observation.
+            if assistantCheckpoint.targetInputCount == position,
+                request.promptTokens.count >= position
+            {
+                let prefix = request.promptTokens.prefix(position)
+                if let observer = drafter as? any CBv2CheckpointHostHistoryRestoring {
+                    observer.restoreHostHistory(prefix, requestState: assistant)
+                } else {
+                    drafter.observeCommittedHostTokens(
+                        prefix, startingAt: 0, requestState: assistant)
+                }
+            }
             mtp.restoreAssistantState(assistant, for: requestID)
         } else if checkpoint.assistant != nil {
             try recurrent.release()
@@ -201,29 +256,32 @@ extension EngineLoopV2 {
     func hybridPublicationIntent(for rec: CBv2ScheduledRequest, reason: CBv2FinishReason)
         -> CBv2DonationIntent?
     {
-        if completeCheckpointCapture?.hasCheckpoints(requestID: rec.id) == true {
-            var intent = CBv2DonationIntent(
-                requestID: rec.id, tokens: rec.request.promptTokens,
-                cacheSalt: rec.request.checkpointCacheSalt,
-                receiptID: rec.request.prefixCacheReceiptID)
-            switch reason {
-            case .stop, .length: intent.allowsCompletePublication = rec.generatedTokenCount > 0
-            case .cancelled, .error, .terminal: intent.allowsCompletePublication = false
-            }
-            return intent
-        }
-        guard hybridPrefixCache?.hasStagedCheckpoints(requestID: rec.id) == true,
-            rec.request.permitsHybridCheckpoint(
-                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints),
-            rec.generatedTokenCount > 0
-        else { return nil }
+        let hasComplete = completeCheckpointCapture?.hasCheckpoints(requestID: rec.id) == true
+        let hasHybrid = hybridPrefixCache?.hasStagedCheckpoints(requestID: rec.id) == true
+        guard hasComplete || hasHybrid else { return nil }
+        let normalFinish: Bool
         switch reason {
-        case .stop, .length:
-            return .init(
-                requestID: rec.id, tokens: rec.request.promptTokens,
-                cacheSalt: rec.request.checkpointCacheSalt,
-                receiptID: rec.request.prefixCacheReceiptID)
-        case .cancelled, .error, .terminal: return nil
+        case .stop, .length: normalFinish = rec.generatedTokenCount > 0
+        case .cancelled, .error, .terminal: normalFinish = false
         }
+        let allowsHybrid =
+            hasHybrid && normalFinish
+            && rec.request.permitsHybridCheckpoint(
+                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
+        guard hasComplete || allowsHybrid else { return nil }
+        var intent = CBv2DonationIntent(
+            requestID: rec.id, tokens: rec.request.promptTokens,
+            cacheSalt: rec.request.checkpointCacheSalt,
+            receiptID: rec.request.prefixCacheReceiptID)
+        if normalFinish, hasComplete, let capture = completeCheckpointCapture,
+            capture.terminalGeneratedEnabled, capture.hasTerminalCheckpoint(requestID: rec.id),
+            rec.tokens.count > intent.tokens.count, rec.tokens.starts(with: intent.tokens)
+        {
+            // The provider needs the last sampled token after the deepest block.
+            intent.confirmedTokens = rec.tokens
+        }
+        intent.allowsCompletePublication = hasComplete && normalFinish
+        intent.allowsHybridPublication = allowsHybrid
+        return intent
     }
 }

@@ -554,6 +554,12 @@ extension EngineLoopV2 {
     /// True when this scheduler plan carries seed or verify work.
     func mtpRoundNeeded(_ plan: CBv2StepPlan) -> Bool {
         guard let mtp else { return false }
+        // Finish a suspended cell on the same path even if its decoder retired.
+        if scheduler.mixedPrefillLayers > 0,
+            plan.assignments.contains(where: { scheduler.record(for: $0.id)?.prefillSlice != nil })
+        {
+            return true
+        }
         if mtpPlanFeedsHistoryFromOrdinaryDecode(plan) { return false }
         if mtp.planHasMTPWork {
             return plan.assignments.contains {

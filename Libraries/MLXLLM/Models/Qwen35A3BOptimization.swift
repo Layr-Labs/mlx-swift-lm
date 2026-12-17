@@ -464,6 +464,43 @@ struct Qwen35A3BRouteTable: Equatable, Sendable {
     }
 }
 
+/// Opt in to the row-owned E256/K8 router outside qualified benchmark profiles.
+/// `DARKBLOOM_QWEN35_A3B_ROW_OWNED_ROUTER=0` restores the stock finalizer.
+enum Qwen35A3BRowOwnedRouter {
+    static let flag = "DARKBLOOM_QWEN35_A3B_ROW_OWNED_ROUTER"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let raw, !raw.isEmpty { return ["1", "true", "on", "yes"].contains(raw) }
+        return Qwen35A3BConstructionContext.profile == .decode
+            || Qwen35A3BConstructionContext.profile == .full
+    }
+}
+
+/// Script-side guards for the row-owned router kernel: the kernel is
+/// unchecked, so the route is only selected for BF16 E256/K8 rows 1...16.
+private func qwen35A3BGuardedRouterFinalizer(
+    hidden: Int, experts: Int, topK: Int, normalize: Bool, rowOwned: Bool? = nil
+) -> Qwen35A3BRouterFinalizer {
+    let stock: Qwen35A3BRouterFinalizer = { probabilities in
+        qwen35A3BStockRoute(
+            probabilities, topK: topK, normalize: normalize)
+    }
+    guard hidden == 2_048, experts == 256, topK == 8, normalize,
+        rowOwned ?? Qwen35A3BRowOwnedRouter.enabled()
+    else { return stock }
+
+    return { probabilities in
+        let rows = probabilities.size / 256
+        if rows >= 1, rows <= 16, probabilities.dtype == .bfloat16,
+            probabilities.dim(-1) == 256
+        {
+            return qwen35A3BRowOwnedRoute(probabilities, rows: rows)
+        }
+        return stock(probabilities)
+    }
+}
+
 // MARK: - Exact E256/K8 row-owned router finalizer
 
 /// One threadgroup owns one complete BF16 probability row. The two-stage
@@ -593,29 +630,14 @@ func qwen35A3BStockRoute(
 }
 
 /// Bind either the unchanged stock finalizer or the exact row-owned decode
-/// route. The only execution-time decision in the optimized closure is logical
-/// M: rows 1...16 are the installed Metal lane; all wider values are the
-/// explicit prefill route selected by construction.
+/// route for the Qwen 3.5/3.6 A3B router geometry. The guarded selection lives
+/// above the installed hot routes so those stay free of revalidation; it also
+/// installs for production construction, not only an exact-artifact profile.
 func qwen35A3BRouterFinalizer(
-    hidden: Int, experts: Int, topK: Int, normalize: Bool
+    hidden: Int, experts: Int, topK: Int, normalize: Bool, rowOwned: Bool? = nil
 ) -> Qwen35A3BRouterFinalizer {
-    let stock: Qwen35A3BRouterFinalizer = { probabilities in
-        qwen35A3BStockRoute(
-            probabilities, topK: topK, normalize: normalize)
-    }
-    guard
-        Qwen35A3BConstructionContext.profile == .decode
-            || Qwen35A3BConstructionContext.profile == .full,
-        hidden == 2_048, experts == 256, topK == 8, normalize
-    else { return stock }
-
-    return { probabilities in
-        let rows = probabilities.size / 256
-        if rows >= 1 && rows <= 16 {
-            return qwen35A3BRowOwnedRoute(probabilities, rows: rows)
-        }
-        return stock(probabilities)
-    }
+    qwen35A3BGuardedRouterFinalizer(
+        hidden: hidden, experts: experts, topK: topK, normalize: normalize, rowOwned: rowOwned)
 }
 
 private let qwen35A3BCombineKernel = MLXFast.metalKernel(

@@ -405,4 +405,137 @@ struct Qwen4DecodeTextPositionsTests {
             }
         }
     }
+
+    // MARK: - Per-forward classification
+
+    @Test func classificationCoversOnlyBatchOneShapes() throws {
+        let row = MLXArray([Int32(4), 5, 6], [1, 3])
+        let text = try #require(CBv2Qwen4PositionTextScope.classify(row))
+        #expect(text.length == 3)
+        #expect(text.isText)
+
+        let equalPlanes = MLXArray(
+            [Int32(4), 5, 6, 4, 5, 6, 4, 5, 6], [3, 1, 3])
+        let equal = try #require(CBv2Qwen4PositionTextScope.classify(equalPlanes))
+        #expect(equal.length == 3)
+        #expect(equal.isText)
+
+        let divergingPlanes = MLXArray(
+            [Int32(4), 5, 6, 4, 7, 6, 4, 5, 8], [3, 1, 3])
+        let diverging = try #require(CBv2Qwen4PositionTextScope.classify(divergingPlanes))
+        #expect(diverging.length == 3)
+        #expect(!diverging.isText)
+        #expect(Qwen4ExpTextPositions.canonicalText(divergingPlanes, length: 3) == nil)
+
+        // 2D [3, L] is a B=3 text batch, not a three-plane B=1 tensor.
+        let threeRowText = MLXArray([Int32(1), 2, 3, 4, 5, 6], [3, 2])
+        #expect(CBv2Qwen4PositionTextScope.classify(threeRowText) == nil)
+    }
+
+    /// Media-history MTP rectangular verify at depth 1 and 3 with the switch
+    /// off: `decodePositionIds` returns `[3, B, L]` with `B == L`. The engine
+    /// scope must not classify or reshape it, and each row slice keeps the
+    /// parent plane-equality result.
+    @Test func rectangularVerifyPositionsWithEqualBatchAndLengthStaySafe() throws {
+        for rows in [2, 4] {
+            let states: [CBv2PositionState?] = (0 ..< rows).map { index -> CBv2PositionState? in
+                Self.state(prompt: 8, delta: Int32(index) - 2, image: 2 ..< 6)
+            }
+            let offsets = (0 ..< rows).map { 10 + $0 * 3 }
+            let planes = try #require(
+                CBv2PositionState.decodePositionIds(
+                    states: states, cacheOffsets: offsets, length: rows))
+            #expect(planes.shape == [3, rows, rows])
+            #expect(CBv2Qwen4PositionTextScope.classify(planes) == nil)
+            #expect(Qwen4ExpTextPositions.canonicalText(planes, length: rows) == nil)
+            for index in 0 ..< rows {
+                let slice = planes[0..., index ..< index + 1, 0...]
+                let single: [CBv2PositionState?] = [states[index]]
+                let expected = try #require(
+                    CBv2PositionState.decodeTextPositionIds(
+                        states: single, cacheOffsets: [offsets[index]], length: rows))
+                let text = try #require(
+                    Qwen4ExpTextPositions.canonicalText(slice, length: rows))
+                #expect(text.asArray(Int32.self) == expected.asArray(Int32.self))
+            }
+        }
+    }
+
+    /// A B=3 text verify batch `[3, L]` is not classified as three multimodal
+    /// planes; each row slice still resolves as canonical text.
+    @Test func threeRowTextVerifyIsNotThreePlaneMultimodal() throws {
+        let states: [CBv2PositionState?] = [
+            nil,
+            Self.state(prompt: 8, delta: -3, image: 2 ..< 6),
+            Self.state(prompt: 8, delta: 9),
+        ]
+        let offsets = [10, 20, 30]
+        let text = try #require(
+            CBv2PositionState.decodeTextPositionIds(
+                states: states, cacheOffsets: offsets, length: 2))
+        #expect(text.shape == [3, 2])
+        #expect(CBv2Qwen4PositionTextScope.classify(text) == nil)
+        #expect(Qwen4ExpTextPositions.canonicalText(text, length: 2) == nil)
+        // A row without state uses its cache offset in a mixed batch.
+        let expected: [[Int32]] = [[10, 11], [17, 18], [39, 40]]
+        for index in 0 ..< 3 {
+            let slice = text[index ..< index + 1, 0...]
+            let rowText = try #require(
+                Qwen4ExpTextPositions.canonicalText(slice, length: 2))
+            #expect(rowText.shape == [1, 2])
+            #expect(rowText.asArray(Int32.self) == expected[index])
+        }
+    }
+
+    /// With the switch off the engine binds no text scope and the parent
+    /// per-layer check decides; with it on the same batch-one planes classify
+    /// once and `canonicalText` returns the same row.
+    @Test func positionScopeBindsOnlyWithTheSwitchOn() async throws {
+        let equalPlanes = MLXArray(
+            [Int32(4), 5, 6, 4, 5, 6, 4, 5, 6], [3, 1, 3])
+        let parentText = try #require(
+            Qwen4ExpTextPositions.canonicalText(equalPlanes, length: 3))
+        let rectangularStates: [CBv2PositionState?] = [
+            Self.state(prompt: 8, delta: -5, image: 2 ..< 6),
+            Self.state(prompt: 8, delta: 3, image: 1 ..< 5),
+        ]
+        let rectangular = try #require(
+            CBv2PositionState.decodePositionIds(
+                states: rectangularStates, cacheOffsets: [3, 5], length: 2))
+
+        let off = try Self.makeEngine(textPositions: false)
+        let offScope = off.loopForTesting.withQwen4PositionScope(
+            ids: [], positionIds: equalPlanes
+        ) {
+            CBv2Qwen4PositionTextScope.current
+        }
+        #expect(offScope == nil)
+        let offRectangular = off.loopForTesting.withQwen4PositionScope(
+            ids: [], positionIds: rectangular
+        ) {
+            CBv2Qwen4PositionTextScope.current
+        }
+        #expect(offRectangular == nil)
+        await off.shutdown()
+
+        let on = try Self.makeEngine(textPositions: true)
+        let onResult = on.loopForTesting.withQwen4PositionScope(
+            ids: [], positionIds: equalPlanes
+        ) { () -> (CBv2Qwen4PositionTextScope.Classification?, [Int32]) in
+            let scope = CBv2Qwen4PositionTextScope.current
+            let canonical = Qwen4ExpTextPositions.canonicalText(equalPlanes, length: 3)
+            let row = canonical.map { $0.asArray(Int32.self) } ?? []
+            return (scope, row)
+        }
+        #expect(onResult.0?.length == 3)
+        #expect(onResult.0?.isText == true)
+        #expect(onResult.1 == parentText.asArray(Int32.self))
+        let onRectangular = on.loopForTesting.withQwen4PositionScope(
+            ids: [], positionIds: rectangular
+        ) {
+            CBv2Qwen4PositionTextScope.current
+        }
+        #expect(onRectangular == nil)
+        await on.shutdown()
+    }
 }

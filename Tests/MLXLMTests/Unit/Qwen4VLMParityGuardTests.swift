@@ -38,10 +38,10 @@ extension UnitTests {
         static let wrappers = [textWrapper, textModel, vlmWrapper]
 
         /// Conformances one wrapper has and the others need not: the factory
-        /// protocol each loads through, and the VLM wrapper's vision seam.
+        /// protocol, the VLM vision seam and text-only leaf-first eviction.
         static let byDesign: [Wrapper: Set<String>] = [
-            textWrapper: ["LLMModel"],
-            textModel: ["LLMModel"],
+            textWrapper: ["LLMModel", "CBv2CheckpointStorageModel"],
+            textModel: ["LLMModel", "CBv2CheckpointStorageModel"],
             vlmWrapper: ["VLMModel", "QwenVisionSeamModel"],
         ]
 
@@ -134,6 +134,10 @@ extension UnitTests {
             let found = try Dictionary(
                 uniqueKeysWithValues: Self.wrappers.map { ($0, try Self.conformances(of: $0)) })
             let all = Set(found.values.flatMap(\.keys))
+            for wrapper in Self.wrappers {
+                let qualifiesForStoragePolicy = found[wrapper]!["CBv2CheckpointStorageModel"] != nil
+                #expect(qualifiesForStoragePolicy == (wrapper != Self.vlmWrapper))
+            }
             var problems: [String] = []
             for wrapper in Self.wrappers {
                 let exempt = Self.byDesign.filter { $0.key != wrapper }.values.reduce(

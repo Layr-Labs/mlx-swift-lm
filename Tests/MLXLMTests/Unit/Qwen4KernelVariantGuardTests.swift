@@ -445,6 +445,11 @@ extension UnitTests {
                     variants: "<= 11 per kernel", "the segment's size class (C3)",
                     owner: "base CBv2 paged (nearest BATCH)", relies: [sizeClasses])),
             Entry(
+                "Qwen4LegacyGather.swift", [#"\(copies)"#, #"\(bindings)"#],
+                .bounded(
+                    variants: "1, 4, 8, 17", "parent fused gather segment binding classes",
+                    owner: "base CBv2 paged (nearest BATCH)", relies: [bindingClasses])),
+            Entry(
                 "PagedSelectedGather.swift", [#"\(copies)"#, #"\(bindings)"#],
                 .bounded(
                     variants: "1, 4, 8, 17", "segment binding classes",

@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import Testing
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
@@ -581,18 +582,20 @@ extension KernelTests {
                     q: problem.qArray, k: problem.kArray, v: problem.vArray,
                     a: problem.aArray, b: problem.bArray,
                     aLog: problem.aLogArray, dtBias: problem.dtBiasArray,
-                    state: problem.stateArray, useBlockedSeq: true)
+                    state: problem.stateArray, useBlockedSeq: true, inexactPrefill: true)
                 eval(y, state)
                 return (y, state)
             }
-            // The blocked kernel itself (the packed prompt kernel off).
+            // The blocked kernel itself (the pipelined and packed prompt kernels off).
             let reference = Qwen4ExpKernelSupport.withEnvironment([
-                Qwen4ExpGDNPacked.envFlag: "0"
+                Qwen4ExpGDNPipelined.envFlag: "0",
+                Qwen4ExpGDNPacked.envFlag: "0",
             ]) { run() }
             for (block, deferY) in [("8", "0"), ("16", "0"), ("32", "1"), ("8", "1")] {
                 let variant = Qwen4ExpKernelSupport.withEnvironment([
                     Qwen4ExpGDNBlockedSeq.valueBlockEnvFlag: block,
                     Qwen4ExpGDNBlockedSeq.deferYEnvFlag: deferY,
+                    Qwen4ExpGDNPipelined.envFlag: "0",
                     Qwen4ExpGDNPacked.envFlag: "0",
                 ]) {
                     #expect(
@@ -704,23 +707,33 @@ extension KernelTests {
                     q: problem.qArray.asType(.bfloat16), k: problem.kArray.asType(.bfloat16),
                     v: problem.vArray.asType(.bfloat16), a: problem.aArray.asType(.bfloat16),
                     b: problem.bArray.asType(.bfloat16), aLog: problem.aLogArray,
-                    dtBias: problem.dtBiasArray, state: problem.stateArray, useBlockedSeq: true)
+                    dtBias: problem.dtBiasArray, state: problem.stateArray, useBlockedSeq: true,
+                    inexactPrefill: true)
                 eval(y, state)
                 return (y, state)
             }
-            let viaPacked = run()
+            let viaPacked = Qwen4ExpKernelSupport.withEnvironment([
+                Qwen4ExpGDNPipelined.envFlag: "0"
+            ]) { run() }
             let viaBlocked = Qwen4ExpKernelSupport.withEnvironment([
-                Qwen4ExpGDNPacked.envFlag: "0"
+                Qwen4ExpGDNPipelined.envFlag: "0",
+                Qwen4ExpGDNPacked.envFlag: "0",
             ]) { run() }
             let bits = Qwen4ExpKernelSupport.bitPatterns
             #expect(bits(viaPacked.0) == bits(viaBlocked.0))
             #expect(bits(viaPacked.1) == bits(viaBlocked.1))
         }
 
-        /// The opt-in software-pipelined prefill kernel (rounding change): off
-        /// by default, within fp32 rounding of the canonical blocked kernel.
+        /// Software-pipelined prefill kernel: on by default for unmasked Qwen4
+        /// prefill (T >= 64), killable with DARKBLOOM_QWEN4_GDN_PIPELINED=0,
+        /// within fp32 rounding of the canonical blocked kernel.
         @Test func pipelinedPrefillIsWithinRoundingOfTheBlockedKernel() throws {
-            #expect(!Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            #expect(Qwen4ExpGDNPipelined.isEnabled(environment: [:]))
+            #expect(
+                !Qwen4ExpGDNPipelined.isEnabled(environment: [Qwen4ExpGDNPipelined.envFlag: "0"]))
+            #expect(
+                !Qwen4ExpGDNPipelined.isEnabled(
+                    environment: [Qwen4ExpGDNPipelined.envFlag: "off"]))
             let problem = GDNKernelProblem(
                 batch: 1, steps: 100, keyHeads: 2, valueHeads: 4, keyDim: 128, valueDim: 64,
                 seed: 13)
@@ -731,8 +744,23 @@ extension KernelTests {
                 a: problem.aArray.asType(.bfloat16), b: problem.bArray.asType(.bfloat16),
                 aLog: problem.aLogArray, dtBias: problem.dtBiasArray)
             let state = problem.stateArray
-            let blocked = gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
-            let pipelined = gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
+            let count = OSAllocatedUnfairLock(initialState: 0)
+            func run(_ flag: String) -> (MLXArray, MLXArray) {
+                Qwen4ExpGDNPipelined.$invocationCount.withValue(count) {
+                    Qwen4ExpKernelSupport.withEnvironment([
+                        Qwen4ExpGDNPipelined.envFlag: flag, Qwen4ExpGDNPacked.envFlag: "0",
+                    ]) {
+                        gatedDeltaUpdate(
+                            q: q, k: k, v: v, a: problem.aArray, b: problem.bArray,
+                            aLog: problem.aLogArray, dtBias: problem.dtBiasArray, state: state,
+                            useBlockedSeq: true, inexactPrefill: true, precomputedGates: (g, beta))
+                    }
+                }
+            }
+            let pipelined = run("1")
+            #expect(count.withLock { $0 } == 1)
+            let blocked = run("0")
+            #expect(count.withLock { $0 } == 1)
             eval(blocked.0, blocked.1, pipelined.0, pipelined.1)
             #expect(pipelined.0.shape == blocked.0.shape)
             let dy = abs(pipelined.0.asType(.float32) - blocked.0.asType(.float32)).max()

@@ -9,6 +9,39 @@ import XCTest
 /// indexer scores stay within 256 MiB (`Qwen4ExpGatheredQSA.scoreTileRows`),
 /// with the same output bits as one tile.
 final class Qwen4QSAScoreTileTests: XCTestCase {
+    func testBalanceOnlyWhenBudgetReducesChunk() {
+        typealias QSA = Qwen4ExpGatheredQSA
+        for queries in [2_049, 2_064, 2_079] {
+            for (keys, enabled, env) in [
+                (65_536, true, [:]), (131_076, false, [:]),
+                (131_076, true, [QSA.scoreTileEnvFlag: "0"]),
+            ] {
+                XCTAssertEqual(
+                    QSA.queryChunk(
+                        keyTokens: keys, native: true, scoreTile: enabled, queryTokens: queries,
+                        environment: env), 2_048)
+            }
+        }
+        func step(_ model: String, _ gpu: String, _ env: [String: String] = [:]) -> Int {
+            QSA.queryChunk(
+                keyTokens: 131_076, native: true,
+                scoreTile: QSA.scoreTileApplies(modelType: model, environment: env),
+                queryTokens: 2_048,
+                qualifiedForBalance: Qwen4ExpInexactOptIn.qualified(modelType: model, gpu: gpu),
+                environment: env)
+        }
+        XCTAssertEqual(step("qwen4_moe", "Apple M5"), 1_024)
+        XCTAssertEqual(step("qwen4_moe", "Apple M5", [QSA.scoreTileEnvFlag: "0"]), 2_048)
+        for off in ["0", "false", "no", "off"] {
+            XCTAssertEqual(step("qwen4_moe", "Apple M5", [QSA.balanceFlag: off]), 1_984)
+        }
+        for gpu in ["Apple M4", ""] {
+            XCTAssertEqual(step("qwen4_moe_text", gpu, [QSA.balanceFlag: "1"]), 1_984)
+        }
+        XCTAssertEqual(step("qwen4_exp", "Apple M5"), 2_048)
+        XCTAssertEqual(step("qwen4_exp", "Apple M5", [QSA.scoreTileEnvFlag: "1"]), 1_984)
+    }
+
     func testTheTileShrinksPast128KKeysOnly() {
         let flag = Qwen4ExpGatheredQSA.scoreTileEnvFlag
         func native(_ keys: Int, _ environment: [String: String] = [:]) -> Int {
@@ -47,6 +80,22 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
         XCTAssertTrue(Qwen4ExpGatheredQSA.scoreTileEnabled(environment: [:]))
         XCTAssertFalse(Qwen4ExpGatheredQSA.scoreTileEnabled(environment: [flag: "off"]))
         XCTAssertEqual(Qwen4ExpGatheredQSA.scoreTileRows(blocks: 1 << 30), 1)
+
+        // Balanced splits past 128K avoid tiny tail tiles (e.g. 1984 + 64 -> 1024 + 1024).
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 2048), 2048)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 1984), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 2048, maxTileRows: 1280), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 4096, maxTileRows: 1984), 1408)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 4096, maxTileRows: 1280), 1024)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 8192, maxTileRows: 1280), 1216)
+        XCTAssertEqual(
+            Qwen4ExpGatheredQSA.balancedTileRows(queryTokens: 256, maxTileRows: 64), 64)
     }
 
     /// A3B geometry (16 query heads over 2 K/V heads of 256, four 128-wide
@@ -75,25 +124,32 @@ final class Qwen4QSAScoreTileTests: XCTestCase {
                 indexKeys: indexKeys, indexPositionIds: positions, queryHeads: 16, kvHeads: 2,
                 headDim: 256, indexerHeadDim: 128, compressRatio: 4, tokenBudget: 2048,
                 indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
-                pooledIndexKeys: nil, scoreTile: true)
+                pooledIndexKeys: nil, scoreTile: true, inexactPrefill: true)
             eval(output)
             return output
         }
         Qwen4ExpQSAInvocation.reset()
         Qwen4ExpIndexerScoreInvocation.reset()
+        let beforeOneNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let one = attend()
         let oneTile = Qwen4ExpQSAInvocation.snapshot().native
         let oneScores = Qwen4ExpIndexerScoreInvocation.snapshot()
+        let oneNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot() - beforeOneNax
         Qwen4ExpQSAInvocation.reset()
         Qwen4ExpIndexerScoreInvocation.reset()
+        let beforeFourNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
         let budget = 64 * (keyTokens / 4) * MemoryLayout<Float>.size
         let four = Qwen4ExpGatheredQSA.$scoreTileBudgetOverride.withValue(budget) { attend() }
         let fourTiles = Qwen4ExpQSAInvocation.snapshot().native
         let fourScores = Qwen4ExpIndexerScoreInvocation.snapshot()
+        let fourNax = Qwen4ExpQSAIndexerNaxInvocation.snapshot() - beforeFourNax
+        let usesNax = Qwen4ExpHCPrefillNax.available && Qwen4ExpQSAIndexerNax.isEnabled()
+        XCTAssertEqual(oneNax, usesNax ? 1 : 0)
+        XCTAssertEqual(fourNax, usesNax ? 4 : 0)
         XCTAssertEqual(oneTile, 1, "one native sparse tile")
         XCTAssertEqual(fourTiles, 4, "four native sparse tiles")
-        XCTAssertEqual(oneScores.jit + oneScores.steel, 1)
-        XCTAssertEqual(fourScores.jit + fourScores.steel, 4)
+        XCTAssertEqual(oneScores.jit + oneScores.steel + oneNax, 1)
+        XCTAssertEqual(fourScores.jit + fourScores.steel + fourNax, 4)
         XCTAssertEqual(
             Qwen4ExpKernelSupport.bitPatterns(four), Qwen4ExpKernelSupport.bitPatterns(one))
     }

@@ -28,6 +28,30 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+struct Gemma4Wave4: Sendable {
+    static let current = Gemma4Wave4(ProcessInfo.processInfo.environment)
+    let idleWake: Bool
+    let parallelArgMax: Bool
+    let rectAttention: Bool
+
+    init(_ environment: [String: String]) {
+        let master = environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
+        idleWake = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"]) == "1"
+        parallelArgMax = (master ?? environment["DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"]) == "1"
+        rectAttention = (master ?? environment["DARKBLOOM_GEMMA4_RECT_ATTENTION"]) == "1"
+    }
+
+    func rectangular(_ config: Gemma4TextConfiguration, gpu: String)
+        -> Bool
+    {
+        rectAttention && gpu == "Apple M5 Ultra" && config.modelType == "gemma4_text"
+            && gemma4SupportsProductionExpertTopology(config)
+            && config.numAttentionHeads == 16 && config.numKeyValueHeads == 8
+            && config.numGlobalKeyValueHeads == 2 && config.headDim == 256
+            && config.globalHeadDim == 512
+    }
+}
+
 /// CBv2 engine drafter for Gemma 4 MTP. Construct once per (drafter, target)
 /// pair; `init` binds the drafter to the target so compatibility validation
 /// errors surface at construction, not mid-round.
@@ -53,6 +77,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
+    private let rectangularVerify: Bool
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
@@ -60,6 +85,8 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
+        rectangularVerify = Gemma4Wave4.current.rectangular(
+            target.mtpConfiguration, gpu: Qwen4ExpInexactOptIn.gpuName)
     }
 
     // MARK: - CBv2MTPDrafter
@@ -75,6 +102,33 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     public var supportsTargetPrefixAcceptance: Bool { true }
 
     public var supportsEarlyDraftSubmission: Bool { true }
+
+    /// Full-attention layers use `PagedMultiQueryAttention` (single KV scan
+    /// across the verify columns); sliding-window layers fall through to
+    /// `attendColumnsAsDecodeRows` (one segmented decode dispatch for all
+    /// `B * L` columns instead of `L` serial dispatches).
+    public var prefersBatchedRectangularAttention: Bool {
+        rectangularVerify || Self.batchedAttention
+    }
+
+    public var batchesVerifyColumnsAsDecodeRows: Bool { rectangularVerify }
+
+    /// Opt in with `DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION=1/true/yes/on`:
+    /// paged full-attention layers (head dim 512, GQA 8) verify a rectangular
+    /// window with one multi-query pass (`PagedMTPBatchedColumns`) instead of one
+    /// decode dispatch per column. This does not change sliding-window layers.
+    static let batchedAttentionKey = "DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION"
+    static let batchedAttention: Bool = batchedAttentionOptIn(
+        environment: ProcessInfo.processInfo.environment)
+    static func batchedAttentionOptIn(environment: [String: String]) -> Bool {
+        // The Wave 4 master selects its qualified route or rolls all routes back.
+        guard environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] == nil else { return false }
+        guard
+            let raw = environment[batchedAttentionKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
         precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepare: rows must be non-empty")
