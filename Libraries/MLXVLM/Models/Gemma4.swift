@@ -453,12 +453,14 @@ private class VisionBlock: Module {
 private class VisionPatchEmbedder: Module {
     let patchSize: Int
     let posEmbSize: Int
+    let contract: Gemma4VisionContract
     @ModuleInfo(key: "input_proj") var inputProj: Linear
     @ModuleInfo(key: "position_embedding_table") var posTable: MLXArray
 
-    init(_ cfg: Gemma4VisionConfig) {
+    init(_ cfg: Gemma4VisionConfig, contract: Gemma4VisionContract = .gemma4) {
         patchSize = cfg.patchSize
         posEmbSize = cfg.positionEmbeddingSize
+        self.contract = contract
         _inputProj.wrappedValue = Linear(
             3 * cfg.patchSize * cfg.patchSize, cfg.hiddenSize, bias: false)
         _posTable.wrappedValue = MLXArray.ones([2, cfg.positionEmbeddingSize, cfg.hiddenSize])
@@ -473,11 +475,19 @@ private class VisionPatchEmbedder: Module {
         let normalized = 2 * (patches - 0.5)
         let embedded = inputProj(normalized.asType(inputProj.weight.dtype))
 
-        let oh = oneHot(patchPos, numClasses: posEmbSize)
-            .transposed(0, 2, 1, 3).asType(posTable.dtype)
-        var posEmb = matmul(oh, posTable).sum(axis: 1)
-        posEmb = MLX.where(
-            expandedDimensions(padPos, axis: -1), MLXArray(Float(0), dtype: posEmb.dtype), posEmb)
+        let posEmb: MLXArray
+        if contract == .gemma4, Gemma4VisionPositionEmbeddingGather.isEnabled {
+            posEmb = Gemma4VisionPositionEmbeddingGather.positionEmbedding(
+                patchPos: patchPos, padPos: padPos, posTable: posTable)
+        } else {
+            let oh = oneHot(patchPos, numClasses: posEmbSize)
+                .transposed(0, 2, 1, 3).asType(posTable.dtype)
+            var parent = matmul(oh, posTable).sum(axis: 1)
+            parent = MLX.where(
+                expandedDimensions(padPos, axis: -1),
+                MLXArray(Float(0), dtype: parent.dtype), parent)
+            posEmb = parent
+        }
         return embedded + posEmb
     }
 }
@@ -548,7 +558,7 @@ class Gemma4VisionTower: Module {
     init(_ cfg: Gemma4VisionConfig, contract: Gemma4VisionContract = .gemma4) {
         self.cfg = cfg
         self.contract = contract
-        _patchEmb.wrappedValue = VisionPatchEmbedder(cfg)
+        _patchEmb.wrappedValue = VisionPatchEmbedder(cfg, contract: contract)
         self.encoder = VisionEncoder(cfg, contract: contract)
         self.pooler = VisionPooler(cfg)
         if cfg.standardize {
