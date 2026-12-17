@@ -76,10 +76,10 @@ enum MiMoV26NAXGatherQMM {
 
     static let naxAvailable: Bool = {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-            // Uses the pinned core's real OS, architecture and NO_NAX-build gate.
-            return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+        // Uses the pinned core's real OS, architecture and NO_NAX-build gate.
+        return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
         #else
-            return false
+        return false
         #endif
     }()
 
