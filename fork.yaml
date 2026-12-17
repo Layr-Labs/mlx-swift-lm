@@ -908,7 +908,7 @@ def:
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
             - "changelog.d/qwen4-video-caps.md"
-            - "changelog.d/qwen4-gdn-prompt-window-prefill.md"
+            - "changelog.d/qwen4-*.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
             - "Tests/MLXLMTests/KernelKeyScan.swift"
