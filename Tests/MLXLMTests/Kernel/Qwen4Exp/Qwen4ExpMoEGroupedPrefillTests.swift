@@ -1,9 +1,10 @@
 // Copyright © 2026 Eigen Labs / Darkbloom.
 //
 // Tests for `Qwen4ExpMoEGroupedPrefill`: the exact-1 switch, Flash-Next
-// geometry plan, kernel source invariants, and (with
-// `DARKBLOOM_QWEN4_MOE_GROUPED_DEVICE_TESTS=1` on a GPU) the route group and
-// row-mapped grouped tiles against their references bit for bit.
+// geometry plan, kernel source invariants, hook fallbacks, and (with
+// `DARKBLOOM_QWEN4_MOE_GROUPED_DEVICE_TESTS=1` on a GPU) the route group,
+// row-mapped grouped tiles, production-geometry parent `Qwen4ExpGatherQMM`
+// tile parity, and full Flash-Next block parity/OFF behavior bit for bit.
 
 import Foundation
 import MLX
@@ -319,5 +320,183 @@ final class Qwen4ExpMoEGroupedPrefillTests: XCTestCase {
             sortedOutputs: downReference, inverseOrder: prepared.inverse, weights: weights)
         eval(routed, reference)
         assertBitIdentical(routed, reference, "grouped routed pipeline")
+    }
+
+    // MARK: Parent and full-block parity (opt-in device lane only)
+
+    func testHookCallSitesAreAdditiveFallbacks() throws {
+        let source = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Libraries/MLXLLM/Models/Qwen4Exp.swift")
+        let text = try String(contentsOf: source, encoding: .utf8)
+        XCTAssertTrue(text.contains("?? Qwen4ExpMoEGroupedPrefill.apply(mlp, mlpMixed)"))
+        XCTAssertTrue(text.contains("?? Qwen4ExpMoEGroupedPrefill.apply(mlp, x)"))
+        XCTAssertEqual(
+            text.components(separatedBy: "Qwen4ExpMoEGroupedPrefill.apply(mlp,").count - 1, 2,
+            "the grouped prefill hook must remain an optional fallback at both MoE call sites")
+    }
+
+    private func tiledPackedBank(
+        experts: Int, outputs: Int, inputs: Int, seed: UInt64
+    ) -> Qwen4ExpMoEGroupedPrefill.Bank {
+        let keys = MLXRandom.split(key: MLXRandom.key(seed), into: 3)
+        let base = MLXRandom.randInt(
+            0 ..< Int32(1 << 30), [8, outputs, inputs / 8], key: keys[0]
+        ).asType(.uint32)
+        let weight = tiled(base, repetitions: [experts / 8, 1, 1])
+        let scales =
+            (abs(MLXRandom.normal([experts, outputs, inputs / 64], key: keys[1])) * Float(0.004)
+            + Float(0.008)).asType(.bfloat16)
+        let biases = (scales.asType(.float32) * Float(-8)).asType(.bfloat16)
+        eval(weight, scales, biases)
+        return (weight, scales, biases, 4, 64)
+    }
+
+    /// Production Flash-Next geometry: the grouped row-map/contiguous tiles
+    /// are bit-identical to the parent `Qwen4ExpGatherQMM.tryMatmul` tile
+    /// kernel on the same packed gate/up and down banks and sorted rows.
+    func testParentGatherQMMTilesMatchGroupedTilesBitwise() throws {
+        try skipUnlessDeviceTests()
+        let tokens = 205
+        let assignments = tokens * 10
+        let hidden = 2560
+        let intermediate = 640
+        let experts = 512
+        let values = skewedRouteValues(tokens: tokens, seed: 0x51C0)
+        let routeIDs = MLXArray(values, [tokens, 10])
+        let prepared = try XCTUnwrap(
+            Qwen4ExpMoEGroupedPrefill.prepare(indices: routeIDs, experts: experts, topK: 10))
+        let x =
+            (MLXRandom.normal(
+                [tokens, hidden], key: MLXRandom.key(0x51C1)) * 0.8).asType(.bfloat16)
+        let gateUp = tiledPackedBank(
+            experts: experts, outputs: 2 * intermediate, inputs: hidden, seed: 0x51C2)
+        let down = tiledPackedBank(
+            experts: experts, outputs: hidden, inputs: intermediate, seed: 0x51C3)
+        let tokenRows = prepared.order.floorDivide(10)
+        let sortedX = x[tokenRows]
+        let sortedIDs = routeIDs.flattened()[prepared.order]
+        eval(x, sortedX, sortedIDs, prepared.order, prepared.tiles.list, prepared.tiles.count)
+
+        let mapped = try XCTUnwrap(
+            Qwen4ExpMoEGroupedPrefill.tileMatmul(
+                x: x, order: prepared.order, assignments: assignments, tiles: prepared.tiles,
+                weight: gateUp.weight, scales: gateUp.scales, biases: gateUp.biases,
+                inputDim: hidden, outputDim: 2 * intermediate, rowMap: true))
+        let contiguous = try XCTUnwrap(
+            Qwen4ExpMoEGroupedPrefill.tileMatmul(
+                x: sortedX, order: prepared.order, assignments: assignments,
+                tiles: prepared.tiles, weight: gateUp.weight, scales: gateUp.scales,
+                biases: gateUp.biases, inputDim: hidden, outputDim: 2 * intermediate,
+                rowMap: false))
+        let parentGateUp = try XCTUnwrap(
+            Qwen4ExpGatherQMM.tryMatmul(
+                x: sortedX, indices: sortedIDs, weight: gateUp.weight, scales: gateUp.scales,
+                affineBiases: gateUp.biases, sorted: true, bits: 4, groupSize: 64,
+                mode: .affine), "parent gather-QMM refused the Flash-Next gate/up geometry")
+        eval(mapped, contiguous, parentGateUp)
+        assertBitIdentical(mapped, parentGateUp, "row-map gate/up vs parent Qwen4ExpGatherQMM")
+        assertBitIdentical(contiguous, parentGateUp, "contiguous gate/up vs parent GatherQMM")
+
+        let activated = compiledSiluProduct(
+            mapped[.ellipsis, ..<intermediate], mapped[.ellipsis, intermediate...])
+        let downGrouped = try XCTUnwrap(
+            Qwen4ExpMoEGroupedPrefill.tileMatmul(
+                x: activated, order: prepared.order, assignments: assignments,
+                tiles: prepared.tiles, weight: down.weight, scales: down.scales,
+                biases: down.biases, inputDim: intermediate, outputDim: hidden, rowMap: false))
+        let parentDown = try XCTUnwrap(
+            Qwen4ExpGatherQMM.tryMatmul(
+                x: activated, indices: sortedIDs, weight: down.weight, scales: down.scales,
+                affineBiases: down.biases, sorted: true, bits: 4, groupSize: 64, mode: .affine),
+            "parent gather-QMM refused the Flash-Next down geometry")
+        eval(downGrouped, parentDown)
+        assertBitIdentical(downGrouped, parentDown, "down tiles vs parent Qwen4ExpGatherQMM")
+        Memory.clearCache()
+    }
+
+    /// Full Flash-Next sparse MoE block at production geometry: the grouped
+    /// prefill output is bit-identical to the parent `Qwen35SparseMoeBlock`
+    /// graph, and turning the switch off or missing the token floor returns
+    /// nil without touching the route/tile counters.
+    ///
+    /// This fixture allocates the production routed bank (~20 GB during the
+    /// dense-to-quantized construction), so it stays in the opt-in device lane.
+    func testFullFlashNextBlockParityAndOffHook() throws {
+        try skipUnlessDeviceTests()
+        let block = try flashNextMoE(seed: 0x72B0)
+        let x = withRandomState(MLXRandom.RandomState(seed: 0x72B1)) {
+            (MLXRandom.normal([1, 205, 2560]) * 0.8).asType(.bfloat16)
+        }
+        eval(x)
+
+        let before = Qwen4ExpMoEGroupedPrefill.snapshot()
+        let off = Qwen4ExpMoEGroupedPrefill.$enabledOverride.withValue(false) {
+            Qwen4ExpMoEGroupedPrefill.apply(block, x)
+        }
+        XCTAssertNil(off, "the switch off must keep the parent block")
+        let afterOff = Qwen4ExpMoEGroupedPrefill.snapshot()
+        XCTAssertEqual(afterOff.calls, before.calls)
+        XCTAssertEqual(afterOff.routeGroups, before.routeGroups)
+        XCTAssertEqual(afterOff.tileLaunches, before.tileLaunches)
+
+        let grouped = try XCTUnwrap(
+            Qwen4ExpMoEGroupedPrefill.$enabledOverride.withValue(true) {
+                Qwen4ExpMoEGroupedPrefill.apply(block, x)
+            }, "grouped prefill refused the full Flash-Next block")
+        let afterOn = Qwen4ExpMoEGroupedPrefill.snapshot()
+        XCTAssertEqual(afterOn.calls, before.calls + 1)
+        XCTAssertEqual(afterOn.routeGroups, before.routeGroups + 1)
+        XCTAssertEqual(afterOn.tileLaunches, before.tileLaunches + 2)
+        let reference = block(x)
+        eval(grouped, reference)
+        assertBitIdentical(grouped, reference, "full Flash-Next MoE block")
+
+        let short = MLXArray.zeros([1, 204, 2560], dtype: .bfloat16)
+        let afterOnSnapshot = Qwen4ExpMoEGroupedPrefill.snapshot()
+        let tooShort = Qwen4ExpMoEGroupedPrefill.$enabledOverride.withValue(true) {
+            Qwen4ExpMoEGroupedPrefill.apply(block, short)
+        }
+        XCTAssertNil(tooShort, "204 tokens route 2040 assignments, below the tile floor")
+        let afterShort = Qwen4ExpMoEGroupedPrefill.snapshot()
+        XCTAssertEqual(afterShort.calls, afterOnSnapshot.calls)
+        XCTAssertEqual(afterShort.routeGroups, afterOnSnapshot.routeGroups)
+        XCTAssertEqual(afterShort.tileLaunches, afterOnSnapshot.tileLaunches)
+        Memory.clearCache()
+    }
+
+    private func flashNextMoE(seed: UInt64) throws -> Qwen35SparseMoeBlock {
+        let json = """
+            {
+                "model_type": "qwen3_5_text", "hidden_size": 2560, "num_hidden_layers": 1,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 64, "full_attention_interval": 4,
+                "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640,
+                "shared_expert_intermediate_size": 640, "norm_topk_prob": true
+            }
+            """
+        let config = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
+        let block = withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let block = Qwen35SparseMoeBlock(
+                config, fuseGateUp: true, weightedReductionProfile: .qwen4ProductionSwiGLU)
+            block.update(
+                parameters: ModuleParameters.unflattened(
+                    block.parameters().flattened().map { ($0.0, ($0.1 * 0.5).asType(.bfloat16)) }))
+            return block
+        }
+        quantize(model: block) { path, _ -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+            if path == "gate" { return nil }
+            if path.hasPrefix("switch_mlp") { return (64, 4, .affine) }
+            if path.hasPrefix("shared_expert.") { return (128, 8, .affine) }
+            return (64, 8, .affine)
+        }
+        eval(block)
+        return block
     }
 }

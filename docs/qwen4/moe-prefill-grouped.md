@@ -3,8 +3,10 @@
 `DARKBLOOM_QWEN4_MOE_PREFILL_GROUPED=1` (trimmed, lowercased, exact `1`) is an
 SDK-only, default-off opt-in for Qwen4 Flash-Next (`qwen4_exp` / `qwen4_exp_text`,
 512 experts, top-10, hidden 2560, expert width 640) prompt windows of 205 or more
-tokens. With the switch unset or any other value, no new code runs: the shared
-`Qwen35SparseMoeBlock` path is unchanged byte for byte.
+tokens. With the switch unset or any other value, `apply` returns nil immediately
+after the switch check (a TaskLocal override or the one-time environment snapshot):
+no route group, tile kernel, header build, precheck or self-check runs, and the
+shared `Qwen35SparseMoeBlock` MLX graph is unchanged byte for byte.
 
 ## Dispatch and geometry
 
@@ -24,8 +26,11 @@ tokens. With the switch unset or any other value, no new code runs: the shared
   does not apply.
 
 Everything else (decode, MTP verify windows, batch/cohort rows, other models,
-A3B geometry, other Flash-Next geometries, unknown chips, or any of the
-parent kill switches off) takes the parent path unchanged.
+A3B geometry, other Flash-Next geometries, non-GPU devices or devices that fail
+the GPU/fusion/compiled-decode checks, or any of the parent kill switches off)
+takes the parent path unchanged. There is no explicit chip-family allowlist;
+the guard checks GPU default device plus the parent fusion/compiled-decode
+conditions, so adding a chip allowlist before ON qualification is still open.
 
 ## Pipeline
 
@@ -51,9 +56,13 @@ parent kill switches off) takes the parent path unchanged.
    (`qwen4AffinePrefill`), `Qwen4ExpAffineQMM.apply` shared gate and
    `Qwen4ExpFusions.sharedExpertCombine`.
 
-The grouped tile kernels keep the parent arithmetic per assignment, so the
-outputs are the parent tile path's bits and tokens and cache/checkpoint state are
-unchanged. No numeric switch is part of cache identity.
+The grouped tile kernels are written to keep the parent arithmetic per
+assignment, but GPU bit-exact parity against the parent `Qwen4ExpGatherQMM` path
+is **UNRUN**. Until the device lane records it, treat this as a numeric opt-in:
+do not mix ON and OFF in one serving canary and do not restore cache/checkpoint
+state produced under one switch value with the other. This switch is not yet
+wired into any cache/checkpoint identity key; that remains part of ON
+qualification.
 
 ## Rollback
 
@@ -65,8 +74,12 @@ unchanged.
 
 ## Qualification status
 
-Code, Swift tests and CPU kernel probes are in the SDK; GPU device tests
-(`DARKBLOOM_QWEN4_MOE_GROUPED_DEVICE_TESTS=1`) and real-model/M5 ABBA
-qualification are **UNRUN** until an assigned hardware lane runs them. Keep the
-switch off until the lane records bit-exact parity and speed evidence. Provider
-forwarding is not wired yet.
+Code, Swift tests and a CPU probe are in the SDK. The CPU probe is a Swift/Python
+self-consistency simulation of route groups and row-map indexing, not a Metal
+oracle. GPU device tests (`DARKBLOOM_QWEN4_MOE_GROUPED_DEVICE_TESTS=1`, including
+the production-geometry parent-tile parity and full-block parity tests) are
+skipped in ordinary CI unless that test-only environment variable is set; the
+device lane, small-geometry kernel tests, real-model/M5 ABBA qualification, and
+full Swift build/typecheck are **UNRUN** until an assigned hardware lane runs
+them. Keep the switch off until the lane records parent bit-exact parity,
+rollback and speed evidence. Provider forwarding is not wired yet.

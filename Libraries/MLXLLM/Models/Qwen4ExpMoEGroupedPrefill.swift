@@ -17,15 +17,18 @@
 // route's one tile list, so one descriptor build serves the whole MoE layer.
 //
 // Default off: `DARKBLOOM_QWEN4_MOE_PREFILL_GROUPED=1` (trimmed, lowercased,
-// exact `1`). Every other value, including unset, keeps the parent graph:
-// no route, header, kernel build or self-check runs. With `1`, the dispatch
-// still requires the Flash-Next E512/K10 geometry, fused gate/up and down
-// banks, `Qwen4ExpGatherQMM` enabled (its tile route is the arithmetic this
-// path reproduces), `Qwen4WeightedExpertUnsort`, `Qwen4ExpFusions`, the exact
+// exact `1`). Every other value, including unset, returns nil immediately
+// after the switch check (a TaskLocal override or one-time environment
+// snapshot); no route, header, kernel build or self-check runs and the parent
+// MLX graph is unchanged. With `1`, the dispatch still requires the
+// Flash-Next E512/K10 geometry, fused gate/up and down banks,
+// `Qwen4ExpGatherQMM` enabled (its tile route is the arithmetic this path
+// reproduces), `Qwen4WeightedExpertUnsort`, `Qwen4ExpFusions`, the exact
 // shared gate and a default GPU stream; anything else returns nil and the
-// parent block runs unchanged. The outputs are the parent tile path's bits
-// (the same per-assignment GEMM, SwiGLU, weighted unsort and shared expert
-// ops), so tokens and cache/checkpoint state are unchanged.
+// parent block runs unchanged. Bit-exact parity with the parent GPU path is
+// UNRUN; keep the switch off until the device qualification proves it. This
+// numeric opt-in is not wired into cache/checkpoint identity, so do not restore
+// state produced under one switch value with the other.
 
 import Foundation
 import MLX
@@ -168,7 +171,7 @@ enum Qwen4ExpMoEGroupedPrefill {
     static func prepare(indices: MLXArray, experts: Int, topK: Int) -> Prepared? {
         guard topK == Self.topK, indices.ndim == 2, indices.dim(1) == topK,
             indices.dtype == .uint32, indices.size >= 8,
-            indices.size >= minAssignments, experts >= 1, experts <= 512
+            indices.size >= minAssignments, experts == Self.experts
         else { return nil }
         let sorted = GLM5NextMoEPrefillKernel.route(
             indices, experts: experts, sharedRows: 0, gateUpRows: blockM, downRows: blockM)
@@ -362,6 +365,7 @@ enum Qwen4ExpMoEGroupedPrefill {
             env["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
             SwitchGLUSortScope.minimumAssignments == nil,
             !Qwen35BatchDecodeProjection.applies(x),
+            ObjectIdentifier(type(of: block.switchMLP)) == ObjectIdentifier(SwitchGLU.self),
             gatherQMMEnabled(environment: env),
             let banks = expertBanks(block.switchMLP)
         else { return nil }
