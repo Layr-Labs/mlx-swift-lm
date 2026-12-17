@@ -199,9 +199,16 @@ public final class CBv2ScheduledRequest {
 /// backstop.
 public final class SchedulerV2 {
     public let config: CBv2SchedulerConfig
+    /// Opt-in fair batch formation policy (`CBv2FairBatchPolicy`). Nil (the
+    /// default) runs the parent planning path unchanged.
+    public let fairBatchPolicy: CBv2FairBatchPolicy?
     /// Soft KV capacity oracle (AdmissionV2). Optional so pure simulations
     /// can run without any capacity model.
     let capacity: CBv2StepCapacity?
+    /// Fair-policy accounting: prompt tokens this policy served each live
+    /// mid-prefill row, and bounded-bypass counts of waiting rows.
+    var fairPrefillServedTokens: [CBv2RequestID: Int] = [:]
+    var fairWaitingBypasses: [CBv2RequestID: Int] = [:]
 
     /// MTP speculation hook (set by the engine loop): returns the number of
     /// EXTRA speculative draft tokens (k ≥ 0) to plan for a decode-ready
@@ -262,10 +269,10 @@ public final class SchedulerV2 {
     /// RUNNING requests, in admission order (plan preserves this order,
     /// with ONE exception: a row starved by the block-chunk guard is moved
     /// to the front — see `deferredBlockRequestID`).
-    public private(set) var running: [CBv2ScheduledRequest] = []
+    public internal(set) var running: [CBv2ScheduledRequest] = []
     /// WAITING requests, sorted by (priority desc, arrivalSeq asc); preempted
     /// requests are re-inserted at the FRONT of their priority class.
-    public private(set) var waiting: [CBv2ScheduledRequest] = []
+    public internal(set) var waiting: [CBv2ScheduledRequest] = []
 
     private var byID: [CBv2RequestID: CBv2ScheduledRequest] = [:]
     private var nextArrivalSeq: UInt64 = 0
@@ -323,7 +330,8 @@ public final class SchedulerV2 {
     /// keeps serialized admission. Shared by `plan()` and the first-token
     /// projection.
     var finishingPromptsMayPassPartialCap: Bool {
-        config.finishingPromptsPassPartialCap
+        (config.finishingPromptsPassPartialCap
+            || fairBatchPolicy?.letsFinishingPromptsPassPartialCap == true)
             && fixedPrefillChunkGrid == nil
             && prefillChunkAlignment == nil
     }
@@ -360,6 +368,7 @@ public final class SchedulerV2 {
         self.config = config
         self.mixedStepPrefillTokenCap = config.mixedStepPrefillTokenCap
         self.capacity = capacity
+        self.fairBatchPolicy = config.fairBatchPolicy
     }
 
     // MARK: Queries
@@ -459,6 +468,12 @@ public final class SchedulerV2 {
         // cancelled or finished) no longer holds the claim slot.
         if let claimID = fixedGridFinishingClaimID, !waiting.contains(where: { $0.id == claimID }) {
             fixedGridFinishingClaimID = nil
+        }
+        // Opt-in fair batch formation: reorder running and waiting before the
+        // parent planner visits them. Nil policy leaves the arrays untouched.
+        var fairBatchUndo: CBv2FairBatchUndo?
+        if let fairBatchPolicy {
+            fairBatchUndo = prepareFairBatchPlan(policy: fairBatchPolicy)
         }
         // Solo-prefill stripe (`CBv2SchedulerConfig.soloPrefillStripeTokens`).
         // Armed ONLY when this plan cannot delay anyone else's work: exactly
@@ -1244,6 +1259,12 @@ public final class SchedulerV2 {
                 else { return nil }
                 return assignment.id
             })
+        if let fairBatchPolicy, let fairBatchUndo {
+            finalizeFairBatchPlan(
+                policy: fairBatchPolicy, undo: fairBatchUndo,
+                assignments: result.assignments)
+            result.fairBatchUndo = fairBatchUndo
+        }
         return result
     }
 
@@ -1384,6 +1405,7 @@ public final class SchedulerV2 {
     /// and unreserved — nothing was marked pending yet).
     public func rollback(_ plan: CBv2StepPlan) {
         decodeOnlyStepsOwed = plan.decodeOnlyStepsOwedBefore
+        if let undo = plan.fairBatchUndo { restoreFairBatchUndo(undo) }
         for (id, n) in plan.assignments {
             guard let rec = byID[id] else { continue }
             if let undo = plan.demandedCheckpointContinuationUndo[id] {
@@ -1466,6 +1488,10 @@ public final class SchedulerV2 {
         if rec.status == .running { admissionHeld = false }
         running.removeAll { $0 === rec }
         waiting.removeAll { $0 === rec }
+        if fairBatchPolicy != nil {
+            fairPrefillServedTokens.removeValue(forKey: id)
+            fairWaitingBypasses.removeValue(forKey: id)
+        }
         rec.status = .finished(reason)
         return rec
     }
@@ -1561,6 +1587,9 @@ public final class SchedulerV2 {
         victim.prefixReplayBoundarySplits = 0
         victim.status = .preempted
         victim.preemptionCount += 1
+        if fairBatchPolicy != nil {
+            fairPrefillServedTokens.removeValue(forKey: victim.id)
+        }
         insertWaiting(victim, preemptedRequeue: true)
     }
 
@@ -1581,6 +1610,9 @@ public final class SchedulerV2 {
         rec.prefixReplayBoundarySplits = 0
         rec.status = .preempted
         rec.preemptionCount += 1
+        if fairBatchPolicy != nil {
+            fairPrefillServedTokens.removeValue(forKey: rec.id)
+        }
         insertWaiting(rec, preemptedRequeue: true)
         return true
     }

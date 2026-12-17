@@ -337,11 +337,14 @@ extension SchedulerV2 {
     ) -> CBv2FirstTokenWorkProjection {
         // The projection does not model the opt-in prompt-row ceiling, so it
         // refuses to forecast under it.
+        // The projection does not model the opt-in fair batch policy, so it
+        // refuses to forecast under it (deadline admission fails closed).
         guard config.maxConcurrentPartialPrefills == 1,
             config.maxConcurrentRequests > 0,
             config.maxBatchedTokensPerStep > 0,
             config.prefillChunkSize > 0,
-            (config.maxPrefillRowsPerStep ?? 0) <= 0
+            (config.maxPrefillRowsPerStep ?? 0) <= 0,
+            config.fairBatchPolicy == nil
         else {
             return .unbounded(reason: .unsupportedScheduler)
         }

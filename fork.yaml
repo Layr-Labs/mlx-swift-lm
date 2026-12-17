@@ -139,7 +139,13 @@ def:
             Two opt-in scheduler limits (default off) keep prompt chunk geometry fixed while decode rows
             run: `maxPrefillRowsPerStep` (at most that many rows receive prompt work per plan) and
             `decodeStepsBetweenPrefillChunks` (decode-only plans between two prompt chunks, which
-            the first-token projection charges as decode steps). A model-scoped prompt grid
+            the first-token projection charges as decode steps). An opt-in fair batch policy
+            (`CBv2FairBatchPolicy`, `DARKBLOOM_CBV2_FAIR_BATCH`, default off) plans running decode
+            rows before prefill chunks, rotates a contested prefill budget by least-served prompt
+            tokens, bounds shortest-remaining waiting bypass by `maxWaitingBypasses` within a
+            priority class, and lets a single-chunk finishing prompt pass a full partial-prefill
+            cap; the projection fails closed under it and the parent planner runs unchanged when the
+            policy is nil. A model-scoped prompt grid
             (`CBv2ModelCapabilities.prefillChunkAlignment`, default off, set only by Muse Glimmer)
             cuts a text prompt only at multiples of the alignment, its end and a prefix-restore
             boundary, runs each cell whole or by first claim on the next step, plans decode rows
@@ -173,6 +179,7 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/cbv2-fair-batch-scheduler.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
