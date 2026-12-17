@@ -163,6 +163,10 @@ extension EngineLoopV2 {
             }
             pagedMTPWork?.publish()
             try nativeWorkSubmitted()
+            // Behind the submitted verify: the drafter's next-round work for
+            // the all-accepted outcome, a separate submission the acceptance
+            // readback does not wait on.
+            if let verify = graph.verify { mtpSpeculateAfterVerify(verify, driver: mtp) }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
                     "v2.mtp.launch.total", seconds: CFAbsoluteTimeGetCurrent() - buildStart)
@@ -177,6 +181,7 @@ extension EngineLoopV2 {
             // (its committed prefix is re-sampled under the grammar); a free
             // span's targets are already masked.
             if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
+                !verify.hasDynamicTree,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 Self.mtpPrefoldsWindow(
                     rows: verify.rows.count, perRowCommit: stateful.commitsAcceptedPrefixPerRow),

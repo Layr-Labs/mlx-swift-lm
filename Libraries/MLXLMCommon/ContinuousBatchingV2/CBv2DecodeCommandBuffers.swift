@@ -11,9 +11,11 @@ public protocol CBv2DecodeCommandBufferLimitsProviding: AnyObject {
     var decodeCommandBufferLimits: GPU.CommandBufferLimits? { get }
     /// Limits for speculative (MTP) rounds whose rows each carry at most
     /// `EngineLoopV2.speculativeCommandBufferRowTokens` tokens (decode and
-    /// verification rows, or a prompt chunk that short); rounds with a longer
-    /// row keep MLX's defaults.
+    /// verification rows, or a prompt chunk that short); rounds that carry a
+    /// longer prompt chunk take `prefillCommandBufferLimits`.
     var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { get }
+    /// Limits for steps that include a prompt chunk. Defaults to nil (MLX defaults).
+    var prefillCommandBufferLimits: GPU.CommandBufferLimits? { get }
     /// Limits for speculative (MTP) rounds whose rows each carry one token
     /// (a depth-zero target-only round). Defaults to nil, keeping MLX's
     /// defaults; models that declare `decodeCommandBufferLimits` can opt in
@@ -23,6 +25,7 @@ public protocol CBv2DecodeCommandBufferLimitsProviding: AnyObject {
 
 extension CBv2DecodeCommandBufferLimitsProviding {
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? { nil }
     public var singleTokenSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? { nil }
 }
 
@@ -47,16 +50,18 @@ extension EngineLoopV2 {
                 return single
             }
             return tokenCounts.allSatisfy({ $0 <= speculativeCommandBufferRowTokens })
-                ? provider.speculativeCommandBufferLimits : nil
+                ? provider.speculativeCommandBufferLimits : provider.prefillCommandBufferLimits
         }
-        return tokenCounts.allSatisfy({ $0 == 1 }) ? provider.decodeCommandBufferLimits : nil
+        return tokenCounts.allSatisfy({ $0 == 1 })
+            ? provider.decodeCommandBufferLimits : provider.prefillCommandBufferLimits
     }
 
     /// Runs one step's graph construction and evaluation with the model's
-    /// decode command-buffer limits when `plan` is a plain decode step, or its
+    /// decode command-buffer limits when `plan` is a plain decode step, its
     /// speculative limits when `plan` is a speculative round whose rows each
     /// carry at most `speculativeCommandBufferRowTokens` tokens (single-token
-    /// speculative rounds prefer `singleTokenSpeculativeCommandBufferLimits`).
+    /// speculative rounds prefer `singleTokenSpeculativeCommandBufferLimits`),
+    /// or its prefill limits when `plan` carries a prompt chunk.
     func withDecodeCommandBuffers<R>(
         _ plan: CBv2StepPlan, speculative: Bool = false, _ body: () throws -> R
     ) rethrows -> R {

@@ -234,7 +234,8 @@ template <typename T> struct PagedSlabAccessor {
 
 // records: row, partition, first logical page, page count, write binding,
 // write local page, max partitions, reserved; followed by (binding, local page).
-template <typename T, int N> struct PagedSegmentAccessor {
+// NODIV: the same page bound without the 64-bit division (equal for local >= 0).
+template <typename T, int N, bool NODIV = false> struct PagedSegmentAccessor {
     const device T* buffers[N];
     const device int64_t* value_offsets;
     const device int32_t* record;
@@ -243,7 +244,8 @@ template <typename T, int N> struct PagedSegmentAccessor {
     bool is_native_position(int) const { return false; }
     PagedKVPage<T> page(int binding, int local) const {
         if (binding < 0 || binding >= N || local < 0
-            || (size_t)local >= (size_t)value_offsets[binding] / page_elements) {
+            || (NODIV ? (size_t)(local + 1) * page_elements > (size_t)value_offsets[binding]
+                      : (size_t)local >= (size_t)value_offsets[binding] / page_elements)) {
             binding = 0; local = 0;
         }
         const device T* base = buffers[binding] + (size_t)local * page_elements;
@@ -259,7 +261,8 @@ template <typename T, int N> struct PagedSegmentAccessor {
 
 template <
     typename T, int D, int S, int GQA, int HPT, int NSG, int PTOK, bool HAS_WRITE,
-    bool HAS_SOFTCAP, typename Cache, typename MaskPointer = const device bool*>
+    bool HAS_SOFTCAP, typename Cache, typename MaskPointer = const device bool*,
+    bool DYN_TREE = false>
 inline void paged_attention_part_cached_impl(
     const device T* q,
     const device T* knew,
@@ -289,7 +292,8 @@ inline void paged_attention_part_cached_impl(
     bool uses_visible_range = false,
     MaskPointer allowed_mask = nullptr,
     int64_t mask_query_stride = 0,
-    int64_t mask_key_stride = 0
+    int64_t mask_key_stride = 0,
+    const device int32_t* tree_meta = nullptr
 ) {
     static_assert(GQA % HPT == 0, "HPT must divide GQA");
     constexpr int SPLITS = GQA / HPT; // threadgroups per (kv head, partition)
@@ -305,9 +309,22 @@ inline void paged_attention_part_cached_impl(
     const int lin = tpitg.x;
 
     const device int32_t* info = seqinfo + b * 8;
-    const int attend_start = info[0];
-    const int attend_len = info[1];
+    int attend_start = info[0];
+    int attend_len = info[1];
     const int table_len = info[2];
+    int tree_base = 0;
+    uint tree_anc = 0u;
+    if constexpr (DYN_TREE) {
+        tree_base = info[6];
+        const int depth = tree_meta[9 + b];
+        const int q_pos = tree_base + depth;
+        const int win = info[7];
+        if (win > 0) {
+            attend_start = max(attend_start, q_pos - win + 1);
+        }
+        attend_len = q_pos - attend_start + 1;
+        tree_anc = uint(tree_meta[1 + b]);
+    }
 
     // Partitions past this row's attended length: nothing to do, and the
     // output slot is never read by the merge pass.
@@ -401,7 +418,12 @@ inline void paged_attention_part_cached_impl(
             load_row<T, EPT>(knew + tile_src, lane, kf);
             load_row<T, EPT>(vnew + tile_src, lane, vf);
         } else {
-            const int pos = attend_start + i;
+            const int raw_pos = attend_start + i;
+            const int pos = DYN_TREE
+                ? ((tree_anc != 0u && raw_pos >= tree_base)
+                    ? (tree_base + int((tree_anc >> ((raw_pos - tree_base) * 4)) & 0xFu))
+                    : raw_pos)
+                : raw_pos;
             const int lpage = pos / S;
             const int slot = pos % S;
             const auto page = cache.read_page(table, lpage, table_len);
@@ -519,7 +541,7 @@ inline void paged_attention_part_impl(
 // head)'s partition partials with a global softmax merge; sinks fold into
 // the denominator only. The partition count is recomputed from the row's
 // OWN attended length, so slots written for longer batchmates are ignored.
-template <typename T, int D, int PTOK, bool HAS_SINKS>
+template <typename T, int D, int PTOK, bool HAS_SINKS, bool DYN_TREE = false>
 inline void paged_attention_merge_impl(
     const device float* partials,
     const device float* meta,
@@ -530,13 +552,24 @@ inline void paged_attention_merge_impl(
     device T* out,
     uint3 tgpig,
     uint lane,
-    int output_columns = 0
+    int output_columns = 0,
+    const device int32_t* tree_meta = nullptr
 ) {
     constexpr int EPT = D / 32;
 
     const int head = tgpig.x;
     const int b = tgpig.y;
-    const int attend_len = seqinfo[b * 8 + 1];
+    int attend_len = seqinfo[b * 8 + 1];
+    if constexpr (DYN_TREE) {
+        int attend_start = seqinfo[b * 8 + 0];
+        const int tree_base = seqinfo[b * 8 + 6];
+        const int win = seqinfo[b * 8 + 7];
+        const int q_pos = tree_base + tree_meta[9 + b];
+        if (win > 0) {
+            attend_start = max(attend_start, q_pos - win + 1);
+        }
+        attend_len = q_pos - attend_start + 1;
+    }
     const int parts = (attend_len + PTOK - 1) / PTOK;
 
     const size_t row = (size_t)b * (size_t)heads + (size_t)head;
@@ -583,6 +616,403 @@ inline void paged_attention_merge_impl(
 #pragma unroll
     for (int e = 0; e < EPT; e++) {
         orow[lane * EPT + e] = T(acc[e] * inv);
+    }
+}
+
+// One-pass decode for short contexts (verify windows): pass A and pass B of
+// one (sequence, head group) in ONE threadgroup. The threadgroup holds
+// MAXPART * NSG simdgroups; simdgroup (part, state) runs exactly pass A's
+// online softmax for that partition and strided state, the partition merge
+// and the global merge then run through threadgroup memory instead of the
+// partials/meta device buffers. Every float operation of a head is the one
+// the two-pass kernels perform, in the same order, on the same float32
+// values (the device buffers were float32 too), so the output bytes are the
+// two-pass kernels' (checked by raw-bit comparison, not by this comment).
+// What changes is the schedule: no merge dispatch, and a head group of HPT
+// heads per threadgroup instead of the two-pass kernel's, so the serial
+// per-token loop is HPT heads long.
+// Requires ceil(attendLen / PTOK) <= MAXPART for every row (host-checked).
+// Grid: threads = (KVH * (GQA/HPT) * 32 * NSG * MAXPART, B, 1),
+//       tg = (32 * NSG * MAXPART, 1, 1).
+// Threadgroup memory: red_smem[MAXPART * NSG * HPT * (D + 2)] floats
+// (partition merge writes back into slot s=0 of each partition's red_smem;
+// queries stay in registers qv[HPT][EPT]).
+// BLOCK > 1 (D == 128 only): a state loads K/V for BLOCK tokens, then runs their
+// unchanged updates in token order. BLOCK == 1 is the per-token loop.
+// APPEND (linear rows only): the call's new K/V columns arrive as token-major
+// knew/vnew; each row's terminal position is also its write slot, and positions
+// from row 0's terminal position on are read from knew/vnew, not the pages.
+inline bfloat16_t cbv2_bf16_sigmoid(bfloat16_t x) {
+    const bfloat16_t ax = (x < bfloat16_t(0.0f)) ? -x : x;
+    const bfloat16_t ey = static_cast<bfloat16_t>(metal::precise::exp(static_cast<float>(ax)));
+    const bfloat16_t one = bfloat16_t(1.0f);
+    const bfloat16_t y = one / (one + ey);
+    return (x < bfloat16_t(0.0f)) ? y : (one - y);
+}
+
+inline uint8_t cbv2_e4m3_bits(float value) {
+    const uint32_t fp8_max = 543 << 21;
+    const uint32_t denorm_mask = 141 << 23;
+    uint32_t f_bits = as_type<uint32_t>(value);
+    const uint32_t sign = f_bits & 0x80000000;
+    f_bits ^= sign;
+    uint8_t bits;
+    if (f_bits >= fp8_max) {
+        bits = 0x7E;
+    } else if (f_bits < (121 << 23)) {
+        f_bits = as_type<uint32_t>(
+            as_type<float>(f_bits) + as_type<float>(denorm_mask));
+        bits = static_cast<uint8_t>(f_bits - denorm_mask);
+    } else {
+        const uint8_t mant_odd = (f_bits >> 20) & 1;
+        f_bits += ((uint32_t)(7 - 127) << 23) + 0x7FFFF;
+        f_bits += mant_odd;
+        bits = static_cast<uint8_t>(f_bits >> 20);
+    }
+    return bits | static_cast<uint8_t>(sign >> 24);
+}
+
+inline float cbv2_e4m3_value(uint8_t bits) {
+    half converted = as_type<half>(static_cast<uint16_t>((bits & 127) << 7));
+    converted *= 256.0;
+    return static_cast<float>((bits & 128) ? -converted : converted);
+}
+
+inline bfloat16_t cbv2_bf16_cast_fp8(bfloat16_t yb, float m0, float m1, float bound) {
+    const float nan_value = metal::numeric_limits<float>::quiet_NaN();
+    const float scaled = static_cast<float>(yb) * m0;
+    const uint8_t bits = cbv2_e4m3_bits(scaled);
+    const float decoded = (bits & 0x7F) == 0x7F ? nan_value : cbv2_e4m3_value(bits);
+    const bool invalid = metal::isnan(scaled) || metal::abs(scaled) > bound;
+    return static_cast<bfloat16_t>(invalid ? nan_value : decoded * m1);
+}
+
+template <
+    typename T, int D, int S, int GQA, int HPT, int NSG, int PTOK, int MAXPART,
+    bool HAS_SOFTCAP, typename Cache, int BLOCK = 1, bool DYN_TREE = false,
+    bool APPEND = false, int OUT_GATE_MODE = 0>
+inline void paged_attention_onepass_impl(
+    const device T* q,
+    thread const Cache& cache,
+    const device int32_t* tables,
+    const device int32_t* seqinfo,
+    const device float* params,
+    const int kvh,
+    const int maxp,
+    threadgroup float* red_smem,
+    device T* out,
+    uint3 tgpig,
+    uint3 tpitg,
+    uint sgitg,
+    uint lane,
+    const device int32_t* tree_meta = nullptr,
+    const device T* knew = nullptr,
+    const device T* vnew = nullptr,
+    const device T* out_gate = nullptr,
+    const float fp8_m0 = 0.0f,
+    const float fp8_m1 = 0.0f,
+    const float fp8_bound = 0.0f
+) {
+    static_assert(GQA % HPT == 0, "HPT must divide GQA");
+    static_assert(!(APPEND && DYN_TREE), "the fused append serves linear rows only");
+    static_assert(!(APPEND && (OUT_GATE_MODE != 0)), "fused output gate serves pre-written rows only");
+    constexpr int SPLITS = GQA / HPT;
+    constexpr int EPT = D / 32;
+    constexpr int RSTRIDE = D + 2;
+
+    const int kv_head = tgpig.x / SPLITS;
+    const int hgroup = tgpig.x % SPLITS;
+    const int b = tgpig.y;
+    const int part = (int)sgitg / NSG;
+    const int state = (int)sgitg % NSG;
+
+    const device int32_t* info = seqinfo + b * 8;
+    int attend_start = info[0];
+    int attend_len = info[1];
+    const int table_len = info[2];
+    int tree_base = 0;
+    uint tree_anc = 0u;
+    if constexpr (DYN_TREE) {
+        tree_base = info[6];
+        const int depth = tree_meta[9 + b];
+        const int q_pos = tree_base + depth;
+        const int win = info[7];
+        if (win > 0) {
+            attend_start = max(attend_start, q_pos - win + 1);
+        }
+        attend_len = q_pos - attend_start + 1;
+        tree_anc = uint(tree_meta[1 + b]);
+    }
+    const int parts = (attend_len + PTOK - 1) / PTOK;
+    const int lo = part * PTOK;
+    const int hi = min(attend_len, lo + PTOK);
+    const bool active = lo < attend_len;
+
+    const device int32_t* table = tables + (size_t)b * (size_t)maxp;
+    const float softcap = params[0];
+    const float scale = params[1];
+
+    const int q_head0 = kv_head * GQA + hgroup * HPT;
+    const int64_t qr = (int64_t)(kvh * GQA) * D;
+    const int pending_start = APPEND ? seqinfo[0] + seqinfo[1] - 1 : 0;
+    if constexpr (APPEND) {
+        if (hgroup == 0 && part == parts - 1) {
+            const int lin = (int)sgitg * 32 + (int)lane;
+            const int pos = attend_start + attend_len - 1;
+            const auto page = cache.read_page(table, pos / S, table_len);
+            const size_t dst = ((size_t)kv_head * S + pos % S) * D;
+            const size_t src = ((size_t)b * kvh + kv_head) * D;
+            page.template write<D, 32 * NSG>(dst, knew + src, vnew + src, lin % (32 * NSG));
+        }
+    }
+    float qv[HPT][EPT];
+#pragma unroll
+    for (int g = 0; g < HPT; g++) {
+        const device T* qrow = q + (int64_t)b * qr + (int64_t)(q_head0 + g) * D + lane * EPT;
+        if constexpr (EPT == 4) {
+            const vec<T, 4> q4 = *reinterpret_cast<const device vec<T, 4>*>(qrow);
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                qv[g][e] = float(q4[e]) * scale;
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < EPT; e++) {
+                qv[g][e] = float(qrow[e]) * scale;
+            }
+        }
+    }
+
+    float m[HPT];
+    float l[HPT];
+    float acc[HPT][EPT];
+#pragma unroll
+    for (int g = 0; g < HPT; g++) {
+        m[g] = -FLT_MAX;
+        l[g] = 0.0f;
+#pragma unroll
+        for (int e = 0; e < EPT; e++) {
+            acc[g][e] = 0.0f;
+        }
+    }
+
+    float kf[EPT];
+    float vf[EPT];
+    if (active && BLOCK > 1 && EPT == 4) {
+        constexpr int E4 = EPT < 4 ? EPT : 4;
+        const int first = lo + state;
+        const int count = first < hi ? (hi - first + NSG - 1) / NSG : 0;
+        int cur_lpage = -1;
+        const device T* cur_key = nullptr;
+        const device T* cur_value = nullptr;
+        for (int j0 = 0; j0 < count; j0 += BLOCK) {
+            vec<T, 4> kr[BLOCK];
+            vec<T, 4> vr[BLOCK];
+#pragma unroll
+            for (int u = 0; u < BLOCK; u++) {
+                if (j0 + u < count) {
+                    const int raw_pos = attend_start + first + (j0 + u) * NSG;
+                    const uint upos = uint(DYN_TREE
+                        ? ((tree_anc != 0u && raw_pos >= tree_base)
+                            ? (tree_base + int((tree_anc >> ((raw_pos - tree_base) * 4)) & 0xFu))
+                            : raw_pos)
+                        : raw_pos);
+                    if (APPEND && (int)upos >= pending_start) {
+                        const size_t base =
+                            ((size_t)((int)upos - pending_start) * kvh + kv_head) * D + lane * EPT;
+                        kr[u] = *reinterpret_cast<const device vec<T, 4>*>(knew + base);
+                        vr[u] = *reinterpret_cast<const device vec<T, 4>*>(vnew + base);
+                    } else {
+                        const int lpage = int(upos / uint(S));
+                        const uint slot = upos % uint(S);
+                        if (lpage != cur_lpage) {
+                            const auto page = cache.read_page(table, lpage, table_len);
+                            cur_key = page.key;
+                            cur_value = page.value;
+                            cur_lpage = lpage;
+                        }
+                        const size_t base = ((size_t)kv_head * S + (size_t)slot) * D + lane * EPT;
+                        kr[u] = *reinterpret_cast<const device vec<T, 4>*>(cur_key + base);
+                        vr[u] = *reinterpret_cast<const device vec<T, 4>*>(cur_value + base);
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < BLOCK; u++) {
+                if (j0 + u < count) {
+#pragma unroll
+                    for (int e = 0; e < E4; e++) {
+                        kf[e] = float(kr[u][e]);
+                        vf[e] = float(vr[u][e]);
+                    }
+
+#pragma unroll
+                    for (int g = 0; g < HPT; g++) {
+                        float partial = 0.0f;
+#pragma unroll
+                        for (int e = 0; e < EPT; e++) {
+                            partial += qv[g][e] * kf[e];
+                        }
+                        float qk = simd_sum(partial);
+                        if (HAS_SOFTCAP) {
+                            qk = softcap * precise::tanh(qk / softcap);
+                        }
+                        qk *= M_LOG2E_F;
+
+                        const float m_new = max(m[g], qk);
+                        const float corr = exp2(m[g] - m_new);
+                        const float p = exp2(qk - m_new);
+                        l[g] = l[g] * corr + p;
+#pragma unroll
+                        for (int e = 0; e < EPT; e++) {
+                            acc[g][e] = acc[g][e] * corr + p * vf[e];
+                        }
+                        m[g] = m_new;
+                    }
+                }
+            }
+        }
+    } else if (active) {
+        for (int i = lo + state; i < hi; i += NSG) {
+            const int raw_pos = attend_start + i;
+            const uint upos = uint(DYN_TREE
+                ? ((tree_anc != 0u && raw_pos >= tree_base)
+                    ? (tree_base + int((tree_anc >> ((raw_pos - tree_base) * 4)) & 0xFu))
+                    : raw_pos)
+                : raw_pos);
+            if (APPEND && (int)upos >= pending_start) {
+                const size_t base = ((size_t)((int)upos - pending_start) * kvh + kv_head) * D;
+                load_row<T, EPT>(knew + base, lane, kf);
+                load_row<T, EPT>(vnew + base, lane, vf);
+            } else {
+                const int lpage = int(upos / uint(S));
+                const uint slot = upos % uint(S);
+                const auto page = cache.read_page(table, lpage, table_len);
+                const size_t base = ((size_t)kv_head * S + (size_t)slot) * D;
+                page.template load<EPT>(base, lane, kf, vf);
+            }
+
+#pragma unroll
+            for (int g = 0; g < HPT; g++) {
+                float partial = 0.0f;
+#pragma unroll
+                for (int e = 0; e < EPT; e++) {
+                    partial += qv[g][e] * kf[e];
+                }
+                float qk = simd_sum(partial);
+                if (HAS_SOFTCAP) {
+                    qk = softcap * precise::tanh(qk / softcap);
+                }
+                qk *= M_LOG2E_F;
+
+                const float m_new = max(m[g], qk);
+                const float corr = exp2(m[g] - m_new);
+                const float p = exp2(qk - m_new);
+                l[g] = l[g] * corr + p;
+#pragma unroll
+                for (int e = 0; e < EPT; e++) {
+                    acc[g][e] = acc[g][e] * corr + p * vf[e];
+                }
+                m[g] = m_new;
+            }
+        }
+    }
+
+    // Publish this (partition, state)'s online-softmax states.
+    threadgroup float* mine = red_smem + (size_t)(sgitg * HPT) * RSTRIDE;
+#pragma unroll
+    for (int g = 0; g < HPT; g++) {
+#pragma unroll
+        for (int e = 0; e < EPT; e++) {
+            mine[g * RSTRIDE + lane * EPT + e] = acc[g][e];
+        }
+        if (lane == 0) {
+            mine[g * RSTRIDE + D] = m[g];
+            mine[g * RSTRIDE + D + 1] = l[g];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Partition merge (pass A's tail), stored in-place into slot s=0 of red_smem.
+    if (active) {
+        threadgroup float* red = red_smem + (size_t)(part * NSG * HPT) * RSTRIDE;
+        for (int g = state; g < HPT; g += NSG) {
+            float pm = -FLT_MAX;
+            for (int s = 0; s < NSG; s++) {
+                pm = max(pm, red[(size_t)(s * HPT + g) * RSTRIDE + D]);
+            }
+            float w_s[NSG];
+            float pl = 0.0f;
+            for (int s = 0; s < NSG; s++) {
+                const float ms = red[(size_t)(s * HPT + g) * RSTRIDE + D];
+                const float ls = red[(size_t)(s * HPT + g) * RSTRIDE + D + 1];
+                w_s[s] = exp2(ms - pm);
+                pl += ls * w_s[s];
+            }
+            float p_out[EPT];
+#pragma unroll
+            for (int e = 0; e < EPT; e++) {
+                const int col = int(lane) + e * 32;
+                float v = 0.0f;
+                for (int s = 0; s < NSG; s++) {
+                    v += red[(size_t)(s * HPT + g) * RSTRIDE + col] * w_s[s];
+                }
+                p_out[e] = v;
+            }
+            threadgroup float* prow = red + (size_t)g * RSTRIDE;
+#pragma unroll
+            for (int e = 0; e < EPT; e++) {
+                prow[int(lane) + e * 32] = p_out[e];
+            }
+            if (lane == 0) {
+                prow[D] = pm;
+                prow[D + 1] = pl;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Global merge (pass B), by the partition-0 simdgroups.
+    if (part == 0) {
+        for (int g = state; g < HPT; g += NSG) {
+            float gm = -FLT_MAX;
+            for (int p = 0; p < parts; p++) {
+                gm = max(gm, red_smem[(size_t)(p * NSG * HPT + g) * RSTRIDE + D]);
+            }
+            float gl = 0.0f;
+            float gacc[EPT];
+#pragma unroll
+            for (int e = 0; e < EPT; e++) {
+                gacc[e] = 0.0f;
+            }
+            for (int p = 0; p < parts; p++) {
+                const threadgroup float* pp = red_smem + (size_t)(p * NSG * HPT + g) * RSTRIDE;
+                const float ms = pp[D];
+                const float ls = pp[D + 1];
+                const float w = exp2(ms - gm);
+                gl += ls * w;
+#pragma unroll
+                for (int e = 0; e < EPT; e++) {
+                    gacc[e] += pp[lane * EPT + e] * w;
+                }
+            }
+            const float inv = gl > 0.0f ? 1.0f / gl : 0.0f;
+            const size_t ooff = ((size_t)b * (size_t)(kvh * GQA) + (size_t)(q_head0 + g)) * D;
+            device T* orow = out + ooff;
+#pragma unroll
+            for (int e = 0; e < EPT; e++) {
+                T oval = T(gacc[e] * inv);
+                if constexpr (OUT_GATE_MODE >= 1) {
+                    if constexpr (metal::is_same_v<T, bfloat16_t>) {
+                        oval = oval * cbv2_bf16_sigmoid(out_gate[ooff + lane * EPT + e]);
+                        if constexpr (OUT_GATE_MODE == 2) {
+                            oval = cbv2_bf16_cast_fp8(oval, fp8_m0, fp8_m1, fp8_bound);
+                        }
+                    }
+                }
+                orow[lane * EPT + e] = oval;
+            }
+        }
     }
 }
 
