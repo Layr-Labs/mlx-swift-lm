@@ -1387,6 +1387,19 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "NAX per-chip kernel enablement proof system"
+      description: |
+        `NAXKernelEnablement` gates registered NAX/M5 kernel families behind
+        `DARKBLOOM_NAX_CHIP_ENABLEMENT=1` and a strict per-chip qualification ledger at
+        `DARKBLOOM_NAX_PROOF_LEDGER`; off (default) keeps every parent predicate unchanged,
+        and unknown chips, other variants or OS majors, malformed ledgers and unproven
+        kernels fall back to the parent path. `nax-proof-probe` prints the per-kernel proof
+        report, validates ledgers, emits an unqualified template and offers `--require-proof`.
+        Hardware M5 proof runs remain UNRUN until an assigned T3-HW lane runs them.
+      globs:
+        - "changelog.d/nax-chip-enablement-proof.md"
+        - "docs/nax-chip-enablement.md"
+        - "Executables/nax-proof-probe/**"
 
 # ignored globally, does not count towards line count
 ignore:

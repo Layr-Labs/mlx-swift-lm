@@ -31,6 +31,7 @@ enum MiMoV26NAXGatherQMM {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_MIMO_V26_NAX_GATHER"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "yes", "on"].contains(value ?? "")
+            && NAXKernelEnablement.provenForHost(.mimoV26NAXGather)
     }()
 
     struct Plan: Equatable {
