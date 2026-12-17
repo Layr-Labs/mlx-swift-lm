@@ -12,10 +12,15 @@ struct PagedKVSegmentLayout: Sendable {
     let maximumAddressPages: Int
     private(set) var ranges: [Range<Int>] = []
     private var segmentForPage: [Int32] = []
+    /// Opt-in copy-free layout growth: a chunked page-to-segment map replaces
+    /// the flat per-page array. false keeps the parent array path unchanged.
+    let usesChunkedPageMap: Bool
+    private var chunkedPageMap: PagedKVChunkedPageMap?
 
     init(
         pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int,
-        maximumAddressPages: Int = Int(Int32.max)
+        maximumAddressPages: Int = Int(Int32.max),
+        chunkedPageMap: Bool = false
     ) throws {
         guard pageBytes > 0, targetBytes > 0, maximumBufferBytes > 0,
             maximumAddressPages >= 2, maximumAddressPages <= Int(Int32.max)
@@ -30,13 +35,18 @@ struct PagedKVSegmentLayout: Sendable {
         self.pageBytes = pageBytes
         self.maximumAddressPages = maximumAddressPages
         self.maximumUsablePages = Self.sizeClass(atMost: physical - 1)
+        self.usesChunkedPageMap = chunkedPageMap
+        self.chunkedPageMap = chunkedPageMap ? PagedKVChunkedPageMap() : nil
     }
 
     /// Eager geometry used by diagnostics. Runtime pools start empty instead.
-    init(pageCount: Int, pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int) throws {
+    init(
+        pageCount: Int, pageBytes: Int, targetBytes: Int, maximumBufferBytes: Int,
+        chunkedPageMap: Bool = false
+    ) throws {
         try self.init(
             pageBytes: pageBytes, targetBytes: targetBytes,
-            maximumBufferBytes: maximumBufferBytes)
+            maximumBufferBytes: maximumBufferBytes, chunkedPageMap: chunkedPageMap)
         guard pageCount >= 2 else {
             throw CBv2KVError.backendIneligible(reason: "invalid paged segment page count")
         }
@@ -48,7 +58,9 @@ struct PagedKVSegmentLayout: Sendable {
         }
     }
 
-    var pageCount: Int { segmentForPage.count }
+    var pageCount: Int { chunkedPageMap?.count ?? segmentForPage.count }
+    /// Copy accounting for the opt-in chunked page map; nil on the parent map.
+    var chunkedPageMapCopiedValues: Int? { chunkedPageMap?.copiedValues }
     var segmentCount: Int { ranges.count }
     var usablePageCount: Int { pageCount - segmentCount }
     var physicalBytes: Int { pageCount * pageBytes }
@@ -120,6 +132,7 @@ struct PagedKVSegmentLayout: Sendable {
     func range(_ index: Int) -> Range<Int> { ranges[index] }
     func segmentIndex(page: Int32) -> Int {
         precondition(page >= 0 && Int(page) < pageCount)
+        if let chunkedPageMap { return Int(chunkedPageMap[Int(page)]) }
         return Int(segmentForPage[Int(page)])
     }
     func localPage(_ page: Int32) -> Int {
@@ -166,7 +179,11 @@ struct PagedKVSegmentLayout: Sendable {
         }
         let start = pageCount
         let index = Int32(ranges.count)
-        segmentForPage.append(contentsOf: repeatElement(index, count: usablePages + 1))
+        if chunkedPageMap != nil {
+            chunkedPageMap!.append(contentsOf: index, count: usablePages + 1)
+        } else {
+            segmentForPage.append(contentsOf: repeatElement(index, count: usablePages + 1))
+        }
         ranges.append(start ..< count)
     }
 
