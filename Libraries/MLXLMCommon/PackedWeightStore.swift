@@ -140,10 +140,14 @@ package struct PackedTensorEntry: Codable, Equatable, Sendable {
     package let offset: Int
     package let byteCount: Int
     package let residency: WeightResidency
+    /// SHA-256 of the tensor payload bytes, lowercase hex. Optional so packs
+    /// written before payload checksums existed still load; `PackWeights
+    /// --verify` requires it.
+    package let payloadDigest: String?
 
     package init(
         name: String, dtype: PackedDType, shape: [Int], offset: Int, byteCount: Int,
-        residency: WeightResidency
+        residency: WeightResidency, payloadDigest: String? = nil
     ) {
         self.name = name
         self.dtype = dtype
@@ -151,6 +155,7 @@ package struct PackedTensorEntry: Codable, Equatable, Sendable {
         self.offset = offset
         self.byteCount = byteCount
         self.residency = residency
+        self.payloadDigest = payloadDigest
     }
 
     package var isZeroCopyEligible: Bool {
@@ -169,6 +174,9 @@ package struct PackedHeader: Codable, Equatable, Sendable {
     /// conversion. A load with `DARKBLOOM_BF16_WEIGHTS=0` declines such a pack
     /// so it keeps the checkpoint's original dtypes.
     package let postBF16Conversion: Bool
+    /// SHA-256 over the canonical tensor manifest (sorted names with dtype,
+    /// shape, byte count and payload digest). Optional for legacy packs.
+    package let weightsDigest: String?
     package let tensors: [PackedTensorEntry]
 
     package init(
@@ -179,6 +187,7 @@ package struct PackedHeader: Codable, Equatable, Sendable {
         configDigest: String? = nil,
         sourceFiles: [PackedSourceFile] = [],
         postBF16Conversion: Bool = false,
+        weightsDigest: String? = nil,
         tensors: [PackedTensorEntry]
     ) {
         self.formatVersion = formatVersion
@@ -188,6 +197,7 @@ package struct PackedHeader: Codable, Equatable, Sendable {
         self.configDigest = configDigest
         self.sourceFiles = sourceFiles
         self.postBF16Conversion = postBF16Conversion
+        self.weightsDigest = weightsDigest
         self.tensors = tensors
     }
 }
@@ -253,6 +263,10 @@ package enum PackedWeightFormatError: Error, Equatable, LocalizedError {
     case identityMismatch(String)
     case inventoryMismatch(missing: [String], unexpected: [String])
     case payloadMismatch(String)
+    case malformedChecksum(String)
+    case missingChecksum(String)
+    case checksumMismatch(String)
+    case weightsDigestMismatch(expected: String, actual: String)
     case io(String)
 
     package var errorDescription: String? {
@@ -277,6 +291,11 @@ package enum PackedWeightFormatError: Error, Equatable, LocalizedError {
             return
                 "pack inventory differs from model (missing \(missing.count), unexpected \(unexpected.count)): \(sample)"
         case .payloadMismatch(let name): return "pack writer wrote the wrong bytes for '\(name)'"
+        case .malformedChecksum(let name): return "malformed SHA-256 checksum for '\(name)'"
+        case .missingChecksum(let name): return "pack has no SHA-256 checksum for '\(name)'"
+        case .checksumMismatch(let name): return "payload SHA-256 mismatch for '\(name)'"
+        case .weightsDigestMismatch(let expected, let actual):
+            return "weights digest mismatch: header \(expected), computed \(actual)"
         case .io(let reason): return "pack I/O error: \(reason)"
         }
     }
@@ -388,6 +407,56 @@ package enum PackedSourceIdentity {
     }
 }
 
+// MARK: - Checksums
+
+/// Canonical SHA-256 checksums for pack payloads and the whole weight set.
+/// The canonical digest is independent of pack layout order: tensors are
+/// sorted by name and each field is length-prefixed, so a digest computed from
+/// loaded model parameters (`PackedWeightModelDigest`) equals the digest stored
+/// in a pack header and recomputed by `PackedWeightVerifier`.
+package enum PackedWeightChecksum {
+    package static let digestLength = 64
+    package static let canonicalDomain = "WPACK-WEIGHTS-V1"
+
+    package static func hexDigest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    package static func isValidHexDigest(_ value: String) -> Bool {
+        guard value.utf8.count == digestLength else { return false }
+        return value.utf8.allSatisfy { byte in
+            (48 ... 57).contains(byte) || (97 ... 102).contains(byte)
+        }
+    }
+
+    package static func canonicalWeightsDigest(
+        tensors: [(
+            name: String, dtype: PackedDType, shape: [Int], byteCount: Int, payloadDigest: String
+        )]
+    ) throws -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data((canonicalDomain + "\0").utf8))
+        for tensor in tensors.sorted(by: { $0.name < $1.name }) {
+            guard isValidHexDigest(tensor.payloadDigest) else {
+                throw PackedWeightFormatError.malformedChecksum(tensor.name)
+            }
+            feed(&hasher, tensor.name)
+            feed(&hasher, tensor.dtype.rawValue)
+            feed(&hasher, tensor.shape.map(String.init).joined(separator: ","))
+            feed(&hasher, String(tensor.byteCount))
+            feed(&hasher, tensor.payloadDigest)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func feed(_ hasher: inout SHA256, _ value: String) {
+        let bytes = Array(value.utf8)
+        var length = UInt64(bytes.count).littleEndian
+        withUnsafeBytes(of: &length) { hasher.update(data: Data($0)) }
+        hasher.update(data: Data(bytes))
+    }
+}
+
 // MARK: - Model-specific residency layout
 
 package enum PackedWeightLayoutPlanner {
@@ -448,6 +517,11 @@ package enum PackedWeightValidator {
         guard !header.tensors.isEmpty else {
             throw PackedWeightFormatError.emptyTensorInventory
         }
+        if let digest = header.weightsDigest,
+            !PackedWeightChecksum.isValidHexDigest(digest)
+        {
+            throw PackedWeightFormatError.malformedChecksum("header weightsDigest")
+        }
         var names = Set<String>()
         var ranges = [(start: Int, end: Int, name: String)]()
         for entry in header.tensors {
@@ -456,6 +530,11 @@ package enum PackedWeightValidator {
             }
             guard names.insert(entry.name).inserted else {
                 throw PackedWeightFormatError.duplicateTensor(entry.name)
+            }
+            if let digest = entry.payloadDigest,
+                !PackedWeightChecksum.isValidHexDigest(digest)
+            {
+                throw PackedWeightFormatError.malformedChecksum(entry.name)
             }
             guard entry.shape.allSatisfy({ $0 > 0 }) else {
                 throw PackedWeightFormatError.invalidTensor(entry.name)
@@ -544,16 +623,38 @@ package enum PackedWeightValidator {
 
 // MARK: - Writer
 
+/// Streaming payload sink: writes tensor bytes to the pack and hashes the
+/// exact bytes written for the header `payloadDigest`.
+package final class PackedPayloadSink {
+    private let handle: FileHandle
+    private var hasher = SHA256()
+    fileprivate(set) var bytesWritten = 0
+
+    fileprivate init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    package func write(_ data: Data) throws {
+        try handle.write(contentsOf: data)
+        hasher.update(data: data)
+        bytesWritten += data.count
+    }
+
+    fileprivate func finalizeDigest() -> String {
+        hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 package struct PackedTensorPayload {
     package let name: String
     package let dtype: PackedDType
     package let shape: [Int]
     package let byteCount: Int
-    package let write: (FileHandle) throws -> Void
+    package let write: (PackedPayloadSink) throws -> Void
 
     package init(
         name: String, dtype: PackedDType, shape: [Int], byteCount: Int,
-        write: @escaping (FileHandle) throws -> Void
+        write: @escaping (PackedPayloadSink) throws -> Void
     ) {
         self.name = name
         self.dtype = dtype
@@ -567,7 +668,7 @@ package struct PackedTensorPayload {
         self.dtype = dtype
         self.shape = shape
         self.byteCount = data.count
-        self.write = { handle in try handle.write(contentsOf: data) }
+        self.write = { sink in try sink.write(data) }
     }
 }
 
@@ -630,21 +731,35 @@ package enum PackedWeightWriter {
             relativeOffset += PackedWeightFormat.align(payload.byteCount, to: page)
         }
 
-        let header = PackedHeader(
-            modelType: modelType, metadata: metadata, configDigest: configDigest,
-            sourceFiles: sourceFiles.sorted { $0.name < $1.name },
-            postBF16Conversion: postBF16Conversion, tensors: entries)
+        // Header JSON length is stable across the placeholder -> real digest
+        // backfill because every digest is fixed-width lowercase hex. Write a
+        // placeholder header first, stream payloads while hashing the exact
+        // bytes written, then seek back to offset 20 and write the final
+        // header with the same encoded length.
+        let placeholderDigest = String(
+            repeating: "0", count: PackedWeightChecksum.digestLength)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let headerData: Data
-        do { headerData = try encoder.encode(header) } catch {
+        let sortedSourceFiles = sourceFiles.sorted { $0.name < $1.name }
+        let placeholderHeader = PackedHeader(
+            modelType: modelType, metadata: metadata, configDigest: configDigest,
+            sourceFiles: sortedSourceFiles, postBF16Conversion: postBF16Conversion,
+            weightsDigest: placeholderDigest,
+            tensors: entries.map { entry in
+                PackedTensorEntry(
+                    name: entry.name, dtype: entry.dtype, shape: entry.shape,
+                    offset: entry.offset, byteCount: entry.byteCount,
+                    residency: entry.residency, payloadDigest: placeholderDigest)
+            })
+        let placeholderHeaderData: Data
+        do { placeholderHeaderData = try encoder.encode(placeholderHeader) } catch {
             throw PackedWeightFormatError.malformedHeader("encode: \(error)")
         }
-        guard headerData.count <= PackedWeightFormat.maximumHeaderBytes else {
-            throw PackedWeightFormatError.headerTooLarge(headerData.count)
+        guard placeholderHeaderData.count <= PackedWeightFormat.maximumHeaderBytes else {
+            throw PackedWeightFormatError.headerTooLarge(placeholderHeaderData.count)
         }
         let dataStart = PackedWeightFormat.align(
-            PackedWeightFormat.prefixBytes + headerData.count, to: page)
+            PackedWeightFormat.prefixBytes + placeholderHeaderData.count, to: page)
 
         let directory = outputURL.deletingLastPathComponent()
         let temporaryURL = directory.appendingPathComponent(
@@ -656,39 +771,85 @@ package enum PackedWeightWriter {
         defer {
             if !succeeded { try? FileManager.default.removeItem(at: temporaryURL) }
         }
+        var finalHeader: PackedHeader?
         do {
             let handle = try FileHandle(forWritingTo: temporaryURL)
             defer { try? handle.close() }
             var prefix = Data(PackedWeightFormat.magic)
             var version = PackedWeightFormat.formatVersion.littleEndian
-            var headerLength = UInt64(headerData.count).littleEndian
+            var headerLength = UInt64(placeholderHeaderData.count).littleEndian
             withUnsafeBytes(of: &version) { prefix.append(contentsOf: $0) }
             withUnsafeBytes(of: &headerLength) { prefix.append(contentsOf: $0) }
             try handle.write(contentsOf: prefix)
-            try handle.write(contentsOf: headerData)
+            try handle.write(contentsOf: placeholderHeaderData)
             try writeZeros(
-                handle, count: dataStart - (PackedWeightFormat.prefixBytes + headerData.count))
+                handle,
+                count: dataStart - (PackedWeightFormat.prefixBytes + placeholderHeaderData.count))
 
+            var digests = [String]()
+            digests.reserveCapacity(ordered.count)
             for (payload, entry) in zip(ordered, entries) {
                 let expectedOffset = UInt64(dataStart + entry.offset)
                 let currentOffset = try handle.offset()
                 guard currentOffset == expectedOffset else {
                     throw PackedWeightFormatError.payloadMismatch(payload.name)
                 }
-                try payload.write(handle)
+                let sink = PackedPayloadSink(handle: handle)
+                try payload.write(sink)
                 let afterWrite = try handle.offset()
-                guard afterWrite == expectedOffset + UInt64(payload.byteCount) else {
+                guard sink.bytesWritten == payload.byteCount,
+                    afterWrite == expectedOffset + UInt64(payload.byteCount)
+                else {
                     throw PackedWeightFormatError.payloadMismatch(payload.name)
                 }
+                let digest = sink.finalizeDigest()
+                guard PackedWeightChecksum.isValidHexDigest(digest) else {
+                    throw PackedWeightFormatError.malformedHeader(
+                        "digest for '\(payload.name)'")
+                }
+                digests.append(digest)
                 let padding =
                     PackedWeightFormat.align(payload.byteCount, to: page) - payload.byteCount
                 try writeZeros(handle, count: padding)
             }
+            let finalEntries = zip(entries, digests).map { entry, digest in
+                PackedTensorEntry(
+                    name: entry.name, dtype: entry.dtype, shape: entry.shape,
+                    offset: entry.offset, byteCount: entry.byteCount,
+                    residency: entry.residency, payloadDigest: digest)
+            }
+            let weightsDigest = try PackedWeightChecksum.canonicalWeightsDigest(
+                tensors: finalEntries.map {
+                    (
+                        name: $0.name, dtype: $0.dtype, shape: $0.shape,
+                        byteCount: $0.byteCount,
+                        payloadDigest: $0.payloadDigest ?? placeholderDigest
+                    )
+                })
+            let header = PackedHeader(
+                modelType: modelType, metadata: metadata, configDigest: configDigest,
+                sourceFiles: sortedSourceFiles, postBF16Conversion: postBF16Conversion,
+                weightsDigest: weightsDigest, tensors: finalEntries)
+            let headerData: Data
+            do { headerData = try encoder.encode(header) } catch {
+                throw PackedWeightFormatError.malformedHeader("encode: \(error)")
+            }
+            guard headerData.count == placeholderHeaderData.count else {
+                throw PackedWeightFormatError.malformedHeader(
+                    "header size changed during checksum backfill")
+            }
+            try handle.seek(toOffset: UInt64(PackedWeightFormat.prefixBytes))
+            try handle.write(contentsOf: headerData)
             try handle.synchronize()
+            finalHeader = header
         } catch let error as PackedWeightFormatError {
             throw error
         } catch {
             throw PackedWeightFormatError.io("write \(outputURL.lastPathComponent): \(error)")
+        }
+        guard let header = finalHeader else {
+            throw PackedWeightFormatError.io(
+                "missing final header for \(outputURL.lastPathComponent)")
         }
         do {
             if FileManager.default.fileExists(atPath: outputURL.path) {
@@ -835,12 +996,109 @@ package final class PackedWeightFile {
         return data
     }
 
+    /// Stream one tensor payload through SHA-256 using `pread` on the
+    /// validated read-only descriptor, without loading the tensor into memory
+    /// and without changing the file.
+    package func payloadDigest(
+        for entry: PackedTensorEntry, chunkSize: Int = PackedWeightVerifier.defaultChunkSize
+    ) throws -> String {
+        let chunk = max(1, chunkSize)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 1)
+        defer { buffer.deallocate() }
+        var hasher = SHA256()
+        let base = fileOffset(for: entry)
+        var consumed = 0
+        while consumed < entry.byteCount {
+            let want = min(chunk, entry.byteCount - consumed)
+            var got = 0
+            while got < want {
+                let read = pread(
+                    descriptor, buffer.advanced(by: got), want - got,
+                    off_t(base + consumed + got))
+                if read < 0 {
+                    if errno == EINTR { continue }
+                    throw PackedWeightFormatError.io(
+                        "read \(entry.name): \(String(cString: strerror(errno)))")
+                }
+                if read == 0 {
+                    throw PackedWeightFormatError.outOfBoundsTensor(entry.name)
+                }
+                got += Int(read)
+            }
+            hasher.update(data: Data(bytesNoCopy: buffer, count: want, deallocator: .none))
+            consumed += want
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     package func map(applyResidencyAdvice: Bool = true) throws -> PackedWeightMapping {
         try PackedWeightMapping(file: self, applyResidencyAdvice: applyResidencyAdvice)
     }
 
     package var layoutSummary: PackedWeightLayoutSummary {
         PackedWeightLayoutSummary(header: header, fileSize: fileSize)
+    }
+}
+
+package struct PackedWeightVerificationReport: Equatable, Sendable {
+    package let weightsDigest: String
+    package let tensorCount: Int
+    package let payloadBytes: Int
+}
+
+/// Offline, read-only checksum verifier for a `.wpack` file. Every tensor
+/// payload is streamed through SHA-256 and compared with the header's
+/// `payloadDigest`, then the canonical manifest digest is compared with the
+/// header's `weightsDigest`. It never maps or writes the pack.
+package enum PackedWeightVerifier {
+    package static let defaultChunkSize = 4 * 1024 * 1024
+
+    package static func verify(
+        file: PackedWeightFile, chunkSize: Int = defaultChunkSize
+    ) throws -> PackedWeightVerificationReport {
+        guard let headerDigest = file.header.weightsDigest else {
+            throw PackedWeightFormatError.missingChecksum("header weights digest")
+        }
+        guard PackedWeightChecksum.isValidHexDigest(headerDigest) else {
+            throw PackedWeightFormatError.malformedChecksum("header weights digest")
+        }
+        var manifest = [
+            (name: String, dtype: PackedDType, shape: [Int], byteCount: Int, payloadDigest: String)
+        ]()
+        manifest.reserveCapacity(file.header.tensors.count)
+        var payloadBytes = 0
+        for entry in file.header.tensors {
+            guard let expected = entry.payloadDigest else {
+                throw PackedWeightFormatError.missingChecksum(entry.name)
+            }
+            guard PackedWeightChecksum.isValidHexDigest(expected) else {
+                throw PackedWeightFormatError.malformedChecksum(entry.name)
+            }
+            let actual = try file.payloadDigest(for: entry, chunkSize: chunkSize)
+            guard actual == expected else {
+                throw PackedWeightFormatError.checksumMismatch(entry.name)
+            }
+            manifest.append(
+                (
+                    name: entry.name, dtype: entry.dtype, shape: entry.shape,
+                    byteCount: entry.byteCount, payloadDigest: actual
+                ))
+            payloadBytes += entry.byteCount
+        }
+        let computed = try PackedWeightChecksum.canonicalWeightsDigest(tensors: manifest)
+        guard computed == headerDigest else {
+            throw PackedWeightFormatError.weightsDigestMismatch(
+                expected: headerDigest, actual: computed)
+        }
+        return PackedWeightVerificationReport(
+            weightsDigest: computed, tensorCount: manifest.count, payloadBytes: payloadBytes)
+    }
+
+    package static func verify(
+        url: URL, chunkSize: Int = defaultChunkSize
+    ) throws -> PackedWeightVerificationReport {
+        let file = try PackedWeightFile(url: url)
+        return try verify(file: file, chunkSize: chunkSize)
     }
 }
 

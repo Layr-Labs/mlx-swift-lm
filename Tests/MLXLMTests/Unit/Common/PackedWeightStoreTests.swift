@@ -49,6 +49,24 @@ extension UnitTests {
                 postBF16Conversion: true, payloads: samplePayloads())
         }
 
+        private func writeRawPack(header: PackedHeader, payload: Data, to url: URL) throws {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let headerData = try encoder.encode(header)
+            let dataStart = PackedWeightFormat.align(
+                PackedWeightFormat.prefixBytes + headerData.count, to: page)
+            var file = Data(PackedWeightFormat.magic)
+            var version = PackedWeightFormat.formatVersion.littleEndian
+            var headerLength = UInt64(headerData.count).littleEndian
+            withUnsafeBytes(of: &version) { file.append(contentsOf: $0) }
+            withUnsafeBytes(of: &headerLength) { file.append(contentsOf: $0) }
+            file.append(headerData)
+            file.append(Data(count: dataStart - file.count))
+            file.append(payload)
+            file.append(Data(count: page - payload.count % page))
+            try file.write(to: url)
+        }
+
         // MARK: Writer / reader layout
 
         @Test func writerOrdersHotBeforeLazyAndPageAlignsEveryTensor() throws {
@@ -120,6 +138,226 @@ extension UnitTests {
             let pointer = mapping.pointer(for: bank, in: file)
             let mapped = Data(bytes: pointer, count: bank.byteCount)
             #expect(mapped == bytes(65_536))
+        }
+
+        // MARK: Checksums, verification and parity digest
+
+        @Test func writerRecordsVerifiablePayloadAndCanonicalChecksums() throws {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let url = directory.appendingPathComponent("model.wpack")
+            let header = try writeSample(to: url)
+            let before = try Data(contentsOf: url)
+
+            let report = try PackedWeightVerifier.verify(url: url, chunkSize: 1024)
+            #expect(header.weightsDigest == report.weightsDigest)
+            #expect(header.weightsDigest?.count == 64)
+            #expect(report.tensorCount == 5)
+            #expect(report.payloadBytes == 32_768 + 131_072 + 128 + 65_536 + 4_096)
+            #expect(report.payloadBytes == header.tensors.reduce(0) { $0 + $1.byteCount })
+            for entry in header.tensors {
+                let expected = PackedWeightChecksum.hexDigest(
+                    bytes(entry.shape.reduce(1, *) * entry.dtype.byteWidth))
+                #expect(entry.payloadDigest == expected, "\(entry.name)")
+            }
+
+            // Verification streams read-only over the validated descriptor; it
+            // leaves the pack bytes untouched even with an odd chunk size.
+            let second = try PackedWeightVerifier.verify(url: url, chunkSize: 7001)
+            #expect(second == report)
+            #expect(try Data(contentsOf: url) == before)
+        }
+
+        @Test func canonicalWeightsDigestMatchesIndependentKnownAnswer() throws {
+            typealias Entry = (
+                name: String, dtype: PackedDType, shape: [Int], byteCount: Int,
+                payloadDigest: String
+            )
+            let entries: [Entry] = [
+                (
+                    "model.norm.weight", .bfloat16, [4], 8,
+                    String(repeating: "11", count: 32)
+                ),
+                ("lm_head.weight", .uint32, [2, 3], 24, String(repeating: "22", count: 32)),
+                (
+                    "model.embed_tokens.weight", .float16, [2, 2], 8,
+                    String(repeating: "aa", count: 32)
+                ),
+            ]
+            let expected = "958351cb47416de939ad97f3a2e1dcc776a8c2a019aeb74488841029ddbe0eeb"
+            let digest = try PackedWeightChecksum.canonicalWeightsDigest(tensors: entries)
+            #expect(digest == expected)
+            #expect(
+                try PackedWeightChecksum.canonicalWeightsDigest(tensors: Array(entries.reversed()))
+                    == expected)
+            #expect(
+                PackedWeightChecksum.hexDigest(Data("abc".utf8))
+                    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            #expect(!PackedWeightChecksum.isValidHexDigest(String(repeating: "A", count: 64)))
+            #expect(throws: PackedWeightFormatError.malformedChecksum("bad")) {
+                _ = try PackedWeightChecksum.canonicalWeightsDigest(tensors: [
+                    ("bad", .float16, [1], 2, "xyz")
+                ])
+            }
+        }
+
+        @Test func verifierDetectsPayloadAndHeaderTampering() throws {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let url = directory.appendingPathComponent("model.wpack")
+            let header = try writeSample(to: url)
+            let originalData = try Data(contentsOf: url)
+            let file = try PackedWeightFile(url: url)
+
+            let target = try #require(
+                file.header.tensors.first { $0.name == "model.norm.weight" })
+            var payloadTampered = originalData
+            let payloadOffset = file.fileOffset(for: target) + 3
+            payloadTampered[payloadOffset] ^= 0xff
+            let payloadURL = directory.appendingPathComponent("payload-tampered.wpack")
+            try payloadTampered.write(to: payloadURL)
+            #expect(throws: PackedWeightFormatError.checksumMismatch(target.name)) {
+                _ = try PackedWeightVerifier.verify(url: payloadURL)
+            }
+
+            // Padding between page-aligned tensors is not hashed.
+            let paddingOffset = file.fileOffset(for: target) + target.byteCount + 1
+            #expect(paddingOffset < file.dataStart + file.header.tensors.last!.offset)
+            var paddingTampered = originalData
+            paddingTampered[paddingOffset] ^= 0xff
+            let paddingURL = directory.appendingPathComponent("padding-tampered.wpack")
+            try paddingTampered.write(to: paddingURL)
+            #expect(try PackedWeightVerifier.verify(url: paddingURL).tensorCount == 5)
+
+            let weightsRange = try #require(
+                originalData.range(of: Data("\"weightsDigest\":\"".utf8)))
+            var weightsTampered = originalData
+            let weightsIndex = weightsRange.upperBound
+            weightsTampered[weightsIndex] =
+                weightsTampered[weightsIndex] == UInt8(ascii: "0")
+                ? UInt8(ascii: "1") : UInt8(ascii: "0")
+            let weightsURL = directory.appendingPathComponent("weights-tampered.wpack")
+            try weightsTampered.write(to: weightsURL)
+            do {
+                _ = try PackedWeightVerifier.verify(url: weightsURL)
+                Issue.record("expected weights digest mismatch")
+            } catch let error as PackedWeightFormatError {
+                guard case .weightsDigestMismatch = error else {
+                    Issue.record("unexpected error \(error)")
+                    return
+                }
+            }
+
+            let payloadRange = try #require(
+                originalData.range(of: Data("\"payloadDigest\":\"".utf8)))
+            var entryDigestTampered = originalData
+            let digestIndex = payloadRange.upperBound
+            entryDigestTampered[digestIndex] =
+                entryDigestTampered[digestIndex] == UInt8(ascii: "0")
+                ? UInt8(ascii: "1") : UInt8(ascii: "0")
+            let entryDigestURL = directory.appendingPathComponent("entry-digest-tampered.wpack")
+            try entryDigestTampered.write(to: entryDigestURL)
+            #expect(
+                throws: PackedWeightFormatError.checksumMismatch(
+                    header.tensors[0].name)
+            ) {
+                _ = try PackedWeightVerifier.verify(url: entryDigestURL)
+            }
+
+            let badEntry = PackedTensorEntry(
+                name: "a", dtype: .bfloat16, shape: [1], offset: 0, byteCount: 2,
+                residency: .hot, payloadDigest: String(repeating: "A", count: 64))
+            #expect(throws: PackedWeightFormatError.malformedChecksum("a")) {
+                try PackedWeightValidator.validate(
+                    header: .init(modelType: "qwen4_moe_text", tensors: [badEntry]),
+                    fileSize: page * 2, dataStart: page)
+            }
+            let goodEntry = PackedTensorEntry(
+                name: "a", dtype: .bfloat16, shape: [1], offset: 0, byteCount: 2,
+                residency: .hot, payloadDigest: String(repeating: "a", count: 64))
+            #expect(throws: PackedWeightFormatError.malformedChecksum("header weightsDigest")) {
+                try PackedWeightValidator.validate(
+                    header: .init(
+                        modelType: "qwen4_moe_text", weightsDigest: "short", tensors: [goodEntry]),
+                    fileSize: page * 2, dataStart: page)
+            }
+        }
+
+        @Test func verifierRequiresChecksumsOnLegacyPacks() throws {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let entry = PackedTensorEntry(
+                name: "model.norm.weight", dtype: .bfloat16, shape: [4], offset: 0, byteCount: 8,
+                residency: .hot)
+            let source = [
+                PackedSourceFile(name: "model.safetensors", byteCount: 16, headerDigest: "h")
+            ]
+            let payload = Data([1, 2, 3, 4, 5, 6, 7, 8])
+
+            let legacyHeader = PackedHeader(
+                modelType: "qwen4_moe_text", configDigest: "cfg", sourceFiles: source,
+                postBF16Conversion: true, tensors: [entry])
+            let legacyURL = directory.appendingPathComponent("legacy.wpack")
+            try writeRawPack(header: legacyHeader, payload: payload, to: legacyURL)
+            let legacyFile = try PackedWeightFile(url: legacyURL)
+            #expect(legacyFile.header.weightsDigest == nil)
+            #expect(legacyFile.header.tensors[0].payloadDigest == nil)
+            #expect(throws: PackedWeightFormatError.missingChecksum("header weights digest")) {
+                _ = try PackedWeightVerifier.verify(url: legacyURL)
+            }
+
+            let manifestOnly = PackedHeader(
+                modelType: "qwen4_moe_text", configDigest: "cfg", sourceFiles: source,
+                postBF16Conversion: true,
+                weightsDigest: String(repeating: "0", count: 64), tensors: [entry])
+            let manifestURL = directory.appendingPathComponent("manifest-only.wpack")
+            try writeRawPack(header: manifestOnly, payload: payload, to: manifestURL)
+            #expect(throws: PackedWeightFormatError.missingChecksum("model.norm.weight")) {
+                _ = try PackedWeightVerifier.verify(url: manifestURL)
+            }
+        }
+
+        @Test func writerFailureLeavesNoPackAndVerifySurvivesPathRemoval() throws {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let source = [
+                PackedSourceFile(name: "model.safetensors", byteCount: 4096, headerDigest: "h1")
+            ]
+            let failedURL = directory.appendingPathComponent("failed.wpack")
+            let throwing = PackedTensorPayload(
+                name: "model.norm.weight", dtype: .bfloat16, shape: [16], byteCount: 32
+            ) { _ in
+                throw PackedWeightFormatError.io("boom")
+            }
+            #expect(throws: PackedWeightFormatError.io("boom")) {
+                _ = try PackedWeightWriter.write(
+                    to: failedURL, modelType: "qwen4_moe_text", configDigest: "cfg",
+                    sourceFiles: source, payloads: [throwing])
+            }
+            #expect(!FileManager.default.fileExists(atPath: failedURL.path))
+
+            let shortURL = directory.appendingPathComponent("short.wpack")
+            let short = PackedTensorPayload(
+                name: "model.norm.weight", dtype: .bfloat16, shape: [16], byteCount: 32
+            ) { sink in
+                try sink.write(Data(count: 16))
+            }
+            #expect(throws: PackedWeightFormatError.payloadMismatch("model.norm.weight")) {
+                _ = try PackedWeightWriter.write(
+                    to: shortURL, modelType: "qwen4_moe_text", configDigest: "cfg",
+                    sourceFiles: source, payloads: [short])
+            }
+            #expect(!FileManager.default.fileExists(atPath: shortURL.path))
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+                .filter { $0.hasSuffix(".tmp") }
+            #expect(leftovers.isEmpty)
+
+            let url = directory.appendingPathComponent("model.wpack")
+            let header = try writeSample(to: url)
+            let file = try PackedWeightFile(url: url)
+            try FileManager.default.removeItem(at: url)
+            let report = try PackedWeightVerifier.verify(file: file, chunkSize: 2048)
+            #expect(report.weightsDigest == header.weightsDigest)
         }
 
         // MARK: Validation and fallback

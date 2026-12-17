@@ -130,6 +130,7 @@ struct PackedWeightParityTests {
         ]
         let shardURL = directory.appendingPathComponent("model.safetensors")
         try save(arrays: checkpoint, url: shardURL)
+        let originalShardBytes = try Data(contentsOf: shardURL)
         let tokens: [Int32] = [1, 5, 9]
 
         let baseline = PackedTestModel()
@@ -153,6 +154,30 @@ struct PackedWeightParityTests {
         let proj = try #require(header.tensors.first { $0.name == "model.layers.0.proj.weight" })
         #expect(proj.residency == .hot)
         #expect(!proj.isZeroCopyEligible)
+
+        // Conversion and verification are read-only on the checkpoint, the
+        // header checksum equals the byte-exact digest of the loaded baseline
+        // parameters, and a tampered pack copy fails verification.
+        #expect(try Data(contentsOf: shardURL) == originalShardBytes)
+        let verified = try PackedWeightVerifier.verify(url: packURL)
+        #expect(header.weightsDigest == verified.weightsDigest)
+        let baselineDigest = try PackedWeightModelDigest.compute(model: baseline)
+        #expect(baselineDigest.weightsDigest == verified.weightsDigest)
+        #expect(baselineDigest.tensorCount == 4)
+        #expect(baselineDigest.payloadBytes == verified.payloadBytes)
+        let packFile = try PackedWeightFile(url: packURL)
+        let bankEntry = try #require(
+            packFile.entry(named: "model.layers.0.mlp.switch_mlp.gate_up_proj.weight"))
+        var tamperedPack = try Data(contentsOf: packURL)
+        tamperedPack[packFile.fileOffset(for: bankEntry) + 7] ^= 0xff
+        let tamperedURL = directory.appendingPathComponent("tampered.wpack")
+        try tamperedPack.write(to: tamperedURL)
+        #expect(throws: PackedWeightFormatError.checksumMismatch(bankEntry.name)) {
+            _ = try PackedWeightVerifier.verify(url: tamperedURL)
+        }
+        #expect(
+            try PackedWeightVerifier.verify(url: packURL).weightsDigest
+                == baselineDigest.weightsDigest)
 
         // Pipeline mismatches decline before mapping: a bf16-converted pack
         // when the stock conversion gate is not exactly "1", or a resident-PLE
@@ -188,6 +213,9 @@ struct PackedWeightParityTests {
         }
         #expect(parameters(packed) == baselineParameters)
         #expect(output(packed, tokens: tokens) == baselineOutput)
+        #expect(
+            try PackedWeightModelDigest.compute(model: packed).weightsDigest
+                == baselineDigest.weightsDigest)
 
         let stock = PackedTestModel()
         try PackedWeightFormat.$enabledOverride.withValue(false) {
@@ -197,6 +225,9 @@ struct PackedWeightParityTests {
         #expect(
             stockParameters["model.layers.0.proj.weight"]
                 != baselineParameters["model.layers.0.proj.weight"])
+        #expect(
+            try PackedWeightModelDigest.compute(model: stock).weightsDigest
+                != baselineDigest.weightsDigest)
         #expect(stockParameters["model.layers.0.proj.weight"] == Data(count: 16 * 16 * 2))
 
         // A corrupt pack declines and the stock loader still runs.
