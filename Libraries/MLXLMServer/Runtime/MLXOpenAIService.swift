@@ -286,11 +286,11 @@ public struct MLXOpenAIService: Sendable {
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
                     }
-                    if let structuredText {
-                        try Self.validateChatText(
+                    // A token cut ends the stream with its partial text and usage.
+                    if finishReason != "length", let structuredText {
+                        try OpenAIResponseFormatSupport.validateAssistantText(
                             structuredText, for: responseFormat,
-                            hasToolCalls: nextToolCallIndex > 0,
-                            finishReason: finishReason)
+                            hasToolCalls: nextToolCallIndex > 0)
                     }
 
                     continuation.yield(
@@ -560,17 +560,6 @@ public struct MLXOpenAIService: Sendable {
         return output
     }
 
-    private static func validateChatText(
-        _ text: String, for format: OpenAIResponseFormat?, hasToolCalls: Bool, finishReason: String
-    ) throws {
-        do {
-            try OpenAIResponseFormatSupport.validateAssistantText(
-                text, for: format, hasToolCalls: hasToolCalls)
-        } catch is MLXOpenAIServiceError where finishReason == "length" {
-            throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
-        }
-    }
-
     private func chatCompletionResponse(
         request: OpenAIChatCompletionRequest,
         output: CollectedChatOutput
@@ -582,12 +571,24 @@ public struct MLXOpenAIService: Sendable {
                 reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
             : ReasoningParser(format: request.reasoningParser ?? defaultReasoningParser ?? .none)
                 .parse(output.content)
-        try Self.validateChatText(
-            parsed.content, for: request.responseFormat, hasToolCalls: !output.toolCalls.isEmpty,
-            finishReason: output.finishReason)
+        var content = parsed.content
+        if output.finishReason == "length" {
+            // Collected Chat historically returns a whole candidate or a cutoff error.
+            if output.toolCalls.isEmpty {
+                do {
+                    content = try OpenAIResponseFormatSupport.normalizedContent(
+                        content, for: request.responseFormat)
+                } catch is MLXOpenAIServiceError {
+                    throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
+                }
+            }
+        } else {
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                content, for: request.responseFormat, hasToolCalls: !output.toolCalls.isEmpty)
+        }
         let message = OpenAIChatMessage(
             role: .assistant,
-            content: .text(parsed.content),
+            content: .text(content),
             toolCalls: output.toolCalls.isEmpty ? nil : output.toolCalls,
             reasoningContent: parsed.reasoningContent
         )

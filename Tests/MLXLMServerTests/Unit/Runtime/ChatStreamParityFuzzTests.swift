@@ -13,8 +13,8 @@ extension UnitTests {
     /// chunks cut at any scalar, including inside think markers, combining
     /// sequences and emoji ZWJ sequences.
     ///
-    /// The one-shot think-tag parser trims content and reasoning. Both paths
-    /// must reject malformed structured answers, including fenced objects.
+    /// Both paths reject malformed completed answers. At length, only collected
+    /// Chat extracts a whole JSON candidate or reports a cutoff.
     @Suite("Chat completions: streamed frames add up to the collected response")
     struct ChatStreamParityFuzzTests {
         struct Unsupported: Error {}
@@ -72,6 +72,7 @@ extension UnitTests {
             var includeUsage: Bool
             var reasoning: String
             var answer: String
+            var candidate: String?
             var stopReason: String
             var events: [MLXServerGenerationEvent]
             var testDescription: String { "seed \(seed)" }
@@ -139,7 +140,8 @@ extension UnitTests {
             return Scenario(
                 seed: seed, parser: parser, native: native, format: format,
                 includeUsage: Bool.random(using: &rng), reasoning: reasoning, answer: answer,
-                stopReason: stopReason, events: events)
+                candidate: answer.contains(value) ? value : nil, stopReason: stopReason,
+                events: events)
         }
 
         static func request(_ s: Scenario, stream: Bool) throws -> OpenAIChatCompletionRequest {
@@ -233,8 +235,9 @@ extension UnitTests {
             let invalid =
                 s.format != nil
                 && !((try? JSONSerialization.jsonObject(with: Data(s.answer.utf8))) is [String: Any])
-            #expect(stream.finish == (invalid ? "error" : s.stopReason))
-            #expect(plain.failed == invalid)
+            let cut = s.format != nil && s.stopReason == "length"
+            #expect(stream.finish == (invalid && !cut ? "error" : s.stopReason))
+            #expect(plain.failed == (cut ? s.candidate == nil : invalid))
             if s.includeUsage {
                 #expect(stream.promptTokens == 5 && stream.completionTokens == 9)
             } else {
@@ -245,9 +248,9 @@ extension UnitTests {
             func collectedText(_ text: String) -> String {
                 trims ? text.trimmingCharacters(in: .whitespacesAndNewlines) : text
             }
-            let trimmedContent = collectedText(stream.content)
+            let expectedContent = cut ? s.candidate : collectedText(stream.content)
             if !plain.failed {
-                #expect(plain.content == trimmedContent, "seed \(s.seed): content")
+                #expect(plain.content == expectedContent, "seed \(s.seed): content")
                 #expect(plain.finish == stream.finish)
                 #expect(
                     plain.reasoning == collectedText(stream.reasoning), "seed \(s.seed): reasoning")
