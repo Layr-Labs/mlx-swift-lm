@@ -56,7 +56,7 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         x.asType(.float32).asArray(Float.self).map(\.bitPattern)
     }
 
-    private func input(steps: Int, seed: UInt64) -> MLXArray {
+    private func makeInput(steps: Int, seed: UInt64) -> MLXArray {
         (MLXRandom.normal([1, steps, 256], key: MLXRandom.key(seed)) * 0.5)
             .asType(.bfloat16)
     }
@@ -122,18 +122,18 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         let gdn = try qwen4GDN(seed: 61)
-        let input = input(steps: 4, seed: 610)
+        let input = makeInput(steps: 4, seed: 610)
         eval(input)
         let off = Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(false) {
             Qwen4ExpGDNWindowPrefill.recurrent(gdn, input, states: [nil])
         }
         XCTAssertNil(off)
         let one = Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(true) {
-            Qwen4ExpGDNWindowPrefill.recurrent(gdn, input(steps: 1, seed: 611), states: [nil])
+            Qwen4ExpGDNWindowPrefill.recurrent(gdn, makeInput(steps: 1, seed: 611), states: [nil])
         }
         XCTAssertNil(one)
         let long = Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(true) {
-            Qwen4ExpGDNWindowPrefill.recurrent(gdn, input(steps: 17, seed: 612), states: [nil])
+            Qwen4ExpGDNWindowPrefill.recurrent(gdn, makeInput(steps: 17, seed: 612), states: [nil])
         }
         XCTAssertNil(long)
         let on = Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(true) {
@@ -152,7 +152,7 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         for (steps, carried) in [
             (2, true), (3, false), (4, true), (8, true), (9, false), (16, true),
         ] {
-            let input = input(steps: steps, seed: UInt64(620 + steps))
+            let input = makeInput(steps: steps, seed: UInt64(620 + steps))
             let states: [CBv2RecurrentLayerState?] =
                 carried ? [carriedState(gdn, seed: UInt64(700 + steps))] : [nil]
             eval(input)
@@ -187,7 +187,7 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         let gdn = try qwen4GDN(seed: 63)
         let widths = [40, 2, 15, 16, 1, 1, 1, 1, 1, 1]
         let inputs = widths.enumerated().map { index, width in
-            input(steps: width, seed: UInt64(900 + index))
+            makeInput(steps: width, seed: UInt64(900 + index))
         }
         eval(inputs)
         func run(windowEnabled: Bool) throws -> [MLXArray] {
@@ -230,7 +230,7 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         try XCTSkipUnless(
             ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
         let gdn = try qwen4GDN(seed: 64)
-        let input = input(steps: 16, seed: 640)
+        let input = makeInput(steps: 16, seed: 640)
         let states = [carriedState(gdn, seed: 641)]
         eval(input, states[0].conv!, states[0].ssm!)
         let tied = try XCTUnwrap(
@@ -266,7 +266,8 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         XCTAssertTrue(gdn.qwen4HoldsRowBatch, "the multirow step records its batch")
         let window = try XCTUnwrap(
             Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(true) {
-                Qwen4ExpGDNWindowPrefill.recurrent(gdn, input(steps: 4, seed: 651), states: [nil])
+                Qwen4ExpGDNWindowPrefill.recurrent(
+                    gdn, makeInput(steps: 4, seed: 651), states: [nil])
             })
         eval(window.output)
         XCTAssertFalse(gdn.qwen4HoldsRowBatch, "the prompt window drops it")
