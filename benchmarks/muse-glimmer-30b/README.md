@@ -62,5 +62,6 @@ Raw JSONL logs captured on **Apple M5 Max (128 GiB)** comparing `origin/main` (`
 - `killswitch-selftest.log`, `killswitch-treelow0.log`, `killswitch-verifyproj0.log` — kill-switch parity verification (`CBV2_TREE_LOW=0`, `DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ=0`).
 - `single-579-{stock,nax}-r{1,2}.log` vs `single-580-fixed-{stock,nax}-r{1,2}.log` — alternating `c=1` single-stream runs (target decode, 4096 prefill, DFlash `code` and `math`).
 - `concurrency-579-stock-clean.log` vs `concurrency-580-fixed-stock-clean.log` — `c=1/2/4/8` concurrency sweeps on M5 Max 128 GiB.
+- `parity-580-0a38d0fd-stock.log`, `single-{main-f70f8114,580-0a38d0fd}-stock.log`, `concurrency-{main-f70f8114,580-0a38d0fd}-stock.log` — post-merge (`origin/main` `f70f8114` incl. `#587`/`#597`–`#599`) M5 Max 128 GiB (`applegpu_g17s`) real-30B parity (including `parity_prefix_cache` `fixed7` with `90` dynamic tree rounds / `24` branch hits + `adaptive`) and back-to-back `c=1/2/4/8` sweeps against stock `mlx.metallib` (`72dffa2d`).
 
 > **Hardware note:** M5 Max (128 GiB) is the only M5 hardware on hand locally; M5 Ultra `c=1/2/4/8` real-30B parity and throughput sweeps remain an explicit pre-promotion / rollout gate.
