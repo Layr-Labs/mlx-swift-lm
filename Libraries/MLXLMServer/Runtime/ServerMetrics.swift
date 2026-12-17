@@ -1,6 +1,7 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import os
 
 public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
     public var requestsTotal: Int
@@ -22,20 +23,25 @@ public struct ServerMetricsSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-public actor ServerMetrics {
+/// Lock-protected server metrics counter (zero actor hop on OpenAI ingress).
+public final class ServerMetrics: Sendable {
     private enum RequestKind {
         case chat
         case response
         case other
     }
 
+    private struct Counters: Sendable {
+        var requestsTotal = 0
+        var chatCompletionsTotal = 0
+        var responsesTotal = 0
+        var errorsTotal = 0
+        var promptTokensTotal = 0
+        var completionTokensTotal = 0
+    }
+
     private let startedAt: Date
-    private var requestsTotal = 0
-    private var chatCompletionsTotal = 0
-    private var responsesTotal = 0
-    private var errorsTotal = 0
-    private var promptTokensTotal = 0
-    private var completionTokensTotal = 0
+    private let counters = OSAllocatedUnfairLock(initialState: Counters())
 
     public init(startedAt: Date = Date()) {
         self.startedAt = startedAt
@@ -54,37 +60,42 @@ public actor ServerMetrics {
     }
 
     private func record(_ kind: RequestKind) {
-        requestsTotal += 1
-        switch kind {
-        case .chat:
-            chatCompletionsTotal += 1
-        case .response:
-            responsesTotal += 1
-        case .other:
-            break
+        counters.withLock { state in
+            state.requestsTotal += 1
+            switch kind {
+            case .chat:
+                state.chatCompletionsTotal += 1
+            case .response:
+                state.responsesTotal += 1
+            case .other:
+                break
+            }
         }
     }
 
     func recordError() {
-        errorsTotal += 1
+        counters.withLock { $0.errorsTotal += 1 }
     }
 
     func recordUsage(_ usage: OpenAIUsage?) {
         guard let usage else {
             return
         }
-        promptTokensTotal += usage.promptTokens
-        completionTokensTotal += usage.completionTokens
+        counters.withLock { state in
+            state.promptTokensTotal += usage.promptTokens
+            state.completionTokensTotal += usage.completionTokens
+        }
     }
 
     public func snapshot(now: Date = Date()) -> ServerMetricsSnapshot {
-        .init(
-            requestsTotal: requestsTotal,
-            chatCompletionsTotal: chatCompletionsTotal,
-            responsesTotal: responsesTotal,
-            errorsTotal: errorsTotal,
-            promptTokensTotal: promptTokensTotal,
-            completionTokensTotal: completionTokensTotal,
+        let state = counters.withLock { $0 }
+        return .init(
+            requestsTotal: state.requestsTotal,
+            chatCompletionsTotal: state.chatCompletionsTotal,
+            responsesTotal: state.responsesTotal,
+            errorsTotal: state.errorsTotal,
+            promptTokensTotal: state.promptTokensTotal,
+            completionTokensTotal: state.completionTokensTotal,
             uptimeSeconds: now.timeIntervalSince(startedAt)
         )
     }

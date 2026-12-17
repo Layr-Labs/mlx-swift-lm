@@ -599,6 +599,8 @@ final class CBv2InFlightStep {
             id: CBv2RequestID, state: [CBv2SequenceKV?], rollbackOne: Bool,
             donation: CBv2DonationIntent?, recurrent: CBv2RecurrentRequestState?,
             hybridPublication: CBv2DonationIntent?,
+            earlyRetiredReservation: CBv2CheckpointReservation?,
+            detachedEarlyPublication: CBv2EarlyCheckpointPublication?,
             ownership: CBv2OutputStream?, terminalDelivery: (() -> Void)?,
             terminalPrecedesPublication: Bool
         )] = []
@@ -828,6 +830,91 @@ private final class CBv2HybridRetirementBarrier: @unchecked Sendable {
             completeCapture.reportPublication(receiptID: receiptID, positions: positions)
         }
         afterPublication()
+    }
+}
+
+/// Tracks an in-flight checkpoint publication launched at prefill completion
+/// while the request continues decoding. If the request finishes or is
+/// preempted before early publication finishes, its state release, detached
+/// admission reservation, and stream ownership retirement attach here so donor
+/// KV stays live until publication finishes, with zero double-publish.
+private final class CBv2EarlyCheckpointPublication: @unchecked Sendable {
+    private var remaining: Int
+    private(set) var isFinished = false
+    private(set) var ownsDeferredRetirement = false
+    private var completePositions: [Int]?
+    private let receiptID: CBv2RequestID?
+    private let completeCapture: CBv2CompleteCheckpointCapture?
+    private var deferredStates: [CBv2CompleteCheckpointRetiredState] = []
+    private var deferredDonorActions: [() -> Void] = []
+    private var retiredReservations: [CBv2CheckpointReservation] = []
+    private var afterPublication: (() -> Void)?
+
+    init(
+        count: Int, receiptID: CBv2RequestID?,
+        completeCapture: CBv2CompleteCheckpointCapture?
+    ) {
+        self.remaining = count
+        self.receiptID = receiptID
+        self.completeCapture = completeCapture
+    }
+
+    func attachDeferredState(_ state: [CBv2SequenceKV?]) {
+        guard !state.isEmpty else { return }
+        deferredStates.append(CBv2CompleteCheckpointRetiredState(state: state))
+    }
+
+    func attachRetiredReservation(_ reservation: CBv2CheckpointReservation) {
+        retiredReservations.append(reservation)
+    }
+
+    func attachCompletion(_ callback: @escaping () -> Void) {
+        let previous = self.afterPublication
+        self.afterPublication = {
+            previous?()
+            callback()
+        }
+    }
+
+    func attachRetirement(
+        state: [CBv2SequenceKV?],
+        retiredReservation: CBv2CheckpointReservation?,
+        donorAction: (() -> Void)? = nil,
+        afterPublication: @escaping () -> Void
+    ) {
+        ownsDeferredRetirement = true
+        if let donorAction {
+            deferredDonorActions.append(donorAction)
+        } else {
+            attachDeferredState(state)
+        }
+        if let retiredReservation {
+            retiredReservations.append(retiredReservation)
+        }
+        attachCompletion(afterPublication)
+    }
+
+    /// Returns `true` when the final publication leg completed.
+    @discardableResult
+    func finish(completePositions: [Int]? = nil, backend: any CBv2KVBackend) -> Bool {
+        if let completePositions { self.completePositions = completePositions }
+        remaining -= 1
+        guard remaining == 0 else { return false }
+        isFinished = true
+        for retired in deferredStates { retired.release(backend: backend) }
+        deferredStates.removeAll()
+        let actions = deferredDonorActions
+        deferredDonorActions.removeAll()
+        for action in actions { action() }
+        for reservation in retiredReservations { reservation.release() }
+        retiredReservations.removeAll()
+        if let completeCapture, let positions = self.completePositions {
+            completeCapture.reportPublication(receiptID: receiptID, positions: positions)
+        }
+        let callback = afterPublication
+        afterPublication = nil
+        callback?()
+        return true
     }
 }
 
@@ -1072,20 +1159,29 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
     let cacheProvider: CBv2LayerCacheProvider
     let model: CBv2SteppableModel
-    /// `CBv2IdleWakeModel` (Qwen4, `DARKBLOOM_QWEN4_IDLE_WAKE`): enqueue kicks an
-    /// idle loop and the idle recheck backs off. False for every model that does
-    /// not opt in, which then runs today's statements.
-    lazy var idleWake: Bool = (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? false
-    /// `CBv2IdleWakeModel.cbv2IdleWakeLongBackoff` (Qwen4,
-    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`), under the idle wake only.
+    /// Universal idle wake (`CBv2IdleWakeModel`, `DARKBLOOM_CBV2_IDLE_WAKE`):
+    /// enqueue wakes an idle loop directly (zero extra dispatch hop) and the
+    /// idle recheck backs off (25 ms after 100 ms, 200 ms after 1 s). On by
+    /// default for all CBv2 models unless explicitly opted out via protocol or
+    /// environment.
+    lazy var idleWake: Bool =
+        Self.envIdleWakeOverride
+        ?? (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? true
+    /// Second idle backoff stage (`CBv2IdleWakeModel.cbv2IdleWakeLongBackoff`,
+    /// `DARKBLOOM_CBV2_IDLE_WAKE_LONG_BACKOFF`), on by default under `idleWake`.
     lazy var idleWakeLongBackoff: Bool =
-        idleWake && ((model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? false)
-    /// `CBv2IdleWakeModel.cbv2IdleWakeCoalesce` (Qwen4,
-    /// `DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE`), under the idle wake only; the open
-    /// window after a kick woke the idle engine (its start, the step count it
-    /// was opened at, its generation), and the enqueues that joined windows.
+        idleWake
+        && (Self.envIdleWakeLongBackoffOverride
+            ?? (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? true)
+    /// Burst coalescing (`CBv2IdleWakeModel.cbv2IdleWakeCoalesce`,
+    /// `DARKBLOOM_CBV2_IDLE_WAKE_COALESCE`), off by default under `idleWake`;
+    /// the open window after a kick woke the idle engine (its start, the step
+    /// count it was opened at, its generation), and the enqueues that joined
+    /// windows.
     lazy var idleWakeCoalesce: Bool =
-        idleWake && ((model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false)
+        idleWake
+        && (Self.envIdleWakeCoalesceOverride
+            ?? (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false)
     var idleKickWindowOpen = false
     var idleKickWindowStartNanos: UInt64 = 0
     var idleKickWindowStepMark = -1
@@ -1224,6 +1320,26 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// drain cannot complete until each terminal donation releases its state
     /// back on the engine queue.
     private var pendingDonationReleaseCount = 0
+    /// In-flight checkpoint publications triggered on prefill completion while
+    /// requests continue decoding (engine-queue confined).
+    private var earlyCheckpointPublications: [CBv2RequestID: CBv2EarlyCheckpointPublication] = [:]
+    /// Kill-switch (`DARKBLOOM_CBV2_PREFILL_COMPLETION_PUBLISH`): on by default;
+    /// `0/false/no/off` defers checkpoint publication back to `finishRequest()`.
+    static let envPrefillCompletionCheckpointPublish: Bool =
+        parseIdleWakeEnvOverride(
+            "DARKBLOOM_CBV2_PREFILL_COMPLETION_PUBLISH",
+            environment: ProcessInfo.processInfo.environment) ?? true
+    /// Test seam: overrides `envPrefillCompletionCheckpointPublish` on this loop.
+    var prefillCompletionCheckpointPublishOverrideForTesting: Bool?
+    var prefillCompletionCheckpointPublishEnabled: Bool {
+        prefillCompletionCheckpointPublishOverrideForTesting
+            ?? Self.envPrefillCompletionCheckpointPublish
+    }
+    /// Test metric: number of early prefill-completion checkpoint publications started.
+    private var earlyPrefillPublicationCount = 0
+    var earlyPrefillPublicationCountForTesting: Int {
+        onEngineQueueSync { earlyPrefillPublicationCount }
+    }
     private var nativeCompletePrefixContract: CBv2NativeExecutionContract?
     private var nativePrefixPendingByRequest: [CBv2RequestID: Int] = [:]
     private var nativePrefixRetiredRows: [UUID: CBv2NativeCompletePrefixRetiredRows] = [:]
@@ -1529,6 +1645,18 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.config = config
         self.gauges = gauges
         engineQueue.setSpecific(key: nativePrefixQueueKey, value: 1)
+        // Early prefill-completion publication pins donor KV until its async
+        // publish completes; if the scheduler preempts that row mid-publish,
+        // detach its admission reservation onto the publication barrier so
+        // AdmissionV2 never under-accounts pinned KV pages.
+        scheduler.onPreemptWillRelease = { [unowned self] id in
+            guard let early = self.earlyCheckpointPublications[id],
+                let admission = self.completeCheckpointCapture?.codec.admission
+                    ?? (self.capacity as? AdmissionV2)
+            else { return false }
+            early.attachRetiredReservation(admission.detachReservation(id: id))
+            return true
+        }
         // MTP: the scheduler consults the loop for 1+k decode assignments.
         // `unowned` is safe (and cycle-free): the loop owns the scheduler
         // and both live exactly as long as the engine.
@@ -2441,118 +2569,125 @@ public final class EngineLoopV2: @unchecked Sendable {
     ) {
         let enqueueCalledNanos = DispatchTime.now().uptimeNanoseconds
         engineQueue.async { [self] in
-            defer {
-                gauges.endSubmit()
-                publishGauges()
-            }
-            if enqueueStartDelayForTesting > 0 {
-                Thread.sleep(forTimeInterval: enqueueStartDelayForTesting)
-            }
-            // Suffix/native page preparation must not run under the outcome
-            // lock. The same serial frame publishes or refuses its maps below.
-            if running, !draining, nativeShutdownState?.mayExecute != false {
-                do {
-                    try prepareNativePagedCompletePrefix(prefixLookup.adoption, request: request)
-                } catch { prefixLookup.adoption?.completeCheckpoint?.close() }
-            }
-            if let tracking = nativeShutdownState { guard tracking.beginCommit() else { return } }
-            defer { nativeShutdownState?.endCommit() }
-            prefixUsageByID[request.id] = CBv2PrefixUsage(
-                outcome: prefixLookup.outcome,
-                tier: nil,
-                matchedTokens: prefixLookup.matchedTokens,
-                prefillTokensSaved: 0,
-                strategy: nil,
-                replayTokens: 0,
-                boundarySplits: 0)
-            guard running, !draining else {
-                releaseAbandonedAdoption(prefixLookup.adoption)
-                takeStream(request.id)?.finish(
-                    reason: .error("engine is shutting down"),
-                    usage: takePrefixUsage(
-                        requestID: request.id, promptTokens: request.promptTokens.count,
-                        completionTokens: 0))
-                return
-            }
-            // Early-cancel race: a cancel can arrive after `submit` registered
-            // the stream but BEFORE this block runs — at which point the
-            // scheduler has no record for it, so `processCancellations` cannot
-            // act. A pending cancel is remembered until this point and
-            // consumed here so the request is never started (PR#62 review).
-            if consumeEarlyCancel(request.id) {
-                releaseAbandonedAdoption(prefixLookup.adoption)
-                takeStream(request.id)?.finish(
-                    reason: .cancelled,
-                    usage: takePrefixUsage(
-                        requestID: request.id, promptTokens: request.promptTokens.count,
-                        completionTokens: 0))
-                return
-            }
+            var shouldStepDirectly = false
             do {
-                let record = try scheduler.enqueue(request)
-                record.timing.prefixLookupNanos = prefixLookup.lookupNanos
-                record.timing.enqueueBacklogNanos =
-                    record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
-                armLease(for: request)
-                if idleWake { kickIdleEngineIfPending() }
-                detokenizers[request.id] =
-                    detokenizerFactory.makeDetokenizer(
-                        stopStrings: request.stopStrings, scope: request.stopStringScope)
-                if let multimodal {
-                    multimodalByID[request.id] = multimodal
+                defer {
+                    gauges.endSubmit()
+                    publishGauges()
                 }
-                if let residentPrefixProbe {
-                    residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
-                        hasher: residentPrefixProbe.hasher,
-                        chainHashes: residentPrefixProbe.chainHashes,
-                        publishedBlockCount: 0)
+                if enqueueStartDelayForTesting > 0 {
+                    Thread.sleep(forTimeInterval: enqueueStartDelayForTesting)
                 }
-                let residentMatch = residentPrefixProbe.flatMap {
-                    residentPrefixBackend?.longestResidentPrefix(for: $0)
+                // Suffix/native page preparation must not run under the outcome
+                // lock. The same serial frame publishes or refuses its maps below.
+                if running, !draining, nativeShutdownState?.mayExecute != false {
+                    do {
+                        try prepareNativePagedCompletePrefix(
+                            prefixLookup.adoption, request: request)
+                    } catch { prefixLookup.adoption?.completeCheckpoint?.close() }
                 }
-                let snapshotMatched = prefixLookup.adoption?.matched ?? 0
-                if let residentMatch, residentMatch.matchedTokens >= snapshotMatched {
-                    switch applyResidentAdoption(residentMatch, requestID: request.id) {
-                    case .adopted:
-                        // The snapshot/SSD lookup may own a staging pin. L1 won
-                        // the tie, so balance the losing tier immediately.
-                        releaseAbandonedAdoption(prefixLookup.adoption)
-                    case .refused:
-                        if let adoption = prefixLookup.adoption {
-                            prefixUsageByID[request.id]?.matchedTokens = adoption.matched
-                            applyAdoption(adoption, requestID: request.id)
-                        }
+                if let tracking = nativeShutdownState {
+                    guard tracking.beginCommit() else { return }
+                }
+                defer { nativeShutdownState?.endCommit() }
+                prefixUsageByID[request.id] = CBv2PrefixUsage(
+                    outcome: prefixLookup.outcome,
+                    tier: nil,
+                    matchedTokens: prefixLookup.matchedTokens,
+                    prefillTokensSaved: 0,
+                    strategy: nil,
+                    replayTokens: 0,
+                    boundarySplits: 0)
+                guard running, !draining else {
+                    releaseAbandonedAdoption(prefixLookup.adoption)
+                    takeStream(request.id)?.finish(
+                        reason: .error("engine is shutting down"),
+                        usage: takePrefixUsage(
+                            requestID: request.id, promptTokens: request.promptTokens.count,
+                            completionTokens: 0))
+                    return
+                }
+                // Early-cancel race: a cancel can arrive after `submit` registered
+                // the stream but BEFORE this block runs — at which point the
+                // scheduler has no record for it, so `processCancellations` cannot
+                // act. A pending cancel is remembered until this point and
+                // consumed here so the request is never started (PR#62 review).
+                if consumeEarlyCancel(request.id) {
+                    releaseAbandonedAdoption(prefixLookup.adoption)
+                    takeStream(request.id)?.finish(
+                        reason: .cancelled,
+                        usage: takePrefixUsage(
+                            requestID: request.id, promptTokens: request.promptTokens.count,
+                            completionTokens: 0))
+                    return
+                }
+                do {
+                    let record = try scheduler.enqueue(request)
+                    record.timing.prefixLookupNanos = prefixLookup.lookupNanos
+                    record.timing.enqueueBacklogNanos =
+                        record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
+                    armLease(for: request)
+                    detokenizers[request.id] =
+                        detokenizerFactory.makeDetokenizer(
+                            stopStrings: request.stopStrings, scope: request.stopStringScope)
+                    if let multimodal {
+                        multimodalByID[request.id] = multimodal
                     }
-                } else if let adoption = prefixLookup.adoption {
-                    applyAdoption(adoption, requestID: request.id)
+                    if let residentPrefixProbe {
+                        residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
+                            hasher: residentPrefixProbe.hasher,
+                            chainHashes: residentPrefixProbe.chainHashes,
+                            publishedBlockCount: 0)
+                    }
+                    let residentMatch = residentPrefixProbe.flatMap {
+                        residentPrefixBackend?.longestResidentPrefix(for: $0)
+                    }
+                    let snapshotMatched = prefixLookup.adoption?.matched ?? 0
+                    if let residentMatch, residentMatch.matchedTokens >= snapshotMatched {
+                        switch applyResidentAdoption(residentMatch, requestID: request.id) {
+                        case .adopted:
+                            // The snapshot/SSD lookup may own a staging pin. L1 won
+                            // the tie, so balance the losing tier immediately.
+                            releaseAbandonedAdoption(prefixLookup.adoption)
+                        case .refused:
+                            if let adoption = prefixLookup.adoption {
+                                prefixUsageByID[request.id]?.matchedTokens = adoption.matched
+                                applyAdoption(adoption, requestID: request.id)
+                            }
+                        }
+                    } else if let adoption = prefixLookup.adoption {
+                        applyAdoption(adoption, requestID: request.id)
+                    }
+                    if idleWake { shouldStepDirectly = kickIdleEngineIfPending() }
+                } catch let error as CBv2SchedulerError {
+                    releaseAbandonedAdoption(prefixLookup.adoption)
+                    // Contract violation (duplicate live request id) — surfaced
+                    // distinctly from capacity backpressure.
+                    takeStream(request.id)?.finish(
+                        reason: .error("scheduler rejected request: \(error)"),
+                        usage: takePrefixUsage(
+                            requestID: request.id, promptTokens: request.promptTokens.count,
+                            completionTokens: 0))
+                } catch {
+                    releaseAbandonedAdoption(prefixLookup.adoption)
+                    // Precise maxWaiting enforcement (the submit-side gauge check
+                    // is the fast path; this is the authoritative one). The
+                    // MESSAGE IS A CONTRACT: it must classify exactly like
+                    // `EngineV2.submit`'s thrown queue-full sentinel
+                    // (`capacityExhausted(needed: 1, available: 0)`), which the
+                    // provider renders as this canonical string and maps to a
+                    // retryable 429 (`MultiModelBatchSchedulerEngineError
+                    // .fromSchedulerMessage` matches "queue full"). A divergent
+                    // wording here classified the SAME condition as a 500
+                    // (PR#62 review).
+                    takeStream(request.id)?.finish(
+                        reason: .error("token_budget_exhausted: request queue full"),
+                        usage: takePrefixUsage(
+                            requestID: request.id, promptTokens: request.promptTokens.count,
+                            completionTokens: 0))
                 }
-            } catch let error as CBv2SchedulerError {
-                releaseAbandonedAdoption(prefixLookup.adoption)
-                // Contract violation (duplicate live request id) — surfaced
-                // distinctly from capacity backpressure.
-                takeStream(request.id)?.finish(
-                    reason: .error("scheduler rejected request: \(error)"),
-                    usage: takePrefixUsage(
-                        requestID: request.id, promptTokens: request.promptTokens.count,
-                        completionTokens: 0))
-            } catch {
-                releaseAbandonedAdoption(prefixLookup.adoption)
-                // Precise maxWaiting enforcement (the submit-side gauge check
-                // is the fast path; this is the authoritative one). The
-                // MESSAGE IS A CONTRACT: it must classify exactly like
-                // `EngineV2.submit`'s thrown queue-full sentinel
-                // (`capacityExhausted(needed: 1, available: 0)`), which the
-                // provider renders as this canonical string and maps to a
-                // retryable 429 (`MultiModelBatchSchedulerEngineError
-                // .fromSchedulerMessage` matches "queue full"). A divergent
-                // wording here classified the SAME condition as a 500
-                // (PR#62 review).
-                takeStream(request.id)?.finish(
-                    reason: .error("token_budget_exhausted: request queue full"),
-                    usage: takePrefixUsage(
-                        requestID: request.id, promptTokens: request.promptTokens.count,
-                        completionTokens: 0))
             }
+            if shouldStepDirectly { engineStep() }
         }
     }
 
@@ -2710,7 +2845,6 @@ public final class EngineLoopV2: @unchecked Sendable {
                         record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                         record.timing.enqueueBacklogNanos =
                             record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
-                        if idleWake { kickIdleEngineIfPending() }
                         let residentMatch = residentPrefixProbe.flatMap {
                             residentPrefixBackend?.longestResidentPrefix(for: $0)
                         }
@@ -2868,6 +3002,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                                     projectedWork,
                                     admittedAt: admittedAt))
                             publishGauges()
+                            let shouldStepDirectly = idleWake && kickIdleEngineIfPending()
+                            releaseNativeAdmissionCommit()
+                            if shouldStepDirectly { engineStep() }
                         case .cancellationRequested:
                             discardDeadlineRejectedRequest(request.id)
                             complete(.cancelled)
@@ -2924,7 +3061,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         _ = scheduler.finish(id: id, reason: .cancelled)
         capacity?.releaseAll(id: id)
         if let state = kvStates.removeValue(forKey: id) {
-            backend.release(state)
+            if let early = earlyCheckpointPublications.removeValue(forKey: id) {
+                early.attachDeferredState(state)
+            } else {
+                backend.release(state)
+            }
         }
         releaseRecurrentState(recurrentStates.removeValue(forKey: id))
         prefixHitTokens.removeValue(forKey: id)
@@ -3395,16 +3536,23 @@ public final class EngineLoopV2: @unchecked Sendable {
                 mtp?.invalidateCarry(id)
                 guard let state = kvStates.removeValue(forKey: id) else { continue }
                 if previous.participants.contains(id) {
+                    let detachedEarly = earlyCheckpointPublications.removeValue(forKey: id)
                     previous.deferredReleases.append(
                         (
                             id: id, state: state, rollbackOne: false, donation: nil,
                             recurrent: recurrentStates.removeValue(forKey: id),
                             hybridPublication: nil,
+                            earlyRetiredReservation: nil,
+                            detachedEarlyPublication: detachedEarly,
                             ownership: nil, terminalDelivery: nil,
                             terminalPrecedesPublication: false
                         ))
                 } else {
-                    backend.release(state)
+                    if let early = earlyCheckpointPublications.removeValue(forKey: id) {
+                        early.attachDeferredState(state)
+                    } else {
+                        backend.release(state)
+                    }
                     releaseRecurrentState(recurrentStates.removeValue(forKey: id))
                 }
             }
@@ -5661,6 +5809,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         var finalizedPlainWork = false
         var finalizedPlainRowCount = 0
         var committedPlainRows: [CBv2RequestID] = []
+        var prefillCompletedIDs: [CBv2RequestID] = []
         let mtpSeedIDs = Set(step.mtpRound?.seedRows.map(\.id) ?? [])
         var deferredMTPFinishes: [CBv2RequestID: CBv2FinishReason] = [:]
 
@@ -5714,6 +5863,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             if firstToken {
                 rec.stampFirstToken(readbackDoneNanos: readbackDoneNanos)
                 publishPrefillCompletion(rec)
+                prefillCompletedIDs.append(id)
             } else {
                 rec.timing.decodeSteps &+= 1
                 decodeRowsTotal = Self.saturatingAdd(decodeRowsTotal, 1)
@@ -5890,14 +6040,17 @@ public final class EngineLoopV2: @unchecked Sendable {
         // flight. Scrub the wasted-token KV tail, then retire (donate to
         // the prefix cache when eligible, else release).
         for (
-            id, state, rollbackOne, donation, recurrent, hybridPublication, ownership,
-            terminalDelivery, terminalPrecedesPublication
+            id, state, rollbackOne, donation, recurrent, hybridPublication,
+            earlyRetiredReservation, detachedEarlyPublication, ownership, terminalDelivery,
+            terminalPrecedesPublication
         ) in step.deferredReleases {
             if rollbackOne {
                 for sequence in state { sequence?.rollback(1) }
             }
             let publicationDeferred = retire(
                 state: state, donating: donation, hybridPublication: hybridPublication,
+                earlyRetiredReservation: earlyRetiredReservation,
+                detachedEarlyPublication: detachedEarlyPublication,
                 nativeRequestID: id,
                 afterPublication: { [self] in
                     finishAfterCompletePrefixPublication(
@@ -5999,6 +6152,15 @@ public final class EngineLoopV2: @unchecked Sendable {
                 nativeCommitHeld = true
             }
         }
+        // Early prefill-completion checkpoint publication: now that quantized
+        // recent captures and storage step finalization have completed, publish
+        // staged prompt checkpoints for still-decoding rows immediately instead
+        // of waiting 5–60 s for decode completion.
+        if !prefillCompletedIDs.isEmpty {
+            for id in prefillCompletedIDs {
+                publishCheckpointsAfterPrefillIfEligible(id)
+            }
+        }
         nativeShutdownState?.retireCompleted(step.nativeRootIDs)
         for work in step.mimoKeyRangeWork { work.retireCompletedGraph() }
         releaseCompletedNativeRetiredRows()
@@ -6073,9 +6235,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             // Preserve that generation fence; taking it here would
             // acknowledge ownership and permit unsafe immediate ID reuse.
             let ownsDeferredBackendState =
-                inFlight?.deferredReleases.contains {
+                (inFlight?.deferredReleases.contains {
                     $0.id == id && $0.ownership != nil
-                } ?? false
+                } ?? false)
+                || earlyCheckpointPublications[id]?.ownsDeferredRetirement == true
             if ownsDeferredBackendState {
                 return
             }
@@ -6090,11 +6253,19 @@ public final class EngineLoopV2: @unchecked Sendable {
             return
         }
         var hybridPublication = hybridPublicationIntent(for: rec, reason: reason)
+        let hasActiveEarlyPublication = earlyCheckpointPublications[id] != nil
+        var earlyRetiredReservation: CBv2CheckpointReservation?
         // L1-only donors also read retired rows asynchronously, even when L2 refused capture.
         if hybridPublication != nil,
             let admission = completeCheckpointCapture?.codec.admission ?? (capacity as? AdmissionV2)
         {
             hybridPublication?.retiredReservation = admission.detachReservation(id: id)
+        } else if hasActiveEarlyPublication,
+            let admission = completeCheckpointCapture?.codec.admission ?? (capacity as? AdmissionV2)
+        {
+            // Keep admission capacity reserved until the in-flight early
+            // prefill-completion publication finishes reading the donor's KV.
+            earlyRetiredReservation = admission.detachReservation(id: id)
         } else if nativeCompletePrefixContract != nil, let capture = completeCheckpointCapture {
             // Even cancellation/no-donation keeps target C until actual row
             // and prefix consumers retire. IDs cannot refund an older owner.
@@ -6217,8 +6388,17 @@ public final class EngineLoopV2: @unchecked Sendable {
 
         var ownershipReleaseDeferred = false
         // Only the consumer terminal moves; ownership still waits for publication.
+        // A cancelled/error/terminal finish never stalls its consumer behind an
+        // already-running prefill-completion publication; KV, reservation,
+        // stream generation fence, and shutdown drain remain held until it ends.
+        let nonNormalEarlyAbort: Bool
+        switch reason {
+        case .stop, .length: nonNormalEarlyAbort = false
+        case .cancelled, .error, .terminal: nonNormalEarlyAbort = hasActiveEarlyPublication
+        }
         let terminalPrecedesPublication =
-            rec.request.terminalPrecedesCheckpointPublication && nativeShutdownState == nil
+            (rec.request.terminalPrecedesCheckpointPublication || nonNormalEarlyAbort)
+            && nativeShutdownState == nil
         let publishedTerminal: (() -> Void)? = terminalPrecedesPublication ? nil : terminalDelivery
         if hybridPublication == nil { discardHybridCheckpoints(id) }
         if let state = kvStates.removeValue(forKey: id) {
@@ -6235,6 +6415,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                         donation: donation,
                         recurrent: recurrentStates.removeValue(forKey: id),
                         hybridPublication: hybridPublication,
+                        earlyRetiredReservation: earlyRetiredReservation,
+                        detachedEarlyPublication: nil,
                         ownership: stream,
                         terminalDelivery: terminalDelivery,
                         terminalPrecedesPublication: terminalPrecedesPublication
@@ -6243,6 +6425,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             } else {
                 ownershipReleaseDeferred = retire(
                     state: state, donating: donation, hybridPublication: hybridPublication,
+                    earlyRetiredReservation: earlyRetiredReservation,
                     nativeRequestID: id,
                     afterPublication: { [self] in
                         finishAfterCompletePrefixPublication(
@@ -6253,9 +6436,12 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
         } else {
             releaseRecurrentState(recurrentStates.removeValue(forKey: id))
-            if hybridPublication != nil || nativePrefixReservations[id] != nil {
+            if hybridPublication != nil || hasActiveEarlyPublication
+                || nativePrefixReservations[id] != nil
+            {
                 ownershipReleaseDeferred = retire(
                     state: [], donating: nil, hybridPublication: hybridPublication,
+                    earlyRetiredReservation: earlyRetiredReservation,
                     nativeRequestID: id,
                     afterPublication: { [self] in
                         finishAfterCompletePrefixPublication(
@@ -6315,6 +6501,102 @@ public final class EngineLoopV2: @unchecked Sendable {
             cacheSalt: rec.request.cacheSalt)
     }
 
+    /// Safe, idempotent early checkpoint publication on prefill completion.
+    /// Runs on `engineQueue` once Token 1 is confirmed for a still-decoding
+    /// request (non-native-tracked engines only), immediately publishing staged
+    /// L1/L2 prompt checkpoints so Turn-2 and parallel fan-out requests hit warm
+    /// checkpoints in <50 ms instead of waiting for decode completion.
+    ///
+    /// Respects `prefixCacheEnabled`, `checkpointCacheSalt` / ZDR isolation, and
+    /// `terminalGeneratedEnabled` (when terminal generated checkpoints are
+    /// enabled, complete-checkpoint publication stays at `finishRequest` so the
+    /// deepest-first batch order is preserved). Staged checkpoints are removed
+    /// synchronously when publication starts, so `finishRequest()`/`retire()`
+    /// never double-publishes.
+    private func publishCheckpointsAfterPrefillIfEligible(_ id: CBv2RequestID) {
+        guard !draining, prefillCompletionCheckpointPublishEnabled, nativeShutdownState == nil
+        else { return }
+        guard completeCheckpointCapture != nil || hybridPrefixCache != nil else { return }
+        guard earlyCheckpointPublications[id] == nil else { return }
+        guard let rec = scheduler.record(for: id), !rec.cancelRequested,
+            rec.generatedTokenCount > 0, rec.request.prefixCacheEnabled
+        else { return }
+        guard let state = kvStates[id], !state.isEmpty else { return }
+
+        let runComplete: Bool
+        if let capture = completeCheckpointCapture, !capture.terminalGeneratedEnabled {
+            runComplete = capture.hasCheckpoints(requestID: id)
+        } else {
+            runComplete = false
+        }
+        let hasHybridStaged = hybridPrefixCache?.hasStagedCheckpoints(requestID: id) == true
+        let allowsHybrid =
+            hasHybridStaged
+            && rec.request.permitsHybridCheckpoint(
+                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
+        let hybridDonor =
+            allowsHybrid
+            ? hybridPublicationDonor(state, promptCount: rec.request.promptTokens.count)
+            : nil
+        let runHybrid = hybridDonor != nil && hybridPrefixCache != nil
+        guard runComplete || runHybrid else { return }
+
+        var intent = CBv2DonationIntent(
+            requestID: id, tokens: rec.request.promptTokens,
+            cacheSalt: rec.request.checkpointCacheSalt,
+            receiptID: rec.request.prefixCacheReceiptID)
+        intent.allowsCompletePublication = runComplete
+        intent.allowsHybridPublication = runHybrid
+
+        let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
+        pendingDonationReleaseCount += count
+        earlyPrefillPublicationCount += 1
+        let early = CBv2EarlyCheckpointPublication(
+            count: count, receiptID: intent.receiptID,
+            completeCapture: runComplete ? completeCheckpointCapture : nil)
+        earlyCheckpointPublications[id] = early
+
+        if runComplete, let capture = completeCheckpointCapture {
+            capture.publish(intent: intent, state: state) { [self] positions in
+                engineQueue.async { [self] in
+                    pendingDonationReleaseCount -= 1
+                    if early.finish(completePositions: positions, backend: backend),
+                        earlyCheckpointPublications[id] === early
+                    {
+                        earlyCheckpointPublications.removeValue(forKey: id)
+                    }
+                    publishGauges()
+                    completeDrainIfReady()
+                }
+            }
+        }
+        if runHybrid, let cache = hybridPrefixCache, let donor = hybridDonor {
+            let promptCount = intent.tokens.count
+            cache.publish(
+                requestID: intent.requestID, tokens: intent.tokens,
+                cacheSalt: intent.cacheSalt, receiptID: intent.receiptID,
+                backingBytes: donor.bytes,
+                requiresGather: donor.rows.contains { $0 is PagedSequenceKV },
+                kv: {
+                    hybridPublicationKV(
+                        donor.rows, requestID: intent.requestID,
+                        promptCount: promptCount, bytes: donor.bytes)
+                }
+            ) { [self] in
+                engineQueue.async { [self] in
+                    pendingDonationReleaseCount -= 1
+                    if early.finish(backend: backend),
+                        earlyCheckpointPublications[id] === early
+                    {
+                        earlyCheckpointPublications.removeValue(forKey: id)
+                    }
+                    publishGauges()
+                    completeDrainIfReady()
+                }
+            }
+        }
+    }
+
     /// Retire a finished request's KV state: donate to the prefix cache
     /// (snapshots graph-built HERE on the engine thread, so views over
     /// shared paged slabs are consistent with in-flight writes; hashing +
@@ -6325,6 +6607,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     private func retire(
         state: [CBv2SequenceKV?], donating donation: CBv2DonationIntent?,
         hybridPublication: CBv2DonationIntent? = nil,
+        earlyRetiredReservation: CBv2CheckpointReservation? = nil,
+        detachedEarlyPublication: CBv2EarlyCheckpointPublication? = nil,
         nativeRequestID: CBv2RequestID? = nil,
         afterPublication: @escaping () -> Void = {}
     ) -> Bool {
@@ -6350,6 +6634,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             return false
         }
+        let candidateEarly =
+            detachedEarlyPublication ?? nativeRequestID.flatMap { earlyCheckpointPublications[$0] }
+        let activeEarly = candidateEarly.flatMap { $0.isFinished ? nil : $0 }
         if let intent = hybridPublication {
             let runComplete =
                 completeCheckpointCapture?.hasCheckpoints(requestID: intent.requestID) == true
@@ -6364,14 +6651,20 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             let runHybrid = hybridDonor != nil && hybridPrefixCache != nil
             if runComplete || runHybrid {
+                let extraEarly = activeEarly != nil ? 1 : 0
                 let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
                 pendingDonationReleaseCount += count
                 let barrier = CBv2HybridRetirementBarrier(
-                    count: count, state: state,
-                    retiredReservation: intent.retiredReservation,
+                    count: count + extraEarly, state: state,
+                    retiredReservation: intent.retiredReservation ?? earlyRetiredReservation,
                     receiptID: intent.receiptID,
                     completeCapture: runComplete ? completeCheckpointCapture : nil,
                     afterPublication: afterPublication)
+                if let activeEarly {
+                    activeEarly.attachCompletion { [self] in
+                        barrier.finish(backend: backend)
+                    }
+                }
                 if runComplete, let capture = completeCheckpointCapture {
                     capture.publish(intent: intent, state: state) { [self] positions in
                         engineQueue.async { [self] in
@@ -6409,14 +6702,36 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             discardHybridCheckpoints(intent.requestID)
         }
+        if let activeEarly {
+            let donorAction: (() -> Void)?
+            if prefixCache != nil, let donation {
+                donorAction = { [self] in
+                    let queued = enqueueDonation(state: state, intent: donation)
+                    if !queued { backend.release(state) }
+                }
+            } else {
+                donorAction = nil
+            }
+            activeEarly.attachRetirement(
+                state: state,
+                retiredReservation: hybridPublication?.retiredReservation
+                    ?? earlyRetiredReservation,
+                donorAction: donorAction,
+                afterPublication: afterPublication)
+            return true
+        }
         guard prefixCache != nil, let donation else {
             backend.release(state)
+            earlyRetiredReservation?.release()
+            hybridPublication?.retiredReservation?.release()
             return false
         }
         let queued = enqueueDonation(state: state, intent: donation)
         if !queued {
             backend.release(state)
         }
+        earlyRetiredReservation?.release()
+        hybridPublication?.retiredReservation?.release()
         return false
     }
 
@@ -6863,7 +7178,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             leasesByID[id] = lease
         }
         if let state = kvStates.removeValue(forKey: id) {
-            backend.release(state)
+            if let early = earlyCheckpointPublications.removeValue(forKey: id) {
+                early.attachDeferredState(state)
+            } else {
+                backend.release(state)
+            }
         }
         releaseRecurrentState(recurrentStates.removeValue(forKey: id))
     }
@@ -7496,6 +7815,23 @@ extension EngineLoopV2 {
 // MARK: - Idle wake (`CBv2IdleWakeModel`): enqueue kick + idle recheck backoff
 
 extension EngineLoopV2 {
+    static func parseIdleWakeEnvOverride(_ key: String, environment: [String: String]) -> Bool? {
+        guard
+            let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(), !raw.isEmpty
+        else { return nil }
+        if ["0", "false", "no", "off"].contains(raw) { return false }
+        if ["1", "true", "yes", "on"].contains(raw) { return true }
+        return nil
+    }
+
+    static let envIdleWakeOverride = parseIdleWakeEnvOverride(
+        "DARKBLOOM_CBV2_IDLE_WAKE", environment: ProcessInfo.processInfo.environment)
+    static let envIdleWakeLongBackoffOverride = parseIdleWakeEnvOverride(
+        "DARKBLOOM_CBV2_IDLE_WAKE_LONG_BACKOFF", environment: ProcessInfo.processInfo.environment)
+    static let envIdleWakeCoalesceOverride = parseIdleWakeEnvOverride(
+        "DARKBLOOM_CBV2_IDLE_WAKE_COALESCE", environment: ProcessInfo.processInfo.environment)
+
     /// Continuous true idle (no work, not draining) after which the recheck
     /// backs off, and the backed-off period: 25 ms from 100 ms of idle, 200 ms
     /// from 1 s (`idleWakeLongBackoff`). A backed-off recheck never sleeps past the residency
@@ -7544,22 +7880,26 @@ extension EngineLoopV2 {
         }
     }
 
-    /// Runs inside an enqueue's engine-queue frame. With an idle recheck pending
-    /// (the loop is idle), supersede it and step right after this frame. With
-    /// none pending, a step chain is in flight and picks the request up. Either
-    /// way exactly one chain continues.
-    func kickIdleEngineIfPending() {
+    /// Runs at the tail of an accepted enqueue's engine-queue frame. With an
+    /// idle recheck pending (the loop is idle), supersede it and return `true`
+    /// so the caller invokes `engineStep()` directly (zero extra dispatch hop)
+    /// once its frame's locks and gauge updates have finished. With coalescing
+    /// enabled, arm the coalesce window timer and return `false`. With no idle
+    /// recheck pending, a step chain is already in flight and picks the request
+    /// up (`false`). Either way exactly one chain continues.
+    @discardableResult
+    func kickIdleEngineIfPending() -> Bool {
         // `idleWakeCoalesce`: an enqueue while the window a kick opened is still
         // open (no step has run since) joins it and pushes its step out.
         if idleKickWindowOpen {
             if stepCount == idleKickWindowStepMark {
                 idleKickJoinCount += 1
                 scheduleIdleKickWindowStep()
-                return
+                return false
             }
             idleKickWindowOpen = false
         }
-        guard idleRecheckPending else { return }
+        guard idleRecheckPending else { return false }
         idleRecheckGeneration &+= 1
         idleRecheckPending = false
         enqueueKickCount += 1
@@ -7568,9 +7908,9 @@ extension EngineLoopV2 {
             idleKickWindowStartNanos = DispatchTime.now().uptimeNanoseconds
             idleKickWindowStepMark = stepCount
             scheduleIdleKickWindowStep()
-            return
+            return false
         }
-        engineQueue.async { [weak self] in self?.engineStep() }
+        return true
     }
 
     /// The quiet gap after the latest enqueue and the cap after the kick.
@@ -7616,13 +7956,17 @@ extension EngineLoopV2 {
     /// opted in. Read on the engine queue.
     var enqueueKickCountForTesting: Int { onEngineQueueSync { enqueueKickCount } }
     var idleKickJoinCountForTesting: Int { onEngineQueueSync { idleKickJoinCount } }
-    /// For deterministic tests only (internal, never env): sets this loop's
-    /// coalescing window, on the engine queue.
+    /// For deterministic tests only (internal, never env): enables coalescing
+    /// (when `idleWake` is active) and sets this loop's coalescing window, on
+    /// the engine queue.
     func setIdleKickWindowForTesting(quietNanos: UInt64, capNanos: UInt64) {
         onEngineQueueSync {
+            idleWakeCoalesce = idleWake
             idleKickWindowForTesting = (quietNanos: quietNanos, capNanos: capNanos)
         }
     }
     var idleRecheckFireCountForTesting: Int { onEngineQueueSync { idleRecheckFireCount } }
     var idleWakeForTesting: Bool { onEngineQueueSync { idleWake } }
+    var idleWakeLongBackoffForTesting: Bool { onEngineQueueSync { idleWakeLongBackoff } }
+    var idleWakeCoalesceForTesting: Bool { onEngineQueueSync { idleWakeCoalesce } }
 }

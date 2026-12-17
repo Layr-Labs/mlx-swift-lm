@@ -1437,4 +1437,151 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
                 prefix: .init(tokens: Array(repeating: 1, count: 256), cacheSalt: "t"),
                 descriptors: smallDescriptors))
     }
+
+    /// Prefill-completion checkpoint publication: a multi-token decoding
+    /// request publishes its staged complete checkpoint as soon as prefill
+    /// completes (Token 1 confirmed) while still decoding, and `finishRequest`
+    /// does not double-publish when decode finishes.
+    func testPrefillCompletionPublishesCompleteCheckpointDuringDecodeWithoutDoublePublish()
+        async throws
+    {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+        // Prompt has `chunk + 1` tokens (2 prefill steps with chunk size `chunk`),
+        // then suspend step execution at step 3 so the request remains live and
+        // mid-decode after Token 1 is confirmed.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = 3
+        }
+        let request = CBv2Request(
+            id: .init(90), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1090))
+        let stream = try engine.submit(request)
+        let publishedDuringDecode = await cbv2SchedWait(timeoutSeconds: 5) {
+            store.saved.count == 1 && receipts.count == 1
+        }
+        XCTAssertTrue(
+            publishedDuringDecode,
+            "complete checkpoint should publish on prefill completion while still decoding")
+        XCTAssertEqual(positions(store), [chunk])
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        XCTAssertEqual(engine.loopForTesting.earlyPrefillPublicationCountForTesting, 1)
+
+        // Resume decode until completion and verify zero double-publish on retire.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = nil
+        }
+        let result = await cbv2SchedCollect(stream, timeoutSeconds: 8)
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 8)
+        XCTAssertEqual(store.saved.count, 1, "finishRequest/retire must not double-publish")
+        XCTAssertEqual(receipts.count, 1, "publication receipt must fire once")
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
+    /// If a short decoding request finishes while its prefill-completion
+    /// checkpoint publication is still blocked inside the store, donor KV and
+    /// admission reservations remain held until publication completes, then
+    /// release cleanly without double-publishing.
+    func testPrefillCompletionEarlyPublicationDefersKVReleaseWhenRequestFinishesMidWrite()
+        async throws
+    {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        let (engine, backend) = engine(store)
+        defer { gate.resume.signal() }
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+        var request = CBv2Request(
+            id: .init(91), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 3,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1091))
+        request.terminalPrecedesCheckpointPublication = true
+        let submitted = try engine.submitWithRetirement(request)
+        let retired = observeRetirement(submitted.retirement)
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered, "early publication blocked inside store")
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 5)
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 3)
+        XCTAssertGreaterThan(backend.bytesReserved, 0, "KV stays live while early write runs")
+        XCTAssertGreaterThan(
+            engine.admissionForTesting.bytesReserved, 0,
+            "admission reservation stays held while early write runs")
+        let retiredEarly = await signalled(retired, within: 0.25)
+        XCTAssertFalse(retiredEarly, "retirement waits for in-flight early publication")
+        // Duplicate finish/cancel while early publication holds deferred
+        // retirement must preserve the generation fence (ID cannot be reused yet).
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.finishRequest(request.id, reason: .cancelled)
+        }
+        XCTAssertThrowsError(
+            try engine.submit(
+                .init(
+                    id: request.id, promptTokens: request.promptTokens, maxTokens: 1,
+                    prefixCacheReceiptID: .init(2091))),
+            "duplicate finish must not drop stream generation fence while early write runs")
+        gate.resume.signal()
+        let retiredAfter = await signalled(retired, within: 10)
+        XCTAssertTrue(retiredAfter)
+        XCTAssertEqual(store.saved.count, 1, "zero double-publish on retire")
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
+    /// When the engine is already draining (e.g., Autopilot unload), completing
+    /// prefill skips early checkpoint publication so no extra publication work
+    /// or GPU eval runs during drain.
+    func testPrefillCompletionSkipsEarlyPublicationWhileDraining() async throws {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        // Prompt has `2 * chunk + 1` tokens (3 prefill steps with chunk size
+        // `chunk`). Suspend at step 2 so chunk 1 is finalized and staged while
+        // the capture is still open, before step 3 confirms Token 1.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = 2
+        }
+        let request = CBv2Request(
+            id: .init(92), promptTokens: Array(repeating: 1, count: 2 * chunk + 1), maxTokens: 4,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1092))
+        let stream = try engine.submit(request)
+        let stagedFirstChunk = await cbv2SchedWait(timeoutSeconds: 5) {
+            engine.loopForTesting.onEngineQueueSync {
+                engine.loopForTesting.stepCount >= 2
+                    && engine.completeCheckpointCapture?.hasCheckpoints(requestID: request.id)
+                        == true
+            }
+        }
+        XCTAssertTrue(stagedFirstChunk, "chunk 1 checkpoint should be staged before drain begins")
+
+        let shutdownTask = Task { await engine.shutdown() }
+        let enteredDrain = await cbv2SchedWait(timeoutSeconds: 5) {
+            engine.loopForTesting.onEngineQueueSync { engine.loopForTesting.isDrainingForTesting }
+        }
+        XCTAssertTrue(enteredDrain)
+
+        // Release step execution so the running request finishes prefill and
+        // decodes to completion while draining.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = nil
+        }
+        let result = await cbv2SchedCollect(stream, timeoutSeconds: 8)
+        await shutdownTask.value
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 4)
+        XCTAssertEqual(
+            engine.loopForTesting.earlyPrefillPublicationCountForTesting, 0,
+            "prefill completion must skip early publication while draining")
+        XCTAssertTrue(store.saved.isEmpty)
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+    }
 }

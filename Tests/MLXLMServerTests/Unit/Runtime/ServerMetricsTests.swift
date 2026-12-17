@@ -10,18 +10,18 @@ extension UnitTests {
         private let start = Date(timeIntervalSince1970: 1_000)
 
         @Test
-        func countsRequestsByKindAndUsage() async {
+        func countsRequestsByKindAndUsage() {
             let metrics = ServerMetrics(startedAt: start)
-            await metrics.recordChatRequest()
-            await metrics.recordChatRequest()
-            await metrics.recordResponseRequest()
-            await metrics.recordOtherRequest()
-            await metrics.recordError()
-            await metrics.recordUsage(.init(promptTokens: 7, completionTokens: 3))
-            await metrics.recordUsage(nil)
-            await metrics.recordUsage(.init(promptTokens: 1, completionTokens: 2))
+            metrics.recordChatRequest()
+            metrics.recordChatRequest()
+            metrics.recordResponseRequest()
+            metrics.recordOtherRequest()
+            metrics.recordError()
+            metrics.recordUsage(.init(promptTokens: 7, completionTokens: 3))
+            metrics.recordUsage(nil)
+            metrics.recordUsage(.init(promptTokens: 1, completionTokens: 2))
 
-            let snapshot = await metrics.snapshot(now: start.addingTimeInterval(12.5))
+            let snapshot = metrics.snapshot(now: start.addingTimeInterval(12.5))
             #expect(
                 snapshot
                     == ServerMetricsSnapshot(
@@ -31,10 +31,10 @@ extension UnitTests {
         }
 
         @Test
-        func prometheusTextListsEveryCounter() async {
+        func prometheusTextListsEveryCounter() {
             let metrics = ServerMetrics(startedAt: start)
-            await metrics.recordResponseRequest()
-            let text = await metrics.prometheusText(now: start.addingTimeInterval(2))
+            metrics.recordResponseRequest()
+            let text = metrics.prometheusText(now: start.addingTimeInterval(2))
             #expect(
                 text == """
                     # TYPE mlx_server_requests_total counter
@@ -53,6 +53,35 @@ extension UnitTests {
                     mlx_server_uptime_seconds 2.0
 
                     """)
+        }
+
+        @Test
+        func concurrentIncrementsAreExactUnderUnfairLock() async {
+            let metrics = ServerMetrics(startedAt: start)
+            let workers = 8
+            let iterations = 250
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0 ..< workers {
+                    group.addTask {
+                        for _ in 0 ..< iterations {
+                            metrics.recordChatRequest()
+                            metrics.recordResponseRequest()
+                            metrics.recordOtherRequest()
+                            metrics.recordError()
+                            metrics.recordUsage(.init(promptTokens: 3, completionTokens: 5))
+                        }
+                    }
+                }
+            }
+            let total = workers * iterations
+            let snapshot = metrics.snapshot(now: start.addingTimeInterval(1))
+            #expect(
+                snapshot
+                    == ServerMetricsSnapshot(
+                        requestsTotal: total * 3, chatCompletionsTotal: total,
+                        responsesTotal: total, errorsTotal: total,
+                        promptTokensTotal: total * 3, completionTokensTotal: total * 5,
+                        uptimeSeconds: 1))
         }
 
         @Test

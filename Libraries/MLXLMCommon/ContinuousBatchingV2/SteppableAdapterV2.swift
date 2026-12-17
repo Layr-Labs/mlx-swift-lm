@@ -528,10 +528,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2PromptLayerSubmissionModel {
 
 extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
     public var cbv2WakesIdleEngine: Bool {
-        (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? false
+        (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? true
     }
     public var cbv2IdleWakeLongBackoff: Bool {
-        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? false
+        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? true
     }
     public var cbv2IdleWakeCoalesce: Bool {
         (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false
