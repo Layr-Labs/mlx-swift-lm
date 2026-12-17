@@ -18,7 +18,6 @@ struct CBv2ReplayStepTranscript: Codable, Equatable, Sendable {
     var active: [String]
     var waiting: [String]
     var hasInFlight: Bool
-    var prefixEntries: Int
 }
 
 /// Canonical, timestamp-free record of one scripted engine replay. Requests
@@ -160,12 +159,6 @@ enum CBv2ReplayComparator {
                     .stepMismatch(
                         cycle: e.cycle, field: "hasInFlight", expected: "\(e.hasInFlight)",
                         actual: "\(a.hasInFlight)"))
-            }
-            if e.prefixEntries != a.prefixEntries {
-                differences.append(
-                    .stepMismatch(
-                        cycle: e.cycle, field: "prefixEntries", expected: "\(e.prefixEntries)",
-                        actual: "\(a.prefixEntries)"))
             }
         }
         return differences

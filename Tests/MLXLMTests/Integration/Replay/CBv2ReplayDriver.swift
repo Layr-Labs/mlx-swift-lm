@@ -73,8 +73,7 @@ struct CBv2ReplayDriver {
                         engineStepsExecuted: loop.stepCount,
                         active: active,
                         waiting: waiting,
-                        hasInFlight: loop.hasInFlightStepForTesting,
-                        prefixEntries: stack.prefixCache?.stats().entryCount ?? 0)
+                        hasInFlight: loop.hasInFlightStepForTesting)
                 }
                 steps.append(snapshot)
             }

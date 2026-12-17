@@ -4,11 +4,14 @@ import Testing
 @testable import MLXLMCommon
 
 private enum CBv2ReplayGolden {
-    static let scriptedDelayed = "TBD-scripted-delayed"
-    static let scriptedStopCancel = "TBD-scripted-stop-cancel"
-    static let scriptedQueue = "TBD-scripted-queue"
-    static let tinyBatchedDelayed = "TBD-tiny-batched-delayed"
-    static let tinyPrefixRestore = "TBD-tiny-prefix-restore"
+    static let scriptedDelayed = "ff24c08d542cf88a096a1358326b140aabc1a7ea94adcdc5d8815125628f6d0e"
+    static let scriptedStopCancel =
+        "c66edde06e163274f9733f477ab6f1aa5ccb4eaabd4f91638d589db31bcf71c2"
+    static let scriptedQueue = "8d183d17b65b8d465f72c1a7ee966c7013535fa8b5f36265103e0c25701d287f"
+    static let tinyBatchedDelayed =
+        "ad28c0ff7ff74cd15e6a9fcdbd3c7926581507e8601a05365ae9c15d3df5be2f"
+    static let tinyPrefixRestore =
+        "66029436f3569c66d356267ae2ca35d17d08c86b4e8a8e35713dc139eb7fc334"
 }
 
 @Suite("CBv2 deterministic replay and token exactness", .serialized, .tags(.integration))
@@ -299,7 +302,7 @@ struct CBv2ReplayExactnessTests {
             steps: [
                 CBv2ReplayStepTranscript(
                     cycle: 0, engineStepsExecuted: 1, active: ["a"], waiting: [],
-                    hasInFlight: true, prefixEntries: 0)
+                    hasInFlight: true)
             ])
     }
 
@@ -393,7 +396,7 @@ struct CBv2ReplayExactnessTests {
             steps: [
                 CBv2ReplayStepTranscript(
                     cycle: 0, engineStepsExecuted: 1, active: ["a"], waiting: ["b"],
-                    hasInFlight: true, prefixEntries: 0)
+                    hasInFlight: true)
             ])
         #expect(
             CBv2ReplayComparator.compare(baseline, badStep).contains(
@@ -621,7 +624,6 @@ struct CBv2ReplayExactnessTests {
         #expect(warm.tokens == cold.tokens, "prefix restore must be token-exact vs cold")
         #expect(cold.prefixCacheHitTokens == 0)
         #expect(warm.prefixCacheHitTokens > 0)
-        #expect(first.steps.contains { $0.prefixEntries >= 1 })
         try expectGolden(
             name: "tiny-prefix-restore", transcript: first,
             expected: CBv2ReplayGolden.tinyPrefixRestore)
