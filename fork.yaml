@@ -1387,6 +1387,29 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "Family inference tuning switches"
+      description: |
+        Default-off, read-once environment tuning for the Inkling 2, GLM5 Next,
+        Muse Glimmer, MiMo V2.6 and DeepSeek V4 families. Unset variables keep
+        the parent values: GLM5 Next and Muse Glimmer keep 100 operations per
+        decode command buffer (Muse Glimmer has no speculative limits), MiMo
+        V2.6 keeps no command-buffer limits, Inkling 2 keeps its checkpoint
+        draft block, and DeepSeek V4 keeps the per-forward `attn_sink` host read.
+        The switches tune decode and MTP command-buffer operation limits,
+        Inkling 2's loaded draft cap, and a DeepSeek V4 attention-sink flag
+        cache invalidated by parameter updates. Command-buffer partitioning does
+        not change arithmetic; the DeepSeek V4 cache keeps the same branch.
+        `docs/family-inference-tuning.md` documents the switches and rollback;
+        `scripts/family_tuning_bench.py` and
+        `docs/benchmarks/family-inference-tuning-2026-12-16/README.md` hold the
+        ABBA bench harness and UNRUN hardware matrix. `FamilyInferenceTuningTests`
+        are pure-Swift unit tests; `DeepseekV4SinkCacheTests` is a kernel suite.
+      globs:
+        - "Libraries/MLXLLM/Models/FamilyInferenceTuning.swift"
+        - "docs/family-inference-tuning.md"
+        - "docs/benchmarks/family-inference-tuning-2026-12-16/**"
+        - "scripts/family_tuning_bench.py"
+        - "changelog.d/family-inference-tuning.md"
 
 # ignored globally, does not count towards line count
 ignore:

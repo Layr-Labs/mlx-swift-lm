@@ -1115,7 +1115,26 @@ private func applyOutputProjection(
 
 /// Attention with no KV compression (compress_ratio=0).
 /// Uses ropeTheta=10000.
-final class LocalAttention: Module {
+final class LocalAttention: Module, ParameterUpdateObserving, DeepseekV4AttentionSinkFlagCaching {
+    var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+            invalidateAttnSinkNonZeroCache(keys: parameters.flattened().map(\.0))
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        invalidateAttnSinkNonZeroCache(keys: keys)
+    }
+
     let numHeads: Int
     let headDim: Int
     let oGroups: Int
@@ -1187,7 +1206,7 @@ final class LocalAttention: Module {
         }
 
         let sinks: MLXArray? =
-            attn_sink.sum().item(Float.self) != 0
+            attnSinkNonZero()
             ? attn_sink.asType(q.dtype) : nil
         var out = MLXFast.scaledDotProductAttention(
             queries: q, keys: kv, values: kv,
@@ -1205,7 +1224,28 @@ final class LocalAttention: Module {
 
 /// Attention with pooled KV compression (compress_ratio=128).
 /// Uses compressRopeTheta=160000 with Yarn scaling.
-final class CompressedAttention: Module {
+final class CompressedAttention: Module, ParameterUpdateObserving,
+    DeepseekV4AttentionSinkFlagCaching
+{
+    var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+            invalidateAttnSinkNonZeroCache(keys: parameters.flattened().map(\.0))
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        invalidateAttnSinkNonZeroCache(keys: keys)
+    }
+
     let numHeads: Int
     let headDim: Int
     let oGroups: Int
@@ -1294,7 +1334,7 @@ final class CompressedAttention: Module {
             effectiveMask = extendMask(mask, poolMask: poolMask)
 
             let sinks: MLXArray? =
-                attn_sink.sum().item(Float.self) != 0
+                attnSinkNonZero()
                 ? attn_sink.asType(q.dtype) : nil
             var out = MLXFast.scaledDotProductAttention(
                 queries: q, keys: fullKV, values: fullKV,
@@ -1306,7 +1346,7 @@ final class CompressedAttention: Module {
         }
 
         let sinks: MLXArray? =
-            attn_sink.sum().item(Float.self) != 0
+            attnSinkNonZero()
             ? attn_sink.asType(q.dtype) : nil
         var out = MLXFast.scaledDotProductAttention(
             queries: q, keys: kv, values: kv,
@@ -1321,7 +1361,28 @@ final class CompressedAttention: Module {
 // MARK: - SparseCompressedAttention
 
 /// Attention with sparse indexed pooled KV (compress_ratio=4).
-final class SparseCompressedAttention: Module {
+final class SparseCompressedAttention: Module, ParameterUpdateObserving,
+    DeepseekV4AttentionSinkFlagCaching
+{
+    var attnSinkNonZeroCache: Bool?
+    let attnSinkCacheLock = NSLock()
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+            invalidateAttnSinkNonZeroCache(keys: parameters.flattened().map(\.0))
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        invalidateAttnSinkNonZeroCache(keys: keys)
+    }
+
     let numHeads: Int
     let headDim: Int
     let oGroups: Int
@@ -1404,7 +1465,7 @@ final class SparseCompressedAttention: Module {
         let pooled = compressor(x, poolCache: compCache, offset: offset)
         let topk = indexer(x, qResidual: qResidual, rope: rope, poolCache: idxCache, offset: offset)
         let sinks: MLXArray? =
-            attn_sink.sum().item(Float.self) != 0
+            attnSinkNonZero()
             ? attn_sink.asType(q.dtype) : nil
         let P = pooled.dim(1)
         let pmask = pooledWindowMask(
@@ -1537,6 +1598,20 @@ private func v4AttentionFactory(config: DeepseekV4Configuration, layerIdx: Int) 
 // MARK: - Decoder Block
 
 class DeepseekV4Block: Module {
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        defer {
+            if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+                notifyParameterUpdateObservers(of: parameters)
+            }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     let config: DeepseekV4Configuration
 
     @ModuleInfo(key: "attn") var attn: Module
@@ -1602,6 +1677,20 @@ class DeepseekV4Block: Module {
 // MARK: - Inner Model
 
 public class DeepseekV4ModelInner: Module {
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        defer {
+            if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+                notifyParameterUpdateObservers(of: parameters)
+            }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     var config: DeepseekV4Configuration
 
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
@@ -1671,6 +1760,20 @@ public class DeepseekV4ModelInner: Module {
 // MARK: - Top-level Model
 
 public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        defer {
+            if DeepseekV4Tuning.attentionSinkFlagCacheEnabled {
+                notifyParameterUpdateObservers(of: parameters)
+            }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
     public var kvHeads: [Int]
 
     var args: DeepseekV4Configuration
