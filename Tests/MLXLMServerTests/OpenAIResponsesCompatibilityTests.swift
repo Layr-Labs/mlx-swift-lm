@@ -152,6 +152,57 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(streamed.incompleteDetails == collected.incompleteDetails)
     }
 
+    @Test(arguments: ["", #"{"city":"Sa"#, #"{"city":"SF"}"#, "```json\n{}\n```"])
+    func structuredTokenCutsPreservePartialChannels(_ text: String) async throws {
+        let thought = "checking the city"
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .parsed(.init(content: "", reasoningContent: thought)),
+                .parsed(.init(content: text, reasoningContent: nil)),
+                .info(info(prompt: 7, output: 3, stop: "length")),
+            ]))
+        var request = OpenAIResponseRequest(
+            model: "qwen4-test", input: .text("return JSON"),
+            text: .init(format: .init(type: .jsonObject)))
+        let collected = try await service.createResponse(request: request)
+        let chat = request.chatCompletionRequest
+        if text.isEmpty || text == #"{"city":"Sa"# {
+            await #expect(throws: MLXOpenAIServiceError.responseFormatCutOffByMaxTokens) {
+                try await service.createChatCompletion(request: chat)
+            }
+        } else {
+            let result = try await service.createChatCompletion(request: chat)
+            #expect(result.choices.first?.finishReason == "length")
+            let expected = text.hasPrefix("```") ? "{}" : text
+            #expect(result.choices.first?.message.content == .text(expected))
+        }
+
+        request.stream = true
+        let events = try decode(await collect(service.streamResponseFrames(request: request)))
+        #expect(events.last?["type"] as? String == "response.incomplete")
+        for response in [collected, try finalResponse(events)] {
+            #expect(response.status == .incomplete)
+            #expect(response.incompleteDetails?.reason == "max_output_tokens")
+            #expect(response.outputText == text)
+            #expect(response.output.first?.summary?.first?.text == thought)
+            #expect(response.usage?.outputTokens == 3)
+        }
+
+        var streaming = request.chatCompletionRequest
+        streaming.streamOptions = .init(includeUsage: true)
+        let frames = try await collect(service.streamChatCompletionFrames(request: streaming))
+        #expect(frames.last == ServerSentEventEncoder.done)
+        let chunks = try decode(Array(frames.dropLast()))
+        let choices = chunks.flatMap { $0["choices"] as? [[String: Any]] ?? [] }
+        let deltas = choices.compactMap { $0["delta"] as? [String: Any] }
+        #expect(deltas.compactMap { $0["content"] as? String }.joined() == text)
+        #expect(deltas.compactMap { $0["reasoning_content"] as? String }.joined() == thought)
+        #expect(choices.compactMap { $0["finish_reason"] as? String } == ["length"])
+        let usage = try #require(chunks.last?["usage"] as? [String: Any])
+        #expect(usage["prompt_tokens"] as? Int == 7)
+        #expect(usage["completion_tokens"] as? Int == 3)
+    }
+
     @Test func nativeNonReasoningTextIsDeliveredBeforeGenerationFinishes() async throws {
         let (source, upstream) = AsyncThrowingStream<MLXServerGenerationEvent, Error>.makeStream()
         defer { upstream.finish() }
