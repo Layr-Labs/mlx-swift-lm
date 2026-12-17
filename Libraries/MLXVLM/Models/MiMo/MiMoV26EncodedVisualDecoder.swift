@@ -114,7 +114,7 @@ public enum MiMoV26EncodedVisualDecoder {
         package var sourceOwner: MemoryBackedVideoAsset { owner }
         public func decodeMemory() throws -> MiMoV26VisualDecodeMemory {
             try .video(
-                encodedBytes: owner.byteCount, sourceFrames: sourceFrameCount,
+                encodedBytes: owner.encodedByteCount, sourceFrames: sourceFrameCount,
                 sampledFrames: sampledIndices.count, pixels: codedPixels,
                 maximumControlMarkers: maximumControlMarkers)
         }
@@ -316,7 +316,7 @@ public enum MiMoV26EncodedVisualDecoder {
         limits: Limits
     ) async throws -> VideoPlan {
         try checked(limits)
-        guard owner.byteCount <= limits.maximumEncodedBytes,
+        guard owner.encodedByteCount <= limits.maximumEncodedBytes,
             try product(limits.maximumControlMarkers, 64) <= limits.maximumWorkingBytes
         else { throw Failure.limit }
         return try await owner.withAsset { asset in
@@ -427,7 +427,7 @@ public enum MiMoV26EncodedVisualDecoder {
         -> MiMoV26SilentVideo
     {
         try checked(limits)
-        guard plan.owner.byteCount <= limits.maximumEncodedBytes,
+        guard plan.owner.encodedByteCount <= limits.maximumEncodedBytes,
             plan.codedPixels <= limits.maximumPixels,
             plan.sampledIndices.count <= limits.maximumSampledFrames,
             plan.sourceFrameCount <= limits.maximumSourceFrames,

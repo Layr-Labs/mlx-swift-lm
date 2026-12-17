@@ -168,7 +168,8 @@ public enum MiMoV26EncodedAudiovisualDecoder {
                 let frames = Int(exactly: scaled.value)
             else { throw Failure.limit }
             // Raw PCM payload cannot exceed the retained immutable container.
-            guard try product(frames, selected.bytesPerFrame) <= video.sourceOwner.byteCount else {
+            guard try product(frames, selected.bytesPerFrame) <= video.sourceOwner.encodedByteCount
+            else {
                 throw Failure.invalidAudio
             }
             // Retained Float output + possible raw sample copy/reader storage,
@@ -194,7 +195,7 @@ public enum MiMoV26EncodedAudiovisualDecoder {
             plan.audioWorkingByteBound <= audioLimits.maximumWorkingBytes,
             plan.maximumBuffers <= audioLimits.maximumBuffers
         else { throw Failure.limit }
-        guard plan.video.sourceOwner.byteCount <= videoLimits.maximumEncodedBytes,
+        guard plan.video.sourceOwner.encodedByteCount <= videoLimits.maximumEncodedBytes,
             videoLimits.maximumControlMarkers >= 0,
             plan.video.codedPixels <= videoLimits.maximumPixels,
             plan.video.sampledIndices.count <= videoLimits.maximumSampledFrames,
