@@ -4710,6 +4710,13 @@ public final class EngineLoopV2: @unchecked Sendable {
         step.attentionPacket = rawAttention
         step.recurrentEvaluations = recurrent
         step.chained = true
+        // Only generated checkpoints need the prefill cap on chained decode.
+        if completeCheckpointCapture?.terminalGeneratedEnabled == true {
+            step.recurrentCheckpointChunkSizes = Dictionary(
+                uniqueKeysWithValues: ids.map {
+                    ($0, scheduler.record(for: $0)!.plannedPrefillChunkSize)
+                })
+        }
         if ids.contains(where: { scheduler.record(for: $0)?.request.tokenConstraint != nil }) {
             step.constrainedRedraw = (last, nonFinite)
         }

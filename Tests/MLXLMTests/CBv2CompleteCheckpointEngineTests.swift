@@ -1230,10 +1230,27 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
     /// With the switch off the decode boundary past the prompt stages nothing
     /// and only the prompt checkpoint publishes.
     func testTerminalGeneratedCheckpointStaysOffWithTheSwitchOff() async throws {
+        try await checkPromptOnlyPublication(override: false)
+    }
+
+    func testUnsetTerminalCheckpointSwitchKeepsChainedDecodePromptOnly() async throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment[CBv2TerminalGeneratedCheckpoint.environmentKey]
+                != nil)
+        try await checkPromptOnlyPublication(override: nil)
+    }
+
+    private func checkPromptOnlyPublication(override: Bool?) async throws {
         let store = CompleteCheckpointFixtureStore()
         let (engine, backend) = engine(store)
+        let observed = RecurrentGeometryObservations()
         engine.loopForTesting.onEngineQueueSync {
-            engine.completeCheckpointCapture?.terminalGeneratedEnabledOverride = false
+            engine.completeCheckpointCapture?.terminalGeneratedEnabledOverride = override
+            engine.loopForTesting.recurrentGeometryObserverForTesting = {
+                _, range, cap, _, phase, outcome in
+                guard phase == "range", range == 255 ..< 256 else { return }
+                observed.append(range: range, cap: cap ?? -1, outcome: outcome)
+            }
         }
         let prompt = Array(repeating: 1, count: 255)
         let request = CBv2Request(
@@ -1241,6 +1258,9 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
             prefixCacheReceiptID: .init(1052))
         let result = await cbv2SchedCollect(try engine.submit(request))
         XCTAssertEqual(result.finishReason, .length)
+        XCTAssertGreaterThan(
+            engine.loopForTesting.onEngineQueueSync { engine.loopForTesting.chainedStepCount }, 0)
+        XCTAssertEqual(observed.snapshot.map(\.cap), [-1], "the chained boundary has no cap")
         XCTAssertEqual(store.saved.map(\.manifest.position), [chunk])
         XCTAssertFalse(store.saved.contains { $0.manifest.position > prompt.count })
         XCTAssertEqual(store.donationErrors, [])
