@@ -47,12 +47,28 @@ final class PagedKVGroup {
     /// Opt-in copy-free/fragmentation-aware free-page index; nil runs parent.
     private var freePagesV2: PagedKVFreePagesV2?
     var freeList: [Int32] { freePagesV2?.elements ?? freePages.elements }
-    /// Per-page active-owner count. A cached page may have count zero (in the
+    /// Per-page active-owner metadata. A cached page may have count zero (in the
     /// free queue) or positive (shared by one or more request tables).
-    var refCounts: PagedKVPageMetadata<Int>
+    private var metadataRefCounts: PagedKVPageMetadata<Int>
     /// Incremented immediately before a zero-ref page is reused for a write.
     /// Prefix metadata carries this generation to close page-id ABA races.
-    var generations: PagedKVPageMetadata<UInt64>
+    private var metadataGenerations: PagedKVPageMetadata<UInt64>
+    /// Parent array compatibility views for diagnostics and existing tests.
+    /// Allocator paths read the metadata stores directly.
+    var refCounts: [Int] { metadataRefCounts.values }
+    var generations: [UInt64] { metadataGenerations.values }
+    var metadataIsChunked: Bool {
+        metadataRefCounts.isChunked && metadataGenerations.isChunked
+    }
+
+    @inline(__always)
+    func refCount(at page: Int) -> Int { metadataRefCounts[page] }
+
+    @inline(__always)
+    func hasGeneration(at page: Int32) -> Bool {
+        let index = Int(page)
+        return index >= 0 && index < metadataGenerations.count
+    }
     /// Allocator counters when the v2 path runs; nil on the parent path.
     var allocatorV2Stats: PagedKVAllocatorV2Stats? { freePagesV2?.stats }
     /// Pages currently held by sequences (refCount > 0).
@@ -151,11 +167,12 @@ final class PagedKVGroup {
             } else {
                 chunkedCounts[Int(Self.poisonPage)] = 1
             }
-            self.refCounts = chunkedCounts
-            self.generations = PagedKVPageMetadata<UInt64>.chunkedRepeating(0, count: pageCount)
+            self.metadataRefCounts = chunkedCounts
+            self.metadataGenerations = PagedKVPageMetadata<UInt64>.chunkedRepeating(
+                0, count: pageCount)
         } else {
-            self.refCounts = .flat(counts)
-            self.generations = .flat([UInt64](repeating: 0, count: pageCount))
+            self.metadataRefCounts = .flat(counts)
+            self.metadataGenerations = .flat([UInt64](repeating: 0, count: pageCount))
         }
     }
 
@@ -176,13 +193,13 @@ final class PagedKVGroup {
     func currentHandle(_ page: Int32) -> PagedKVPageHandle {
         precondition(isAllocatable(page))
         return PagedKVPageHandle(
-            group: key, page: page, generation: generations[Int(page)])
+            group: key, page: page, generation: metadataGenerations[Int(page)])
     }
 
     func isValid(_ handle: PagedKVPageHandle) -> Bool {
         handle.group == key && isAllocatable(handle.page)
             && (segmentLayout.map { segments[$0.segmentIndex(page: handle.page)] != nil } ?? true)
-            && generations[Int(handle.page)] == handle.generation
+            && metadataGenerations[Int(handle.page)] == handle.generation
     }
 
     private func freeContains(_ page: Int32) -> Bool {
@@ -220,20 +237,22 @@ final class PagedKVGroup {
         if freePagesV2 != nil {
             guard let next = freePagesV2!.next(after: hint) else {
                 preconditionFailure(
-                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug")
+                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug"
+                )
             }
             page = next
         } else {
             guard let next = freePages.next(after: hint) else {
                 preconditionFailure(
-                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug")
+                    "[PagedKVPool] free list underflow for group \(key) — reservation accounting bug"
+                )
             }
             page = next
         }
         precondition(
             isAllocatable(page),
             "[PagedKVPool] poison page escaped the free list for group \(key)")
-        precondition(refCounts[Int(page)] == 0)
+        precondition(metadataRefCounts[Int(page)] == 0)
         // The prefix index is non-owning. Invalidate every alias while the
         // page still names its old generation, before it can be returned for
         // a write. The observer is internal/nonthrowing; it may only reorder
@@ -242,10 +261,10 @@ final class PagedKVGroup {
         // removed explicitly below, so no half-allocation can escape.
         willReuse(currentHandle(page))
         freeRemove(page)
-        let nextGeneration = generations[Int(page)] &+ 1
+        let nextGeneration = metadataGenerations[Int(page)] &+ 1
         precondition(nextGeneration != 0, "page generation overflow in group \(key)")
-        generations[Int(page)] = nextGeneration
-        refCounts[Int(page)] = 1
+        metadataGenerations[Int(page)] = nextGeneration
+        metadataRefCounts[Int(page)] = 1
         pagesInUse += 1
         return page
     }
@@ -256,20 +275,20 @@ final class PagedKVGroup {
     func retain(_ handle: PagedKVPageHandle) {
         precondition(isValid(handle))
         let index = Int(handle.page)
-        if refCounts[index] == 0 {
+        if metadataRefCounts[index] == 0 {
             precondition(freeContains(handle.page))
             freeRemove(handle.page)
             pagesInUse += 1
         } else {
             precondition(!freeContains(handle.page))
         }
-        refCounts[index] += 1
+        metadataRefCounts[index] += 1
     }
 
     func reclassifyAsUncached(_ handle: PagedKVPageHandle) {
         guard isValid(handle) else { return }
         let index = Int(handle.page)
-        guard refCounts[index] == 0, freeContains(handle.page) else { return }
+        guard metadataRefCounts[index] == 0, freeContains(handle.page) else { return }
         freeMarkUncached(handle.page)
     }
 
@@ -288,9 +307,10 @@ final class PagedKVGroup {
                 "[PagedKVPool] free of the reserved poison page in group \(key) — a row "
                     + "should never have held it")
             let index = Int(page)
-            precondition(refCounts[index] > 0, "double free of page \(page) in group \(key)")
-            refCounts[index] -= 1
-            guard refCounts[index] == 0 else { continue }
+            precondition(
+                metadataRefCounts[index] > 0, "double free of page \(page) in group \(key)")
+            metadataRefCounts[index] -= 1
+            guard metadataRefCounts[index] == 0 else { continue }
             precondition(!freeContains(page))
             pagesInUse -= 1
             if isCached(currentHandle(page)) {
@@ -365,8 +385,8 @@ final class PagedKVGroup {
         -> PreparedGrowth
     {
         var replacement = segments
-        var counts = refCounts
-        var versions = generations
+        var counts = metadataRefCounts
+        var versions = metadataGenerations
         var free = freePages
         var free2 = freePagesV2
         let appended = plan.layout.pageCount - pageCount
@@ -401,8 +421,8 @@ final class PagedKVGroup {
     func installGrowth(_ prepared: PreparedGrowth) {
         segmentLayout = prepared.layout
         segments = prepared.segments
-        refCounts = prepared.refCounts
-        generations = prepared.generations
+        metadataRefCounts = prepared.refCounts
+        metadataGenerations = prepared.generations
         freePages = prepared.freePages
         freePagesV2 = prepared.freePagesV2
     }
@@ -489,8 +509,8 @@ final class PagedKVGroup {
         admission: AdmissionV2? = nil, hostZeroed: Bool = false
     ) throws -> PreparedImport {
         var replacement = segments
-        var counts = refCounts
-        var versions = generations
+        var counts = metadataRefCounts
+        var versions = metadataGenerations
         var free = freePages
         var free2 = freePagesV2
         let appended = plan.layout.pageCount - pageCount
@@ -561,7 +581,7 @@ final class PagedKVGroup {
             guard let segment = segments[index] else { continue }
             let usable = segment.pages.count - 1
             guard remaining - usable >= pagesReserved,
-                segment.pages.dropFirst().allSatisfy({ refCounts[$0] == 0 })
+                segment.pages.dropFirst().allSatisfy({ metadataRefCounts[$0] == 0 })
             else { continue }
             remaining -= usable
             bytes += segment.allocatedBytes
@@ -607,7 +627,7 @@ final class PagedKVGroup {
                 guard let segment = segments[index] else { continue }
                 let usable = segment.pages.count - 1
                 let pages = segment.pages.dropFirst()
-                guard pages.allSatisfy({ refCounts[$0] == 0 }) else { continue }
+                guard pages.allSatisfy({ metadataRefCounts[$0] == 0 }) else { continue }
                 if pages.contains(where: { isCached(currentHandle(Int32($0))) }) {
                     trimmableCached.append((index, usable, segment.allocatedBytes))
                 } else if freeUsableAfterUncachedTrim - usable >= pagesReserved {
@@ -637,14 +657,14 @@ final class PagedKVGroup {
             let usable = segment.pages.count - 1
             guard remaining - usable >= pagesReserved else { continue }
             let pages = segment.pages.dropFirst()
-            guard pages.allSatisfy({ refCounts[$0] == 0 }) else { continue }
+            guard pages.allSatisfy({ metadataRefCounts[$0] == 0 }) else { continue }
             for page in pages {
                 let id = Int32(page)
                 willRetire(currentHandle(id))
                 freeRemove(id)
-                let next = generations[page] &+ 1
+                let next = metadataGenerations[page] &+ 1
                 precondition(next != 0, "page generation overflow")
-                generations[page] = next
+                metadataGenerations[page] = next
             }
             segment.backing.invalidateCoverage()
             segments.removeValue(forKey: index)

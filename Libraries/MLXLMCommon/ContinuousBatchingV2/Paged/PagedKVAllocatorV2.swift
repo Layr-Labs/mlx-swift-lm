@@ -117,6 +117,14 @@ struct PagedKVPageMetadata<Element: FixedWidthInteger & Sendable>: Equatable, Se
     var count: Int { storedCount }
     /// Page-id range, matching the parent array surface (`generations.indices`).
     var indices: Range<Int> { 0 ..< storedCount }
+    /// Parent array compatibility snapshot; flat mode shares its backing store.
+    var values: [Element] {
+        if let flatStorage { return flatStorage }
+        var result: [Element] = []
+        result.reserveCapacity(storedCount)
+        for chunk in chunkStorage ?? [] { result.append(contentsOf: chunk) }
+        return result
+    }
     var isChunked: Bool { chunkStorage != nil }
 
     subscript(index: Int) -> Element {
@@ -289,7 +297,8 @@ struct PagedKVFreePagesV2 {
         }
     }
 
-    init(layout: PagedKVSegmentLayout, runPages: Int = PagedSegmentDispatchPlan.maximumBindings - 1) {
+    init(layout: PagedKVSegmentLayout, runPages: Int = PagedSegmentDispatchPlan.maximumBindings - 1)
+    {
         precondition(runPages > 0)
         self.runPages = runPages
         extend(to: layout)
@@ -377,8 +386,9 @@ struct PagedKVFreePagesV2 {
                 stats.holePlacements += 1
                 return Int32(segments[segment].lower + 1 + local)
             }
-            if hintLocal > 0, let local = firstUncachedLocal(
-                in: segment, range: 0 ..< hintLocal)
+            if hintLocal > 0,
+                let local = firstUncachedLocal(
+                    in: segment, range: 0 ..< hintLocal)
             {
                 stats.holePlacements += 1
                 return Int32(segments[segment].lower + 1 + local)
@@ -387,8 +397,9 @@ struct PagedKVFreePagesV2 {
         if let segment = roomiestSegment() {
             return firstFullRun(in: segment)
         }
-        if let segment = lowestFreeSegment(), let local = firstUncachedLocal(
-            in: segment, range: 0 ..< segments[segment].usable)
+        if let segment = lowestFreeSegment(),
+            let local = firstUncachedLocal(
+                in: segment, range: 0 ..< segments[segment].usable)
         {
             return Int32(segments[segment].lower + 1 + local)
         }
@@ -470,8 +481,11 @@ struct PagedKVFreePagesV2 {
         let local = Int(page) - segments[segment].lower - 1
         let word = local >> 6
         let bit = UInt64(1) << UInt64(local & 63)
-        precondition(segments[segment].uncachedBits[word] & bit == 0, "free page \(page) is already free")
-        if cached.count > 0 { precondition(!cached.contains(page), "free page \(page) is already cached") }
+        precondition(
+            segments[segment].uncachedBits[word] & bit == 0, "free page \(page) is already free")
+        if cached.count > 0 {
+            precondition(!cached.contains(page), "free page \(page) is already cached")
+        }
         segments[segment].uncachedBits[word] |= bit
         if segments[segment].uncachedCount == 0 {
             insertLowHeap(segment)
@@ -576,7 +590,9 @@ struct PagedKVFreePagesV2 {
             if roomHigher(roomHeap[index], roomHeap[parent]) {
                 swapRoom(index, parent)
                 index = parent
-            } else { break }
+            } else {
+                break
+            }
         }
     }
 
@@ -634,7 +650,9 @@ struct PagedKVFreePagesV2 {
             if lowHeap[index] < lowHeap[parent] {
                 swapLow(index, parent)
                 index = parent
-            } else { break }
+            } else {
+                break
+            }
         }
     }
 

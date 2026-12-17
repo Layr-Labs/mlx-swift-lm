@@ -1048,7 +1048,7 @@ public final class PagedKVPool {
 
     func refCount(for handle: PagedKVPageHandle) -> Int? {
         guard isValid(handle) else { return nil }
-        return group(handle.group).refCounts[Int(handle.page)]
+        return group(handle.group).refCount(at: Int(handle.page))
     }
 
     /// Make a generation-valid, zero-ref page uncached (reused before any
