@@ -3,6 +3,7 @@
 #
 # Runs the churn workload twice in separate processes, default-off and
 # governor-on, then verifies token parity and writes one combined JSON receipt.
+# Uses xcodebuild test per AGENTS.md (shaders compile; no direct swift test).
 # GPU-only: run on an assigned hardware lane and acknowledge it explicitly.
 set -euo pipefail
 
@@ -36,8 +37,11 @@ run_arm() {
       DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_CACHE_HIGH_MB=1 \
       DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_RESOURCE_HIGH_PERCENT=80 \
       DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_COOLDOWN_MS=0 \
-      "${prefix[@]}" swift test --build-system native --jobs 4 \
-      --disable-automatic-resolution --filter CBv2AllocatorGovernorMemoryHarnessTests
+      "${prefix[@]}" xcodebuild test \
+      -scheme mlx-swift-lm-Package \
+      -destination 'platform=macOS' \
+      -skipPackagePluginValidation \
+      -only-testing:MLXLMTests/CBv2AllocatorGovernorMemoryHarnessTests
   )
 }
 

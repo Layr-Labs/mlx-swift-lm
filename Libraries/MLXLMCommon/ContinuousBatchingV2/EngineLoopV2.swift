@@ -5437,6 +5437,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: Finalization (deferred stop detection)
 
     private func finalize(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
+        // Registered before the other defers so it runs last, after the native
+        // commit lock is released and the retirement group depth unwinds.
+        var finishAllocatorGovernor = false
+        defer {
+            if finishAllocatorGovernor { finishAllocatorGovernorStep(step) }
+        }
         let finalizeStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         defer {
             if CBv2StepProfiler.enabled {
@@ -6007,7 +6013,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeShutdownState?.retireCompleted(step.nativeRootIDs)
         for work in step.mimoKeyRangeWork { work.retireCompletedGraph() }
         releaseCompletedNativeRetiredRows()
-        finishAllocatorGovernorStep(step)
+        finishAllocatorGovernor = true
     }
 
     /// Refresh each live participant's progress lease and its reconciled usage

@@ -26,6 +26,7 @@ private final class GovernorHookRecorder: @unchecked Sendable {
     private var _events: [String] = []
     var snapshot: CBv2AllocatorGovernorSnapshot
     var now: UInt64
+    var watchedStep: CBv2InFlightStep?
 
     init(snapshot: CBv2AllocatorGovernorSnapshot = governorSnapshot(), now: UInt64 = 10) {
         self.snapshot = snapshot
@@ -35,6 +36,13 @@ private final class GovernorHookRecorder: @unchecked Sendable {
     var events: [String] { lock.withLock { _events } }
 
     func record(_ event: String) { lock.withLock { _events.append(event) } }
+
+    func recordSnapshot() {
+        lock.withLock {
+            let roots = watchedStep?.retainedGraphRootCount ?? -1
+            _events.append("snapshot(roots:\(roots))")
+        }
+    }
 
     func currentSnapshot() -> CBv2AllocatorGovernorSnapshot {
         lock.withLock { snapshot }
@@ -268,14 +276,14 @@ struct CBv2AllocatorGovernorTests {
         #expect(policy.stats.retainedSweepCount == 1)
     }
 
-    @Test func governorExecutorReleasesStepRootsAndCallsHooksInOrder() {
+    @Test func governorExecutorReleasesStepRootsBeforeSnapshotAndCallsHooksInOrder() {
         let recorder = GovernorHookRecorder(
             snapshot: governorSnapshot(cache: 1_000, retained: 4_096), now: 42)
         let governor = CBv2AllocatorGovernor(
             limits: governorLimits(cache: 1_000, cooldown: 100),
             hooks: CBv2AllocatorGovernor.Hooks(
                 snapshot: {
-                    recorder.record("snapshot")
+                    recorder.recordSnapshot()
                     return recorder.currentSnapshot()
                 },
                 clearCache: { recorder.record("clearCache") },
@@ -289,20 +297,25 @@ struct CBv2AllocatorGovernorTests {
             sampledTokens: nil, evalTargets: [MLXArray([Int32(1), Int32(2)])],
             wallStartedNanos: 0)
         #expect(step.retainedGraphRootCount == 1)
+        recorder.watchedStep = step
 
         let decision = governor.afterStep(step)
         #expect(decision.clearCache && decision.releaseRetainedSegments)
         #expect(step.retainedGraphRootCount == 0)
-        #expect(recorder.events == ["now", "snapshot", "requestRetainedRelease", "clearCache"])
+        #expect(
+            recorder.events == [
+                "now", "snapshot(roots:0)", "requestRetainedRelease", "clearCache",
+            ])
         #expect(governor.stats().reclaimCount == 1)
         #expect(governor.stats().releaseRetainedRequestCount == 1)
 
         // Inside the cooldown, a still-high cache runs no reclaim hook.
         let eventsBeforeSuppression = recorder.events
         recorder.set(snapshot: governorSnapshot(cache: 2_000, retained: 4_096), now: 50)
+        recorder.watchedStep = nil
         let suppressed = governor.afterStep()
         #expect(suppressed == .none)
-        #expect(recorder.events == eventsBeforeSuppression + ["now", "snapshot"])
+        #expect(recorder.events == eventsBeforeSuppression + ["now", "snapshot(roots:-1)"])
         #expect(governor.stats().cooldownSuppressedCount == 1)
     }
 

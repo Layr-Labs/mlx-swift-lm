@@ -4,11 +4,10 @@ Status: **default off, opt-in, not ON-ready.** Code, unit tests and a GPU memory
 harness ship together; the hardware arm has not been run for this change (no
 GPU lane assigned), so no memory or throughput number is claimed.
 
-SW-37 (`docs/engine-v2/allocator-cache-trim.md`,
-`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`) returns MLX's freed-buffer cache
-once every registered CBv2 engine has been idle for 5 s. This change covers the
-complementary busy regime and graph ownership; it does not replace SW-37 and
-does not change the idle trim.
+The sibling SW-37 idle trim (`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`,
+PR #639) returns MLX's freed-buffer cache once every registered CBv2 engine has
+been idle for 5 s. This change covers the complementary busy regime and graph
+ownership; it does not replace SW-37 and does not change the idle trim.
 
 ## Why it is needed
 
@@ -26,12 +25,13 @@ does not change the idle trim.
   them; `CBv2RetainedKVSegments.requestRelease()` lets each engine-queue-confined
   pool drop them at its next step top, and their freed buffers then enter the
   MLX cache and need a second reclaim sweep.
-- A finalized `CBv2InFlightStep` keeps its lazy graph roots until the step is
-  deallocated. Native retirement (`nativeShutdownState`) deliberately retains a
-  step as an owner past finalization, so those roots can outlive the step's
-  readback. Only paged-attention steps cleared their holders at finalize
-  (`step.pagedAttentionWork != nil`); ordinary, mixed and MTP steps kept
-  `evalTargets`, sampled arrays, MTP payloads and metadata references.
+- A finalized `CBv2InFlightStep` keeps its lazy graph roots on the step object
+  until deallocation, and native completion tracking retains the step as an
+  owner during finalization. Only paged-attention steps cleared their holders at
+  finalize (`step.pagedAttentionWork != nil`); ordinary, mixed and MTP steps
+  left `evalTargets`, sampled arrays and MTP payloads on the step until release.
+  Attention metadata/packet holders are normally already consumed/nil by the
+  finalize helpers; clearing them here is defensive.
 
 ## Switch
 
@@ -52,6 +52,12 @@ default):
 
 ## What happens at one finalized step (switch on)
 
+The finalize hook is registered as a `defer` at the top of `finalize`, before
+the profiler, retirement-depth and native-commit defers, so it runs last: after
+the native shutdown commit lock is unlocked and the retirement group depth is
+decremented. `Memory.clearCache()` therefore never runs under
+`CBv2NativeShutdownState`'s commit lock.
+
 1. **Release the step's lazy graph roots.** `releaseRetainedGraphRoots()` drops
    `evalTargets`, `sampledTokens`, `sampledReadback`, `constrainedRedraw`,
    `logprobSegments`, `logitDiagnostics`, closes and drops `pagedAttentionWork`
@@ -60,10 +66,12 @@ default):
    `nativeRootIDs` is scalar bookkeeping and stays. This runs before the
    allocator snapshot so buffers released by these references are visible to
    the same sweep. The step's readback, token accounting, checkpoint copies,
-   deferred releases and terminal delivery have already completed at the end of
-   `finalize`; the method is idempotent. Steps that return early from
-   `finalize` on a native fault are not reached: their graph roots remain owned
-   by native tracking until existing retirement, unchanged from the parent.
+   deferred releases and terminal delivery have already completed; the method
+   is idempotent; attention packet/metadata holders are normally already nil
+   and paged work already closed. Steps that return early from `finalize`
+   (native faults or failed required work) do not set the completion flag: no
+   governor call runs and roots stay with the step/native tracking until
+   existing teardown, unchanged from the parent.
 2. **Read the allocator once.** `Memory.snapshot()` (consistent allocator-lock
    `activeMemory`, `cacheMemory`, `peakMemory`), `Memory.numResources`,
    `Memory.resourceLimit`, and `CBv2RetainedKVSegments.retainedBytes`.
@@ -85,9 +93,10 @@ default):
    `Memory.clearCache()` run after the lock is dropped. The governor never
    stores an engine, step or tensor.
 
-There is deliberately no `StreamOrDevice.default.stream.synchronize()` in the
-pressure path. A finalized chained step overlaps the successor's GPU graph;
-a default-stream sync here would stall that pipeline. `Memory.clearCache()`
+The policy lock is held only for the state-machine call; hooks run after it is
+released. There is deliberately no `StreamOrDevice.default.stream.synchronize()`
+in the pressure path. A finalized chained step overlaps the successor's GPU
+graph; a default-stream sync here would stall that pipeline. `Memory.clearCache()`
 returns only unowned cached buffers under MLX's eval lock (the allocator's own
 count-aware reclaim also clears the free cache without a stream sync). Active
 weights, KV slabs, retained segments still referenced by a pool, and in-flight
@@ -104,8 +113,10 @@ metric.
 - `Tests/MLXLMTests/CBv2AllocatorGovernorTests.swift`: switch parsing and
   invalid-knob fallback, checked high-water math, below-threshold no-op, cache
   and resource reclaim, cooldown boundary, two-phase retained release and
-  follow-up sweep, executor hook order and lock-free MLX calls, complete and
-  idempotent step graph-root release.
+  follow-up sweep, executor hook order (the snapshot observes the step's roots
+  already released; suppression runs no reclaim hook), complete and idempotent
+  step graph-root release. The CPU test proves ordering only; lock scope and
+  real-module/GPU behavior are not exercised here.
 - `Tests/MLXLMTests/CBv2AllocatorGovernorMemoryHarnessTests.swift` plus
   `scripts/cbv2-allocator-memory-harness.sh`: runs an 8-request scripted churn
   workload (a no-weight model whose forward materializes a 4 MiB throwaway
@@ -113,7 +124,10 @@ metric.
   high-water, compares emitted token arrays, and writes one JSON receipt with
   per-request allocator samples and governor counters. The script refuses to
   run without `DARKBLOOM_CBV2_HARNESS_ACK_LANE=1` because it is a GPU test; run
-  it on an assigned lane:
+  it on an assigned lane. The script uses `xcodebuild test -scheme
+  mlx-swift-lm-Package -destination 'platform=macOS' -skipPackagePluginValidation
+  -only-testing:MLXLMTests/CBv2AllocatorGovernorMemoryHarnessTests` per
+  `AGENTS.md` (xcodebuild compiles the Metal shaders; no direct `swift test`):
 
   ```sh
   DARKBLOOM_CBV2_HARNESS_ACK_LANE=1 scripts/cbv2-allocator-memory-harness.sh /tmp/cbv2-allocator-governor-receipt.json

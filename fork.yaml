@@ -165,12 +165,6 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
-            Opt-in busy-time allocator pressure governor
-            (`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1`, default off) releases each finalized
-            step's lazy graph roots and, when MLX's freed-buffer cache bytes or Metal
-            resource count cross configurable high-waters under a cooldown, clears the
-            unowned cache and requests a retained free paged-KV release with a follow-up
-            sweep; active graphs, weights and KV stay resident and tokens are identical.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -179,7 +173,6 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
-            - "changelog.d/cbv2-allocator-governor.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
@@ -1309,7 +1302,6 @@ def:
         - "scripts/run-nested-suite.sh"
         - "scripts/test-run-nested-suite.sh"
         - "scripts/prepare-mimo-native-retention-fixtures.py"
-        - "scripts/cbv2-allocator-memory-harness.sh"
         - "Tests/MLXLMTests/ReferenceHardware.swift"
         - "CONTRIBUTING.md"
         - "FORKDIFF.md"
@@ -1395,6 +1387,25 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+
+    - title: "CBv2 allocator pressure governor"
+      description: |
+        Default-off busy-time complement to the SW-37 idle buffer-cache trim
+        (`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR`). At a finalized CBv2 step, after the
+        native shutdown commit lock is released, it releases the step's retained lazy
+        graph roots and, when MLX's freed-buffer cache bytes or Metal resource count
+        cross configurable high-waters under a cooldown, clears the unowned cache and
+        requests a retained free paged-KV release with a one-time follow-up sweep. No
+        default-stream sync is added; active graphs, weights and KV stay resident; off
+        restores the parent path unchanged. Includes unit tests and a GPU-gated churn
+        harness that writes an off/on allocator receipt and checks token parity.
+      globs:
+        - "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2AllocatorGovernor.swift"
+        - "Tests/MLXLMTests/CBv2AllocatorGovernorTests.swift"
+        - "Tests/MLXLMTests/CBv2AllocatorGovernorMemoryHarnessTests.swift"
+        - "docs/engine-v2/allocator-governor.md"
+        - "changelog.d/cbv2-allocator-governor.md"
+        - "scripts/cbv2-allocator-memory-harness.sh"
 
 # ignored globally, does not count towards line count
 ignore:

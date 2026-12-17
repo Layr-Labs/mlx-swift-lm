@@ -11,8 +11,10 @@ import MLX
 /// when a configurable high-water is crossed, clears the unowned freed-buffer
 /// cache under a cooldown and asks segmented KV pools to drop retained free
 /// backing. It also releases the finalized step's lazy graph roots
-/// deterministically at that boundary so a step retained by native retirement
-/// no longer carries its evaluation graph.
+/// deterministically at that boundary. A finalized step keeps those roots on
+/// the step object until deallocation, and native completion tracking also
+/// retains the step as an owner during finalization; non-paged paths did not
+/// clear the holders before finalize returned.
 ///
 /// Off path: `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is unset or not an on word.
 /// `EngineLoopV2` makes one static check and returns before touching hooks,
@@ -274,8 +276,9 @@ final class CBv2AllocatorGovernor: @unchecked Sendable {
 }
 
 extension EngineLoopV2 {
-    /// Engine-finalize hook. Off is one optional check: no step change, lock,
-    /// snapshot, MLX call or new work runs.
+    /// Engine-finalize hook, called by the finalize defer after the native
+    /// commit lock is released. Off is one optional check: no step change,
+    /// lock, snapshot, MLX call or new work runs.
     func finishAllocatorGovernorStep(_ step: CBv2InFlightStep) {
         guard let governor = CBv2AllocatorGovernor.shared else { return }
         governor.afterStep(step)
@@ -284,8 +287,10 @@ extension EngineLoopV2 {
 
 extension CBv2InFlightStep {
     /// Release every lazy graph root this finalized step still owns.
-    /// Idempotent; the scalar readback, token accounting, checkpoint copies and
-    /// deferred releases have already been consumed at the finalize boundary.
+    /// Idempotent. The scalar readback, token accounting, checkpoint copies and
+    /// deferred releases have already been consumed at the finalize boundary;
+    /// attention packet/metadata holders are normally already nil and paged
+    /// work is normally already closed by finalize, so those are defensive.
     /// Native retirement roots live in `nativeShutdownState`, not here.
     func releaseRetainedGraphRoots() {
         evalTargets.removeAll()
