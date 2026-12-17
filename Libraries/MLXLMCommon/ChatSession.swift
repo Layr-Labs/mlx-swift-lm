@@ -45,6 +45,7 @@ public struct SpeculativeDecodingConfig: Sendable {
     package enum DraftModelSource: Sendable {
         case loaded(ModelContainer)
         case deferred(bytes: Int, @Sendable () async throws -> ModelContainer)
+        case coordinated(slot: String, MultiModelSpeculativeDraftCoordinator)
     }
 
     package let draftModelSource: DraftModelSource
@@ -104,6 +105,17 @@ public struct SpeculativeDecodingConfig: Sendable {
         self.memoryPolicy = memoryPolicy
     }
 
+    public init(
+        coordinator: MultiModelSpeculativeDraftCoordinator,
+        slot: String,
+        numDraftTokens: Int = 5,
+        memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil
+    ) {
+        self.draftModelSource = .coordinated(slot: slot, coordinator)
+        self.numDraftTokens = numDraftTokens
+        self.memoryPolicy = memoryPolicy
+    }
+
     package var estimatedDraftModelBytes: Int? {
         guard case .deferred(let bytes, _) = draftModelSource else {
             return nil
@@ -117,6 +129,8 @@ public struct SpeculativeDecodingConfig: Sendable {
             draftModel
         case .deferred(_, let load):
             try await load()
+        case .coordinated(let slot, let coordinator):
+            try await coordinator.loadOrCreateDraft(for: slot)
         }
     }
 }
@@ -1386,13 +1400,19 @@ public final class ChatSession {
                                 generation = try defaultGeneration()
                             } else {
                                 let cachedDraftContainer = await loadedDraftModel.read { $0 }
-                                let draftContainer: ModelContainer
+                                let loadedDraft: ModelContainer?
                                 if let cachedDraftContainer {
-                                    draftContainer = cachedDraftContainer
+                                    loadedDraft = cachedDraftContainer
                                 } else {
-                                    draftContainer = try await speculativeDecoding.loadDraftModel()
+                                    do {
+                                        loadedDraft = try await speculativeDecoding.loadDraftModel()
+                                    } catch let error as SpeculativeDraftCreationError {
+                                        if error.reason == .loadFailed { throw error }
+                                        loadedDraft = nil
+                                    }
                                 }
 
+                                if let draftContainer = loadedDraft {
                                 let draftModel = await draftContainer.perform { context in
                                     SendableBox(context.model)
                                 }.consume()
@@ -1469,6 +1489,9 @@ public final class ChatSession {
                                             iterator: iterator,
                                             tools: toolValidationSchemas,
                                             toolCallPolicy: generateParameters.toolCallPolicy))
+                                }
+                                } else {
+                                    generation = try defaultGeneration()
                                 }
                             }
                         } else {

@@ -428,6 +428,9 @@ def:
         - "Tests/MLXLMTests/PromptCacheChunkedMambaTests.swift"
         - "Tests/MLXLMTests/PromptCacheValidationTests.swift"
         - "Libraries/MLXLMCommon/Documentation.docc/*"
+        - "Tests/MLXLMTests/MultiModelSpeculativeDraftTests.swift"
+        - "docs/multi-model-speculative-drafts.md"
+        - "changelog.d/multi-model-speculative-draft-creation.md"
     - title: "Muse Glimmer: Onyx frames and ATEM tool calls"
       description: |
         Upstream reads Muse Glimmer output strictly (`OnyxStreamAdapter`, `ATEMToolCallParser`): one invoke
