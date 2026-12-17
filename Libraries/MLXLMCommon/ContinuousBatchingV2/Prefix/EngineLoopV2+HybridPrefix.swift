@@ -85,14 +85,23 @@ extension EngineLoopV2 {
                 completeCheckpointCapture?.store.recordRecurrentCaptureDisarmed(
                     packedAt: range.lowerBound)
             }
-            guard capture,
-                CBv2PrefixCheckpointStride.current.admits(
+            let captureBoundary =
+                capture
+                && CBv2PrefixCheckpointStride.current.admits(
                     boundary: range.upperBound, chunk: recurrentCheckpointChunkGrid ?? cap,
                     promptLength: rec.request.promptTokens.count,
-                    forkTarget: rec.request.prefixCheckpointTargetTokens),
+                    forkTarget: rec.request.prefixCheckpointTargetTokens)
+            let promptEndSubBlock = CBv2RecurrentCheckpointGeometry.shouldCapturePromptEndSubBlock(
+                geometry: geometry, range: range, cap: cap,
+                promptLength: rec.request.promptTokens.count,
+                chunkGrid: recurrentCheckpointChunkGrid,
+                enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled,
+                boundaryCaptured: captureBoundary)
+            guard captureBoundary || promptEndSubBlock,
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
-            if let completeCheckpointCapture, !completeCheckpointCapture.codec.historicalRecurrent,
+            if captureBoundary, let completeCheckpointCapture,
+                !completeCheckpointCapture.codec.historicalRecurrent,
                 range.upperBound < rec.request.promptTokens.count,
                 rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
             {
@@ -160,7 +169,12 @@ extension EngineLoopV2 {
                     spec: spec, layers: layers, assistant: assistant, qwen4: qwen4,
                     mediaIdentity: rec.request.hybridPrefixIdentity,
                     mediaTargetOnly: rec.request.usesTargetOnlyMediaCheckpoint,
-                    mediaSideStateRequired: !causalMediaCheckpoints))
+                    mediaSideStateRequired: !causalMediaCheckpoints,
+                    mediaFirstTokenOffset:
+                        CBv2Request.sharedMediaPrefixDefaultEnabled
+                        && rec.request.qualifiesForSharedMediaPrefixReuse
+                        ? rec.request.hybridMediaFirstTokenOffset : nil,
+                    allowsSubBlockBoundary: promptEndSubBlock))
         }
         // Detach on the sole evaluator of the live graph. Publication/drop
         // may then wait for these events on another queue without a graph race.
@@ -183,8 +197,7 @@ extension EngineLoopV2 {
         throws
     {
         guard let request = scheduler.record(for: requestID)?.request,
-            checkpoint.mediaIdentity == request.hybridPrefixIdentity,
-            checkpoint.mediaTargetOnly == request.usesTargetOnlyMediaCheckpoint,
+            checkpoint.isMediaCompatible(with: request),
             request.permitsHybridCheckpoint(
                 layerKinds: layerKinds, causalMedia: causalMediaCheckpoints),
             let spec = (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec,
@@ -215,7 +228,7 @@ extension EngineLoopV2 {
             // one does (`mtpTakeHistoryState` installs at its first
             // observation): the context is installed once, before any suffix
             // observation, and checks the restored tokens against the prompt.
-            if request.prefixCacheEnabled,
+            if request.allowsSharedPrefixCache,
                 let historical = completeCheckpointCapture?.codec.assistant
                     as? any CBv2HistoricalMTPPrefixCheckpointCoding,
                 historical as AnyObject === mtp.drafter as AnyObject
@@ -282,6 +295,14 @@ extension EngineLoopV2 {
         }
         intent.allowsCompletePublication = hasComplete && normalFinish
         intent.allowsHybridPublication = allowsHybrid
+        if allowsHybrid, CBv2Request.sharedMediaPrefixDefaultEnabled,
+            rec.request.qualifiesForSharedMediaPrefixReuse,
+            let first = rec.request.hybridMediaFirstTokenOffset, first > 0
+        {
+            intent.sharedMediaPrefix = .init(
+                cacheSalt: rec.request.cacheSalt, through: first,
+                mediaIdentity: rec.request.hybridPrefixIdentity)
+        }
         return intent
     }
 }

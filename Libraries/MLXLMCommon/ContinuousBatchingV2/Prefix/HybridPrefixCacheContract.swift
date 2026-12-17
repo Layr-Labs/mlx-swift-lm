@@ -68,6 +68,9 @@ struct CBv2RecurrentCheckpoint {
     var qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:]
     var mediaIdentity: CBv2HybridPrefixIdentity? = nil
     var mediaTargetOnly = false
+    /// First media token of the donor when captured under the opt-in
+    /// pre-image sharing flag; checkpoints at or before it are media-free.
+    var mediaFirstTokenOffset: Int? = nil
     var quantizedRecent: [Int: CBv2QuantizedCheckpointRecent] = [:]
 
     var evaluationRoots: [MLXArray] {
@@ -75,6 +78,26 @@ struct CBv2RecurrentCheckpoint {
             + (assistant?.evaluationTargets ?? [])
             + qwen4.values.flatMap { $0.arrays }
             + quantizedRecent.values.flatMap(\.evaluationRoots)
+    }
+}
+
+/// Tenant scope and limit for opt-in pre-image prefix sharing.
+struct CBv2HybridSharedMediaPrefix: Sendable, Equatable {
+    let cacheSalt: String?
+    let through: Int
+    /// Bound media identity of the request publishing or looking up the shared
+    /// prefix, when known. It validates the request's tenant binding and lets a
+    /// foreign-media pre-media checkpoint inherited from an evicted donor be
+    /// restamped into the adopter's scope on publication.
+    let mediaIdentity: CBv2HybridPrefixIdentity?
+
+    init(
+        cacheSalt: String?, through: Int,
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil
+    ) {
+        self.cacheSalt = cacheSalt
+        self.through = through
+        self.mediaIdentity = mediaIdentity
     }
 }
 
@@ -172,7 +195,8 @@ struct CBv2RecurrentCheckpointGeometry {
     /// ranges.
     ///
     /// A `chunkGrid` (a model whose prefill output depends on the chunk
-    /// partition, `alignsRecurrentCheckpointsToPrefillChunks`) replaces the
+    /// partition, `alignsRecurrentCheckpointsToPrefillChunks` or
+    /// `requiresFixedPrefillChunkGrid`, fed by `EngineV2`) replaces the
     /// stride rule: every range must be one whole grid chunk starting on the
     /// grid (the prompt's last range may be shorter, never longer), and only
     /// grid multiples are boundaries. A cold run under the same fixed chunking
@@ -215,6 +239,22 @@ struct CBv2RecurrentCheckpointGeometry {
         if chunkSize > 1, position % chunkSize == 0 { return true }
         let block = CBv2AttentionV1.queryBlockSize
         return stride > 0 && position % stride == 0 && (block <= 0 || position % block == 0)
+    }
+
+    /// Opt-in prompt-end sub-block capture is sound only for a model whose
+    /// prefill output is partition-independent (`chunkGrid == nil`). A grid
+    /// model's shorter final partial range is deliberately accepted by
+    /// `record` but is not a restore boundary: restoring a state computed
+    /// under that partial chunk would continue from a different partition.
+    static func shouldCapturePromptEndSubBlock(
+        geometry: CBv2RecurrentCheckpointGeometry, range: Range<Int>, cap: Int,
+        promptLength: Int, chunkGrid: Int?, enabled: Bool, boundaryCaptured: Bool
+    ) -> Bool {
+        guard enabled, !boundaryCaptured, chunkGrid == nil, geometry.isArmed,
+            !range.isEmpty, range.upperBound == promptLength,
+            !isRecurrentBoundary(range.upperBound, chunkSize: cap)
+        else { return false }
+        return true
     }
 
     private mutating func disarm(_ reason: DisarmReason) -> Bool {

@@ -789,6 +789,7 @@ struct CBv2DonationIntent {
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true
     var allowsHybridPublication = false
+    var sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil
     var retiredReservation: CBv2CheckpointReservation? = nil
 }
 
@@ -1870,7 +1871,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         try contract.validateCompletePrefix(store: store, codec: capture.codec)
         if let request {
             guard request.multimodal == nil, request.positionState == nil,
-                request.maxTokens > 0, request.promptTokens.count > 1, request.prefixCacheEnabled,
+                request.maxTokens > 0, request.promptTokens.count > 1,
+                request.allowsSharedPrefixCache,
                 request.prefixCacheReceiptID != nil
             else {
                 throw CBv2NativeShutdownError.unsupportedConsumer
@@ -2637,7 +2639,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                         residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                             hasher: residentPrefixProbe.hasher,
                             chainHashes: residentPrefixProbe.chainHashes,
-                            publishedBlockCount: 0)
+                            publishedBlockCount: 0,
+                            mediaKey: residentPrefixProbe.mediaKey)
                     }
                     let residentMatch = residentPrefixProbe.flatMap {
                         residentPrefixBackend?.longestResidentPrefix(for: $0)
@@ -2947,7 +2950,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                             residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                                 hasher: residentPrefixProbe.hasher,
                                 chainHashes: residentPrefixProbe.chainHashes,
-                                publishedBlockCount: 0)
+                                publishedBlockCount: 0,
+                                mediaKey: residentPrefixProbe.mediaKey)
                         }
                         let adopted: Bool
                         if useResident, let residentMatch {
@@ -5929,7 +5933,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 let text = isStopToken ? "" : (detokenizer?.push([token]) ?? "")
                 if let tracking = nativeShutdownState {
-                    guard tracking.beginCommit() else { return }  // fault retains the actual host owner/loan
+                    // Fault retains the actual host owner/loan.
+                    guard tracking.beginCommit() else { return }
                     nativeCommitHeld = true
                     if let hostLoan { tracking.endLoan(hostLoan) }
                 }
@@ -6476,7 +6481,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         for rec: CBv2ScheduledRequest, reason: CBv2FinishReason, state: [CBv2SequenceKV?]
     ) -> CBv2DonationIntent? {
         guard prefixCache != nil else { return nil }
-        guard rec.request.prefixCacheEnabled else { return nil }
+        guard rec.request.allowsSharedPrefixCache else { return nil }
         guard cbv2LayerKindsAllowPrefixReuse(layerKinds) else { return nil }
         // Vision requests NEVER donate (v1 policy, enforced in BOTH
         // directions — lookup is skipped in `EngineV2.makePrefixLookup`): the
@@ -6519,7 +6524,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard completeCheckpointCapture != nil || hybridPrefixCache != nil else { return }
         guard earlyCheckpointPublications[id] == nil else { return }
         guard let rec = scheduler.record(for: id), !rec.cancelRequested,
-            rec.generatedTokenCount > 0, rec.request.prefixCacheEnabled
+            rec.generatedTokenCount > 0, rec.request.allowsSharedPrefixCache
         else { return }
         guard let state = kvStates[id], !state.isEmpty else { return }
 
@@ -6547,6 +6552,14 @@ public final class EngineLoopV2: @unchecked Sendable {
             receiptID: rec.request.prefixCacheReceiptID)
         intent.allowsCompletePublication = runComplete
         intent.allowsHybridPublication = runHybrid
+        if runHybrid, CBv2Request.sharedMediaPrefixDefaultEnabled,
+            rec.request.qualifiesForSharedMediaPrefixReuse,
+            let first = rec.request.hybridMediaFirstTokenOffset, first > 0
+        {
+            intent.sharedMediaPrefix = .init(
+                cacheSalt: rec.request.cacheSalt, through: first,
+                mediaIdentity: rec.request.hybridPrefixIdentity)
+        }
 
         let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
         pendingDonationReleaseCount += count
@@ -6581,7 +6594,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                     hybridPublicationKV(
                         donor.rows, requestID: intent.requestID,
                         promptCount: promptCount, bytes: donor.bytes)
-                }
+                },
+                sharedMediaPrefix: intent.sharedMediaPrefix
             ) { [self] in
                 engineQueue.async { [self] in
                     pendingDonationReleaseCount -= 1
@@ -6688,15 +6702,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
-                        }
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                        },
+                        sharedMediaPrefix: intent.sharedMediaPrefix,
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
+                        })
                 }
                 return true
             }

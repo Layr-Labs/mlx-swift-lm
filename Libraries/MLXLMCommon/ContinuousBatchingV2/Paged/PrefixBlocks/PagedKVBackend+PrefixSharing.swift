@@ -8,7 +8,13 @@ import Foundation
 
 extension PagedKVBackend: CBv2PagedPrefixSharingBackend {
     func preparePrefixProbe(tokens: [Int], cacheSalt: String?) -> CBv2PagedPrefixProbe? {
-        residentPrefixIndex?.prepareProbe(tokens: tokens, cacheSalt: cacheSalt)
+        preparePrefixProbe(tokens: tokens, cacheSalt: cacheSalt, mediaKey: nil)
+    }
+
+    func preparePrefixProbe(
+        tokens: [Int], cacheSalt: String?, mediaKey: CBv2PrefixMediaKey?
+    ) -> CBv2PagedPrefixProbe? {
+        residentPrefixIndex?.prepareProbe(tokens: tokens, cacheSalt: cacheSalt, mediaKey: mediaKey)
     }
 
     func longestResidentPrefix(for probe: CBv2PagedPrefixProbe) -> CBv2PagedPrefixMatch? {

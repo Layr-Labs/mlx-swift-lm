@@ -758,7 +758,7 @@ extension EngineLoopV2 {
             for: rec.id,
             maximumSequenceLength: rec.request.promptTokens.count
                 + max(rec.request.maxTokens, 1),
-            historicalPrefixPromptTokens: rec.request.prefixCacheEnabled
+            historicalPrefixPromptTokens: rec.request.allowsSharedPrefixCache
                 && completeCheckpointCapture?.codec.assistant
                     is any CBv2HistoricalMTPPrefixCheckpointCoding
                 ? rec.request.promptTokens : nil)
