@@ -4,7 +4,7 @@ extension CBv2Request {
     /// Qualification for this text-only scheduling policy, not cache-hit proof.
     /// Reuse/capture keep their existing scope, identity and allocation gates.
     var canScheduleDemandedShortCheckpoint: Bool {
-        prefixCacheEnabled && !hasOutOfBandCheckpointInput && !(cacheSalt ?? "").isEmpty
+        allowsSharedPrefixCache && !hasOutOfBandCheckpointInput && !(cacheSalt ?? "").isEmpty
     }
 }
 

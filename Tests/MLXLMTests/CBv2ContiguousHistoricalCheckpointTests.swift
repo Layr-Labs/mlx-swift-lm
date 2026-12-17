@@ -155,6 +155,14 @@ final class CBv2ContiguousHistoricalCheckpointTests: XCTestCase {
         let collection = Task { await cbv2SchedCollect(try warm.submit(input)) }
         let entered = await Task.detached { gate.waitUntilEntered() }.value
         XCTAssertTrue(entered)
+        // Under early prefill-completion publication, publication enters `gate`
+        // at Token 1 while decoding finishes asynchronously; wait for natural
+        // completion before issuing the late cancellation so both paths test
+        // late cancel after natural finish while publication is still blocked.
+        let finishedDecoding = await cbv2SchedWait {
+            !warm.loopForTesting.onEngineQueueSync { warm.loopForTesting.scheduler.hasWork }
+        }
+        XCTAssertTrue(finishedDecoding)
         XCTAssertEqual(
             store.releaseCount, 1,
             "the staging callback transferred, not retained as a second reservation")

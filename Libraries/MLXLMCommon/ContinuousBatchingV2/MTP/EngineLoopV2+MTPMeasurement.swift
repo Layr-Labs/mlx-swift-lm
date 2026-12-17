@@ -39,10 +39,16 @@ extension EngineLoopV2 {
         guard let measurement, let step else { return }
         let actualDepth = step.mtpRound?.verify?.k ?? 0
         let seedOnly = step.mtpRound != nil && step.mtpRound?.verify == nil
+        let mixedCarryRounds = config.mtpMixedCarryRounds ?? CBv2MTPMixedCarryRounds.envEnabled
+        let costEligible = CBv2MTPMixedCarryRounds.costEligible(
+            parentEligible: measurement.costEligible,
+            enabled: mixedCarryRounds,
+            hasVerify: step.mtpRound?.verify != nil,
+            hasSeedRows: step.mtpRound?.seedRows.isEmpty == false)
         let attached = CBv2MTPStepMeasurement(
             decision: measurement.decision,
             actualDepth: actualDepth,
-            costEligible: measurement.costEligible,
+            costEligible: costEligible,
             chained: chained,
             seedOnly: seedOnly,
             workloadGeneration: measurement.workloadGeneration)

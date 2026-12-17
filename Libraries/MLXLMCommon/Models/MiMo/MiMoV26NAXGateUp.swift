@@ -11,6 +11,7 @@ enum MiMoV26NAXGateUp {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_MIMO_V26_NAX_GATE_UP"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "yes", "on"].contains(value ?? "")
+            && NAXKernelEnablement.provenForHost(.mimoV26NAXGateUp)
     }()
 
     /// Separate opt-in until the epilogue is qualified on the actual NAX host.

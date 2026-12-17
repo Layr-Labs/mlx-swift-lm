@@ -497,6 +497,11 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// work. false keeps it to decode work (MTP rounds, decode-only steps).
     /// nil takes `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL` (unset: false; `1`: true).
     public var layerSubmissionIncludesPrefill: Bool? = nil
+    /// Whether a positive-depth MTP plan that holds both carry-ready rows and
+    /// rows that must seed keeps its selected depth: carry-ready rows verify
+    /// while carry-missing rows seed in the same step (`CBv2MTPMixedCarryRounds`).
+    /// nil takes `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` (default on; `0`/`false`/`no`/`off` disables).
+    public var mtpMixedCarryRounds: Bool? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
@@ -789,6 +794,7 @@ struct CBv2DonationIntent {
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true
     var allowsHybridPublication = false
+    var sharedMediaPrefix: CBv2HybridSharedMediaPrefix? = nil
     var retiredReservation: CBv2CheckpointReservation? = nil
 }
 
@@ -1204,6 +1210,15 @@ public final class EngineLoopV2: @unchecked Sendable {
     var idleHeartbeatStepMark = -1
     var idleHeartbeatCount = 0
     var idleHeartbeatScratch: MLXArray?
+    /// Whole-process idle MLX buffer-cache trim
+    /// (`CBv2IdleAllocatorCacheTrimConfig`): 0 is off.
+    var idleAllocatorCacheTrimNanos: UInt64 =
+        CBv2IdleAllocatorCacheTrimConfig.processEnabled
+        ? CBv2IdleAllocatorCacheTrimConfig.idleDelayNanoseconds : 0
+    var idleAllocatorCacheTrimRegistered = false
+    var idleAllocatorCacheTrimCount = 0
+    var idleAllocatorCacheTrimDelayForTesting: UInt64?
+    var idleAllocatorCacheTrimForTesting: (() -> Void)?
     /// `CBv2PromptLayerSubmissionModel` (Qwen4 A3B,
     /// `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT`): steps carrying prompt work submit
     /// their layers early when neither the config nor the shared environment set
@@ -1683,6 +1698,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             nativeShutdownState?.captureStreams()
             guard !running else { return }
             running = true
+            ensureIdleAllocatorCacheTrimRegistered(
+                nowNanos: DispatchTime.now().uptimeNanoseconds)
             startWatchdog()
             engineQueue.async { [weak self] in self?.engineStep() }
         }
@@ -1870,7 +1887,8 @@ public final class EngineLoopV2: @unchecked Sendable {
         try contract.validateCompletePrefix(store: store, codec: capture.codec)
         if let request {
             guard request.multimodal == nil, request.positionState == nil,
-                request.maxTokens > 0, request.promptTokens.count > 1, request.prefixCacheEnabled,
+                request.maxTokens > 0, request.promptTokens.count > 1,
+                request.allowsSharedPrefixCache,
                 request.prefixCacheReceiptID != nil
             else {
                 throw CBv2NativeShutdownError.unsupportedConsumer
@@ -2049,6 +2067,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         attentionMetadata = nil
         attentionPacket?.discardPendingForward()
         attentionPacket = nil
+        unregisterIdleAllocatorCacheTrim()
         running = false
         draining = false
         stopWatchdog()
@@ -2637,7 +2656,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                         residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                             hasher: residentPrefixProbe.hasher,
                             chainHashes: residentPrefixProbe.chainHashes,
-                            publishedBlockCount: 0)
+                            publishedBlockCount: 0,
+                            mediaKey: residentPrefixProbe.mediaKey)
                     }
                     let residentMatch = residentPrefixProbe.flatMap {
                         residentPrefixBackend?.longestResidentPrefix(for: $0)
@@ -2687,7 +2707,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                             completionTokens: 0))
                 }
             }
-            if shouldStepDirectly { engineStep() }
+            if shouldStepDirectly {
+                engineQueue.async { [weak self] in self?.engineStep() }
+            }
         }
     }
 
@@ -2947,7 +2969,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                             residentPrefixCursorByID[request.id] = CBv2PagedPrefixCursor(
                                 hasher: residentPrefixProbe.hasher,
                                 chainHashes: residentPrefixProbe.chainHashes,
-                                publishedBlockCount: 0)
+                                publishedBlockCount: 0,
+                                mediaKey: residentPrefixProbe.mediaKey)
                         }
                         let adopted: Bool
                         if useResident, let residentMatch {
@@ -3004,7 +3027,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                             publishGauges()
                             let shouldStepDirectly = idleWake && kickIdleEngineIfPending()
                             releaseNativeAdmissionCommit()
-                            if shouldStepDirectly { engineStep() }
+                            if shouldStepDirectly {
+                                engineQueue.async { [weak self] in self?.engineStep() }
+                            }
                         case .cancellationRequested:
                             discardDeadlineRejectedRequest(request.id)
                             complete(.cancelled)
@@ -3347,6 +3372,9 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
+        if idleAllocatorCacheTrimNanos > 0, draining || inFlight != nil || scheduler.hasWork {
+            noteIdleAllocatorCacheTrimBusy(nowNanos: DispatchTime.now().uptimeNanoseconds)
+        }
         if let suspendedAt = suspendStepExecutionAtCountForTesting,
             stepCount >= suspendedAt
         {
@@ -3589,7 +3617,23 @@ public final class EngineLoopV2: @unchecked Sendable {
             // No-op after the first call while idle.
             (cacheProvider as? CBv2CompositionInvalidating)?.releaseBoundRows()
             // Retained free KV segments return to the allocator once idle.
-            (backend as? PagedKVBackend)?.pool.releaseRetainedSegmentsIfIdle()
+            let pagedPool = (backend as? PagedKVBackend)?.pool
+            let retainedBefore =
+                idleAllocatorCacheTrimNanos > 0
+                ? (pagedPool?.retainedSegmentBytes ?? 0)
+                    + (pagedPool?.retainedCachedPrefixSegmentBytes ?? 0) : 0
+            pagedPool?.releaseRetainedSegmentsIfIdle()
+            if idleAllocatorCacheTrimNanos > 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let retainedAfter =
+                    (pagedPool?.retainedSegmentBytes ?? 0)
+                    + (pagedPool?.retainedCachedPrefixSegmentBytes ?? 0)
+                if retainedAfter < retainedBefore {
+                    CBv2IdleAllocatorCacheTrimCoordinator.shared.resetIdleSpan(nowNanos: now)
+                }
+                idleAllocatorCacheTrimIfDue(
+                    draining: draining, hasInFlight: inFlight != nil, nowNanos: now)
+            }
             if idleHeartbeatNanos > 0 { idleResidencyHeartbeatIfDue() }
             // An issued GLM pool keeps every segment it ever committed; return
             // the free ones once the engine has idled `nativeSegmentReleaseIdleNanos`.
@@ -5580,6 +5624,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: Finalization (deferred stop detection)
 
     private func finalize(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
+        // Registered before the other defers so it runs last, after the native
+        // commit lock is released and the retirement group depth unwinds.
+        var finishAllocatorGovernor = false
+        defer {
+            if finishAllocatorGovernor { finishAllocatorGovernorStep(step) }
+        }
         let finalizeStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
         defer {
             if CBv2StepProfiler.enabled {
@@ -5929,7 +5979,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 let text = isStopToken ? "" : (detokenizer?.push([token]) ?? "")
                 if let tracking = nativeShutdownState {
-                    guard tracking.beginCommit() else { return }  // fault retains the actual host owner/loan
+                    // Fault retains the actual host owner/loan.
+                    guard tracking.beginCommit() else { return }
                     nativeCommitHeld = true
                     if let hostLoan { tracking.endLoan(hostLoan) }
                 }
@@ -6164,6 +6215,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         nativeShutdownState?.retireCompleted(step.nativeRootIDs)
         for work in step.mimoKeyRangeWork { work.retireCompletedGraph() }
         releaseCompletedNativeRetiredRows()
+        finishAllocatorGovernor = true
     }
 
     /// Refresh each live participant's progress lease and its reconciled usage
@@ -6476,7 +6528,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         for rec: CBv2ScheduledRequest, reason: CBv2FinishReason, state: [CBv2SequenceKV?]
     ) -> CBv2DonationIntent? {
         guard prefixCache != nil else { return nil }
-        guard rec.request.prefixCacheEnabled else { return nil }
+        guard rec.request.allowsSharedPrefixCache else { return nil }
         guard cbv2LayerKindsAllowPrefixReuse(layerKinds) else { return nil }
         // Vision requests NEVER donate (v1 policy, enforced in BOTH
         // directions — lookup is skipped in `EngineV2.makePrefixLookup`): the
@@ -6519,7 +6571,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         guard completeCheckpointCapture != nil || hybridPrefixCache != nil else { return }
         guard earlyCheckpointPublications[id] == nil else { return }
         guard let rec = scheduler.record(for: id), !rec.cancelRequested,
-            rec.generatedTokenCount > 0, rec.request.prefixCacheEnabled
+            rec.generatedTokenCount > 0, rec.request.allowsSharedPrefixCache
         else { return }
         guard let state = kvStates[id], !state.isEmpty else { return }
 
@@ -6547,6 +6599,14 @@ public final class EngineLoopV2: @unchecked Sendable {
             receiptID: rec.request.prefixCacheReceiptID)
         intent.allowsCompletePublication = runComplete
         intent.allowsHybridPublication = runHybrid
+        if runHybrid, CBv2Request.sharedMediaPrefixDefaultEnabled,
+            rec.request.qualifiesForSharedMediaPrefixReuse,
+            let first = rec.request.hybridMediaFirstTokenOffset, first > 0
+        {
+            intent.sharedMediaPrefix = .init(
+                cacheSalt: rec.request.cacheSalt, through: first,
+                mediaIdentity: rec.request.hybridPrefixIdentity)
+        }
 
         let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
         pendingDonationReleaseCount += count
@@ -6581,7 +6641,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                     hybridPublicationKV(
                         donor.rows, requestID: intent.requestID,
                         promptCount: promptCount, bytes: donor.bytes)
-                }
+                },
+                sharedMediaPrefix: intent.sharedMediaPrefix
             ) { [self] in
                 engineQueue.async { [self] in
                     pendingDonationReleaseCount -= 1
@@ -6688,15 +6749,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
-                        }
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                        },
+                        sharedMediaPrefix: intent.sharedMediaPrefix,
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
+                        })
                 }
                 return true
             }
@@ -7688,6 +7750,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     deinit {
         watchdogTimer?.cancel()
+        unregisterIdleAllocatorCacheTrim()
     }
 
     private func startWatchdog() {

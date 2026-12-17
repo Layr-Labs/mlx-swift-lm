@@ -88,7 +88,7 @@ enum PagedAsymmetricTransfers {
         guard Set(slots).count == slots.count,
             slots.allSatisfy({ slot in
                 slot >= 0 && group.isAllocatable(slot / Int32(group.pageSize))
-                    && group.refCounts[Int(slot / Int32(group.pageSize))] > 0
+                    && group.refCount(at: Int(slot / Int32(group.pageSize))) > 0
             })
         else {
             return group.writeValidation.refuse(

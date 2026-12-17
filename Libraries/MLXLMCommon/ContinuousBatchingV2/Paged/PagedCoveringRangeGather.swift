@@ -124,15 +124,23 @@ enum PagedCoveringRangeGather {
             var storage = segments.map(\.storage)
             storage.append(
                 contentsOf: repeatElement(storage[0], count: bindingCount - storage.count))
-            var bounds = segments.flatMap {
-                [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+            let tail: [MLXArray]
+            if PagedSegmentBindingCache.isEnabled {
+                let metadata = PagedSegmentBindingCache.metadata(
+                    bindingCount: bindingCount, segments: segments)
+                tail = [metadata.bounds, metadata.valueOffsets]
+            } else {
+                var bounds = segments.flatMap {
+                    [Int32($0.pages.lowerBound), Int32($0.pages.upperBound)]
+                }
+                bounds.append(
+                    contentsOf: repeatElement(
+                        Int32(0), count: 2 * (bindingCount - segments.count)))
+                var valueOffsets = segments.map { Int64($0.valueOffset) }
+                valueOffsets.append(
+                    contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
+                tail = [MLXArray(bounds), MLXArray(valueOffsets)]
             }
-            bounds.append(
-                contentsOf: repeatElement(Int32(0), count: 2 * (bindingCount - segments.count)))
-            var valueOffsets = segments.map { Int64($0.valueOffset) }
-            valueOffsets.append(
-                contentsOf: repeatElement(Int64(0), count: bindingCount - segments.count))
-            let tail = [MLXArray(bounds), MLXArray(valueOffsets)]
             if let current = output {
                 fence =
                     kernel(bindings: bindingCount, first: false)(

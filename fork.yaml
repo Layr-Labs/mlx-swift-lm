@@ -1424,6 +1424,37 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "v0.10.28 SDK-proven consolidation, ZDR/media v2, allocator & proof harnesses"
+      description: |
+        SDK-proven Train-B consolidation stacked on #676: ZDR/media block-key v2 contract and golden
+        vectors (#622), resident hybrid prefix publication dedup (#634), idle allocator cache trim
+        (#639), allocator pressure governor (#660), paged KV allocator v2 (#665), paged segment
+        binding cache (#633), bounded-quantum paged KV tails (#631), vectorized quantized checkpoint
+        row encode (#644), memory-mapped safetensors weight loader (#646), Gemma 4 vision position
+        embedding gather (#636), chained decode past deferred waiters (#627), MTP mixed carry rounds
+        (#637), per-chip NAX proof ledger gate and probe (#668), deterministic CBv2 replay harness
+        (#674), CI shard balance/timeout (#632), and offline qualification/proof harnesses (#641,
+        #655, #658, #661, #664).
+      globs:
+        - "Executables/nax-proof-probe/**"
+        - "Tests/MLXLMTests/Integration/Replay/**"
+        - "Tests/MLXLMTests/T4MLX*.swift"
+        - "changelog.d/*.md"
+        - "docs/big-bet-qualification.md"
+        - "docs/checkpoint-row-encode-fast-path.md"
+        - "docs/hybrid-prefix-publication-dedup.md"
+        - "docs/mapped-weight-loading.md"
+        - "docs/nax-chip-enablement.md"
+        - "docs/paged-kv-ssd-checkpoint-qualification.md"
+        - "docs/prefix-media-block-key-v2.md"
+        - "scripts/bench-prefix-media-block-keys.swift"
+        - "scripts/cbv2-allocator-memory-harness.sh"
+        - "scripts/paged-checkpoint-qualification/**"
+        - "scripts/prefix-media-block-key-v2/**"
+        - "scripts/qualification/**"
+        - "scripts/quality-proof/**"
+        - "scripts/qwen4_abba.py"
+        - "scripts/test_qwen4_abba.py"
 
 # ignored globally, does not count towards line count
 ignore:

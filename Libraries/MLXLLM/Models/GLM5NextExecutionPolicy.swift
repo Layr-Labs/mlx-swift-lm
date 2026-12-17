@@ -348,6 +348,7 @@ let glm5NextNAXAvailable: Bool = {
     #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
     // MLX exposes the device NAX probe only through this diagnostics record.
     return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+        && NAXKernelEnablement.provenForHost(.glm5NextNAX)
     #else
     return false
     #endif

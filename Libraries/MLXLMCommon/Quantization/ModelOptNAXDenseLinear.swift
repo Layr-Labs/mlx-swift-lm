@@ -41,6 +41,7 @@ public enum ModelOptNAXDenseLinear {
     /// keeps MLX's products.
     nonisolated(unsafe) public static var isEnabled =
         naxAvailable && ModelOptNVFP4NAXExperts.runtimeCompilerSupported
+        && NAXKernelEnablement.provenForHost(.modelOptDenseLinearNAX)
 
     /// Tile plans pinned by projection input width (tuning only); other
     /// widths use ``TilePlan/plan(inputs:)``. A plan that does not admit the

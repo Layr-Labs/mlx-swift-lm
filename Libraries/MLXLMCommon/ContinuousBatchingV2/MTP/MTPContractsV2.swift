@@ -1095,6 +1095,10 @@ public struct CBv2MTPMetrics: Sendable {
     /// Multi-row verify steps whose rows committed different widths
     /// (`commitsAcceptedPrefixPerRow`).
     public var rowWidthSplitSteps: Int = 0
+    /// Positive-depth plans kept mixed under
+    /// `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS`: carry-ready rows verified while
+    /// carry-missing rows seeded beside them.
+    public var mixedCarryCohortPlans: Int = 0
     /// Total draft tokens proposed across all rounds.
     public var draftedTokens: Int = 0
     /// Total draft tokens accepted across all rounds.

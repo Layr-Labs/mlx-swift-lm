@@ -96,6 +96,10 @@ public struct CBv2Request: Sendable {
     /// from silently becoming an unscoped shared cache. Defaults true for
     /// local and backwards-compatible direct engine callers.
     public var prefixCacheEnabled: Bool
+    /// Zero-Data-Retention request marker. True forbids every shared prefix
+    /// cache read and write (resident, paged, hybrid, complete checkpoint and
+    /// legacy snapshot) even when `prefixCacheEnabled` is true. Defaults false.
+    public var memoryOnly: Bool
     /// Native bridge's process-ledger reservation, never a wire/body control.
     /// A changed cache budget may force cold serving, not a larger allocation.
     public var nativeReservationBytes: Int?
@@ -159,6 +163,7 @@ public struct CBv2Request: Sendable {
         id: CBv2RequestID, promptTokens: [Int], sampling: CBv2SamplingParams = .init(),
         maxTokens: Int, stopTokens: Set<Int> = [], stopStrings: [String] = [], priority: Int = 0,
         cacheSalt: String? = nil, prefixCacheEnabled: Bool = true,
+        memoryOnly: Bool = false,
         nativeReservationBytes: Int? = nil,
         multimodal: CBv2MultimodalInput? = nil,
         positionState: CBv2PositionState? = nil,
@@ -178,6 +183,7 @@ public struct CBv2Request: Sendable {
         self.priority = priority
         self.cacheSalt = cacheSalt
         self.prefixCacheEnabled = prefixCacheEnabled
+        self.memoryOnly = memoryOnly
         self.nativeReservationBytes = nativeReservationBytes
         self.multimodal = multimodal
         self.positionState = positionState
@@ -185,6 +191,67 @@ public struct CBv2Request: Sendable {
         self.prefixCacheReceiptID = prefixCacheReceiptID
         self.tokenConstraint = tokenConstraint
         self.prefixCheckpointTargetTokens = prefixCheckpointTargetTokens
+    }
+}
+
+extension CBv2Request {
+    /// Conservative defense in depth: when on, a nil or empty tenant salt
+    /// disables shared prefix caching. Default off keeps legacy nil-scope
+    /// callers byte-identical.
+    public static let requireTenantSaltEnvironmentKey = "DARKBLOOM_PREFIX_REQUIRE_TENANT_SALT"
+    public static func requireTenantSaltEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let raw = environment[requireTenantSaltEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }
+    public static var requireTenantSaltDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.requireTenantSalt)
+    }
+
+    /// Opt-in pre-image text prefix sharing across media identities in the
+    /// resident hybrid bank.
+    public static let sharedMediaPrefixEnvironmentKey = "DARKBLOOM_PREFIX_SHARED_MEDIA_PREFIX"
+    public static func sharedMediaPrefixEnabled(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let raw = environment[sharedMediaPrefixEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "on", "yes"].contains(raw ?? "")
+    }
+    public static var sharedMediaPrefixDefaultEnabled: Bool {
+        CBv2PrefixFeatureFlags.isEnabled(.sharedMediaPrefix)
+    }
+
+    /// Shared prefix cache participation for this request. False for ZDR
+    /// (`memoryOnly`) and cache-disabled requests, and optionally when a
+    /// tenant salt is required but absent.
+    public var allowsSharedPrefixCache: Bool {
+        guard prefixCacheEnabled, !memoryOnly else { return false }
+        if Self.requireTenantSaltDefaultEnabled,
+            (cacheSalt ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return false
+        }
+        return true
+    }
+
+    /// First prompt token covered by a causal media span, or nil without
+    /// media. Binding media checkpoints may share state strictly before it.
+    public var hybridMediaFirstTokenOffset: Int? {
+        guard let media = multimodal, !media.spans.isEmpty else { return nil }
+        return media.spans.map(\.tokenOffset).min()
+    }
+
+    /// Media-aware block key for causal media bound to an identity. Nil for
+    /// text, unbound media, non-causal spans or out-of-band positions.
+    public var prefixMediaBlockKey: CBv2PrefixMediaKey? {
+        guard let media = multimodal, let identity = hybridPrefixIdentity,
+            positionState == nil, media.attention == .causal, media.positionState == nil,
+            media.deepstackEmbeddings == nil, let first = hybridMediaFirstTokenOffset
+        else { return nil }
+        return CBv2PrefixMediaKey(identityDigest: identity.digest, firstMediaToken: first)
     }
 }
 
@@ -994,6 +1061,16 @@ public struct CBv2SchedulerConfig: Sendable {
     /// Overridable via `DARKBLOOM_CBV2_FINISHING_LANE_MAX_TOKENS`.
     public var finishingLaneMaxTokens: Int =
         CBv2SchedulerConfig.envFinishingLaneMaxTokens
+    /// Keep chained decode on its overlap path while waiting rows cannot be
+    /// admitted this plan: every waiter paused, or the head waiter
+    /// cancel-pending or holding unconfirmed samples, or prompt work deferred
+    /// by `decodeStepsBetweenPrefillChunks` or a zero
+    /// `mixedStepPrefillTokenCap`, or decode rows filling the step budget.
+    /// The same pure-decode plan runs; only the host-sync overlap is kept.
+    /// On by default; `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS=0` (also
+    /// `false/no/off`) turns it off; a host may also set it here.
+    public var chainPastDeferredWaiters: Bool =
+        CBv2SchedulerConfig.envChainPastDeferredWaiters
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1077,6 +1154,21 @@ public struct CBv2SchedulerConfig: Sendable {
             let parsed = Int(raw)
         else { return defaultFinishingLaneMaxTokens }
         return max(0, parsed)
+    }
+
+    /// `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`: on by default; `0`,
+    /// `false`, `no` or `off` (trimmed, any case) turns
+    /// `chainPastDeferredWaiters` off. Read once per process.
+    public static let envChainPastDeferredWaiters = chainPastDeferredWaitersOn(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func chainPastDeferredWaitersOn(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment["DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw)
     }
 
     /// A request's ordinary chunk cap. First-token projection prices a
