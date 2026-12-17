@@ -277,6 +277,11 @@ extension UnitTests {
                     model: target, drafter: DummyDrafter(target: target), config: burstConfig)
                 #expect(driver?.usesBurstDepth == false)
             }
+            #expect(
+                EngineLoopV2.mtpCertifiedVerifyKey == "DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY")
+            if !Inkling2Env.isSet(EngineLoopV2.mtpCertifiedVerifyKey) {
+                #expect(!EngineLoopV2.mtpCertifiedVerifyEnabled)
+            }
         }
 
         @Test func promptSuffixIndexMatchesRecencyBoundsAndIsolatesRequests() throws {

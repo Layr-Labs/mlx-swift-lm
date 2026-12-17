@@ -145,6 +145,7 @@ extension KernelTests {
             dsparkQ4: Bool? = nil,
             overlap: Bool? = nil,
             postVerifySpec: Bool? = nil,
+            certifiedVerify: Bool? = nil,
             paged8: Bool? = nil,
             promptSAM: Bool? = nil,
             partitionTarget: Int? = nil,
@@ -171,41 +172,51 @@ extension KernelTests {
             }
             return try await CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlap) {
                 try await EngineLoopV2.$mtpPostVerifySpeculationOverride.withValue(postVerifySpec) {
-                    try await CBv2PromptSAM.$enabledOverride.withValue(promptSAM) {
-                        try await PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
-                            partitionTarget
-                        ) {
-                            try await Inkling2DecodeSwitches.$paged8Override.withValue(paged8) {
-                                try await Inkling2DSparkDrafter.$postVerifySpecOverride.withValue(
-                                    postVerifySpec
-                                ) {
-                                    try await Inkling2SiblingVerify.$enabledOverride.withValue(
-                                        siblingVerify
+                    try await EngineLoopV2.$mtpCertifiedVerifyOverride.withValue(certifiedVerify) {
+                        try await CBv2PromptSAM.$enabledOverride.withValue(promptSAM) {
+                            try await PagedAttentionKernel.$partitionTargetOverrideForTesting
+                                .withValue(partitionTarget) {
+                                    try await Inkling2DecodeSwitches.$paged8Override.withValue(
+                                        paged8
                                     ) {
-                                        try await Inkling2RowSkip.$enabledOverride.withValue(
-                                            rowSkip
-                                        ) {
-                                            try await Inkling2DSparkShortlist.$enabledOverride
-                                                .withValue(shortlist) {
-                                                    try await Inkling2CertifiedHead
-                                                        .$dsparkVQOverride
-                                                        .withValue(dsparkVQ) {
-                                                            try await Inkling2CertifiedHead
-                                                                .$dsparkQ4Override.withValue(
-                                                                    dsparkQ4
-                                                                ) {
-                                                                    try await EngineLoopV2
-                                                                        .$stepTaskLocalScopeForTesting
-                                                                        .withValue(scope) {
-                                                                            try await body()
-                                                                        }
-                                                                }
-                                                        }
-                                                }
-                                        }
+                                        try await Inkling2DSparkDrafter.$postVerifySpecOverride
+                                            .withValue(postVerifySpec) {
+                                                try await Inkling2SiblingVerify.$enabledOverride
+                                                    .withValue(siblingVerify) {
+                                                        try await Inkling2RowSkip.$enabledOverride
+                                                            .withValue(rowSkip) {
+                                                                try await Inkling2DSparkShortlist
+                                                                    .$enabledOverride.withValue(
+                                                                        shortlist
+                                                                    ) {
+                                                                        try await
+                                                                            Inkling2CertifiedHead
+                                                                            .$dsparkVQOverride
+                                                                            .withValue(dsparkVQ) {
+                                                                                try await
+                                                                                    Inkling2CertifiedHead
+                                                                                    .$dsparkQ4Override
+                                                                                    .withValue(
+                                                                                        dsparkQ4
+                                                                                    ) {
+                                                                                        try await
+                                                                                            EngineLoopV2
+                                                                                            .$stepTaskLocalScopeForTesting
+                                                                                            .withValue(
+                                                                                                scope
+                                                                                            ) {
+                                                                                                try
+                                                                                                    await
+                                                                                                    body()
+                                                                                            }
+                                                                                    }
+                                                                            }
+                                                                    }
+                                                            }
+                                                    }
+                                            }
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -2010,16 +2021,16 @@ extension KernelTests {
             )
         }
 
-        /// Blocker 2: Single-stream MTP verify steps with default switches MUST publish live
-        /// `capacity()` gauges on every step (KV usage, active tokens, and monotonic `stepsExecuted`
-        /// must not freeze during single-stream generation).
+        /// Blocker 2 + NB-3: Single-stream MTP verify steps with default switches MUST publish live
+        /// `capacity()` gauges on every step — `stepsExecuted` must strictly advance across
+        /// consecutive streamed `.delta` verify events before `.finished` (not only prefill + final).
         @Test func singleStreamMTPVerifyPublishesCapacityGaugesWithDefaultSwitches() async throws {
             let target = try Self.makeSyntheticInkling2Target(dtype: .bfloat16)
             let drafter = try Self.makeSyntheticDSparkDrafter(target: target)
             let prompt = [2, 7, 13, 19, 5, 11, 17, 23, 3, 9]
-            let maxTokens = 16
+            let maxTokens = 24
 
-            let snapshots: [CBv2CapacitySnapshot] = try await Self.withInkling2TaskLocals(
+            let deltaSnapshots: [CBv2CapacitySnapshot] = try await Self.withInkling2TaskLocals(
                 overlap: false, postVerifySpec: false
             ) {
                 let engine = try Self.makeEngine(target, drafter: drafter, rows: 1)
@@ -2027,38 +2038,46 @@ extension KernelTests {
                     .init(
                         id: .init(1), promptTokens: prompt, sampling: .init(temperature: 0),
                         maxTokens: maxTokens, prefixCacheEnabled: false))
-                var observed: [CBv2CapacitySnapshot] = []
+                var deltas: [CBv2CapacitySnapshot] = []
                 var generated = 0
                 for try await event in stream {
                     switch event {
                     case .delta(_, let tokens, _):
                         generated += tokens.count
-                        observed.append(engine.capacity())
+                        deltas.append(engine.capacity())
                     case .finished:
-                        observed.append(engine.capacity())
+                        break
                     }
                 }
                 #expect(generated == maxTokens)
-                return observed
+                return deltas
             }
 
-            let stepCounts = Set(snapshots.map(\.stepsExecuted))
+            let deltaSteps = deltaSnapshots.map(\.stepsExecuted)
+            let strictAdvances = zip(deltaSteps, deltaSteps.dropFirst()).filter { $1 > $0 }.count
             #expect(
-                stepCounts.count >= 2,
-                "capacity().stepsExecuted must advance across single-stream MTP verify steps (saw \(stepCounts))"
+                deltaSnapshots.count >= 4,
+                "Expected >= 4 streamed delta events to observe multiple verify steps (saw \(deltaSnapshots.count))"
             )
             #expect(
-                snapshots.contains { $0.kvBytesInUse > 0 && $0.activeTokens > 0 },
+                strictAdvances >= 2,
+                "capacity().stepsExecuted must strictly advance across consecutive verify deltas (saw \(deltaSteps))"
+            )
+            #expect(
+                deltaSnapshots.contains { $0.kvBytesInUse > 0 && $0.activeTokens > 0 },
                 "capacity() must publish live non-zero KV and active-token gauges mid-generation")
         }
 
-        /// Must-fix 1 & 2:
+        /// Must-fix 1, 2 & 5 (non-tautological):
         /// - On non-native engines (`nativeShutdownState == nil`), step-exit `defer` flush MUST
         ///   execute `pendingMTPPostFinalize` (delivering `emitCommittedTokens` / bookkeeping)
         ///   instead of discarding it via `!nativeCommitHeld`.
-        /// - Under `POST_VERIFY_OVERLAP=1`, a preempted row's lease (`phase == .prefill`,
-        ///   `lastComputedTokens == 0`) MUST NOT be overwritten by a deferred `refreshProgressLease`
-        ///   back into `.decode` at the stale frontier.
+        /// - Exercises BOTH production preemption protections directly:
+        ///   (a) `makeDeferredMTPPostFinalizeCompletion` skips `refreshProgressLease` once a row
+        ///       is preempted / no longer running, and
+        ///   (b) `applyPlannedPreemptions` flushes `pendingMTPPostFinalize` BEFORE `handlePreemptions`
+        ///       even while the row is still running in `scheduler` + `kvStates`, so `markPreempted`
+        ///       is always the final lease write.
         @Test func postVerifyOverlapDeferredFlushSurvivesNonNativeDeferAndPreservesPreemptedLease()
             throws
         {
@@ -2070,10 +2089,11 @@ extension KernelTests {
 
             let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1)]
             let scheduler = SchedulerV2(config: CBv2SchedulerConfig())
+            let backend = CBv2SchedMockBackend()
             let loop = EngineLoopV2(
                 model: MinimalSteppableModel(),
                 layerKinds: kinds,
-                backend: CBv2SchedMockBackend(),
+                backend: backend,
                 cacheProvider: CBv2SchedMockCacheProvider(layerKinds: kinds),
                 sampler: CBv2GreedySampler(),
                 detokenizerFactory: CBv2NullDetokenizerFactory(),
@@ -2095,56 +2115,577 @@ extension KernelTests {
             #expect(emitted == 1, "Explicit clearOnly: true must discard without running")
             #expect(loop.pendingMTPPostFinalize == nil)
 
-            // 2. Preempted row lease preservation: when a row is preempted (`markPreempted` +
-            //    removed from running / kvStates), a deferred `refreshProgressLease` queued under
-            //    POST_VERIFY_OVERLAP must never undo `markPreempted` or re-arm a short `.decode`
-            //    lease at the stale computed watermark.
+            // 2a. Production `makeDeferredMTPPostFinalizeCompletion` guard: after a row is
+            //     preempted (removed from running / kvStates), flushing the REAL production
+            //     completion closure must NOT overwrite the rewound 30s prefill lease.
             let id = CBv2RequestID(42)
             let t0 = ContinuousClock().now
             let t6 = t0.advanced(by: .seconds(6))
             let t50 = t0.advanced(by: .seconds(50))
             let t60 = t0.advanced(by: .seconds(60))
             let t85 = t0.advanced(by: .seconds(85))
-            var lease = CBv2RequestLeaseState(
-                now: t0,
-                admissionLease: 5,
-                prefillLease: 30,
-                decodeLease: 5,
-                backpressureLease: 5,
-                safety: .seconds(120),
-                computedTokens: 0,
-                generatedTokens: 0)
-            lease.markAdmitted(now: t0)
-            lease.recordProgress(now: t0, computedTokens: 1000, generatedTokens: 8)
-            #expect(lease.expiredCause(now: t6, isRunning: true, isPaused: false) == .decodeStall)
-            loop.leasesByID[id] = lease
-
-            var deferredRefreshed = false
-            loop.pendingMTPPostFinalize = {
-                if loop.kvStates[id] != nil
-                    && scheduler.running.contains(where: { $0.id == id })
-                {
-                    deferredRefreshed = true
-                    loop.refreshProgressLease(
-                        id: id, promptTokens: 992, computedTokens: 1000, generatedTokens: 9,
-                        now: t50)
-                }
+            func makeDecodedLease() -> CBv2RequestLeaseState {
+                var lease = CBv2RequestLeaseState(
+                    now: t0,
+                    admissionLease: 5,
+                    prefillLease: 30,
+                    decodeLease: 5,
+                    backpressureLease: 5,
+                    safety: .seconds(120),
+                    computedTokens: 0,
+                    generatedTokens: 0)
+                lease.markAdmitted(now: t0)
+                lease.recordProgress(now: t0, computedTokens: 1000, generatedTokens: 8)
+                return lease
             }
-            // Preempt the row (`markPreempted` rewinds watermark to 0 and arms 30s `.prefill`).
+
+            let leaseA = makeDecodedLease()
+            #expect(leaseA.expiredCause(now: t6, isRunning: true, isPaused: false) == .decodeStall)
+            loop.leasesByID[id] = leaseA
+            loop.pendingMTPPostFinalize = loop.makeDeferredMTPPostFinalizeCompletion(
+                id: id, promptTokens: 992, confirmedComputed: 1000, confirmedGenerated: 9,
+                historyArrays: [], forwardShapes: nil, wallStarted: 0, readbackDone: 0)
             loop.leasesByID[id]?.markPreempted(now: t50)
             loop.flushPendingMTPPostFinalize()
 
-            var finalLease = try #require(loop.leasesByID[id])
-            #expect(!deferredRefreshed, "Preempted row must not run deferred refreshProgressLease")
-            // Past the 5s decode lease (t60 = t50 + 10s), a healthy re-prefill must NOT stall.
+            var finalLeaseA = try #require(loop.leasesByID[id])
             #expect(
-                finalLease.expiredCause(now: t60, isRunning: true, isPaused: false) == nil,
-                "Preempted row must retain its 30s prefill lease rather than a 5s decode lease")
-            // A re-prefill chunk BELOW the old 1000 watermark must refresh the prefill lease.
-            finalLease.recordProgress(now: t60, computedTokens: 256, generatedTokens: 8)
+                finalLeaseA.expiredCause(now: t60, isRunning: true, isPaused: false) == nil,
+                "Production deferred completion must not re-arm a 5s decode lease on a preempted row"
+            )
+            finalLeaseA.recordProgress(now: t60, computedTokens: 256, generatedTokens: 8)
             #expect(
-                finalLease.expiredCause(now: t85, isRunning: true, isPaused: false) == nil,
+                finalLeaseA.expiredCause(now: t85, isRunning: true, isPaused: false) == nil,
                 "Re-prefill chunk below old watermark must refresh the rewound prefill lease")
+
+            // 2b. Production `applyPlannedPreemptions` ordering: while the row IS still active in
+            //     `scheduler.running` and `loop.kvStates`, calling `applyPlannedPreemptions` MUST
+            //     flush `pendingMTPPostFinalize` BEFORE `handlePreemptions` so `markPreempted` is
+            //     the last write and `pendingMTPPostFinalize` is drained.
+            let idB = CBv2RequestID(43)
+            try scheduler.enqueue(
+                CBv2Request(
+                    id: idB, promptTokens: [1, 2, 3, 4], sampling: .init(temperature: 0),
+                    maxTokens: 16, prefixCacheEnabled: false))
+            _ = scheduler.plan()
+            #expect(scheduler.running.contains(where: { $0.id == idB }))
+            loop.kvStates[idB] = try backend.makeSequenceState(
+                layerKinds: kinds, promptLength: 4, maxLength: 32)
+            loop.leasesByID[idB] = makeDecodedLease()
+            loop.pendingMTPPostFinalize = loop.makeDeferredMTPPostFinalizeCompletion(
+                id: idB, promptTokens: 992, confirmedComputed: 1000, confirmedGenerated: 9,
+                historyArrays: [], forwardShapes: nil, wallStarted: 0, readbackDone: 0)
+
+            loop.applyPlannedPreemptions([idB], now: t50)
+            #expect(
+                loop.pendingMTPPostFinalize == nil,
+                "applyPlannedPreemptions must flush pendingMTPPostFinalize before preemption")
+            #expect(loop.kvStates[idB] == nil)
+            var finalLeaseB = try #require(loop.leasesByID[idB])
+            #expect(
+                finalLeaseB.expiredCause(now: t60, isRunning: true, isPaused: false) == nil,
+                "applyPlannedPreemptions must leave markPreempted (30s prefill) as the final write")
+            finalLeaseB.recordProgress(now: t60, computedTokens: 256, generatedTokens: 8)
+            #expect(
+                finalLeaseB.expiredCause(now: t85, isRunning: true, isPaused: false) == nil,
+                "Re-prefill chunk below old watermark must refresh after applyPlannedPreemptions")
+        }
+
+        /// B-2: Rectangular MTP verify certified-head offers MUST default OFF (preserving full
+        /// logits / `policyTopTwo` out of the box), and when explicitly opted in via
+        /// `DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY=1` (`mtpCertifiedVerifyOverride = true`) MUST offer
+        /// and fulfill certified verification with bit-exact greedy parity.
+        @Test func mtpRectangularVerifyCertifiedOfferDefaultsOffAndOptInMatchesBaseline()
+            async throws
+        {
+            final class CertifiedVerifySpyTarget: CBv2RecurrentMTPSteppableModel,
+                CBv2CertifiedTokenModel, @unchecked Sendable
+            {
+                let inner: Inkling2Model
+                let adapter: CBv2SteppableLanguageModelAdapter
+                private let lock = NSLock()
+                private var verifyOffers = 0
+                private var verifyFulfilled = 0
+
+                var verifyOfferCount: Int { lock.withLock { verifyOffers } }
+                var verifyFulfilledCount: Int { lock.withLock { verifyFulfilled } }
+
+                init(_ inner: Inkling2Model) {
+                    self.inner = inner
+                    self.adapter = CBv2SteppableLanguageModelAdapter(inner)
+                }
+
+                var cbv2Capabilities: CBv2ModelCapabilities { adapter.cbv2Capabilities }
+                var recurrentStateSpec: CBv2RecurrentStateSpec? { adapter.recurrentStateSpec }
+                var mtpCaptureLayers: CBv2MTPCaptureLayers? { adapter.mtpCaptureLayers }
+                var mtpTargetIdentity: ObjectIdentifier? { adapter.mtpTargetIdentity }
+                var supportsRequestStatefulMTP: Bool { adapter.supportsRequestStatefulMTP }
+                var supportsCapturedVerifyWindow: Bool { adapter.supportsCapturedVerifyWindow }
+                var cbv2SupportsCertifiedTokens: Bool { true }
+                var cbv2SupportsPrefillCertifiedTokens: Bool { false }
+                var cbv2CertifiedVocabularySize: Int { inner.cbv2CertifiedVocabularySize }
+
+                func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+                    adapter.forward(tokens: tokens, caches: caches)
+                }
+
+                func forwardWithHidden(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> (
+                    logits: MLXArray, lastHidden: MLXArray
+                ) {
+                    adapter.forwardWithHidden(tokens: tokens, caches: caches)
+                }
+
+                func forward(
+                    tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+                    recurrentState: [CBv2RecurrentStateEvaluation]
+                ) -> MLXArray {
+                    adapter.forward(tokens: tokens, caches: caches, recurrentState: recurrentState)
+                }
+
+                func forwardWithHiddenForPrefill(
+                    tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+                    recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
+                    requirement: CBv2PrefillRequirement
+                ) -> (logits: MLXArray, lastHidden: MLXArray) {
+                    adapter.forwardWithHiddenForPrefill(
+                        tokens: tokens, caches: caches, recurrentState: recurrentState,
+                        positionIds: positionIds, requirement: requirement)
+                }
+
+                func forwardWithHidden(
+                    tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+                    recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
+                ) -> (logits: MLXArray, lastHidden: MLXArray) {
+                    adapter.forwardWithHidden(
+                        tokens: tokens, caches: caches, recurrentState: recurrentState,
+                        positionIds: positionIds)
+                }
+
+                func forwardWithHiddenCaptured(
+                    tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+                    recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?
+                ) -> (logits: MLXArray, lastHidden: MLXArray) {
+                    let offered = CBv2CertifiedTokenRequest.current
+                    if offered != nil {
+                        lock.withLock { verifyOffers += 1 }
+                    }
+                    let result = CBv2CertifiedTokenRequest.$current.withValue(nil) {
+                        adapter.forwardWithHiddenCaptured(
+                            tokens: tokens, caches: caches, recurrentState: recurrentState,
+                            positionIds: positionIds)
+                    }
+                    if let offered {
+                        let flat = result.logits.reshaped([-1, result.logits.dim(-1)])
+                        let ids = argMax(flat, axis: -1).asType(.int32)
+                        let flags = CBv2NonFiniteLogits.flags(flat)
+                        offered.fulfill(
+                            tokens: ids, nonFinite: flags,
+                            candidateCounts: MLXArray.ones([ids.dim(0)], dtype: .int32))
+                        lock.withLock { verifyFulfilled += 1 }
+                        return (
+                            MLXArray.zeros([tokens.dim(0), tokens.dim(1), 1], dtype: .bfloat16),
+                            result.lastHidden
+                        )
+                    }
+                    return result
+                }
+            }
+
+            let target = try Self.makeSyntheticInkling2Target(dtype: .bfloat16)
+            let prompt = [2, 7, 13, 19, 5, 11, 17, 23, 3, 9]
+            let maxTokens = 10
+
+            let baseline = try await Self.runRequests(
+                try Self.makeEngine(target, drafter: nil, rows: 1),
+                prompts: [prompt], tokens: maxTokens)[0]
+
+            func runVerify(certifiedVerify: Bool?) async throws -> (
+                tokens: [Int], offers: Int, fulfilled: Int
+            ) {
+                try await Self.withInkling2TaskLocals(
+                    overlap: false, postVerifySpec: false, certifiedVerify: certifiedVerify
+                ) {
+                    let spy = CertifiedVerifySpyTarget(target)
+                    let drafter = try Self.makeSyntheticDSparkDrafter(target: target)
+                    let kinds = target.cbv2LayerKinds
+                    let types = Array(repeating: DType.bfloat16, count: kinds.count)
+                    let paged = try PagedKVBackend(
+                        layerKinds: kinds,
+                        config: .init(
+                            capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                            nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                            layerDTypes: types))
+                    let storage = paged.makeLayerCaches()
+                    let caches = target.newCacheV2 { index, _ in storage[index] }
+                    let engine = EngineV2(
+                        model: spy, layerKinds: kinds, backend: paged,
+                        cacheProvider: CBv2LayerCacheBank(caches: caches),
+                        sampler: CBv2GreedySampler(),
+                        schedulerConfig: .init(
+                            maxConcurrentRequests: 1, maxBatchedTokensPerStep: 128,
+                            prefillChunkSize: 16, maxWaiting: 4, enablePrefixCache: false),
+                        admissionConfig: .init(watermarkFraction: 0),
+                        mtpDrafter: drafter,
+                        mtpConfig: CBv2MTPConfig(
+                            enabled: true, maxDraftTokens: 3, maxSpeculativeBatch: 1,
+                            fixedDraftTokens: 3, verificationMode: .rectangularExact))
+                    let tokens = try await Self.runRequests(
+                        engine, prompts: [prompt], tokens: maxTokens)[0]
+                    return (tokens, spy.verifyOfferCount, spy.verifyFulfilledCount)
+                }
+            }
+
+            let defaultOff = try await runVerify(certifiedVerify: false)
+            #expect(defaultOff.tokens == baseline)
+            #expect(
+                defaultOff.offers == 0,
+                "Rectangular MTP verify certified offers must default OFF (got \(defaultOff.offers))"
+            )
+
+            let optedIn = try await runVerify(certifiedVerify: true)
+            #expect(optedIn.tokens == baseline)
+            #expect(
+                optedIn.offers > 0 && optedIn.fulfilled == optedIn.offers,
+                "Opt-in DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY=1 must offer & fulfill certified verify"
+            )
+        }
+
+        /// MF-1: A `sibAware == true` device-outcome speculation MUST be dropped (never confirmed)
+        /// when the preceding verification step ran linearly (`verify.hasSiblingFlag == false`).
+        @Test func siblingAwareSpeculationIsDroppedAfterLinearVerify() async throws {
+            final class MismatchedSibSpecSpyDrafter: CBv2MTPBatchedBlockDrafter,
+                CBv2MTPDeviceOutcomeSpeculating, CBv2MTPSiblingFlagProvider, @unchecked Sendable
+            {
+                private final class State: CBv2MTPRequestState, @unchecked Sendable {
+                    var committedInputCount = 0
+                    var stagedInputCount = 0
+                }
+                private final class Prep: CBv2MTPPreparedCapture {}
+                let targetIdentity: ObjectIdentifier
+                var mtpTargetIdentity: ObjectIdentifier? { targetIdentity }
+                let maxDraftSteps = 2
+                let hiddenCaptureLayerIndex = 0
+                let requiredVerificationMode: CBv2MTPVerificationMode? = .rectangularExact
+                let commitsAcceptedPrefixPerRow = true
+                let observesPromptTokens = false
+                private let lock = NSLock()
+                private var speculated = 0
+                private var confirmed = 0
+                private var dropped = 0
+                private var observedVerifyUsedSibFlag: [Bool] = []
+
+                var stats: (speculated: Int, confirmed: Int, dropped: Int, flags: [Bool]) {
+                    lock.withLock { (speculated, confirmed, dropped, observedVerifyUsedSibFlag) }
+                }
+
+                init(target: AnyObject) { self.targetIdentity = ObjectIdentifier(target) }
+                func makeRequestState() -> any CBv2MTPRequestState { State() }
+                func releaseRequestState(_ requestState: any CBv2MTPRequestState) {}
+                func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture { Prep() }
+                func draftStep(
+                    tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
+                ) -> (tokens: MLXArray, hidden: MLXArray) { (tokens, hidden) }
+                func draftStep(
+                    tokens: MLXArray, hidden: MLXArray, shortlist: MLXArray?,
+                    requestState: any CBv2MTPRequestState
+                ) -> (tokens: MLXArray, hidden: MLXArray) { (tokens, hidden) }
+                func observeCommittedTarget(
+                    _ observation: CBv2MTPCommittedTargetObservation,
+                    requestState: any CBv2MTPRequestState
+                ) {
+                    (requestState as! State).committedInputCount += observation.tokens.dim(1)
+                }
+                func evaluationTargets(for requestState: any CBv2MTPRequestState) -> [MLXArray] {
+                    []
+                }
+                func draftBlock(
+                    tokens: [MLXArray], hidden: [MLXArray],
+                    requestStates: [any CBv2MTPRequestState], depth: Int
+                ) -> MLXArray {
+                    for st in requestStates { (st as! State).stagedInputCount = depth }
+                    return MLXArray(
+                        Array(repeating: Int32(1), count: tokens.count * depth),
+                        [
+                            tokens.count, depth,
+                        ])
+                }
+                func finalizeRound(
+                    requestState: any CBv2MTPRequestState,
+                    confirmedInputTokens: Int,
+                    committedDraftTokens: MLXArray,
+                    committedTargetHidden: MLXArray
+                ) {
+                    let s = requestState as! State
+                    s.committedInputCount += confirmedInputTokens
+                    s.stagedInputCount = 0
+                }
+                func discardRound(requestState: any CBv2MTPRequestState) {
+                    (requestState as! State).stagedInputCount = 0
+                }
+                // Linear verify (`verify.hasSiblingFlag == false`), yet speculation claims
+                // `sibAware == true` to test finalize's symmetric rejection guard.
+                func verificationSiblingFlag(for requestState: any CBv2MTPRequestState) -> MLXArray?
+                {
+                    nil
+                }
+                func speculationSupportsSibling(requestState: any CBv2MTPRequestState) -> Bool {
+                    true
+                }
+                func speculateNextRound(
+                    targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray,
+                    depth: Int, draftDepth: Int, requestState: any CBv2MTPRequestState
+                ) -> [MLXArray] {
+                    lock.withLock {
+                        speculated += 1
+                        observedVerifyUsedSibFlag.append(
+                            CBv2MTPSiblingVerifySpeculation.verifyUsedSiblingFlag)
+                    }
+                    return [MLXArray([Int32(1)], [1])]
+                }
+                func confirmSpeculation(
+                    acceptedDrafts: Int, carryTokenIsTarget: Bool,
+                    requestState: any CBv2MTPRequestState
+                ) {
+                    lock.withLock { confirmed += 1 }
+                }
+                func dropSpeculation(requestState: any CBv2MTPRequestState) {
+                    lock.withLock { dropped += 1 }
+                }
+            }
+
+            let target = try Self.makeSyntheticInkling2Target(dtype: .bfloat16)
+            let adapter = CBv2SteppableLanguageModelAdapter(target)
+            let spy = MismatchedSibSpecSpyDrafter(target: target)
+            let prompt = [2, 7, 13, 19, 5, 11, 17, 23, 3, 9]
+            let maxTokens = 10
+
+            try await Self.withInkling2TaskLocals(
+                siblingVerify: false, overlap: true, postVerifySpec: true
+            ) {
+                let kinds = target.cbv2LayerKinds
+                let types = Array(repeating: DType.bfloat16, count: kinds.count)
+                let paged = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: .init(
+                        capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                        nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                        layerDTypes: types))
+                let storage = paged.makeLayerCaches()
+                let caches = target.newCacheV2 { index, _ in storage[index] }
+                let engine = EngineV2(
+                    model: adapter, layerKinds: kinds, backend: paged,
+                    cacheProvider: CBv2LayerCacheBank(caches: caches),
+                    sampler: CBv2GreedySampler(),
+                    schedulerConfig: .init(
+                        maxConcurrentRequests: 1, maxBatchedTokensPerStep: 128,
+                        prefillChunkSize: 16, maxWaiting: 4, enablePrefixCache: false),
+                    admissionConfig: .init(watermarkFraction: 0),
+                    mtpDrafter: spy,
+                    mtpConfig: CBv2MTPConfig(
+                        enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 1,
+                        fixedDraftTokens: 2, verificationMode: .rectangularExact))
+                _ = try await Self.runRequests(engine, prompts: [prompt], tokens: maxTokens)
+            }
+
+            let s = spy.stats
+            #expect(s.speculated > 0, "Expected post-verify speculation calls during overlap ON")
+            #expect(
+                s.flags.allSatisfy { !$0 },
+                "Linear verify must propagate verifyUsedSiblingFlag == false to speculateNextRound")
+            #expect(
+                s.confirmed == 0,
+                "Finalize must NEVER confirm a sibAware == true speculation after a linear verify (confirmed=\(s.confirmed))"
+            )
+            #expect(
+                s.dropped >= s.speculated,
+                "Finalize must drop every mismatched sibAware speculation (dropped=\(s.dropped), speculated=\(s.speculated))"
+            )
+        }
+
+        /// MF-2: Sliding-window ring rows MUST stay eligible for sibling verification past 1,000
+        /// tokens (`extraPages` clamped to `ringPages`, not growing unbounded with `absoluteOffset`).
+        @Test func slidingWindowRingRowSupportsSiblingVerificationPast1000Tokens() throws {
+            let kind = CBv2LayerKind(
+                attention: .slidingWindow(64), headDim: 64, kvHeads: 2, queryHeads: 4)
+            let backend = try PagedKVBackend(
+                layerKinds: [kind],
+                config: .init(
+                    capacityBytes: 8 << 20, dtype: .bfloat16, maxPrefillChunk: 64,
+                    nominalMaxSequenceLength: 2048, segmentSizeBytes: 1 << 20))
+            let state = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 64, maxLength: 2048)
+            defer { backend.release(state) }
+            let row = try #require(state[0] as? PagedSequenceKV)
+
+            let kChunk = MLXArray.zeros([2, 32, 64], dtype: .bfloat16)
+            let vChunk = MLXArray.zeros([2, 32, 64], dtype: .bfloat16)
+            for _ in 0 ..< 36 {
+                row.write(keys: kChunk, values: vChunk)
+            }
+            #expect(row.absoluteOffset == 1152)
+            #expect(
+                row.supportsSiblingVerification(appending: 4),
+                "Sliding-window ring row at 1,152 tokens must remain eligible for sibling verify")
+        }
+
+        /// MF-3: Drafter RowSkip sibling fork parameters MUST respect both `paged8Active` and the
+        /// per-round `CBv2MTPSiblingVerifySpeculation.roundAllowsSiblingDraft` gate so linear
+        /// verify rounds never waste draft slot `k - 1` on an unverified sibling fork.
+        @Test func rowSkipSiblingDraftParametersRespectPaged8AndPerRoundGate() throws {
+            let visits = [1, 5, 8, 10]
+            let targetConfig: [String: Any] = [
+                "model_type": "inkling2_loop",
+                "text_config": [
+                    "hidden_size": 256, "num_hidden_layers": 6, "vocab_size": 64,
+                    "unpadded_vocab_size": 60, "num_attention_heads": 4, "num_key_value_heads": 1,
+                    "head_dim": 64, "d_rel": 4, "rel_extent": 24, "log_scaling_n_floor": 8,
+                    "log_scaling_alpha": 0.5, "qk_l2_clip_threshold": 8.0,
+                    "rel_l2_clip_threshold": 2.0, "local_layer_ids": [0, 2, 4],
+                    "sconv_kernel_size": 4, "final_logit_softcapping": 30.0,
+                    "sliding_window_size": 24, "n_layers_per_attn_res_block": 2,
+                    "n_routed_experts": 8, "num_experts_per_tok": 2, "intermediate_size": 32,
+                    "loop_config": [
+                        "core_start": 2, "core_end": 4, "num_passes": 3, "gate_rank": 8,
+                    ],
+                ] as [String: Any],
+            ]
+            let target = Inkling2Model(
+                try SyntheticModel.configuration(Inkling2Configuration.self, targetConfig))
+            SyntheticModel.randomize(target, seed: 41)
+            _ = target.update(
+                parameters: ModuleParameters.unflattened(
+                    target.parameters().flattened().map {
+                        (
+                            $0.0,
+                            $0.1.dtype == .float32 && !Inkling2Checkpoint.keepsFP32($0.0)
+                                ? $0.1.asType(.bfloat16) : $0.1
+                        )
+                    }))
+            eval(target)
+
+            let vocab = target.configuration.text.vocabularySize
+            let hidden = MLXArray.zeros([1, 1, 256 * 4], dtype: .bfloat16)
+            let seed = MLXArray([Int32(1 % vocab)], [1, 1])
+
+            func makeRowSkipDrafter() throws -> Inkling2DSparkDrafter {
+                let configuration = Inkling2DSparkConfiguration(
+                    hiddenSize: 256, numHiddenLayers: 3, numAttentionHeads: 4, numKeyValueHeads: 1,
+                    headDim: 64, intermediateSize: 64, localLayerIds: [0, 2], slidingWindowSize: 64,
+                    blockSize: 8, markovRank: 256, targetLayerIds: visits, vocabularySize: 60,
+                    paddedVocabularySize: 64, finalLogitSoftcapping: 30, targetLayerVisits: 10)
+                try configuration.validate()
+                let model = Inkling2DSparkModel(configuration)
+                SyntheticModel.randomize(model, seed: 19)
+                _ = model.update(
+                    parameters: ModuleParameters.unflattened(
+                        model.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+                eval(model)
+                model.prepareDerivedWeights()
+                return Inkling2DSparkDrafter(
+                    model: model, target: target, requiredVerificationMode: .rectangularExact,
+                    commitsAcceptedPrefixPerRow: true)
+            }
+
+            try Inkling2DSparkDrafter.$certifiedOverride.withValue(false) {
+                try Inkling2DSparkModel.$fusedKernelsOverride.withValue(true) {
+                    try Inkling2DSparkModel.$dsparkBaseBitsOverride.withValue(4) {
+                        try Inkling2RowSkip.$enabledOverride.withValue(true) {
+                            try Inkling2SiblingVerify.$enabledOverride.withValue(true) {
+                                // 1. paged8=false disables sibling params & flag even when ROW_SKIP=1 & SIBLING_VERIFY=1.
+                                try Inkling2DecodeSwitches.$paged8Override.withValue(false) {
+                                    let drafter = try makeRowSkipDrafter()
+                                    let active = try #require(
+                                        drafter.activeRowSkipParameters(allowSibling: true))
+                                    #expect(!active.siblingAllowed)
+                                    let vals = active.params.asArray(Float.self)
+                                    #expect(vals[10] == 2.0 && vals[11] == 2.0)
+
+                                    let st = drafter.makeRequestState()
+                                    defer { drafter.releaseRequestState(st) }
+                                    try drafter.configureRequestState(st, maximumSequenceLength: 64)
+                                    drafter.observeCommittedTarget(
+                                        CBv2MTPCommittedTargetObservation(
+                                            tokens: seed, hidden: hidden),
+                                        requestState: st)
+                                    let ids = drafter.draftBlock(
+                                        tokens: [seed], hidden: [hidden], requestStates: [st],
+                                        depth: 2)
+                                    eval(ids)
+                                    #expect(
+                                        drafter.verificationSiblingFlag(for: st) == nil,
+                                        "paged8=false must not emit a RowSkip sibling flag")
+                                }
+
+                                // 2. paged8=true: per-round gate (`roundAllowsSiblingDraft`) switches between
+                                //    linear (`2.0`) and sibling-enabled RowSkip parameters and flag emission.
+                                try Inkling2DecodeSwitches.$paged8Override.withValue(true) {
+                                    let drafter = try makeRowSkipDrafter()
+                                    let linearActive = try #require(
+                                        drafter.activeRowSkipParameters(allowSibling: false))
+                                    #expect(!linearActive.siblingAllowed)
+                                    let linearVals = linearActive.params.asArray(Float.self)
+                                    #expect(linearVals[10] == 2.0 && linearVals[11] == 2.0)
+
+                                    let sibActive = try #require(
+                                        drafter.activeRowSkipParameters(allowSibling: true))
+                                    #expect(sibActive.siblingAllowed)
+                                    let sibVals = sibActive.params.asArray(Float.self)
+                                    #expect(
+                                        sibVals[10] == Inkling2SiblingVerify.minSecondProb
+                                            && sibVals[11] == Inkling2SiblingVerify.upgradeThreshold
+                                    )
+
+                                    let stBlocked = drafter.makeRequestState()
+                                    defer { drafter.releaseRequestState(stBlocked) }
+                                    try drafter.configureRequestState(
+                                        stBlocked, maximumSequenceLength: 64)
+                                    drafter.observeCommittedTarget(
+                                        CBv2MTPCommittedTargetObservation(
+                                            tokens: seed, hidden: hidden),
+                                        requestState: stBlocked)
+                                    CBv2MTPSiblingVerifySpeculation.$roundAllowsSiblingDraft
+                                        .withValue(
+                                            false
+                                        ) {
+                                            let ids = drafter.draftBlock(
+                                                tokens: [seed], hidden: [hidden],
+                                                requestStates: [stBlocked],
+                                                depth: 2)
+                                            eval(ids)
+                                        }
+                                    #expect(
+                                        drafter.verificationSiblingFlag(for: stBlocked) == nil,
+                                        "roundAllowsSiblingDraft=false must suppress RowSkip sibling fork"
+                                    )
+
+                                    let stAllowed = drafter.makeRequestState()
+                                    defer { drafter.releaseRequestState(stAllowed) }
+                                    try drafter.configureRequestState(
+                                        stAllowed, maximumSequenceLength: 64)
+                                    drafter.observeCommittedTarget(
+                                        CBv2MTPCommittedTargetObservation(
+                                            tokens: seed, hidden: hidden),
+                                        requestState: stAllowed)
+                                    CBv2MTPSiblingVerifySpeculation.$roundAllowsSiblingDraft
+                                        .withValue(
+                                            true
+                                        ) {
+                                            let ids = drafter.draftBlock(
+                                                tokens: [seed], hidden: [hidden],
+                                                requestStates: [stAllowed],
+                                                depth: 2)
+                                            eval(ids)
+                                        }
+                                    #expect(
+                                        drafter.verificationSiblingFlag(for: stAllowed) != nil,
+                                        "paged8=true + roundAllowsSiblingDraft=true must arm RowSkip sibling flag"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -498,17 +498,20 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // overwritten before they can re-enter any attendable range.
     }
 
-    /// Promote the sibling (last physical slot, `absoluteOffset - 1`) into its logical
-    /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
-    /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
-    /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
+    /// True when this row's backing storage can execute dynamic-tree sibling
+    /// verification for an upcoming `tokens`-token verification window and
+    /// compact the winning sibling branch via `promoteSiblingBranch(span:)`.
+    /// Rejects quantized KV groups and rows whose live segments (plus any new
+    /// pages that appending `tokens` may allocate) exceed
+    /// `PagedLayerCache.modelAttentionMaximumBindings`.
     public func supportsSiblingVerification(appending tokens: Int) -> Bool {
         guard groupKey.quantization == nil else { return false }
         let group = pool.group(groupKey)
         guard let layout = group.segmentLayout else { return true }
         let pageSize = pool.config.pageSize
         let nextPages = (absoluteOffset + max(0, tokens) + pageSize - 1) / pageSize
-        let extraPages = max(0, nextPages - table.count)
+        let effectivePages = ringPages.map { min(nextPages, $0) } ?? nextPages
+        let extraPages = max(0, effectivePages - table.count)
         var segmentIDs = Set<Int>()
         segmentIDs.reserveCapacity(PagedLayerCache.modelAttentionMaximumBindings + 1)
         for page in table {
@@ -520,6 +523,10 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return segmentIDs.count + extraPages <= PagedLayerCache.modelAttentionMaximumBindings
     }
 
+    /// Promote the sibling (last physical slot, `absoluteOffset - 1`) into its logical
+    /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
+    /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
+    /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
     public func promoteSiblingBranch(span: Int) {
         precondition(
             groupKey.quantization == nil,

@@ -721,6 +721,21 @@ public enum CBv2MTPLookupSpeculation {
     @TaskLocal public static var exactAfterLookup = false
 }
 
+/// Per-round sibling verification state propagated from `EngineLoopV2` to
+/// block drafters so drafting (`draftBlock` / `finishDraft`) and post-verify
+/// speculation (`speculateNextRound`) stay synchronized with the engine's
+/// actual per-round execution gate (including `paged8Active` and storage
+/// `supportsSiblingVerification`).
+public enum CBv2MTPSiblingVerifySpeculation {
+    /// Whether the upcoming round is eligible for dynamic sibling verification
+    /// (false disables RowSkip sibling forks so slot `k - 1` is not wasted on
+    /// an unverified tree branch).
+    @TaskLocal public static var roundAllowsSiblingDraft = true
+    /// Whether the in-flight verification step behind `speculateNextRound`
+    /// actually bound a sibling verification flag (`verify.hasSiblingFlag`).
+    @TaskLocal public static var verifyUsedSiblingFlag = false
+}
+
 /// Optional bypass for request-stateful drafters when an external proposal
 /// (e.g. prompt lookup) supplies the round's draft tokens: records the seed
 /// feature row and staged depth without launching drafter GPU work, keeping

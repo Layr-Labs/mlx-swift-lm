@@ -6,10 +6,18 @@
   or sibling-model files):
   - **Default-OFF SDK safety policy (matching PRs 1–3):**
     - Every new PR 4 compute, quantization, unbudgeted memory, speculation,
-      overlap, and dynamic-tree switch defaults **OFF** in the SDK (`0 B`
-      additional default GPU residency; zero silent numerics, residency, or
-      command-buffer submission changes out of the box). Downstream
-      `d-inference` explicitly opts in per RAM tier.
+      overlap, burst-depth (`DARKBLOOM_INKLING2_BURST_STREAK`, default `-1`),
+      certified MTP verify (`DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY`, default `0`),
+      and dynamic-tree switch defaults **OFF** in the SDK (`0 B` additional
+      default GPU residency; default rectangular MTP verify preserves full
+      logits and `policyTopTwo`). Downstream `d-inference` explicitly opts in
+      per RAM tier.
+    - **Default-ON exact greedy prefill certified offers:** Single-row greedy
+      sampling prefill chunks without constraints, `reasoningBudget`, logprobs,
+      penalties, bias, or diagnostics offer the mathematically exact certified
+      greedy head (`0 B` added residency; reversible via
+      `DARKBLOOM_CERTIFIED_TOKENS=0` or `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0`
+      / legacy `DARKBLOOM_INKLING2_CERTIFIED=0`).
     - All test overrides use Swift `@TaskLocal` (zero process-global mutable
       override statics; zero hot-path `NSLock` on `PagedAttentionKernel`).
   - **DSpark shortlist, Q3/2.25-bpw VQ base logits, and 1TPR SWAR folded head

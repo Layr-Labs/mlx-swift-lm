@@ -133,6 +133,14 @@ extension EngineLoopV2 {
         mtpPostVerifySpeculationOverride ?? mtpPostVerifySpeculationFromEnvironment
     }
 
+    static let mtpCertifiedVerifyKey = "DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY"
+    private static let mtpCertifiedVerifyFromEnvironment: Bool = CBv2MTPEnv.bool(
+        mtpCertifiedVerifyKey, default: false)
+    @TaskLocal static var mtpCertifiedVerifyOverride: Bool? = nil
+    static var mtpCertifiedVerifyEnabled: Bool {
+        mtpCertifiedVerifyOverride ?? mtpCertifiedVerifyFromEnvironment
+    }
+
     private typealias MTPPrelaunchRow = (
         id: CBv2RequestID, batchIndex: Int, seed: Int32, hidden: MLXArray,
         state: any CBv2MTPRequestState, committedDrafts: Int, remaining: Int
@@ -498,10 +506,12 @@ extension EngineLoopV2 {
                         let speculator = mtp.drafter as? any CBv2MTPDeviceOutcomeSpeculating,
                         let state = metadata.assistantState
                     {
+                        let specSibAware =
+                            (mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
+                            .speculationSupportsSibling(requestState: state) == true
                         let sibSpecOK =
-                            !isSiblingRound
-                            || ((mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
-                                .speculationSupportsSibling(requestState: state) == true)
+                            (specSibAware == verify.hasSiblingFlag)
+                            || (!isSiblingRound && !specSibAware)
                         let matchesDeviceExact =
                             sibSpecOK
                             && nextRemaining >= 2
@@ -727,22 +737,15 @@ extension EngineLoopV2 {
                                 committedTokenCount: confirmed)
                         }
                     }
-                    let completePostFinalize = { [self] in
-                        forwardShapes?.complete(
-                            wallNanos: readbackDone >= wallStarted
-                                ? readbackDone - wallStarted : nil)
-                        releaseMTPHistoryEvents(historyArrays)
-                        if kvStates[id] != nil
-                            && scheduler.running.contains(where: { $0.id == id })
-                        {
-                            refreshProgressLease(
-                                id: id,
-                                promptTokens: promptTokens,
-                                computedTokens: confirmedComputed,
-                                generatedTokens: confirmedGenerated,
-                                now: config.clock.now())
-                        }
-                    }
+                    let completePostFinalize = makeDeferredMTPPostFinalizeCompletion(
+                        id: id,
+                        promptTokens: promptTokens,
+                        confirmedComputed: confirmedComputed,
+                        confirmedGenerated: confirmedGenerated,
+                        historyArrays: historyArrays,
+                        forwardShapes: forwardShapes,
+                        wallStarted: wallStarted,
+                        readbackDone: readbackDone)
                     let deferredStep: AnyObject? = Self.deferRecurrentDropEnabled ? step : nil
                     if Self.mtpPrebuildEnabled && !mtp.usesMarginalPolicy {
                         emitCommittedTokens()
@@ -1040,10 +1043,12 @@ extension EngineLoopV2 {
                         let acc = outcome.accepted
                         let col = CBv2MTPHiddenIndex.carryColumn(
                             targetOutputIndex: emittedCount - 1, draftDepth: k)
+                        let specSibAware =
+                            (mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
+                            .speculationSupportsSibling(requestState: row.state) == true
                         let sibSpecOK =
-                            !isSiblingRound
-                            || ((mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
-                                .speculationSupportsSibling(requestState: row.state) == true)
+                            (specSibAware == verify.hasSiblingFlag)
+                            || (!isSiblingRound && !specSibAware)
                         let matchesDeviceExact =
                             sibSpecOK
                             && emittedCount == acc + 1 && row.committedDrafts == acc
@@ -1450,10 +1455,12 @@ extension EngineLoopV2 {
                     let speculator = mtp.drafter as? any CBv2MTPDeviceOutcomeSpeculating,
                     let state = metadata.assistantState
                 {
+                    let specSibAware =
+                        (mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
+                        .speculationSupportsSibling(requestState: state) == true
                     let sibSpecOK =
-                        !isSiblingRound
-                        || ((mtp.drafter as? any CBv2MTPSiblingFlagProvider)?
-                            .speculationSupportsSibling(requestState: state) == true)
+                        (specSibAware == verify.hasSiblingFlag)
+                        || (!isSiblingRound && !specSibAware)
                     let matchesDeviceExact =
                         sibSpecOK
                         && confirmed == accepted + 1 && committedDraftCount == accepted
@@ -1557,22 +1564,49 @@ extension EngineLoopV2 {
             ? mtp.nextBurstDepth(for: verify.rows[0].id)
             : (mtp.config.fixedDraftTokens ?? mtp.config.maxDraftTokens)
         guard nextDraftDepth > 0 else { return }
+        let nextRoundAllowsSibling: Bool = {
+            guard nextDraftDepth == 2 || nextDraftDepth == 3,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode == .rectangularExact,
+                PagedAttentionKernel.partitionTargetThreadgroups == 0,
+                (model as? any CBv2MTPDynamicTreeVerifying)?
+                    .supportsDynamicTreeVerify(rows: nextDraftDepth + 1) == true,
+                let rec = scheduler.record(for: verify.rows[0].id),
+                rec.request.positionState == nil,
+                rec.request.sampling.topLogprobs == 0,
+                !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+                rec.request.sampling.logitBias.isEmpty,
+                let rows = kvStates[verify.rows[0].id]
+            else { return false }
+            let liveRows = rows.compactMap { $0 }
+            return !liveRows.isEmpty
+                && liveRows.allSatisfy {
+                    $0.supportsSiblingVerification(appending: nextDraftDepth + 1)
+                }
+        }()
         let roots = CBv2MTPLookupSpeculation.$exactAfterLookup.withValue(
             verify.skippedDrafter && Self.mtpLookupSpecMode == 2
         ) {
-            if let earlyContext, let projector = speculator as? any CBv2MTPEarlyProjecting {
-                return projector.speculateNextRound(
-                    targetTokens: targetTokens, targetHidden: verify.lastHidden,
-                    draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth,
-                    requestState: state, earlyContext: earlyContext)
+            CBv2MTPSiblingVerifySpeculation.$verifyUsedSiblingFlag.withValue(verify.hasSiblingFlag)
+            {
+                CBv2MTPSiblingVerifySpeculation.$roundAllowsSiblingDraft.withValue(
+                    nextRoundAllowsSibling
+                ) {
+                    if let earlyContext, let projector = speculator as? any CBv2MTPEarlyProjecting {
+                        return projector.speculateNextRound(
+                            targetTokens: targetTokens, targetHidden: verify.lastHidden,
+                            draftTokens: draftTokens, depth: k, draftDepth: nextDraftDepth,
+                            requestState: state, earlyContext: earlyContext)
+                    }
+                    return speculator.speculateNextRound(
+                        targetTokens: targetTokens,
+                        targetHidden: verify.lastHidden,
+                        draftTokens: draftTokens,
+                        depth: k,
+                        draftDepth: nextDraftDepth,
+                        requestState: state)
+                }
             }
-            return speculator.speculateNextRound(
-                targetTokens: targetTokens,
-                targetHidden: verify.lastHidden,
-                draftTokens: draftTokens,
-                depth: k,
-                draftDepth: nextDraftDepth,
-                requestState: state)
         }
         guard !roots.isEmpty else { return }
         do {
@@ -1584,6 +1618,31 @@ extension EngineLoopV2 {
             }
         } catch {
             speculator.dropSpeculation(requestState: state)
+        }
+    }
+
+    func makeDeferredMTPPostFinalizeCompletion(
+        id: CBv2RequestID,
+        promptTokens: Int,
+        confirmedComputed: Int,
+        confirmedGenerated: Int,
+        historyArrays: [MLXArray],
+        forwardShapes: CBv2ForwardShapeStep?,
+        wallStarted: UInt64,
+        readbackDone: UInt64
+    ) -> () -> Void {
+        { [self] in
+            forwardShapes?.complete(
+                wallNanos: readbackDone >= wallStarted ? readbackDone - wallStarted : nil)
+            releaseMTPHistoryEvents(historyArrays)
+            if kvStates[id] != nil && scheduler.running.contains(where: { $0.id == id }) {
+                refreshProgressLease(
+                    id: id,
+                    promptTokens: promptTokens,
+                    computedTokens: confirmedComputed,
+                    generatedTokens: confirmedGenerated,
+                    now: config.clock.now())
+            }
         }
     }
 }

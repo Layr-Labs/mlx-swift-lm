@@ -431,9 +431,10 @@ extension EngineLoopV2 {
             let windowWork = try nativePagedWork?.prepareWindow()
             // Every position of this window is scored by the plain argmax and
             // nothing else reads its logits: offer the model the certified
-            // head, as ordinary greedy decode does (`CBv2CertifiedTokens`).
+            // head when explicitly opted in (`DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY=1`).
             let certified: CBv2CertifiedTokenRequest? = {
-                guard CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
+                guard Self.mtpCertifiedVerifyEnabled,
+                    CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
                     !useTargetPrefix, spanSampler == nil, !hasConstraints, logprobK == 0,
                     logitDiagnostic == nil, !mtp.usesMarginalPolicy,
                     (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil,

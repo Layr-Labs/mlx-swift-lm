@@ -813,8 +813,19 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
 
 extension Inkling2Model: CBv2MTPDynamicTreeVerifying {
     public func supportsDynamicTreeVerify(rows: Int) -> Bool {
-        (rows == 3 || rows == 4) && Inkling2SiblingVerify.enabled
+        let text = configuration.text
+        let headDim = text.headDim
+        let gqa = text.kvHeads > 0 ? text.attentionHeads / text.kvHeads : Int.max
+        return (rows == 3 || rows == 4)
+            && Inkling2SiblingVerify.enabled
             && Inkling2DecodeSwitches.paged8Active
             && PagedAttentionKernel.partitionTargetThreadgroups == 0
+            && headDim % 32 == 0
+            && gqa <= 8
+            && text.relativeDimensions <= Inkling2PagedAttention.maximumRelativeDim
+            && Inkling2PagedAttention.split8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
+            && Inkling2PagedAttention.sequential8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
     }
 }

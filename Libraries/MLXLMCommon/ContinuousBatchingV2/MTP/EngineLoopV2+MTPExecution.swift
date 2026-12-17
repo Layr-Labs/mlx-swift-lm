@@ -709,7 +709,7 @@ extension EngineLoopV2 {
                 let last = observedHidden.dim(1) - 1
                 prefillCarries.append(
                     (id: rec.id, hidden: observedHidden[0..., last ..< last + 1, 0...]))
-                if prefillCarryMargins,
+                if prefillCarryMargins, certified?.isFulfilled != true,
                     let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding
                 {
                     prefillCarryTopTwo.append(
@@ -1220,6 +1220,24 @@ extension EngineLoopV2 {
                     requestID: verifyRows[0].rec.id, store: mtp.promptSuffixStore)
             }
         }
+        let roundAllowsSiblingVerify: Bool =
+            batch == 1 && (k == 2 || k == 3)
+            && mtp.config.acceptance == .exact
+            && mtp.config.verificationMode == .rectangularExact
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
+            && (model as? any CBv2MTPDynamicTreeVerifying)?.supportsDynamicTreeVerify(rows: k + 1)
+                == true
+            && logitDiagnostic == nil
+            && verifyRows[0].rec.request.sampling.topLogprobs == 0
+            && verifyRows[0].rec.request.tokenConstraint == nil
+            && rowMetadata[0].freeSpan == nil
+            && verifyRows[0].rec.request.positionState == nil
+            && verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon
+            && !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling)
+            && verifyRows[0].rec.request.sampling.logitBias.isEmpty
+            && rowMetadata[0].storageRows.allSatisfy({
+                $0.supportsSiblingVerification(appending: k + 1)
+            })
         if let blockDrafter = mtp.drafter as? any CBv2MTPBatchedBlockDrafter {
             let states: [any CBv2MTPRequestState] =
                 batch == 1
@@ -1276,14 +1294,17 @@ extension EngineLoopV2 {
                         && batch == 1 && coupledSelection == nil
                         && (blockDrafter as? any CBv2MTPDeviceOutcomeSpeculating)?
                             .hasConfirmedSpeculation(requestState: states[0], depth: k) == true
-                    if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
-                        let selection = coupledSelection
-                    {
-                        ids = coupled.draftBlock(
-                            tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k,
-                            selection: selection)
-                    } else {
-                        ids = blockDrafter.draftBlock(
+                    ids = CBv2MTPSiblingVerifySpeculation.$roundAllowsSiblingDraft.withValue(
+                        roundAllowsSiblingVerify
+                    ) {
+                        if let coupled = blockDrafter as? any CBv2MTPCoupledBlockDrafter,
+                            let selection = coupledSelection
+                        {
+                            return coupled.draftBlock(
+                                tokens: seeds, hidden: carryHiddens, requestStates: states,
+                                depth: k, selection: selection)
+                        }
+                        return blockDrafter.draftBlock(
                             tokens: seeds, hidden: carryHiddens, requestStates: states, depth: k)
                     }
                     if confirmedSpec {
@@ -1461,25 +1482,9 @@ extension EngineLoopV2 {
             rowLimit = nil
         }
         // Sibling verification: W=3 (k = 2) root fork; W=4 (k = 3) root (flag 1) or depth-1
-        // (flag 2) fork. Strictly gated on `.rectangularExact`, unpartitioned paged attention
-        // (`partitionTargetThreadgroups == 0`), and `CBv2MTPDynamicTreeVerifying`.
+        // (flag 2) fork. Reuses the exact per-round execution gate passed to `draftBlock` above.
         let siblingFlag: MLXArray?
-        if batch == 1, k == 2 || k == 3, !lookupHit,
-            mtp.config.acceptance == .exact,
-            mtp.config.verificationMode == .rectangularExact,
-            PagedAttentionKernel.partitionTargetThreadgroups == 0,
-            (model as? any CBv2MTPDynamicTreeVerifying)?.supportsDynamicTreeVerify(rows: k + 1)
-                == true,
-            logitDiagnostic == nil, verifyRows[0].rec.request.sampling.topLogprobs == 0,
-            verifyRows[0].rec.request.tokenConstraint == nil,
-            rowMetadata[0].freeSpan == nil,
-            verifyRows[0].rec.request.positionState == nil,
-            verifyRows[0].rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
-            !CBv2MTPVerifyPenalties.appliesAny(verifyRows[0].rec.request.sampling),
-            verifyRows[0].rec.request.sampling.logitBias.isEmpty,
-            rowMetadata[0].storageRows.allSatisfy({
-                $0.supportsSiblingVerification(appending: k + 1)
-            }),
+        if roundAllowsSiblingVerify, !lookupHit,
             let state = rowMetadata[0].assistantState,
             let sibProvider = mtp.drafter as? any CBv2MTPSiblingFlagProvider
         {

@@ -1568,10 +1568,12 @@ public final class EngineLoopV2: @unchecked Sendable {
         let samLookupOverride = Self.mtpSAMLookupOverride
         let lookupAgreeOverride = Self.mtpLookupAgreeOverride
         let postVerifySpecOverride = Self.mtpPostVerifySpeculationOverride
+        let certifiedVerifyOverride = Self.mtpCertifiedVerifyOverride
         if customScope != nil || overlapOverride != nil || samOverride != nil
             || partitionOverride != nil || sibPromoteOverride != nil || prelaunchOverride != nil
             || promptLookupOverride != nil || samLookupOverride != nil
             || lookupAgreeOverride != nil || postVerifySpecOverride != nil
+            || certifiedVerifyOverride != nil
         {
             self.capturedStepTaskLocalScope = { body in
                 CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlapOverride) {
@@ -1596,11 +1598,14 @@ public final class EngineLoopV2: @unchecked Sendable {
                                             ) {
                                                 EngineLoopV2.$mtpPostVerifySpeculationOverride
                                                     .withValue(postVerifySpecOverride) {
-                                                        if let customScope {
-                                                            customScope(body)
-                                                        } else {
-                                                            body()
-                                                        }
+                                                        EngineLoopV2.$mtpCertifiedVerifyOverride
+                                                            .withValue(certifiedVerifyOverride) {
+                                                                if let customScope {
+                                                                    customScope(body)
+                                                                } else {
+                                                                    body()
+                                                                }
+                                                            }
                                                     }
                                             }
                                         }
@@ -3574,8 +3579,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
         if !plan.preemptions.isEmpty {
-            flushPendingMTPPostFinalize()
-            handlePreemptions(plan.preemptions, now: stepNow)
+            applyPlannedPreemptions(plan.preemptions, now: stepNow)
         }
         guard !plan.assignments.isEmpty else {
             flushPendingMTPPostFinalize()
@@ -7042,6 +7046,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         default:
             return .terminal(cause: cause, message: cause.diagnostic)
         }
+    }
+
+    func applyPlannedPreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
+        flushPendingMTPPostFinalize()
+        handlePreemptions(ids, now: now)
     }
 
     private func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {

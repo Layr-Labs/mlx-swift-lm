@@ -20,6 +20,47 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     private let identity: ObjectIdentifier
     private let draftLimit: Int
     private let rowSkipParameters: MLXArray?
+    private let rowSkipParametersLinear: MLXArray?
+
+    private static func makeRowSkipParameters(softcap: Float, siblingActive: Bool) -> MLXArray {
+        let siblingK3Active = siblingActive && Inkling2SiblingVerify.k3Enabled
+        let siblingD1Active = siblingK3Active && Inkling2SiblingVerify.k3Depth1Enabled
+        // 10...12: two-draft root fork; 13...17: three-draft root fork;
+        // 18...20: three-draft depth-1 fork (2.0 = off).
+        let values: [Float] = [
+            softcap,
+            Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2,
+            Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4,
+            Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
+            Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
+            Inkling2RowSkip.tailAlpha,
+            siblingActive ? Inkling2SiblingVerify.minSecondProb : 2.0,
+            siblingActive ? Inkling2SiblingVerify.upgradeThreshold : 2.0,
+            siblingActive ? Inkling2SiblingVerify.p1ForkGate : 0.0,
+            siblingK3Active ? Inkling2SiblingVerify.k3MinSecondProb : 2.0,
+            siblingK3Active ? Inkling2SiblingVerify.k3UpgradeThreshold : 2.0,
+            Inkling2SiblingVerify.k3Ratio,
+            siblingK3Active ? Inkling2SiblingVerify.k3Prev2Threshold : 2.0,
+            siblingK3Active ? Inkling2SiblingVerify.k3Prev1Threshold : 2.0,
+            siblingD1Active ? Inkling2SiblingVerify.k3Depth1MinProb : 2.0,
+            siblingD1Active ? Inkling2SiblingVerify.k3Depth1UpgradeThreshold : 2.0,
+            Inkling2SiblingVerify.k3Depth1Ratio,
+        ]
+        let params = MLXArray(values)
+        eval(params)
+        return params
+    }
+
+    func activeRowSkipParameters(
+        allowSibling: Bool
+    ) -> (params: MLXArray, siblingAllowed: Bool)? {
+        guard let rowSkipParameters else { return nil }
+        let siblingOK =
+            allowSibling && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+            && Inkling2DecodeSwitches.paged8Active
+        let params = siblingOK ? rowSkipParameters : (rowSkipParametersLinear ?? rowSkipParameters)
+        return (params, siblingOK)
+    }
     /// The RowSkip step that may replace the last draft with the step-0 runner-up
     /// (`d0_top2`, root fork): step 1 of a two-draft block, step 2 of a three-draft one.
     /// It receives the step-0 sibling state; its sibling output is the verify flag.
@@ -171,38 +212,25 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         self.model = model
         self.target = target
         let rowSkipParameters: MLXArray?
+        let rowSkipParametersLinear: MLXArray?
         if Inkling2RowSkip.enabled {
-            let siblingActive = Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
-            let siblingK3Active = siblingActive && Inkling2SiblingVerify.k3Enabled
-            let siblingD1Active = siblingK3Active && Inkling2SiblingVerify.k3Depth1Enabled
-            // 10...12: two-draft root fork; 13...17: three-draft root fork;
-            // 18...20: three-draft depth-1 fork (2.0 = off).
-            let values: [Float] = [
-                model.configuration.finalLogitSoftcapping,
-                Inkling2RowSkip.threshold1, Inkling2RowSkip.threshold2,
-                Inkling2RowSkip.threshold3, Inkling2RowSkip.threshold4,
-                Inkling2RowSkip.marginal1, Inkling2RowSkip.marginal2,
-                Inkling2RowSkip.marginal3, Inkling2RowSkip.marginal4,
-                Inkling2RowSkip.tailAlpha,
-                siblingActive ? Inkling2SiblingVerify.minSecondProb : 2.0,
-                siblingActive ? Inkling2SiblingVerify.upgradeThreshold : 2.0,
-                siblingActive ? Inkling2SiblingVerify.p1ForkGate : 0.0,
-                siblingK3Active ? Inkling2SiblingVerify.k3MinSecondProb : 2.0,
-                siblingK3Active ? Inkling2SiblingVerify.k3UpgradeThreshold : 2.0,
-                Inkling2SiblingVerify.k3Ratio,
-                siblingK3Active ? Inkling2SiblingVerify.k3Prev2Threshold : 2.0,
-                siblingK3Active ? Inkling2SiblingVerify.k3Prev1Threshold : 2.0,
-                siblingD1Active ? Inkling2SiblingVerify.k3Depth1MinProb : 2.0,
-                siblingD1Active ? Inkling2SiblingVerify.k3Depth1UpgradeThreshold : 2.0,
-                Inkling2SiblingVerify.k3Depth1Ratio,
-            ]
-            let params = MLXArray(values)
-            eval(params)
-            rowSkipParameters = params
+            let siblingActive =
+                Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
+                && Inkling2DecodeSwitches.paged8Active
+            let primary = Self.makeRowSkipParameters(
+                softcap: model.configuration.finalLogitSoftcapping, siblingActive: siblingActive)
+            rowSkipParameters = primary
+            rowSkipParametersLinear =
+                siblingActive
+                ? Self.makeRowSkipParameters(
+                    softcap: model.configuration.finalLogitSoftcapping, siblingActive: false)
+                : primary
         } else {
             rowSkipParameters = nil
+            rowSkipParametersLinear = nil
         }
         self.rowSkipParameters = rowSkipParameters
+        self.rowSkipParametersLinear = rowSkipParametersLinear
         var folded = head ?? model.foldHead(unembedding: target.dsparkUnembedWeight)
         if folded.certified == nil, Self.certifiedUnembedEnabled,
             let certified = target.dsparkCertifiedHead(),
@@ -1110,7 +1138,8 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                         ? spec.rowCount : nil
                 }
                 s.siblingFlag =
-                    (spec.blockDepth == depth && (depth == 2 || depth == 3))
+                    (CBv2MTPSiblingVerifySpeculation.roundAllowsSiblingDraft
+                        && spec.blockDepth == depth && (depth == 2 || depth == 3))
                     ? spec.siblingFlag : nil
                 s.roots.append(drafted)
                 return drafted
@@ -1264,36 +1293,44 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             var fusedResult: MLXArray? = nil
             var probability: MLXArray?
             var sibCandidate: MLXArray?
-            let forkStep = Self.siblingForkStep(depth: depth)
-            let depth1Step = Self.siblingDepth1Step(depth: depth)
-            let useRowSkip =
-                (batch == 1 && (depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let activeRowSkip =
+                (batch == 1 && (depth == 2 || depth == 3 || depth == 4))
+                ? activeRowSkipParameters(
+                    allowSibling: CBv2MTPSiblingVerifySpeculation.roundAllowsSiblingDraft)
+                : nil
+            let forkStep =
+                (activeRowSkip?.siblingAllowed == true) ? Self.siblingForkStep(depth: depth) : nil
+            let depth1Step =
+                (activeRowSkip?.siblingAllowed == true) ? Self.siblingDepth1Step(depth: depth) : nil
+            let useRowSkip = activeRowSkip != nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: rowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters,
+                    previousProbability: probability, rowSkipParameters: activeRowSkip?.params,
                     needNextState: step < depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if let activeRowSkip {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: rowCount ?? Inkling2RowSkip.oneRow,
-                        parameters: rowSkipParameters,
+                        parameters: activeRowSkip.params,
                         appendPrev: isFinalAppend ? drafts : [], gateStep: gStep,
                         previousSiblingState: (step == forkStep || step == depth1Step)
                             ? sibCandidate : nil)
                     previous = selected.ids
                     probability = selected.probability
                     rowCount = selected.rowCount
-                    if step == 0 { sibCandidate = selected.siblingState }
-                    if step == depth1Step, let st = selected.siblingState { sibCandidate = st }
-                    if step == forkStep, let st = selected.siblingState {
-                        siblingFlag = st[0 ..< 1]
+                    if activeRowSkip.siblingAllowed {
+                        if step == 0 { sibCandidate = selected.siblingState }
+                        if step == depth1Step, let st = selected.siblingState { sibCandidate = st }
+                        if step == forkStep, let st = selected.siblingState {
+                            siblingFlag = st[0 ..< 1]
+                        }
                     }
                     if isFinalAppend { fusedResult = previous } else { drafts.append(previous) }
                 } else {
@@ -1519,35 +1556,44 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             proposals.reserveCapacity(depth)
             var probability: MLXArray?
             var sibCandidate: MLXArray?
-            let forkStep = Self.siblingForkStep(depth: depth)
-            let depth1Step = Self.siblingDepth1Step(depth: depth)
-            let useRowSkip = ((depth == 2 || depth == 3 || depth == 4) && rowSkipParameters != nil)
+            let activeRowSkip =
+                (depth == 2 || depth == 3 || depth == 4)
+                ? activeRowSkipParameters(
+                    allowSibling: CBv2MTPSiblingVerifySpeculation.roundAllowsSiblingDraft)
+                : nil
+            let forkStep =
+                (activeRowSkip?.siblingAllowed == true) ? Self.siblingForkStep(depth: depth) : nil
+            let depth1Step =
+                (activeRowSkip?.siblingAllowed == true) ? Self.siblingDepth1Step(depth: depth) : nil
+            let useRowSkip = activeRowSkip != nil
             for step in 0 ..< depth {
                 let gStep = (useRowSkip && Inkling2RowSkip.gateDeadSteps && step > 0) ? step : 0
                 let next = model.markovStep(
                     state: markov ?? previous, previous: previous,
                     context: plan.context[0..., step ..< (step + 1), 0...].squeezed(axis: 1),
                     zeroState: step == 0, gateStep: gStep, previousRowCount: nextRowCount,
-                    previousProbability: probability, rowSkipParameters: rowSkipParameters,
+                    previousProbability: probability, rowSkipParameters: activeRowSkip?.params,
                     needNextState: step < depth - 1)
                 markov = next.state
                 let isFinalAppend = (step == depth - 1 && (depth == 2 || depth == 3 || depth == 4))
-                if useRowSkip, let rowSkipParameters {
+                if let activeRowSkip {
                     let selected = model.draftWithRowSkip(
                         plan: plan, step: step, latent: next.latent, head: head,
                         previousProbability: probability ?? Inkling2RowSkip.one,
                         previousRowCount: nextRowCount ?? Inkling2RowSkip.oneRow,
-                        parameters: rowSkipParameters,
+                        parameters: activeRowSkip.params,
                         appendPrev: isFinalAppend ? proposals : [], gateStep: gStep,
                         previousSiblingState: (step == forkStep || step == depth1Step)
                             ? sibCandidate : nil)
                     previous = selected.ids
                     probability = selected.probability
                     nextRowCount = selected.rowCount
-                    if step == 0 { sibCandidate = selected.siblingState }
-                    if step == depth1Step, let st = selected.siblingState { sibCandidate = st }
-                    if step == forkStep, let st = selected.siblingState {
-                        nextSiblingFlag = st[0 ..< 1]
+                    if activeRowSkip.siblingAllowed {
+                        if step == 0 { sibCandidate = selected.siblingState }
+                        if step == depth1Step, let st = selected.siblingState { sibCandidate = st }
+                        if step == forkStep, let st = selected.siblingState {
+                            nextSiblingFlag = st[0 ..< 1]
+                        }
                     }
                     if isFinalAppend { return previous }
                 } else {
@@ -1586,7 +1632,8 @@ extension Inkling2DSparkDrafter: CBv2MTPEarlyProjecting {
             }
             if model.canUseFusedSpec3 && c.numHiddenLayers == 3 && features.dtype == .bfloat16 {
                 let curSib =
-                    ((k == 2 || (k == 3 && Inkling2SiblingVerify.k3Enabled))
+                    (CBv2MTPSiblingVerifySpeculation.verifyUsedSiblingFlag
+                        && (k == 2 || (k == 3 && Inkling2SiblingVerify.k3Enabled))
                         && Inkling2SiblingVerify.enabled && Inkling2Kernels.fusedLayerActive
                         && Inkling2DecodeSwitches.paged8Active)
                     ? s.siblingFlag : nil
