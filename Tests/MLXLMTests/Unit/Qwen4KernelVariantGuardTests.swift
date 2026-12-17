@@ -216,6 +216,19 @@ extension UnitTests {
                     relies: [("Qwen4ExpGDNDecodeFusions.swift", "(1 ... 16).contains(qkv.dim(1))")])
             ),
             Entry(
+                "Qwen4ExpGDNWindowPrefill.swift", ["C = channels"],
+                .perModel("the GDN conv channels (the input's last axis)")),
+            Entry(
+                "Qwen4ExpGDNWindowPrefill.swift", ["S = steps"],
+                .bounded(
+                    variants: "2...16", "the prompt window's tokens", owner: "PREFILL",
+                    relies: [
+                        (
+                            "Qwen4ExpGDNWindowPrefill.swift",
+                            "(minimumTokens ... maximumTokens).contains(steps)"
+                        )
+                    ])),
+            Entry(
                 "Qwen35BatchDecodeProjection.swift", ["V = perTile"],
                 .bounded(
                     variants: "1...8", "vectors per tile (rows x columns over tiles of at most 8)",
