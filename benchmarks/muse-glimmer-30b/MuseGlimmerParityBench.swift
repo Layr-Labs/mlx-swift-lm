@@ -550,7 +550,6 @@ struct MuseGlimmerE2EBench {
         }
         let drafterLoadSec = Date().timeIntervalSince(drafterStart)
 
-        let env = ProcessInfo.processInfo.environment
         let activeSwitches: [String: String] = [
             "DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ": env["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"] ?? "<default>",
             "CBV2_TREE_LOW": env["CBV2_TREE_LOW"] ?? "<default>",
@@ -929,7 +928,9 @@ struct MuseGlimmerE2EBench {
                     + "List 3 strategies to improve speculative verification throughput.",
                 reasoningStrength: "medium", tokenizer: tokenizer)
 
-            func runPrefixEngine(useDrafter: Bool) async throws -> ([Int], [Int], [Int]) {
+            func runPrefixEngine(useDrafter: Bool, fixedDraftTokens: Int? = 7) async throws
+                -> ([Int], [Int], [Int], CBv2MTPMetrics?)
+            {
                 let backend = try PagedKVBackend(
                     layerKinds: model.cbv2LayerKinds,
                     config: .init(
@@ -955,7 +956,7 @@ struct MuseGlimmerE2EBench {
                     mtpDrafter: drafter,
                     mtpConfig: CBv2MTPConfig(
                         enabled: drafter != nil, maxDraftTokens: 7, maxSpeculativeBatch: 1,
-                        fixedDraftTokens: 7, verificationMode: .rectangularExact,
+                        fixedDraftTokens: fixedDraftTokens, verificationMode: .rectangularExact,
                         maxAutomaticRectangularTokens: 16))
                 func exec(_ id: UInt64, _ toks: [Int]) async throws -> [Int] {
                     let req = CBv2Request(
@@ -970,28 +971,37 @@ struct MuseGlimmerE2EBench {
                 let coldA = try await exec(1, pfxA)
                 let warmA = try await exec(2, pfxA)
                 let warmB = try await exec(3, pfxB)
+                let metrics = engine.mtpMetricsSnapshot()
                 await engine.shutdown()
-                return (coldA, warmA, warmB)
+                return (coldA, warmA, warmB, metrics)
             }
-            let (tColdA, tWarmA, tWarmB) = try await runPrefixEngine(useDrafter: false)
-            let (dColdA, dWarmA, dWarmB) = try await runPrefixEngine(useDrafter: true)
-            emitJSON([
-                "kind": "parity_prefix_cache",
-                "label": label,
-                "thermal": thermalLabel(),
-                "prefix_a_tokens": pfxA.count,
-                "prefix_b_tokens": pfxB.count,
-                "target_warm_eq_cold": tWarmA == tColdA,
-                "dflash_cold_eq_target": dColdA == tColdA,
-                "dflash_warm_eq_target": dWarmA == tColdA,
-                "dflash_branch_eq_target": dWarmB == tWarmB,
-                "target_cold_a_sha256": tokenSHA256(tColdA),
-                "target_warm_a_sha256": tokenSHA256(tWarmA),
-                "dflash_cold_a_sha256": tokenSHA256(dColdA),
-                "dflash_warm_a_sha256": tokenSHA256(dWarmA),
-                "target_warm_b_sha256": tokenSHA256(tWarmB),
-                "dflash_warm_b_sha256": tokenSHA256(dWarmB),
-            ])
+            let (tColdA, tWarmA, tWarmB, _) = try await runPrefixEngine(useDrafter: false)
+            for (dfMode, fixedK) in [("fixed7", 7 as Int?), ("adaptive", nil as Int?)] {
+                let (dColdA, dWarmA, dWarmB, m) = try await runPrefixEngine(
+                    useDrafter: true, fixedDraftTokens: fixedK)
+                let payload: [String: Any] = [
+                    "kind": "parity_prefix_cache",
+                    "label": label,
+                    "df_mode": dfMode,
+                    "thermal": thermalLabel(),
+                    "prefix_a_tokens": pfxA.count,
+                    "prefix_b_tokens": pfxB.count,
+                    "target_warm_eq_cold": tWarmA == tColdA,
+                    "dflash_cold_eq_target": dColdA == tColdA,
+                    "dflash_warm_eq_target": dWarmA == tColdA,
+                    "dflash_branch_eq_target": dWarmB == tWarmB,
+                    "rounds": m?.rounds ?? 0,
+                    "tree_rounds": m?.dynamicTreeVerificationRounds ?? 0,
+                    "tree_branch_hits": m?.dynamicTreeBranchHits ?? 0,
+                    "target_cold_a_sha256": tokenSHA256(tColdA),
+                    "target_warm_a_sha256": tokenSHA256(tWarmA),
+                    "dflash_cold_a_sha256": tokenSHA256(dColdA),
+                    "dflash_warm_a_sha256": tokenSHA256(dWarmA),
+                    "target_warm_b_sha256": tokenSHA256(tWarmB),
+                    "dflash_warm_b_sha256": tokenSHA256(dWarmB),
+                ]
+                emitJSON(payload)
+            }
             return
         }
 
@@ -1025,7 +1035,10 @@ struct MuseGlimmerE2EBench {
                 if sweepKind == "both" || sweepKind == "target" {
                     let r = try await runConcurrentBatch(
                         model: model, drafterModel: nil, prompts: batch, maxTokens: maxTok)
-                    emitJSON([
+                    let aggWallTokS = Double(r.totalTokens) / max(r.wallSeconds, 1e-6)
+                    let aggDecodeTokS = Double(r.totalDecodeTokens) / r.decodeWallSeconds
+                    let meanPerReqTokS = r.perReqTokS.reduce(0, +) / Double(max(c, 1))
+                    let payload: [String: Any] = [
                         "kind": "concurrency_target",
                         "label": label,
                         "concurrency": c,
@@ -1033,15 +1046,16 @@ struct MuseGlimmerE2EBench {
                         "wall_s": r.wallSeconds,
                         "decode_wall_s": r.decodeWallSeconds,
                         "total_tokens": r.totalTokens,
-                        "agg_wall_tok_s": Double(r.totalTokens) / max(r.wallSeconds, 1e-6),
-                        "agg_decode_tok_s": Double(r.totalDecodeTokens) / r.decodeWallSeconds,
-                        "mean_per_req_tok_s": r.perReqTokS.reduce(0, +) / Double(max(c, 1)),
+                        "agg_wall_tok_s": aggWallTokS,
+                        "agg_decode_tok_s": aggDecodeTokS,
+                        "mean_per_req_tok_s": meanPerReqTokS,
                         "median_ttft_s": median(r.ttfts),
                         "active_gib": gib(r.activeMemBytes),
                         "cache_gib": gib(Memory.cacheMemory),
                         "peak_gib": gib(r.peakMemBytes),
                         "footprint_gib": gib(r.footprintBytes),
-                    ])
+                    ]
+                    emitJSON(payload)
                 }
                 if sweepKind == "both" || sweepKind == "dflash" {
                     let r = try await runConcurrentBatch(
@@ -1051,7 +1065,10 @@ struct MuseGlimmerE2EBench {
                     let acc =
                         m.draftedTokens > 0 ? Double(m.acceptedTokens) / Double(m.draftedTokens) : 0
                     let emitPerRound = m.rounds > 0 ? Double(m.emittedTokens) / Double(m.rounds) : 0
-                    emitJSON([
+                    let aggWallTokS = Double(r.totalTokens) / max(r.wallSeconds, 1e-6)
+                    let aggDecodeTokS = Double(r.totalDecodeTokens) / r.decodeWallSeconds
+                    let meanPerReqTokS = r.perReqTokS.reduce(0, +) / Double(max(c, 1))
+                    let payload: [String: Any] = [
                         "kind": "concurrency_dflash",
                         "label": label,
                         "concurrency": c,
@@ -1059,9 +1076,9 @@ struct MuseGlimmerE2EBench {
                         "wall_s": r.wallSeconds,
                         "decode_wall_s": r.decodeWallSeconds,
                         "total_tokens": r.totalTokens,
-                        "agg_wall_tok_s": Double(r.totalTokens) / max(r.wallSeconds, 1e-6),
-                        "agg_decode_tok_s": Double(r.totalDecodeTokens) / r.decodeWallSeconds,
-                        "mean_per_req_tok_s": r.perReqTokS.reduce(0, +) / Double(max(c, 1)),
+                        "agg_wall_tok_s": aggWallTokS,
+                        "agg_decode_tok_s": aggDecodeTokS,
+                        "mean_per_req_tok_s": meanPerReqTokS,
                         "median_ttft_s": median(r.ttfts),
                         "acceptance_rate": acc,
                         "mean_tokens_per_round": emitPerRound,
@@ -1072,7 +1089,8 @@ struct MuseGlimmerE2EBench {
                         "cache_gib": gib(Memory.cacheMemory),
                         "peak_gib": gib(r.peakMemBytes),
                         "footprint_gib": gib(r.footprintBytes),
-                    ])
+                    ]
+                    emitJSON(payload)
                 }
             }
             return

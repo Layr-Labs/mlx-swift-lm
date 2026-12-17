@@ -2761,8 +2761,9 @@ extension PagedLayerCache {
         view.mtpSerializesRectangularAttention = mtpSerializesRectangularAttention
         view.mtpBatchesRectangularAttention = mtpBatchesRectangularAttention
         view.pagedRows = indices.map { pagedRows[$0] }
-        view.cachedPositionOffsets = concatenated(
+        view.devicePositionOffsets = concatenated(
             indices.map { cachedPositionOffsets[$0 ..< $0 + 1] }, axis: 0)
+        view.deviceOffsetsDivergeFromHost = deviceOffsetsDivergeFromHost
         view.hostPositionOffsets = indices.map { hostPositionOffsets[$0] }
         return view
     }

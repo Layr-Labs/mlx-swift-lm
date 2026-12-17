@@ -1462,4 +1462,47 @@ struct MuseGlimmerChallengeOptimizationsTests {
                 == refTopAll.values.asArray(Float.self).map(\.bitPattern))
         #expect(gotAll.nonFinite.asArray(Int32.self) == refNF.asArray(Int32.self))
     }
+
+    @Test("PagedLayerCache refuses dynamic-tree linear fallback via writeValidation instead of trapping")
+    func pagedLayerCacheRefusesDynamicTreeLinearFallbackWithoutTrapping() throws {
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 2, queryHeads: 4)]
+        let backend = try PagedKVBackend(
+            layerKinds: kinds,
+            config: .init(
+                capacityBytes: 4 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                nominalMaxSequenceLength: 64, segmentSizeBytes: 2 << 20))
+        let states = try backend.makeSequenceState(
+            layerKinds: kinds, promptLength: 0, maxLength: 64)
+        let cache = backend.makeLayerCaches()[0]
+        defer {
+            cache.setRows([])
+            backend.release(states)
+        }
+        let row = try #require(states[0] as? PagedSequenceKV)
+        cache.setRows([row])
+        cache.mtpSerializesRectangularAttention = true
+        cache.mtpBatchesRectangularColumnsAsRows = false
+        cache.mtpBatchesRectangularAttention = false
+
+        let q = MLXArray.zeros([1, 4, 3, 64], dtype: .bfloat16)
+        let k = MLXArray.zeros([1, 2, 3, 64], dtype: .bfloat16)
+        let v = MLXArray.zeros([1, 2, 3, 64], dtype: .bfloat16)
+        let treeMeta = MLXArray([Int32](repeating: 0, count: 9))
+        eval(q, k, v, treeMeta)
+
+        let ctx = CBv2DraftRegime.RoundContext(
+            lowAcceptance: true,
+            xnorDraftHeadEligible: false,
+            activeDynamicTreeK: 3,
+            activeDynamicTreeMeta: treeMeta)
+        let output = CBv2DraftRegime.withRoundContext(ctx) {
+            cache.updateAndAttend(queries: q, keys: k, values: v, scale: 0.125, sinks: nil)
+        }
+        eval(output)
+        #expect(output.shape == q.shape)
+        #expect(backend.pool.writeValidation.isFaulted)
+        #expect(throws: (any Error).self) {
+            try backend.pool.writeValidation.check()
+        }
+    }
 }

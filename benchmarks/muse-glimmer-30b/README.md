@@ -49,7 +49,7 @@ BENCH_LABEL=pr580-single \
   .build/release/MuseGlimmerParityBench bench-single
 
 BENCH_LABEL=pr580-concurrency \
-  .build/release/MuseGlimmerParityBench concurrency-suite
+  .build/release/MuseGlimmerParityBench concurrency-sweep
 ```
 
 ## Checked-In Raw Receipts (`m5-max-128g-results/`)
