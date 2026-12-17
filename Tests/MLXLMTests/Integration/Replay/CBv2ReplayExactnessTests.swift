@@ -551,12 +551,20 @@ struct CBv2ReplayExactnessTests {
         #expect(CBv2ReplayComparator.compareTokens(baseline, reversedOut).isEmpty)
         #expect(CBv2ReplayComparator.compareTokens(concurrentOut, delayedOut).isEmpty)
         #expect(CBv2ReplayComparator.compareTokens(concurrentOut, reversedOut).isEmpty)
+        func hasStepDifference(_ differences: [CBv2ReplayDifference]) -> Bool {
+            differences.contains { difference in
+                switch difference {
+                case .stepMismatch, .stepCount: return true
+                default: return false
+                }
+            }
+        }
         #expect(
-            CBv2ReplayComparator.compare(concurrentOut, delayedOut).isEmpty == false,
-            "different arrival schedules must still produce distinct step transcripts")
+            hasStepDifference(CBv2ReplayComparator.compare(concurrentOut, delayedOut)),
+            "different arrival schedules must produce distinct step snapshots")
         #expect(
-            CBv2ReplayComparator.compare(concurrentOut, reversedOut).isEmpty == false,
-            "reversed arrival order must still produce distinct step transcripts")
+            hasStepDifference(CBv2ReplayComparator.compare(concurrentOut, reversedOut)),
+            "reversed arrival order must produce distinct step snapshots")
     }
 
     @Test("tiny model fixed-seed sampled replay repeats exactly")
