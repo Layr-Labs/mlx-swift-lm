@@ -191,8 +191,13 @@ final class CBv2ConcurrencyIsolationFuzzTests: XCTestCase {
                         "\(note): billed as streamed")
                 }
             }
-            let released = await cbv2SchedWait { harness.backend.liveStates == 0 }
-            XCTAssertTrue(released, "seed \(seed): every KV state released")
+            let released = await cbv2SchedWait {
+                let cap = harness.engine.capacity()
+                return harness.backend.liveStates == 0
+                    && cap.activeRequests == 0
+                    && cap.waitingRequests == 0
+            }
+            XCTAssertTrue(released, "seed \(seed): every KV state released and engine idle")
             let idle = harness.engine.capacity()
             XCTAssertEqual(idle.activeRequests, 0, "seed \(seed)")
             XCTAssertEqual(idle.waitingRequests, 0, "seed \(seed)")
