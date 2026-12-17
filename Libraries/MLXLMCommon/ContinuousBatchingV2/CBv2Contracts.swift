@@ -1061,6 +1061,16 @@ public struct CBv2SchedulerConfig: Sendable {
     /// Overridable via `DARKBLOOM_CBV2_FINISHING_LANE_MAX_TOKENS`.
     public var finishingLaneMaxTokens: Int =
         CBv2SchedulerConfig.envFinishingLaneMaxTokens
+    /// Keep chained decode on its overlap path while waiting rows cannot be
+    /// admitted this plan: every waiter paused, or the head waiter
+    /// cancel-pending or holding unconfirmed samples, or prompt work deferred
+    /// by `decodeStepsBetweenPrefillChunks` or a zero
+    /// `mixedStepPrefillTokenCap`, or decode rows filling the step budget.
+    /// The same pure-decode plan runs; only the host-sync overlap is kept.
+    /// On by default; `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS=0` (also
+    /// `false/no/off`) turns it off; a host may also set it here.
+    public var chainPastDeferredWaiters: Bool =
+        CBv2SchedulerConfig.envChainPastDeferredWaiters
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1144,6 +1154,21 @@ public struct CBv2SchedulerConfig: Sendable {
             let parsed = Int(raw)
         else { return defaultFinishingLaneMaxTokens }
         return max(0, parsed)
+    }
+
+    /// `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`: on by default; `0`,
+    /// `false`, `no` or `off` (trimmed, any case) turns
+    /// `chainPastDeferredWaiters` off. Read once per process.
+    public static let envChainPastDeferredWaiters = chainPastDeferredWaitersOn(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func chainPastDeferredWaitersOn(environment: [String: String]) -> Bool {
+        guard
+            let raw = environment["DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return true }
+        return !["0", "false", "no", "off"].contains(raw)
     }
 
     /// A request's ordinary chunk cap. First-token projection prices a
