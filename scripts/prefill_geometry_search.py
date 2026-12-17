@@ -208,17 +208,21 @@ def plan_chunks(
     *,
     solo: bool = True,
     alignment: int | None = None,
+    stripe_fits_capacity: bool = True,
 ) -> list[int]:
     """Return the forward chunk lengths the base scheduler gives a text prompt.
 
     ``solo`` selects the widened solo stripe when armed; in company the plain
-    ``prefillChunkSize`` is used. ``alignment`` models the optional fixed-grid
-    model capability, which cuts at multiples of alignment and the prompt end.
+    ``prefillChunkSize`` is used. This mirrors the uncapacitated text path;
+    ``stripe_fits_capacity=False`` models the scheduler's one-shot capacity
+    fallback that shrinks a striped solo chunk back to the plain chunk.
+    ``alignment`` models the optional fixed-grid model capability, which cuts
+    at multiples of alignment and the prompt end.
     """
-    if not isinstance(prompt_tokens, int) or prompt_tokens <= 0:
+    if type(prompt_tokens) is not int or prompt_tokens <= 0:
         raise GeometrySearchError("prompt_tokens must be a positive integer")
     if alignment is not None:
-        if alignment <= 0:
+        if type(alignment) is not int or alignment <= 0:
             raise GeometrySearchError("alignment must be positive")
         cuts: list[int] = []
         start = 0
@@ -228,7 +232,10 @@ def plan_chunks(
             start = end
         return cuts
     canonical = geometry.canonical
-    cap = canonical.solo_chunk if solo else canonical.prefill_chunk
+    if solo and canonical.solo_stripe is not None and not stripe_fits_capacity:
+        cap = canonical.prefill_chunk
+    else:
+        cap = canonical.solo_chunk if solo else canonical.prefill_chunk
     cuts = []
     start = 0
     while start < prompt_tokens:
@@ -236,6 +243,18 @@ def plan_chunks(
         cuts.append(n)
         start += n
     return cuts
+
+
+def partition_signature(
+    geometry: Geometry,
+    prompt_lengths: Sequence[int],
+    *,
+    solo: bool = True,
+) -> tuple[tuple[int, ...], ...]:
+    parts: list[tuple[int, ...]] = []
+    for prompt_tokens in prompt_lengths:
+        parts.append(tuple(plan_chunks(prompt_tokens, geometry, solo=solo)))
+    return tuple(parts)
 
 
 @dataclass(frozen=True)
@@ -248,12 +267,14 @@ class Observation:
     kind: str = "receipt"
 
     def __post_init__(self) -> None:
-        if self.prompt_tokens <= 0:
-            raise GeometrySearchError("observation prompt_tokens must be positive")
+        if type(self.prompt_tokens) is not int or self.prompt_tokens <= 0:
+            raise GeometrySearchError("observation prompt_tokens must be a positive integer")
         if not math.isfinite(self.prefill_ms) or self.prefill_ms <= 0:
             raise GeometrySearchError("observation prefill_ms must be finite and positive")
-        if self.peak_memory_bytes is not None and self.peak_memory_bytes < 0:
-            raise GeometrySearchError("peak_memory_bytes cannot be negative")
+        if self.peak_memory_bytes is not None and (
+            type(self.peak_memory_bytes) is not int or self.peak_memory_bytes <= 0
+        ):
+            raise GeometrySearchError("peak_memory_bytes must be a positive integer or None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -266,46 +287,164 @@ class Observation:
         }
 
 
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise GeometrySearchError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise GeometrySearchError(f"non-finite JSON constant: {value}")
+
+
+def _check_json_finite(value: Any) -> None:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise GeometrySearchError("non-finite JSON number")
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_json_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_json_finite(item)
+
+
+def strict_json_loads(text: str, source: str = "json") -> Any:
+    try:
+        data = json.loads(
+            text,
+            object_pairs_hook=_strict_object_pairs,
+            parse_constant=_reject_json_constant,
+        )
+    except GeometrySearchError as exc:
+        raise GeometrySearchError(f"{source}: {exc}") from exc
+    except (json.JSONDecodeError, ValueError, OverflowError) as exc:
+        raise GeometrySearchError(f"{source}: invalid JSON: {exc}") from exc
+    try:
+        _check_json_finite(data)
+    except GeometrySearchError as exc:
+        raise GeometrySearchError(f"{source}: {exc}") from exc
+    return data
+
+
+def _require_string(data: dict[str, Any], field: str, source: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str) or not value:
+        raise GeometrySearchError(f"{source}: missing or invalid string {field}")
+    return value
+
+
+def _require_hex(data: dict[str, Any], field: str, source: str,
+                 minimum: int, maximum: int) -> str:
+    value = data.get(field)
+    if (
+        not isinstance(value, str)
+        or not (minimum <= len(value) <= maximum)
+        or any(ch not in "0123456789abcdef" for ch in value)
+    ):
+        raise GeometrySearchError(f"{source}: invalid provenance {field}")
+    return value
+
+
+def _is_strict_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _is_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value))
+
+
 def observation_from_receipt(data: Any, source: str = "receipt") -> Observation:
-    """Validate and convert a BenchCBv2 campaign receipt into an observation."""
+    """Validate and convert a prefill BenchCBv2 campaign receipt.
+
+    Requires the full CampaignReceipt provenance and strict JSON types, and
+    only accepts the prefill profile with MTP disabled: a decode/full profile
+    receipt or an MTP receipt does not isolate prefill timing.
+    """
     if not isinstance(data, dict):
         raise GeometrySearchError(f"{source}: receipt is not an object")
-    if data.get("schemaVersion") != 2:
+    if not _is_strict_int(data.get("schemaVersion")) or data["schemaVersion"] != 2:
         raise GeometrySearchError(f"{source}: unsupported receipt schema")
+    if data.get("profile") != "prefill":
+        raise GeometrySearchError(f"{source}: receipt profile must be prefill")
+    if not _is_strict_int(data.get("mtpDepth")) or data["mtpDepth"] != 0:
+        raise GeometrySearchError(f"{source}: receipt mtpDepth must be 0")
+    if data.get("outputParity") is not None or data.get("verificationRoute") is not None:
+        raise GeometrySearchError(f"{source}: prefill receipt cannot claim parity metadata")
+    _require_string(data, "modelPath", source)
+    _require_hex(data, "modelRevision", source, 40, 64)
+    _require_hex(data, "sourceRevision", source, 7, 64)
+    _require_hex(data, "mlxSwiftRevision", source, 40, 64)
+    _require_hex(data, "promptSHA256", source, 64, 64)
+    if not isinstance(data.get("generatedText"), str):
+        raise GeometrySearchError(f"{source}: missing or invalid string generatedText")
+    owner = _require_string(data, "gpuLockOwner", source)
+    if not owner.strip():
+        raise GeometrySearchError(f"{source}: empty gpuLockOwner")
+    route_summary = data.get("routeSummary")
+    if not isinstance(route_summary, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in route_summary.items()
+    ):
+        raise GeometrySearchError(f"{source}: missing or invalid routeSummary")
+    prompt_ids = data.get("promptTokenIDs")
+    if (
+        not isinstance(prompt_ids, list)
+        or not all(_is_strict_int(token) for token in prompt_ids)
+        or not (80 <= len(prompt_ids) <= 70_000)
+    ):
+        raise GeometrySearchError(f"{source}: invalid promptTokenIDs")
+    generated_ids = data.get("generatedTokenIDs")
+    if (
+        not isinstance(generated_ids, list)
+        or not all(_is_strict_int(token) for token in generated_ids)
+    ):
+        raise GeometrySearchError(f"{source}: invalid generatedTokenIDs")
+    requested = data.get("requestedGeneratedTokens")
+    if not _is_strict_int(requested) or requested != 1_024:
+        raise GeometrySearchError(f"{source}: requestedGeneratedTokens must be 1024")
+    if len(generated_ids) != requested:
+        raise GeometrySearchError(f"{source}: generatedTokenIDs length mismatch")
     phase = data.get("phaseMetrics")
     if not isinstance(phase, dict):
         raise GeometrySearchError(f"{source}: missing phaseMetrics")
-    try:
-        prompt_tokens = int(phase["promptTokens"])
-        submitted = float(phase["submittedAt"])
-        first = float(phase["firstTokenAt"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise GeometrySearchError(f"{source}: invalid phaseMetrics: {exc}") from exc
-    if not (math.isfinite(submitted) and math.isfinite(first) and first > submitted):
-        raise GeometrySearchError(f"{source}: non-positive prefill duration")
-    try:
-        chunk = int(data["prefillChunk"])
-        raw_stripe = data.get("soloStripe")
-        stripe = None if raw_stripe is None else int(raw_stripe)
-    except (KeyError, TypeError, ValueError) as exc:
-        raise GeometrySearchError(f"{source}: invalid geometry: {exc}") from exc
-    peak = data.get("peakMemoryBytes")
-    if peak is not None:
-        try:
-            peak = int(peak)
-        except (TypeError, ValueError) as exc:
-            raise GeometrySearchError(f"{source}: invalid peakMemoryBytes") from exc
+    prompt_tokens = phase.get("promptTokens")
+    submitted = phase.get("submittedAt")
+    first = phase.get("firstTokenAt")
+    last = phase.get("lastTokenAt")
     generated = phase.get("generatedTokens")
-    if generated is not None:
-        try:
-            if int(generated) < 1:
-                raise GeometrySearchError(f"{source}: generatedTokens must be >= 1")
-        except (TypeError, ValueError) as exc:
-            raise GeometrySearchError(f"{source}: invalid generatedTokens") from exc
+    if not _is_strict_int(prompt_tokens) or prompt_tokens <= 0:
+        raise GeometrySearchError(f"{source}: invalid phaseMetrics promptTokens")
+    if prompt_tokens != len(prompt_ids):
+        raise GeometrySearchError(f"{source}: phaseMetrics promptTokens mismatch")
+    if not (_is_finite_number(submitted) and _is_finite_number(first)
+            and _is_finite_number(last)):
+        raise GeometrySearchError(f"{source}: invalid phaseMetrics times")
+    submitted_f = float(submitted)
+    first_f = float(first)
+    last_f = float(last)
+    if first_f <= submitted_f:
+        raise GeometrySearchError(f"{source}: non-positive prefill duration")
+    if last_f < first_f:
+        raise GeometrySearchError(f"{source}: lastTokenAt precedes firstTokenAt")
+    if not _is_strict_int(generated) or generated != len(generated_ids):
+        raise GeometrySearchError(f"{source}: phaseMetrics generatedTokens mismatch")
+    chunk = data.get("prefillChunk")
+    if not _is_strict_int(chunk) or chunk <= 0:
+        raise GeometrySearchError(f"{source}: prefillChunk must be a positive integer")
+    raw_stripe = data.get("soloStripe")
+    if raw_stripe is not None and (not _is_strict_int(raw_stripe) or raw_stripe <= 0):
+        raise GeometrySearchError(f"{source}: soloStripe must be a positive integer or null")
+    peak = data.get("peakMemoryBytes")
+    if not _is_strict_int(peak) or peak <= 0:
+        raise GeometrySearchError(f"{source}: peakMemoryBytes must be a positive integer")
     return Observation(
-        geometry=Geometry(chunk, stripe).canonical,
+        geometry=Geometry(chunk, raw_stripe).canonical,
         prompt_tokens=prompt_tokens,
-        prefill_ms=(first - submitted) * 1000.0,
+        prefill_ms=(first_f - submitted_f) * 1000.0,
         peak_memory_bytes=peak,
         source=source,
         kind="receipt",
@@ -326,13 +465,13 @@ def load_receipts(paths: Sequence[str]) -> tuple[list[Observation], list[str]]:
             raise GeometrySearchError(f"receipt path does not exist: {raw}")
     for file in files:
         try:
-            data = json.loads(file.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
-            errors.append(f"{file}: {exc}")
+            data = strict_json_loads(file.read_text(), source=str(file))
+        except (OSError, GeometrySearchError, OverflowError) as exc:
+            errors.append(str(exc))
             continue
         try:
             observations.append(observation_from_receipt(data, source=str(file)))
-        except GeometrySearchError as exc:
+        except (GeometrySearchError, OverflowError) as exc:
             errors.append(str(exc))
     return observations, errors
 
@@ -539,6 +678,8 @@ class MemoryModel:
     slope_bytes_per_solo_chunk_token: float
     points: int
     r_squared: float | None
+    min_observed_x: int
+    max_observed_x: int
 
     def predict_bytes(self, geometry: Geometry, prompt_tokens: int) -> float:
         canonical = geometry.canonical
@@ -549,6 +690,11 @@ class MemoryModel:
             * prompt_tokens
         )
         return max(0.0, value)
+
+    def extrapolates(self, geometry: Geometry, prompt_tokens: int) -> bool:
+        canonical = geometry.canonical
+        x = canonical.solo_chunk * prompt_tokens
+        return not (self.min_observed_x <= x <= self.max_observed_x)
 
     def max_solo_chunk(self, budget_bytes: float, prompt_tokens: Sequence[int]) -> int:
         if not prompt_tokens:
@@ -569,6 +715,10 @@ class MemoryModel:
             "slopeBytesPerSoloChunkToken": self.slope_bytes_per_solo_chunk_token,
             "points": self.points,
             "rSquared": self.r_squared,
+            "observedSoloChunkTimesTokensRange": {
+                "min": self.min_observed_x,
+                "max": self.max_observed_x,
+            },
             "formula": "peakBytes ~ intercept + slope * soloChunk * promptTokens",
         }
 
@@ -578,6 +728,8 @@ def fit_memory_model(observations: Sequence[Observation]) -> MemoryModel | None:
     for obs in observations:
         if obs.peak_memory_bytes is None:
             continue
+        if obs.peak_memory_bytes <= 0:
+            raise GeometrySearchError("memory observations require positive peakMemoryBytes")
         x = obs.geometry.canonical.solo_chunk * obs.prompt_tokens
         grouped.setdefault(x, []).append(obs.peak_memory_bytes)
     points = [(x, statistics.median(values)) for x, values in sorted(grouped.items())]
@@ -596,11 +748,16 @@ def fit_memory_model(observations: Sequence[Observation]) -> MemoryModel | None:
     slope = (n * sxy - sx * sy) / denom
     intercept = (sy - slope * sx) / n
     slope = max(0.0, slope)
+    if intercept < 0.0 and sxx > 0.0:
+        intercept = 0.0
+        slope = max(0.0, sum(x * y for x, y in zip(xs, ys)) / sxx)
     predictions = [intercept + slope * x for x in xs]
     ss_tot = sum((y - statistics.fmean(ys)) ** 2 for y in ys)
     ss_res = sum((y - p) ** 2 for y, p in zip(ys, predictions))
     r_squared = None if ss_tot <= 1e-12 else 1.0 - ss_res / ss_tot
-    return MemoryModel(intercept, slope, n, r_squared)
+    return MemoryModel(
+        intercept, slope, n, r_squared, min(int(x) for x in xs), max(int(x) for x in xs)
+    )
 
 
 @dataclass(frozen=True)
@@ -630,6 +787,7 @@ class ObjectivePrediction:
     per_prompt: tuple[PerPromptPrediction, ...]
     memory_bytes: float | None
     memory_eligible: bool | None
+    memory_extrapolated: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -638,6 +796,7 @@ class ObjectivePrediction:
             "predictedSigmaLog": self.sigma_log,
             "perPrompt": [p.to_dict() for p in self.per_prompt],
             "memoryEligible": self.memory_eligible,
+            "memoryExtrapolated": self.memory_extrapolated,
         }
         if self.memory_bytes is not None:
             data["predictedPeakMemoryBytes"] = self.memory_bytes
@@ -670,9 +829,13 @@ def evaluate_prediction(
         var_total += (weight * sigma) ** 2
     memory_bytes = None
     memory_eligible = None
+    memory_extrapolated = None
     if memory_model is not None:
         memory_bytes = max(
             memory_model.predict_bytes(geometry, prompt) for prompt in prompt_lengths
+        )
+        memory_extrapolated = any(
+            memory_model.extrapolates(geometry, prompt) for prompt in prompt_lengths
         )
         if memory_budget_bytes is not None:
             memory_eligible = memory_bytes <= memory_budget_bytes
@@ -684,16 +847,23 @@ def evaluate_prediction(
         per_prompt=tuple(per_prompt),
         memory_bytes=memory_bytes,
         memory_eligible=memory_eligible,
+        memory_extrapolated=memory_extrapolated,
     )
 
 
 def normalize_weights(count: int, raw: Sequence[float] | None) -> list[float]:
+    if count <= 0:
+        raise GeometrySearchError("prompt lengths must be non-empty")
     if raw is None:
         weights = [1.0] * count
     else:
         if len(raw) != count:
             raise GeometrySearchError("prompt weights must match prompt lengths")
-        weights = [float(w) for w in raw]
+        weights = []
+        for value in raw:
+            if type(value) not in (int, float) or not math.isfinite(float(value)):
+                raise GeometrySearchError("prompt weights must be finite numbers")
+            weights.append(float(value))
         if any(w < 0 for w in weights) or sum(weights) <= 0:
             raise GeometrySearchError("prompt weights must be non-negative with a positive sum")
     total = sum(weights)
@@ -926,16 +1096,42 @@ def propose_geometries(
     count: int,
     min_separation_log2: float,
 ) -> list[dict[str, Any]]:
+    """Rank next solo-campaign measurements by expected improvement.
+
+    BenchCBv2 campaign mode runs a single request, so it measures the solo
+    partition only: two geometries with the same ``plan_chunks`` solo cuts
+    are the same experiment. Candidates whose solo partition is already
+    observed are excluded, and each proposal has a distinct solo partition.
+    A company chunk axis below the solo stripe is not measured by this arm.
+    """
     if count <= 0:
         return []
     observed = {obs.geometry.canonical for obs in observations}
+    observed_partitions = {
+        partition_signature(geometry, prompt_lengths, solo=True) for geometry in observed
+    }
     incumbent_log = ranked_lattice[0][0] if ranked_lattice else None
     if incumbent_log is None:
         raise GeometrySearchError("no feasible geometry to score proposals against")
-    scored: list[tuple[float, float, Geometry, ObjectivePrediction]] = []
+    by_partition: dict[tuple[tuple[int, ...], ...], list[Geometry]] = {}
     for _, geometry in ranked_lattice:
-        if geometry.canonical in observed:
+        canonical = geometry.canonical
+        if canonical in observed:
             continue
+        signature = partition_signature(canonical, prompt_lengths, solo=True)
+        if signature in observed_partitions:
+            continue
+        by_partition.setdefault(signature, []).append(canonical)
+    representatives: dict[tuple[tuple[int, ...], ...], Geometry] = {}
+    for signature, geometries in by_partition.items():
+        unique = sorted(
+            set(geometries),
+            key=lambda g: (g.prefill_chunk, g.solo_stripe or 0),
+        )
+        stripe_off = [g for g in unique if not g.stripe_on]
+        representatives[signature] = stripe_off[0] if stripe_off else unique[0]
+    scored: list[tuple[float, float, Geometry, ObjectivePrediction]] = []
+    for signature, geometry in representatives.items():
         prediction = evaluate_prediction(
             gp, geometry, prompt_lengths, weights, memory_model, memory_budget_bytes
         )
@@ -945,9 +1141,13 @@ def propose_geometries(
         scored.append((ei, prediction.mean_ms, geometry, prediction))
     scored.sort(key=lambda row: (-row[0], row[1], row[2].prefill_chunk, row[2].solo_stripe or 0))
     chosen: list[tuple[Geometry, ObjectivePrediction, float]] = []
+    chosen_partitions: set[tuple[tuple[int, ...], ...]] = set()
     for ei, mean_ms, geometry, prediction in scored:
         if len(chosen) >= count:
             break
+        signature = partition_signature(geometry, prompt_lengths, solo=True)
+        if signature in chosen_partitions:
+            continue
         if any(
             math.hypot(
                 math.log2(geometry.prefill_chunk) - math.log2(other.prefill_chunk),
@@ -957,6 +1157,7 @@ def propose_geometries(
         ):
             continue
         chosen.append((geometry, prediction, ei))
+        chosen_partitions.add(signature)
     if len(chosen) < count:
         used = {g.canonical for g, _, _ in chosen}
         for ei, mean_ms, geometry, prediction in scored:
@@ -964,19 +1165,29 @@ def propose_geometries(
                 break
             if geometry.canonical in used:
                 continue
+            signature = partition_signature(geometry, prompt_lengths, solo=True)
+            if signature in chosen_partitions:
+                continue
             chosen.append((geometry, prediction, ei))
+            chosen_partitions.add(signature)
             used.add(geometry.canonical)
     proposals = []
     for geometry, prediction, ei in chosen:
+        partitions = partition_signature(geometry, prompt_lengths, solo=True)
         proposals.append({
             "geometry": geometry.canonical.to_dict(),
             "expectedImprovementLogMs": ei,
-            "expectedRelativeImprovementPct": (math.exp(ei) - 1.0) * 100.0,
             "predictedMeanMs": prediction.mean_ms,
             "predictedSigmaLog": prediction.sigma_log,
             "supportDistanceLog2": support_distance_log2(geometry, observations),
+            "soloPartitions": {
+                str(prompt): list(cuts)
+                for prompt, cuts in zip(prompt_lengths, partitions)
+            },
+            "companyChunkAxisMeasuredBySoloCampaign": False,
             "predictedPeakMemoryBytes": prediction.memory_bytes,
             "memoryEligible": prediction.memory_eligible,
+            "memoryExtrapolated": prediction.memory_extrapolated,
         })
     return proposals
 
@@ -1079,9 +1290,19 @@ def search(
     objectives = list(prompt_lengths) if prompt_lengths is not None else available_prompts
     if not objectives:
         raise GeometrySearchError("objective prompt lengths are empty")
+    for objective in objectives:
+        if type(objective) is not int or objective <= 0:
+            raise GeometrySearchError("objective prompt lengths must be positive integers")
     if len(set(objectives)) != len(objectives):
         raise GeometrySearchError("objective prompt lengths must be unique")
     weights = normalize_weights(len(objectives), prompt_weights)
+    if memory_budget_gib is not None:
+        if (
+            type(memory_budget_gib) not in (int, float)
+            or not math.isfinite(float(memory_budget_gib))
+            or memory_budget_gib < 0
+        ):
+            raise GeometrySearchError("memory budget must be a finite non-negative GiB value")
     budget_bytes = None if memory_budget_gib is None else memory_budget_gib * GIB
     gp = GPModel(aggregated)
     memory_model = fit_memory_model(aggregated)
@@ -1217,6 +1438,7 @@ def search(
         "caveats": [
             "Offline surrogate, not a throughput measurement; hardware/GPU run is UNRUN until a T3-HW lane executes the emitted commands.",
             "A stripe at or below prefillChunkSize is ignored by the parent scheduler and canonicalises to stripe=off.",
+            "BenchCBv2 campaign mode runs one request: proposals are deduplicated by the actual solo plan_chunks partition and only measure the solo chunk axis; a company chunk axis below the solo stripe needs a separate concurrent/mixed-step arm.",
             "Prompt partition changes can alter numerics on recurrent/fixed-grid models; no default, switch or serving profile is changed here.",
         ],
     }
@@ -1406,8 +1628,9 @@ def campaign(
             if not receipt_path.is_file():
                 raise GeometrySearchError(f"benchmark did not write receipt {receipt_path}")
             try:
-                data = json.loads(receipt_path.read_text())
-            except (OSError, json.JSONDecodeError) as exc:
+                data = strict_json_loads(
+                    receipt_path.read_text(), source=str(receipt_path))
+            except (OSError, GeometrySearchError, OverflowError) as exc:
                 raise GeometrySearchError(f"invalid receipt {receipt_path}: {exc}") from exc
             obs = observation_from_receipt(data, source=str(receipt_path))
             if obs.geometry.canonical != geometry.canonical:
@@ -1553,6 +1776,7 @@ def self_test() -> None:
     assert plan_chunks(8192, Geometry(512, 2048)) == [2048, 2048, 2048, 2048]
     assert plan_chunks(600, Geometry(512, None), solo=False) == [512, 88]
     assert plan_chunks(600, Geometry(512, None), alignment=256) == [256, 256, 88]
+    assert plan_chunks(4096, Geometry(512, 2048), stripe_fits_capacity=False) == [512] * 8
     assert Geometry(512, 512).canonical == Geometry(512, None)
     obs = historical_observations()
     assert len(obs) == sum(len(v) for v in HISTORICAL_PREFILL_MS.values())
@@ -1604,14 +1828,22 @@ def cmd_search(args: argparse.Namespace) -> int:
     if not observations:
         raise GeometrySearchError(
             "no observations: pass --receipts and/or --historical-qwen36-a3b")
-    prompt_lengths = (
-        None if args.prompt_lengths is None
-        else [int(x) for x in args.prompt_lengths.split(",") if x.strip()]
-    )
-    prompt_weights = (
-        None if args.prompt_weights is None
-        else [float(x) for x in args.prompt_weights.split(",") if x.strip()]
-    )
+    try:
+        prompt_lengths = (
+            None if args.prompt_lengths is None
+            else [int(x.strip()) for x in args.prompt_lengths.split(",") if x.strip()]
+        )
+        prompt_weights = (
+            None if args.prompt_weights is None
+            else [float(x.strip()) for x in args.prompt_weights.split(",") if x.strip()]
+        )
+    except ValueError as exc:
+        raise GeometrySearchError(
+            f"invalid --prompt-lengths/--prompt-weights: {exc}") from exc
+    if args.prompt_lengths is not None and prompt_lengths == []:
+        raise GeometrySearchError("objective prompt lengths are empty")
+    if args.prompt_weights is not None and prompt_weights == []:
+        raise GeometrySearchError("prompt weights are empty")
     domain = SearchDomain(
         granularity=args.granularity,
         chunk_min=args.chunk_min,

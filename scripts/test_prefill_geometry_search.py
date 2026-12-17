@@ -31,9 +31,16 @@ def make_receipt(
     submitted = 10.0
     data = {
         "schemaVersion": schema,
-        "prefillChunk": chunk,
-        "soloStripe": stripe,
-        "peakMemoryBytes": peak,
+        "modelPath": "/path/to/model",
+        "modelRevision": "0" * 40,
+        "sourceRevision": "abcdef0",
+        "mlxSwiftRevision": pgs.BASE_COMMIT,
+        "profile": "prefill",
+        "promptSHA256": "a" * 64,
+        "promptTokenIDs": list(range(prompt_tokens)),
+        "generatedTokenIDs": [0] * generated,
+        "requestedGeneratedTokens": 1024,
+        "generatedText": "",
         "phaseMetrics": {
             "promptTokens": prompt_tokens,
             "submittedAt": submitted,
@@ -41,6 +48,12 @@ def make_receipt(
             "lastTokenAt": submitted + prefill_ms / 1000.0 + 1.0,
             "generatedTokens": generated,
         },
+        "prefillChunk": chunk,
+        "soloStripe": stripe,
+        "mtpDepth": 0,
+        "routeSummary": {},
+        "gpuLockOwner": "lane",
+        "peakMemoryBytes": peak,
     }
     return data
 
@@ -114,6 +127,21 @@ class ChunkPlanTests(unittest.TestCase):
                 if len(cuts) > 1:
                     self.assertTrue(all(cut == geometry.solo_chunk for cut in cuts[:-1]))
 
+    def test_capacity_stripe_fallback_degrades_to_plain_chunk(self) -> None:
+        self.assertEqual(
+            pgs.plan_chunks(4096, pgs.Geometry(512, 2048)),
+            [2048, 2048],
+        )
+        self.assertEqual(
+            pgs.plan_chunks(4096, pgs.Geometry(512, 2048), stripe_fits_capacity=False),
+            [512] * 8,
+        )
+        self.assertEqual(
+            pgs.plan_chunks(4096, pgs.Geometry(512, 2048), solo=False,
+                            stripe_fits_capacity=False),
+            [512] * 8,
+        )
+
     def test_invalid_prompt_or_alignment_rejected(self) -> None:
         with self.assertRaises(pgs.GeometrySearchError):
             pgs.plan_chunks(0, pgs.Geometry(512))
@@ -170,14 +198,58 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(obs.source, "r.json")
 
     def test_invalid_receipts_rejected(self) -> None:
+        base = make_receipt()
+        missing_peak = dict(base)
+        del missing_peak["peakMemoryBytes"]
+        missing_rev = dict(base)
+        del missing_rev["modelRevision"]
+        missing_ids = dict(base)
+        del missing_ids["promptTokenIDs"]
+        bad_phase = {**make_receipt()["phaseMetrics"], "firstTokenAt": 10.0}
         bad_payloads = [
             "not an object",
             make_receipt(schema=1),
-            {**make_receipt(), "phaseMetrics": None},
-            {**make_receipt(), "prefillChunk": 0},
-            {**make_receipt(), "peakMemoryBytes": "big"},
-            {**make_receipt(), "phaseMetrics": {**make_receipt()["phaseMetrics"],
-                                                "firstTokenAt": 10.0}},
+            {**base, "schemaVersion": True},
+            {**base, "schemaVersion": 2.0},
+            {**base, "profile": "decode"},
+            {**base, "profile": "full"},
+            {**base, "profile": "stock"},
+            {**base, "mtpDepth": 1},
+            {**base, "mtpDepth": 0.0},
+            {**base, "outputParity": "fast"},
+            {**base, "verificationRoute": "route"},
+            {**base, "phaseMetrics": None},
+            {**base, "phaseMetrics": {**base["phaseMetrics"],
+                                      "submittedAt": True}},
+            {**base, "phaseMetrics": {**base["phaseMetrics"],
+                                      "firstTokenAt": float("inf")}},
+            {**base, "phaseMetrics": bad_phase},
+            {**base, "phaseMetrics": {**base["phaseMetrics"], "promptTokens": 8191}},
+            {**base, "phaseMetrics": {**base["phaseMetrics"], "generatedTokens": 1}},
+            {**base, "prefillChunk": 0},
+            {**base, "prefillChunk": "1024"},
+            {**base, "prefillChunk": 1024.9},
+            {**base, "prefillChunk": True},
+            {**base, "soloStripe": 0},
+            {**base, "soloStripe": "2048"},
+            {**base, "soloStripe": 2048.0},
+            {**base, "peakMemoryBytes": "big"},
+            {**base, "peakMemoryBytes": "10"},
+            {**base, "peakMemoryBytes": True},
+            {**base, "peakMemoryBytes": 10.5},
+            {**base, "peakMemoryBytes": 0},
+            {**base, "peakMemoryBytes": None},
+            missing_peak,
+            missing_rev,
+            {**base, "modelRevision": "short"},
+            {**base, "modelRevision": "g" * 40},
+            {**base, "promptSHA256": "A" * 64},
+            {**base, "gpuLockOwner": "   "},
+            {**base, "routeSummary": {"mtp": 1}},
+            missing_ids,
+            {**base, "promptTokenIDs": list(range(8191))},
+            {**base, "requestedGeneratedTokens": 1023},
+            {**base, "generatedTokenIDs": [0] * 1023},
         ]
         for payload in bad_payloads:
             with self.subTest(payload=payload):
@@ -185,17 +257,38 @@ class ReceiptTests(unittest.TestCase):
                     pgs.observation_from_receipt(payload)
         with self.assertRaises(pgs.GeometrySearchError):
             pgs.observation_from_receipt(make_receipt(generated=0))
+        with self.assertRaises(pgs.GeometrySearchError):
+            pgs.Observation(pgs.Geometry(512), 1000, 10.0, 0, "s", "x")
+        with self.assertRaises(pgs.GeometrySearchError):
+            pgs.Observation(pgs.Geometry(512), 1000, 10.0, -1, "s", "x")
+
+    def test_strict_json_rejects_duplicate_keys_and_nonfinite_numbers(self) -> None:
+        with self.assertRaises(pgs.GeometrySearchError) as duplicate:
+            pgs.strict_json_loads(
+                '{"schemaVersion": 2, "schemaVersion": 2}', source="dup")
+        self.assertIn("duplicate", str(duplicate.exception))
+        for text in ('{"x": Infinity}', '{"x": NaN}', '{"x": 1e999}'):
+            with self.subTest(text=text):
+                with self.assertRaises(pgs.GeometrySearchError):
+                    pgs.strict_json_loads(text, source="bad")
 
     def test_load_receipts_directory_collects_valid_and_reports_bad(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "good.json").write_text(json.dumps(make_receipt(chunk=2048)))
+            valid_json = json.dumps(make_receipt(chunk=2048))
+            (root / "good.json").write_text(valid_json)
             (root / "bad.json").write_text(json.dumps({"schemaVersion": 2}))
             (root / "junk.json").write_text("not json")
+            (root / "duplicate.json").write_text(
+                '{"schemaVersion": 2, "schemaVersion": 2}')
+            (root / "overflow.json").write_text(
+                valid_json.replace('"submittedAt": 10.0', '"submittedAt": 1e999'))
+            (root / "infinity.json").write_text(
+                valid_json.replace('"submittedAt": 10.0', '"submittedAt": Infinity'))
             observations, errors = pgs.load_receipts([str(root)])
             self.assertEqual(len(observations), 1)
             self.assertEqual(observations[0].geometry, pgs.Geometry(2048, None))
-            self.assertEqual(len(errors), 2)
+            self.assertEqual(len(errors), 5)
             with self.assertRaises(pgs.GeometrySearchError):
                 pgs.load_receipts([str(root / "missing")])
 
@@ -246,6 +339,24 @@ class HistoricalAndMemoryTests(unittest.TestCase):
             delta=1.0,
         )
         self.assertEqual(model.max_solo_chunk(int(intercept + slope * 1024 * 2048), [2048]), 1024)
+        self.assertEqual(model.min_observed_x, 1024 * 2048)
+        self.assertEqual(model.max_observed_x, 2048 * 2048)
+        self.assertFalse(model.extrapolates(pgs.Geometry(2048), 2048))
+        self.assertTrue(model.extrapolates(pgs.Geometry(4096), 2048))
+        self.assertTrue(model.extrapolates(pgs.Geometry(2048), 4096))
+        self.assertIn("observedSoloChunkTimesTokensRange", model.to_dict())
+
+    def test_memory_model_keeps_nonnegative_intercept(self) -> None:
+        observations = [
+            pgs.Observation(pgs.Geometry(1024), 2048, 10.0, 1000, "s", "receipt"),
+            pgs.Observation(pgs.Geometry(2048), 2048, 11.0, 2000, "s", "receipt"),
+        ]
+        model = pgs.fit_memory_model(observations)
+        self.assertIsNotNone(model)
+        assert model is not None
+        self.assertGreaterEqual(model.intercept_bytes, 0.0)
+        for geometry in (pgs.Geometry(512), pgs.Geometry(1024), pgs.Geometry(2048)):
+            self.assertGreaterEqual(model.predict_bytes(geometry, 2048), 0.0)
 
     def test_memory_model_needs_two_distinct_points(self) -> None:
         one = pgs.Observation(pgs.Geometry(1024), 2048, 10.0, 1234, "s", "receipt")
@@ -294,6 +405,12 @@ class SurrogateTests(unittest.TestCase):
             pgs.normalize_weights(2, [1])
         with self.assertRaises(pgs.GeometrySearchError):
             pgs.normalize_weights(2, [0, 0])
+        for bad in ([float("nan"), 1.0], [float("inf"), 1.0], ["1", 1.0]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(pgs.GeometrySearchError):
+                    pgs.normalize_weights(2, bad)  # type: ignore[arg-type]
+        with self.assertRaises(pgs.GeometrySearchError):
+            pgs.normalize_weights(0, None)
 
 
 class SearchTests(unittest.TestCase):
@@ -342,11 +459,39 @@ class SearchTests(unittest.TestCase):
         proposals = first["proposals"]
         self.assertEqual(len(proposals), 3)
         observed = {o.geometry.canonical for o in self.observations}
+        observed_signatures = {
+            pgs.partition_signature(g, [8192, 32768], solo=True) for g in observed
+        }
+        proposal_signatures = []
         for proposal in proposals:
             geometry = pgs.Geometry.from_dict(proposal["geometry"])
             self.assertNotIn(geometry.canonical, observed)
             self.assertGreater(proposal["expectedImprovementLogMs"], 0.0)
             self.domain.validate_geometry(geometry)
+            self.assertFalse(proposal["companyChunkAxisMeasuredBySoloCampaign"])
+            self.assertNotIn("expectedRelativeImprovementPct", proposal)
+            signature = pgs.partition_signature(geometry, [8192, 32768], solo=True)
+            self.assertNotIn(signature, observed_signatures)
+            self.assertEqual(
+                proposal["soloPartitions"],
+                {"8192": list(signature[0]), "32768": list(signature[1])},
+            )
+            proposal_signatures.append(signature)
+        self.assertEqual(len(proposal_signatures), len(set(proposal_signatures)))
+
+    def test_proposals_exclude_partition_identical_candidates(self) -> None:
+        domain = pgs.SearchDomain(
+            granularity=512, chunk_min=512, chunk_max=2048, stripe_max=2048
+        )
+        obs = []
+        for chunk in (512, 1024, 1536, 2048):
+            obs.append(
+                pgs.Observation(
+                    pgs.Geometry(chunk), 8192, 100.0 - chunk / 100.0, None, "s", "receipt"
+                )
+            )
+        result = pgs.search(obs, domain=domain, prompt_lengths=[8192], proposals_count=4)
+        self.assertEqual(result["proposals"], [])
 
     def test_search_without_memory_budget_accepts_larger_chunks(self) -> None:
         result = pgs.search(
@@ -360,7 +505,23 @@ class SearchTests(unittest.TestCase):
         self.assertIsNotNone(result["memoryModel"])
         self.assertIsNone(result["best"]["memoryEligible"])
         self.assertIsNotNone(result["best"]["predictedPeakMemoryBytes"])
+        self.assertFalse(result["best"]["memoryExtrapolated"])
         self.assertGreater(result["best"]["geometry"]["soloChunk"], 8192)
+
+    def test_memory_extrapolation_flag_beyond_observed_range(self) -> None:
+        result = pgs.search(
+            self.observations,
+            domain=pgs.SearchDomain(
+                granularity=512, chunk_min=512, chunk_max=32768, stripe_max=32768
+            ),
+            prompt_lengths=[32768],
+            top_k=1,
+            proposals_count=0,
+        )
+        self.assertTrue(result["best"]["memoryExtrapolated"])
+        observed_max = result["memoryModel"]["observedSoloChunkTimesTokensRange"]["max"]
+        self.assertGreater(
+            result["best"]["geometry"]["soloChunk"] * 32768, observed_max)
 
     def test_search_memory_budget_requires_memory_observations(self) -> None:
         observations = [
@@ -388,6 +549,28 @@ class SearchTests(unittest.TestCase):
                 domain=self.domain,
                 prompt_lengths=[8192, 32768],
                 prompt_weights=[1.0],
+            )
+        with self.assertRaises(pgs.GeometrySearchError):
+            pgs.search(
+                self.observations,
+                domain=self.domain,
+                prompt_lengths=[8192, 32768],
+                prompt_weights=[float("nan"), 1.0],
+            )
+        for bad_prompt in ([-1], [0], [8192.0], [True]):
+            with self.subTest(bad_prompt=bad_prompt):
+                with self.assertRaises(pgs.GeometrySearchError):
+                    pgs.search(
+                        self.observations,
+                        domain=self.domain,
+                        prompt_lengths=bad_prompt,  # type: ignore[arg-type]
+                    )
+        with self.assertRaises(pgs.GeometrySearchError):
+            pgs.search(
+                self.observations,
+                domain=self.domain,
+                prompt_lengths=[8192],
+                memory_budget_gib=float("nan"),
             )
         with self.assertRaises(pgs.GeometrySearchError):
             pgs.search([], domain=self.domain)
@@ -481,9 +664,16 @@ prefill_ms = prompt_tokens * (0.01 + 0.02 * (lc - 10.0) ** 2 + 0.01 * (ls - 10.0
 peak = int(prompt_tokens * solo * 30 + 2 * 1024 ** 3)
 data = {
     "schemaVersion": 2,
-    "prefillChunk": chunk,
-    "soloStripe": stripe,
-    "peakMemoryBytes": peak,
+    "modelPath": value("--model"),
+    "modelRevision": value("--model-revision"),
+    "sourceRevision": "abcdef0",
+    "mlxSwiftRevision": value("--mlx-swift-revision"),
+    "profile": "prefill",
+    "promptSHA256": "a" * 64,
+    "promptTokenIDs": list(range(prompt_tokens)),
+    "generatedTokenIDs": [0] * 1024,
+    "requestedGeneratedTokens": 1024,
+    "generatedText": "",
     "phaseMetrics": {
         "promptTokens": prompt_tokens,
         "submittedAt": 100.0,
@@ -491,6 +681,12 @@ data = {
         "lastTokenAt": 101.0 + prefill_ms / 1000.0,
         "generatedTokens": 1024,
     },
+    "prefillChunk": chunk,
+    "soloStripe": stripe,
+    "mtpDepth": 0,
+    "routeSummary": {},
+    "gpuLockOwner": value("--gpu-lock-owner"),
+    "peakMemoryBytes": peak,
 }
 receipt.write_text(json.dumps(data))
 """
@@ -535,7 +731,7 @@ class CampaignTests(unittest.TestCase):
             self.assertGreater(result["bestMeasured"]["speedupVsSeed"], 1.5)
             self.assertIn(result["stopReason"], {
                 "max-geometry-evals", "surrogate-optimum-measured", "converged",
-                "no-feasible-geometry",
+                "no-feasible-geometry", "no-unmeasured-proposals",
             })
             self.assertEqual(result["history"][0]["geometry"]["prefillChunk"], 512)
             self.assertIsNone(result["history"][0]["predictedMeanMs"])
@@ -551,21 +747,11 @@ class CampaignTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake = root / "wrong_bench.py"
-            fake.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "from pathlib import Path\n"
-                "args=sys.argv[1:]\n"
-                "def value(flag): return args[args.index(flag)+1] if flag in args else None\n"
-                "Path(value('--receipt')).write_text(json.dumps({\n"
-                "  'schemaVersion': 2, 'prefillChunk': 512, 'soloStripe': None,\n"
-                "  'peakMemoryBytes': 10,\n"
-                "  'phaseMetrics': {'promptTokens': 2048, 'submittedAt': 1.0,\n"
-                "    'firstTokenAt': 1.1, 'generatedTokens': 1024}}))\n"
-            )
+            fake.write_text(FAKE_BENCH.replace(
+                '"prefillChunk": chunk,', '"prefillChunk": 512,'))
             prompt_file = root / "prompt.txt"
             prompt_file.write_text("2048")
-            with self.assertRaises(pgs.GeometrySearchError):
+            with self.assertRaises(pgs.GeometrySearchError) as context:
                 pgs.campaign(
                     bench_cmd=f"{sys.executable} {fake}",
                     model="/m",
@@ -582,6 +768,7 @@ class CampaignTests(unittest.TestCase):
                     min_improvement_ratio=0.005,
                     patience=1,
                 )
+            self.assertIn("geometry", str(context.exception))
 
     def test_campaign_command_failure_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -666,6 +853,30 @@ class CLITests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 2)
         self.assertIn("no observations", completed.stderr)
+
+    def test_cli_rejects_nan_weights_and_invalid_prompt_lengths(self) -> None:
+        cases = [
+            ["--prompt-weights", "nan,1"],
+            ["--prompt-weights", "abc"],
+            ["--prompt-lengths", "0"],
+            ["--prompt-lengths=-1"],
+            ["--memory-budget-gib", "nan"],
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(ROOT / "scripts" / "prefill_geometry_search.py"),
+                        "search", "--historical-qwen36-a3b",
+                        "--granularity", "512", "--chunk-min", "512",
+                        "--chunk-max", "1024", "--stripe-max", "1024",
+                        *extra,
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn("error:", completed.stderr)
 
 
 if __name__ == "__main__":

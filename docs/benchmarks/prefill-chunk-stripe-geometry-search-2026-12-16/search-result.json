@@ -19,6 +19,7 @@
     },
     "measuredSpeedupVsParent": null,
     "memoryEligible": true,
+    "memoryExtrapolated": false,
     "observedMeanMs": null,
     "perPrompt": [
       {
@@ -45,6 +46,7 @@
   "caveats": [
     "Offline surrogate, not a throughput measurement; hardware/GPU run is UNRUN until a T3-HW lane executes the emitted commands.",
     "A stripe at or below prefillChunkSize is ignored by the parent scheduler and canonicalises to stripe=off.",
+    "BenchCBv2 campaign mode runs one request: proposals are deduplicated by the actual solo plan_chunks partition and only measure the solo chunk axis; a company chunk axis below the solo stripe needs a separate concurrent/mixed-step arm.",
     "Prompt partition changes can alter numerics on recurrent/fixed-grid models; no default, switch or serving profile is changed here."
   ],
   "continuousSearch": {
@@ -97,6 +99,10 @@
   "memoryModel": {
     "formula": "peakBytes ~ intercept + slope * soloChunk * promptTokens",
     "interceptBytes": 23511753740.594593,
+    "observedSoloChunkTimesTokensRange": {
+      "max": 536870912,
+      "min": 67108864
+    },
     "points": 3,
     "rSquared": 0.9992798302093719,
     "slopeBytesPerSoloChunkToken": 29.574054052298134
@@ -291,64 +297,117 @@
   },
   "proposals": [
     {
-      "expectedImprovementLogMs": 0.057128066367754866,
-      "expectedRelativeImprovementPct": 5.8791397281714675,
+      "companyChunkAxisMeasuredBySoloCampaign": false,
+      "expectedImprovementLogMs": 0.006367444358215922,
       "geometry": {
-        "label": "chunk=384,stripe=11136",
-        "prefillChunk": 384,
+        "label": "chunk=11136,stripe=off",
+        "prefillChunk": 11136,
         "soloChunk": 11136,
-        "soloStripe": 11136
+        "soloStripe": null
       },
       "memoryEligible": true,
-      "predictedMeanMs": 4520.813565251833,
+      "memoryExtrapolated": false,
+      "predictedMeanMs": 4060.3609391560703,
       "predictedPeakMemoryBytes": 34303457609.67061,
-      "predictedSigmaLog": 0.25558239701791763,
-      "supportDistanceLog2": 3.4351679794200196
+      "predictedSigmaLog": 0.015960816065443674,
+      "soloPartitions": {
+        "32768": [
+          11136,
+          11136,
+          10496
+        ],
+        "8192": [
+          8192
+        ]
+      },
+      "supportDistanceLog2": 0.626416699194223
     },
     {
-      "expectedImprovementLogMs": 0.05651700013712439,
-      "expectedRelativeImprovementPct": 5.814460325067516,
+      "companyChunkAxisMeasuredBySoloCampaign": false,
+      "expectedImprovementLogMs": 0.00473438192426905,
       "geometry": {
-        "label": "chunk=640,stripe=11136",
-        "prefillChunk": 640,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=8704,stripe=off",
+        "prefillChunk": 8704,
+        "soloChunk": 8704,
+        "soloStripe": null
       },
       "memoryEligible": true,
-      "predictedMeanMs": 4394.619962453964,
-      "predictedPeakMemoryBytes": 34303457609.67061,
-      "predictedSigmaLog": 0.22717945403441825,
-      "supportDistanceLog2": 2.9637642015919496
+      "memoryExtrapolated": false,
+      "predictedMeanMs": 4074.5452241153216,
+      "predictedPeakMemoryBytes": 31946648718.722973,
+      "predictedSigmaLog": 0.01585603331249851,
+      "soloPartitions": {
+        "32768": [
+          8704,
+          8704,
+          8704,
+          6656
+        ],
+        "8192": [
+          8192
+        ]
+      },
+      "supportDistanceLog2": 0.12369113629991454
     },
     {
-      "expectedImprovementLogMs": 0.05620481103699811,
-      "expectedRelativeImprovementPct": 5.7814313598280265,
+      "companyChunkAxisMeasuredBySoloCampaign": false,
+      "expectedImprovementLogMs": 0.002965824693541666,
       "geometry": {
-        "label": "chunk=256,stripe=11136",
-        "prefillChunk": 256,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=6784,stripe=off",
+        "prefillChunk": 6784,
+        "soloChunk": 6784,
+        "soloStripe": null
       },
       "memoryEligible": true,
-      "predictedMeanMs": 4631.385583043141,
-      "predictedPeakMemoryBytes": 34303457609.67061,
-      "predictedSigmaLog": 0.2748960978430984,
-      "supportDistanceLog2": 3.868846459076608
+      "memoryExtrapolated": true,
+      "predictedMeanMs": 4094.7095289670538,
+      "predictedPeakMemoryBytes": 30086010120.60642,
+      "predictedSigmaLog": 0.015797816214850074,
+      "soloPartitions": {
+        "32768": [
+          6784,
+          6784,
+          6784,
+          6784,
+          5632
+        ],
+        "8192": [
+          6784,
+          1408
+        ]
+      },
+      "supportDistanceLog2": 0.38477858320103103
     },
     {
-      "expectedImprovementLogMs": 0.05360292661752867,
-      "expectedRelativeImprovementPct": 5.506558051063215,
+      "companyChunkAxisMeasuredBySoloCampaign": false,
+      "expectedImprovementLogMs": 0.0012248333123253759,
       "geometry": {
-        "label": "chunk=1024,stripe=11136",
-        "prefillChunk": 1024,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=5248,stripe=off",
+        "prefillChunk": 5248,
+        "soloChunk": 5248,
+        "soloStripe": null
       },
       "memoryEligible": true,
-      "predictedMeanMs": 4296.286121137681,
-      "predictedPeakMemoryBytes": 34303457609.67061,
-      "predictedSigmaLog": 0.1971119974270786,
-      "supportDistanceLog2": 2.466188543524633
+      "memoryExtrapolated": true,
+      "predictedMeanMs": 4125.686284663602,
+      "predictedPeakMemoryBytes": 28597499242.113174,
+      "predictedSigmaLog": 0.01552071285145558,
+      "soloPartitions": {
+        "32768": [
+          5248,
+          5248,
+          5248,
+          5248,
+          5248,
+          5248,
+          1280
+        ],
+        "8192": [
+          5248,
+          2944
+        ]
+      },
+      "supportDistanceLog2": 0.5056548941845816
     }
   ],
   "schema": "prefill-geometry-search/v1",
@@ -379,6 +438,7 @@
         "soloStripe": null
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435444866350989,
@@ -409,6 +469,7 @@
         "soloStripe": 11136
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435564207111552,
@@ -439,6 +500,7 @@
         "soloStripe": null
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.43568262587949,
@@ -469,6 +531,7 @@
         "soloStripe": 11136
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435689669587008,
@@ -499,6 +562,7 @@
         "soloStripe": 11008
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435807155238812,
@@ -529,6 +593,7 @@
         "soloStripe": 11136
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435821449969522,
@@ -559,6 +624,7 @@
         "soloStripe": null
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.435930740267783,
@@ -589,6 +655,7 @@
         "soloStripe": 11008
       },
       "memoryEligible": true,
+      "memoryExtrapolated": false,
       "perPrompt": [
         {
           "meanLogMs": 7.43593799127737,

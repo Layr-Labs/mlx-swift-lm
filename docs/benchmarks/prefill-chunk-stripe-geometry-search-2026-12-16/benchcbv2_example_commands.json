@@ -76,13 +76,11 @@
         "--steps",
         "1024",
         "--prefill-chunk",
-        "384",
-        "--solo-stripe",
-        "11136",
+        "8704",
         "--mtp-depth",
         "0",
         "--receipt",
-        "/path/to/receipts/receipt-chunk=384-stripe=11136-L32768.json",
+        "/path/to/receipts/receipt-chunk=8704-stripe=off-L32768.json",
         "--model-revision",
         "0000000000000000000000000000000000000000",
         "--mlx-swift-revision",
@@ -92,10 +90,10 @@
       ],
       "executable": "BenchCBv2",
       "geometry": {
-        "label": "chunk=384,stripe=11136",
-        "prefillChunk": 384,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=8704,stripe=off",
+        "prefillChunk": 8704,
+        "soloChunk": 8704,
+        "soloStripe": null
       },
       "promptTokens": 32768
     },
@@ -110,13 +108,11 @@
         "--steps",
         "1024",
         "--prefill-chunk",
-        "640",
-        "--solo-stripe",
-        "11136",
+        "6784",
         "--mtp-depth",
         "0",
         "--receipt",
-        "/path/to/receipts/receipt-chunk=640-stripe=11136-L32768.json",
+        "/path/to/receipts/receipt-chunk=6784-stripe=off-L32768.json",
         "--model-revision",
         "0000000000000000000000000000000000000000",
         "--mlx-swift-revision",
@@ -126,10 +122,10 @@
       ],
       "executable": "BenchCBv2",
       "geometry": {
-        "label": "chunk=640,stripe=11136",
-        "prefillChunk": 640,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=6784,stripe=off",
+        "prefillChunk": 6784,
+        "soloChunk": 6784,
+        "soloStripe": null
       },
       "promptTokens": 32768
     },
@@ -144,13 +140,11 @@
         "--steps",
         "1024",
         "--prefill-chunk",
-        "256",
-        "--solo-stripe",
-        "11136",
+        "5248",
         "--mtp-depth",
         "0",
         "--receipt",
-        "/path/to/receipts/receipt-chunk=256-stripe=11136-L32768.json",
+        "/path/to/receipts/receipt-chunk=5248-stripe=off-L32768.json",
         "--model-revision",
         "0000000000000000000000000000000000000000",
         "--mlx-swift-revision",
@@ -160,44 +154,10 @@
       ],
       "executable": "BenchCBv2",
       "geometry": {
-        "label": "chunk=256,stripe=11136",
-        "prefillChunk": 256,
-        "soloChunk": 11136,
-        "soloStripe": 11136
-      },
-      "promptTokens": 32768
-    },
-    {
-      "arguments": [
-        "--model",
-        "/path/to/model",
-        "--profile",
-        "prefill",
-        "--prompt-file",
-        "/path/to/prompts/prompt-32768.txt",
-        "--steps",
-        "1024",
-        "--prefill-chunk",
-        "1024",
-        "--solo-stripe",
-        "11136",
-        "--mtp-depth",
-        "0",
-        "--receipt",
-        "/path/to/receipts/receipt-chunk=1024-stripe=11136-L32768.json",
-        "--model-revision",
-        "0000000000000000000000000000000000000000",
-        "--mlx-swift-revision",
-        "70a1522f847e706f9e9bb7052df9cfe4f2cb2d48",
-        "--gpu-lock-owner",
-        "assigned-T3-HW-lane"
-      ],
-      "executable": "BenchCBv2",
-      "geometry": {
-        "label": "chunk=1024,stripe=11136",
-        "prefillChunk": 1024,
-        "soloChunk": 11136,
-        "soloStripe": 11136
+        "label": "chunk=5248,stripe=off",
+        "prefillChunk": 5248,
+        "soloChunk": 5248,
+        "soloStripe": null
       },
       "promptTokens": 32768
     }
