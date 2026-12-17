@@ -1,0 +1,834 @@
+{
+  "schema_version": 1,
+  "unit": "W2-08",
+  "title": "Paged KV / SSD checkpoint qualification",
+  "base_branch": "feat/qwen4-ms-cache-hits",
+  "base_sha": "70a1522f847e706f9e9bb7052df9cfe4f2cb2d48",
+  "qualification_target": "follow-up .28 release",
+  "receipt_schema_version": 1,
+  "runtime_impact": {
+    "runtime_code_changed": false,
+    "summary": "Offline qualification harness, tests, receipt template and docs only. No Swift runtime path, engine dispatch, cache identity, manifest byte, default or provider switch changes; parent behavior is byte-for-byte untouched when the commit is absent or reverted.",
+    "rollback": "Revert the harness commit (or delete scripts/paged-checkpoint-qualification, docs/paged-kv-ssd-checkpoint-qualification.md, changelog.d/paged-kv-ssd-checkpoint-qualification.md and the fork.yaml globs). No runtime switch exists to roll back."
+  },
+  "lane_policy": {
+    "require_assignment": true,
+    "require_clean_worktree": true,
+    "require_no_provider_services": true,
+    "load_per_core_limit": 1,
+    "suite_timeout_seconds": 900,
+    "build_timeout_seconds": 1800
+  },
+  "required_scenarios": [
+    "harness_self_check",
+    "rollback_default_off",
+    "checkpoint_policy_defaults",
+    "manifest_identity",
+    "byte_exact_roundtrip",
+    "native_quantized_dtypes",
+    "historical_window_ring",
+    "page_map_import_adoption",
+    "partial_corrupt_refusal",
+    "storage_retention_lifetime",
+    "engine_restore_token_parity",
+    "mtp_restore_parity",
+    "model_family_scope",
+    "ssd_stream_boundaries",
+    "restore_speed_abba",
+    "peak_memory_coresidency",
+    "provider_ssd_durability"
+  ],
+  "switches": [
+    {
+      "key": "DARKBLOOM_CBV2_CHECKPOINT_QUANTIZATION",
+      "purpose": "Checkpoint storage precision selection for paged/contiguous complete checkpoints.",
+      "default": "checkpoint purpose defaults to balanced (k4v4); nativeCheckpointModelTypes (nemotron_h) default to native unless explicitly overridden; explicit native/off/0 selects native",
+      "parent_rollback": "DARKBLOOM_CBV2_CHECKPOINT_QUANTIZATION=native (or off/0; or unset for nativeCheckpointModelTypes) restores native checkpoint rows. The selection changes the manifest layout and checkpointQuantization identity, so state written under another selection is refused.",
+      "identity_impact": true
+    },
+    {
+      "key": "DARKBLOOM_CBV2_KV_QUANTIZATION",
+      "purpose": "Live KV execution precision selection; separate from checkpoint storage selection.",
+      "default": "live purpose defaults to native",
+      "parent_rollback": "DARKBLOOM_CBV2_KV_QUANTIZATION=native (or off/0/unset) restores native live KV; invalid selections throw instead of silently falling back",
+      "identity_impact": true
+    },
+    {
+      "key": "DARKBLOOM_PREFIX_CHECKPOINT_STRIDE",
+      "purpose": "Which prompt-chunk boundaries of a prefill capture complete prefix checkpoints.",
+      "default": "all (unset, empty or unrecognized values -> all; 1 = all)",
+      "parent_rollback": "DARKBLOOM_PREFIX_CHECKPOINT_STRIDE=all (or unset/empty/1) restores a checkpoint at every chunk boundary; last/every(n) are opt-in capture reductions",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE",
+      "purpose": "Parallel row decoding during native checkpoint staging.",
+      "default": "enabled (unset or any value except 0/false/no/off uses parallel staging when more than three active cores exist)",
+      "parent_rollback": "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE=0 (or false/no/off) restores single-worker sequential staging; both paths must produce identical bytes and refusals",
+      "identity_impact": false
+    }
+  ],
+  "switch_audit_paths": [
+    "Libraries/MLXLMCommon/ContinuousBatchingV2/Prefix",
+    "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedKVQuantizationPolicy.swift"
+  ],
+  "harness_paths": [
+    "scripts/paged-checkpoint-qualification",
+    "docs/paged-kv-ssd-checkpoint-qualification.md",
+    "changelog.d/paged-kv-ssd-checkpoint-qualification.md"
+  ],
+  "cells": [
+    {
+      "id": "offline.registry_consistency",
+      "requirement": "offline",
+      "kind": "offline",
+      "check": "registry_consistency",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "description": "Every registry cell, filter, suite file, required pin and measurement source exists in the repository."
+    },
+    {
+      "id": "offline.switch_surface_audit",
+      "requirement": "offline",
+      "kind": "offline",
+      "check": "switch_surface_audit",
+      "scenarios": [
+        "harness_self_check",
+        "rollback_default_off"
+      ],
+      "description": "Every DARKBLOOM_* switch in the checkpoint source audit surface is listed with default, parent rollback and identity impact."
+    },
+    {
+      "id": "offline.fork_yaml_coverage",
+      "requirement": "offline",
+      "kind": "offline",
+      "check": "fork_yaml_coverage",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "description": "Every harness, doc and changelog path matches a fork.yaml glob and those globs match files on disk."
+    },
+    {
+      "id": "offline.receipt_contract_self_test",
+      "requirement": "offline",
+      "kind": "offline",
+      "check": "receipt_contract_self_test",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "description": "The receipt validator accepts the template in template mode and rejects placeholder, dark-run, skip, missing-pin and mismatched-status receipts."
+    },
+    {
+      "id": "offline.scenario_coverage",
+      "requirement": "offline",
+      "kind": "offline",
+      "check": "scenario_coverage",
+      "scenarios": [
+        "harness_self_check"
+      ],
+      "description": "Every required qualification scenario is mapped to cells and every lane cell carries explicit pins and env."
+    },
+    {
+      "id": "lane.unit_policy",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": false,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "PagedKVCheckpointPolicyTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Unit/Cache/PagedKVCheckpointPolicyTests.swift"
+      ],
+      "expected_min_tests": 1,
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "checkpoint_policy_defaults",
+        "rollback_default_off",
+        "model_family_scope"
+      ],
+      "description": "Checkpoint/live quantization policy defaults, explicit overrides and nemotron native checkpoint default."
+    },
+    {
+      "id": "lane.unit_batch_coding",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": false,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "NativeCheckpointBatchCodingTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Unit/Cache/NativeCheckpointBatchCodingTests.swift"
+      ],
+      "expected_min_tests": 1,
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "ssd_stream_boundaries",
+        "rollback_default_off"
+      ],
+      "description": "Quantized checkpoint row batch coding export byte/refusal parity across configurations."
+    },
+    {
+      "id": "lane.rollback_policy_explicit_off",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": false,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "PagedKVCheckpointPolicyTests",
+        "NativeCheckpointBatchCodingTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Unit/Cache/PagedKVCheckpointPolicyTests.swift",
+        "Tests/MLXLMTests/Unit/Cache/NativeCheckpointBatchCodingTests.swift"
+      ],
+      "env": {
+        "DARKBLOOM_CBV2_CHECKPOINT_QUANTIZATION": "native",
+        "DARKBLOOM_CBV2_KV_QUANTIZATION": "native",
+        "DARKBLOOM_PREFIX_CHECKPOINT_STRIDE": "all",
+        "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE": "0"
+      },
+      "expected_min_tests": 1,
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "rollback_default_off",
+        "checkpoint_policy_defaults",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Checkpoint-adjacent CPU suites with every audited switch at its explicit parent rollback value."
+    },
+    {
+      "id": "lane.paged_storage",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2PagedCheckpointStorageTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2PagedCheckpointStorageTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "native_quantized_dtypes",
+        "page_map_import_adoption",
+        "partial_corrupt_refusal",
+        "storage_retention_lifetime",
+        "ssd_stream_boundaries"
+      ],
+      "description": "Private page-native checkpoint fill/export raw-bit roundtrip across head/page/segment seams and allocation refusal."
+    },
+    {
+      "id": "lane.paged_codec",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "PagedCompleteCheckpointCodecTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/PagedCompleteCheckpointCodecTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "manifest_identity",
+        "byte_exact_roundtrip",
+        "native_quantized_dtypes",
+        "page_map_import_adoption",
+        "partial_corrupt_refusal"
+      ],
+      "description": "Paged complete checkpoint codec roundtrip, destination allocation refusal and incompatible-manifest rejection."
+    },
+    {
+      "id": "lane.paged_adoption",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2PagedCheckpointAdoptionTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2PagedCheckpointAdoptionTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "page_map_import_adoption",
+        "storage_retention_lifetime",
+        "partial_corrupt_refusal"
+      ],
+      "description": "Paged checkpoint import adoption into ordinary pool ownership, retained backing and close/consume races."
+    },
+    {
+      "id": "lane.paged_direct_export",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "PagedCheckpointDirectExportTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/PagedCheckpointDirectExportTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "byte_exact_roundtrip",
+        "storage_retention_lifetime",
+        "ssd_stream_boundaries"
+      ],
+      "description": "Direct paged export bounded Data ownership, pending native writes and source/backing retirement."
+    },
+    {
+      "id": "lane.native_quantized_paged",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "NativeQuantizedPagedCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/NativeQuantizedPagedCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Native paged inference with quantized checkpoints, asymmetric widths, profile refusal and auxiliary bit preservation."
+    },
+    {
+      "id": "lane.native_quantized_contiguous",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "NativeQuantizedContiguousCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/NativeQuantizedContiguousCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "manifest_identity",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Native quantized contiguous checkpoint roundtrip and admission/refusal coverage."
+    },
+    {
+      "id": "lane.mimo_paged_io",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "MiMoV26PagedPrefixCheckpointIOTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/MiMo/MiMoV26PagedPrefixCheckpointIOTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "ssd_stream_boundaries",
+        "page_map_import_adoption",
+        "native_quantized_dtypes",
+        "storage_retention_lifetime",
+        "historical_window_ring",
+        "model_family_scope"
+      ],
+      "description": "MiMo V2.6 asymmetric paged prefix checkpoint role-sized segment reads, wrapped ring staging, poison and charge."
+    },
+    {
+      "id": "lane.mimo_mtp_prefix",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "MiMoV26MTPPrefixCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/MiMo/MiMoV26MTPPrefixCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "mtp_restore_parity",
+        "manifest_identity",
+        "model_family_scope"
+      ],
+      "description": "MiMo V2.6 MTP prefix checkpoint manifests and restored-request behaviour."
+    },
+    {
+      "id": "lane.quantized_complete",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "QuantizedCompleteCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/QuantizedCompleteCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "native_quantized_dtypes",
+        "byte_exact_roundtrip",
+        "storage_retention_lifetime"
+      ],
+      "description": "Quantized complete checkpoint ownership and byte-exact restore accounting."
+    },
+    {
+      "id": "lane.quantized_historical_boundary",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "QuantizedHistoricalCheckpointBoundaryTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/QuantizedHistoricalCheckpointBoundaryTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "partial_corrupt_refusal"
+      ],
+      "description": "Quantized historical checkpoint boundary capture/refusal coverage."
+    },
+    {
+      "id": "lane.complete_transfer",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2NativeCompleteCheckpointTransferTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2NativeCompleteCheckpointTransferTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "storage_retention_lifetime"
+      ],
+      "description": "Native complete checkpoint transfer partial import charge, refusal and lifetime."
+    },
+    {
+      "id": "lane.retention",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2CheckpointRetentionTests",
+        "CBv2RecurrentCheckpointRetentionTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2CheckpointRetentionTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "storage_retention_lifetime"
+      ],
+      "description": "Complete and recurrent checkpoint retention role selection and retirement bounds."
+    },
+    {
+      "id": "lane.historical_retention",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2NativeHistoricalRetentionTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2NativeHistoricalRetentionTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "storage_retention_lifetime",
+        "historical_window_ring"
+      ],
+      "description": "Native historical checkpoint retention, publication and refusal bookkeeping."
+    },
+    {
+      "id": "lane.complete_codec",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2CompleteCheckpointTests",
+        "CBv2HistoricalCheckpointGeometryTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2CompleteCheckpointTests.swift",
+        "Tests/MLXLMTests/CBv2HistoricalCheckpointGeometryTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "manifest_identity",
+        "partial_corrupt_refusal",
+        "historical_window_ring",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Complete checkpoint manifest/codec refusal and historical checkpoint geometry."
+    },
+    {
+      "id": "lane.qwen4_codec",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "Qwen4CompleteCheckpointCodecTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Qwen4CompleteCheckpointCodecTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "model_family_scope",
+        "manifest_identity",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Qwen4 complete checkpoint tensor codec and manifest identity coverage."
+    },
+    {
+      "id": "lane.qwen4_native_engine",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "Qwen4NativeCheckpointEngineTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Qwen4NativeCheckpointEngineTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "engine_restore_token_parity",
+        "model_family_scope",
+        "rollback_default_off"
+      ],
+      "description": "Qwen4 native checkpoint engine restore/token parity on the synthetic fixture."
+    },
+    {
+      "id": "lane.qwen4_mtp_prefix",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "Qwen4ExpMTPPrefixCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Qwen4ExpMTPPrefixCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "mtp_restore_parity",
+        "model_family_scope",
+        "manifest_identity"
+      ],
+      "description": "Qwen4 MTP prefix checkpoint capture/restore coverage."
+    },
+    {
+      "id": "lane.complete_engine",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "CBv2CompleteCheckpointEngineTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/CBv2CompleteCheckpointEngineTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "engine_restore_token_parity",
+        "storage_retention_lifetime",
+        "manifest_identity"
+      ],
+      "description": "CBv2 complete checkpoint engine capture/publication/restore fixture parity and ownership."
+    },
+    {
+      "id": "lane.qwen35_quantized",
+      "requirement": "lane",
+      "kind": "suite",
+      "gpu": true,
+      "hardware_scope": "any-apple-silicon",
+      "filters": [
+        "Qwen35PagedCompleteCheckpointTests",
+        "Qwen35NativeQuantizedCheckpointTests"
+      ],
+      "files": [
+        "Tests/MLXLMTests/Qwen35PagedCompleteCheckpointTests.swift",
+        "Tests/MLXLMTests/Qwen35NativeQuantizedCheckpointTests.swift"
+      ],
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "native_quantized_dtypes",
+        "historical_window_ring",
+        "model_family_scope",
+        "byte_exact_roundtrip"
+      ],
+      "description": "Qwen3.5 paged complete and native quantized checkpoint coverage."
+    },
+    {
+      "id": "driver.engine_token_parity_long_context",
+      "requirement": "lane",
+      "kind": "driver",
+      "gpu": true,
+      "hardware_scope": "m5",
+      "measurement": "restore_token_parity",
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256",
+        "weights_sha256",
+        "model_revision"
+      ],
+      "scenarios": [
+        "engine_restore_token_parity",
+        "mtp_restore_parity",
+        "rollback_default_off"
+      ],
+      "blocker": "No pinned full-model checkpoint driver on base 70a1522f emits plain vs MTP B=1-4 delayed-arrival restored-prefix token hashes and all-off rollback hashes at 256K; wall-clock/driver evidence requires an assigned lane driver on production weights.",
+      "description": "Blocked full-model driver for plain vs MTP B=1-4 delayed-arrival restored-prefix token hashes and all-off rollback hashes at 256K."
+    },
+    {
+      "id": "driver.restore_abba_speed",
+      "requirement": "lane",
+      "kind": "driver",
+      "gpu": true,
+      "hardware_scope": "m5",
+      "measurement": "restore_ttft_ms",
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256",
+        "weights_sha256",
+        "model_revision"
+      ],
+      "scenarios": [
+        "restore_speed_abba"
+      ],
+      "blocker": "No pinned restore-vs-cold ABBA/TTFT driver exists on base 70a1522f (BenchCBv2 has campaign and perf modes without a checkpoint save/restore scenario); requires a lane-owned driver with same-host+weights ABBA runs and MLX_ENABLE_TF32=0.",
+      "description": "Blocked restore-vs-cold ABBA/TTFT timing driver on pinned same-host weights."
+    },
+    {
+      "id": "driver.peak_memory_coresidency",
+      "requirement": "lane",
+      "kind": "driver",
+      "gpu": true,
+      "hardware_scope": "m5",
+      "measurement": "peak_memory_bytes",
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256",
+        "weights_sha256",
+        "model_revision"
+      ],
+      "scenarios": [
+        "peak_memory_coresidency"
+      ],
+      "blocker": "No co-resident peak-memory checkpoint receipt emitter exists on base 70a1522f; requires a lane model run measuring resident plus staging/import peak memory with co-loaded models.",
+      "description": "Blocked co-resident staging/import peak-memory driver."
+    },
+    {
+      "id": "driver.provider_ssd_durability",
+      "requirement": "lane",
+      "kind": "driver",
+      "gpu": false,
+      "hardware_scope": "any-apple-silicon",
+      "measurement": "provider_ssd_durability",
+      "required_pins": [
+        "head_sha",
+        "test_bundle_sha256",
+        "mlx_metallib_sha256"
+      ],
+      "scenarios": [
+        "provider_ssd_durability"
+      ],
+      "blocker": "Provider SSD disk/encryption durability lives in d-inference (SW-18/W2-53), not mlx-swift-lm; this harness qualifies the mlx-side payload byte stream and refuses to claim provider disk/encryption evidence.",
+      "description": "Blocked provider SSD encryption/disk durability evidence owned by d-inference."
+    }
+  ],
+  "measurements": [
+    {
+      "name": "restore_token_parity",
+      "source_cells": [
+        "lane.complete_engine",
+        "lane.qwen4_native_engine",
+        "driver.engine_token_parity_long_context"
+      ]
+    },
+    {
+      "name": "mtp_restore_parity",
+      "source_cells": [
+        "lane.mimo_mtp_prefix",
+        "lane.qwen4_mtp_prefix",
+        "driver.engine_token_parity_long_context"
+      ]
+    },
+    {
+      "name": "ssd_roundtrip_byte_exact",
+      "source_cells": [
+        "lane.paged_storage",
+        "lane.paged_codec",
+        "lane.paged_direct_export",
+        "lane.mimo_paged_io",
+        "lane.unit_batch_coding"
+      ]
+    },
+    {
+      "name": "restore_ttft_ms",
+      "unit": "ms",
+      "source_cells": [
+        "driver.restore_abba_speed"
+      ]
+    },
+    {
+      "name": "restore_save_restore_ms",
+      "unit": "ms",
+      "source_cells": [
+        "driver.restore_abba_speed"
+      ]
+    },
+    {
+      "name": "peak_memory_bytes",
+      "unit": "bytes",
+      "source_cells": [
+        "driver.peak_memory_coresidency"
+      ]
+    },
+    {
+      "name": "provider_ssd_durability",
+      "source_cells": [
+        "driver.provider_ssd_durability"
+      ]
+    },
+    {
+      "name": "scenario_coverage",
+      "source_cells": [
+        "offline.scenario_coverage"
+      ]
+    },
+    {
+      "name": "switch_surface",
+      "source_cells": [
+        "offline.switch_surface_audit"
+      ]
+    }
+  ]
+}

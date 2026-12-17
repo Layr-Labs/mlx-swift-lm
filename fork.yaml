@@ -1387,6 +1387,22 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "Paged KV / SSD checkpoint qualification"
+      description: |
+        A test-only qualification harness under `scripts/paged-checkpoint-qualification/` for paged KV and
+        SSD checkpoint save/restore. It pins the base/head commit, maps checkpoint qualification scenarios
+        to concrete Swift suites, audits checkpoint switch defaults and parent rollback values, gates any
+        hardware run behind an assigned lane, clean quiet Apple Silicon host, no provider process and
+        exact build pins, and validates a structured receipt template fail-closed (dark runs, skipped
+        tests, placeholders and missing pins are rejected). Offline checks cover registry/file/switch/fork.yaml
+        consistency and the receipt contract; blocked full-model token-parity, ABBA timing, co-residency
+        memory and provider SSD durability drivers are recorded as BLOCKED rather than claimed. No Swift
+        runtime path, manifest byte or default changes.
+
+      globs:
+        - "scripts/paged-checkpoint-qualification/**"
+        - "docs/paged-kv-ssd-checkpoint-qualification.md"
+        - "changelog.d/paged-kv-ssd-checkpoint-qualification.md"
 
 # ignored globally, does not count towards line count
 ignore:
