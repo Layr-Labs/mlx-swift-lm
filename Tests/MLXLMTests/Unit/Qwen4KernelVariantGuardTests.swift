@@ -145,6 +145,10 @@ extension UnitTests {
             Entry(
                 "CBv2TopKFirstDraw.swift", ["WORDS"],
                 .perModel("the vocabulary's token-bitmap words (one value per checkpoint)")),
+            // Top-two chunked argmax/second-max reduction: vocab and chunk count are fixed per checkpoint.
+            Entry(
+                "CBv2TopTwo.swift", ["C_", "V_"],
+                .perModel("the vocabulary size and its chunk count (one value per checkpoint)")),
             // Qwen4 projections and norms.
             Entry(
                 "Qwen4ExpAffineQMV.swift",
@@ -374,6 +378,20 @@ extension UnitTests {
                 .bounded(
                     variants: "64, 128, 256", "the partition ladder",
                     owner: "base CBv2 paged (nearest BATCH)", relies: [partitionLadder])),
+            Entry(
+                "PagedOnePassAttention.swift", ["D", "GQA"],
+                .perModel("head dim and query heads per KV head")),
+            Entry(
+                "PagedOnePassAttention.swift", ["PTOK = partitionTokens", #"\(partitionTokens)"#],
+                .bounded(
+                    variants: "64, 128, 256", "the partition ladder",
+                    owner: "base CBv2 paged (nearest BATCH)", relies: [partitionLadder])),
+            Entry(
+                "PagedOnePassAttention.swift",
+                [#"\(pointers)"#, #"\(bindings)"#, "SEGMENTS = bindings"],
+                .bounded(
+                    variants: "1, 4, 8, 17", "segment binding classes",
+                    owner: "base CBv2 paged (nearest BATCH)", relies: [bindingClasses])),
             Entry(
                 "PagedSegmentAttention.swift",
                 ["D", "GQA", "HPT", "NSG", #"\(d)"#, #"\(gqa)"#, #"\(nsg)"#],
