@@ -204,6 +204,12 @@ func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = []) throws
 func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bool) throws
     -> ModelCheckpoint
 {
+    if MappedWeightResidency.isEnabled(),
+        let mapped = (try? MappedWeightLoading.loadModelCheckpoint(urls: urls, isRead: isRead))
+            ?? nil
+    {
+        return mapped
+    }
     struct WorkItem {
         let file: Int
         let url: URL
