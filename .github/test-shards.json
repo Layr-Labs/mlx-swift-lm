@@ -275,6 +275,13 @@
       "own_process": true
     },
     {
+      "name": "idle-allocator-cache-trim",
+      "filters": [
+        "CBv2IdleAllocatorCacheTrimTests"
+      ],
+      "own_process": true
+    },
+    {
       "name": "native-reasoning-budget",
       "strict": true,
       "filters": [
@@ -1933,6 +1940,11 @@
             "MLXLMTests.testQwen35MTPDraftSanitizeStacksPerExpertMoEWeights()",
             "MLXLMTests.testQwen35StandaloneMTPDoesNotDoubleShiftConvertedNorms()",
             "MLXLMTests.testTrimSharedKVStateNoOpOnNilStateAndAbsentKey()"
+          ]
+        },
+        {
+          "groups": [
+            "idle-allocator-cache-trim"
           ]
         },
         {

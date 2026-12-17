@@ -138,6 +138,13 @@ final class T4MLXPrefixCacheZDRHybridCompleteTests: XCTestCase {
     private func makeHybridCompleteEngine(
         store: CompleteCheckpointFixtureStore
     ) -> (EngineV2, CBv2ContiguousKVBackend) {
+        final class DualTierCompleteFixtureModel: CompleteCheckpointFixtureModel {
+            override var cbv2Capabilities: CBv2ModelCapabilities {
+                var result = super.cbv2Capabilities
+                result.dualTierCheckpoints = true
+                return result
+            }
+        }
         let kinds = [
             CBv2LayerKind(
                 attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
@@ -148,7 +155,7 @@ final class T4MLXPrefixCacheZDRHybridCompleteTests: XCTestCase {
             maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
             prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true)
         let engine = EngineV2(
-            model: CompleteCheckpointFixtureModel(), layerKinds: kinds, backend: backend,
+            model: DualTierCompleteFixtureModel(), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
             schedulerConfig: scheduler, admissionConfig: .init(watermarkFraction: 0),
             hybridPrefixCache: .init(

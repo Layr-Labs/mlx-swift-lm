@@ -2707,7 +2707,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                             completionTokens: 0))
                 }
             }
-            if shouldStepDirectly { engineStep() }
+            if shouldStepDirectly {
+                engineQueue.async { [weak self] in self?.engineStep() }
+            }
         }
     }
 
@@ -3025,7 +3027,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                             publishGauges()
                             let shouldStepDirectly = idleWake && kickIdleEngineIfPending()
                             releaseNativeAdmissionCommit()
-                            if shouldStepDirectly { engineStep() }
+                            if shouldStepDirectly {
+                                engineQueue.async { [weak self] in self?.engineStep() }
+                            }
                         case .cancellationRequested:
                             discardDeadlineRejectedRequest(request.id)
                             complete(.cancelled)

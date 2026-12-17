@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 import Testing
 
 @testable import MLXLMCommon
@@ -282,40 +283,42 @@ extension UnitTests {
         @Test func checkpointImportRejectsMismatchedTailPolicyAndAcceptsMatchingEmptyStaging()
             throws
         {
-            let key = PagedKVGroupKey(kvHeads: 2, headDim: 64, dtype: .float16)
-            let pageSize = 16
-            let pageBytes = try key.bytesPerToken() * pageSize
-            let target = 1_025 * pageBytes
-            let legacy = try PagedKVSegmentLayout(
-                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30)
-            let bounded = try PagedKVSegmentLayout(
-                pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30,
-                tailPolicy: .boundedQuantum)
-            let legacyGroup = PagedKVGroup(
-                key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
-                segmentLayout: legacy)
-            let boundedGroup = PagedKVGroup(
-                key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
-                segmentLayout: bounded)
-            let legacySource = CBv2PagedCheckpointStorage.Group(
-                layout: legacy, segments: [:], pages: [])
-            let boundedSource = CBv2PagedCheckpointStorage.Group(
-                layout: bounded, segments: [:], pages: [])
-            #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
-                _ = try legacyGroup.planImport(boundedSource, additionalReservedPages: 0)
+            try Device.withDefaultDevice(.cpu) {
+                let key = PagedKVGroupKey(kvHeads: 2, headDim: 64, dtype: .float16)
+                let pageSize = 16
+                let pageBytes = try key.bytesPerToken() * pageSize
+                let target = 1_025 * pageBytes
+                let legacy = try PagedKVSegmentLayout(
+                    pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30)
+                let bounded = try PagedKVSegmentLayout(
+                    pageBytes: pageBytes, targetBytes: target, maximumBufferBytes: 1 << 30,
+                    tailPolicy: .boundedQuantum)
+                let legacyGroup = PagedKVGroup(
+                    key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
+                    segmentLayout: legacy)
+                let boundedGroup = PagedKVGroup(
+                    key: key, pageCount: 0, pageSize: pageSize, dtype: .float16,
+                    segmentLayout: bounded)
+                let legacySource = CBv2PagedCheckpointStorage.Group(
+                    layout: legacy, segments: [:], pages: [])
+                let boundedSource = CBv2PagedCheckpointStorage.Group(
+                    layout: bounded, segments: [:], pages: [])
+                #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
+                    _ = try legacyGroup.planImport(boundedSource, additionalReservedPages: 0)
+                }
+                #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
+                    _ = try boundedGroup.planImport(legacySource, additionalReservedPages: 0)
+                }
+                let legacyPlan = try legacyGroup.planImport(
+                    legacySource, additionalReservedPages: 0)
+                #expect(legacyPlan.importedIDs.isEmpty)
+                #expect(legacyPlan.layout.segmentTailPolicy == .powerOfTwo)
+                let boundedPlan = try boundedGroup.planImport(
+                    boundedSource, additionalReservedPages: 0)
+                #expect(boundedPlan.importedIDs.isEmpty)
+                #expect(boundedPlan.layout.segmentTailPolicy == .boundedQuantum)
+                #expect(boundedPlan.layout.tailQuantumPages == 16)
             }
-            #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
-                _ = try boundedGroup.planImport(legacySource, additionalReservedPages: 0)
-            }
-            let legacyPlan = try legacyGroup.planImport(
-                legacySource, additionalReservedPages: 0)
-            #expect(legacyPlan.importedIDs.isEmpty)
-            #expect(legacyPlan.layout.segmentTailPolicy == .powerOfTwo)
-            let boundedPlan = try boundedGroup.planImport(
-                boundedSource, additionalReservedPages: 0)
-            #expect(boundedPlan.importedIDs.isEmpty)
-            #expect(boundedPlan.layout.segmentTailPolicy == .boundedQuantum)
-            #expect(boundedPlan.layout.tailQuantumPages == 16)
         }
     }
 }
