@@ -245,6 +245,19 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     public func forwardShapeSnapshot() -> CBv2ForwardShapeSnapshot {
         loop.forwardShapeSnapshot()
     }
+    /// Reset and start a new profile scope at an idle engine boundary. Throws
+    /// `CBv2EngineProfileError.profilerDisabled` when profiling is off.
+    @_spi(Benchmarking)
+    public func beginEngineProfileObservation() throws -> CBv2EngineProfileReceipt {
+        try loop.beginEngineProfileObservation()
+    }
+
+    /// Bounded phase samples, low-cardinality events, and engine counters.
+    /// Returns `.disabled` when profiling is off; adds no device evaluation.
+    @_spi(Benchmarking)
+    public func engineProfileReceipt() -> CBv2EngineProfileReceipt {
+        loop.engineProfileSnapshot()
+    }
     /// Steps that evaluated the eager caches' offset/KV inner state (DAR-325
     /// guard). Test hook; engine-thread owned, read at quiescent points.
     public var offsetChainEvalSteps: Int { loop.offsetChainEvalSteps }
