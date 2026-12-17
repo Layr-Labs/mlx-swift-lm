@@ -57,7 +57,8 @@ enum Qwen4ExpHCPrefillNax {
     static func bank(_ up: Linear, tokens: Int, rows: Int, hidden: Int, hcCount: Int)
         -> QuantizedLinear?
     {
-        guard isEnabled(), available, hcCount == 4, tokens >= minimumRows,
+        guard isEnabled(), available, NAXKernelEnablement.provenForHost(.qwen4HCPrefillNAX),
+            hcCount == 4, tokens >= minimumRows,
             rows % 64 == 0, hidden % 16 == 0,
             let bank = up as? QuantizedLinear,
             ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedLinear.self),

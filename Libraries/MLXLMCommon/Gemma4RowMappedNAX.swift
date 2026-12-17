@@ -63,7 +63,10 @@ enum Gemma4RowMappedNAX {
         else { return nil }
         let kernels = Self.kernels
         // Read the core's actual OS/architecture/build gate after CPU refusal.
-        guard !kernels.requiresNAX || GPU.gemma4ExpertQMMDiagnostics().naxAvailable,
+        guard
+            !kernels.requiresNAX
+                || (GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+                    && NAXKernelEnablement.provenForHost(.gemma4RowMappedNAX)),
             [
                 x, indices, gate.weight, gate.scales, gateBiases,
                 up.weight, up.scales, upBiases,

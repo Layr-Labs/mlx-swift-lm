@@ -37,6 +37,9 @@ let package = Package(
         .executable(
             name: "mlx-server",
             targets: ["mlx-server"]),
+        .executable(
+            name: "nax-proof-probe",
+            targets: ["nax-proof-probe"]),
         .library(
             name: "MLXFoundationModels",
             targets: ["MLXFoundationModels"]),
@@ -167,6 +170,11 @@ let package = Package(
             name: "mlx-server",
             dependencies: ["MLXLMServer"],
             path: "Executables/mlx-server"
+        ),
+        .executableTarget(
+            name: "nax-proof-probe",
+            dependencies: ["MLXLMCommon"],
+            path: "Executables/nax-proof-probe"
         ),
         .target(
             name: "MLXRerankers",
