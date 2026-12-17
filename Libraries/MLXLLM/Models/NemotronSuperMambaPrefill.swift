@@ -22,6 +22,7 @@ public enum NemotronSuperMambaPrefill {
     /// (grouped GEMM baseline 78.12% / 2.7294, NAX experts 78.16% / 2.7238).
     nonisolated(unsafe) public static var enabled =
         NemotronSuperSSDChunked.naxAvailable && ModelOptNVFP4NAXExperts.runtimeCompilerSupported
+        && NAXKernelEnablement.provenForHost(.nemotronSuperSSDChunkedNAX)
 
     /// Lets the path run on GPUs without Neural Accelerators with the slow
     /// `.generic` fragment layout (for checks; never faster there).
@@ -210,7 +211,11 @@ public enum NemotronSuperMambaPrefill {
         chunkSize: Int? = nil
     ) throws -> Comparison {
         precondition(tokens >= minimumTokens && iterations > 0, "comparison geometry")
-        let resolvedLayout = layout ?? (NemotronSuperSSDChunked.naxAvailable ? .native : .generic)
+        let resolvedLayout =
+            layout
+            ?? (NemotronSuperSSDChunked.naxAvailable
+                && NAXKernelEnablement.provenForHost(.nemotronSuperSSDChunkedNAX)
+                ? .native : .generic)
         let operand = operandType ?? NemotronSuperSSDChunked.operandType
         let chunk = chunkSize ?? NemotronSuperSSDChunked.chunkSize
         let (mixer, hidden, convState, ssmState) = try comparisonLayer(tokens: tokens, seed: seed)

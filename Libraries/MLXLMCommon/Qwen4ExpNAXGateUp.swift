@@ -144,7 +144,9 @@ public enum Qwen4ExpNAXGateUp {
     /// The options when they apply here (switched on, tensor units, GPU
     /// default stream), else nil.
     public static var activeOptions: Options? {
-        guard let options, available, gpuStream(.default) else { return nil }
+        guard let options, available, NAXKernelEnablement.provenForHost(.qwen4MoEPrefillNAXGateUp),
+            gpuStream(.default)
+        else { return nil }
         return options
     }
 
