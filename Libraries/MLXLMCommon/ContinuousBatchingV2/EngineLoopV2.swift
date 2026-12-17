@@ -1336,6 +1336,17 @@ public final class EngineLoopV2: @unchecked Sendable {
             && (model as? CBv2PackedPrefillSteppableModel)?.supportsPackedPrefill == true
     }
 
+    /// Engine-queue-only idle predicate for the profiler extension, which
+    /// cannot see the private `inFlight` property.
+    var isEngineProfileIdle: Bool {
+        !scheduler.hasWork && inFlight == nil && buildingForwardShapes == nil
+    }
+
+    /// Engine-queue-only completeness predicate for profiler receipts.
+    var isEngineProfileReceiptComplete: Bool {
+        !scheduler.hasWork && inFlight == nil
+    }
+
     /// Engine-queue-only packed-prefill evidence; never re-enters the queue.
     func packedPrefillActivityOnEngineQueue() -> CBv2PackedPrefillActivity {
         CBv2PackedPrefillActivity(

@@ -4,7 +4,7 @@ extension EngineLoopV2 {
     func beginEngineProfileObservation() throws -> CBv2EngineProfileReceipt {
         try onEngineQueueSync {
             guard let engineProfiler else { throw CBv2EngineProfileError.profilerDisabled }
-            guard !scheduler.hasWork, inFlight == nil, buildingForwardShapes == nil else {
+            guard isEngineProfileIdle else {
                 throw CBv2EngineProfileError.engineBusy
             }
             guard engineProfiler.beginScope() else { throw CBv2EngineProfileError.scopeExhausted }
@@ -61,7 +61,7 @@ extension EngineLoopV2 {
             certifiedTokenRows: UInt64(clamping: certifiedTokenRows),
             offsetChainEvalSteps: UInt64(clamping: offsetChainEvalSteps))
         return engineProfiler.snapshot(
-            complete: !scheduler.hasWork && inFlight == nil,
+            complete: isEngineProfileReceiptComplete,
             counters: counters,
             mtp: mtpCounters,
             packedPrefill: CBv2EngineProfilePackedPrefillCounters(
