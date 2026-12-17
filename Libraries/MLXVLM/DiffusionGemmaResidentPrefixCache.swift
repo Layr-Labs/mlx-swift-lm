@@ -51,8 +51,10 @@ final class DiffusionGemmaResidentPrefixCache: @unchecked Sendable {
     var enabled: Bool { byteLimit > 0 }
     var retainedBytes: Int { entries.reduce(0) { $0 + $1.chargedBytes } }
 
-    init(configuration: DiffusionGemmaResidentPrefixConfiguration, chunkSize: Int,
-         retainsPublishedEntries: Bool = true, persistence: DiffusionGemmaPrefixPersistence? = nil) {
+    init(
+        configuration: DiffusionGemmaResidentPrefixConfiguration, chunkSize: Int,
+        retainsPublishedEntries: Bool = true, persistence: DiffusionGemmaPrefixPersistence? = nil
+    ) {
         self.configuration = configuration
         self.chunkSize = chunkSize
         self.byteLimit = configuration.maximumBytes
@@ -61,32 +63,40 @@ final class DiffusionGemmaResidentPrefixCache: @unchecked Sendable {
     }
 
     func identity(for request: CBv2Request) throws -> DiffusionGemmaPrefixIdentity? {
-        guard request.prefixCacheEnabled, request.positionState == nil,
+        guard request.allowsSharedPrefixCache, request.positionState == nil,
             let scope = request.cacheSalt,
             !scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             scope.utf8.count <= 4096
         else { return nil }
         let mediaIdentity: CBv2HybridPrefixIdentity?
         if let media = request.multimodal {
-            guard (retainsPublishedEntries || persistence != nil), media.attention == .bidirectionalSpans,
+            guard retainsPublishedEntries || persistence != nil,
+                media.attention == .bidirectionalSpans,
                 media.positionState == nil, media.deepstackEmbeddings == nil,
-                let bound = request.hybridPrefixIdentity else { return nil }
+                let bound = request.hybridPrefixIdentity
+            else { return nil }
             mediaIdentity = bound
         } else {
             guard request.hybridPrefixIdentity == nil else { return nil }
             mediaIdentity = nil
         }
         return try .init(
-            tenantScope: request.checkpointCacheSalt ?? scope, artifact: configuration.artifactIdentity,
+            tenantScope: request.checkpointCacheSalt ?? scope,
+            artifact: configuration.artifactIdentity,
             template: configuration.templateIdentity,
-            media: mediaIdentity.map { "media:" + $0.digest.map { String(format: "%02x", $0) }.joined() } ?? "text-only",
-            numericalProfile: configuration.numericalProfile + ":prefill-\(chunkSize)", epoch: epoch,
+            media: mediaIdentity.map {
+                "media:" + $0.digest.map { String(format: "%02x", $0) }.joined()
+            } ?? "text-only",
+            numericalProfile: configuration.numericalProfile + ":prefill-\(chunkSize)",
+            epoch: epoch,
             mediaIdentity: mediaIdentity
         )
     }
 
-    func lookup(tokens: [Int32], identity: DiffusionGemmaPrefixIdentity,
-                geometry: DiffusionGemmaPrefillGeometry? = nil)
+    func lookup(
+        tokens: [Int32], identity: DiffusionGemmaPrefixIdentity,
+        geometry: DiffusionGemmaPrefillGeometry? = nil
+    )
         -> DiffusionGemmaPrefixCheckpoint?
     {
         guard identity.mediaIdentity == nil || geometry != nil else { return nil }
@@ -128,14 +138,17 @@ final class DiffusionGemmaResidentPrefixCache: @unchecked Sendable {
         let promptCount = promptTokens.count
         let position = cache.position
         guard identity.mediaIdentity == nil || geometry != nil else { return }
-        let captures = geometry?.capturePositions
+        let captures =
+            geometry?.capturePositions
             ?? Set([promptCount, promptCount / chunkSize * chunkSize, min(promptCount, chunkSize)])
         let firstBoundary = geometry?.boundaries.first ?? min(promptCount, chunkSize)
         let lastBoundary = geometry?.lastStableBoundary ?? (promptCount / chunkSize * chunkSize)
         guard position > 0, captures.contains(position)
         else { return }
-        let bytes = try
-            cache.stateArrays().reduce(0) { try $0 + Memory.allocationFootprintUpperBound(byteCount: $1.nbytes) }
+        let bytes =
+            try cache.stateArrays().reduce(0) {
+                try $0 + Memory.allocationFootprintUpperBound(byteCount: $1.nbytes)
+            }
             + Self.metadataCharge(
                 tokens: position, layers: cache.configuration.layerCount, identity: identity)
         guard bytes > 0, bytes <= byteLimit else { return }
@@ -161,8 +174,10 @@ final class DiffusionGemmaResidentPrefixCache: @unchecked Sendable {
                 chargedBytes: bytes, published: false))
     }
 
-    func finish(request: UUID, successful: Bool, input: CBv2Request? = nil,
-                reused: DiffusionGemmaPrefixCheckpoint? = nil) {
+    func finish(
+        request: UUID, successful: Bool, input: CBv2Request? = nil,
+        reused: DiffusionGemmaPrefixCheckpoint? = nil
+    ) {
         if successful {
             let staged = entries.filter { $0.request == request && !$0.published }
             entries.removeAll { $0.request == request && !$0.published }

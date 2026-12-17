@@ -1220,7 +1220,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
             recurrentCheckpointChunkGrid: checkpointGrid
-                ?? (modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                ?? ((modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                    || modelCapabilities.requiresFixedPrefillChunkGrid)
                     ? schedulerConfig.prefillChunkSize : nil),
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
@@ -1850,7 +1851,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard prefixCache != nil || residentPrefixBackend != nil else {
             return CBv2PrefixLookup(adoption: nil, outcome: .disabled, matchedTokens: 0)
         }
-        guard request.prefixCacheEnabled else {
+        guard request.allowsSharedPrefixCache else {
             return CBv2PrefixLookup(adoption: nil, outcome: .skippedPolicy, matchedTokens: 0)
         }
         guard cbv2LayerKindsAllowPrefixReuse(layerKinds) else {
@@ -1952,12 +1953,20 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// mutable index and physical page refs are intentionally untouched here.
     private func makeResidentPrefixProbe(for request: CBv2Request) -> CBv2PagedPrefixProbe? {
         guard let residentPrefixBackend,
-            request.prefixCacheEnabled,
-            cbv2LayerKindsAllowPrefixReuse(layerKinds),
-            request.multimodal == nil
+            request.allowsSharedPrefixCache,
+            cbv2LayerKindsAllowPrefixReuse(layerKinds)
         else { return nil }
+        let mediaKey: CBv2PrefixMediaKey?
+        if request.multimodal != nil {
+            guard CBv2BlockHasher.mediaBlockKeysDefaultEnabled,
+                let key = request.prefixMediaBlockKey
+            else { return nil }
+            mediaKey = key
+        } else {
+            mediaKey = nil
+        }
         return residentPrefixBackend.preparePrefixProbe(
-            tokens: request.promptTokens, cacheSalt: request.cacheSalt)
+            tokens: request.promptTokens, cacheSalt: request.cacheSalt, mediaKey: mediaKey)
     }
 
     /// Advisory only: no page reference is taken here. A generation-checked
@@ -2070,7 +2079,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard let contract = nativeCompletePrefixContract,
             completePrefixCache === store, completeCheckpointCodec === codec,
             request.multimodal == nil, request.positionState == nil,
-            request.maxTokens > 0, request.promptTokens.count > 1, request.prefixCacheEnabled,
+            request.maxTokens > 0, request.promptTokens.count > 1, request.allowsSharedPrefixCache,
             request.prefixCacheReceiptID != nil
         else {
             throw CBv2NativeShutdownError.unsupportedConsumer
