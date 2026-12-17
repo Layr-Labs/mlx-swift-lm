@@ -451,6 +451,14 @@ extension SchedulerV2 {
 
         let canShare = config.maxConcurrentRequests > 1
         let snapshot = running + waiting
+        // Count every possible decoder, including waiters the trace never visits.
+        let possibleDecoders = snapshot.reduce(into: 0) { count, peer in
+            if peer.id != id, !peer.isPaused, !peer.cancelRequested,
+                peer.request.maxTokens > max(1, peer.generatedTokenCount)
+            {
+                count += 1
+            }
+        }
         let hasPeerPrompt =
             canShare
             && snapshot.contains {
@@ -547,9 +555,8 @@ extension SchedulerV2 {
             var steps = 1
             if !future { launchedDecodeWidth = widestDecode }
             if promptTurns > 0 {
-                // Any turn may share with a full verify cohort, even on an idle
-                // slot. Replace this step's predicted decode, don't add it twice.
-                decodeRows = config.maxConcurrentRequests - 1
+                // Replace this turn's predicted decode, without changing its duration in steps.
+                decodeRows = min(config.maxConcurrentRequests - 1, possibleDecoders)
                 guard let width = verifyWidth,
                     let holds = Self.projectionMultiply(
                         promptTurns - (samplesTarget ? 1 : 0), decodeStepsBetweenChunks),

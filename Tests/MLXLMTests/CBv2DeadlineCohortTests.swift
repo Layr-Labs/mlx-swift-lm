@@ -232,7 +232,7 @@ final class CBv2DeadlineCohortTests: XCTestCase {
                             XCTAssertEqual(live, 2 * grid)
                             // The live decoder retires immediately. Admission bounds
                             // each of the three cells and both gaps at full width.
-                            XCTAssertEqual(forecast, 2 * grid - 1 + (3 + 2 * hold) * 5 * 4)
+                            XCTAssertEqual(forecast, 2 * grid - 1 + (3 + 2 * hold) * 4)
                         }
                     }
                 }

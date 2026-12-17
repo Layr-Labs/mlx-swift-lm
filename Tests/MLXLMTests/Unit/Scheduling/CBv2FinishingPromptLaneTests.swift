@@ -132,7 +132,7 @@ extension UnitTests {
                 // Both forecasts cover the five remaining chunks and the short prompt.
                 #expect(projected.scheduledSteps == 6)
                 #expect(projected.prefillTokens == 23)
-                #expect(projected.decodeSteps == [.init(rows: 7, width: 1): 6])
+                #expect(projected.decodeSteps == [.init(rows: 1, width: 1): 6])
                 #expect(projected.scheduledTokens >= live.scheduledTokens)
             }
         }
@@ -201,7 +201,8 @@ extension UnitTests {
                 #expect(projected.prefillTokens == 16 + 3)
                 #expect(projected.mixedSteps == 5)
                 #expect(projected.scheduledSteps == 2 + 5 + 4 * 2)
-                #expect(projected.decodeTokens == 2 + 13 * 7)
+                // Only the decoder and the long prompt can generate more tokens.
+                #expect(projected.decodeTokens == 2 + 13 * 2)
                 #expect(projected.scheduledTokens >= live.scheduledTokens)
             }
         }

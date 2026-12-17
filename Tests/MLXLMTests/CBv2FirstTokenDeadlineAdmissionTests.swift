@@ -88,17 +88,14 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         let secondRecord = try scheduler.enqueue(second, now: tPlusTwo)
         XCTAssertEqual(secondRecord.submittedAt, tPlusTwo)
 
-        // Charge the in-flight four in full, then one turn per remaining
-        // prompt at three possible decode rows. No elapsed-time credit.
+        // Charge the in-flight four in full. Neither prompt can become a decoder.
         assertBounded(
             scheduler.firstTokenWorkProjection(
                 for: second.id,
                 inFlightAssignments: inFlight.assignments),
-            tokens: 18,
+            tokens: 12,
             steps: 3,
-            prefillTokens: 12,
-            decodeTokens: 6,
-            mixedSteps: 2)
+            prefillTokens: 12)
     }
 
     func testPrefixReplayStartIsTheConfirmedCursor() throws {
@@ -143,14 +140,13 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         try scheduler.enqueue(target)
         try scheduler.enqueue(trailing)
 
-        // Both prompts fit in the live step. Bound them separately with
-        // room for three decoders on each turn.
+        // Only the running decoder can share either turn.
         assertBounded(
             scheduler.firstTokenWorkProjection(for: target.id),
-            tokens: 11,
+            tokens: 7,
             steps: 2,
             prefillTokens: 5,
-            decodeTokens: 6,
+            decodeTokens: 2,
             mixedSteps: 2)
         XCTAssertEqual(scheduler.plan().assignments.map(\.numTokens), [1, 4, 1])
     }
@@ -184,10 +180,10 @@ final class CBv2FirstTokenWorkProjectionTests: XCTestCase {
         // no work, but the live plan can stop before reaching the target.
         assertBounded(
             scheduler.firstTokenWorkProjection(for: target.id),
-            tokens: 7,
+            tokens: 5,
             steps: 2,
             prefillTokens: 3,
-            decodeTokens: 4,
+            decodeTokens: 2,
             mixedSteps: 2)
         XCTAssertEqual(scheduler.plan().assignments.map(\.numTokens), [2])
     }
@@ -1280,10 +1276,8 @@ final class CBv2FirstTokenDeadlineEngineTests: XCTestCase {
             XCTFail("full in-flight assignment must make the 11s budget unreachable")
             return
         }
-        // The launch is exact. Each remaining prompt gets its own turn with three peer slots.
-        assertBounded(
-            work, tokens: 18, steps: 3, duration: .seconds(18),
-            prefillTokens: 12, decodeTokens: 6, mixedSteps: 2)
+        // Charge the launch and both prompt turns. Neither row can decode after sampling.
+        assertBounded(work, tokens: 12, steps: 3, duration: .seconds(12))
 
         let firstOutput = await cbv2SchedCollect(firstStream)
         XCTAssertEqual(firstOutput.finishReason, .length)

@@ -100,11 +100,10 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
     }
 
-    // Simulate a full verify cohort on every layer turn, including a cohort
-    // arriving after the forecast. The fixtures have six admission slots.
+    // Simulate every possible peer verifying on every layer turn.
     private func assertCoversSlice(
         _ forecast: CBv2FirstTokenWorkProjection, prefill: Int, width: Int,
-        precedingDecode: Int = 0, file: StaticString = #filePath, line: UInt = #line
+        peers: Int = 1, precedingDecode: Int = 0, file: StaticString = #filePath, line: UInt = #line
     ) throws {
         guard case .bounded(let work, _) = forecast else {
             return XCTFail("expected finite work: \(forecast)", file: file, line: line)
@@ -113,15 +112,20 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         var decode = precedingDecode
         var batches = precedingDecode > 0 ? 1 : 0
         for _ in stride(from: 0, to: 40, by: 2) {
-            decode += 5 * width
+            decode += peers * width
             batches += 1
         }
         XCTAssertEqual(work.prefillTokens, prefill, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(work.scheduledSteps, batches, file: file, line: line)
+        if peers == 0 {
+            XCTAssertEqual(work.decodeTokens, 0, file: file, line: line)
+            XCTAssertEqual(work.decodeSteps, [:], file: file, line: line)
+            return
+        }
         XCTAssertGreaterThanOrEqual(work.decodeTokens, decode, file: file, line: line)
         XCTAssertGreaterThanOrEqual(
             try XCTUnwrap(work.batchDecodeTokens(rate: shape)),
             Double(batches), file: file, line: line)
-        XCTAssertGreaterThanOrEqual(work.scheduledSteps, batches, file: file, line: line)
     }
 
     func testOffCutoffsCoverLiveBatchOnBothGrids() throws {
@@ -286,7 +290,10 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                         if width == 321 {
                             try assertCoversSlice(
                                 forecast, prefill: 705, width: 4,
-                                precedingDecode: 1 + depth)
+                                peers: middleLimit == 1 ? 1 : 2, precedingDecode: 1 + depth)
+                            if case .bounded(let work, _) = forecast {
+                                XCTAssertEqual(work.decodeTokens, middleLimit == 1 ? 88 : 176)
+                            }
                         } else if case .unbounded = forecast {
                             XCTFail("all three prompts fit the unsliced budget")
                         }
@@ -313,7 +320,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                 guard case .bounded(let work, let ops) = s.firstTokenWorkProjection(for: target.id)
                 else { return XCTFail("expected whole-cell projection") }
                 XCTAssertEqual(work.prefillTokens, 705)
-                XCTAssertGreaterThanOrEqual(work.decodeTokens, 2 * (1 + depth))
+                XCTAssertEqual(work.decodeTokens, 24)
                 XCTAssertEqual(work.scheduledSteps, 3)
                 XCTAssertTrue(
                     ops.prefix {
@@ -364,7 +371,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                     let target = try enqueue(s, length: width)
                     let forecast = s.firstTokenWorkProjection(for: target.id)
                     if layers > 0 && width > 320 {
-                        try assertCoversSlice(forecast, prefill: width, width: 1)
+                        try assertCoversSlice(forecast, prefill: width, width: 1, peers: 0)
                     } else if case .bounded(let work, _) = forecast {
                         XCTAssertEqual(work.decodeTokens, 0)
                     } else {
@@ -399,10 +406,11 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                     let turns = (layers == 2 ? 20 : 14) * (32_768 / grid)
                     let steps = turns + (turns - 1)
                     XCTAssertEqual(work.prefillTokens, 32_768)
-                    XCTAssertEqual(work.mixedSteps, turns)
+                    XCTAssertEqual(work.mixedSteps, company == 0 ? 0 : turns)
                     XCTAssertEqual(work.scheduledSteps, steps)
-                    XCTAssertEqual(work.decodeSteps, [.init(rows: 3, width: 8): steps])
-                    XCTAssertEqual(work.decodeTokens, steps * 3 * 8)
+                    XCTAssertEqual(
+                        work.decodeSteps, company == 0 ? [:] : [.init(rows: 3, width: 8): steps])
+                    XCTAssertEqual(work.decodeTokens, steps * company * 8)
 
                     let now = ContinuousClock.now
                     func policy(_ rate: Double?) -> CBv2FirstTokenDeadlineAdmission {
@@ -420,12 +428,19 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                             targetComputedTokens: 0, admission: admission, calibratedSeconds: nil,
                             idle: company == 0, clock: .continuous)
                     }
-                    XCTAssertEqual(price(policy(nil)), .unbounded(reason: .decodeRateUnavailable))
+                    if company == 0 {
+                        XCTAssertEqual(
+                            price(policy(nil)), .bounded(work: work, serviceDuration: .seconds(4)))
+                    } else {
+                        XCTAssertEqual(
+                            price(policy(nil)), .unbounded(reason: .decodeRateUnavailable))
+                    }
                     let admission = policy(100)
                     guard case .bounded(_, let duration) = price(admission) else {
                         return XCTFail("measured step rate should price the full cohort")
                     }
-                    XCTAssertEqual(duration, .seconds(4.0 + Double(steps * 4) / 100))
+                    XCTAssertEqual(
+                        duration, .seconds(company == 0 ? 4 : 4.0 + Double(steps * 4) / 100))
                     XCTAssertTrue(admission.canFinish(duration, at: now))
                     XCTAssertFalse(
                         admission.canFinish(duration, at: admission.deadline - .seconds(1)))
@@ -452,6 +467,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         s.speculationPlanner = { _ in 0 }
         s.speculationDraftTokenUpperBound = 3
         let start = warm ? grid : 0
+        let decoder = try decodingRow(s)
         let target = try enqueue(s, length: start + 2 * grid + 321)
         let row = try XCTUnwrap(s.record(for: target.id))
         let plan =
@@ -463,7 +479,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         let clock = CBv2SchedFakeClock()
         let admission = CBv2FirstTokenDeadlineAdmission(
             deadline: clock.clock.now() + .seconds(seconds),
-            conservativePrefillTokensPerSecond: Double(grid), conservativeDecodeTokensPerSecond: 100
+            conservativePrefillTokensPerSecond: Double(grid), conservativeDecodeTokensPerSecond: 50
         )
         func project() -> CBv2FirstTokenProjectedWork {
             row.numComputedTokens = start
@@ -478,7 +494,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
             else { return .unbounded(reason: .unsupportedScheduler) }
             return EngineLoopV2.priceFirstTokenWork(
                 work, request: target, reusedPrefix: warm, targetComputedTokens: start,
-                admission: admission, calibratedSeconds: nil, idle: true, clock: clock.clock)
+                admission: admission, calibratedSeconds: nil, idle: false, clock: clock.clock)
         }
         let parent = project()
         s.mixedPrefillLayers = 2
@@ -494,6 +510,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         guard accepted else { return }
 
         // Restore after the verdict, retry, then discard the KV and restart cold.
+        s.finish(id: decoder.id, reason: .length)
         row.numComputedTokens = start
         row.prefixReusePlan = plan
         let first = s.plan()
@@ -533,7 +550,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         let clock = CBv2SchedFakeClock()
         let policy = CBv2FirstTokenDeadlineAdmission(
             deadline: clock.clock.now() + .seconds(3),
-            conservativePrefillTokensPerSecond: 1_000, conservativeDecodeTokensPerSecond: 100)
+            conservativePrefillTokensPerSecond: 1_000, conservativeDecodeTokensPerSecond: 20)
         func project() -> CBv2FirstTokenProjectedWork {
             guard case .bounded(let work, _) = s.firstTokenWorkProjection(for: target.id) else {
                 return .unbounded(reason: .unsupportedScheduler)
@@ -556,7 +573,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         XCTAssertTrue(row.requiresWholePrefill)
         XCTAssertFalse(try XCTUnwrap(s.record(for: peer.id)).requiresWholePrefill)
         guard case .bounded(let selected, _) = work else { return XCTFail("missing fallback") }
-        XCTAssertEqual(selected.decodeTokens, 105)  // 20 peer turns and one whole target
+        XCTAssertEqual(selected.decodeTokens, 21)  // 20 peer turns and one whole target
         clock.advance(seconds: 1)
         XCTAssertFalse(fits())
     }
@@ -626,10 +643,10 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
         }
         XCTAssertEqual(work.prefillTokens, width)
         if layers > 0, width == 128 {
-            try assertCoversSlice(forecast(), prefill: width, width: 3)
+            try assertCoversSlice(forecast(), prefill: width, width: 3, peers: company ? 1 : 0)
             if let decoder {
                 s.finish(id: decoder.id, reason: .length)
-                try assertCoversSlice(forecast(), prefill: width, width: 3)
+                try assertCoversSlice(forecast(), prefill: width, width: 3, peers: 0)
             }
         } else {
             XCTAssertEqual(work.scheduledSteps, 1)
@@ -757,7 +774,10 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
             let target = try enqueue(s, length: 64)
             let peer = try enqueue(s, length: 321)
             let forecast = s.firstTokenWorkProjection(for: target.id)
-            try assertCoversSlice(forecast, prefill: 385, width: 4)
+            try assertCoversSlice(forecast, prefill: 385, width: 4, peers: 2)
+            if case .bounded(let work, _) = forecast {
+                XCTAssertEqual(work.decodeSteps, [.init(rows: 2, width: 4): 21])
+            }
             guard case .bounded(_, let ops) = forecast else { return XCTFail("missing forecast") }
             XCTAssertTrue(
                 ops.contains {
@@ -829,7 +849,7 @@ final class CBv2PrefillChunkGridTests: XCTestCase {
                 let live = turns + (turns - 1) * spacing
                 XCTAssertGreaterThanOrEqual(
                     try XCTUnwrap(work.batchDecodeTokens(rate: shape)), Double(live))
-                XCTAssertGreaterThanOrEqual(work.decodeTokens, layers == 0 ? live : live * 3 * 4)
+                XCTAssertGreaterThanOrEqual(work.decodeTokens, layers == 0 ? live : live * 2 * 4)
             }
             XCTAssertEqual(s.plan().assignments.map(\.numTokens), [1, 320, 64])
             s.finish(id: decoder.id, reason: .length)

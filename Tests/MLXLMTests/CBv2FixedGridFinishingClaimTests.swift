@@ -423,7 +423,7 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
 
     // MARK: - Live MTP decode rows (T2-B3-2)
 
-    /// Admission prices the full verify cohort on each remaining prompt turn.
+    /// The decoder and long prompt can verify on the remaining prompt turns.
     func testClaimProjectionStaysBoundedWithSpeculationPlanner() throws {
         let slots = 6
         let s = scheduler(claim: true, budget: Self.grid + 3, slots: slots)
@@ -444,7 +444,7 @@ final class CBv2FixedGridFinishingClaimTests: XCTestCase {
         let turns = 3 + 1  // Three remaining long cells and the short claim.
         XCTAssertEqual(work.scheduledSteps, turns)
         XCTAssertEqual(work.prefillTokens, 1_000 - Self.grid + 100)
-        XCTAssertEqual(work.decodeTokens, turns * (slots - 1) * (1 + 3))
+        XCTAssertEqual(work.decodeTokens, turns * 2 * (1 + 3))
     }
 
     // MARK: - Warm prefix-reuse rows (T2-B3-3)
