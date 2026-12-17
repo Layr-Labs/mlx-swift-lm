@@ -226,6 +226,7 @@ public actor MultiModelSpeculativeDraftCoordinator {
         }
 
         var attempted = Set<String>()
+        var createdThisRefresh = Set<String>()
         refreshLoop: while true {
             let capturedGeneration = generation
             let ordered = slots.keys.sorted { lhs, rhs in
@@ -240,7 +241,7 @@ public actor MultiModelSpeculativeDraftCoordinator {
                 guard var state = slots[slot], let draft = state.draft else { continue }
                 let measured = await measuredWeightBytes(of: draft, measureOverride: state.measureBytes)
                 state.reservedDraftBytes = measured
-                state.decision = .reused
+                state.decision = createdThisRefresh.contains(slot) ? .created : .reused
                 slots[slot] = state
                 used += measured
             }
@@ -309,6 +310,7 @@ public actor MultiModelSpeculativeDraftCoordinator {
                     state.reservedDraftBytes = measured
                     state.decision = .created
                     slots[nextSlot] = state
+                    createdThisRefresh.insert(nextSlot)
                 }
             } catch {
                 if generation != capturedGeneration {
