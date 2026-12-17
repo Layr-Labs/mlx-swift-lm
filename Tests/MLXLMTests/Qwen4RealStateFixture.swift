@@ -31,9 +31,11 @@ final class Qwen4RealStateFixture {
     // certify the physical 128-GB hardware tier.
     let diagnosticKVCapacityBytes: Int
 
-    init(chunk: Int = 128, maximumLength: Int = 2304,
-         diagnosticKVCapacityBytes: Int = 2 << 30,
-         artifactKind: ArtifactKind = .flashNext) throws {
+    init(
+        chunk: Int = 128, maximumLength: Int = 2304,
+        diagnosticKVCapacityBytes: Int = 2 << 30,
+        artifactKind: ArtifactKind = .flashNext
+    ) throws {
         guard (1 ... 2048).contains(chunk), (chunk ... 16384).contains(maximumLength),
             ((64 << 20) ... (16 << 30)).contains(diagnosticKVCapacityBytes)
         else {

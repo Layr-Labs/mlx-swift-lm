@@ -11,8 +11,9 @@
 import CryptoKit
 import Foundation
 import MLX
-import os
 import XCTest
+import os
+
 @testable import MLXLLM
 @testable import MLXLMCommon
 
@@ -85,16 +86,23 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         guard ["candidate", "legacy", "control"].contains(arm) else {
             throw ProbeFailure("unknown quality-proof arm \(arm)")
         }
-        let planURL = URL(fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_PLAN"))
-        let tokensURL = URL(fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_TOKENS"))
-        let pinsURL = URL(fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_PINS"))
-        let outURL = URL(fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_OUT"))
+        let planURL = URL(
+            fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_PLAN"))
+        let tokensURL = URL(
+            fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_TOKENS"))
+        let pinsURL = URL(
+            fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_PINS"))
+        let outURL = URL(
+            fileURLWithPath: try Self.required(environment, "DARKBLOOM_QWEN4_QUALITY_PROOF_OUT"))
         let plan = try JSONDecoder().decode(ProbePlan.self, from: Data(contentsOf: planURL))
         let tokens = try JSONDecoder().decode(ProbeTokens.self, from: Data(contentsOf: tokensURL))
         guard tokens.schema == "inexact-quality-proof-tokens-v1" else {
             throw ProbeFailure("unexpected tokens schema \(tokens.schema)")
         }
-        guard let pins = try JSONSerialization.jsonObject(with: Data(contentsOf: pinsURL)) as? [String: Any] else {
+        guard
+            let pins = try JSONSerialization.jsonObject(with: Data(contentsOf: pinsURL))
+                as? [String: Any]
+        else {
             throw ProbeFailure("pins JSON must be an object")
         }
         guard plan.evidence_kind == "real_model", !tokens.synthetic else {
@@ -104,10 +112,12 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
             throw ProbeFailure("plan machine chip \(plan.machine.chip) does not match host \(chip)")
         }
         let chunk = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_CHUNK"] ?? "") ?? 128
-        let maximumLength = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_MAX_LENGTH"] ?? "") ?? 12288
+        let maximumLength =
+            Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_MAX_LENGTH"] ?? "") ?? 12288
         let capacity = Int(environment["DARKBLOOM_QWEN4_QUALITY_PROOF_KV_BYTES"] ?? "") ?? (4 << 30)
         let samplesByDoc = Dictionary(grouping: plan.logit_samples, by: \.doc)
-        let sampleIndexes = Dictionary(uniqueKeysWithValues: samplesByDoc.map { ($0.key, Set($0.value.map(\.index))) })
+        let sampleIndexes = Dictionary(
+            uniqueKeysWithValues: samplesByDoc.map { ($0.key, Set($0.value.map(\.index))) })
         let documentNames = Set(tokens.documents.map(\.name))
         for (doc, _) in sampleIndexes {
             guard documentNames.contains(doc) else {
@@ -119,7 +129,9 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
                 throw ProbeFailure("\(document.name) has invalid token bounds")
             }
             guard document.ids.count <= maximumLength else {
-                throw ProbeFailure("\(document.name) has \(document.ids.count) tokens above maximumLength \(maximumLength)")
+                throw ProbeFailure(
+                    "\(document.name) has \(document.ids.count) tokens above maximumLength \(maximumLength)"
+                )
             }
             for index in sampleIndexes[document.name] ?? [] {
                 guard index >= document.prefix_tokens - 1, index <= document.ids.count - 2 else {
@@ -134,11 +146,13 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         defer { fixture.close() }
         guard plan.candidate.model_type == fixture.effectiveModelType else {
             throw ProbeFailure(
-                "plan model_type \(plan.candidate.model_type) does not match fixture effective model type \(fixture.effectiveModelType)")
+                "plan model_type \(plan.candidate.model_type) does not match fixture effective model type \(fixture.effectiveModelType)"
+            )
         }
         guard Qwen4ExpInexactOptIn.qualified(modelType: fixture.effectiveModelType) else {
             throw ProbeFailure(
-                "fixture effective model type \(fixture.effectiveModelType) is not qualified for inexact candidates on \(chip)")
+                "fixture effective model type \(fixture.effectiveModelType) is not qualified for inexact candidates on \(chip)"
+            )
         }
         let qsaBefore = Qwen4ExpQSANaxInvocation.snapshot()
         let indexerBefore = Qwen4ExpQSAIndexerNaxInvocation.snapshot()
@@ -158,7 +172,8 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
                     vocabularySize = result.vocabularySize
                     logitDType = result.logitDType
                 } else {
-                    guard vocabularySize == result.vocabularySize, logitDType == result.logitDType else {
+                    guard vocabularySize == result.vocabularySize, logitDType == result.logitDType
+                    else {
                         throw ProbeFailure("document logit geometry changed within arm \(arm)")
                     }
                 }
@@ -166,9 +181,10 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
             }
             return (documents, vocabularySize, logitDType)
         }
-        let flags = Dictionary(uniqueKeysWithValues: try Self.registryFlags.map { flag in
-            (flag, try Self.required(environment, flag))
-        })
+        let flags = Dictionary(
+            uniqueKeysWithValues: try Self.registryFlags.map { flag in
+                (flag, try Self.required(environment, flag))
+            })
         let counters: [String: Int] = [
             "qsa_nax": Qwen4ExpQSANaxInvocation.snapshot() - qsaBefore,
             "qsa_indexer_nax": Qwen4ExpQSAIndexerNaxInvocation.snapshot() - indexerBefore,
@@ -189,7 +205,9 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
         ]
         let data = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
         try data.write(to: outURL, options: .atomic)
-        print("quality-proof probe arm=\(arm) plan=\(plan.plan_id) model_type=\(fixture.effectiveModelType) docs=\(run.documents.count) vocab=\(run.vocabularySize) counters=\(counters)")
+        print(
+            "quality-proof probe arm=\(arm) plan=\(plan.plan_id) model_type=\(fixture.effectiveModelType) docs=\(run.documents.count) vocab=\(run.vocabularySize) counters=\(counters)"
+        )
     }
 
     private static func runDocument(
@@ -221,7 +239,7 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
 
         for start in stride(from: 0, to: ids.count, by: fixture.chunk) {
             let end = min(ids.count, start + fixture.chunk)
-            let output = try state.forward(Array(ids[start..<end]))
+            let output = try state.forward(Array(ids[start ..< end]))
             let vocab = output.logits.dim(2)
             let dtypeName = String(describing: output.logits.dtype)
             if vocabularySize == 0 {
@@ -238,11 +256,11 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
                 let rows = upper - lower
                 let localLower = lower - start
                 let localUpper = upper - start
-                let logits3 = output.logits[0..., localLower..<localUpper, 0...].contiguous()
+                let logits3 = output.logits[0..., localLower ..< localUpper, 0...].contiguous()
                 let logits2 = logits3.reshaped([rows, vocab])
                 let topTwo = cbv2TopTwoRows(logits3)
                 let argMaxIDs = argMax(logits2, axis: -1).asType(.int32)
-                let targets = MLXArray(ids[(lower + 1)...upper].map { Int32($0) })
+                let targets = MLXArray(ids[(lower + 1) ... upper].map { Int32($0) })
                 let forcedValues = takeAlong(
                     logits2, targets.reshaped([rows, 1]), axis: -1
                 ).reshaped([rows]).asType(.float32)
@@ -277,14 +295,16 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
                 let hostNanCounts = nanCounts.asArray(Int32.self).map(Int.init)
                 let hostInfiniteCounts = infiniteCounts.asArray(Int32.self).map(Int.init)
                 guard hostArgMax.count == rows, hostTargets.count == rows, hostForced.count == rows,
-                      hostNormalizer.count == rows, hostNLL.count == rows, hostArgMaxValues.count == rows,
-                      hostTopTwoIDs.count == rows * 2, hostTopTwoValues.count == rows * 2,
-                      hostTopTwoMargin.count == rows, hostForcedLogProbability.count == rows,
-                      hostNanCounts.count == rows, hostInfiniteCounts.count == rows
+                    hostNormalizer.count == rows, hostNLL.count == rows,
+                    hostArgMaxValues.count == rows,
+                    hostTopTwoIDs.count == rows * 2, hostTopTwoValues.count == rows * 2,
+                    hostTopTwoMargin.count == rows, hostForcedLogProbability.count == rows,
+                    hostNanCounts.count == rows, hostInfiniteCounts.count == rows
                 else {
-                    throw ProbeFailure("unexpected host record shape in \(document.name) rows \(rows)")
+                    throw ProbeFailure(
+                        "unexpected host record shape in \(document.name) rows \(rows)")
                 }
-                for row in 0..<rows {
+                for row in 0 ..< rows {
                     forcedColumn.append(hostTargets[row])
                     argMaxColumn.append(hostArgMax[row])
                     topTwoColumn.append([hostTopTwoIDs[row * 2], hostTopTwoIDs[row * 2 + 1]])
@@ -302,9 +322,10 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
                     infiniteColumn.append(hostInfiniteCounts[row])
                 }
             }
-            for sampleIndex in planSamples.sorted() where sampleIndex >= lower && sampleIndex < upper {
+            for sampleIndex in planSamples.sorted()
+            where sampleIndex >= lower && sampleIndex < upper {
                 let localRow = sampleIndex - start
-                let row = output.logits[0..., localRow..<localRow + 1, 0...]
+                let row = output.logits[0..., localRow ..< localRow + 1, 0...]
                     .asType(.float32).reshaped([vocab]).contiguous()
                 eval(row)
                 let values = row.asArray(Float.self)
@@ -333,10 +354,13 @@ final class Qwen4InexactQualityProofProbeTests: XCTestCase {
             Memory.clearCache()
         }
         guard capturedSamples == planSamples else {
-            throw ProbeFailure("missing logit samples for \(document.name): \(planSamples.subtracting(capturedSamples))")
+            throw ProbeFailure(
+                "missing logit samples for \(document.name): \(planSamples.subtracting(capturedSamples))"
+            )
         }
         guard forcedColumn.count == scored, argMaxColumn.count == scored else {
-            throw ProbeFailure("record count mismatch in \(document.name): \(forcedColumn.count) vs \(scored)")
+            throw ProbeFailure(
+                "record count mismatch in \(document.name): \(forcedColumn.count) vs \(scored)")
         }
         let columns: [String: Any] = [
             "first_index": firstIndex,
