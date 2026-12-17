@@ -1280,7 +1280,10 @@ final class CBv2FirstTokenDeadlineEngineTests: XCTestCase {
             XCTFail("full in-flight assignment must make the 11s budget unreachable")
             return
         }
-        assertBounded(work, tokens: 12, steps: 2, duration: .seconds(12))
+        // The launch is exact. Each remaining prompt gets its own turn with three peer slots.
+        assertBounded(
+            work, tokens: 18, steps: 3, duration: .seconds(18),
+            prefillTokens: 12, decodeTokens: 6, mixedSteps: 2)
 
         let firstOutput = await cbv2SchedCollect(firstStream)
         XCTAssertEqual(firstOutput.finishReason, .length)

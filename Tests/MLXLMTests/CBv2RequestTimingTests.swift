@@ -470,7 +470,7 @@ final class CBv2RequestTimingTests: XCTestCase {
 
     // MARK: Contract shape
 
-    func testTimingIsEquatableAndNumericOnly() {
+    func testTimingIsEquatableAndContainsOnlyCountersAndTheWholePrefillFlag() {
         var a = CBv2RequestTiming()
         XCTAssertEqual(a, CBv2RequestTiming(), "defaults are all zero")
         a.admittedNanos = 5
@@ -481,14 +481,17 @@ final class CBv2RequestTimingTests: XCTestCase {
         a.mtpAccepted += 1
         XCTAssertNotEqual(a, b)
 
-        // Confidentiality guard: the struct carries unsigned integers only —
-        // no token ids, text, hashes, or pointers can ever ride it.
+        // The local deadline flag is not copied into the numeric wire profile.
+        // Keep the unsigned-only guard for every other field.
         let children = Mirror(reflecting: CBv2RequestTiming()).children
-        XCTAssertEqual(children.count, 32, "field count pinned to the contract")
+        XCTAssertEqual(children.count, 34, "field count pinned to the contract")
+        XCTAssertTrue(
+            children.contains { $0.label == "prefillLayerSuspensions" && $0.value is UInt32 })
+        XCTAssertTrue(children.contains { $0.label == "deadlineWholePrefill" && $0.value is Bool })
         XCTAssertTrue(children.contains { $0.label == "lastTokenNanos" })
         XCTAssertTrue(children.contains { $0.label == "lastTokenUptimeNanos" })
         XCTAssertTrue(children.contains { $0.label == "enqueueBacklogNanos" })
-        for child in children {
+        for child in children where child.label != "deadlineWholePrefill" {
             XCTAssertTrue(
                 child.value is UInt64 || child.value is UInt32,
                 "\(child.label ?? "?") must be UInt64/UInt32, got \(type(of: child.value))")

@@ -476,16 +476,14 @@ struct Qwen4DecodeTextPositionsTests {
         #expect(text.shape == [3, 2])
         #expect(CBv2Qwen4PositionTextScope.classify(text) == nil)
         #expect(Qwen4ExpTextPositions.canonicalText(text, length: 2) == nil)
+        // A row without state uses its cache offset in a mixed batch.
+        let expected: [[Int32]] = [[10, 11], [17, 18], [39, 40]]
         for index in 0 ..< 3 {
             let slice = text[index ..< index + 1, 0...]
             let rowText = try #require(
                 Qwen4ExpTextPositions.canonicalText(slice, length: 2))
             #expect(rowText.shape == [1, 2])
-            let single: [CBv2PositionState?] = [states[index]]
-            let expected = try #require(
-                CBv2PositionState.decodeTextPositionIds(
-                    states: single, cacheOffsets: [offsets[index]], length: 2))
-            #expect(rowText.asArray(Int32.self) == expected.asArray(Int32.self))
+            #expect(rowText.asArray(Int32.self) == expected[index])
         }
     }
 
