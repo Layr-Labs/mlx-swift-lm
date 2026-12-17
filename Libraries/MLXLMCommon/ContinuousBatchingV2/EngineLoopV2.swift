@@ -6618,15 +6618,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
+                        },
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
                         }
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                    )
                 }
                 return true
             }
