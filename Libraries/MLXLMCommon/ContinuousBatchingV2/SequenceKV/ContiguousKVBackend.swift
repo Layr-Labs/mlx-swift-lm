@@ -17,13 +17,18 @@ public struct CBv2ContiguousBackendConfig: Sendable {
     /// dtype assumed for admission estimates (actual allocation adopts the
     /// dtype of the first appended K/V).
     public var kvDType: DType
+    /// Opt-in long-context streaming ring plan. nil (default) keeps the
+    /// parent contiguous rows and prefix reuse byte-for-byte.
+    public var longContextAttention: CBv2LongContextAttentionPlan?
 
     public init(
         bytesCapacity: Int,
-        kvDType: DType = .float16
+        kvDType: DType = .float16,
+        longContextAttention: CBv2LongContextAttentionPlan? = nil
     ) {
         self.bytesCapacity = bytesCapacity
         self.kvDType = kvDType
+        self.longContextAttention = longContextAttention
     }
 }
 
@@ -45,7 +50,12 @@ public struct CBv2ContiguousBackendConfig: Sendable {
 public final class CBv2ContiguousKVBackend: CBv2KVBackend {
 
     public let config: CBv2ContiguousBackendConfig
-    public var prefixReuseBackend: CBv2PrefixReuseBackend { .contiguousUnquantized }
+    public var prefixReuseBackend: CBv2PrefixReuseBackend {
+        guard let plan = config.longContextAttention, plan.isQualified else {
+            return .contiguousUnquantized
+        }
+        return .unknown
+    }
 
     private let lock = NSLock()
     private var live: [ObjectIdentifier: CBv2SequenceKV] = [:]
@@ -109,10 +119,14 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
             throw CBv2KVError.backendIneligible(
                 reason: "promptLength \(promptLength) exceeds maxLength \(maxLength)")
         }
+        let streamingIndices = streamingLayerIndices(layerKinds: layerKinds)
         let estimates = try rowEstimates(
-            layerKinds: layerKinds, promptLength: promptLength, maxLength: maxLength)
-        let state = layerKinds.map { kind -> CBv2SequenceKV? in
-            makeRow(kind: kind, promptLength: promptLength, maxLength: maxLength)
+            layerKinds: layerKinds, promptLength: promptLength, maxLength: maxLength,
+            streamingIndices: streamingIndices)
+        let state = layerKinds.enumerated().map { index, kind -> CBv2SequenceKV? in
+            makeRow(
+                kind: kind, promptLength: promptLength, maxLength: maxLength,
+                streaming: streamingIndices?.contains(index) == true)
         }
         try registerReserving(
             state,
@@ -125,6 +139,10 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
         plan: CBv2PrefixReusePlan,
         layerKinds: [CBv2LayerKind], maxLength: Int
     ) throws -> [CBv2SequenceKV?] {
+        guard config.longContextAttention == nil else {
+            throw CBv2KVError.backendIneligible(
+                reason: "long-context streaming plan disables prefix adoption")
+        }
         try validate(layerKinds: layerKinds)
         guard maxLength > 0, maxLength <= Int(Int32.max) else {
             throw CBv2KVError.backendIneligible(reason: "invalid prefix maximum length")
@@ -235,7 +253,8 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
                 let row = makeRow(
                     kind: kind,
                     promptLength: expectedSnapshotOffset,
-                    maxLength: maxLength)!
+                    maxLength: maxLength,
+                    streaming: false)!
                 _ = row.update(keys: entry.keys, values: entry.values)
                 return row
             }
@@ -384,10 +403,20 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
         }
     }
 
-    private func makeRow(kind: CBv2LayerKind, promptLength: Int, maxLength: Int)
-        -> CBv2SequenceKV?
-    {
+    private func streamingLayerIndices(layerKinds: [CBv2LayerKind]) -> [Int]? {
+        guard let plan = config.longContextAttention else { return nil }
+        return plan.streamingLayerIndices(layerKinds: layerKinds)
+    }
+
+    private func makeRow(
+        kind: CBv2LayerKind, promptLength: Int, maxLength: Int, streaming: Bool
+    ) -> CBv2SequenceKV? {
         guard kind.sharesKVWithLayer == nil else { return nil }
+        if streaming, let plan = config.longContextAttention {
+            return CBv2StreamingRingSequenceKV(
+                geometry: plan.geometry, kvHeads: kind.kvHeads, headDim: kind.headDim,
+                valueHeadDim: kind.valueHeadDim)
+        }
         switch kind.attention {
         case .slidingWindow(let window):
             return CBv2WindowedSequenceKV(
@@ -448,20 +477,28 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
     /// allocate their full ring up front. The sum is the reservation charged
     /// against capacity at admission.
     private func rowEstimates(
-        layerKinds: [CBv2LayerKind], promptLength: Int, maxLength: Int
+        layerKinds: [CBv2LayerKind], promptLength: Int, maxLength: Int,
+        streamingIndices: [Int]?
     ) throws -> [Int?] {
         let itemSize = config.kvDType.size
-        return try layerKinds.map { kind -> Int? in
+        return try layerKinds.enumerated().map { index, kind -> Int? in
             guard kind.sharesKVWithLayer == nil else { return nil }
             let slots: Int
             let maximumStoredTokens: Int
-            switch kind.attention {
-            case .slidingWindow(let window):
-                slots = window
-                maximumStoredTokens = window
-            case .full:
-                slots = min(maxLength, max(1, promptLength + CBv2FullSequenceKV.initialSlack))
-                maximumStoredTokens = maxLength
+            if streamingIndices?.contains(index) == true,
+                let plan = config.longContextAttention
+            {
+                slots = plan.geometry.capacity
+                maximumStoredTokens = plan.geometry.capacity
+            } else {
+                switch kind.attention {
+                case .slidingWindow(let window):
+                    slots = window
+                    maximumStoredTokens = window
+                case .full:
+                    slots = min(maxLength, max(1, promptLength + CBv2FullSequenceKV.initialSlack))
+                    maximumStoredTokens = maxLength
+                }
             }
             // Prove both initial and eventual row allocations representable.
             guard let geometry = kind.kvGeometry,

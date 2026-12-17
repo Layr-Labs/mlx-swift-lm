@@ -165,10 +165,18 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
+            Opt-in long-context ring/streaming/sliding attention
+            (`DARKBLOOM_CBV2_LONG_CONTEXT_ATTENTION`, default off, `gpt_oss` and chip
+            families 15/16/17) keeps a sink prefix plus a modular recent window for owning
+            full layers, builds position masks and query-block masks across prefill, decode,
+            MTP and last-query prefill, and disables prefix reuse under the plan.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/DeadlineAdmission/**"
+            - "Libraries/MLXLMCommon/ContinuousBatchingV2/LongContext/**"
+            - "changelog.d/cbv2-long-context-attention.md"
+            - "scripts/long_context_attention_harness.swift"
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/README.md"
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
