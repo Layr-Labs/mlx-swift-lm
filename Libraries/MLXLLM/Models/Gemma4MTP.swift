@@ -551,7 +551,12 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
 
         // Gather canonical token IDs for each selected cluster.
         // Result shape: [B, L, topK, vocabSizePerCentroid].
-        let selectedCanonical = ordering[topKIndices]
+        // Load checks the ordering; ids outside the head still read row 0, so a
+        // later weight update cannot gather or scatter outside the tables.
+        let rows = Int32(min(vocabSize, lmHeadWeight.dim(0)))
+        let unchecked = ordering[topKIndices]
+        let selectedCanonical = MLX.where(
+            logicalAnd(unchecked .>= Int32(0), unchecked .< rows), unchecked, Int32(0))
 
         // Gather embedding rows for the selected tokens.
         // [B, L, topK * vocabSizePerCentroid, hidden]
@@ -583,6 +588,24 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
             B, L, topK * vocabSizePerCentroid,
         ])
         return putAlong(out, scatterIdx, values: selectedLogits, axis: -1)
+    }
+
+    /// Refuses an ordering that is not a permutation of `0..<vocabSize`: its ids
+    /// index the head rows and the logits columns.
+    public func validateTokenOrdering() throws {
+        let ids = tokenOrdering.asArray(Int32.self)
+        var seen = [Bool](repeating: false, count: vocabSize)
+        guard ids.count == vocabSize,
+            ids.allSatisfy({ id in
+                guard id >= 0, Int(id) < vocabSize, !seen[Int(id)] else { return false }
+                seen[Int(id)] = true
+                return true
+            })
+        else {
+            throw Gemma4MTPError.invalidConfiguration(
+                field: "masked_embedding.token_ordering",
+                reason: "is not a permutation of the \(vocabSize) token ids")
+        }
     }
 
     // MARK: - Test support
@@ -1250,10 +1273,6 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
     public static func load(from directory: URL) async throws -> Gemma4AssistantDraftModel {
         let configURL = directory.appending(component: "config.json")
         let document = try Gemma4AssistantConfigurationDocument.read(from: configURL)
-        let config = document.config
-
-        // Construct the drafter (random init).
-        let drafter = try Gemma4AssistantDraftModel(config: config)
 
         // Collect all safetensors files in the directory. `resolvingSymlinksInPath`
         // ensures a symlinked directory (e.g. pointing into the HF cache) is
@@ -1270,6 +1289,28 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
                 weights[k] = v
             }
         }
+        return try assemble(document: document, weights: weights)
+    }
+
+    /// Load a drafter from bytes the caller has already read and checked: the
+    /// `config.json` bytes and each `*.safetensors` file's bytes. Nothing is read
+    /// from disk.
+    public static func load(
+        configuration: Data, safetensors: [Data]
+    ) throws -> Gemma4AssistantDraftModel {
+        let document = try Gemma4AssistantConfigurationDocument.decode(configuration)
+        var weights = [String: MLXArray]()
+        for shard in safetensors {
+            let (shardWeights, _) = try loadArraysAndMetadata(data: shard)
+            weights.merge(shardWeights) { $1 }
+        }
+        return try assemble(document: document, weights: weights)
+    }
+
+    private static func assemble(
+        document: Gemma4AssistantConfigurationDocument, weights: [String: MLXArray]
+    ) throws -> Gemma4AssistantDraftModel {
+        let drafter = try Gemma4AssistantDraftModel(config: document.config)
 
         // Run drafter sanitize (throws on unexpected K/V weights).
         let sanitized = try drafter.sanitize(weights: weights)
@@ -1288,6 +1329,7 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         let params = ModuleParameters.unflattened(sanitized)
         try drafter.update(parameters: params, verify: [.all])
         eval(drafter)
+        try drafter.maskedEmbedder?.validateTokenOrdering()
 
         return drafter
     }
