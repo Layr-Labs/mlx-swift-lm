@@ -55,8 +55,10 @@ import functools
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -418,18 +420,42 @@ def run_environment(run: dict, all_runs: list[dict], profiles: Path) -> dict[str
 def stream(command: list[str], env: dict[str, str], log: Path, timeout: float) -> int:
     with log.open("w") as handle:
         process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, errors="replace")
-        deadline = time.monotonic() + timeout
+                                   stderr=subprocess.STDOUT, text=True, errors="replace",
+                                   start_new_session=True)
+        timed_out = False
+        lock = threading.Lock()
+
+        def on_timeout():
+            nonlocal timed_out
+            with lock:
+                if process.poll() is not None:
+                    return
+                timed_out = True
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+
+        timer = threading.Timer(max(0.0, timeout), on_timeout)
+        timer.daemon = True
+        timer.start()
         assert process.stdout is not None
-        for line in process.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            handle.write(line)
-            if time.monotonic() > deadline:
-                process.kill()
-                print(f"::error::The run took more than {timeout / 60:.0f} minutes.")
-                return 124
-        return process.wait()
+        try:
+            for line in process.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                handle.write(line)
+        finally:
+            timer.cancel()
+            process.stdout.close()
+        status = process.wait()
+        if timed_out:
+            print(f"::error::The run took more than {timeout / 60:.0f} minutes.")
+            return 124
+        return status
 
 
 def find_metallibs() -> list[str]:
