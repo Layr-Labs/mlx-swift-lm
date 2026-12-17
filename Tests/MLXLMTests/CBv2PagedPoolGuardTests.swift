@@ -510,7 +510,8 @@ struct CBv2PagedPoolGuardTests {
             let fixed = threadgroups(PagedAttentionKernel.partitionTokens, length)
             #expect(
                 threadgroups(ptok, length) >= fixed,
-                "B=8 length \(length): PTOK \(ptok) launches fewer threadgroups than the fixed partition")
+                "B=8 length \(length): PTOK \(ptok) launches fewer threadgroups than the fixed partition"
+            )
             guard fixed >= PagedAttentionKernel.partitionTargetThreadgroups else { continue }
             #expect(
                 ptok == PagedAttentionKernel.partitionTokens,
@@ -550,7 +551,7 @@ struct CBv2PagedPoolGuardTests {
         guard
             ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PAGED_PTOK_BENCH"] == "1"
         else { return }
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         let kvHeads = 8
         let queryHeads = 64
         let headDim = 64

@@ -444,13 +444,7 @@ public final class PagedKVPool {
             }
         }
 
-        let source: String
-        do {
-            source = try PagedAttentionResources.loadSourceForCurrentProcess()
-        } catch {
-            throw CBv2KVError.backendIneligible(
-                reason: "PagedKVPool: paged-attention runtime resource unavailable: \(error)")
-        }
+        let source = PagedAttentionResources.source
         self.config = config
         self.layerDTypes = resolvedTypes
         self.layerGroupKeys = groupKeys
