@@ -37,9 +37,10 @@ ownership; it does not replace SW-37 and does not change the idle trim.
 
 `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` accepts `1`, `true`, `yes` or `on` (trimmed,
 any case). Unset or any other value is off. Read once per process through a
-`static let`; the `EngineLoopV2` finalize hook checks one optional static and
-returns before releasing the step, taking a lock, reading MLX or calling any
-hook.
+`static let`. When off, `EngineLoopV2.finalize` sets a local false completion
+flag and registers an inert `defer` that calls nothing;
+`finishAllocatorGovernorStep` is never entered, so no step release, lock, MLX
+read or hook runs.
 
 Optional limits (plain unsigned decimal integers; an invalid value keeps the
 default):
@@ -157,5 +158,6 @@ metric.
   are a provider follow-up outside this SDK unit.
 - Rollback: unset `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` (or set `0`). The static
   configuration parses to nil, `CBv2AllocatorGovernor.shared` is nil, and every
-  finalize reaches only the one-line optional guard; no step mutation, lock,
+  finalize sets the false flag and runs only the inert defer;
+  `finishAllocatorGovernorStep` is never entered, so no step mutation, lock,
   snapshot, retained-release request, cache clear or graph-root release runs.

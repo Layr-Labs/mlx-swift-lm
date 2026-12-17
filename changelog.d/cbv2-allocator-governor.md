@@ -21,10 +21,10 @@
   synchronize is added, so chained decode overlap is not stalled. Active
   weights, KV slabs and in-flight graph arrays are untouched; tokens are
   identical.
-- Default off: unset or any non-on value parses to nil; the finalize hook
-  checks one optional static and returns before running any new code. No
-  cache-limit or memory-limit setting changes. Provider LaunchAgent forwarding
-  is a follow-up.
+- Default off: unset or any non-on value parses to nil; finalize sets a false
+  flag and runs only an inert defer, never entering the governor hook or any
+  new code. No cache-limit or memory-limit setting changes. Provider LaunchAgent
+  forwarding is a follow-up.
 - Tests: `CBv2AllocatorGovernorTests` (parsing, checked thresholds, cooldown,
   two-phase retained sweep, hook order, idempotent graph-root release) and a
   GPU-gated churn harness (`CBv2AllocatorGovernorMemoryHarnessTests` run by

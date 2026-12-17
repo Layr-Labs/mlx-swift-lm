@@ -17,9 +17,10 @@ import MLX
 /// clear the holders before finalize returned.
 ///
 /// Off path: `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is unset or not an on word.
-/// `EngineLoopV2` makes one static check and returns before touching hooks,
-/// locks, the step or MLX; behavior, evaluation order and tokens are the
-/// parent's byte for byte. Read once per process.
+/// `EngineLoopV2.finalize` sets a local false completion flag and registers an
+/// inert `defer`; `finishAllocatorGovernorStep` is never called, so no hook,
+/// lock, step mutation or MLX call runs and evaluation order and tokens are
+/// the parent's byte for byte. Read once per process.
 public enum CBv2AllocatorGovernorConfig {
     public static let environmentKey = "DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR"
     public static let cacheHighWaterEnvironmentKey =
@@ -277,8 +278,9 @@ final class CBv2AllocatorGovernor: @unchecked Sendable {
 
 extension EngineLoopV2 {
     /// Engine-finalize hook, called by the finalize defer after the native
-    /// commit lock is released. Off is one optional check: no step change,
-    /// lock, snapshot, MLX call or new work runs.
+    /// commit lock is released. Off is an inert finalize defer that never
+    /// enters this method: no step change, lock, snapshot, MLX call or new work
+    /// runs.
     func finishAllocatorGovernorStep(_ step: CBv2InFlightStep) {
         guard let governor = CBv2AllocatorGovernor.shared else { return }
         governor.afterStep(step)
