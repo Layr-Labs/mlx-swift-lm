@@ -169,7 +169,7 @@ extension T4MLXPrefixCacheV2Tests {
         #expect(
             bank.candidate(
                 tokens: tokens, cacheSalt: "tenant-b", maximumChunkSize: 4,
-                mediaIdentity: identityA, mediaTargetOnly: true) == nil)
+                expectedMedia: (identityA, true)) == nil)
         #expect(
             bank.lookup(
                 tokens: tokens, cacheSalt: identityB.binding(cacheSalt: "tenant-b"),
@@ -249,7 +249,7 @@ extension T4MLXPrefixCacheV2Tests {
             #expect(
                 strictBank.candidate(
                     tokens: tokens, cacheSalt: blank, maximumChunkSize: 4,
-                    mediaIdentity: identityA, mediaTargetOnly: true) == nil,
+                    expectedMedia: (identityA, true)) == nil,
                 "blank shared scope must not be indexed under requireTenantSalt")
             #expect(
                 strictBank.lookup(
@@ -337,7 +337,7 @@ extension T4MLXPrefixCacheV2Tests {
         #expect(
             bank.candidate(
                 tokens: tokens, cacheSalt: identityA.binding(cacheSalt: "tenant"),
-                maximumChunkSize: 4, mediaIdentity: identityA, mediaTargetOnly: true) == nil,
+                maximumChunkSize: 4, expectedMedia: (identityA, true)) == nil,
             "donor A entry must be evicted")
 
         // B2 reuses the restamped checkpoint in B's own bound scope.
