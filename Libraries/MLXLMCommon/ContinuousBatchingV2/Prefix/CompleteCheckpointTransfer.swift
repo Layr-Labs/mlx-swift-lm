@@ -385,8 +385,11 @@ public final class CBv2CompleteCheckpointImport: @unchecked Sendable {
         self.stageLease = stageLease
         quantizedDecoder = plan.manifest.usesLossyNativeCheckpoint ? .forImport() : nil
         let hostZeroed = plan.codec.pagedConfig?.hostZeroedSegments == true
-        let auxiliaryPages = hostZeroed && CBv2CheckpointStoragePolicy(
-            modelType: plan.codec.qwen4Geometries.first?.storageModelType).auxiliaryPages
+        let auxiliaryPages =
+            hostZeroed
+            && CBv2CheckpointStoragePolicy(
+                modelType: plan.codec.qwen4Geometries.first?.storageModelType
+            ).auxiliaryPages
         if let storagePlan = plan.pagedStoragePlan {
             pagedStorage = try CBv2PagedCheckpointStorage(
                 plan: storagePlan, evaluate: { try plan.evaluateDestinations([$0]) },

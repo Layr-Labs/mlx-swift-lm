@@ -1290,10 +1290,13 @@ public final class SchedulerV2 {
         guard rec.request.multimodal == nil, rec.multimodalBlocks.isEmpty, rec.pendingSamples == 0,
             fitsFixedGridCell(start: start, end: end, remaining: rec.remainingTokens, grid: grid)
         else { return false }
-        return reuseAllowsWholeCell(rec.prefixReusePlan, start: start, remaining: rec.remainingTokens)
+        return reuseAllowsWholeCell(
+            rec.prefixReusePlan, start: start, remaining: rec.remainingTokens)
     }
 
-    static func reuseAllowsWholeCell(_ plan: CBv2PrefixReusePlan?, start: Int, remaining: Int) -> Bool {
+    static func reuseAllowsWholeCell(_ plan: CBv2PrefixReusePlan?, start: Int, remaining: Int)
+        -> Bool
+    {
         guard let plan else { return true }
         if plan.recurrentChunkSize != nil, plan.recurrentPromptLength == nil { return false }
         return plan.clampedChunk(start: start, proposed: remaining) == remaining

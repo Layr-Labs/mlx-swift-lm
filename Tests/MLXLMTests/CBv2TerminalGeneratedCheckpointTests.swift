@@ -9,21 +9,26 @@ import XCTest
 final class CBv2TerminalGeneratedCheckpointTests: XCTestCase {
     func testDecodeCannotProveAnAlignedColdGridBoundary() {
         var geometry = CBv2RecurrentCheckpointGeometry()
-        XCTAssertFalse(geometry.record(
-            range: 0 ..< 4095, cap: 4096, promptLength: 4095, packed: false, chunkGrid: 4096))
+        XCTAssertFalse(
+            geometry.record(
+                range: 0 ..< 4095, cap: 4096, promptLength: 4095, packed: false, chunkGrid: 4096))
         XCTAssertTrue(geometry.isArmed)
-        XCTAssertFalse(geometry.permitsGeneratedBoundary(
-            range: 4095 ..< 4096, promptLength: 4095, chunkGrid: 4096))
-        XCTAssertTrue(geometry.permitsGeneratedBoundary(
-            range: 4095 ..< 4096, promptLength: 4095, chunkGrid: nil))
+        XCTAssertFalse(
+            geometry.permitsGeneratedBoundary(
+                range: 4095 ..< 4096, promptLength: 4095, chunkGrid: 4096))
+        XCTAssertTrue(
+            geometry.permitsGeneratedBoundary(
+                range: 4095 ..< 4096, promptLength: 4095, chunkGrid: nil))
 
         var cut = CBv2RecurrentCheckpointGeometry()
-        XCTAssertFalse(cut.record(
-            range: 0 ..< 3840, cap: 4096, promptLength: 4095, packed: false, chunkGrid: 4096))
+        XCTAssertFalse(
+            cut.record(
+                range: 0 ..< 3840, cap: 4096, promptLength: 4095, packed: false, chunkGrid: 4096))
         XCTAssertFalse(cut.isArmed)
         for grid in [4096, nil] as [Int?] {
-            XCTAssertFalse(cut.permitsGeneratedBoundary(
-                range: 4095 ..< 4096, promptLength: 4095, chunkGrid: grid))
+            XCTAssertFalse(
+                cut.permitsGeneratedBoundary(
+                    range: 4095 ..< 4096, promptLength: 4095, chunkGrid: grid))
         }
     }
 

@@ -26,7 +26,8 @@ package struct Qwen4CachePolicy: Sendable {
         case "Apple M5 Ultra":
             return Qwen4ExpInexactOptIn.isEnabled(flag, environment: environment)
         case "Apple M5 Max":
-            let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
             return ["1", "true", "yes", "on"].contains(raw ?? "")
         default:
             return false

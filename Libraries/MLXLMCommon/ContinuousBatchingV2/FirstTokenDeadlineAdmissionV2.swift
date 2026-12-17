@@ -814,7 +814,8 @@ extension SchedulerV2 {
         let claimGrid =
             (config.finishingPromptsClaimUnderFixedGrid || projectsCheckpointGrid
                 || canShare
-                || (config.nearEndCheckpointOnGrid && config.demandedLatestCheckpointMinimumTokens != nil))
+                || (config.nearEndCheckpointOnGrid
+                    && config.demandedLatestCheckpointMinimumTokens != nil))
                 && disarmsSoloStripe
                 && prefillChunkAlignment == nil
             ? fixedPrefillChunkGrid.flatMap { $0 > 0 ? $0 : nil } : nil
@@ -853,8 +854,10 @@ extension SchedulerV2 {
 
         func wholeCell(_ row: CBv2ProjectionRow, grid: Int) -> Bool {
             let remaining = row.knownTokens - row.computedTokens
-            guard Self.fitsFixedGridCell(
-                start: row.computedTokens, end: row.promptTokens, remaining: remaining, grid: grid),
+            guard
+                Self.fitsFixedGridCell(
+                    start: row.computedTokens, end: row.promptTokens, remaining: remaining,
+                    grid: grid),
                 gridCut(row, proposed: remaining) == nil
             else { return false }
             return row.prefixReusePlan == nil

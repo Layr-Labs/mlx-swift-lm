@@ -128,8 +128,10 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     init(codec: CBv2CompleteCheckpointCodec, store: any CBv2CompletePrefixCache) {
         self.codec = codec
         self.store = store
-        useManifestBounds = CBv2CheckpointStoragePolicy(
-            modelType: codec.qwen4Geometries.first?.storageModelType).manifestBounds
+        useManifestBounds =
+            CBv2CheckpointStoragePolicy(
+                modelType: codec.qwen4Geometries.first?.storageModelType
+            ).manifestBounds
     }
 
     func setPublicationHandler(_ handler: (@Sendable (CBv2RequestID, [Int]) -> Void)?) {

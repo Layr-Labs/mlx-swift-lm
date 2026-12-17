@@ -230,7 +230,8 @@ extension UnitTests {
             let s = Self.scenario(seed)
             let plain = try await Self.collected(s)
             let stream = try await Self.streamed(s)
-            let invalid = s.format != nil
+            let invalid =
+                s.format != nil
                 && !((try? JSONSerialization.jsonObject(with: Data(s.answer.utf8))) is [String: Any])
             #expect(stream.finish == (invalid ? "error" : s.stopReason))
             #expect(plain.failed == invalid)

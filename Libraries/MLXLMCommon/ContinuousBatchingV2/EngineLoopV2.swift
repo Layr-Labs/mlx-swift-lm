@@ -2747,7 +2747,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                         var projectedWork = project()
                         func reachable() -> Bool {
                             scheduler.selectDeadlinePrefill(
-                                for: record, start: start, admission: admission, clock: config.clock,
+                                for: record, start: start, admission: admission,
+                                clock: config.clock,
                                 work: &projectedWork, reproject: project)
                         }
                         guard reachable() else {

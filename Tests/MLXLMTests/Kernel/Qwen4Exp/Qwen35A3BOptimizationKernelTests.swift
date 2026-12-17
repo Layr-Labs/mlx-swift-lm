@@ -164,7 +164,8 @@ extension KernelTests {
         @Test func defaultContextRouterFinalizerRollsBackToStock() throws {
             #expect(Qwen35A3BConstructionContext.profile == .stock)
             #expect(!Qwen35A3BRowOwnedRouter.enabled(environment: [:]))
-            #expect(Qwen35A3BRowOwnedRouter.enabled(environment: [Qwen35A3BRowOwnedRouter.flag: "1"]))
+            #expect(
+                Qwen35A3BRowOwnedRouter.enabled(environment: [Qwen35A3BRowOwnedRouter.flag: "1"]))
             for off in ["0", "false", "no", "off", " OFF "] {
                 #expect(
                     !Qwen35A3BRowOwnedRouter.enabled(

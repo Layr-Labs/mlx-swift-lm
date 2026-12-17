@@ -44,7 +44,8 @@ public enum OpenAIResponseFormatSupport {
         guard hasStrictJSONDelimiters(text),
             let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
         else {
-            throw MLXOpenAIServiceError.invalidResponseFormatOutput("model output was not valid JSON")
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput(
+                "model output was not valid JSON")
         }
         try validate(value, for: format)
     }
@@ -79,7 +80,9 @@ public enum OpenAIResponseFormatSupport {
         return true
     }
 
-    private static func validate(_ value: JSONValue, for responseFormat: OpenAIResponseFormat) throws {
+    private static func validate(_ value: JSONValue, for responseFormat: OpenAIResponseFormat)
+        throws
+    {
         switch responseFormat.type {
         case .text:
             return

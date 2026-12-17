@@ -335,9 +335,11 @@ struct OpenAIResponsesCompatibilityTests {
     }
 
     @Test func collectedStructuredOutputFailuresReturnOpenAIErrors() async throws {
-        let chat = #"{"model":"m","messages":[{"role":"user","content":"hi"}],"#
+        let chat =
+            #"{"model":"m","messages":[{"role":"user","content":"hi"}],"#
             + #""response_format":{"type":"json_object"}}"#
-        let responses = #"{"model":"m","input":"hi","text":{"format":{"type":"json_schema","#
+        let responses =
+            #"{"model":"m","input":"hi","text":{"format":{"type":"json_schema","#
             + #""name":"city","schema":{"type":"object","additionalProperties":false,"#
             + #""properties":{"city":{"type":"string"}}}}}}"#
         for (uri, body, output, stop) in [
@@ -346,9 +348,10 @@ struct OpenAIResponsesCompatibilityTests {
             ("/v1/responses", responses, #"{"private-output":true}"#, "stop"),
             ("/v1/chat/completions", chat, "private-output", "length"),
         ] {
-            let service = MLXOpenAIService(engine: ResponsesScriptedEngine(events: [
-                .content(output), .info(info(prompt: 3, output: 1, stop: stop)),
-            ]))
+            let service = MLXOpenAIService(
+                engine: ResponsesScriptedEngine(events: [
+                    .content(output), .info(info(prompt: 3, output: 1, stop: stop)),
+                ]))
             let app = MLXServerApplication.buildApplication(
                 service: service, host: "127.0.0.1", port: 8080)
             try await app.test(.router) { client in
@@ -361,7 +364,8 @@ struct OpenAIResponsesCompatibilityTests {
                     let text = String(buffer: response.body)
                     #expect(!text.contains("private-output"))
                     let payload = try JSONDecoder().decode(
-                        OpenAIErrorResponse.self, from: Data(text.utf8)).error
+                        OpenAIErrorResponse.self, from: Data(text.utf8)
+                    ).error
                     #expect(payload.type == "invalid_request_error")
                     let code = stop == "length" ? "client_error" : "tool_noncompliance"
                     #expect(payload.code == code)
@@ -407,9 +411,11 @@ struct OpenAIResponsesCompatibilityTests {
         let deep = String(repeating: "[", count: 64) + "1" + String(repeating: "]", count: 64)
         for format in [
             OpenAIResponseTextFormat(type: .jsonObject),
-            .init(type: .jsonSchema, name: "city", schema: .object([
-                "type": .string("object"), "required": .array([.string("city")]),
-            ])),
+            .init(
+                type: .jsonSchema, name: "city",
+                schema: .object([
+                    "type": .string("object"), "required": .array([.string("city")]),
+                ])),
         ] {
             let request = OpenAIResponseRequest(
                 model: "qwen4-test", input: .text("return json"), text: .init(format: format))
@@ -453,8 +459,9 @@ struct OpenAIResponsesCompatibilityTests {
                     }
                 }
 
-                let chunks = try await collect(service.streamChatCompletionFrames(
-                    request: streaming.chatCompletionRequest, frameGenerationErrors: true))
+                let chunks = try await collect(
+                    service.streamChatCompletionFrames(
+                        request: streaming.chatCompletionRequest, frameGenerationErrors: true))
                 #expect((chunks.last == ServerSentEventEncoder.done) == valid)
                 let chatEvents = try decode(chunks.filter { $0 != ServerSentEventEncoder.done })
                 let finishes = chatEvents.compactMap {
@@ -480,8 +487,7 @@ struct OpenAIResponsesCompatibilityTests {
         }
     }
 
-    @Test func responsesTextFormatKeepsIncompleteAndCalls() async throws
-    {
+    @Test func responsesTextFormatKeepsIncompleteAndCalls() async throws {
         let request = OpenAIResponseRequest(
             model: "qwen4-test", input: .text("return json"),
             text: .init(format: .init(type: .jsonObject)))

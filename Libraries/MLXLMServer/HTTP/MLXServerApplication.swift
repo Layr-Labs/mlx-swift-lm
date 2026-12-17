@@ -51,7 +51,8 @@ public enum MLXServerApplication {
             try jsonResponse(ServerPropsResponse())
         }
         router.get("/metrics") { _, _ async -> Response in
-            textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
+            textResponse(
+                await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
         }
         router.get("/models") { _, _ async throws -> Response in
             try jsonResponse(try await service.availableModels())
@@ -88,8 +89,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let chatRequest = try await request.decode(
                     as: OpenAIChatCompletionRequest.self,
@@ -126,8 +126,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let completionRequest = try await request.decode(
                     as: OpenAICompletionRequest.self,
@@ -152,8 +151,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let create:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let create: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let responseRequest = try await request.decode(
                     as: OpenAIResponseRequest.self,
@@ -208,8 +206,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let embeddingRequest = try await request.decode(
                     as: OpenAIEmbeddingRequest.self,
@@ -222,7 +219,8 @@ public enum MLXServerApplication {
                 } catch MLXOpenAIServiceError.embeddingsNotConfigured {
                     return try jsonResponse(
                         OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
+                            message: MLXOpenAIServiceError.embeddingsNotConfigured
+                                .localizedDescription,
                             type: "unsupported_endpoint",
                             code: "embeddings_not_configured"
                         ),
@@ -248,7 +246,8 @@ private func collectedJSON<T: Encodable>(_ collect: () async throws -> T) async 
             message = "The model's output did not satisfy the requested response_format."
             code = "tool_noncompliance"
         case .responseFormatCutOffByMaxTokens:
-            message = "The model's output hit max_tokens before satisfying the requested response_format."
+            message =
+                "The model's output hit max_tokens before satisfying the requested response_format."
             code = "client_error"
         default:
             throw error

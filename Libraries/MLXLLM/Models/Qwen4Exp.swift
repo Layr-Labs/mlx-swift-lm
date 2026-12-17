@@ -356,7 +356,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
         if capabilities.prefillPartitionIgnoresCompany, isQwen4A3B {
             let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"]
             let qualified = Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu)
-            let layers = raw.map { Int($0) ?? 0 } ?? (qualified ? Self.defaultM5MixedPrefillLayers : 0)
+            let layers =
+                raw.map { Int($0) ?? 0 } ?? (qualified ? Self.defaultM5MixedPrefillLayers : 0)
             capabilities.mixedPrefillLayers = (1 ..< hiddenLayers).contains(layers) ? layers : 0
         }
         capabilities.parallelArgMaxSampling = Qwen4ExpSamplerFused.applies(modelType: modelType)
@@ -1148,7 +1149,8 @@ final class Qwen4ExpAttention: Module {
         func maxAllows(_ flag: String) -> Bool {
             gpu != "Apple M5 Max"
                 || Qwen4CachePolicy.sparseEnabled(
-                    flag, modelType: args.modelType, gpu: gpu, environment: Qwen4ExpEnvironment.snapshot)
+                    flag, modelType: args.modelType, gpu: gpu,
+                    environment: Qwen4ExpEnvironment.snapshot)
         }
         self.batchedSparseRows =
             exactMultirow && maxAllows(Qwen4ExpBatchedSparseQSA.environmentKey)

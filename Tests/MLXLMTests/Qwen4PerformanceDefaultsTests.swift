@@ -47,11 +47,13 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
             }
             let max = "Apple M5 Max"
             XCTAssertFalse(Selector.usesV2(modelType: model, gpu: max, environment: [:]))
-            XCTAssertTrue(Selector.usesV2(
-                modelType: model, gpu: max, environment: [Selector.versionKey: "1"]))
-            XCTAssertFalse(Selector.usesV2(
-                modelType: model, gpu: max,
-                environment: [Selector.versionKey: "1", Selector.environmentKey: "0"]))
+            XCTAssertTrue(
+                Selector.usesV2(
+                    modelType: model, gpu: max, environment: [Selector.versionKey: "1"]))
+            XCTAssertFalse(
+                Selector.usesV2(
+                    modelType: model, gpu: max,
+                    environment: [Selector.versionKey: "1", Selector.environmentKey: "0"]))
             for gpu in ["Apple M5 Pro", "Apple M5", "Apple M4 Ultra", ""] {
                 XCTAssertFalse(
                     Selector.usesV2(
@@ -62,10 +64,13 @@ final class Qwen4PerformanceDefaultsTests: XCTestCase {
     }
 
     func testMaxSparseRowSwitchesRequireProviderOptIn() {
-        for flag in [Qwen4ExpBatchedSparseQSA.environmentKey, Qwen4ExpBatchedSparseSelect.environmentKey] {
+        for flag in [
+            Qwen4ExpBatchedSparseQSA.environmentKey, Qwen4ExpBatchedSparseSelect.environmentKey,
+        ] {
             func enabled(_ gpu: String, _ value: String?) -> Bool {
                 Qwen4CachePolicy.sparseEnabled(
-                    flag, modelType: "qwen4_moe", gpu: gpu, environment: value.map { [flag: $0] } ?? [:])
+                    flag, modelType: "qwen4_moe", gpu: gpu,
+                    environment: value.map { [flag: $0] } ?? [:])
             }
             XCTAssertTrue(enabled("Apple M5 Ultra", nil))
             XCTAssertTrue(enabled("Apple M5 Max", "1"))

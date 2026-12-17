@@ -225,7 +225,8 @@ extension KernelTests {
                 names: ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"])
             let loaded = try Self.makeModel(seed: nil, intermediate: 32)
             try SyntheticModel.load(
-                checkpoint, into: loaded, quantization: .init(groupSize: 32, bits: 4, mode: .affine))
+                checkpoint, into: loaded, quantization: .init(groupSize: 32, bits: 4, mode: .affine)
+            )
             #expect(loaded.hasMTPHead)
             let actual = SyntheticModel.flatParameters(loaded)
             for prefix in ["model.layers.0", "mtp.0.block"] {

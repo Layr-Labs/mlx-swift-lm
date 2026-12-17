@@ -539,7 +539,9 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
                 complete.append((id, positions))
                 lock.unlock()
             }
-            func published(_ id: CBv2RequestID, resident prompt: Int, complete terminal: Int) -> Bool {
+            func published(_ id: CBv2RequestID, resident prompt: Int, complete terminal: Int)
+                -> Bool
+            {
                 lock.lock()
                 defer { lock.unlock() }
                 return resident.contains { $0.0 == id && $0.1.contains(prompt) }
@@ -621,9 +623,10 @@ final class CBv2HybridPrefixCacheTests: XCTestCase {
         }
         // The final sample has no KV. L1 keeps the prompt while L2 exports through 512.
         let generated = await cbv2SchedCollect(
-            try engine.submit(CBv2Request(
-                id: .init(505), promptTokens: Array(repeating: 1, count: 255), maxTokens: 258,
-                cacheSalt: "generated", prefixCacheReceiptID: .init(1505))))
+            try engine.submit(
+                CBv2Request(
+                    id: .init(505), promptTokens: Array(repeating: 1, count: 255), maxTokens: 258,
+                    cacheSalt: "generated", prefixCacheReceiptID: .init(1505))))
         XCTAssertEqual(generated.finishReason, .length)
         store.finishPublicationCallbacks(engine: engine)
         let both = await cbv2SchedWait {

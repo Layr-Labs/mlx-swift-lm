@@ -288,7 +288,8 @@ public struct MLXOpenAIService: Sendable {
                     }
                     if let structuredText {
                         try Self.validateChatText(
-                            structuredText, for: responseFormat, hasToolCalls: nextToolCallIndex > 0,
+                            structuredText, for: responseFormat,
+                            hasToolCalls: nextToolCallIndex > 0,
                             finishReason: finishReason)
                     }
 
@@ -401,7 +402,9 @@ public struct MLXOpenAIService: Sendable {
                     }
                     do {
                         let response = try writer.fail(error)
-                        if request.store != false, generationRequest.responseFormat?.requiresJSONOutput != true {
+                        if request.store != false,
+                            generationRequest.responseFormat?.requiresJSONOutput != true
+                        {
                             await responseStore.save(response)
                         }
                         for frame in writer.takeFrames() { continuation.yield(frame) }

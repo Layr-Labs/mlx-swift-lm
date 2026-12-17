@@ -18,8 +18,10 @@ public struct CBv2Qwen4CheckpointGeometry: Sendable, Equatable {
     public let keyDType: CBv2CheckpointDType
     public let pooledDType: CBv2CheckpointDType
 
-    public init(layer: Int, headDim: Int, compressRatio: Int,
-                keyDType: DType, pooledDType: DType) throws {
+    public init(
+        layer: Int, headDim: Int, compressRatio: Int,
+        keyDType: DType, pooledDType: DType
+    ) throws {
         guard layer >= 0, headDim > 0, headDim <= Int(Int32.max), compressRatio > 0,
             let keys = CBv2CheckpointDType(keyDType), keys.isFloatingPoint,
             let pooled = CBv2CheckpointDType(pooledDType), pooled.isFloatingPoint
@@ -36,8 +38,10 @@ public struct CBv2Qwen4CheckpointGeometry: Sendable, Equatable {
 /// This does not allocate device arrays, evaluate graphs, cast positions, or
 /// recompute a derived pool. Complete checkpoint capture/import owns memory.
 enum CBv2Qwen4CheckpointTensorCodec {
-    static func descriptors(_ snapshot: CBv2Qwen4IndexerSnapshot,
-                            geometry: CBv2Qwen4CheckpointGeometry)
+    static func descriptors(
+        _ snapshot: CBv2Qwen4IndexerSnapshot,
+        geometry: CBv2Qwen4CheckpointGeometry
+    )
         throws -> [CBv2CheckpointTensorDescriptor]
     {
         guard let positions = CBv2CheckpointDType(snapshot.positionIds.dtype),
@@ -45,29 +49,36 @@ enum CBv2Qwen4CheckpointTensorCodec {
             (snapshot.pooledIndexKeys == nil) == (snapshot.pooledIndexBlocks == 0)
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
         var result: [CBv2CheckpointTensorDescriptor] = [
-            try .init(role: .indexKeys, layer: geometry.layer,
-                      shape: snapshot.indexKeys.shape, dtype: geometry.keyDType),
-            try .init(role: .indexPositions, layer: geometry.layer,
-                      shape: snapshot.positionIds.shape, dtype: positions),
+            try .init(
+                role: .indexKeys, layer: geometry.layer,
+                shape: snapshot.indexKeys.shape, dtype: geometry.keyDType),
+            try .init(
+                role: .indexPositions, layer: geometry.layer,
+                shape: snapshot.positionIds.shape, dtype: positions),
         ]
         if let pooled = snapshot.pooledIndexKeys {
             guard pooled.dtype == geometry.pooledDType.mlxDType,
                 pooled.ndim == 3, pooled.dim(1) == snapshot.pooledIndexBlocks
             else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
-            result.append(try .init(role: .pooledIndexKeys, layer: geometry.layer,
-                                    shape: pooled.shape, dtype: geometry.pooledDType))
+            result.append(
+                try .init(
+                    role: .pooledIndexKeys, layer: geometry.layer,
+                    shape: pooled.shape, dtype: geometry.pooledDType))
         }
         try validate(result, position: snapshot.tokenCount, geometry: geometry)
         return result
     }
 
-    static func validate(_ descriptors: [CBv2CheckpointTensorDescriptor], position: Int,
-                         geometry: CBv2Qwen4CheckpointGeometry) throws {
+    static func validate(
+        _ descriptors: [CBv2CheckpointTensorDescriptor], position: Int,
+        geometry: CBv2Qwen4CheckpointGeometry
+    ) throws {
         guard position > 0, descriptors.count == 2 || descriptors.count == 3,
             descriptors.allSatisfy({ $0.layer == geometry.layer })
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
         for descriptor in descriptors { try descriptor.validate() }
-        let keys = descriptors[0], positions = descriptors[1]
+        let keys = descriptors[0]
+        let positions = descriptors[1]
         guard keys.role == .indexKeys, keys.dtype == geometry.keyDType,
             keys.shape == [1, position, geometry.headDim],
             positions.role == .indexPositions,
@@ -84,16 +95,21 @@ enum CBv2Qwen4CheckpointTensorCodec {
         }
     }
 
-    static func decode(_ arrays: [MLXArray], descriptors: [CBv2CheckpointTensorDescriptor],
-                       position: Int, geometry: CBv2Qwen4CheckpointGeometry)
+    static func decode(
+        _ arrays: [MLXArray], descriptors: [CBv2CheckpointTensorDescriptor],
+        position: Int, geometry: CBv2Qwen4CheckpointGeometry
+    )
         throws -> CBv2Qwen4IndexerSnapshot
     {
         try validate(descriptors, position: position, geometry: geometry)
         guard arrays.count == descriptors.count,
-            zip(arrays, descriptors).allSatisfy({ $0.shape == $1.shape && $0.dtype == $1.dtype.mlxDType })
+            zip(arrays, descriptors).allSatisfy({
+                $0.shape == $1.shape && $0.dtype == $1.dtype.mlxDType
+            })
         else { throw CBv2CompleteCheckpointError.incompleteTransfer }
-        return .init(tokenCount: position, indexKeys: arrays[0], positionIds: arrays[1],
-                     pooledIndexKeys: arrays.count == 3 ? arrays[2] : nil,
-                     pooledIndexBlocks: arrays.count == 3 ? descriptors[2].shape[1] : 0)
+        return .init(
+            tokenCount: position, indexKeys: arrays[0], positionIds: arrays[1],
+            pooledIndexKeys: arrays.count == 3 ? arrays[2] : nil,
+            pooledIndexBlocks: arrays.count == 3 ? descriptors[2].shape[1] : 0)
     }
 }
