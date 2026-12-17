@@ -1,0 +1,673 @@
+{
+  "candidate": "synthetic-inexact-candidate",
+  "corpus": {
+    "bucket_tokens": {
+      "early": 6099,
+      "late": 8238,
+      "mid": 18432
+    },
+    "documents": [
+      {
+        "kind": "prose",
+        "name": "doc-0",
+        "prefix_tokens": 16,
+        "scored_tokens": 10923,
+        "token_count": 10939
+      },
+      {
+        "kind": "code",
+        "name": "doc-1",
+        "prefix_tokens": 16,
+        "scored_tokens": 10923,
+        "token_count": 10939
+      },
+      {
+        "kind": "mixed",
+        "name": "doc-2",
+        "prefix_tokens": 16,
+        "scored_tokens": 10923,
+        "token_count": 10939
+      }
+    ],
+    "samples": [
+      {
+        "bucket": "early",
+        "context_length": 1000,
+        "doc": "doc-0",
+        "index": 1000
+      },
+      {
+        "bucket": "mid",
+        "context_length": 5000,
+        "doc": "doc-1",
+        "index": 5000
+      },
+      {
+        "bucket": "late",
+        "context_length": 10000,
+        "doc": "doc-2",
+        "index": 10000
+      }
+    ],
+    "scored_tokens": 32769,
+    "source_fixture": "synthetic-deterministic-v1",
+    "source_tokenizer_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343",
+    "synthetic": true
+  },
+  "evidence_kind": "synthetic",
+  "flags": [
+    "DARKBLOOM_QWEN4_QSA_NAX",
+    "DARKBLOOM_QWEN4_QSA_INDEXER_NAX",
+    "DARKBLOOM_QWEN4_GDN_PIPELINED"
+  ],
+  "gates": [
+    {
+      "detail": "total teacher-forced scored tokens",
+      "limit": 32768,
+      "name": "corpus_min_scored_tokens",
+      "observed": 32769,
+      "passed": true
+    },
+    {
+      "detail": "independent real-token documents",
+      "limit": 3,
+      "name": "corpus_min_documents",
+      "observed": 3,
+      "passed": true
+    },
+    {
+      "detail": "scored tokens in early/mid/late context buckets",
+      "limit": 1024,
+      "name": "bucket_coverage",
+      "observed": {
+        "early": 6099,
+        "late": 8238,
+        "mid": 18432
+      },
+      "passed": true
+    },
+    {
+      "detail": "full-vocabulary logit samples across context buckets in every arm",
+      "limit": {
+        "min_per_bucket": 1,
+        "min_samples": 3
+      },
+      "name": "logit_sample_coverage",
+      "observed": {
+        "buckets": {
+          "early": 1,
+          "late": 1,
+          "mid": 1
+        },
+        "samples": 3
+      },
+      "passed": true
+    },
+    {
+      "detail": "arms share identical model weights/config/index/tokenizer/binary/metallib pins; flags are explicit",
+      "limit": {
+        "config_sha256": "2a862746dc1f07064367445667a530eea645c42d7ea7f0ffaa432ba72d2d674c",
+        "corpus_sha256": "c8ea9ee5d0ba012f3ce42bdcd789caa0b821ed599c8281f6b50f838e4eaa5329",
+        "index_sha256": "94a510357f78021013539d385742008f86ae38f908e990e01b36dd68152b3fad",
+        "metallib_sha256": "8ddbfb894f33e9089d41b3ac4aa2050adf1ae0aec8c48352e720cbda87919bba",
+        "mlx_swift_commit": "46e6735b5f5e44dc8d36553c768f5fcdb7b2721f",
+        "model_revision": "synthetic-revision-v1",
+        "model_type": "qwen4_moe",
+        "sdk_commit": "039250217956922265495ff90d9faf6ff1b33477",
+        "sdk_dirty": false,
+        "test_binary_sha256": "a78e41c4b00666f23021c411c720e6fc0bceea3a1166efef05a1770a255da99f",
+        "tokenizer_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343",
+        "weights_sha256": "72e85f4b7b80d3fc7629e993bab4f02c8f3b8ee02602d1cb36a389986b56523e"
+      },
+      "name": "weights_and_flags_pinned",
+      "observed": {
+        "config_sha256": "2a862746dc1f07064367445667a530eea645c42d7ea7f0ffaa432ba72d2d674c",
+        "corpus_sha256": "c8ea9ee5d0ba012f3ce42bdcd789caa0b821ed599c8281f6b50f838e4eaa5329",
+        "index_sha256": "94a510357f78021013539d385742008f86ae38f908e990e01b36dd68152b3fad",
+        "metallib_sha256": "8ddbfb894f33e9089d41b3ac4aa2050adf1ae0aec8c48352e720cbda87919bba",
+        "mlx_swift_commit": "46e6735b5f5e44dc8d36553c768f5fcdb7b2721f",
+        "model_revision": "synthetic-revision-v1",
+        "model_type": "qwen4_moe",
+        "sdk_commit": "039250217956922265495ff90d9faf6ff1b33477",
+        "sdk_dirty": false,
+        "test_binary_sha256": "a78e41c4b00666f23021c411c720e6fc0bceea3a1166efef05a1770a255da99f",
+        "tokenizer_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343",
+        "weights_sha256": "72e85f4b7b80d3fc7629e993bab4f02c8f3b8ee02602d1cb36a389986b56523e"
+      },
+      "passed": true
+    },
+    {
+      "detail": "NaN/Inf records and logit values across all arms",
+      "limit": 0,
+      "name": "nonfinite_free",
+      "observed": 0,
+      "passed": true
+    },
+    {
+      "detail": "sampled full-vocabulary logits reproduce recorded argmax and NLL within tolerance",
+      "limit": 0.002,
+      "name": "logit_recompute_consistent",
+      "observed": {
+        "candidate": {
+          "consistent": true,
+          "max_nll_recompute_error": 1.4660975367064566e-07
+        },
+        "control": {
+          "consistent": true,
+          "max_nll_recompute_error": 1.8661141965026218e-07
+        },
+        "legacy": {
+          "consistent": true,
+          "max_nll_recompute_error": 1.8661141965026218e-07
+        }
+      },
+      "passed": true
+    },
+    {
+      "detail": "asserts the candidate kernels ran and the parent rollback path ran the parent kernels",
+      "limit": "planned counters > 0 on candidate; all counters == 0 on legacy/control and unrelated flags",
+      "name": "route_counters_executed",
+      "observed": {
+        "candidate": {
+          "gdn_pipelined": 1,
+          "qsa_indexer_nax": 1,
+          "qsa_nax": 1
+        },
+        "control": {
+          "gdn_pipelined": 0,
+          "qsa_indexer_nax": 0,
+          "qsa_nax": 0
+        },
+        "legacy": {
+          "gdn_pipelined": 0,
+          "qsa_indexer_nax": 0,
+          "qsa_nax": 0
+        },
+        "planned_counters": [
+          "gdn_pipelined",
+          "qsa_indexer_nax",
+          "qsa_nax"
+        ]
+      },
+      "passed": true
+    },
+    {
+      "detail": "legacy arm repeated as control must match bit for bit",
+      "limit": {
+        "exact": true
+      },
+      "name": "control_exact",
+      "observed": {
+        "exact": true,
+        "first_diff": null
+      },
+      "passed": true
+    },
+    {
+      "detail": "candidate minus legacy teacher-forced mean NLL (nats/token)",
+      "limit": 0.01,
+      "name": "mean_nll_delta",
+      "observed": 6.431750249497429e-09,
+      "passed": true
+    },
+    {
+      "detail": "candidate minus legacy mean NLL per early/mid/late context bucket",
+      "limit": 0.02,
+      "name": "bucket_nll_delta",
+      "observed": {
+        "early": 8.189652782714763e-09,
+        "late": 6.569679225061264e-09,
+        "mid": 5.78842850195037e-09
+      },
+      "passed": true
+    },
+    {
+      "detail": "max |candidate - legacy| full-vocabulary logit error at sampled positions",
+      "limit": 0.05,
+      "name": "max_logit_error",
+      "observed": 0.0008001327514648438,
+      "passed": true
+    },
+    {
+      "detail": "teacher-forced top-1 mismatch rate over the corpus",
+      "limit": 0.001,
+      "name": "argmax_mismatch_rate",
+      "observed": 0.0,
+      "passed": true
+    },
+    {
+      "detail": "top-1 mismatches where legacy top-two margin exceeded near_tie_margin",
+      "limit": 0,
+      "name": "non_near_tie_argmax_mismatches",
+      "observed": 0,
+      "passed": true
+    }
+  ],
+  "input_digests": {
+    "arm_files": {
+      "candidate": {
+        "path": "candidate.json",
+        "sha256": "68bd8be029d2979ba046f1fc6614dba07f212f49bdf4611b6868df8de8660acc"
+      },
+      "control": {
+        "path": "control.json",
+        "sha256": "c93ffbf110b97d834b4a359f8f683979762ee93216eac5a00e67f5aded4fbc46"
+      },
+      "legacy": {
+        "path": "legacy.json",
+        "sha256": "ee11462dca2419e44fb839bdd8c71aed4e4da7b99b6d0706953c6cf623f67160"
+      }
+    },
+    "logit_samples": {
+      "candidate": [
+        {
+          "doc": "doc-0",
+          "index": 1000,
+          "path": "logits/candidate/doc-0-1000.f32",
+          "sha256": "1348a2f0eb1405f2c700acd6704551cd4addd025cafe5b6ce592e81d121bc7a4"
+        },
+        {
+          "doc": "doc-1",
+          "index": 5000,
+          "path": "logits/candidate/doc-1-5000.f32",
+          "sha256": "cc28cc827f372b2609367fbce598c28956a08efa6f009f5b2858d1742b3fcc45"
+        },
+        {
+          "doc": "doc-2",
+          "index": 10000,
+          "path": "logits/candidate/doc-2-10000.f32",
+          "sha256": "35c9fce936dff705c149e51fa433369a230ff30312057160b621d8e1f9de89b3"
+        }
+      ],
+      "control": [
+        {
+          "doc": "doc-0",
+          "index": 1000,
+          "path": "logits/control/doc-0-1000.f32",
+          "sha256": "059b0ecc173c124cb29c11b51c169add3dcee6fa5641e98da787b7b90bac753a"
+        },
+        {
+          "doc": "doc-1",
+          "index": 5000,
+          "path": "logits/control/doc-1-5000.f32",
+          "sha256": "10eb2344222d1dc495bcdf5b6c9913da259882b67a147bfe3bd3b3a8d12ab580"
+        },
+        {
+          "doc": "doc-2",
+          "index": 10000,
+          "path": "logits/control/doc-2-10000.f32",
+          "sha256": "99187cb2587c093d67902c1385aafe20f48c636710b8490e75e8d1b2fa02ea7c"
+        }
+      ],
+      "legacy": [
+        {
+          "doc": "doc-0",
+          "index": 1000,
+          "path": "logits/legacy/doc-0-1000.f32",
+          "sha256": "059b0ecc173c124cb29c11b51c169add3dcee6fa5641e98da787b7b90bac753a"
+        },
+        {
+          "doc": "doc-1",
+          "index": 5000,
+          "path": "logits/legacy/doc-1-5000.f32",
+          "sha256": "10eb2344222d1dc495bcdf5b6c9913da259882b67a147bfe3bd3b3a8d12ab580"
+        },
+        {
+          "doc": "doc-2",
+          "index": 10000,
+          "path": "logits/legacy/doc-2-10000.f32",
+          "sha256": "99187cb2587c093d67902c1385aafe20f48c636710b8490e75e8d1b2fa02ea7c"
+        }
+      ]
+    },
+    "pins_sha256": "7c666c9636404666b6d3ae967a92953eca9c82546c2a4e04255be24462f5fc2a",
+    "plan_sha256": "6cb17b9de0b3bd65733077792710dcdd586f283025a5c9b6a16a770b57068c64",
+    "tokens_sha256": "c8ea9ee5d0ba012f3ce42bdcd789caa0b821ed599c8281f6b50f838e4eaa5329"
+  },
+  "machine": {
+    "chip": "Apple M5 Ultra",
+    "gpu_lock_owner": "synthetic-fixture",
+    "lane": "SYNTHETIC"
+  },
+  "metrics": {
+    "arms": {
+      "candidate": {
+        "buckets": {
+          "early": {
+            "mean_nll": 2.701050866957785,
+            "perplexity": 14.895376562164751,
+            "scored_tokens": 6099
+          },
+          "late": {
+            "mean_nll": 2.7063407076305195,
+            "perplexity": 14.974379503200028,
+            "scored_tokens": 8238
+          },
+          "mid": {
+            "mean_nll": 2.701219369625,
+            "perplexity": 14.897886684319845,
+            "scored_tokens": 18432
+          }
+        },
+        "documents": [
+          {
+            "kind": "prose",
+            "mean_nll": 2.702736409649268,
+            "name": "doc-0",
+            "perplexity": 14.920504526445107,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "code",
+            "mean_nll": 2.702157814151516,
+            "name": "doc-1",
+            "perplexity": 14.911874086709476,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "mixed",
+            "mean_nll": 2.7025322531710874,
+            "name": "doc-2",
+            "perplexity": 14.917458719709476,
+            "scored_tokens": 10923
+          }
+        ],
+        "finite_tokens": 32769,
+        "mean_nll": 2.7024754923239573,
+        "nonfinite_nll_bits": 0,
+        "nonfinite_records": 0,
+        "perplexity": 14.916612016145551,
+        "scored_tokens": 32769
+      },
+      "control": {
+        "buckets": {
+          "early": {
+            "mean_nll": 2.701050858768132,
+            "perplexity": 14.895376440176786,
+            "scored_tokens": 6099
+          },
+          "late": {
+            "mean_nll": 2.7063407010608405,
+            "perplexity": 14.97437940482316,
+            "scored_tokens": 8238
+          },
+          "mid": {
+            "mean_nll": 2.7012193638365716,
+            "perplexity": 14.897886598084495,
+            "scored_tokens": 18432
+          }
+        },
+        "documents": [
+          {
+            "kind": "prose",
+            "mean_nll": 2.7027364032757237,
+            "name": "doc-0",
+            "perplexity": 14.920504431348611,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "code",
+            "mean_nll": 2.7021578075706136,
+            "name": "doc-1",
+            "perplexity": 14.911873988575888,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "mixed",
+            "mean_nll": 2.702532246830284,
+            "name": "doc-2",
+            "perplexity": 14.917458625120803,
+            "scored_tokens": 10923
+          }
+        ],
+        "finite_tokens": 32769,
+        "mean_nll": 2.702475485892207,
+        "nonfinite_nll_bits": 0,
+        "nonfinite_records": 0,
+        "perplexity": 14.916611920205629,
+        "scored_tokens": 32769
+      },
+      "legacy": {
+        "buckets": {
+          "early": {
+            "mean_nll": 2.701050858768132,
+            "perplexity": 14.895376440176786,
+            "scored_tokens": 6099
+          },
+          "late": {
+            "mean_nll": 2.7063407010608405,
+            "perplexity": 14.97437940482316,
+            "scored_tokens": 8238
+          },
+          "mid": {
+            "mean_nll": 2.7012193638365716,
+            "perplexity": 14.897886598084495,
+            "scored_tokens": 18432
+          }
+        },
+        "documents": [
+          {
+            "kind": "prose",
+            "mean_nll": 2.7027364032757237,
+            "name": "doc-0",
+            "perplexity": 14.920504431348611,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "code",
+            "mean_nll": 2.7021578075706136,
+            "name": "doc-1",
+            "perplexity": 14.911873988575888,
+            "scored_tokens": 10923
+          },
+          {
+            "kind": "mixed",
+            "mean_nll": 2.702532246830284,
+            "name": "doc-2",
+            "perplexity": 14.917458625120803,
+            "scored_tokens": 10923
+          }
+        ],
+        "finite_tokens": 32769,
+        "mean_nll": 2.702475485892207,
+        "nonfinite_nll_bits": 0,
+        "nonfinite_records": 0,
+        "perplexity": 14.916611920205629,
+        "scored_tokens": 32769
+      }
+    },
+    "candidate_vs_legacy": {
+      "logits": {
+        "argmax_disagreement_examples": [],
+        "argmax_disagreements": 0,
+        "max_abs_logit_error": 0.0008001327514648438,
+        "mean_abs_logit_error": 0.0008000095064441363,
+        "nonfinite_values": 0,
+        "per_sample": [
+          {
+            "argmax_disagrees": false,
+            "bucket": "early",
+            "context_length": 1000,
+            "doc": "doc-0",
+            "index": 1000,
+            "max_abs_logit_error": 0.0008001327514648438,
+            "nonfinite_values": 0
+          },
+          {
+            "argmax_disagrees": false,
+            "bucket": "mid",
+            "context_length": 5000,
+            "doc": "doc-1",
+            "index": 5000,
+            "max_abs_logit_error": 0.000800013542175293,
+            "nonfinite_values": 0
+          },
+          {
+            "argmax_disagrees": false,
+            "bucket": "late",
+            "context_length": 10000,
+            "doc": "doc-2",
+            "index": 10000,
+            "max_abs_logit_error": 0.0008001327514648438,
+            "nonfinite_values": 0
+          }
+        ],
+        "rmse_logit_error": 0.0008000095079503764,
+        "sample_count": 3,
+        "vocabulary_values_compared": 24
+      },
+      "nll": {
+        "argmax_mismatch_count": 0,
+        "argmax_mismatch_rate": 0.0,
+        "bucket_nll_deltas": {
+          "early": {
+            "mean_nll_delta": 8.189652782714763e-09,
+            "scored_tokens": 6099
+          },
+          "late": {
+            "mean_nll_delta": 6.569679225061264e-09,
+            "scored_tokens": 8238
+          },
+          "mid": {
+            "mean_nll_delta": 5.78842850195037e-09,
+            "scored_tokens": 18432
+          }
+        },
+        "finite_tokens": 32769,
+        "first_greedy_divergence": null,
+        "mean_nll_delta": 6.431750249497429e-09,
+        "mismatch_examples": [],
+        "near_tie_argmax_mismatches": 0,
+        "non_near_tie_argmax_mismatches": 0,
+        "scored_tokens": 32769,
+        "top1_agreement_rate": 1.0
+      }
+    },
+    "legacy_vs_control": {
+      "exact": true,
+      "first_diff": null
+    },
+    "recompute_checks": {
+      "candidate": {
+        "argmax_mismatches": [],
+        "consistent": true,
+        "max_nll_recompute_error": 1.4660975367064566e-07,
+        "nonfinite_samples": 0,
+        "per_sample": [
+          {
+            "argmax_consistent": true,
+            "doc": "doc-0",
+            "index": 1000,
+            "nll_recompute_error": 1.1967484603303546e-07
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-1",
+            "index": 5000,
+            "nll_recompute_error": 4.7921794532612694e-08
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-2",
+            "index": 10000,
+            "nll_recompute_error": 1.4660975367064566e-07
+          }
+        ],
+        "samples": 3
+      },
+      "control": {
+        "argmax_mismatches": [],
+        "consistent": true,
+        "max_nll_recompute_error": 1.8661141965026218e-07,
+        "nonfinite_samples": 0,
+        "per_sample": [
+          {
+            "argmax_consistent": true,
+            "doc": "doc-0",
+            "index": 1000,
+            "nll_recompute_error": 1.8661141965026218e-07
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-1",
+            "index": 5000,
+            "nll_recompute_error": 1.318266917849087e-07
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-2",
+            "index": 10000,
+            "nll_recompute_error": 9.577802462246154e-08
+          }
+        ],
+        "samples": 3
+      },
+      "legacy": {
+        "argmax_mismatches": [],
+        "consistent": true,
+        "max_nll_recompute_error": 1.8661141965026218e-07,
+        "nonfinite_samples": 0,
+        "per_sample": [
+          {
+            "argmax_consistent": true,
+            "doc": "doc-0",
+            "index": 1000,
+            "nll_recompute_error": 1.8661141965026218e-07
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-1",
+            "index": 5000,
+            "nll_recompute_error": 1.318266917849087e-07
+          },
+          {
+            "argmax_consistent": true,
+            "doc": "doc-2",
+            "index": 10000,
+            "nll_recompute_error": 9.577802462246154e-08
+          }
+        ],
+        "samples": 3
+      }
+    }
+  },
+  "model_type": "qwen4_moe",
+  "notes": [
+    "Quality proof only: teacher-forced NLL/perplexity, sampled full-vocabulary logit error, first greedy divergence and control-arm repeatability.",
+    "Synthetic receipts are harness self-tests and never qualify real weights.",
+    "ON-readiness additionally requires separate speed/ABBA evidence and owner review; this harness never approves a flip."
+  ],
+  "on_ready": false,
+  "pins": {
+    "config_sha256": "2a862746dc1f07064367445667a530eea645c42d7ea7f0ffaa432ba72d2d674c",
+    "corpus_sha256": "c8ea9ee5d0ba012f3ce42bdcd789caa0b821ed599c8281f6b50f838e4eaa5329",
+    "index_sha256": "94a510357f78021013539d385742008f86ae38f908e990e01b36dd68152b3fad",
+    "metallib_sha256": "8ddbfb894f33e9089d41b3ac4aa2050adf1ae0aec8c48352e720cbda87919bba",
+    "mlx_swift_commit": "46e6735b5f5e44dc8d36553c768f5fcdb7b2721f",
+    "model_revision": "synthetic-revision-v1",
+    "model_type": "qwen4_moe",
+    "sdk_commit": "039250217956922265495ff90d9faf6ff1b33477",
+    "sdk_dirty": false,
+    "test_binary_sha256": "a78e41c4b00666f23021c411c720e6fc0bceea3a1166efef05a1770a255da99f",
+    "tokenizer_sha256": "5f4f38e5058138b6585fb66935829e29a3b32f59781d0a4a47b82adc1bad9343",
+    "weights_sha256": "72e85f4b7b80d3fc7629e993bab4f02c8f3b8ee02602d1cb36a389986b56523e"
+  },
+  "plan_id": "synthetic-harness-pass-v1",
+  "plan_sha256": "6cb17b9de0b3bd65733077792710dcdd586f283025a5c9b6a16a770b57068c64",
+  "qualifies_real_weights": false,
+  "quality_proven": false,
+  "receipt_sha256": "2b26af1fc203fe7620145fe09e00f5389d82c6398ed8ef8ddbe4cd797709f50c",
+  "schema": "inexact-quality-proof-receipt-v1",
+  "synthetic": true,
+  "synthetic_harness_only": true,
+  "thresholds": {
+    "max_abs_bucket_nll_delta": 0.02,
+    "max_abs_logit_error": 0.05,
+    "max_abs_mean_nll_delta": 0.01,
+    "max_argmax_mismatch_rate": 0.001,
+    "max_non_near_tie_argmax_mismatches": 0,
+    "near_tie_margin": 0.2,
+    "nll_recompute_tolerance": 0.002
+  },
+  "verdict": "SYNTHETIC_HARNESS_PASS"
+}
