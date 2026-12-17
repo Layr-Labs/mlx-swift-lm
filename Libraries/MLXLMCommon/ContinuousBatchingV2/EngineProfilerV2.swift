@@ -227,14 +227,15 @@ final class CBv2EngineProfiler: @unchecked Sendable {
         configuration: CBv2EngineProfileConfig,
         scopeStartedNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
-        self.configuration = configuration
-        self.sampleCapacity = min(
+        let capacity = min(
             max(1, configuration.maxSamplesPerPhase),
             CBv2EngineProfileConfig.maximumSamplesPerPhase)
+        self.configuration = configuration
+        self.sampleCapacity = capacity
         self.scopeStartedNanos = scopeStartedNanos
         self.phases = CBv2EngineProfilePhase.allCases.map { _ in
             var state = PhaseState()
-            state.samples.reserveCapacity(sampleCapacity)
+            state.samples.reserveCapacity(capacity)
             return state
         }
         self.eventCounts = Array(repeating: 0, count: CBv2EngineProfileEvent.allCases.count)
