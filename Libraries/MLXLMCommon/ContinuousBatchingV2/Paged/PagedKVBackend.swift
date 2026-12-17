@@ -897,7 +897,7 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
             let group = pool.group(row.groupKey)
             for page in row.table {
-                guard group.isAllocatable(page), group.generations.indices.contains(Int(page))
+                guard group.isAllocatable(page), group.hasGeneration(at: page)
                 else {
                     throw CBv2CompleteCheckpointError.incompatibleCheckpoint
                 }
