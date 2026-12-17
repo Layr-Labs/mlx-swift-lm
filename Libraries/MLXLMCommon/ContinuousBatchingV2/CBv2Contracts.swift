@@ -977,6 +977,23 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
+    /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
+    /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`
+    /// claims the next step's prefill turn ahead of running mid-prefill chunks
+    /// (beside live decode rows only), scanning past cold waiters in `waiting`.
+    /// Prevents 2–8 s warm-hit starvation when a cold prefill exhausts
+    /// `mixedStepPrefillTokenCap` or holds the fixed grid cell. Bounded by
+    /// `SchedulerV2.maxFinishingClaimsPerPartialPrefill` so cold prefills
+    /// never starve. On by default; `DARKBLOOM_CBV2_WARM_FINISHING_CLAIM=0`
+    /// (also `false/no/off`) turns it off.
+    public var warmShortSuffixFinishingClaim: Bool =
+        CBv2SchedulerConfig.envWarmShortSuffixFinishingClaim
+    /// Maximum remaining uncached suffix tokens eligible for the warm-hit
+    /// short-suffix finishing claim (default 256; nonpositive disables).
+    /// Overridable via `DARKBLOOM_CBV2_FINISHING_LANE_MAX_TOKENS`.
+    public var finishingLaneMaxTokens: Int =
+        CBv2SchedulerConfig.envFinishingLaneMaxTokens
     /// Max queue depth before rejecting with capacity error.
     public var maxWaiting: Int
     /// Prefix-cache participation (lookup+adopt on submit, publish/donate on
@@ -1027,6 +1044,39 @@ public struct CBv2SchedulerConfig: Sendable {
         }
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_CBV2_WARM_FINISHING_CLAIM`: on by default; `0`, `false`,
+    /// `no` or `off` (trimmed, any case) turns `warmShortSuffixFinishingClaim`
+    /// off. Read once per process.
+    public static let envWarmShortSuffixFinishingClaim = warmShortSuffixFinishingClaim(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func warmShortSuffixFinishingClaim(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_WARM_FINISHING_CLAIM"] else { return true }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["0", "false", "no", "off"].contains(normalized) { return false }
+        if ["1", "true", "yes", "on"].contains(normalized) { return true }
+        return true
+    }
+
+    /// Default maximum uncached suffix tokens for the warm-hit short-suffix
+    /// finishing lane.
+    public static let defaultFinishingLaneMaxTokens = 256
+
+    /// `DARKBLOOM_CBV2_FINISHING_LANE_MAX_TOKENS`: positive integer cap for the
+    /// warm-hit short-suffix finishing claim (0 disables; unset defaults to
+    /// `defaultFinishingLaneMaxTokens`). Read once per process.
+    public static let envFinishingLaneMaxTokens = finishingLaneMaxTokens(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func finishingLaneMaxTokens(environment: [String: String]) -> Int {
+        guard
+            let raw = environment["DARKBLOOM_CBV2_FINISHING_LANE_MAX_TOKENS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
+            let parsed = Int(raw)
+        else { return defaultFinishingLaneMaxTokens }
+        return max(0, parsed)
     }
 
     /// A request's ordinary chunk cap. First-token projection prices a

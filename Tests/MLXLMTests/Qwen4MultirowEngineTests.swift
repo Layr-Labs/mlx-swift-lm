@@ -1134,18 +1134,19 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// The idle wake's switch (`Qwen4ExpIdleWake`, `DARKBLOOM_QWEN4_IDLE_WAKE`):
-    /// on for A3B unless an off word; an on word also extends it to Flash-Next;
-    /// other families never opt in.
+    /// on by default for all `qwen4_*` (A3B and Flash-Next) unless an off word;
+    /// other families never match the Qwen4-scoped switch.
     @Test func testIdleWakeIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWake.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWake.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                Qwen4ExpIdleWake.applies(modelType: modelType, environment: [:]), "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWake.applies(modelType: a3b, environment: [key: off]), "\(off)")
+                    !Qwen4ExpIdleWake.applies(modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
             }
         }
-        #expect(!Qwen4ExpIdleWake.applies(modelType: "qwen4_exp", environment: [:]))
         for on in ["1", "on", "true", "yes"] {
             #expect(
                 Qwen4ExpIdleWake.applies(modelType: "qwen4_exp", environment: [key: on]), "\(on)")
@@ -1158,47 +1159,55 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// Burst coalescing (`Qwen4ExpIdleWakeCoalesce`, `DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE`):
-    /// on for A3B unless an off word; an on word also extends it to Flash-Next;
-    /// other families never.
+    /// off by default for all `qwen4_*` (eliminates lone-request wake delay on
+    /// A3B); an on word opts in; other families never match.
     @Test func testIdleWakeCoalesceIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWakeCoalesce.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWakeCoalesce.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                !Qwen4ExpIdleWakeCoalesce.applies(modelType: modelType, environment: [:]),
+                "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWakeCoalesce.applies(modelType: a3b, environment: [key: off]),
-                    "\(off)")
+                    !Qwen4ExpIdleWakeCoalesce.applies(
+                        modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
+            }
+            for on in ["1", "on", "true", "yes"] {
+                #expect(
+                    Qwen4ExpIdleWakeCoalesce.applies(modelType: modelType, environment: [key: on]),
+                    "\(modelType) \(on)")
             }
         }
-        #expect(!Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen4_exp", environment: [:]))
-        #expect(Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen4_exp", environment: [key: "on"]))
         #expect(
             !Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen3_5_moe", environment: [key: "1"]))
         if ProcessInfo.processInfo.environment[key] == nil {
             let model = productionAttentionModel()
-            #expect(model.idleWakeCoalesce)
-            #expect(model.cbv2IdleWakeCoalesce)
+            #expect(!model.idleWakeCoalesce)
+            #expect(!model.cbv2IdleWakeCoalesce)
         }
-        let off = Qwen4ExpIdleWakeCoalesce.$enabledOverride.withValue(false) {
+        let on = Qwen4ExpIdleWakeCoalesce.$enabledOverride.withValue(true) {
             productionAttentionModel()
         }
-        #expect(!off.cbv2IdleWakeCoalesce)
+        #expect(on.cbv2IdleWakeCoalesce)
     }
 
     /// The idle wake's second stage (`Qwen4ExpIdleWakeLongBackoff`,
-    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`): on for A3B unless an off
-    /// word; an on word also extends it to Flash-Next; other families never.
+    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`): on by default for all
+    /// `qwen4_*` (A3B and Flash-Next) unless an off word; other families never match.
     @Test func testIdleWakeLongBackoffIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWakeLongBackoff.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWakeLongBackoff.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                Qwen4ExpIdleWakeLongBackoff.applies(modelType: modelType, environment: [:]),
+                "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWakeLongBackoff.applies(modelType: a3b, environment: [key: off]),
-                    "\(off)")
+                    !Qwen4ExpIdleWakeLongBackoff.applies(
+                        modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
             }
         }
-        #expect(!Qwen4ExpIdleWakeLongBackoff.applies(modelType: "qwen4_exp", environment: [:]))
         #expect(
             Qwen4ExpIdleWakeLongBackoff.applies(modelType: "qwen4_exp", environment: [key: "on"]))
         #expect(

@@ -13,6 +13,24 @@ import XCTest
 
 @testable import MLXLMCommon
 
+/// Plain model that does NOT conform to `CBv2IdleWakeModel` — verifies the
+/// universal idle-wake default (`idleWake = true`, `longBackoff = true`,
+/// `coalesce = false`).
+private final class CBv2PlainNonConformingModel: CBv2SteppableModel {
+    let inner = TinyTestModel.make(seed: 0x4B1D, headDim: 64, fullAttentionOnly: true)
+
+    init() {
+        inner.update(
+            parameters: ModuleParameters.unflattened(
+                inner.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+        eval(inner)
+    }
+
+    func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+        inner.forward(tokens: tokens, caches: caches)
+    }
+}
+
 /// TinyTestModel (bf16, paged head dim) that opts in or out of the kick.
 private final class CBv2WakeModel: CBv2SteppableModel, CBv2IdleWakeModel {
     let inner = TinyTestModel.make(seed: 0x4B1C, headDim: 64, fullAttentionOnly: true)
@@ -40,7 +58,8 @@ private final class CBv2WakeModel: CBv2SteppableModel, CBv2IdleWakeModel {
 
 final class CBv2IdleWakeTests: XCTestCase {
     private func engine(
-        kicks: Bool, idleInterval: TimeInterval, longBackoff: Bool = true, coalesce: Bool = false
+        kicks: Bool, idleInterval: TimeInterval, longBackoff: Bool = true, coalesce: Bool = false,
+        maxConcurrentPartialPrefills: Int? = nil
     ) throws -> EngineV2 {
         let model = CBv2WakeModel(kicks: kicks, longBackoff: longBackoff, coalesce: coalesce)
         let kinds = model.inner.layerKinds
@@ -57,7 +76,9 @@ final class CBv2IdleWakeTests: XCTestCase {
                 maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64,
                 // Room for every tight-loop submit at once (submit refuses past
                 // maxWaiting before the engine queue sees the request).
-                prefillChunkSize: 8, maxWaiting: 32, enablePrefixCache: false),
+                prefillChunkSize: 8,
+                maxConcurrentPartialPrefills: maxConcurrentPartialPrefills,
+                maxWaiting: 32, enablePrefixCache: false),
             loopConfig: CBv2EngineLoopConfig(idleRecheckInterval: idleInterval))
     }
 
@@ -382,6 +403,76 @@ final class CBv2IdleWakeTests: XCTestCase {
         let fires = engine.loopForTesting.idleRecheckFireCountForTesting - before
         XCTAssertGreaterThan(fires, 5)
         XCTAssertLessThan(fires, 45, "more than one idle recheck chain is live")
+        await engine.shutdown()
+    }
+
+    /// Universal default: a model that does not conform to `CBv2IdleWakeModel`
+    /// gets `idleWake == true`, `idleWakeLongBackoff == true`, and
+    /// `idleWakeCoalesce == false`, and wakes immediately on a 10 s idle timer.
+    func testNonConformingModelDefaultsToUniversalIdleWakeWithoutCoalesce() async throws {
+        let model = CBv2PlainNonConformingModel()
+        let kinds = model.inner.layerKinds
+        let backend = try PagedKVBackend(
+            layerKinds: kinds,
+            config: .init(
+                capacityBytes: 1 << 24, dtype: .bfloat16, maxPrefillChunk: 8,
+                segmentSizeBytes: 1 << 18))
+        let engine = EngineV2(
+            model: model, layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
+            sampler: CBv2DefaultSampler(fallbackSeed: 0x4B1D),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64,
+                prefillChunkSize: 8, maxWaiting: 32, enablePrefixCache: false),
+            loopConfig: CBv2EngineLoopConfig(idleRecheckInterval: 10))
+        XCTAssertTrue(engine.loopForTesting.idleWakeForTesting)
+        XCTAssertTrue(engine.loopForTesting.idleWakeLongBackoffForTesting)
+        XCTAssertFalse(engine.loopForTesting.idleWakeCoalesceForTesting)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let start = Date()
+        let collected = await cbv2SchedCollect(
+            try engine.submit(request(500, prompt: [3, 1, 4, 1, 5])), timeoutSeconds: 8)
+        XCTAssertNotNil(collected.finishReason)
+        XCTAssertEqual(collected.tokens.count, 6)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertGreaterThanOrEqual(engine.loopForTesting.enqueueKickCountForTesting, 1)
+        await engine.shutdown()
+    }
+
+    /// Rejected first-token deadline admissions must NOT phantom-kick an idle
+    /// engine; only an accepted admission wakes the idle loop directly.
+    func testRejectedDeadlineAdmissionDoesNotPhantomKickIdleEngine() async throws {
+        let engine = try engine(kicks: true, idleInterval: 10, maxConcurrentPartialPrefills: 1)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(engine.loopForTesting.enqueueKickCountForTesting, 0)
+        let unreachable = CBv2FirstTokenDeadlineAdmission(
+            deadline: ContinuousClock.now.advanced(by: .milliseconds(-10)),
+            conservativePrefillTokensPerSecond: 100,
+            conservativeDecodeTokensPerSecond: 100)
+        let rejected = try await engine.submit(
+            request(510, prompt: [1, 2, 3, 4]), firstTokenDeadline: unreachable)
+        guard case .deadlineUnreachable = rejected else {
+            await engine.shutdown()
+            return XCTFail("expected deadlineUnreachable, got \(rejected)")
+        }
+        XCTAssertEqual(
+            engine.loopForTesting.enqueueKickCountForTesting, 0,
+            "rejected deadline admission must not phantom-kick an idle loop")
+        let reachable = CBv2FirstTokenDeadlineAdmission(
+            deadline: ContinuousClock.now.advanced(by: .seconds(5)),
+            conservativePrefillTokensPerSecond: 100,
+            conservativeDecodeTokensPerSecond: 100)
+        let start = Date()
+        let admitted = try await engine.submit(
+            request(511, prompt: [1, 2, 3, 4]), firstTokenDeadline: reachable)
+        guard case .admitted(let stream, _, _, _) = admitted else {
+            await engine.shutdown()
+            return XCTFail("expected admitted, got \(admitted)")
+        }
+        let collected = await cbv2SchedCollect(stream, timeoutSeconds: 8)
+        XCTAssertEqual(collected.tokens.count, 6)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertEqual(engine.loopForTesting.enqueueKickCountForTesting, 1)
         await engine.shutdown()
     }
 }
