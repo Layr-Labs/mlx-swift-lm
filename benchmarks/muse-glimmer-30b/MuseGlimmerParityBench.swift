@@ -551,10 +551,12 @@ struct MuseGlimmerE2EBench {
         let drafterLoadSec = Date().timeIntervalSince(drafterStart)
 
         let activeSwitches: [String: String] = [
-            "DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ": env["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"] ?? "<default>",
+            "DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ": env["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"]
+                ?? "<default>",
             "CBV2_TREE_LOW": env["CBV2_TREE_LOW"] ?? "<default>",
             "CBV2_DYN_TREE": env["CBV2_DYN_TREE"] ?? "<default>",
-            "DARKBLOOM_CBV2_PAGED_PTOK_TARGET": env["DARKBLOOM_CBV2_PAGED_PTOK_TARGET"] ?? "<default>",
+            "DARKBLOOM_CBV2_PAGED_PTOK_TARGET": env["DARKBLOOM_CBV2_PAGED_PTOK_TARGET"]
+                ?? "<default>",
             "DARKBLOOM_DFLASH_REQUANT_4BIT": env["DARKBLOOM_DFLASH_REQUANT_4BIT"] ?? "<default>",
             "DARKBLOOM_CBV2_RESIDENCY": env["DARKBLOOM_CBV2_RESIDENCY"] ?? "<default>",
         ]

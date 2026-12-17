@@ -1463,7 +1463,9 @@ struct MuseGlimmerChallengeOptimizationsTests {
         #expect(gotAll.nonFinite.asArray(Int32.self) == refNF.asArray(Int32.self))
     }
 
-    @Test("PagedLayerCache refuses dynamic-tree linear fallback via writeValidation instead of trapping")
+    @Test(
+        "PagedLayerCache refuses dynamic-tree linear fallback via writeValidation instead of trapping"
+    )
     func pagedLayerCacheRefusesDynamicTreeLinearFallbackWithoutTrapping() throws {
         let kinds = [CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 2, queryHeads: 4)]
         let backend = try PagedKVBackend(
