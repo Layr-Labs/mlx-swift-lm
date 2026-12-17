@@ -1,16 +1,26 @@
 ### CBv2 allocator cache and graph memory proof harness
 
-- Add a Foundation-only accounting model, invariant verifier and JSON receipt
-  schema (`darkbloom.cbv2.allocator-graph-memory-proof.v1`) for MLX active
-  memory, the freed-buffer cache, peak memory and lazy graph roots. It has no
-  engine call site and reads no environment variable; parent paths are
-  unchanged.
+- Add a Foundation-only synthetic accounting model, checked-arithmetic
+  verifier and JSON receipt schema (`darkbloom.cbv2.allocator-graph-memory-proof.v1`)
+  for MLX active memory, the freed-buffer cache, peak memory and lazy graph
+  roots. It has no engine call site and reads no environment variable; parent
+  paths are unchanged.
 - Five deterministic scenarios cover idle cache reclaim without changing
   active memory, detection of unevaluated lazy-graph growth (with a negative
-  control), co-resident busy-engine trim holdback, retained-KV release
-  rearming a trim window, and cache-limit bounding/shrink behaviour.
+  control), a synthetic shared-cache all-idle clear gate, retained-KV release
+  reclaimed by a later clear, and cache-limit bounding/shrink behaviour.
+  Scenarios 3 and 4 are synthetic allocator arithmetic and do not model SW-37's
+  busy-idle timing ledger (PR #639 owns that ledger and its engine tests).
+- Receipt validation re-derives deterministic receipts from the canonical model
+  and rebuilds GPU-lane checks/measurements from live samples and token digests,
+  rejecting tampered measurements/samples, dropped or duplicated scenarios,
+  fabricated receipts, forged provenance, implausible byte counts and
+  inconsistent encoded `passed` flags.
 - `benchmarks/allocator-graph-memory-proof/run.sh` compiles and runs the CPU
-  harness and verifies receipt JSON. `CBv2AllocatorGraphMemoryProofTests`
-  covers model/verifier/JSON on CPU and has a `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`
-  live `Memory.snapshot()` proof (UNRUN until a GPU lane is assigned;
-  optional receipt path `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH`).
+  harness, its self-test and receipt verification.
+  `Tests/MLXLMTests/Integration/Engine/CBv2AllocatorGraphMemoryProofTests.swift`
+  (`.integration` tag) covers the model/verifier/JSON/validation checks and has
+  a `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1` live `Memory.snapshot()` proof with
+  tightened cache/reclaim thresholds and a graph-release proxy (UNRUN until a
+  GPU lane is assigned; optional receipt path
+  `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH`).

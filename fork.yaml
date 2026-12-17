@@ -165,9 +165,11 @@ def:
             Opt-in early layer submission (`CBv2LayerSubmission`, `DARKBLOOM_CBV2_LAYER_SUBMIT`)
             submits an unchained decode step's graph every N attention layers while it is built
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
-            A Foundation-only allocator cache/graph memory proof model, verifier and receipt schema
-            (`CBv2AllocatorGraphMemoryProof`, default inert, no engine call site) backs the
-            deterministic and GPU-lane evidence harness in `benchmarks/allocator-graph-memory-proof`.
+            A Foundation-only synthetic allocator cache/graph memory proof model, verifier and
+            receipt schema (`CBv2AllocatorGraphMemoryProof`, default inert, no engine call site)
+            backs the CPU evidence harness in `benchmarks/allocator-graph-memory-proof`; the
+            GPU-lane live `Memory.snapshot()` evidence test lives in the integration test suite,
+            not in `benchmarks/`.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"

@@ -1,10 +1,11 @@
 import Foundation
 import MLX
+import MLXNN
 import Testing
 
 @testable import MLXLMCommon
 
-@Suite("CBv2 allocator cache and graph memory proof", .serialized)
+@Suite("CBv2 allocator cache and graph memory proof", .serialized, .tags(.integration))
 struct CBv2AllocatorGraphMemoryProofTests {
     private let mib: UInt64 = 1 << 20
 
@@ -42,24 +43,63 @@ struct CBv2AllocatorGraphMemoryProofTests {
             label: label,
             activeBytes: UInt64(max(0, snapshot.activeMemory)),
             cacheBytes: UInt64(max(0, snapshot.cacheMemory)),
-            peakActiveBytes: UInt64(max(0, Memory.peakMemory)),
+            peakActiveBytes: UInt64(max(0, max(Memory.peakMemory, snapshot.activeMemory))),
             cacheLimitBytes: UInt64(max(0, Memory.cacheLimit)))
+    }
+
+    private func expectRejected(
+        _ receipt: CBv2AllocatorGraphMemoryReceipt, _ label: String
+    ) throws {
+        do {
+            let data = try receipt.jsonData()
+            _ = try CBv2AllocatorGraphMemoryReceipt.decode(data)
+            Issue.record("expected receipt rejection: \(label)")
+        } catch {
+            #expect(true, "\(label): \(error)")
+        }
+    }
+
+    private func liveFixtureSamples() -> [CBv2AllocatorMemorySample] {
+        let limit = 1024 * mib
+        let active = 100 * mib
+        let peak = 180 * mib
+        func sample(
+            _ label: String, active: UInt64, cache: UInt64, peakActive: UInt64
+        ) -> CBv2AllocatorMemorySample {
+            .init(
+                label: label, activeBytes: active, cacheBytes: cache, peakActiveBytes: peakActive,
+                cacheLimitBytes: limit)
+        }
+        return [
+            sample("baseline", active: active, cache: 0, peakActive: active),
+            sample("afterFirstRequest", active: active, cache: 0, peakActive: 120 * mib),
+            sample("afterRequest91", active: active, cache: 0, peakActive: 120 * mib),
+            sample("afterRequest92", active: active, cache: 0, peakActive: 120 * mib),
+            sample("afterRequest93", active: active, cache: 0, peakActive: 120 * mib),
+            sample("beforeClear", active: active, cache: 64 * mib, peakActive: peak),
+            sample("afterClear", active: active, cache: 8 * mib, peakActive: peak),
+            sample("afterClearRequest", active: active, cache: 0, peakActive: peak),
+            sample("beforeGraphProbe", active: active, cache: 0, peakActive: peak),
+            sample("duringGraphProbe", active: 120 * mib, cache: 0, peakActive: peak),
+            sample("afterGraphScope", active: 102 * mib, cache: 16 * mib, peakActive: peak),
+            sample("afterGraphClear", active: 102 * mib, cache: 0, peakActive: peak),
+        ]
     }
 
     @Test func modelConservesActiveCacheAndPeak() throws {
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 100)
-        model.allocate(60, category: .weights)
-        model.allocate(40, category: .scratch)
+        try model.allocate(60, category: .weights)
+        try model.allocate(40, category: .scratch)
         #expect(model.activeBytes == 100 && model.cacheBytes == 0)
         #expect(model.peakActiveBytes == 100 && model.peakTotalBytes == 100)
 
         let scratchAdmitted = try model.release(40, category: .scratch)
         #expect(scratchAdmitted == 40)
         #expect(model.activeBytes == 60 && model.cacheBytes == 40)
-        model.allocate(50, category: .graphRoot)
+        try model.allocate(50, category: .graphRoot)
         #expect(model.activeBytes == 110 && model.graphRootBytes == 50)
         #expect(model.peakActiveBytes == 110 && model.peakTotalBytes == 150)
-        #expect(model.categories.totalBytes == model.activeBytes)
+        #expect(try model.categories.checkedTotalBytes() == model.activeBytes)
 
         // Cache headroom is 60: the graph release fits, the weight release
         // fills only the remaining 10 and returns 50 immediately.
@@ -72,30 +112,57 @@ struct CBv2AllocatorGraphMemoryProofTests {
         #expect(model.clearCache() == 100 && model.cacheBytes == 0)
         #expect(model.peakActiveBytes == 110 && model.peakTotalBytes == 150)
 
-        model.allocate(80, category: .kv)
+        try model.allocate(80, category: .kv)
         let kvAdmitted = try model.release(80, category: .kv)
         #expect(kvAdmitted == 80)
-        #expect(model.setCacheLimit(20) == 60 && model.cacheBytes == 20)
-        #expect(model.setCacheLimit(200) == 0 && model.cacheBytes == 20)
+        let shrinkDropped = try model.setCacheLimit(20)
+        #expect(shrinkDropped == 60 && model.cacheBytes == 20)
+        let growDropped = try model.setCacheLimit(200)
+        #expect(growDropped == 0 && model.cacheBytes == 20)
         #expect(model.cacheLimitBytes == 200)
         let sample = model.snapshot(label: "final")
         #expect(CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(sample).passed)
         #expect(CBv2AllocatorGraphMemoryVerifier.activeConserved(sample).passed)
+        #expect(CBv2AllocatorGraphMemoryVerifier.sampleBounds(sample).passed)
         #expect(model.peakActiveBytes == 110)
     }
 
-    @Test func releaseUnderflowIsRejected() {
+    @Test func releaseUnderflowAndOverflowAreRejected() {
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 8)
-        model.allocate(10, category: .scratch)
         do {
+            try model.allocate(10, category: .scratch)
             _ = try model.release(11, category: .scratch)
             Issue.record("expected release underflow")
-        } catch let error as CBv2AllocatorGraphMemoryModel.ModelError {
+        } catch let error as CBv2AllocatorGraphMemoryError {
             #expect(error == .underflow(category: .scratch, requested: 11, available: 10))
         } catch {
             Issue.record("unexpected error \(error)")
         }
         #expect(model.activeBytes == 10 && model.cacheBytes == 0)
+
+        var overflowModel = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 0)
+        do {
+            try overflowModel.allocate(
+                CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes + 1, category: .weights)
+            Issue.record("expected implausible allocation rejection")
+        } catch let error as CBv2AllocatorGraphMemoryError {
+            guard case .implausibleBytes = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        } catch {
+            Issue.record("unexpected error \(error)")
+        }
+        let categories = CBv2AllocatorMemoryCategories(
+            weightsBytes: UInt64.max, kvBytes: 1, graphRootBytes: 0, scratchBytes: 0)
+        var sample = CBv2AllocatorMemorySample(
+            label: "overflow", activeBytes: 0, cacheBytes: 0, peakActiveBytes: 0,
+            cacheLimitBytes: 0, categories: categories)
+        #expect(!CBv2AllocatorGraphMemoryVerifier.activeConserved(sample).passed)
+        #expect(!CBv2AllocatorGraphMemoryVerifier.sampleBounds(sample).passed)
+        sample.activeBytes = 1
+        sample.peakActiveBytes = 0
+        #expect(!CBv2AllocatorGraphMemoryVerifier.sampleBounds(sample).passed)
     }
 
     @Test func standardReceiptPassesWithExactModelNumbers() throws {
@@ -108,8 +175,8 @@ struct CBv2AllocatorGraphMemoryProofTests {
             receipt.scenarios.map(\.name) == [
                 "idle_cache_trim_reclaims_only_freed_buffers",
                 "unevaluated_lazy_graph_growth_is_detected",
-                "coresident_busy_engine_holds_back_idle_trim",
-                "retained_kv_release_rearms_trim_window",
+                "shared_cache_clear_blocked_by_active_peer",
+                "retained_kv_release_reclaimed_by_second_clear",
                 "cache_limit_bounds_reusable_buffers",
             ])
         for scenario in receipt.scenarios {
@@ -133,14 +200,15 @@ struct CBv2AllocatorGraphMemoryProofTests {
         #expect(graph.measurements["lazyActiveGrowthBytes"] == 128 * mib)
         #expect(graph.measurements["lazyIdleActiveBytes"] == 416 * mib)
 
-        let coresident = try #require(byName["coresident_busy_engine_holds_back_idle_trim"])
-        #expect(coresident.measurements["cacheWhileSiblingBusyBytes"] == 48 * mib)
-        #expect(coresident.measurements["cacheBeforeTrimBytes"] == 56 * mib)
-        #expect(coresident.measurements["reclaimedBytes"] == 56 * mib)
-        #expect(coresident.measurements["secondTrimDroppedBytes"] == 0)
-        #expect(coresident.measurements["idleActiveBytes"] == 512 * mib)
+        let shared = try #require(byName["shared_cache_clear_blocked_by_active_peer"])
+        #expect(shared.measurements["cacheWhilePeerActiveBytes"] == 48 * mib)
+        #expect(shared.measurements["clearWhilePeerActiveDroppedBytes"] == 0)
+        #expect(shared.measurements["cacheBeforeClearBytes"] == 64 * mib)
+        #expect(shared.measurements["reclaimedBytes"] == 64 * mib)
+        #expect(shared.measurements["secondClearDroppedBytes"] == 0)
+        #expect(shared.measurements["idleActiveBytes"] == 512 * mib)
 
-        let retained = try #require(byName["retained_kv_release_rearms_trim_window"])
+        let retained = try #require(byName["retained_kv_release_reclaimed_by_second_clear"])
         #expect(retained.measurements["firstTrimDroppedBytes"] == 0)
         #expect(retained.measurements["retainedReleaseBytes"] == 48 * mib)
         #expect(retained.measurements["resetWindowTrimDroppedBytes"] == 48 * mib)
@@ -175,7 +243,7 @@ struct CBv2AllocatorGraphMemoryProofTests {
         do {
             _ = try CBv2AllocatorGraphMemoryReceipt.decode(data)
             Issue.record("expected schema rejection")
-        } catch let error as CBv2AllocatorGraphMemoryReceipt.ReceiptError {
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
             #expect(
                 error
                     == .unsupportedSchema("darkbloom.cbv2.allocator-graph-memory-proof.v0"))
@@ -191,12 +259,13 @@ struct CBv2AllocatorGraphMemoryProofTests {
         #expect(firstData == secondData)
     }
 
-    @Test func verifierRejectsCorruptedSamples() {
+    @Test func verifierRejectsCorruptedSamples() throws {
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 64)
-        model.allocate(100, category: .weights)
-        model.allocate(32, category: .graphRoot)
+        try model.allocate(100, category: .weights)
+        try model.allocate(32, category: .graphRoot)
         let good = model.snapshot(label: "good")
         #expect(CBv2AllocatorGraphMemoryVerifier.activeConserved(good).passed)
+        #expect(CBv2AllocatorGraphMemoryVerifier.sampleBounds(good).passed)
         #expect(CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(good).passed == false)
 
         var badCategories = good
@@ -209,8 +278,10 @@ struct CBv2AllocatorGraphMemoryProofTests {
 
         var before = model.snapshot(label: "before")
         before.cacheBytes = 40
+        before.categories = .init(weightsBytes: 0, kvBytes: 0, graphRootBytes: 0, scratchBytes: 0)
+        before.activeBytes = 0
         var after = before
-        after.activeBytes = before.activeBytes - 1
+        after.activeBytes = 1
         #expect(
             !CBv2AllocatorGraphMemoryVerifier.clearCachePreservesActive(
                 before: before, after: after
@@ -256,8 +327,107 @@ struct CBv2AllocatorGraphMemoryProofTests {
         #expect(!receipt.scenarios[0].passed)
     }
 
-    /// GPU lane only; run alone with
-    /// `MLX_ENABLE_TF32=0 DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1 swift test --filter CBv2AllocatorGraphMemoryProofTests`.
+    @Test func receiptValidationRejectsTamperedAndForgedReceipts() throws {
+        let receipt = try CBv2AllocatorGraphMemoryProof.standardReceipt()
+        var tamperedMeasurement = receipt
+        tamperedMeasurement.scenarios[0].measurements["reclaimedBytes"] = 1
+        try expectRejected(tamperedMeasurement, "tampered measurement")
+        var tamperedSample = receipt
+        tamperedSample.scenarios[0].samples[0].activeBytes = 0
+        try expectRejected(tamperedSample, "tampered sample")
+        var tamperedCheck = receipt
+        tamperedCheck.scenarios[0].checks[0].detail = "injected"
+        try expectRejected(tamperedCheck, "tampered check detail")
+        var dropped = receipt
+        dropped.scenarios = [dropped.scenarios[0]]
+        try expectRejected(dropped, "dropped scenarios")
+        var duplicated = receipt
+        duplicated.scenarios += duplicated.scenarios
+        try expectRejected(duplicated, "duplicate scenarios")
+        var forgedGPU = receipt
+        forgedGPU.provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+        for index in forgedGPU.scenarios.indices {
+            forgedGPU.scenarios[index].provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+        }
+        try expectRejected(forgedGPU, "forged gpu provenance")
+        var forgedSingle = receipt
+        forgedSingle.provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+        forgedSingle.scenarios = [forgedSingle.scenarios[0]]
+        forgedSingle.scenarios[0].provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+        try expectRejected(forgedSingle, "forged single scenario gpu")
+        let fabricated = CBv2AllocatorGraphMemoryReceipt(
+            provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
+            scenarios: [
+                .init(
+                    name: "forged", provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
+                    summary: "made up", samples: [],
+                    checks: [.init(name: "forged.check", passed: true, detail: "made up")])
+            ])
+        try expectRejected(fabricated, "fabricated minimal")
+        var absurd = receipt
+        absurd.scenarios[0].samples[0].activeBytes = UInt64.max
+        absurd.scenarios[0].samples[0].cacheLimitBytes = UInt64.max
+        try expectRejected(absurd, "absurd UInt64")
+        var object = try #require(
+            try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any])
+        object["passed"] = false
+        let passedFalse = try JSONSerialization.data(withJSONObject: object)
+        do {
+            _ = try CBv2AllocatorGraphMemoryReceipt.decode(passedFalse)
+            Issue.record("expected encoded passed=false rejection")
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
+            #expect(error == .inconsistentPassed("receipt"))
+        }
+    }
+
+    @Test func liveReceiptContractRebuildsAndRejectsTampering() throws {
+        let samples = liveFixtureSamples()
+        let receipt = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+            samples: samples, tokenDigests: (first: 42, last: 42, afterClear: 42))
+        #expect(receipt.passed)
+        let data = try receipt.jsonData()
+        let decoded = try CBv2AllocatorGraphMemoryReceipt.decode(data)
+        #expect(decoded == receipt)
+        var sampleTamper = receipt
+        sampleTamper.scenarios[0].samples[5].cacheBytes = 32 * mib
+        try expectRejected(sampleTamper, "live sample rebuild mismatch")
+        var measurementTamper = receipt
+        measurementTamper.scenarios[0].measurements["beforeClearCacheBytes"] = 64 * mib + 1
+        try expectRejected(measurementTamper, "live measurement tamper")
+        var digestTamper = receipt
+        digestTamper.scenarios[0].measurements["tokenDigestLast"] = 43
+        try expectRejected(digestTamper, "live digest mismatch")
+        var wrongProvenance = receipt
+        wrongProvenance.provenance = CBv2AllocatorGraphMemoryProof.deterministicProvenance
+        try expectRejected(wrongProvenance, "live wrong provenance")
+        var badCache = samples
+        badCache[5].cacheBytes = badCache[5].cacheLimitBytes + 1
+        do {
+            _ = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+                samples: badCache, tokenDigests: (first: 1, last: 1, afterClear: 1))
+            Issue.record("expected cache over limit rejection")
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
+            guard case .validationFailed = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        }
+        var absurdSample = samples
+        absurdSample[0].activeBytes = UInt64.max
+        do {
+            _ = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+                samples: absurdSample, tokenDigests: (first: 1, last: 1, afterClear: 1))
+            Issue.record("expected absurd sample rejection")
+        } catch let error as CBv2AllocatorGraphMemoryError {
+            guard case .implausibleBytes = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        }
+    }
+
+    /// GPU lane only; run alone with the repo's xcodebuild test command and
+    /// `MLX_ENABLE_TF32=0 DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`.
     /// Optional `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH` writes the live JSON receipt.
     @Test(
         .enabled(
@@ -267,23 +437,23 @@ struct CBv2AllocatorGraphMemoryProofTests {
         let engine = try engine(seed: 0x4EAA)
         StreamOrDevice.default.stream.synchronize()
         Memory.clearCache()
-        let previousPeak = Memory.peakMemory
-        Memory.peakMemory = 0
-        defer { Memory.peakMemory = previousPeak }
         let baseline = liveSample("baseline")
         let firstTokens = await cbv2SchedCollect(try engine.submit(request(90, tokens: 12))).tokens
         StreamOrDevice.default.stream.synchronize()
         let afterFirstRequest = liveSample("afterFirstRequest")
 
         var lastTokens = firstTokens
-        var lastRequestSample = afterFirstRequest
+        var samplesByLabel: [String: CBv2AllocatorMemorySample] = [
+            "afterRequest91": afterFirstRequest, "afterRequest92": afterFirstRequest,
+            "afterRequest93": afterFirstRequest,
+        ]
         for id in UInt64(91) ..< 94 {
             lastTokens = await cbv2SchedCollect(try engine.submit(request(id, tokens: 12))).tokens
             StreamOrDevice.default.stream.synchronize()
-            lastRequestSample = liveSample("afterRequest\(id)")
+            samplesByLabel["afterRequest\(id)"] = liveSample("afterRequest\(id)")
         }
 
-        let seeded = 64 * 1024 * 1024
+        let seeded = Int(CBv2AllocatorGraphMemoryLiveProof.seededTempBytes)
         do {
             let buffer = MLXArray.zeros([seeded], dtype: .uint8) + 1
             eval(buffer)
@@ -297,61 +467,42 @@ struct CBv2AllocatorGraphMemoryProofTests {
             try engine.submit(request(94, tokens: 12))
         ).tokens
         StreamOrDevice.default.stream.synchronize()
-        let finalSample = liveSample("afterClearRequest")
+        let afterClearRequest = liveSample("afterClearRequest")
 
-        let checks = [
-            CBv2AllocatorGraphMemoryVerifier.check(
-                "tokens.identicalAcrossRequests",
-                lastTokens == firstTokens && afterClearTokens == firstTokens,
-                "first \(firstTokens), last \(lastTokens), afterClear \(afterClearTokens)"),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(baseline),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(afterFirstRequest),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(lastRequestSample),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(beforeClear),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(afterClear),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(finalSample),
-            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
-                first: afterFirstRequest, last: lastRequestSample, toleranceBytes: 8 * mib),
-            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
-                first: afterFirstRequest, last: finalSample, toleranceBytes: 8 * mib),
-            CBv2AllocatorGraphMemoryVerifier.check(
-                "live.peakCoversActive",
-                beforeClear.peakActiveBytes >= beforeClear.activeBytes,
-                "peak \(beforeClear.peakActiveBytes) >= active \(beforeClear.activeBytes)"),
-            CBv2AllocatorGraphMemoryVerifier.check(
-                "live.tempBufferEnteredCache", beforeClear.cacheBytes >= seeded / 4,
-                "cache \(beforeClear.cacheBytes) vs seeded \(seeded)"),
-            CBv2AllocatorGraphMemoryVerifier.check(
-                "clear.doesNotGrowActive",
-                afterClear.activeBytes <= beforeClear.activeBytes
-                    && finalSample.activeBytes <= beforeClear.activeBytes + 8 * mib,
-                "active before \(beforeClear.activeBytes), after \(afterClear.activeBytes), final \(finalSample.activeBytes)"
-            ),
-            CBv2AllocatorGraphMemoryVerifier.clearCacheReclaims(
-                before: beforeClear, after: afterClear, minimumReclaimedBytes: seeded / 8),
+        let beforeGraphProbe = liveSample("beforeGraphProbe")
+        var duringGraphProbe = beforeGraphProbe
+        let graphCount = Int(CBv2AllocatorGraphMemoryLiveProof.graphProbeBytes)
+        do {
+            let input = MLXArray.ones([graphCount], dtype: .uint8)
+            eval(input)
+            let lazy = input + 1
+            withExtendedLifetime(lazy) {
+                StreamOrDevice.default.stream.synchronize()
+                duringGraphProbe = liveSample("duringGraphProbe")
+            }
+        }
+        StreamOrDevice.default.stream.synchronize()
+        let afterGraphScope = liveSample("afterGraphScope")
+        Memory.clearCache()
+        StreamOrDevice.default.stream.synchronize()
+        let afterGraphClear = liveSample("afterGraphClear")
+
+        let samples = [
+            baseline, afterFirstRequest,
+            samplesByLabel["afterRequest91"] ?? afterFirstRequest,
+            samplesByLabel["afterRequest92"] ?? afterFirstRequest,
+            samplesByLabel["afterRequest93"] ?? afterFirstRequest,
+            beforeClear, afterClear, afterClearRequest, beforeGraphProbe, duringGraphProbe,
+            afterGraphScope, afterGraphClear,
         ]
-        let scenario = CBv2AllocatorGraphMemoryScenario(
-            name: "live_allocator_and_graph_memory",
-            provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
-            summary:
-                "GPU-lane MLX snapshot proof: repeated greedy requests emit identical tokens with bounded active memory, a freed 64 MiB temporary enters the buffer cache, and clearCache reclaims it without growing active memory.",
-            parameters: ["requests": 5, "tokensPerRequest": 12, "seededTempBytes": UInt64(seeded)],
-            measurements: [
-                "baselineActiveBytes": baseline.activeBytes,
-                "afterFirstRequestActiveBytes": afterFirstRequest.activeBytes,
-                "afterLastRequestActiveBytes": lastRequestSample.activeBytes,
-                "beforeClearActiveBytes": beforeClear.activeBytes,
-                "beforeClearCacheBytes": beforeClear.cacheBytes,
-                "afterClearCacheBytes": afterClear.cacheBytes,
-                "peakActiveBytes": beforeClear.peakActiveBytes,
-            ],
-            samples: [
-                baseline, afterFirstRequest, lastRequestSample, beforeClear, afterClear,
-                finalSample,
-            ],
-            checks: checks)
-        let receipt = CBv2AllocatorGraphMemoryReceipt(
-            provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance, scenarios: [scenario])
+        let receipt = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+            samples: samples,
+            tokenDigests: (
+                first: CBv2AllocatorGraphMemoryLiveProof.tokenDigest(firstTokens),
+                last: CBv2AllocatorGraphMemoryLiveProof.tokenDigest(lastTokens),
+                afterClear: CBv2AllocatorGraphMemoryLiveProof.tokenDigest(afterClearTokens)
+            ))
+        try receipt.validate()
         if let path = ProcessInfo.processInfo.environment["DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH"],
             !path.isEmpty
         {
@@ -360,7 +511,7 @@ struct CBv2AllocatorGraphMemoryProofTests {
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try receipt.jsonData().write(to: url, options: .atomic)
         }
-        for check in checks {
+        for check in try #require(receipt.scenarios.first).checks {
             #expect(check.passed, "\(check.name): \(check.detail)")
         }
         #expect(receipt.passed, "\(receipt.failedChecks)")

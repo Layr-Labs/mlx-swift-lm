@@ -14,6 +14,44 @@ private func require(_ condition: Bool, _ name: String) throws {
     if !condition { throw SelfTestError.failed(name) }
 }
 
+private func rejected(_ receipt: CBv2AllocatorGraphMemoryReceipt) -> Bool {
+    do {
+        let data = try receipt.jsonData()
+        _ = try CBv2AllocatorGraphMemoryReceipt.decode(data)
+        return false
+    } catch {
+        return true
+    }
+}
+
+private func liveFixtureSamples() -> [CBv2AllocatorMemorySample] {
+    let mib: UInt64 = 1 << 20
+    let limit = 1024 * mib
+    let active = 100 * mib
+    let peak = 180 * mib
+    func sample(_ label: String, active: UInt64, cache: UInt64, peakActive: UInt64)
+        -> CBv2AllocatorMemorySample
+    {
+        .init(
+            label: label, activeBytes: active, cacheBytes: cache, peakActiveBytes: peakActive,
+            cacheLimitBytes: limit)
+    }
+    return [
+        sample("baseline", active: active, cache: 0, peakActive: active),
+        sample("afterFirstRequest", active: active, cache: 0, peakActive: 120 * mib),
+        sample("afterRequest91", active: active, cache: 0, peakActive: 120 * mib),
+        sample("afterRequest92", active: active, cache: 0, peakActive: 120 * mib),
+        sample("afterRequest93", active: active, cache: 0, peakActive: 120 * mib),
+        sample("beforeClear", active: active, cache: 64 * mib, peakActive: peak),
+        sample("afterClear", active: active, cache: 8 * mib, peakActive: peak),
+        sample("afterClearRequest", active: active, cache: 0, peakActive: peak),
+        sample("beforeGraphProbe", active: active, cache: 0, peakActive: peak),
+        sample("duringGraphProbe", active: 120 * mib, cache: 0, peakActive: peak),
+        sample("afterGraphScope", active: 102 * mib, cache: 16 * mib, peakActive: peak),
+        sample("afterGraphClear", active: 102 * mib, cache: 0, peakActive: peak),
+    ]
+}
+
 private func runSelfTest() throws -> Int {
     var checks = 0
     func check(_ condition: Bool, _ name: String) throws {
@@ -23,36 +61,58 @@ private func runSelfTest() throws -> Int {
 
     let mib: UInt64 = 1 << 20
     var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 100)
-    model.allocate(60, category: .weights)
-    model.allocate(40, category: .scratch)
+    try model.allocate(60, category: .weights)
+    try model.allocate(40, category: .scratch)
     try check(model.activeBytes == 100 && model.cacheBytes == 0, "model.initialActive")
     try check(model.peakActiveBytes == 100 && model.peakTotalBytes == 100, "model.initialPeak")
     try check(try model.release(40, category: .scratch) == 40, "model.releaseAdmitted")
     try check(model.activeBytes == 60 && model.cacheBytes == 40, "model.freedToCache")
-    model.allocate(50, category: .graphRoot)
+    try model.allocate(50, category: .graphRoot)
     try check(model.peakActiveBytes == 110 && model.peakTotalBytes == 150, "model.peakGrows")
     try check(try model.release(50, category: .graphRoot) == 50, "model.graphRelease")
     try check(try model.release(60, category: .weights) == 10, "model.cacheCapAdmitsPartial")
     try check(model.activeBytes == 0 && model.cacheBytes == 100, "model.cacheCapped")
     try check(model.clearCache() == 100 && model.cacheBytes == 0, "model.clearCache")
-    model.allocate(80, category: .kv)
+    try model.allocate(80, category: .kv)
     try check(try model.release(80, category: .kv) == 80, "model.kvRelease")
-    try check(model.setCacheLimit(20) == 60 && model.cacheBytes == 20, "model.shrinkLimit")
-    try check(model.setCacheLimit(200) == 0 && model.cacheBytes == 20, "model.growLimit")
+    try check(try model.setCacheLimit(20) == 60 && model.cacheBytes == 20, "model.shrinkLimit")
+    try check(try model.setCacheLimit(200) == 0 && model.cacheBytes == 20, "model.growLimit")
     do {
-        model.allocate(10, category: .scratch)
+        try model.allocate(10, category: .scratch)
         _ = try model.release(11, category: .scratch)
         try check(false, "model.underflowThrows")
-    } catch let error as CBv2AllocatorGraphMemoryModel.ModelError {
+    } catch let error as CBv2AllocatorGraphMemoryError {
         try check(
-            error == .underflow(category: .scratch, requested: 11, available: 10), "model.underflow"
-        )
+            error == .underflow(category: .scratch, requested: 11, available: 10),
+            "model.underflow")
+    }
+    var overflowModel = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 0)
+    do {
+        try overflowModel.allocate(
+            CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes + 1, category: .weights)
+        try check(false, "model.rejectsImplausibleAllocation")
+    } catch let error as CBv2AllocatorGraphMemoryError {
+        try check(
+            { if case .implausibleBytes = error { return true } else { return false } }(),
+            "model.implausibleAllocation")
+    }
+    do {
+        try overflowModel.allocate(
+            CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes, category: .weights)
+        try overflowModel.allocate(1, category: .scratch)
+        try check(false, "model.rejectsActiveOverflow")
+    } catch let error as CBv2AllocatorGraphMemoryError {
+        try check(
+            { if case .implausibleBytes = error { return true } else { return false } }(),
+            "model.activeOverflow")
     }
 
     var good = model.snapshot(label: "good")
     good.categories?.graphRootBytes = 32
-    good.activeBytes = good.categories?.totalBytes ?? 0
+    good.activeBytes = (try? good.categories?.checkedTotalBytes()) ?? .max
     try check(CBv2AllocatorGraphMemoryVerifier.activeConserved(good).passed, "verifier.acceptsGood")
+    try check(
+        CBv2AllocatorGraphMemoryVerifier.sampleBounds(good).passed, "verifier.acceptsGoodBounds")
     try check(
         !CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(good).passed,
         "verifier.rejectsGraphRoot")
@@ -61,15 +121,28 @@ private func runSelfTest() throws -> Int {
     try check(
         !CBv2AllocatorGraphMemoryVerifier.activeConserved(bad).passed,
         "verifier.rejectsActiveMismatch")
+    var overflowSample = good
+    overflowSample.categories = .init(
+        weightsBytes: UInt64.max, kvBytes: 1, graphRootBytes: 0, scratchBytes: 0)
+    overflowSample.activeBytes = 0
+    try check(
+        !CBv2AllocatorGraphMemoryVerifier.activeConserved(overflowSample).passed,
+        "verifier.rejectsCategoryOverflow")
+    try check(
+        !CBv2AllocatorGraphMemoryVerifier.sampleBounds(overflowSample).passed,
+        "verifier.rejectsOverflowBounds")
     var over = good
     over.cacheBytes = over.cacheLimitBytes + 1
     try check(
         !CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(over).passed,
         "verifier.rejectsCacheOverLimit")
-    var before = good
-    before.cacheBytes = 40
-    before.categories = .init(weightsBytes: 0, kvBytes: 0, graphRootBytes: 0, scratchBytes: 0)
-    before.activeBytes = 0
+    var peakBad = good
+    peakBad.peakActiveBytes = peakBad.activeBytes - 1
+    try check(
+        !CBv2AllocatorGraphMemoryVerifier.sampleBounds(peakBad).passed,
+        "verifier.rejectsPeakBelowActive")
+    let before = CBv2AllocatorMemorySample(
+        label: "before", activeBytes: 0, cacheBytes: 40, peakActiveBytes: 40, cacheLimitBytes: 100)
     var after = before
     after.activeBytes = 1
     try check(
@@ -133,14 +206,100 @@ private func runSelfTest() throws -> Int {
     try check(
         !failedReceipt.passed && failedReceipt.failedChecks.count == 1, "receipt.reportsFailure")
 
-    var tampered = receipt
-    tampered.schema = "darkbloom.cbv2.allocator-graph-memory-proof.v0"
-    let tamperedData = try JSONEncoder().encode(tampered)
+    var tamperedSchema = receipt
+    tamperedSchema.schema = "darkbloom.cbv2.allocator-graph-memory-proof.v0"
+    try check(rejected(tamperedSchema), "receipt.rejectsSchema")
+    var tamperedMeasurement = receipt
+    tamperedMeasurement.scenarios[0].measurements["reclaimedBytes"] = 1
+    try check(rejected(tamperedMeasurement), "receipt.rejectsTamperedMeasurement")
+    var tamperedSample = receipt
+    tamperedSample.scenarios[0].samples[0].activeBytes = 0
+    try check(rejected(tamperedSample), "receipt.rejectsTamperedSample")
+    var tamperedCheck = receipt
+    tamperedCheck.scenarios[0].checks[0].detail = "injected"
+    try check(rejected(tamperedCheck), "receipt.rejectsTamperedCheckDetail")
+    var dropped = receipt
+    dropped.scenarios = [dropped.scenarios[0]]
+    try check(rejected(dropped), "receipt.rejectsDroppedScenarios")
+    var duplicated = receipt
+    duplicated.scenarios += duplicated.scenarios
+    try check(rejected(duplicated), "receipt.rejectsDuplicateScenarios")
+    var forgedGPU = receipt
+    forgedGPU.provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+    for index in forgedGPU.scenarios.indices {
+        forgedGPU.scenarios[index].provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+    }
+    try check(rejected(forgedGPU), "receipt.rejectsForgedGPUProvenance")
+    var forgedOneGPU = receipt
+    forgedOneGPU.provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+    forgedOneGPU.scenarios = [forgedOneGPU.scenarios[0]]
+    forgedOneGPU.scenarios[0].provenance = CBv2AllocatorGraphMemoryProof.gpuLaneProvenance
+    try check(rejected(forgedOneGPU), "receipt.rejectsForgedSingleScenarioGPU")
+    let fabricated = CBv2AllocatorGraphMemoryReceipt(
+        provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
+        scenarios: [
+            .init(
+                name: "forged", provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
+                summary: "made up", samples: [],
+                checks: [.init(name: "forged.check", passed: true, detail: "made up")])
+        ])
+    try check(rejected(fabricated), "receipt.rejectsFabricatedMinimal")
+    var absurd = receipt
+    absurd.scenarios[0].samples[0].activeBytes = UInt64.max
+    absurd.scenarios[0].samples[0].cacheLimitBytes = UInt64.max
+    try check(rejected(absurd), "receipt.rejectsAbsurdUInt64")
+    let withPassedFalseData: Data = {
+        guard var object = json,
+            let scenarios = object["scenarios"]
+        else { return Data() }
+        object["passed"] = false
+        object["scenarios"] = scenarios
+        return (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+    }()
     do {
-        _ = try CBv2AllocatorGraphMemoryReceipt.decode(tamperedData)
-        try check(false, "receipt.rejectsSchema")
-    } catch CBv2AllocatorGraphMemoryReceipt.ReceiptError.unsupportedSchema {
-        try check(true, "receipt.rejectsSchema")
+        _ = try CBv2AllocatorGraphMemoryReceipt.decode(withPassedFalseData)
+        try check(false, "receipt.rejectsEncodedPassedFalse")
+    } catch CBv2AllocatorGraphMemoryReceiptError.inconsistentPassed {
+        try check(true, "receipt.rejectsEncodedPassedFalse")
+    }
+
+    let liveSamples = liveFixtureSamples()
+    let liveReceipt = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+        samples: liveSamples, tokenDigests: (first: 42, last: 42, afterClear: 42))
+    try check(liveReceipt.passed, "liveReceipt.passes")
+    let liveData = try liveReceipt.jsonData()
+    try check(
+        try CBv2AllocatorGraphMemoryReceipt.decode(liveData) == liveReceipt,
+        "liveReceipt.roundTrip")
+    var tamperedLiveSample = liveReceipt
+    tamperedLiveSample.scenarios[0].samples[5].cacheBytes = 32 * mib
+    try check(rejected(tamperedLiveSample), "liveReceipt.rejectsRebuildMismatch")
+    var tamperedLiveMeasurement = liveReceipt
+    tamperedLiveMeasurement.scenarios[0].measurements["beforeClearCacheBytes"] = 64 * mib + 1
+    try check(rejected(tamperedLiveMeasurement), "liveReceipt.rejectsMeasurementTamper")
+    var tamperedLiveDigest = liveReceipt
+    tamperedLiveDigest.scenarios[0].measurements["tokenDigestLast"] = 43
+    try check(rejected(tamperedLiveDigest), "liveReceipt.rejectsDigestMismatch")
+    var tamperedLiveProvenance = liveReceipt
+    tamperedLiveProvenance.provenance = CBv2AllocatorGraphMemoryProof.deterministicProvenance
+    try check(rejected(tamperedLiveProvenance), "liveReceipt.rejectsWrongProvenance")
+    var badLiveSample = liveSamples
+    badLiveSample[5].cacheBytes = badLiveSample[5].cacheLimitBytes + 1
+    do {
+        _ = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+            samples: badLiveSample, tokenDigests: (first: 1, last: 1, afterClear: 1))
+        try check(false, "liveReceipt.rejectsCacheOverLimit")
+    } catch {
+        try check(true, "liveReceipt.rejectsCacheOverLimit")
+    }
+    var absurdLiveSample = liveSamples
+    absurdLiveSample[0].activeBytes = UInt64.max
+    do {
+        _ = try CBv2AllocatorGraphMemoryLiveProof.makeReceipt(
+            samples: absurdLiveSample, tokenDigests: (first: 1, last: 1, afterClear: 1))
+        try check(false, "liveReceipt.rejectsAbsurdSample")
+    } catch {
+        try check(true, "liveReceipt.rejectsAbsurdSample")
     }
     return checks
 }
@@ -162,11 +321,13 @@ while index < arguments.count {
     switch arguments[index] {
     case "--output":
         index += 1
-        guard index < arguments.count else { usage() }
+        guard index < arguments.count, !arguments[index].isEmpty, !arguments[index].hasPrefix("--")
+        else { usage() }
         outputPath = arguments[index]
     case "--verify":
         index += 1
-        guard index < arguments.count else { usage() }
+        guard index < arguments.count, !arguments[index].isEmpty, !arguments[index].hasPrefix("--")
+        else { usage() }
         verifyPath = arguments[index]
     case "--help", "-h":
         print("Deterministic CBv2 allocator cache/graph memory proof harness")
@@ -190,6 +351,7 @@ do {
     if let verifyPath {
         let data = try Data(contentsOf: URL(fileURLWithPath: verifyPath))
         let receipt = try CBv2AllocatorGraphMemoryReceipt.decode(data)
+        try receipt.validate()
         let checkCount = receipt.scenarios.map(\.checks.count).reduce(0, +)
         print(
             "verified schema=\(receipt.schema) provenance=\(receipt.provenance) scenarios=\(receipt.scenarios.count) checks=\(checkCount) passed=\(receipt.passed)"

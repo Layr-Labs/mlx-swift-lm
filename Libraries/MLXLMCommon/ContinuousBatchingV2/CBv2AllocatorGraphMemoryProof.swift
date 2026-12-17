@@ -7,10 +7,60 @@ import Foundation
 /// through the states reported by `Memory.snapshot()`.
 ///
 /// Diagnostics only: no engine path calls this file, it reads no environment
-/// variable and it changes no allocator, cache or graph lifetime. The CPU
+/// variable and it changes no allocator, cache or graph lifetime. The scenarios
+/// are synthetic allocator arithmetic; they do not model the SW-37 idle-trim
+/// timing ledger (PR #639 owns that ledger and its engine tests). The CPU
 /// harness in `benchmarks/allocator-graph-memory-proof` and
 /// `CBv2AllocatorGraphMemoryProofTests` drive it; on an assigned GPU lane the
 /// test also feeds it live `Memory.snapshot()` samples.
+public enum CBv2AllocatorGraphMemoryLimits {
+    public static let maximumPlausibleBytes: UInt64 = 1 << 46
+
+    static func checkedAdd(_ lhs: UInt64, _ rhs: UInt64, _ context: String) throws -> UInt64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        guard !overflow else {
+            throw CBv2AllocatorGraphMemoryError.overflow(context)
+        }
+        return sum
+    }
+}
+
+public enum CBv2AllocatorGraphMemoryError: Error, Equatable, CustomStringConvertible {
+    case underflow(
+        category: CBv2AllocatorGraphMemoryModel.Category, requested: UInt64, available: UInt64)
+    case overflow(String)
+    case implausibleBytes(String)
+
+    public var description: String {
+        switch self {
+        case .underflow(let category, let requested, let available):
+            return
+                "release underflow in \(category.rawValue): requested \(requested), available \(available)"
+        case .overflow(let context):
+            return "byte accounting overflow in \(context)"
+        case .implausibleBytes(let context):
+            return "implausible byte count in \(context)"
+        }
+    }
+}
+
+public enum CBv2AllocatorGraphMemoryReceiptError: Error, Equatable, CustomStringConvertible {
+    case unsupportedSchema(String)
+    case inconsistentPassed(String)
+    case validationFailed(String)
+
+    public var description: String {
+        switch self {
+        case .unsupportedSchema(let schema):
+            return "unsupported allocator graph memory proof receipt schema: \(schema)"
+        case .inconsistentPassed(let context):
+            return "encoded passed flag disagrees with checks in \(context)"
+        case .validationFailed(let reason):
+            return "receipt validation failed: \(reason)"
+        }
+    }
+}
+
 public struct CBv2AllocatorMemoryCategories: Codable, Equatable, Sendable {
     public var weightsBytes: UInt64
     public var kvBytes: UInt64
@@ -27,8 +77,19 @@ public struct CBv2AllocatorMemoryCategories: Codable, Equatable, Sendable {
         self.scratchBytes = scratchBytes
     }
 
-    public var totalBytes: UInt64 {
-        weightsBytes &+ kvBytes &+ graphRootBytes &+ scratchBytes
+    public func checkedTotalBytes() throws -> UInt64 {
+        var total: UInt64 = 0
+        for (name, bytes) in [
+            ("weightsBytes", weightsBytes), ("kvBytes", kvBytes),
+            ("graphRootBytes", graphRootBytes), ("scratchBytes", scratchBytes),
+        ] {
+            guard bytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes else {
+                throw CBv2AllocatorGraphMemoryError.implausibleBytes("categories.\(name)")
+            }
+            total = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+                total, bytes, "categories.\(name)")
+        }
+        return total
     }
 }
 
@@ -57,13 +118,14 @@ public struct CBv2AllocatorMemorySample: Codable, Equatable, Sendable {
         self.categories = categories
     }
 
-    public var totalBytes: UInt64 { activeBytes &+ cacheBytes }
     public var graphRootBytes: UInt64 { categories?.graphRootBytes ?? 0 }
 }
 
-/// MLX accounting model: live arrays are active memory, freed buffers move to
-/// the process-wide cache up to `cacheLimitBytes`, and `clearCache()` or a
-/// smaller limit returns cached buffers without touching active memory.
+/// Synthetic allocator model: live arrays are active memory, freed buffers move
+/// to the process-wide cache up to `cacheLimitBytes`, and `clearCache()` or a
+/// smaller limit returns cached buffers without touching active memory. The
+/// optional work owners are a synthetic all-idle gate for the shared-cache
+/// scenario, not the SW-37 timing ledger.
 public struct CBv2AllocatorGraphMemoryModel: Sendable {
     public enum Category: String, Codable, Sendable, CaseIterable {
         case weights
@@ -72,33 +134,19 @@ public struct CBv2AllocatorGraphMemoryModel: Sendable {
         case scratch
     }
 
-    public enum ModelError: Error, Equatable, CustomStringConvertible {
-        case underflow(category: Category, requested: UInt64, available: UInt64)
-
-        public var description: String {
-            switch self {
-            case .underflow(let category, let requested, let available):
-                return
-                    "release underflow in \(category.rawValue): requested \(requested), available \(available)"
-            }
-        }
-    }
-
     public private(set) var weightsBytes: UInt64 = 0
     public private(set) var kvBytes: UInt64 = 0
     public private(set) var graphRootBytes: UInt64 = 0
     public private(set) var scratchBytes: UInt64 = 0
+    public private(set) var activeBytes: UInt64 = 0
     public private(set) var cacheBytes: UInt64 = 0
     public private(set) var cacheLimitBytes: UInt64
     public private(set) var peakActiveBytes: UInt64 = 0
     public private(set) var peakTotalBytes: UInt64 = 0
+    private var activeWorkOwners: Set<String> = []
 
     public init(cacheLimitBytes: UInt64) {
         self.cacheLimitBytes = cacheLimitBytes
-    }
-
-    public var activeBytes: UInt64 {
-        weightsBytes &+ kvBytes &+ graphRootBytes &+ scratchBytes
     }
 
     public var categories: CBv2AllocatorMemoryCategories {
@@ -107,14 +155,39 @@ public struct CBv2AllocatorGraphMemoryModel: Sendable {
             scratchBytes: scratchBytes)
     }
 
-    public mutating func allocate(_ bytes: UInt64, category: Category) {
-        switch category {
-        case .weights: weightsBytes &+= bytes
-        case .kv: kvBytes &+= bytes
-        case .graphRoot: graphRootBytes &+= bytes
-        case .scratch: scratchBytes &+= bytes
+    public var hasActiveWork: Bool { !activeWorkOwners.isEmpty }
+
+    public mutating func beginWork(owner: String) {
+        activeWorkOwners.insert(owner)
+    }
+
+    public mutating func endWork(owner: String) {
+        activeWorkOwners.remove(owner)
+    }
+
+    public mutating func allocate(_ bytes: UInt64, category: Category) throws {
+        try validate(cacheLimitBytes, context: "cacheLimitBytes")
+        try validate(bytes, context: "allocate.\(category.rawValue)")
+        let nextActive = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+            activeBytes, bytes, "active.\(category.rawValue)")
+        guard nextActive <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes else {
+            throw CBv2AllocatorGraphMemoryError.implausibleBytes("active.\(category.rawValue)")
         }
-        recordPeaks()
+        switch category {
+        case .weights:
+            weightsBytes = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+                weightsBytes, bytes, "weightsBytes")
+        case .kv:
+            kvBytes = try CBv2AllocatorGraphMemoryLimits.checkedAdd(kvBytes, bytes, "kvBytes")
+        case .graphRoot:
+            graphRootBytes = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+                graphRootBytes, bytes, "graphRootBytes")
+        case .scratch:
+            scratchBytes = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+                scratchBytes, bytes, "scratchBytes")
+        }
+        activeBytes = nextActive
+        try recordPeaks()
     }
 
     /// Frees `bytes` back to MLX. Freed bytes fill the reusable cache up to
@@ -129,18 +202,21 @@ public struct CBv2AllocatorGraphMemoryModel: Sendable {
         case .scratch: available = scratchBytes
         }
         guard bytes <= available else {
-            throw ModelError.underflow(category: category, requested: bytes, available: available)
+            throw CBv2AllocatorGraphMemoryError.underflow(
+                category: category, requested: bytes, available: available)
         }
         switch category {
-        case .weights: weightsBytes &-= bytes
-        case .kv: kvBytes &-= bytes
-        case .graphRoot: graphRootBytes &-= bytes
-        case .scratch: scratchBytes &-= bytes
+        case .weights: weightsBytes = available - bytes
+        case .kv: kvBytes = available - bytes
+        case .graphRoot: graphRootBytes = available - bytes
+        case .scratch: scratchBytes = available - bytes
         }
-        let headroom = cacheLimitBytes &- cacheBytes
+        activeBytes = activeBytes - bytes
+        let headroom = cacheLimitBytes >= cacheBytes ? cacheLimitBytes - cacheBytes : 0
         let admitted = min(bytes, headroom)
-        cacheBytes &+= admitted
-        recordPeaks()
+        cacheBytes = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+            cacheBytes, admitted, "cacheBytes")
+        try recordPeaks()
         return admitted
     }
 
@@ -153,12 +229,21 @@ public struct CBv2AllocatorGraphMemoryModel: Sendable {
         return dropped
     }
 
+    /// Clears the shared cache only when no engine has active work; otherwise
+    /// returns 0 and leaves cached buffers reusable.
+    @discardableResult
+    public mutating func clearCacheIfAllIdle() -> UInt64 {
+        guard activeWorkOwners.isEmpty else { return 0 }
+        return clearCache()
+    }
+
     /// Shrinking the limit returns the excess cached buffers immediately;
     /// growing it keeps the current cache.
     @discardableResult
-    public mutating func setCacheLimit(_ bytes: UInt64) -> UInt64 {
-        let dropped = cacheBytes > bytes ? cacheBytes &- bytes : 0
-        cacheBytes &-= dropped
+    public mutating func setCacheLimit(_ bytes: UInt64) throws -> UInt64 {
+        try validate(bytes, context: "cacheLimitBytes")
+        let dropped = cacheBytes > bytes ? cacheBytes - bytes : 0
+        cacheBytes = cacheBytes - dropped
         cacheLimitBytes = bytes
         return dropped
     }
@@ -170,10 +255,19 @@ public struct CBv2AllocatorGraphMemoryModel: Sendable {
             cacheLimitBytes: cacheLimitBytes, categories: categories)
     }
 
-    private mutating func recordPeaks() {
-        let active = activeBytes
-        let total = active &+ cacheBytes
-        if active > peakActiveBytes { peakActiveBytes = active }
+    private func validate(_ bytes: UInt64, context: String) throws {
+        guard bytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes else {
+            throw CBv2AllocatorGraphMemoryError.implausibleBytes(context)
+        }
+    }
+
+    private mutating func recordPeaks() throws {
+        if activeBytes > peakActiveBytes { peakActiveBytes = activeBytes }
+        let total = try CBv2AllocatorGraphMemoryLimits.checkedAdd(
+            activeBytes, cacheBytes, "peakTotalBytes")
+        guard total <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes else {
+            throw CBv2AllocatorGraphMemoryError.implausibleBytes("peakTotalBytes")
+        }
         if total > peakTotalBytes { peakTotalBytes = total }
     }
 }
@@ -235,6 +329,12 @@ public struct CBv2AllocatorGraphMemoryScenario: Codable, Equatable, Sendable {
         measurements = try container.decode([String: UInt64].self, forKey: .measurements)
         samples = try container.decode([CBv2AllocatorMemorySample].self, forKey: .samples)
         checks = try container.decode([CBv2AllocatorGraphMemoryCheck].self, forKey: .checks)
+        let derived = !checks.isEmpty && checks.allSatisfy(\.passed)
+        if let declared = try container.decodeIfPresent(Bool.self, forKey: .passed),
+            declared != derived
+        {
+            throw CBv2AllocatorGraphMemoryReceiptError.inconsistentPassed("scenario \(name)")
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -252,17 +352,6 @@ public struct CBv2AllocatorGraphMemoryScenario: Codable, Equatable, Sendable {
 
 public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
     public static let schema = "darkbloom.cbv2.allocator-graph-memory-proof.v1"
-
-    public enum ReceiptError: Error, Equatable, CustomStringConvertible {
-        case unsupportedSchema(String)
-
-        public var description: String {
-            switch self {
-            case .unsupportedSchema(let schema):
-                return "unsupported allocator graph memory proof receipt schema: \(schema)"
-            }
-        }
-    }
 
     public var schema: String
     public var provenance: String
@@ -286,6 +375,12 @@ public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
         provenance = try container.decode(String.self, forKey: .provenance)
         scenarios = try container.decode(
             [CBv2AllocatorGraphMemoryScenario].self, forKey: .scenarios)
+        let derived = !scenarios.isEmpty && scenarios.allSatisfy(\.passed)
+        if let declared = try container.decodeIfPresent(Bool.self, forKey: .passed),
+            declared != derived
+        {
+            throw CBv2AllocatorGraphMemoryReceiptError.inconsistentPassed("receipt")
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -304,6 +399,32 @@ public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
         }
     }
 
+    /// Re-validates a receipt instead of trusting self-reported check status:
+    /// deterministic receipts must equal the canonical model receipt, and
+    /// GPU-lane receipts must rebuild from their live samples and token digests.
+    public func validate() throws {
+        guard schema == Self.schema else {
+            throw CBv2AllocatorGraphMemoryReceiptError.unsupportedSchema(schema)
+        }
+        switch provenance {
+        case CBv2AllocatorGraphMemoryProof.deterministicProvenance:
+            let canonical = try CBv2AllocatorGraphMemoryProof.standardReceipt()
+            guard self == canonical else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "deterministic receipt differs from the canonical model receipt")
+            }
+        case CBv2AllocatorGraphMemoryProof.gpuLaneProvenance:
+            guard scenarios.count == 1 else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "gpu-lane receipt must contain exactly one live scenario")
+            }
+            try CBv2AllocatorGraphMemoryLiveProof.validate(scenario: scenarios[0])
+        default:
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "unknown receipt provenance \(provenance)")
+        }
+    }
+
     public func jsonData(pretty: Bool = true) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting =
@@ -317,9 +438,7 @@ public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
 
     public static func decode(_ data: Data) throws -> CBv2AllocatorGraphMemoryReceipt {
         let receipt = try JSONDecoder().decode(CBv2AllocatorGraphMemoryReceipt.self, from: data)
-        guard receipt.schema == Self.schema else {
-            throw ReceiptError.unsupportedSchema(receipt.schema)
-        }
+        try receipt.validate()
         return receipt
     }
 }
@@ -339,17 +458,64 @@ public enum CBv2AllocatorGraphMemoryVerifier {
                 "\(sample.label).activeConserved", false,
                 "sample has no owner categories to account for active bytes")
         }
-        return check(
-            "\(sample.label).activeConserved", categories.totalBytes == sample.activeBytes,
-            "active \(sample.activeBytes) vs weights+kv+graphRoot+scratch \(categories.totalBytes)")
+        do {
+            let total = try categories.checkedTotalBytes()
+            return check(
+                "\(sample.label).activeConserved",
+                total == sample.activeBytes
+                    && sample.activeBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes,
+                "active \(sample.activeBytes) vs weights+kv+graphRoot+scratch \(total)")
+        } catch {
+            return check(
+                "\(sample.label).activeConserved", false,
+                "category accounting rejected: \(error)")
+        }
     }
 
     public static func cacheWithinLimit(_ sample: CBv2AllocatorMemorySample)
         -> CBv2AllocatorGraphMemoryCheck
     {
-        check(
-            "\(sample.label).cacheWithinLimit", sample.cacheBytes <= sample.cacheLimitBytes,
-            "cache \(sample.cacheBytes) <= limit \(sample.cacheLimitBytes)")
+        let plausible =
+            sample.cacheBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+            && sample.cacheLimitBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+        return check(
+            "\(sample.label).cacheWithinLimit",
+            plausible && sample.cacheBytes <= sample.cacheLimitBytes,
+            "cache \(sample.cacheBytes) <= limit \(sample.cacheLimitBytes), plausible \(plausible)")
+    }
+
+    public static func sampleBounds(_ sample: CBv2AllocatorMemorySample)
+        -> CBv2AllocatorGraphMemoryCheck
+    {
+        let limit = CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+        let scalars = [
+            sample.activeBytes, sample.cacheBytes, sample.peakActiveBytes, sample.cacheLimitBytes,
+        ]
+        let plausible =
+            scalars.allSatisfy { $0 <= limit } && (sample.peakTotalBytes ?? 0) <= limit
+        let peakCoversActive = sample.peakActiveBytes >= sample.activeBytes
+        var totalConsistent = true
+        if let peakTotal = sample.peakTotalBytes {
+            let (total, overflow) = sample.activeBytes.addingReportingOverflow(sample.cacheBytes)
+            totalConsistent = !overflow && peakTotal >= total
+        }
+        let categoriesConsistent: Bool
+        if let categories = sample.categories {
+            do {
+                let total = try categories.checkedTotalBytes()
+                categoriesConsistent =
+                    total == sample.activeBytes && (sample.peakTotalBytes ?? total) >= total
+            } catch {
+                categoriesConsistent = false
+            }
+        } else {
+            categoriesConsistent = true
+        }
+        return check(
+            "\(sample.label).sampleBounds",
+            plausible && peakCoversActive && totalConsistent && categoriesConsistent,
+            "plausible \(plausible), peak \(sample.peakActiveBytes) >= active \(sample.activeBytes), totalConsistent \(totalConsistent), categories \(categoriesConsistent)"
+        )
     }
 
     public static func clearCachePreservesActive(
@@ -368,7 +534,7 @@ public enum CBv2AllocatorGraphMemoryVerifier {
         minimumReclaimedBytes: UInt64
     ) -> CBv2AllocatorGraphMemoryCheck {
         let reclaimed =
-            before.cacheBytes >= after.cacheBytes ? before.cacheBytes &- after.cacheBytes : 0
+            before.cacheBytes >= after.cacheBytes ? before.cacheBytes - after.cacheBytes : 0
         return check(
             "clear.reclaimsCache",
             after.cacheBytes < before.cacheBytes && reclaimed >= minimumReclaimedBytes,
@@ -391,14 +557,242 @@ public enum CBv2AllocatorGraphMemoryVerifier {
 
     public static func activeBoundedAcrossRequests(
         first: CBv2AllocatorMemorySample, last: CBv2AllocatorMemorySample,
-        toleranceBytes: UInt64
+        toleranceBytes: UInt64, name: String = "active.boundedAcrossRequests"
     ) -> CBv2AllocatorGraphMemoryCheck {
-        let growth =
-            last.activeBytes > first.activeBytes ? last.activeBytes &- first.activeBytes : 0
+        let growth = last.activeBytes > first.activeBytes ? last.activeBytes - first.activeBytes : 0
+        let plausible =
+            first.activeBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+            && last.activeBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
         return check(
-            "active.boundedAcrossRequests", growth <= toleranceBytes,
+            name, plausible && growth <= toleranceBytes,
             "active \(first.activeBytes) -> \(last.activeBytes), growth \(growth), tolerance \(toleranceBytes)"
         )
+    }
+}
+
+public enum CBv2AllocatorGraphMemoryLiveProof {
+    public static let scenarioName = "live_allocator_and_graph_memory"
+    public static let summary =
+        "GPU-lane MLX snapshot proof: repeated greedy requests emit identical tokens with bounded active memory; a freed 64 MiB temporary enters the buffer cache and clearCache reclaims at least three quarters of it with bounded residual cache; a 16 MiB graph probe raises active memory and returns to baseline after scope exit (graph-root proxy, not an owner-categorized measurement)."
+    public static let requests: UInt64 = 5
+    public static let tokensPerRequest: UInt64 = 12
+    public static let seededTempBytes: UInt64 = 64 << 20
+    public static let graphProbeBytes: UInt64 = 16 << 20
+    public static let activeGrowthToleranceBytes: UInt64 = 8 << 20
+    public static let minimumTempCacheBytes: UInt64 = (64 << 20) * 3 / 4
+    public static let minimumTempReclaimedBytes: UInt64 = (64 << 20) * 3 / 4
+    public static let maximumPostClearCacheBytes: UInt64 = (64 << 20) / 4
+    public static let minimumGraphProbeActiveBytes: UInt64 = (16 << 20) * 3 / 4
+    public static let graphReleaseToleranceBytes: UInt64 = 8 << 20
+    public static let sampleLabels = [
+        "baseline", "afterFirstRequest", "afterRequest91", "afterRequest92", "afterRequest93",
+        "beforeClear", "afterClear", "afterClearRequest", "beforeGraphProbe", "duringGraphProbe",
+        "afterGraphScope", "afterGraphClear",
+    ]
+    public static let defaultParameters: [String: UInt64] = [
+        "requests": requests, "tokensPerRequest": tokensPerRequest,
+        "seededTempBytes": seededTempBytes, "graphProbeBytes": graphProbeBytes,
+    ]
+    public static let tokenDigestKeys = [
+        "tokenDigestFirst", "tokenDigestLast", "tokenDigestAfterClear",
+    ]
+
+    public static func tokenDigest(_ tokens: [Int]) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for token in tokens {
+            var bits = UInt64(bitPattern: Int64(token))
+            for _ in 0 ..< 8 {
+                hash ^= bits & 0xff
+                hash = hash &* 0x0000_0100_0000_01b3
+                bits >>= 8
+            }
+        }
+        return hash
+    }
+
+    public static func validateLiveSample(_ sample: CBv2AllocatorMemorySample) throws {
+        guard sample.categories == nil else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live sample \(sample.label) must not carry model owner categories")
+        }
+        guard sample.peakTotalBytes == nil else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live sample \(sample.label) must not carry model peakTotalBytes")
+        }
+        let limit = CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+        guard
+            sample.activeBytes <= limit, sample.cacheBytes <= limit,
+            sample.peakActiveBytes <= limit, sample.cacheLimitBytes <= limit
+        else {
+            throw CBv2AllocatorGraphMemoryError.implausibleBytes("live sample \(sample.label)")
+        }
+        guard sample.cacheBytes <= sample.cacheLimitBytes else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live sample \(sample.label) cache exceeds limit")
+        }
+        guard sample.peakActiveBytes >= sample.activeBytes else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live sample \(sample.label) peak below active")
+        }
+    }
+
+    public static func makeScenario(
+        samples: [CBv2AllocatorMemorySample],
+        tokenDigests: (first: UInt64, last: UInt64, afterClear: UInt64)
+    ) throws -> CBv2AllocatorGraphMemoryScenario {
+        guard samples.map(\.label) == sampleLabels else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live scenario sample labels must be \(sampleLabels)")
+        }
+        for sample in samples { try validateLiveSample(sample) }
+        let byLabel = Dictionary(uniqueKeysWithValues: samples.map { ($0.label, $0) })
+        guard
+            let baseline = byLabel["baseline"],
+            let afterFirst = byLabel["afterFirstRequest"],
+            let after93 = byLabel["afterRequest93"],
+            let beforeClear = byLabel["beforeClear"],
+            let afterClear = byLabel["afterClear"],
+            let afterClearRequest = byLabel["afterClearRequest"],
+            let beforeGraph = byLabel["beforeGraphProbe"],
+            let duringGraph = byLabel["duringGraphProbe"],
+            let afterGraphScope = byLabel["afterGraphScope"],
+            let afterGraphClear = byLabel["afterGraphClear"]
+        else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live scenario is missing samples")
+        }
+        var checks: [CBv2AllocatorGraphMemoryCheck] = [
+            .init(
+                name: "tokens.identicalAcrossRequests",
+                passed: tokenDigests.first == tokenDigests.last
+                    && tokenDigests.last == tokenDigests.afterClear,
+                detail:
+                    "digests first \(tokenDigests.first), last \(tokenDigests.last), afterClear \(tokenDigests.afterClear)"
+            )
+        ]
+        for sample in samples {
+            checks.append(CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(sample))
+        }
+        checks.append(
+            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
+                first: afterFirst, last: after93, toleranceBytes: activeGrowthToleranceBytes,
+                name: "requests.activeBoundedAcrossRequests"))
+        checks.append(
+            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
+                first: afterFirst, last: afterClearRequest,
+                toleranceBytes: activeGrowthToleranceBytes,
+                name: "postClear.activeBoundedAcrossRequests"))
+        checks.append(
+            .init(
+                name: "live.peakCoversActive",
+                passed: beforeClear.peakActiveBytes >= beforeClear.activeBytes,
+                detail:
+                    "peak \(beforeClear.peakActiveBytes) >= active \(beforeClear.activeBytes)"))
+        checks.append(
+            .init(
+                name: "live.tempBufferEnteredCache",
+                passed: beforeClear.cacheBytes >= minimumTempCacheBytes,
+                detail:
+                    "cache \(beforeClear.cacheBytes) >= \(minimumTempCacheBytes) of seeded \(seededTempBytes)"
+            ))
+        checks.append(
+            CBv2AllocatorGraphMemoryVerifier.clearCacheReclaims(
+                before: beforeClear, after: afterClear,
+                minimumReclaimedBytes: minimumTempReclaimedBytes))
+        checks.append(
+            .init(
+                name: "live.postClearCacheBounded",
+                passed: afterClear.cacheBytes <= maximumPostClearCacheBytes,
+                detail:
+                    "afterClear cache \(afterClear.cacheBytes) <= \(maximumPostClearCacheBytes)"))
+        checks.append(
+            .init(
+                name: "clear.doesNotGrowActive",
+                passed: afterClear.activeBytes <= beforeClear.activeBytes
+                    && afterClearRequest.activeBytes
+                        <= afterClear.activeBytes + activeGrowthToleranceBytes,
+                detail:
+                    "before \(beforeClear.activeBytes), after \(afterClear.activeBytes), afterRequest \(afterClearRequest.activeBytes)"
+            ))
+        checks.append(
+            .init(
+                name: "graph.probeRaisesActive",
+                passed: duringGraph.activeBytes
+                    >= beforeGraph.activeBytes + minimumGraphProbeActiveBytes,
+                detail:
+                    "before \(beforeGraph.activeBytes), during \(duringGraph.activeBytes), minimum rise \(minimumGraphProbeActiveBytes)"
+            ))
+        checks.append(
+            .init(
+                name: "graph.scopeReleasesActive",
+                passed: afterGraphScope.activeBytes
+                    <= beforeGraph.activeBytes + graphReleaseToleranceBytes,
+                detail:
+                    "before \(beforeGraph.activeBytes), afterScope \(afterGraphScope.activeBytes), tolerance \(graphReleaseToleranceBytes)"
+            ))
+        checks.append(
+            .init(
+                name: "graph.clearCacheDoesNotGrowActive",
+                passed: afterGraphClear.activeBytes <= afterGraphScope.activeBytes
+                    && afterGraphClear.cacheBytes <= afterGraphScope.cacheBytes,
+                detail:
+                    "active \(afterGraphScope.activeBytes) -> \(afterGraphClear.activeBytes), cache \(afterGraphScope.cacheBytes) -> \(afterGraphClear.cacheBytes)"
+            ))
+        let measurements: [String: UInt64] = [
+            "tokenDigestFirst": tokenDigests.first,
+            "tokenDigestLast": tokenDigests.last,
+            "tokenDigestAfterClear": tokenDigests.afterClear,
+            "baselineActiveBytes": baseline.activeBytes,
+            "afterFirstRequestActiveBytes": afterFirst.activeBytes,
+            "afterLastRequestActiveBytes": after93.activeBytes,
+            "beforeClearActiveBytes": beforeClear.activeBytes,
+            "beforeClearCacheBytes": beforeClear.cacheBytes,
+            "afterClearCacheBytes": afterClear.cacheBytes,
+            "peakActiveBytes": beforeClear.peakActiveBytes,
+            "graphProbeActiveBytes": duringGraph.activeBytes,
+            "graphReleasedActiveBytes": afterGraphScope.activeBytes,
+        ]
+        return CBv2AllocatorGraphMemoryScenario(
+            name: scenarioName, provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance,
+            summary: summary, parameters: defaultParameters, measurements: measurements,
+            samples: samples, checks: checks)
+    }
+
+    public static func makeReceipt(
+        samples: [CBv2AllocatorMemorySample],
+        tokenDigests: (first: UInt64, last: UInt64, afterClear: UInt64)
+    ) throws -> CBv2AllocatorGraphMemoryReceipt {
+        let scenario = try makeScenario(samples: samples, tokenDigests: tokenDigests)
+        return CBv2AllocatorGraphMemoryReceipt(
+            provenance: CBv2AllocatorGraphMemoryProof.gpuLaneProvenance, scenarios: [scenario])
+    }
+
+    public static func validate(scenario: CBv2AllocatorGraphMemoryScenario) throws {
+        guard scenario.provenance == CBv2AllocatorGraphMemoryProof.gpuLaneProvenance else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "live scenario must carry gpu-lane provenance")
+        }
+        guard scenario.name == scenarioName else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "unexpected gpu-lane scenario \(scenario.name)")
+        }
+        guard scenario.parameters == defaultParameters else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "gpu-lane scenario parameters differ from the live proof contract")
+        }
+        guard let first = scenario.measurements["tokenDigestFirst"],
+            let last = scenario.measurements["tokenDigestLast"],
+            let afterClear = scenario.measurements["tokenDigestAfterClear"]
+        else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "gpu-lane scenario is missing token digests")
+        }
+        let rebuilt = try makeScenario(
+            samples: scenario.samples, tokenDigests: (first, last, afterClear))
+        guard rebuilt == scenario else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "gpu-lane scenario does not match checks/measurements rebuilt from its samples")
+        }
     }
 }
 
@@ -408,33 +802,31 @@ public enum CBv2AllocatorGraphMemoryProof {
 
     /// All model-derived scenarios. These are arithmetic measurements of the
     /// documented allocator semantics, not hardware readings.
-    public static func standardReceipt(
-        provenance: String = deterministicProvenance
-    ) throws -> CBv2AllocatorGraphMemoryReceipt {
+    public static func standardReceipt() throws -> CBv2AllocatorGraphMemoryReceipt {
         try CBv2AllocatorGraphMemoryReceipt(
-            provenance: provenance,
+            provenance: deterministicProvenance,
             scenarios: [
-                idleCacheTrimReclaimsOnlyFreedBuffers(provenance: provenance),
-                unevaluatedLazyGraphGrowthIsDetected(provenance: provenance),
-                coresidentBusyEngineHoldsBackIdleTrim(provenance: provenance),
-                retainedKVReleaseRearmsTrimWindow(provenance: provenance),
-                cacheLimitBoundsReusableBuffers(provenance: provenance),
+                idleCacheTrimReclaimsOnlyFreedBuffers(),
+                unevaluatedLazyGraphGrowthIsDetected(),
+                sharedCacheClearBlockedByActivePeer(),
+                retainedKVReleaseReclaimedBySecondClear(),
+                cacheLimitBoundsReusableBuffers(),
             ])
     }
 
     private static let mib: UInt64 = 1 << 20
 
     private static func scenario(
-        _ name: String, provenance: String, summary: String,
+        _ name: String, summary: String,
         parameters: [String: UInt64], measurements: [String: UInt64],
         samples: [CBv2AllocatorMemorySample], checks: [CBv2AllocatorGraphMemoryCheck]
     ) -> CBv2AllocatorGraphMemoryScenario {
         .init(
-            name: name, provenance: provenance, summary: summary, parameters: parameters,
-            measurements: measurements, samples: samples, checks: checks)
+            name: name, provenance: deterministicProvenance, summary: summary,
+            parameters: parameters, measurements: measurements, samples: samples, checks: checks)
     }
 
-    private static func idleCacheTrimReclaimsOnlyFreedBuffers(provenance: String) throws
+    private static func idleCacheTrimReclaimsOnlyFreedBuffers() throws
         -> CBv2AllocatorGraphMemoryScenario
     {
         let weights = 512 * mib
@@ -444,10 +836,10 @@ public enum CBv2AllocatorGraphMemoryProof {
         let limit = 128 * mib
 
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: limit)
-        model.allocate(weights, category: .weights)
-        model.allocate(kv, category: .kv)
+        try model.allocate(weights, category: .weights)
+        try model.allocate(kv, category: .kv)
         for _ in 0 ..< steps {
-            model.allocate(scratch, category: .scratch)
+            try model.allocate(scratch, category: .scratch)
             try model.release(scratch, category: .scratch)
         }
         let activeRequest = model.snapshot(label: "activeRequest")
@@ -457,10 +849,10 @@ public enum CBv2AllocatorGraphMemoryProof {
         let idleAfterTrim = model.snapshot(label: "idleAfterTrim")
 
         var parent = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: limit)
-        parent.allocate(weights, category: .weights)
-        parent.allocate(kv, category: .kv)
+        try parent.allocate(weights, category: .weights)
+        try parent.allocate(kv, category: .kv)
         for _ in 0 ..< steps {
-            parent.allocate(scratch, category: .scratch)
+            try parent.allocate(scratch, category: .scratch)
             try parent.release(scratch, category: .scratch)
         }
         try parent.release(kv, category: .kv)
@@ -470,6 +862,8 @@ public enum CBv2AllocatorGraphMemoryProof {
             CBv2AllocatorGraphMemoryVerifier.activeConserved(activeRequest),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(idleBeforeTrim),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(idleAfterTrim),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(idleBeforeTrim),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(idleAfterTrim),
             CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(idleBeforeTrim),
             CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(idleAfterTrim),
             CBv2AllocatorGraphMemoryVerifier.clearCachePreservesActive(
@@ -492,7 +886,7 @@ public enum CBv2AllocatorGraphMemoryProof {
         ]
 
         return scenario(
-            "idle_cache_trim_reclaims_only_freed_buffers", provenance: provenance,
+            "idle_cache_trim_reclaims_only_freed_buffers",
             summary:
                 "A finished request's freed scratch and KV land in the MLX cache; clearCache returns only that cache to the OS, leaves active weights untouched and does not raise the peak.",
             parameters: [
@@ -510,7 +904,7 @@ public enum CBv2AllocatorGraphMemoryProof {
             samples: [activeRequest, idleBeforeTrim, idleAfterTrim, parentIdle], checks: checks)
     }
 
-    private static func unevaluatedLazyGraphGrowthIsDetected(provenance: String) throws
+    private static func unevaluatedLazyGraphGrowthIsDetected() throws
         -> CBv2AllocatorGraphMemoryScenario
     {
         let weights = 256 * mib
@@ -520,21 +914,21 @@ public enum CBv2AllocatorGraphMemoryProof {
         let base = weights + kv
 
         var bounded = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 0)
-        bounded.allocate(weights, category: .weights)
-        bounded.allocate(kv, category: .kv)
+        try bounded.allocate(weights, category: .weights)
+        try bounded.allocate(kv, category: .kv)
         let boundedStart = bounded.snapshot(label: "boundedStart")
         for _ in 0 ..< steps {
-            bounded.allocate(stepGraph, category: .graphRoot)
+            try bounded.allocate(stepGraph, category: .graphRoot)
             try bounded.release(stepGraph, category: .graphRoot)
         }
         let boundedIdle = bounded.snapshot(label: "boundedIdle")
 
         var lazy = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: 0)
-        lazy.allocate(weights, category: .weights)
-        lazy.allocate(kv, category: .kv)
+        try lazy.allocate(weights, category: .weights)
+        try lazy.allocate(kv, category: .kv)
         let lazyStart = lazy.snapshot(label: "lazyStart")
         for _ in 0 ..< steps {
-            lazy.allocate(stepGraph, category: .graphRoot)
+            try lazy.allocate(stepGraph, category: .graphRoot)
         }
         let lazyIdle = lazy.snapshot(label: "lazyIdle")
 
@@ -546,6 +940,7 @@ public enum CBv2AllocatorGraphMemoryProof {
         let checks = [
             CBv2AllocatorGraphMemoryVerifier.activeConserved(boundedStart),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(boundedIdle),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(boundedIdle),
             CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(boundedIdle),
             CBv2AllocatorGraphMemoryVerifier.check(
                 "bounded.peakActiveIsOneStepGraph",
@@ -566,7 +961,7 @@ public enum CBv2AllocatorGraphMemoryProof {
         ]
 
         return scenario(
-            "unevaluated_lazy_graph_growth_is_detected", provenance: provenance,
+            "unevaluated_lazy_graph_growth_is_detected",
             summary:
                 "Evaluating and releasing each step's graph keeps active memory at weights + KV + one step graph with zero graph roots at idle; a negative-control trace that never evaluates accumulates one graph working set per step and the verifier rejects it.",
             parameters: [
@@ -578,12 +973,12 @@ public enum CBv2AllocatorGraphMemoryProof {
                 "boundedPeakActiveBytes": boundedIdle.peakActiveBytes,
                 "lazyIdleActiveBytes": lazyIdle.activeBytes,
                 "lazyIdleGraphRootBytes": lazyIdle.graphRootBytes,
-                "lazyActiveGrowthBytes": lazyIdle.activeBytes &- lazyStart.activeBytes,
+                "lazyActiveGrowthBytes": lazyIdle.activeBytes - lazyStart.activeBytes,
             ],
             samples: [boundedStart, boundedIdle, lazyStart, lazyIdle], checks: checks)
     }
 
-    private static func coresidentBusyEngineHoldsBackIdleTrim(provenance: String) throws
+    private static func sharedCacheClearBlockedByActivePeer() throws
         -> CBv2AllocatorGraphMemoryScenario
     {
         let weightsA = 256 * mib
@@ -595,70 +990,84 @@ public enum CBv2AllocatorGraphMemoryProof {
         let limit = 128 * mib
 
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: limit)
-        model.allocate(weightsA, category: .weights)
-        model.allocate(weightsB, category: .weights)
-        model.allocate(kvA, category: .kv)
-        model.allocate(scratchA, category: .scratch)
+        try model.allocate(weightsA, category: .weights)
+        try model.allocate(weightsB, category: .weights)
+        model.beginWork(owner: "engineA")
+        try model.allocate(kvA, category: .kv)
+        try model.allocate(scratchA, category: .scratch)
         try model.release(scratchA, category: .scratch)
+        model.endWork(owner: "engineA")
+        model.beginWork(owner: "engineB")
         try model.release(kvA, category: .kv)
-        model.allocate(scratchB, category: .scratch)
-        let siblingBusy = model.snapshot(label: "siblingBusy")
-        model.allocate(scratchB, category: .scratch)
-        let siblingStillBusy = model.snapshot(label: "siblingStillBusy")
+        try model.allocate(scratchB, category: .scratch)
+        let peerActive = model.snapshot(label: "peerActive")
+        let clearWhilePeerActive = model.clearCacheIfAllIdle()
+        let peerStillActive = model.snapshot(label: "peerStillActive")
+        try model.allocate(scratchB, category: .scratch)
         try model.release(2 * scratchB, category: .scratch)
-        let bothIdleBeforeTrim = model.snapshot(label: "bothIdleBeforeTrim")
-        let dropped = model.clearCache()
-        let bothIdleAfterTrim = model.snapshot(label: "bothIdleAfterTrim")
-        let secondDropped = model.clearCache()
+        model.endWork(owner: "engineB")
+        let allIdleBeforeClear = model.snapshot(label: "allIdleBeforeClear")
+        let dropped = model.clearCacheIfAllIdle()
+        let allIdleAfterClear = model.snapshot(label: "allIdleAfterClear")
+        let secondDropped = model.clearCacheIfAllIdle()
 
         let checks = [
-            CBv2AllocatorGraphMemoryVerifier.activeConserved(siblingBusy),
-            CBv2AllocatorGraphMemoryVerifier.activeConserved(siblingStillBusy),
-            CBv2AllocatorGraphMemoryVerifier.activeConserved(bothIdleBeforeTrim),
-            CBv2AllocatorGraphMemoryVerifier.activeConserved(bothIdleAfterTrim),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(siblingStillBusy),
-            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(bothIdleBeforeTrim),
+            CBv2AllocatorGraphMemoryVerifier.activeConserved(peerActive),
+            CBv2AllocatorGraphMemoryVerifier.activeConserved(peerStillActive),
+            CBv2AllocatorGraphMemoryVerifier.activeConserved(allIdleBeforeClear),
+            CBv2AllocatorGraphMemoryVerifier.activeConserved(allIdleAfterClear),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(allIdleBeforeClear),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(allIdleAfterClear),
+            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(peerStillActive),
+            CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(allIdleBeforeClear),
             CBv2AllocatorGraphMemoryVerifier.check(
-                "siblingBusy.noTrimWhileSiblingServes",
-                siblingStillBusy.cacheBytes == siblingBusy.cacheBytes
-                    && siblingStillBusy.cacheBytes == scratchA + kvA,
-                "cache \(siblingBusy.cacheBytes) -> \(siblingStillBusy.cacheBytes) while sibling busy"
+                "peerActive.clearBlocked",
+                clearWhilePeerActive == 0 && peerStillActive.cacheBytes == peerActive.cacheBytes
+                    && peerStillActive.activeBytes == peerActive.activeBytes
+                    && peerStillActive.cacheBytes == kvA + scratchA,
+                "clear dropped \(clearWhilePeerActive), cache \(peerActive.cacheBytes) -> \(peerStillActive.cacheBytes), active \(peerActive.activeBytes) -> \(peerStillActive.activeBytes)"
             ),
             CBv2AllocatorGraphMemoryVerifier.clearCachePreservesActive(
-                before: bothIdleBeforeTrim, after: bothIdleAfterTrim),
+                before: allIdleBeforeClear, after: allIdleAfterClear),
             CBv2AllocatorGraphMemoryVerifier.clearCacheReclaims(
-                before: bothIdleBeforeTrim, after: bothIdleAfterTrim,
-                minimumReclaimedBytes: scratchA + kvA + 2 * scratchB),
+                before: allIdleBeforeClear, after: allIdleAfterClear,
+                minimumReclaimedBytes: kvA + scratchA + 2 * scratchB),
             CBv2AllocatorGraphMemoryVerifier.check(
-                "trim.runsOnceAndReturnsToWeights",
-                dropped == scratchA + kvA + 2 * scratchB && secondDropped == 0
-                    && bothIdleAfterTrim.cacheBytes == 0
-                    && bothIdleAfterTrim.activeBytes == weightsTotal,
-                "dropped \(dropped), second dropped \(secondDropped), cache \(bothIdleAfterTrim.cacheBytes), active \(bothIdleAfterTrim.activeBytes) vs weights \(weightsTotal)"
+                "allIdle.clearReclaimsAndRunsOnce",
+                dropped == kvA + scratchA + 2 * scratchB && secondDropped == 0
+                    && allIdleAfterClear.cacheBytes == 0
+                    && allIdleAfterClear.activeBytes == weightsTotal,
+                "dropped \(dropped), second dropped \(secondDropped), cache \(allIdleAfterClear.cacheBytes), active \(allIdleAfterClear.activeBytes) vs weights \(weightsTotal)"
             ),
-            CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(bothIdleAfterTrim),
+            CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(allIdleAfterClear),
+            CBv2AllocatorGraphMemoryVerifier.check(
+                "peakActive.bounded",
+                allIdleBeforeClear.peakActiveBytes == weightsTotal + kvA + scratchA,
+                "peak active \(allIdleBeforeClear.peakActiveBytes) vs expected \(weightsTotal + kvA + scratchA)"
+            ),
         ]
 
         return scenario(
-            "coresident_busy_engine_holds_back_idle_trim", provenance: provenance,
+            "shared_cache_clear_blocked_by_active_peer",
             summary:
-                "Two engines share one process-wide buffer cache: while the sibling is busy no clear runs and cached buffers stay reusable; once both are idle one clear returns the whole cache to the OS while both engines' weights stay active.",
+                "Synthetic shared-cache gate: while a peer work owner is active, clearCacheIfAllIdle drops 0 bytes and cached buffers remain reusable; after all work owners finish one clear reclaims the whole 64 MiB cache while both engines' weights stay active. This models allocator arithmetic, not the SW-37 timing ledger.",
             parameters: [
                 "weightsA": weightsA, "weightsB": weightsB, "kvA": kvA,
                 "scratchA": scratchA, "scratchB": scratchB, "cacheLimitBytes": limit,
             ],
             measurements: [
-                "cacheWhileSiblingBusyBytes": siblingStillBusy.cacheBytes,
-                "cacheBeforeTrimBytes": bothIdleBeforeTrim.cacheBytes,
+                "cacheWhilePeerActiveBytes": peerStillActive.cacheBytes,
+                "clearWhilePeerActiveDroppedBytes": clearWhilePeerActive,
+                "cacheBeforeClearBytes": allIdleBeforeClear.cacheBytes,
                 "reclaimedBytes": dropped,
-                "secondTrimDroppedBytes": secondDropped,
-                "idleActiveBytes": bothIdleAfterTrim.activeBytes,
+                "secondClearDroppedBytes": secondDropped,
+                "idleActiveBytes": allIdleAfterClear.activeBytes,
             ],
-            samples: [siblingBusy, siblingStillBusy, bothIdleBeforeTrim, bothIdleAfterTrim],
+            samples: [peerActive, peerStillActive, allIdleBeforeClear, allIdleAfterClear],
             checks: checks)
     }
 
-    private static func retainedKVReleaseRearmsTrimWindow(provenance: String) throws
+    private static func retainedKVReleaseReclaimedBySecondClear() throws
         -> CBv2AllocatorGraphMemoryScenario
     {
         let weights = 512 * mib
@@ -666,64 +1075,64 @@ public enum CBv2AllocatorGraphMemoryProof {
         let limit = 128 * mib
 
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: limit)
-        model.allocate(weights, category: .weights)
-        model.allocate(retainedKV, category: .kv)
+        try model.allocate(weights, category: .weights)
+        try model.allocate(retainedKV, category: .kv)
         let initialIdle = model.snapshot(label: "initialIdle")
         let firstDropped = model.clearCache()
-        let afterFirstTrim = model.snapshot(label: "afterFirstTrim")
+        let afterFirstClear = model.snapshot(label: "afterFirstClear")
         try model.release(retainedKV, category: .kv)
         let afterRetainedRelease = model.snapshot(label: "afterRetainedRelease")
         let secondDropped = model.clearCache()
-        let afterSecondTrim = model.snapshot(label: "afterSecondTrim")
+        let afterSecondClear = model.snapshot(label: "afterSecondClear")
 
         let checks = [
             CBv2AllocatorGraphMemoryVerifier.activeConserved(initialIdle),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(afterRetainedRelease),
-            CBv2AllocatorGraphMemoryVerifier.activeConserved(afterSecondTrim),
+            CBv2AllocatorGraphMemoryVerifier.activeConserved(afterSecondClear),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(afterSecondClear),
             CBv2AllocatorGraphMemoryVerifier.check(
-                "firstTrim.dropsOnlyExistingCache",
+                "firstClear.dropsOnlyExistingCache",
                 firstDropped == 0 && initialIdle.cacheBytes == 0,
                 "initial cache \(initialIdle.cacheBytes), dropped \(firstDropped)"),
             CBv2AllocatorGraphMemoryVerifier.clearCachePreservesActive(
-                before: initialIdle, after: afterFirstTrim),
+                before: initialIdle, after: afterFirstClear),
             CBv2AllocatorGraphMemoryVerifier.check(
                 "retainedRelease.movesActiveKVIntoCache",
                 afterRetainedRelease.activeBytes == weights
                     && afterRetainedRelease.cacheBytes == retainedKV
-                    && afterSecondTrim.activeBytes == weights,
+                    && afterSecondClear.activeBytes == weights,
                 "active \(afterRetainedRelease.activeBytes) vs weights \(weights), cache \(afterRetainedRelease.cacheBytes) vs released \(retainedKV)"
             ),
             CBv2AllocatorGraphMemoryVerifier.clearCacheReclaims(
-                before: afterRetainedRelease, after: afterSecondTrim,
+                before: afterRetainedRelease, after: afterSecondClear,
                 minimumReclaimedBytes: retainedKV),
             CBv2AllocatorGraphMemoryVerifier.check(
-                "rearmedTrim.returnsRetainedReleaseToOS",
-                secondDropped == retainedKV && afterSecondTrim.cacheBytes == 0,
-                "second dropped \(secondDropped), cache after \(afterSecondTrim.cacheBytes)"),
-            CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(afterSecondTrim),
+                "secondClear.returnsRetainedReleaseToOS",
+                secondDropped == retainedKV && afterSecondClear.cacheBytes == 0,
+                "second dropped \(secondDropped), cache after \(afterSecondClear.cacheBytes)"),
+            CBv2AllocatorGraphMemoryVerifier.noGraphRootsAtIdle(afterSecondClear),
         ]
 
         return scenario(
-            "retained_kv_release_rearms_trim_window", provenance: provenance,
+            "retained_kv_release_reclaimed_by_second_clear",
             summary:
-                "An idle trim that finds an empty cache does nothing; when retained KV is released later its freed backing enters the cache, and a second trim after a fresh window returns exactly that release without changing active memory.",
+                "Synthetic allocator trace: a clear on an empty cache drops 0 bytes; releasing 48 MiB of retained KV afterwards moves it from active into the cache, and a second clear reclaims exactly that release without changing active memory. This does not model SW-37's 5 s/30 s ledger timing.",
             parameters: [
                 "weightsBytes": weights, "retainedKVBytes": retainedKV,
-                "cacheLimitBytes": limit, "idleTrimWindowSeconds": 5,
-                "retainedReleaseSeconds": 30,
+                "cacheLimitBytes": limit,
             ],
             measurements: [
                 "firstTrimDroppedBytes": firstDropped,
                 "retainedReleaseBytes": retainedKV,
                 "resetWindowTrimDroppedBytes": secondDropped,
-                "cacheAfterSecondTrimBytes": afterSecondTrim.cacheBytes,
-                "idleActiveBytes": afterSecondTrim.activeBytes,
+                "cacheAfterSecondTrimBytes": afterSecondClear.cacheBytes,
+                "idleActiveBytes": afterSecondClear.activeBytes,
             ],
-            samples: [initialIdle, afterFirstTrim, afterRetainedRelease, afterSecondTrim],
+            samples: [initialIdle, afterFirstClear, afterRetainedRelease, afterSecondClear],
             checks: checks)
     }
 
-    private static func cacheLimitBoundsReusableBuffers(provenance: String) throws
+    private static func cacheLimitBoundsReusableBuffers() throws
         -> CBv2AllocatorGraphMemoryScenario
     {
         let weights = 128 * mib
@@ -732,16 +1141,16 @@ public enum CBv2AllocatorGraphMemoryProof {
         let cycles = UInt64(3)
 
         var model = CBv2AllocatorGraphMemoryModel(cacheLimitBytes: limit)
-        model.allocate(weights, category: .weights)
+        try model.allocate(weights, category: .weights)
         var admittedTotal: UInt64 = 0
         for _ in 0 ..< cycles {
-            model.allocate(chunk, category: .scratch)
-            admittedTotal &+= try model.release(chunk, category: .scratch)
+            try model.allocate(chunk, category: .scratch)
+            admittedTotal += try model.release(chunk, category: .scratch)
         }
         let capped = model.snapshot(label: "capped")
-        let shrinkDropped = model.setCacheLimit(16 * mib)
+        let shrinkDropped = try model.setCacheLimit(16 * mib)
         let shrunk = model.snapshot(label: "shrunkLimit")
-        let growDropped = model.setCacheLimit(128 * mib)
+        let growDropped = try model.setCacheLimit(128 * mib)
         let grown = model.snapshot(label: "grownLimit")
         let clearDropped = model.clearCache()
         let cleared = model.snapshot(label: "cleared")
@@ -750,6 +1159,8 @@ public enum CBv2AllocatorGraphMemoryProof {
             CBv2AllocatorGraphMemoryVerifier.activeConserved(capped),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(shrunk),
             CBv2AllocatorGraphMemoryVerifier.activeConserved(cleared),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(capped),
+            CBv2AllocatorGraphMemoryVerifier.sampleBounds(shrunk),
             CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(capped),
             CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(shrunk),
             CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(grown),
@@ -780,7 +1191,7 @@ public enum CBv2AllocatorGraphMemoryProof {
         ]
 
         return scenario(
-            "cache_limit_bounds_reusable_buffers", provenance: provenance,
+            "cache_limit_bounds_reusable_buffers",
             summary:
                 "Freed buffers fill the reusable cache only up to cacheLimit; excess is returned immediately, shrinking the limit drops the excess, growing it keeps the cache, and clearCache returns the remainder without touching active weights or changing the peak.",
             parameters: [
