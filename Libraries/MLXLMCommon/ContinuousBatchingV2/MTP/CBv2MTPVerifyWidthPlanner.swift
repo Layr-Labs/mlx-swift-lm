@@ -164,11 +164,13 @@ enum CBv2MTPVerifyWidthPlanner {
             }
             return expected
         }
+        var reaches = [Double](repeating: 1.0, count: rows.count)
         var extra = 0.0
         for position in 0 ..< depth {
             var all = 1.0
-            for row in rows {
-                all *= cappedProbability(for: row, position: position)
+            for index in rows.indices {
+                reaches[index] *= cappedProbability(for: rows[index], position: position)
+                all *= reaches[index]
             }
             extra += all
         }

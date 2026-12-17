@@ -109,17 +109,17 @@ struct CBv2MTPVerifyWidthPlannerTests {
                 depth: 0, rows: both, fixedTokenRows: 1, commitsPerRow: true) == 3)
         let perRow = CBv2MTPVerifyWidthPlanner.expectedCommittedTokens(
             depth: 2, rows: both, fixedTokenRows: 1, commitsPerRow: true)
-        #expect(abs(perRow - (3 + 1.5 + 0.75)) < 1e-9)
+        #expect(abs(perRow - 5.75) < 1e-9)
         let common = CBv2MTPVerifyWidthPlanner.expectedCommittedTokens(
             depth: 2, rows: both, fixedTokenRows: 1, commitsPerRow: false)
-        #expect(abs(common - (3 + 2 * (0.5 + 0.25))) < 1e-9)
+        #expect(abs(common - 4.5) < 1e-9)
     }
 
     @Test func topTwoMarginCapsOnlyTheFirstTwoDraftPositions() {
         let capped = row([Double](repeating: 1.0, count: 7), margin: 0)
         let expected = CBv2MTPVerifyWidthPlanner.expectedCommittedTokens(
             depth: 2, rows: [capped], fixedTokenRows: 0, commitsPerRow: true)
-        #expect(abs(expected - (1 + 0.5 + 0.5 * 1.0)) < 1e-9)
+        #expect(abs(expected - 1.75) < 1e-9)
     }
 
     @Test func coldStartProbesOnlyTheClosestUnmeasuredWidth() {
@@ -243,6 +243,8 @@ struct CBv2MTPVerifyWidthPlannerTests {
             driver, decision: depthOne, actualDepth: 1, plannedVerifyWidth: 2,
             wallTimeNanos: 12_000_000, finalizedVerification: true)
         #expect(driver.verifyWidthSamplesForTesting(verifyWidth: 2) == 1)
+        driver.batchDepthEnabled = false
+        #expect(driver.verifyWidthPlanCommitsPerRow)
         let selected = driver.verifyWidthMarginalDepth(
             rows: [(id: .init(1), remainingTokens: 100)], fixedTokenRows: 0,
             offeredDepth: 3, verificationLimit: 3)

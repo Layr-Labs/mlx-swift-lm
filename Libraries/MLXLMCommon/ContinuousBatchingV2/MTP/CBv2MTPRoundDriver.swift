@@ -1211,11 +1211,10 @@ final class CBv2MTPRoundDriver {
             cap: min(cappedOffer, min(shortest - 1, verificationLimit)))
     }
 
-    /// Drafters whose rows commit their own accepted prefix keep the batch
-    /// depth policy when `DARKBLOOM_CBV2_MTP_BATCH_DEPTH` is on; every other
-    /// plan commits one common width.
+    /// Finalize commits per row for any drafter that commits its own accepted
+    /// prefix, regardless of `DARKBLOOM_CBV2_MTP_BATCH_DEPTH`.
     var verifyWidthPlanCommitsPerRow: Bool {
-        drafter.commitsAcceptedPrefixPerRow && batchDepthEnabled
+        drafter.commitsAcceptedPrefixPerRow
     }
 
     /// Plan-level verify-width depth selection for the enabled planner. Only
@@ -1233,12 +1232,25 @@ final class CBv2MTPRoundDriver {
             let controller = activeVerifyWidthController()
         else { return 0 }
         let cappedOffer = min(offeredDepth, CBv2MTPMarginalDepthPolicy.maximumDepth)
+        let resolvedCommitsPerRow = commitsPerRow ?? verifyWidthPlanCommitsPerRow
         if rows.count == 1, let row = rows.first,
             let copied = copiedDraftDepth(
                 for: row.id,
                 limit: min(cappedOffer, min(row.remainingTokens - 1, verificationLimit)))
         {
             return copied
+        }
+        var multiRowCopiedDepth: Int?
+        if rows.count > 1, !resolvedCommitsPerRow {
+            for row in rows {
+                guard
+                    let copied = copiedDraftDepth(
+                        for: row.id,
+                        limit: min(
+                            cappedOffer, min(row.remainingTokens - 1, verificationLimit)))
+                else { continue }
+                multiRowCopiedDepth = min(multiRowCopiedDepth ?? copied, copied)
+            }
         }
         let acceptanceRows = rows.map { row in
             CBv2MTPMarginalDepthPolicy.BatchRow(
@@ -1247,12 +1259,13 @@ final class CBv2MTPRoundDriver {
                     ?? CBv2MTPRequestAcceptanceState()).probabilities,
                 previousTargetTopTwoMargin: carries[row.id]?.previousTopTwoMargin)
         }
-        return controller.selectDepth(
+        let selected = controller.selectDepth(
             offeredDepth: cappedOffer,
             verificationLimit: verificationLimit,
             rows: acceptanceRows,
             fixedTokenRows: fixedTokenRows,
-            commitsPerRow: commitsPerRow ?? verifyWidthPlanCommitsPerRow)
+            commitsPerRow: resolvedCommitsPerRow)
+        return multiRowCopiedDepth.map { min(selected, $0) } ?? selected
     }
 
     /// One target-only decode step finalized for a row that can draft: its
