@@ -292,15 +292,20 @@ final class CBv2RecurrentStateTests: XCTestCase {
             let lock = NSLock()
             private var values: [(CBv2RequestID, [Int])] = []
             func append(_ id: CBv2RequestID, _ positions: [Int]) {
-                lock.lock(); values.append((id, positions)); lock.unlock()
+                lock.lock()
+                values.append((id, positions))
+                lock.unlock()
             }
             var snapshot: [(CBv2RequestID, [Int])] {
-                lock.lock(); defer { lock.unlock() }; return values
+                lock.lock()
+                defer { lock.unlock() }
+                return values
             }
         }
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
         let engine = EngineV2(
             model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
@@ -313,15 +318,18 @@ final class CBv2RecurrentStateTests: XCTestCase {
                 promptContractID: "fixture-template", buildID: "fixture-build"))
         let publications = Publications()
         engine.setResidentPrefixPublicationHandler { publications.append($0, $1) }
-        let donor = try engine.submit(.init(
-            id: .init(77), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 1,
-            cacheSalt: "tenant", prefixCacheReceiptID: .init(1001)))
+        let donor = try engine.submit(
+            .init(
+                id: .init(77), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 1,
+                cacheSalt: "tenant", prefixCacheReceiptID: .init(1001)))
         let cold = await cbv2SchedCollect(donor)
         XCTAssertEqual(cold.finishReason, .length)
         XCTAssertEqual(publications.snapshot.map(\.0), [.init(1001)])
-        let next = try engine.submit(.init(
-            id: .init(77), promptTokens: Array(repeating: 1, count: 3 * chunk + 1), maxTokens: 1,
-            cacheSalt: "tenant", prefixCacheReceiptID: .init(1002)))
+        let next = try engine.submit(
+            .init(
+                id: .init(77), promptTokens: Array(repeating: 1, count: 3 * chunk + 1),
+                maxTokens: 1,
+                cacheSalt: "tenant", prefixCacheReceiptID: .init(1002)))
         let warm = await cbv2SchedCollect(next)
         XCTAssertEqual(warm.finishReason, .length)
         XCTAssertEqual(warm.tokens, cold.tokens)
@@ -344,12 +352,21 @@ final class CBv2RecurrentStateTests: XCTestCase {
         final class Publications: @unchecked Sendable {
             let lock = NSLock()
             private var values: [[Int]] = []
-            func append(_ positions: [Int]) { lock.lock(); values.append(positions); lock.unlock() }
-            var snapshot: [[Int]] { lock.lock(); defer { lock.unlock() }; return values }
+            func append(_ positions: [Int]) {
+                lock.lock()
+                values.append(positions)
+                lock.unlock()
+            }
+            var snapshot: [[Int]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
         }
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
         let engine = EngineV2(
             model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
@@ -362,19 +379,27 @@ final class CBv2RecurrentStateTests: XCTestCase {
                 promptContractID: "fixture-template", buildID: "fixture-build"))
         let publications = Publications()
         engine.setResidentPrefixPublicationHandler { publications.append($1) }
-        let donor = await cbv2SchedCollect(try engine.submit(.init(
-            id: .init(78), promptTokens: Array(repeating: 1, count: 2 * chunk), maxTokens: 1,
-            cacheSalt: "tenant", prefixCacheReceiptID: .init(1011))))
+        let donor = await cbv2SchedCollect(
+            try engine.submit(
+                .init(
+                    id: .init(78), promptTokens: Array(repeating: 1, count: 2 * chunk),
+                    maxTokens: 1,
+                    cacheSalt: "tenant", prefixCacheReceiptID: .init(1011))))
         XCTAssertEqual(donor.finishReason, .length)
-        XCTAssertEqual(publications.snapshot.last, [chunk, 2 * chunk],
-                       "the terminal boundary is published to the resident bank")
-        let next = await cbv2SchedCollect(try engine.submit(.init(
-            id: .init(79), promptTokens: Array(repeating: 1, count: 3 * chunk + 1), maxTokens: 1,
-            cacheSalt: "tenant", prefixCacheReceiptID: .init(1012))))
+        XCTAssertEqual(
+            publications.snapshot.last, [chunk, 2 * chunk],
+            "the terminal boundary is published to the resident bank")
+        let next = await cbv2SchedCollect(
+            try engine.submit(
+                .init(
+                    id: .init(79), promptTokens: Array(repeating: 1, count: 3 * chunk + 1),
+                    maxTokens: 1,
+                    cacheSalt: "tenant", prefixCacheReceiptID: .init(1012))))
         XCTAssertEqual(next.finishReason, .length)
         XCTAssertEqual(next.usage?.prefixCacheTier, .resident)
-        XCTAssertEqual(next.usage?.prefixCachePrefillTokensSaved, 2 * chunk,
-                       "the next turn restores the donor's terminal endpoint")
+        XCTAssertEqual(
+            next.usage?.prefixCachePrefillTokensSaved, 2 * chunk,
+            "the next turn restores the donor's terminal endpoint")
         XCTAssertEqual(backend.bytesReserved, 0)
         await engine.shutdown()
         XCTAssertEqual(engine.hybridPrefixCache?.stats.retainedBytes, 0)
@@ -383,7 +408,8 @@ final class CBv2RecurrentStateTests: XCTestCase {
     func testMalformedCheckpointFallsBackAndReleasesAdoptionPinAndRequestState() async throws {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
         let engine = EngineV2(
             model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
@@ -395,9 +421,11 @@ final class CBv2RecurrentStateTests: XCTestCase {
                 maximumBytes: 128 << 10, modelID: "fixture",
                 promptContractID: "fixture-template", buildID: "fixture-build"))
         let cache = try XCTUnwrap(engine.hybridPrefixCache)
-        let badSpec = CBv2RecurrentStateSpec(layers: [.init(
-            modelLayerIndex: 0, convShape: [1, 2, 1], convDType: .float32,
-            ssmShape: [1, 1, 1, 1], ssmDType: .float32)])
+        let badSpec = CBv2RecurrentStateSpec(layers: [
+            .init(
+                modelLayerIndex: 0, convShape: [1, 2, 1], convDType: .float32,
+                ssmShape: [1, 1, 1, 1], ssmDType: .float32)
+        ])
         let roots = cache.capture(
             requestID: .init(900), position: chunk, chunkSize: chunk, spec: badSpec,
             layers: [0: .init(conv: MLXArray.zeros([1, 2, 1]), ssm: MLXArray.zeros([1, 1, 1, 1]))])
@@ -422,13 +450,15 @@ final class CBv2RecurrentStateTests: XCTestCase {
         XCTAssertEqual(backend.bytesReserved, 0)
         XCTAssertTrue(engine.loopForTesting.recurrentStates.isEmpty)
         await engine.shutdown()
-        XCTAssertEqual(cache.stats.retainedBytes, 0, "failed restoration must not strand the lookup pin")
+        XCTAssertEqual(
+            cache.stats.retainedBytes, 0, "failed restoration must not strand the lookup pin")
     }
 
     func testHybridPlanSeparatesNonDivisibleBackingSlackFromExactPrefixDtype() async throws {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
         let model = RecurrentFixtureModel(checkpoints: true)
         let engine = EngineV2(
             model: model, layerKinds: kinds, backend: backend,
@@ -496,7 +526,8 @@ final class CBv2RecurrentStateTests: XCTestCase {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
         let model = RecurrentFixtureModel(checkpoints: true)
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
         let engine = EngineV2(
             model: model, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
@@ -512,16 +543,19 @@ final class CBv2RecurrentStateTests: XCTestCase {
         func stage(_ id: UInt64) {
             let roots = cache.capture(
                 requestID: .init(id), position: chunk, chunkSize: chunk, spec: spec,
-                layers: [0: .init(conv: MLXArray.zeros([1, 1, 1]), ssm: MLXArray.zeros([1, 1, 1, 1]))])
+                layers: [
+                    0: .init(conv: MLXArray.zeros([1, 1, 1]), ssm: MLXArray.zeros([1, 1, 1, 1]))
+                ])
             asyncEval(roots)
         }
         stage(900)
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
-        XCTAssertTrue(cache.dropStaged(requestID: .init(900)) {
-            entered.signal()
-            _ = release.wait(timeout: .now() + 10)
-        })
+        XCTAssertTrue(
+            cache.dropStaged(requestID: .init(900)) {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 10)
+            })
         let blocked = await cbv2SchedWait { entered.wait(timeout: .now()) == .success }
         XCTAssertTrue(blocked)
         // Retire an actual cancelled request behind the blocked earlier copy.
@@ -529,8 +563,10 @@ final class CBv2RecurrentStateTests: XCTestCase {
         // the fixture's tiny GPU prefill.
         stage(901)
         let requestID = CBv2RequestID(901)
-        let stream = try engine.submit(.init(
-            id: requestID, promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 1_000))
+        let stream = try engine.submit(
+            .init(
+                id: requestID, promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 1_000
+            ))
         var reason: CBv2FinishReason?
         for await event in stream {
             switch event {
@@ -541,7 +577,10 @@ final class CBv2RecurrentStateTests: XCTestCase {
         }
         XCTAssertEqual(reason, .cancelled)
         let stopped = DispatchSemaphore(value: 0)
-        let shutdown = Task { await engine.shutdown(); stopped.signal() }
+        let shutdown = Task {
+            await engine.shutdown()
+            stopped.signal()
+        }
         XCTAssertEqual(stopped.wait(timeout: .now() + 0.05), .timedOut)
         XCTAssertGreaterThan(cache.stats.retainedBytes, 0)
         release.signal()
@@ -566,8 +605,9 @@ final class CBv2RecurrentStateTests: XCTestCase {
     func testCompactPublicationKeepsSourceChargedUntilShutdownDrainCompletes() async throws {
         let chunk = max(32, CBv2AttentionV1.queryBlockSize)
         let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
-        let backend = CBv2ContiguousKVBackend(config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
-        let bankBytes = chunk * 8 + 8 // One KV prefix plus one recurrent checkpoint.
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let bankBytes = chunk * 8 + 8  // One KV prefix plus one recurrent checkpoint.
         let engine = EngineV2(
             model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
@@ -595,9 +635,14 @@ final class CBv2RecurrentStateTests: XCTestCase {
         XCTAssertTrue(blocked)
         XCTAssertEqual(cache.stats.kvCompactions, 1)
         XCTAssertEqual(cache.stats.retainedBytes, bankBytes)
-        XCTAssertGreaterThan(backend.bytesReserved, bankBytes, "retired full donor still has its original reservation")
+        XCTAssertGreaterThan(
+            backend.bytesReserved, bankBytes,
+            "retired full donor still has its original reservation")
         let stopped = DispatchSemaphore(value: 0)
-        let shutdown = Task { await engine.shutdown(); stopped.signal() }
+        let shutdown = Task {
+            await engine.shutdown()
+            stopped.signal()
+        }
         XCTAssertEqual(stopped.wait(timeout: .now() + 0.05), .timedOut)
         // Reclaim the published copy while its donor completion is queued.
         // The destination has no hidden aliases in the callback; the original
@@ -734,7 +779,8 @@ final class CBv2RecurrentStateTests: XCTestCase {
                 state: inputState?.ssm)
             // The transaction treats conv and SSM tensors uniformly. The
             // conv sentinel advances independently of the recurrence.
-            let conv = (inputState?.conv ?? MLXArray.zeros([1, 3, 64], dtype: .bfloat16))
+            let conv =
+                (inputState?.conv ?? MLXArray.zeros([1, 3, 64], dtype: .bfloat16))
                 + Float(count)
             try evaluation.stage(modelLayerIndex: 0, conv: conv, ssm: newSSM)
             _ = try evaluation.evaluate()
@@ -810,5 +856,73 @@ final class CBv2RecurrentStateTests: XCTestCase {
             allClose(batched[0 ..< 1], expectedA, rtol: 1e-4, atol: 1e-4).item(Bool.self))
         XCTAssertTrue(
             allClose(batched[1 ..< 2], expectedB, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+    }
+
+    /// Prefill-completion hybrid L1 publication: a multi-token decoding donor
+    /// publishes its staged resident checkpoint as soon as prefill completes so
+    /// concurrent/Turn-2 requests see a warm L1 hit before Turn-1 finishes
+    /// decoding, with zero double-publish on retire.
+    func testPrefillCompletionPublishesHybridCheckpointDuringDecodeWithoutDoublePublish()
+        async throws
+    {
+        final class Publications: @unchecked Sendable {
+            let lock = NSLock()
+            private var values: [(CBv2RequestID, [Int])] = []
+            func append(_ id: CBv2RequestID, _ positions: [Int]) {
+                lock.lock()
+                values.append((id, positions))
+                lock.unlock()
+            }
+            var snapshot: [(CBv2RequestID, [Int])] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+        let chunk = max(32, CBv2AttentionV1.queryBlockSize)
+        let kinds = [CBv2LayerKind(attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1)]
+        let backend = CBv2ContiguousKVBackend(
+            config: .init(bytesCapacity: 1 << 20, kvDType: .float32))
+        let engine = EngineV2(
+            model: RecurrentFixtureModel(checkpoints: true), layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            schedulerConfig: .init(
+                maxConcurrentRequests: 2, maxBatchedTokensPerStep: chunk,
+                prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true),
+            admissionConfig: .init(watermarkFraction: 0),
+            hybridPrefixCache: .init(
+                maximumBytes: 128 << 10, modelID: "fixture",
+                promptContractID: "fixture-template", buildID: "fixture-build"))
+        let publications = Publications()
+        engine.setResidentPrefixPublicationHandler { publications.append($0, $1) }
+        // Suspend after step 3 (2 prefill steps + 1 decode step) so donor stays
+        // mid-decode while early publication completes.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = 3
+        }
+        let donorStream = try engine.submit(
+            .init(
+                id: .init(88), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
+                cacheSalt: "tenant", prefixCacheReceiptID: .init(1088)))
+        let publishedDuringDecode = await cbv2SchedWait(timeoutSeconds: 5) {
+            publications.snapshot.count == 1
+        }
+        XCTAssertTrue(
+            publishedDuringDecode,
+            "hybrid L1 checkpoint should publish on prefill completion while donor decodes")
+        XCTAssertEqual(publications.snapshot.map(\.0), [.init(1088)])
+        XCTAssertEqual(engine.loopForTesting.earlyPrefillPublicationCountForTesting, 1)
+
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = nil
+        }
+        let donor = await cbv2SchedCollect(donorStream, timeoutSeconds: 8)
+        XCTAssertEqual(donor.finishReason, .length)
+        XCTAssertEqual(donor.tokens.count, 8)
+        XCTAssertEqual(
+            publications.snapshot.count, 1, "retire must not double-publish hybrid checkpoint")
+        XCTAssertEqual(backend.bytesReserved, 0)
+        await engine.shutdown()
+        XCTAssertEqual(engine.hybridPrefixCache?.stats.retainedBytes, 0)
     }
 }

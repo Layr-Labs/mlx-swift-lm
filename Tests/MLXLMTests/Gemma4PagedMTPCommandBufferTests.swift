@@ -136,7 +136,7 @@ struct Gemma4PagedMTPCommandBufferTests {
                     target.wave4 = Gemma4Wave4(
                         setting.map { ["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY": $0] } ?? [:])
                     #expect(
-                        !target.cbv2WakesIdleEngine
+                        target.cbv2WakesIdleEngine == (setting == nil)
                             && !target.cbv2Capabilities.parallelArgMaxSampling)
                     let engine = try makeEngine(
                         target: target, drafter: speculative ? drafter : nil,

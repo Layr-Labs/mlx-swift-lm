@@ -78,7 +78,7 @@ public struct MLXOpenAIService: Sendable {
     }
 
     public func availableModels() async throws -> OpenAIModelListResponse {
-        await metrics.recordOtherRequest()
+        metrics.recordOtherRequest()
         var models = try await engine.availableModels()
         if let embeddingEngine {
             models.append(contentsOf: try await embeddingEngine.availableModels())
@@ -94,14 +94,14 @@ public struct MLXOpenAIService: Sendable {
     public func createChatCompletion(
         request: OpenAIChatCompletionRequest
     ) async throws -> OpenAIChatCompletionResponse {
-        await metrics.recordChatRequest()
+        metrics.recordChatRequest()
         do {
             let output = try await collectChatOutput(request: request)
             let response = try chatCompletionResponse(request: request, output: output)
-            await metrics.recordUsage(response.usage)
+            metrics.recordUsage(response.usage)
             return response
         } catch {
-            await metrics.recordError()
+            metrics.recordError()
             throw error
         }
     }
@@ -116,7 +116,7 @@ public struct MLXOpenAIService: Sendable {
         request: OpenAIChatCompletionRequest,
         frameGenerationErrors: Bool
     ) async throws -> AsyncThrowingStream<String, Error> {
-        await metrics.recordChatRequest()
+        metrics.recordChatRequest()
         var generationRequest = try OpenAIRequestValidation.preparedRequest(request)
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
@@ -315,11 +315,11 @@ public struct MLXOpenAIService: Sendable {
                             )
                         )
                     )
-                    await metrics.recordUsage(usage)
+                    metrics.recordUsage(usage)
                     continuation.yield(ServerSentEventEncoder.done)
                     continuation.finish()
                 } catch {
-                    await metrics.recordError()
+                    metrics.recordError()
                     // Direct service clients retain the throwing contract.
                     // HTTP callers have committed headers and need a complete
                     // error event, not an abruptly truncated transfer. Consumer
@@ -335,7 +335,7 @@ public struct MLXOpenAIService: Sendable {
                             try ChatStreamFailure.encode(
                                 error, id: id, model: request.model, created: created,
                                 usage: includeUsage ? usage : nil))
-                        await metrics.recordUsage(usage)
+                        metrics.recordUsage(usage)
                         continuation.finish()
                     } catch {
                         continuation.finish(throwing: error)
@@ -351,7 +351,7 @@ public struct MLXOpenAIService: Sendable {
     public func streamResponseFrames(
         request: OpenAIResponseRequest
     ) async throws -> AsyncThrowingStream<String, Error> {
-        await metrics.recordResponseRequest()
+        metrics.recordResponseRequest()
         let generationRequest = try OpenAIRequestValidation.preparedRequest(
             request.chatCompletionRequest)
         let stream = try await engine.streamChatCompletion(request: generationRequest)
@@ -391,11 +391,11 @@ public struct MLXOpenAIService: Sendable {
                     for parsed in parser.finish() { try writer.append(parsed) }
                     let response = try writer.finish()
                     if request.store != false { await responseStore.save(response) }
-                    if let usage = response.usage { await metrics.recordUsage(usage.chatUsage) }
+                    if let usage = response.usage { metrics.recordUsage(usage.chatUsage) }
                     for frame in writer.takeFrames() { continuation.yield(frame) }
                     continuation.finish()
                 } catch {
-                    await metrics.recordError()
+                    metrics.recordError()
                     if Task.isCancelled {
                         continuation.finish(throwing: CancellationError())
                         return
@@ -419,17 +419,17 @@ public struct MLXOpenAIService: Sendable {
     }
 
     public func createResponse(request: OpenAIResponseRequest) async throws -> OpenAIResponse {
-        await metrics.recordResponseRequest()
+        metrics.recordResponseRequest()
         do {
             let output = try await collectChatOutput(request: request.chatCompletionRequest)
             let response = try responseObject(request: request, output: output)
             if request.store != false {
                 await responseStore.save(response)
             }
-            await metrics.recordUsage(output.usage)
+            metrics.recordUsage(output.usage)
             return response
         } catch {
-            await metrics.recordError()
+            metrics.recordError()
             throw error
         }
     }
@@ -449,44 +449,44 @@ public struct MLXOpenAIService: Sendable {
     }
 
     public func tokenize(_ request: TokenizeRequest) async throws -> TokenizeResponse {
-        await metrics.recordOtherRequest()
+        metrics.recordOtherRequest()
         return try await engine.tokenize(request)
     }
 
     public func detokenize(_ request: DetokenizeRequest) async throws -> DetokenizeResponse {
-        await metrics.recordOtherRequest()
+        metrics.recordOtherRequest()
         return try await engine.detokenize(request)
     }
 
     public func applyTemplate(_ request: ApplyTemplateRequest) async throws -> TokenizeResponse {
-        await metrics.recordOtherRequest()
+        metrics.recordOtherRequest()
         return try await engine.applyTemplate(request)
     }
 
     public func createEmbedding(
         request: OpenAIEmbeddingRequest
     ) async throws -> OpenAIEmbeddingResponse {
-        await metrics.recordOtherRequest()
+        metrics.recordOtherRequest()
         guard let embeddingEngine else {
-            await metrics.recordError()
+            metrics.recordError()
             throw MLXOpenAIServiceError.embeddingsNotConfigured
         }
         do {
             let response = try await embeddingEngine.createEmbedding(request: request)
-            await metrics.recordUsage(response.usage)
+            metrics.recordUsage(response.usage)
             return response
         } catch {
-            await metrics.recordError()
+            metrics.recordError()
             throw error
         }
     }
 
     public func metricsSnapshot() async -> ServerMetricsSnapshot {
-        await metrics.snapshot()
+        metrics.snapshot()
     }
 
     public func prometheusMetrics() async -> String {
-        await metrics.prometheusText()
+        metrics.prometheusText()
     }
 
     private func collectChatOutput(
