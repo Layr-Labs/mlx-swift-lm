@@ -452,6 +452,8 @@ final class PagedKVGroup {
         guard let current = segmentLayout,
             current.pageBytes == source.layout.pageBytes,
             current.maximumUsablePages == source.layout.maximumUsablePages,
+            current.segmentTailPolicy == source.layout.segmentTailPolicy,
+            current.tailQuantumPages == source.layout.tailQuantumPages,
             additionalReservedPages >= source.pages.count
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
         let sourceIDs = source.segments.keys.sorted()

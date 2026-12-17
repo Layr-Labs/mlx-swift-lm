@@ -100,11 +100,15 @@ public struct PagedKVPoolConfig: Sendable {
     /// Explicit foundation opt-in. nil retains the fixed-slab reference.
     /// Segments grow under the same byte grant; this is not a total-pool cap.
     public var segmentSizeBytes: Int?
-    /// Opt-in segmented allocator overhaul
+    /// Default-on segmented allocator overhaul
     /// (`DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2`). nil resolves the switch once at
     /// pool construction; false forces the parent allocator for exact rollback
     /// and tests. Fixed-slab pools keep the parent allocator.
     public var allocatorV2: Bool?
+    /// Fresh segment tail decomposition. `.powerOfTwo` keeps the parent
+    /// size-class layout byte for byte; `.boundedQuantum` uses one tail
+    /// segment padded to a bounded quantum for demands beyond one full segment.
+    public var segmentTailPolicy: PagedKVSegmentTailPolicy
     /// Free segment backing kept evaluated across row release, in bytes. A
     /// retained buffer leaves the committed set exactly as a trim does (grant,
     /// floor and ledger coverage are released), so admission and headroom see
@@ -165,12 +169,14 @@ public struct PagedKVPoolConfig: Sendable {
         retainedFreeSegmentBytes: Int = 0,
         retainedFreeSegmentIdleSeconds: Double = 30,
         hostZeroedSegments: Bool = false,
-        allocatorV2: Bool? = nil
+        allocatorV2: Bool? = nil,
+        segmentTailPolicy: PagedKVSegmentTailPolicy = .powerOfTwo
     ) {
         self.allocatorV2 = allocatorV2
         self.retainedFreeSegmentBytes = retainedFreeSegmentBytes
         self.retainedFreeSegmentIdleSeconds = retainedFreeSegmentIdleSeconds
         self.hostZeroedSegments = hostZeroedSegments
+        self.segmentTailPolicy = segmentTailPolicy
         self.pageSize = pageSize
         self.capacityBytes = capacityBytes
         self.dtype = dtype
@@ -534,7 +540,8 @@ public final class PagedKVPool {
                     pageBytes: pageBytes, targetBytes: target,
                     maximumBufferBytes: config.maxBufferLength,
                     maximumAddressPages: Int(Int32.max) / config.pageSize,
-                    chunkedPageMap: resolvedAllocatorV2)
+                    chunkedPageMap: resolvedAllocatorV2,
+                    tailPolicy: config.segmentTailPolicy)
                 groups[key] = PagedKVGroup(
                     key: key, pageCount: 0, pageSize: config.pageSize,
                     dtype: key.dtype, segmentLayout: layout, writeValidation: writeValidation,

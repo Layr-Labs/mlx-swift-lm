@@ -108,7 +108,8 @@ struct CBv2PagedCheckpointStoragePlan: Sendable {
             let layout = try PagedKVSegmentLayout(
                 pageBytes: pageBytes, targetBytes: targetBytes,
                 maximumBufferBytes: config.maxBufferLength,
-                maximumAddressPages: Int(Int32.max) / config.pageSize)
+                maximumAddressPages: Int(Int32.max) / config.pageSize,
+                tailPolicy: config.segmentTailPolicy)
             let count = demand[key]!
             guard let bytes = layout.allocationBytes(addingUsablePages: count) else {
                 throw CBv2CompleteCheckpointError.invalidManifest
