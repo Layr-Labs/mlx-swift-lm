@@ -271,4 +271,176 @@ final class Qwen4ExpGDNWindowPrefillTests: XCTestCase {
         eval(window.output)
         XCTAssertFalse(gdn.qwen4HoldsRowBatch, "the prompt window drops it")
     }
+
+    // MARK: - Decoder dispatch hook and production qwen4_moe tile route
+
+    private func qwen4MoeGDNLayer(seed: UInt64) throws -> (
+        Qwen4ExpDecoderLayer, Qwen35GatedDeltaNet
+    ) {
+        var c = Qwen4ExpTextConfiguration()
+        c.modelType = "qwen4_moe_text"
+        c.hiddenSize = 2048
+        c.hiddenLayers = 1
+        c.layerTypes = ["linear_attention"]
+        c.linearNumValueHeads = 32
+        c.linearNumKeyHeads = 16
+        c.linearKeyHeadDim = 128
+        c.linearValueHeadDim = 128
+        c.linearConvKernelDim = 4
+        c.hcCount = 4
+        c.hcLowrank = 64
+        c.pleLayerIds = []
+        c.pleEmbedDim = 2048
+        c.numExperts = 2
+        c.numExpertsPerTok = 1
+        c.moeIntermediateSize = 32
+        c.sharedExpertIntermediateSize = 32
+        c.outputGateType = "sigmoid"
+        c.rmsNormEps = 1e-6
+        let layer = try withRandomState(MLXRandom.RandomState(seed: seed)) {
+            try Qwen4ExpDecoderLayer(c, layerIdx: 0, mmapPLE: false)
+        }
+        let gdn = try XCTUnwrap(layer.linearAttn)
+        gdn.update(
+            parameters: ModuleParameters.unflattened(
+                gdn.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+        quantize(model: gdn, groupSize: 64, bits: 8)
+        eval(gdn)
+        return (layer, gdn)
+    }
+
+    private func stateSpec(_ gdn: Qwen35GatedDeltaNet) -> CBv2RecurrentStateSpec {
+        CBv2RecurrentStateSpec(layers: [
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 0,
+                convShape: [1, gdn.convKernelSize - 1, gdn.convDim], convDType: .bfloat16,
+                ssmShape: [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], ssmDType: .float32)
+        ])
+    }
+
+    private func runLayer(
+        _ layer: Qwen4ExpDecoderLayer, hidden: MLXArray, tokens: MLXArray,
+        spec: CBv2RecurrentStateSpec, stateCount: Int = 1, windowOn: Bool,
+        capture: Bool = false
+    ) throws -> (output: MLXArray, states: [[MLXArray]]) {
+        var requests: [CBv2RecurrentRequestState] = []
+        for _ in 0 ..< stateCount {
+            requests.append(try CBv2RecurrentRequestState(spec: spec))
+        }
+        let transactions = try requests.map { try $0.bind() }
+        let output = Qwen4ExpGDNWindowPrefill.$enabledOverride.withValue(windowOn) {
+            layer.cbv2Forward(
+                hidden, inputIds: tokens, modelLayerIndex: 0, attentionCache: nil,
+                recurrentState: transactions, positionIds: nil,
+                captureRecurrentWindow: capture)
+        }
+        var states: [[MLXArray]] = []
+        for transaction in transactions {
+            let arrays = try transaction.evaluate()
+            eval(arrays)
+            if capture {
+                try transaction.commit(keepPositions: hidden.dim(1))
+            } else {
+                try transaction.commit()
+            }
+            states.append(arrays)
+        }
+        eval(output)
+        return (output, states)
+    }
+
+    private func assertSameBits(
+        _ actual: (output: MLXArray, states: [[MLXArray]]),
+        _ expected: (output: MLXArray, states: [[MLXArray]]), _ label: String
+    ) {
+        XCTAssertEqual(bits(actual.output), bits(expected.output), "output \(label)")
+        XCTAssertEqual(actual.states.count, expected.states.count, "state rows \(label)")
+        for (a, b) in zip(actual.states, expected.states) {
+            XCTAssertEqual(bits(a[0]), bits(b[0]), "conv \(label)")
+            XCTAssertEqual(bits(a[1]), bits(b[1]), "ssm \(label)")
+        }
+    }
+
+    /// The decoder layer hook: with the switch off no window call happens and
+    /// the parent chain runs; exact 1 routes only single-request 2...16-row
+    /// prompt windows; decode S=1, S=17 prefill, capture-verify and
+    /// multi-request states stay on parent paths; on the production
+    /// qwen4_moe_text tile configuration the window output and states match
+    /// the parent chain bits.
+    func testDecoderHookRoutesQwen4MoePromptWindowsAndKeepsParentBits() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let (layer, gdn) = try qwen4MoeGDNLayer(seed: 82)
+        XCTAssertTrue(gdn.qwen4Tile, "production qwen4_moe_text selects the tile route")
+        XCTAssertTrue(gdn.qwen4NarrowTile)
+        let spec = stateSpec(gdn)
+        let width = 8192
+
+        for steps in [2, 4, 16] {
+            let hidden =
+                (MLXRandom.normal(
+                    [1, steps, width], key: MLXRandom.key(UInt64(820 + steps))) * 0.5).asType(
+                    .bfloat16)
+            let tokens = MLXArray.zeros([1, steps], dtype: .int32)
+            eval(hidden, tokens)
+            Qwen4ExpGDNWindowPrefill.resetForTesting()
+            let parent = try runLayer(
+                layer, hidden: hidden, tokens: tokens, spec: spec, windowOn: false)
+            XCTAssertEqual(
+                Qwen4ExpGDNWindowPrefill.windowCallCount(), 0, "switch off S=\(steps)")
+            Qwen4ExpGDNWindowPrefill.resetForTesting()
+            let window = try runLayer(
+                layer, hidden: hidden, tokens: tokens, spec: spec, windowOn: true)
+            XCTAssertEqual(
+                Qwen4ExpGDNWindowPrefill.windowCallCount(), 1, "window S=\(steps)")
+            assertSameBits(window, parent, "prompt S=\(steps)")
+        }
+
+        for steps in [1, 17] {
+            let hidden =
+                (MLXRandom.normal(
+                    [1, steps, width], key: MLXRandom.key(UInt64(840 + steps))) * 0.5).asType(
+                    .bfloat16)
+            let tokens = MLXArray.zeros([1, steps], dtype: .int32)
+            eval(hidden, tokens)
+            Qwen4ExpGDNWindowPrefill.resetForTesting()
+            let parent = try runLayer(
+                layer, hidden: hidden, tokens: tokens, spec: spec, windowOn: false)
+            let window = try runLayer(
+                layer, hidden: hidden, tokens: tokens, spec: spec, windowOn: true)
+            XCTAssertEqual(
+                Qwen4ExpGDNWindowPrefill.windowCallCount(), 0, "non-prompt S=\(steps)")
+            assertSameBits(window, parent, "non-prompt S=\(steps)")
+        }
+
+        let captureHidden =
+            (MLXRandom.normal(
+                [1, 4, width], key: MLXRandom.key(860)) * 0.5).asType(.bfloat16)
+        let captureTokens = MLXArray.zeros([1, 4], dtype: .int32)
+        eval(captureHidden, captureTokens)
+        Qwen4ExpGDNWindowPrefill.resetForTesting()
+        let captureParent = try runLayer(
+            layer, hidden: captureHidden, tokens: captureTokens, spec: spec, windowOn: false,
+            capture: true)
+        let captureWindow = try runLayer(
+            layer, hidden: captureHidden, tokens: captureTokens, spec: spec, windowOn: true,
+            capture: true)
+        XCTAssertEqual(Qwen4ExpGDNWindowPrefill.windowCallCount(), 0, "capture-verify")
+        assertSameBits(captureWindow, captureParent, "capture-verify")
+
+        let batchHidden =
+            (MLXRandom.normal(
+                [2, 4, width], key: MLXRandom.key(861)) * 0.5).asType(.bfloat16)
+        let batchTokens = MLXArray.zeros([2, 4], dtype: .int32)
+        eval(batchHidden, batchTokens)
+        Qwen4ExpGDNWindowPrefill.resetForTesting()
+        let batchParent = try runLayer(
+            layer, hidden: batchHidden, tokens: batchTokens, spec: spec, stateCount: 2,
+            windowOn: false)
+        let batchWindow = try runLayer(
+            layer, hidden: batchHidden, tokens: batchTokens, spec: spec, stateCount: 2,
+            windowOn: true)
+        XCTAssertEqual(Qwen4ExpGDNWindowPrefill.windowCallCount(), 0, "multi-request")
+        assertSameBits(batchWindow, batchParent, "multi-request")
+    }
 }

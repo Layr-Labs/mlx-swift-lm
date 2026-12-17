@@ -2316,7 +2316,8 @@ final class Qwen4ExpDecoderLayer: Module {
             // (`Qwen4ExpGDNVecState`, same bits; this layer's scope).
             attnBranch = Qwen4ExpGDNVecState.$scope.withValue(vecGDNState) {
                 P.stage("gdn") { () -> MLXArray in
-                    if !captureRecurrentWindow, recurrentState.count == 1,
+                    if Qwen4ExpGDNWindowPrefill.isEnabled,
+                        !captureRecurrentWindow, recurrentState.count == 1,
                         let window = Qwen4ExpGDNWindowPrefill.recurrent(
                             linearAttn!, attnMixed,
                             states: [

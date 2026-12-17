@@ -35,6 +35,23 @@ enum Qwen4ExpGDNWindowPrefill {
     @TaskLocal static var enabledOverride: Bool?
     static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
 
+    // MARK: - Invocation counters (tests / diagnostics)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var windowCalls = 0
+
+    static func recordWindowCall() {
+        lock.withLock { windowCalls += 1 }
+    }
+
+    static func windowCallCount() -> Int {
+        lock.withLock { windowCalls }
+    }
+
+    static func resetForTesting() {
+        lock.withLock { windowCalls = 0 }
+    }
+
     /// Steps and head geometry the one-launch prompt window covers (A3B's
     /// 128-wide key and value heads, value heads a multiple of key heads).
     static func matchesGeometry(
@@ -91,13 +108,25 @@ enum Qwen4ExpGDNWindowPrefill {
                 valueHeads: gdn.numVHeads)
         else { return nil }
         gdn.qwen4ClearRowBatch()
-        let output = Qwen4ExpAffineQMM.apply(
-            gdn.outProj, window.normed.reshaped(1, steps, -1))
+        recordWindowCall()
+        let output = outputProjection(gdn, window.normed.reshaped(1, steps, -1))
         let newStates = [CBv2RecurrentLayerState(conv: window.conv, ssm: window.ssm)]
         return (
             tieStates ? Qwen4ExpGDNPrefill.tie(output, to: [window.conv, window.ssm]) : output,
             newStates
         )
+    }
+
+    /// The parent's qwen4AffineLinear for out_proj: the narrow tile when
+    /// qwen4NarrowTile covers this bank, else the affine QMM with the
+    /// parent's qwen4Tile ? true : nil selection.
+    static func outputProjection(_ gdn: Qwen35GatedDeltaNet, _ x: MLXArray) -> MLXArray {
+        if gdn.qwen4NarrowTile,
+            let narrow = Qwen4ExpNarrowProjection.apply(gdn.outProj, x, role: .outProjection)
+        {
+            return narrow
+        }
+        return Qwen4ExpAffineQMM.apply(gdn.outProj, x, tile: gdn.qwen4Tile ? true : nil)
     }
 
     /// The one-launch window: `normed [1, S, HV, 128]` (gated output norm,
