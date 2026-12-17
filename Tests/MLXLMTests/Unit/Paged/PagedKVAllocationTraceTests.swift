@@ -169,8 +169,10 @@ extension UnitTests {
             }
             let legacyPasses = try legacy.adding(usablePages: 81_910, excluding: [])
             let boundedPasses = try bounded.adding(usablePages: 81_910, excluding: [])
-            #expect(PagedSelectedGather.bindingBatches(segmentIDs: legacyPasses.segmentIDs).count == 2)
-            #expect(PagedSelectedGather.bindingBatches(segmentIDs: boundedPasses.segmentIDs).count == 1)
+            #expect(
+                PagedSelectedGather.bindingBatches(segmentIDs: legacyPasses.segmentIDs).count == 2)
+            #expect(
+                PagedSelectedGather.bindingBatches(segmentIDs: boundedPasses.segmentIDs).count == 1)
 
             for needed in [1, 15, 16, 17, 64, 512, 1_024, 8_192] {
                 let old = try legacy.adding(usablePages: needed, excluding: [])
@@ -200,7 +202,8 @@ extension UnitTests {
                         maximumBufferBytes: 1 << 30,
                         tailPolicy: layout.segmentTailPolicy)
                     #expect(
-                        eager.usablePageCount == layout.usablePages(fittingPhysicalPages: physicalPages),
+                        eager.usablePageCount
+                            == layout.usablePages(fittingPhysicalPages: physicalPages),
                         "pages \(physicalPages) \(layout.segmentTailPolicy)")
                     #expect(eager.pageCount <= physicalPages)
                     #expect(eager.usablePages(fittingPhysicalPages: physicalPages) <= physicalPages)
@@ -216,8 +219,10 @@ extension UnitTests {
                 let old = try legacy.adding(usablePages: demand, excluding: [])
                 let new = try bounded.adding(usablePages: demand, excluding: [])
                 #expect(new.layout.physicalBytes == new.layout.pageCount * pageBytes)
-                #expect(new.layout.physicalBytes(addingUsablePages: demand) == new.layout.physicalBytes)
-                #expect(old.layout.physicalBytes(addingUsablePages: demand) == old.layout.physicalBytes)
+                #expect(
+                    new.layout.physicalBytes(addingUsablePages: demand) == new.layout.physicalBytes)
+                #expect(
+                    old.layout.physicalBytes(addingUsablePages: demand) == old.layout.physicalBytes)
                 let allocated = try new.segmentIDs.reduce(0) {
                     $0 + (try new.layout.allocationBytes(forSegment: $1))
                 }

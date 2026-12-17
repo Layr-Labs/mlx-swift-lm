@@ -66,6 +66,55 @@
       "default": "enabled (unset or any value except 0/false/no/off uses parallel staging when more than three active cores exist)",
       "parent_rollback": "DARKBLOOM_PREFIX_CACHE_PARALLEL_STAGE=0 (or false/no/off) restores single-worker sequential staging; both paths must produce identical bytes and refusals",
       "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_CBV2_AUX_VM_PAGES",
+      "purpose": "Zero-fill VM pages for auxiliary paged checkpoint import arrays on qualified A3B/M5 pools.",
+      "default": "on for qualified A3B/M5 host-zeroed paged imports; off otherwise",
+      "parent_rollback": "DARKBLOOM_CBV2_AUX_VM_PAGES=0 restores copied host zeros for auxiliary arrays.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_CBV2_HYBRID_PREFIX_DEDUP",
+      "purpose": "Deduplicate resident hybrid prefix publications already covered by a resident entry.",
+      "default": "enabled (unset or any value except 0/false/no/off deduplicates covered publications)",
+      "parent_rollback": "DARKBLOOM_CBV2_HYBRID_PREFIX_DEDUP=0 (or false/no/off) restores unconditional duplicate publication.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_CBV2_LEAF_FIRST",
+      "purpose": "Prefer evicting unpinned leaf entries before shared ancestors in the resident hybrid bank.",
+      "default": "on for qualified A3B/M5 hybrid banks; off otherwise",
+      "parent_rollback": "DARKBLOOM_CBV2_LEAF_FIRST=0 restores ordinary unpinned LRU eviction.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_CBV2_MANIFEST_BOUNDS",
+      "purpose": "Bound complete checkpoint manifest sizing without full candidate re-encoding.",
+      "default": "on for qualified A3B/M5 complete stores; off otherwise",
+      "parent_rollback": "DARKBLOOM_CBV2_MANIFEST_BOUNDS=0 restores encoding every candidate to measure it.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE",
+      "purpose": "Vectorized quantized checkpoint row conversion and quantization during export.",
+      "default": "enabled (unset or any value except 0/false/no/off uses the vectorized row encoder)",
+      "parent_rollback": "DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE=0 (or false/no/off) restores the scalar parent row encoder; bytes and refusals are identical.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_PREFIX_CHECKPOINT_GENERATED",
+      "purpose": "Opt-in terminal generated-token complete checkpoints for plain decode.",
+      "default": "off (opt-in via 1/true/yes/on)",
+      "parent_rollback": "Unset or 0/false/no/off publishes prompt-token checkpoints only.",
+      "identity_impact": false
+    },
+    {
+      "key": "DARKBLOOM_PREFIX_RECURRENT_PROMPT_END",
+      "purpose": "Opt-in resident hybrid recurrent checkpoint capture at unaligned prompt ends.",
+      "default": "off (opt-in via 1/true/yes/on)",
+      "parent_rollback": "Unset or 0/false/no/off captures aligned recurrent boundaries only.",
+      "identity_impact": false
     }
   ],
   "switch_audit_paths": [
