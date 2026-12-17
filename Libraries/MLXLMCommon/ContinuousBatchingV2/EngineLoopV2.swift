@@ -500,7 +500,7 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// Whether a positive-depth MTP plan that holds both carry-ready rows and
     /// rows that must seed keeps its selected depth: carry-ready rows verify
     /// while carry-missing rows seed in the same step (`CBv2MTPMixedCarryRounds`).
-    /// nil takes `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` (unset: off).
+    /// nil takes `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` (default on; `0`/`false`/`no`/`off` disables).
     public var mtpMixedCarryRounds: Bool? = nil
 
     public init(

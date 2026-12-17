@@ -1,11 +1,10 @@
 # Paged segment binding metadata cache
 
-`DARKBLOOM_CBV2_PAGED_SEGMENT_BINDING_CACHE=1` enables an opt-in host cache
-for the small `bounds` and `value_offsets` arrays that segmented paged-KV
-gather and scatter passes bind on every dispatch. The switch is off by
-default and accepts only the exact string `1`. Unset, `0`, `false`, `off`,
-`no`, or any other value keeps the parent path, which constructs fresh
-metadata arrays on every pass.
+`DARKBLOOM_CBV2_PAGED_SEGMENT_BINDING_CACHE` enables a **default-on** host
+cache for the small `bounds` and `value_offsets` arrays that segmented
+paged-KV gather and scatter passes bind on every dispatch. Setting `0`,
+`false`, `off`, or `no` (trimmed, any case; read once) restores the parent
+path, which constructs fresh metadata arrays on every pass.
 
 ## What it reuses
 

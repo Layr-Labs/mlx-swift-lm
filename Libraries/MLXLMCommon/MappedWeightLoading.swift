@@ -2,7 +2,8 @@
 //
 // Lazy, zero-copy weight loading over memory-mapped safetensors shards.
 //
-// Default-off behind DARKBLOOM_MMAP_WEIGHTS. When enabled, loadModelCheckpoint
+// Default-on behind DARKBLOOM_MMAP_WEIGHTS (0/false/no/off disables). When
+// enabled, loadModelCheckpoint
 // maps each file's read-tensor ranges page-aligned (MAP_PRIVATE, clean
 // file-backed pages), wraps each range once in an MLXArray over the mapping
 // via MLXArray(rawPointer:) and builds every tensor as a zero-copy
@@ -336,9 +337,10 @@ enum MappedWeightLoading {
         var weightMetadata: [String: [String: String]] = [:]
         var firstMetadata: [String: String]?
         for url in urls {
-            let path = url.standardizedFileURL.path
-            let fingerprint = try MappedFileFingerprint.current(of: url)
-            let index = try MappedSafetensorsIndex.parse(fileURL: url)
+            let resolvedURL = url.resolvingSymlinksInPath()
+            let path = resolvedURL.standardizedFileURL.path
+            let fingerprint = try MappedFileFingerprint.current(of: resolvedURL)
+            let index = try MappedSafetensorsIndex.parse(fileURL: resolvedURL)
             let readTensors = index.tensors.filter { isRead($0.name) }
             if firstMetadata == nil, !index.metadata.isEmpty {
                 firstMetadata = index.metadata

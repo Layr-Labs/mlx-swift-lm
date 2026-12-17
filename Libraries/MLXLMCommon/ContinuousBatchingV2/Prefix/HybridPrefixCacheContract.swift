@@ -17,10 +17,11 @@ public struct CBv2HybridPrefixCacheConfig: Sendable, Equatable {
     /// to the pool, and adoption writes the prefix into fresh pages. Off keeps
     /// the contiguous-only rule.
     public var permitsPagedStorage: Bool
-    /// Opt-in: skip a new KV copy when a resident entry already covers the
-    /// donor's token prefix and every staged checkpoint position. Default off
-    /// (takes `CBv2HybridPrefixPublicationDedup.current`); off keeps every
-    /// publication and byte unchanged.
+    /// Default-on: skip a new KV copy when a resident entry already covers the
+    /// donor's token prefix and every staged checkpoint position
+    /// (takes `CBv2HybridPrefixPublicationDedup.current`); setting
+    /// `DARKBLOOM_CBV2_HYBRID_PREFIX_DEDUP=0` (or `false`/`no`/`off`) or
+    /// passing `false` keeps every publication and byte unchanged.
     public var deduplicateCoveredPublications: Bool
 
     public init(

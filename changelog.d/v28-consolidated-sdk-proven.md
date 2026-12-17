@@ -1,8 +1,5 @@
----
-summary: Consolidate 20 SDK-proven Train-B PRs onto #676 with proven-useful features default-ON and kill-switches preserved
----
+# v0.10.28 SDK-proven Train-B consolidation
 
-### Summary
 Stacked cleanly on `Layr-Labs/mlx-swift-lm#676` (`b15302f9`), this Train-B consolidation lands 20 SDK-proven, zero-unproven-Metal-kernel PRs and flips proven-useful cache, memory, allocator, exact-math, scheduler, and MTP optimizations **ON by default** with explicit `=0`/`false`/`no`/`off` rollback switches:
 
 - **ZDR / Media Prefix Contract (#622 + `w6-t4-cache-mlx` slice)**: Always-on ZDR (`memoryOnly`) enforcement across all prefix tiers (including `#676`'s early prefill-completion checkpoint publication), reconciled with `#675`'s leaf-first lineage tracking and checkpoint stride, plus opt-in media block-key v2 golden vectors & feature gates.

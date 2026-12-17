@@ -3,7 +3,7 @@
 import Foundation
 import MLX
 
-/// Process-wide, default-off allocator pressure governor for ContinuousBatchingV2.
+/// Process-wide, default-on allocator pressure governor for ContinuousBatchingV2.
 ///
 /// SW-37's idle trim returns MLX's freed-buffer cache once every CBv2 engine has
 /// been idle. This governor covers the complementary regime: engines that stay
@@ -16,7 +16,8 @@ import MLX
 /// retains the step as an owner during finalization; non-paged paths did not
 /// clear the holders before finalize returned.
 ///
-/// Off path: `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is unset or not an on word.
+/// Off path: `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is set to `0`, `false`, `no`,
+/// or `off` (trimmed, any case). Unset, empty, or any other value enables it.
 /// `EngineLoopV2.finalize` sets a local false completion flag and registers an
 /// inert `defer`; `finishAllocatorGovernorStep` is never called, so no hook,
 /// lock, step mutation or MLX call runs and evaluation order and tokens are

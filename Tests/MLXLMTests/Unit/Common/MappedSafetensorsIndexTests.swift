@@ -334,5 +334,38 @@ extension UnitTests {
             #expect(ranges.allSatisfy { $0.length <= 2 * page })
             #expect(ranges.flatMap(\.tensors).map(\.name) == ["a", "b", "c"])
         }
+
+        @Test func parsesSymlinkedSafetensorsShard() throws {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mapped-symlink-\(UUID().uuidString)")
+            let blobs = root.appendingPathComponent("blobs", isDirectory: true)
+            let snapshot = root.appendingPathComponent("snapshots/rev1", isDirectory: true)
+            try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let payload = Data((0 ..< 64).map { UInt8(truncatingIfNeeded: $0 &* 3) })
+            let header: [String: Any] = [
+                "__metadata__": ["format": "pt"],
+                "model.embed_tokens.weight": [
+                    "dtype": "BF16", "shape": [4, 8], "data_offsets": [0, 64],
+                ],
+            ]
+            let data = fileData(header: header, payload: payload)
+            let blobURL = blobs.appendingPathComponent(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            try data.write(to: blobURL)
+
+            let symlinkURL = snapshot.appendingPathComponent("model.safetensors")
+            try FileManager.default.createSymbolicLink(
+                atPath: symlinkURL.path,
+                withDestinationPath: "../../blobs/\(blobURL.lastPathComponent)")
+
+            let index = try MappedSafetensorsIndex.parse(fileURL: symlinkURL)
+            #expect(index.fileSize == data.count)
+            #expect(index.tensors.count == 1)
+            #expect(index.tensorByName["model.embed_tokens.weight"]?.byteCount == 64)
+            #expect(index.metadata["format"] == "pt")
+        }
     }
 }
