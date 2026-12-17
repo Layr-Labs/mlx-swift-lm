@@ -1510,7 +1510,7 @@ struct CBv2PagedSpeculativeRowTests {
     /// Everything a caller can observe about a group's page accounting.
     private struct PoolFingerprint: Equatable {
         var freeList: [Int32]
-        var refCounts: [Int]
+        var refCounts: PagedKVPageMetadata<Int>
         var pagesInUse: Int
         var deferredFrees: [Int32]
     }

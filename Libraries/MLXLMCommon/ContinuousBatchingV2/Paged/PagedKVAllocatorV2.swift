@@ -115,6 +115,8 @@ struct PagedKVPageMetadata<Element: FixedWidthInteger & Sendable>: Equatable, Se
     }
 
     var count: Int { storedCount }
+    /// Page-id range, matching the parent array surface (`generations.indices`).
+    var indices: Range<Int> { 0 ..< storedCount }
     var isChunked: Bool { chunkStorage != nil }
 
     subscript(index: Int) -> Element {

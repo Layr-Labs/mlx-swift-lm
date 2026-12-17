@@ -73,13 +73,10 @@ extension UnitTests {
                 "{\"arm\":\"layout-map-growth\",\"flat_ms\":\(ms(flatLayoutElapsed)),\"chunked_ms\":\(ms(chunkLayoutElapsed)),\"parent_estimated_copied_values\":\(pageCount * growths),\"v2_copied_values\":\(chunkLayoutCopied(chunkLayout, growths: growths)),\"page_counts_match\":\(flatLayoutCheck == chunkLayoutCheck)}"
             )
 
-            var ranges: [Range<Int>] = []
-            var start = 0
-            for _ in 0 ..< 64 {
-                ranges.append(start ..< (start + 1025))
-                start += 1025
-            }
-            let recycleLayout = PagedKVSegmentLayout(ranges: ranges)
+            let recycleLayout = try PagedKVSegmentLayout(
+                pageCount: 64 * 1025, pageBytes: 1, targetBytes: 1025,
+                maximumBufferBytes: 1 << 20)
+            let ranges = recycleLayout.ranges
             func recycle(_ useV2: Bool) -> (ms: Double, checksum: Int) {
                 var v2 = PagedKVFreePagesV2(layout: recycleLayout)
                 var legacy = PagedKVFreePages(layout: recycleLayout)
