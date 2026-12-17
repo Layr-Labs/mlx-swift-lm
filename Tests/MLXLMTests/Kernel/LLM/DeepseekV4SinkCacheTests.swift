@@ -39,7 +39,7 @@ extension KernelTests {
         @Test func zeroSinkKeepsTheNilSinkBranchAfterCaching() {
             let fixture = Fixture([0, 0, 0, 0])
             #expect(fixture.attnSinkNonZero(cacheEnabled: true) == false)
-            fixture.attn_sink = MLXArray([Float(-2), Float(2), Float(0), Float(0)], [4])
+            fixture.attn_sink = MLXArray([Float(-2), Float(3), Float(0), Float(0)], [4])
             fixture.invalidateAttnSinkNonZeroCache(keys: ["attn_sink"], cacheEnabled: true)
             #expect(fixture.attnSinkNonZero(cacheEnabled: true) == true)
             fixture.attn_sink = MLXArray([Float(0), Float(0), Float(0), Float(0)], [4])
