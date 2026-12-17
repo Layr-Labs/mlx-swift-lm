@@ -314,6 +314,17 @@ enum CBv2AttentionV1 {
                 let (cachedKeys, cachedValues) = row.update(
                     keys: keys[index ..< (index + 1)],
                     values: values[index ..< (index + 1)])
+                if let streaming = row as? CBv2StreamingRingSequenceKV {
+                    outputs.append(
+                        attendStreamingUpdatedRow(
+                            streaming: streaming, kind: kind,
+                            queries: queries[index ..< (index + 1)],
+                            cachedKeys: cachedKeys, cachedValues: cachedValues,
+                            queryPositions: [streaming.absoluteOffset - 1],
+                            scale: scale, sinks: effectiveSinks, softcap: softcap,
+                            spanContext: nil))
+                    continue
+                }
                 outputs.append(
                     attend(
                         queries: queries[index ..< (index + 1)],
@@ -426,6 +437,17 @@ enum CBv2AttentionV1 {
             let (cachedKeys, cachedValues) = row.update(
                 keys: keys[index ..< index + 1],
                 values: values[index ..< index + 1])
+            if let streaming = row as? CBv2StreamingRingSequenceKV {
+                outputs.append(
+                    attendStreamingUpdatedRow(
+                        streaming: streaming, kind: kind,
+                        queries: queries[index ..< index + 1],
+                        cachedKeys: cachedKeys, cachedValues: cachedValues,
+                        queryPositions: [streaming.absoluteOffset - 1],
+                        scale: scale, sinks: effectiveSinks, softcap: softcap,
+                        spanContext: nil))
+                continue
+            }
             outputs.append(
                 attend(
                     queries: queries[index ..< index + 1],
@@ -450,6 +472,16 @@ enum CBv2AttentionV1 {
     ) -> MLXArray {
         let L = queries.dim(2)
         let (cachedKeys, cachedValues) = row.update(keys: keys, values: values)
+        if let streaming = row as? CBv2StreamingRingSequenceKV {
+            let chunkEnd = streaming.absoluteOffset
+            precondition(chunkEnd >= L, "CBv2AttentionV1: streaming row offset behind query chunk")
+            return attendStreamingUpdatedRow(
+                streaming: streaming, kind: kind,
+                queries: queries, cachedKeys: cachedKeys, cachedValues: cachedValues,
+                queryPositions: Array((chunkEnd - L) ..< chunkEnd),
+                scale: scale, sinks: sinks, softcap: softcap, spanContext: spanContext,
+                metadata: metadata, packet: packet)
+        }
         let useMiMoNAX =
             mimoV26NAXAttention && !kind.isBidirectional
             && spanContext == nil && softcap == nil && metadata == nil && packet == nil
@@ -503,6 +535,16 @@ enum CBv2AttentionV1 {
     ) -> MLXArray {
         let L = queries.dim(2)
         let (cachedKeys, cachedValues) = row.update(keys: keys, values: values)
+        if let streaming = row as? CBv2StreamingRingSequenceKV {
+            let chunkEnd = streaming.absoluteOffset
+            precondition(chunkEnd >= L, "CBv2AttentionV1: streaming row offset behind serial chunk")
+            return attendStreamingUpdatedRow(
+                streaming: streaming, kind: kind,
+                queries: queries, cachedKeys: cachedKeys, cachedValues: cachedValues,
+                queryPositions: Array((chunkEnd - L) ..< chunkEnd),
+                scale: scale, sinks: sinks, softcap: softcap, spanContext: nil,
+                blockSize: 1)
+        }
         if mimoV26DecodeRows, !kind.isBidirectional, window(of: kind) == nil, softcap == nil,
             let output = MiMoV26DecodeRows.tryAttention(
                 queries: queries,
@@ -550,6 +592,9 @@ enum CBv2AttentionV1 {
             "CBv2AttentionV1: borrowed K/V geometry mismatch")
         let B = queries.dim(0)
         let L = queries.dim(2)
+        precondition(
+            !sourceRows.contains { $0 is CBv2StreamingRingSequenceKV },
+            "CBv2AttentionV1: streaming ring rows cannot be KV-borrowing sources")
         precondition(!sourceRows.isEmpty, "CBv2AttentionV1: no source rows to borrow from")
         precondition(
             B == sourceRows.count,
@@ -675,6 +720,170 @@ enum CBv2AttentionV1 {
         }
         let (keys, values, _) = row.snapshot()
         return (keys, values)
+    }
+
+    // MARK: - Streaming ring attention (opt-in long-context architecture)
+
+    /// Attend a row whose update returned sink-preserving ring views. The
+    /// mask is built from absolute key positions (sinks always visible, the
+    /// recent window causal) and block-sliced exactly like query blocks.
+    private static func attendStreamingUpdatedRow(
+        streaming: CBv2StreamingRingSequenceKV, kind: CBv2LayerKind,
+        queries: MLXArray, cachedKeys: MLXArray, cachedValues: MLXArray,
+        queryPositions: [Int], scale: Float, sinks: MLXArray?, softcap: Float?,
+        spanContext: CBv2SpanChunkContext?,
+        metadata: CBv2AttentionMetadataObservation? = nil,
+        packet: CBv2AttentionPacketObservation? = nil,
+        blockSize: Int? = nil
+    ) -> MLXArray {
+        precondition(
+            spanContext == nil,
+            "CBv2AttentionV1: streaming ring rows do not support multimodal span contexts")
+        precondition(
+            !kind.isBidirectional,
+            "CBv2AttentionV1: streaming ring rows require causal attention")
+        let keyPositions = streaming.lastUpdateKeyPositions
+        precondition(
+            keyPositions.count == cachedKeys.dim(2) && keyPositions.count == cachedValues.dim(2),
+            "CBv2AttentionV1: streaming row key positions do not match returned K/V")
+        precondition(
+            queryPositions.count == queries.dim(2),
+            "CBv2AttentionV1: streaming row query positions do not match queries")
+        return attendStreaming(
+            queries: queries, keys: cachedKeys, values: cachedValues,
+            queryPositions: queryPositions, keyPositions: keyPositions,
+            geometry: streaming.geometry, scale: scale, sinks: sinks, softcap: softcap,
+            blockSize: blockSize ?? queryBlockSize, metadata: metadata, packet: packet)
+    }
+
+    private static func streamingMask(
+        queryPositions: [Int], keyPositions: [Int], geometry: CBv2StreamingRingGeometry
+    ) -> MLXArray {
+        precondition(!queryPositions.isEmpty && !keyPositions.isEmpty)
+        let q = MLXArray(queryPositions.map { Float($0) }).expandedDimensions(axis: 1)
+        let k = MLXArray(keyPositions.map { Float($0) }).expandedDimensions(axis: 0)
+        let inSink = k .< Float(geometry.sinkTokens)
+        let inWindow = k .> (q - Float(geometry.recentWindow))
+        return (k .<= q) .&& (inSink .|| inWindow)
+    }
+
+    private static func attendStreaming(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        queryPositions: [Int], keyPositions: [Int],
+        geometry: CBv2StreamingRingGeometry, scale: Float,
+        sinks: MLXArray?, softcap: Float?,
+        blockSize: Int,
+        metadata: CBv2AttentionMetadataObservation? = nil,
+        packet: CBv2AttentionPacketObservation? = nil
+    ) -> MLXArray {
+        let L = queries.dim(2)
+        precondition(L > 0 && queryPositions.count == L)
+        precondition(keyPositions.count == keys.dim(2) && keyPositions.count == values.dim(2))
+        precondition(
+            zip(keyPositions, keyPositions.dropFirst()).allSatisfy { $0.0 <= $0.1 },
+            "CBv2AttentionV1: streaming key positions must be sorted ascending")
+        let effectiveBlock = blockSize > 0 ? blockSize : L
+        if L <= effectiveBlock {
+            return attendStreamingSlice(
+                queries: queries, keys: keys, values: values,
+                queryPositions: queryPositions, keyPositions: keyPositions,
+                geometry: geometry, scale: scale, sinks: sinks, softcap: softcap,
+                metadata: metadata, packet: packet)
+        }
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity((L + effectiveBlock - 1) / effectiveBlock)
+        var sinkCount = 0
+        while sinkCount < keyPositions.count, keyPositions[sinkCount] < geometry.sinkTokens {
+            sinkCount += 1
+        }
+        var offset = 0
+        while offset < L {
+            let count = min(effectiveBlock, L - offset)
+            let qPositions = Array(queryPositions[offset ..< (offset + count)])
+            let earliest = qPositions.first!
+            let latest = qPositions.last!
+            var start = sinkCount
+            while start < keyPositions.count,
+                keyPositions[start] <= earliest - geometry.recentWindow
+            {
+                start += 1
+            }
+            var end = start
+            while end < keyPositions.count, keyPositions[end] <= latest {
+                end += 1
+            }
+            let keySlice: MLXArray
+            let valueSlice: MLXArray
+            let visibleKeyPositions: [Int]
+            if sinkCount > 0 && start < end {
+                keySlice = concatenated(
+                    [
+                        keys[0..., 0..., 0 ..< sinkCount, 0...],
+                        keys[0..., 0..., start ..< end, 0...],
+                    ], axis: 2)
+                valueSlice = concatenated(
+                    [
+                        values[0..., 0..., 0 ..< sinkCount, 0...],
+                        values[0..., 0..., start ..< end, 0...],
+                    ], axis: 2)
+                visibleKeyPositions =
+                    Array(keyPositions[0 ..< sinkCount]) + Array(keyPositions[start ..< end])
+            } else if sinkCount > 0 {
+                keySlice = keys[0..., 0..., 0 ..< sinkCount, 0...]
+                valueSlice = values[0..., 0..., 0 ..< sinkCount, 0...]
+                visibleKeyPositions = Array(keyPositions[0 ..< sinkCount])
+            } else if start < end {
+                keySlice = keys[0..., 0..., start ..< end, 0...]
+                valueSlice = values[0..., 0..., start ..< end, 0...]
+                visibleKeyPositions = Array(keyPositions[start ..< end])
+            } else {
+                preconditionFailure("CBv2AttentionV1: streaming block has no visible keys")
+            }
+            let qSlice = queries[0..., 0..., offset ..< (offset + count), 0...]
+            outputs.append(
+                attendStreamingSlice(
+                    queries: qSlice, keys: keySlice, values: valueSlice,
+                    queryPositions: qPositions, keyPositions: visibleKeyPositions,
+                    geometry: geometry, scale: scale, sinks: sinks, softcap: softcap))
+            offset += count
+        }
+        return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
+    }
+
+    private static func attendStreamingSlice(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        queryPositions: [Int], keyPositions: [Int],
+        geometry: CBv2StreamingRingGeometry, scale: Float,
+        sinks: MLXArray?, softcap: Float?,
+        metadata: CBv2AttentionMetadataObservation? = nil,
+        packet: CBv2AttentionPacketObservation? = nil
+    ) -> MLXArray {
+        let attentionKeys = keys.dtype == queries.dtype ? keys : keys.asType(queries.dtype)
+        let attentionValues =
+            values.dtype == queries.dtype ? values : values.asType(queries.dtype)
+        let mask = streamingMask(
+            queryPositions: queryPositions, keyPositions: keyPositions, geometry: geometry)
+        guard let softcap else {
+            assert(
+                sinks == nil || sinks!.dtype == queries.dtype,
+                "CBv2AttentionV1: sinks must be normalized to the query dtype before SDPA")
+            let output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: attentionKeys, values: attentionValues, scale: scale,
+                mask: .array(mask), sinks: sinks)
+            if let metadata {
+                metadata.finish(
+                    storage: ["visible_keys": .init(keys), "visible_values": .init(values)],
+                    kernelOutputDType: output.dtype, output: output,
+                    dispatch: "contiguous_streaming_sdpa")
+            }
+            if let packet {
+                packet.finishContiguous(keys: keys, values: values, output: output)
+            }
+            return output
+        }
+        return PagedAttentionReference.composedAttention(
+            queries: queries, keys: attentionKeys, values: attentionValues, scale: scale,
+            boolMask: mask, sinks: sinks, softcap: softcap)
     }
 
     // MARK: - Private
