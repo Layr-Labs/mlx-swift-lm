@@ -170,13 +170,13 @@ package enum PackedWeightConverter {
             payloads.append(
                 PackedTensorPayload(
                     name: name, dtype: dtype, shape: shape, byteCount: byteCount
-                ) { handle in
+                ) { sink in
                     array.eval()
                     let contiguous = array.asData(access: .noCopyIfContiguous)
                     guard contiguous.data.count == byteCount else {
                         throw PackedWeightFormatError.payloadMismatch(name)
                     }
-                    try handle.write(contentsOf: contiguous.data)
+                    try sink.write(contiguous.data)
                 })
         }
         let sourceFiles = try PackedSourceIdentity.sourceFiles(urls: urls)
@@ -190,5 +190,59 @@ package enum PackedWeightConverter {
             configDigest: PackedSourceIdentity.configDigest(modelDirectory: modelDirectory),
             sourceFiles: sourceFiles, postBF16Conversion: resolvedPostBF16,
             payloads: payloads)
+    }
+}
+
+package struct PackedWeightModelDigestReport: Equatable, Sendable {
+    package let weightsDigest: String
+    package let tensorCount: Int
+    package let elementCount: Int
+    package let payloadBytes: Int
+}
+
+/// Byte-exact SHA-256 digest of a loaded model's final parameter tensors.
+/// It hashes each tensor's raw bytes and combines them with the same canonical
+/// manifest as the pack header `weightsDigest`, so running `PackWeights
+/// --checksum` with the pack switch off and on proves the pack installed
+/// byte-identical parameters (unlike a floating-point tensor sum digest).
+package enum PackedWeightModelDigest {
+    package static func compute(
+        parameters: [(String, MLXArray)]
+    ) throws -> PackedWeightModelDigestReport {
+        let sorted = parameters.sorted { $0.0 < $1.0 }
+        var manifest = [
+            (name: String, dtype: PackedDType, shape: [Int], byteCount: Int, payloadDigest: String)
+        ]()
+        manifest.reserveCapacity(sorted.count)
+        var elements = 0
+        var payloadBytes = 0
+        for (name, array) in sorted {
+            guard let dtype = PackedDType(array.dtype) else {
+                throw PackedWeightFormatError.malformedHeader("unsupported dtype for '\(name)'")
+            }
+            let shape = array.shape
+            let byteCount = array.nbytes
+            array.eval()
+            let data = array.asData(access: .noCopyIfContiguous).data
+            guard data.count == byteCount else {
+                throw PackedWeightFormatError.payloadMismatch(name)
+            }
+            let digest = PackedWeightChecksum.hexDigest(data)
+            manifest.append(
+                (
+                    name: name, dtype: dtype, shape: shape, byteCount: byteCount,
+                    payloadDigest: digest
+                ))
+            elements += array.size
+            payloadBytes += byteCount
+        }
+        let weightsDigest = try PackedWeightChecksum.canonicalWeightsDigest(tensors: manifest)
+        return PackedWeightModelDigestReport(
+            weightsDigest: weightsDigest, tensorCount: manifest.count, elementCount: elements,
+            payloadBytes: payloadBytes)
+    }
+
+    package static func compute(model: Module) throws -> PackedWeightModelDigestReport {
+        try compute(parameters: model.parameters().flattened())
     }
 }

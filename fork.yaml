@@ -1401,15 +1401,20 @@ def:
         from one validated descriptor; page-multiple tensors become zero-copy
         `MLXArray`s over the mapping, lazy ranges get `MADV_RANDOM`, and the hot
         region gets one `MADV_WILLNEED` hint. Packs carry config digest and
-        safetensors header/size identities (not payload bytes); model type,
-        config, shard-header/size, inventory, bf16-setting, resident-PLE-shard,
+        safetensors header/size identities plus per-tensor payload SHA-256 and a
+        canonical manifest `weightsDigest` recorded during single-pass
+        conversion; the loader does not verify payload checksums at load time
+        and legacy packs without them still load. Model type, config,
+        shard-header/size, inventory, bf16-setting, resident-PLE-shard,
         missing/corrupt pack and I/O failures decline before mapping to the
         stock loader. Eligibility declines are silent; a failure that surfaces
         later in sanitization or strict parameter update is not retried on the
-        stock loader, so the weight-digest gate is required.
-        `Sources/PackWeights` is the offline converter and summary inspector.
-        `docs/packed-weights.md` holds the format, evidence, quality gate,
-        M5/BIG-05 qualification plan, risks and rollback.
+        stock loader, so the offline checksum/weight-digest gate is required.
+        `Sources/PackWeights` is the offline converter, read-only `--verify` /
+        `--digest` checksum verifier and byte-exact `--checksum` model-parameter
+        parity probe. `docs/packed-weights.md` holds the format, evidence,
+        checksum/parity proof, quality gate, M5/BIG-05 qualification plan, risks
+        and rollback.
       globs:
         - "Sources/PackWeights/**"
         - "Tests/MLXLMTests/Integration/PackedWeights/**"

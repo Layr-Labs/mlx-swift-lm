@@ -66,9 +66,19 @@ or mismatch fails the pack.
   `[12..20)` little-endian JSON header length.
 - UTF-8 JSON header: model type, source metadata, `config.json` digest,
   `postBF16Conversion`, ordered source-shard identities (`name`, `byteCount`,
-  SHA-256 of the length prefix plus safetensors JSON header), and tensor entries
-  (`name`, safetensors dtype, shape, page-aligned offset relative to the data
-  region, byte count, residency).
+  SHA-256 of the length prefix plus safetensors JSON header), `weightsDigest`
+  (canonical SHA-256 over the sorted tensor manifest: name, dtype, shape, byte
+  count and per-tensor payload digest), and tensor entries (`name`, safetensors
+  dtype, shape, page-aligned offset relative to the data region, byte count,
+  residency, `payloadDigest` = SHA-256 of the exact payload bytes).
+  `payloadDigest` and `weightsDigest` are optional in the decoder so `.wpack` v1
+  packs written before checksums existed still load; the writer always emits
+  them and `PackWeights --verify` requires them.
+- The writer computes each `payloadDigest` while streaming the payload to disk
+  and backfills the final header in place at the same encoded length (every
+  digest is fixed-width lowercase hex), so conversion is single-pass and the
+  stored digests cover the exact bytes written. Inter-tensor zero padding is
+  not hashed.
 - Zero padding to the 16 KiB pack page size, then tensor payloads at
   page-aligned relative offsets, each payload padded to the next page.
 
@@ -133,8 +143,33 @@ pages:
 swift build --product PackWeights
 .build/debug/PackWeights <model-directory> <model.wpack>
 .build/debug/PackWeights --summary <model.wpack>
+.build/debug/PackWeights --verify <model.wpack>
+.build/debug/PackWeights --digest <model.wpack>
+DARKBLOOM_PACKED_WEIGHTS=0 .build/debug/PackWeights --checksum <model-directory>
+DARKBLOOM_PACKED_WEIGHTS=1 .build/debug/PackWeights --checksum <model-directory>
 DARKBLOOM_PACKED_WEIGHTS=1 <serving process>
 ```
+
+## Checksum and parity proof (W2-18)
+
+- Conversion prints the pack's `weights_digest`; `--verify` opens the pack
+  read-only (`PackedWeightFile`/`PackedWeightVerifier`), streams every tensor
+  payload through SHA-256 with `pread` in bounded chunks without mapping or
+  loading the tensor into memory, compares each payload digest with the header,
+  recomputes the canonical manifest digest and exits non-zero on any mismatch.
+  `--digest` prints the stored canonical digest; `--summary` reports
+  `checksums=present|missing`.
+- `--checksum <model-directory>` loads the model through the standard
+  `loadModelContainer`/`loadWeights` path, honors `DARKBLOOM_PACKED_WEIGHTS`, and
+  prints the byte-exact canonical SHA-256 digest over the loaded model's final
+  parameters (sorted name, dtype, shape, raw payload bytes; same canonical
+  manifest as the pack header). Run it with the switch off and on against the
+  same checkpoint and pack: identical `weights_digest`, tensor count and payload
+  bytes prove the pack installed byte-identical parameters. This replaces the
+  floating-point tensor-sum `BenchLoad --checksum` as the parity oracle.
+- Neither conversion nor verification writes the checkpoint or pack; the
+  parity integration test asserts shard bytes and pack bytes are unchanged after
+  conversion/verification and that a one-byte payload tamper fails verification.
 
 The converter loads the model with the stock loader (`DARKBLOOM_PACKED_WEIGHTS`
 must be unset), serializes `model.parameters().flattened()` in sorted order and
@@ -159,7 +194,11 @@ serving do not require it.
   empty shard inventory, model-inventory guard (missing keys, unexpected keys,
   quantization companions), bf16 conversion gate, single-descriptor reads and
   mapping after path removal, residency plan for Qwen4 and Gemma4,
-  eligibility/fallback matrix and switch parsing.
+  eligibility/fallback matrix and switch parsing. Checksum cases pin payload
+  SHA-256 and the canonical weights digest against independent known-answer
+  vectors, verify chunked streaming reads, detect payload/header tampering and
+  malformed digests, require checksums on legacy packs while still loading them,
+  ignore padding bytes, and prove writer failures leave no partial pack.
 - Integration parity test
   (`Tests/MLXLMTests/Integration/PackedWeights/PackedWeightParityTests.swift`):
   loads a tiny model with the stock loader, converts it to a pack, zeroes the
@@ -167,8 +206,10 @@ serving do not require it.
   still matches), and asserts the packed load reproduces every parameter byte
   and the forward output bit for bit while the stock load sees the zeroed
   payload. It also checks bf16-gate and resident-PLE declines, a corrupt pack
-  and an incomplete pack inventory decline to the stock loader. This test needs
-  MLX arrays and the Metal library; run it on the M3/M5 lane.
+  and an incomplete pack inventory decline to the stock loader. It compares the
+  converter header checksum with the byte-exact digest of the baseline and
+  packed-loaded model parameters, and verifies a tampered pack copy fails. This
+  test needs MLX arrays and the Metal library; run it on the M3/M5 lane.
 - Standalone host harness (scratch, not committed): 144 MiB synthetic pack
   (16 MiB hot, 128 MiB lazy). Format checks pass; open + map 0.3-1.4 ms;
   touching the hot tensor and then one lazy tensor faulted 1024 pages per
@@ -187,11 +228,14 @@ the load path:
    the provider uses; record `PackWeights --summary` (tensor count, hot/lazy
    bytes, header/page overhead, zero-copy vs copied tensors) and the
    converter's source identities.
-2. Weight parity: `BenchLoad --checksum <dir>` twice on the same host and
-   checkpoint, with `DARKBLOOM_PACKED_WEIGHTS=0` and `=1`; the digests, tensor
-   counts and element counts must be identical. Compare `model.parameters()`
-   raw bytes key by key (including dtypes/shapes) in a test run with the
-   source payload mutated to prove the pack path actually ran.
+2. Weight parity: `PackWeights --verify <model.wpack>` (offline, read-only
+   checksum of every payload and the canonical manifest), then
+   `PackWeights --checksum <dir>` twice on the same host and checkpoint, with
+   `DARKBLOOM_PACKED_WEIGHTS=0` and `=1`; the byte-exact `weights_digest`,
+   tensor counts and payload bytes must be identical and equal the header
+   `weights_digest`. Compare `model.parameters()` raw bytes key by key
+   (including dtypes/shapes) in a test run with the source payload mutated to
+   prove the pack path actually ran.
 3. Token parity: use SW-42's `scripts/qualify-pin-abba.py` / provider parity
    gate (greedy and sampled fixed seeds, B=1-4, plain and MTP, delayed
    arrivals, restored prefixes) with the pack arm pinned; every token hash and
@@ -222,8 +266,13 @@ the load path:
   payloads either). A checkpoint whose bytes change without changing headers or
   size is not detected, and a foreign or stale pack with the same config and
   shard headers/sizes can pass identity and serve its own bytes. The pack
-  header does not checksum payloads; run `BenchLoad --checksum` (and the
-  payload-replaced parity test path) on the exact served checkpoint and pack.
+  header now records per-tensor `payloadDigest` and `weightsDigest`, but the
+  loader deliberately does not verify payload checksums at load time (that
+  would read the whole pack and defeat lazy zero-copy mapping). Verify the pack
+  offline with `PackWeights --verify` on the exact served pack and run the
+  `PackWeights --checksum` stock-vs-pack weight-digest gate before serving.
+  Legacy packs without checksum fields still load under the switch but fail
+  `--verify` with a missing-checksum error.
 - Pack identity does not encode the model wrapper class or the environment
   quantization override table; the pack stores the final parameter keys and
   dtypes of the model that converted it. Converting and serving through the

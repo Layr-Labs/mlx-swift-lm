@@ -20,6 +20,15 @@
   the stock loader.
 - Offline conversion and inspection: `PackWeights <model-directory> <output.wpack>`
   and `PackWeights --summary <model.wpack>`.
+- Payload checksums and parity probe: the converter hashes each tensor payload
+  while streaming it (`payloadDigest`) and stores a canonical manifest SHA-256
+  (`weightsDigest`) in the header, backfilling the fixed-width JSON header in
+  place on the same single pass. `PackWeights --verify <model.wpack>` re-hashes
+  every payload read-only in bounded chunks and recomputes the manifest digest;
+  `PackWeights --digest <model.wpack>` prints it; `PackWeights --checksum
+  <model-directory>` prints the byte-exact SHA-256 digest of the loaded model's
+  final parameters through the standard loader, so stock and packed runs must
+  match. Legacy packs without checksums still load; `--verify` requires them.
 - `docs/packed-weights.md` records the format, residency plan, code-derived
   Qwen4/Gemma4 inventories, quality/parity gates, M5/BIG-05 qualification plan,
   risks and rollback. Unit tests cover format/validation/residency/eligibility;
