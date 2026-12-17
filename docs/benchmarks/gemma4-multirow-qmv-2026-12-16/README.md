@@ -115,7 +115,8 @@ paths are unchanged for every model, chip and dtype.
    `Gemma4PrefillProjectionScope` for bits 4/8 × group 64/32 × bf16/fp16 ×
    M 2/3/4/8, and that the readiness probe refuses a kernel that fails to
    compile or writes different bytes. The production readiness probe must be
-   green for every geometry before any timing.
+   green for every geometry before any timing. (The per-geometry probe suite
+   above has since passed on M5 both arms; the ABBA steps below remain unrun.)
 2. **Kernel ABBA.** Run `scripts/gemma4_multirow_qmv_lab.py --bench` on the
    same host with the pinned `quantized.h`; same weights/host, 8 ABBA rounds,
    report min per arm for bits 4/8 × group 64/32 × K 2816/5376 × M 2/4/8.

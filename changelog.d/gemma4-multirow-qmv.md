@@ -36,5 +36,6 @@
 - The M3 Ultra Python lab harness (`scripts/gemma4_multirow_qmv_lab.py`,
   `--parity`: 252/252 bit-exact against the pinned parent `qmv` source)
   measured 1.5–1.9x (4-bit) and 3.2–3.4x (8-bit) at M=4/8 on the 262,144-row
-  head; M5 parity/ABBA and Swift device tests are unrun. See
+  head; the per-geometry Swift probe passed on M5 both arms (see above) while
+  M5 ABBA and real-model parity remain unrun. See
   `docs/benchmarks/gemma4-multirow-qmv-2026-12-16/README.md`.
