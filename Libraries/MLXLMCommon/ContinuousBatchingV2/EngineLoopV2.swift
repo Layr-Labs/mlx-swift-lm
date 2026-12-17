@@ -1261,6 +1261,36 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// rebuild `positionOffsets` from host truth (see `eagerCaches`).
     /// Sole writer: `mtpFinalize` in EngineLoopV2+MTPFinalize.swift.
     var eagerCompositionStale = false
+    /// Deferred non-critical post-finalize bookkeeping for an active continuing
+    /// single-stream MTP round so the next round's `draftBlock` `asyncEval`
+    /// submits with minimal exposed GPU idle time. Always flushed inside the
+    /// same `engineStep()` (immediately after early draft submission, or before
+    /// any idle/error/drain/step return).
+    var pendingMTPPostFinalize: (() -> Void)?
+    /// Test-only `@TaskLocal` scope captured at `EngineLoopV2.init` and re-entered
+    /// on `engineQueue` during `engineStep()` so concurrent async Swift Testing
+    /// suites can override SDK switches without process-global mutable statics.
+    @TaskLocal public static var stepTaskLocalScopeForTesting: (@Sendable (() -> Void) -> Void)? =
+        nil
+
+    private let capturedStepTaskLocalScope: (@Sendable (() -> Void) -> Void)?
+
+    /// Per-plan cached `mtpStorageEligible` result (set at the start of
+    /// `beginMTPPlan` and read by `mtpPlanSpeculation` in the same plan) to
+    /// avoid re-scanning all 48 KV layers four times per round.
+    var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
+    var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
+
+    func flushPendingMTPPostFinalize(clearOnly: Bool = false) {
+        guard let work = pendingMTPPostFinalize else { return }
+        pendingMTPPostFinalize = nil
+        guard !clearOnly, nativeShutdownState?.mayExecute != false else { return }
+        work()
+    }
+
+    func flushPendingMTPPostFinalizeOnStepExit(nativeCommitHeld: Bool) {
+        flushPendingMTPPostFinalize(clearOnly: nativeShutdownState != nil && !nativeCommitHeld)
+    }
 
     /// Telemetry / test hooks.
     // Engine-queue-only. Opt-in observation, never a stream/device override.
@@ -1528,6 +1558,67 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.mtp = mtp
         self.config = config
         self.gauges = gauges
+        let customScope = Self.stepTaskLocalScopeForTesting
+        let overlapOverride = CBv2MTPPostVerifyOverlap.enabledOverride
+        let samOverride = CBv2PromptSAM.enabledOverride
+        let partitionOverride = PagedAttentionKernel.partitionTargetOverrideForTesting
+        let sibPromoteOverride = PagedSequenceKV.siblingPromotionBatchedOverride
+        let prelaunchOverride = CBv2MTPPrelaunchedDraft.enabledOverride
+        let promptLookupOverride = Self.mtpPromptLookupOverride
+        let samLookupOverride = Self.mtpSAMLookupOverride
+        let lookupAgreeOverride = Self.mtpLookupAgreeOverride
+        let postVerifySpecOverride = Self.mtpPostVerifySpeculationOverride
+        let certifiedVerifyOverride = Self.mtpCertifiedVerifyOverride
+        if customScope != nil || overlapOverride != nil || samOverride != nil
+            || partitionOverride != nil || sibPromoteOverride != nil || prelaunchOverride != nil
+            || promptLookupOverride != nil || samLookupOverride != nil
+            || lookupAgreeOverride != nil || postVerifySpecOverride != nil
+            || certifiedVerifyOverride != nil
+        {
+            self.capturedStepTaskLocalScope = { body in
+                CBv2MTPPostVerifyOverlap.$enabledOverride.withValue(overlapOverride) {
+                    CBv2PromptSAM.$enabledOverride.withValue(samOverride) {
+                        PagedAttentionKernel.$partitionTargetOverrideForTesting.withValue(
+                            partitionOverride
+                        ) {
+                            PagedSequenceKV.$siblingPromotionBatchedOverride.withValue(
+                                sibPromoteOverride
+                            ) {
+                                CBv2MTPPrelaunchedDraft.$enabledOverride.withValue(
+                                    prelaunchOverride
+                                ) {
+                                    EngineLoopV2.$mtpPromptLookupOverride.withValue(
+                                        promptLookupOverride
+                                    ) {
+                                        EngineLoopV2.$mtpSAMLookupOverride.withValue(
+                                            samLookupOverride
+                                        ) {
+                                            EngineLoopV2.$mtpLookupAgreeOverride.withValue(
+                                                lookupAgreeOverride
+                                            ) {
+                                                EngineLoopV2.$mtpPostVerifySpeculationOverride
+                                                    .withValue(postVerifySpecOverride) {
+                                                        EngineLoopV2.$mtpCertifiedVerifyOverride
+                                                            .withValue(certifiedVerifyOverride) {
+                                                                if let customScope {
+                                                                    customScope(body)
+                                                                } else {
+                                                                    body()
+                                                                }
+                                                            }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.capturedStepTaskLocalScope = nil
+        }
         engineQueue.setSpecific(key: nativePrefixQueueKey, value: 1)
         // MTP: the scheduler consults the loop for 1+k decode assignments.
         // `unowned` is safe (and cycle-free): the loop owns the scheduler
@@ -3203,6 +3294,14 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: The step loop
 
     private func engineStep() {
+        if let scope = capturedStepTaskLocalScope {
+            scope { self.engineStepBody() }
+        } else {
+            engineStepBody()
+        }
+    }
+
+    private func engineStepBody() {
         guard running else { return }
         guard nativeShutdownState?.mayExecute != false else { return }
         nativeShutdownState?.captureStreams()
@@ -3247,7 +3346,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             return true
         }
         guard acquireNativeCommit() else { return }
-        defer { releaseNativeCommit() }
+        defer {
+            flushPendingMTPPostFinalizeOnStepExit(nativeCommitHeld: nativeCommitHeld)
+            releaseNativeCommit()
+        }
         processCancellations(now: stepNow)
         processLeaseExpiry(now: stepNow)
         // Process memory pressure reclaims retained free KV segments.
@@ -3423,6 +3525,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // LAST lease transition of the preemption instant so the fresh
         // prefill window and zeroed watermark survive into the re-prefill.
         if !leasePreemptionsPendingFinalize.isEmpty {
+            flushPendingMTPPostFinalize()
             for id in leasePreemptionsPendingFinalize {
                 resetResidentPrefixPublication(id)
                 if var lease = leasesByID[id] {
@@ -3434,6 +3537,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
 
         guard scheduler.hasWork else {
+            flushPendingMTPPostFinalize()
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
             // rows stay strongly retained by the provider until some future
@@ -3468,13 +3572,17 @@ public final class EngineLoopV2: @unchecked Sendable {
         // Snapshot the waiting set BEFORE plan() so re-admissions (rows this
         // plan moves waiting→running) are distinguishable from continuing
         // running rows in markAdmitted below.
-        let waitingBeforePlan = Set(scheduler.waiting.map(\.id))
+        let waitingBeforePlan =
+            scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
         let plan = scheduler.plan()
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
-        handlePreemptions(plan.preemptions, now: stepNow)
+        if !plan.preemptions.isEmpty {
+            applyPlannedPreemptions(plan.preemptions, now: stepNow)
+        }
         guard !plan.assignments.isEmpty else {
+            flushPendingMTPPostFinalize()
             publishGauges()
             scheduleIdleRecheck()
             return
@@ -3508,6 +3616,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             guard acquireNativeCommit() else { return }
             inFlight = launched
         } catch let refusal as CBv2StepScratchRefusal {
+            flushPendingMTPPostFinalize()
             if !deferStepAfterScratchRefusal(
                 refusal, plan: plan, plannedEnds: plannedEnds,
                 admittedFrom: waitingBeforePlan, now: stepNow, nativeRootMark: nativeMark)
@@ -3518,10 +3627,12 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             guard acquireNativeCommit() else { return }
         } catch {
+            flushPendingMTPPostFinalize()
             handlePagedWriteFailure(
                 error, plan: plan, boundary: boundary, now: stepNow, nativeRootMark: nativeMark)
             guard acquireNativeCommit() else { return }
         }
+        flushPendingMTPPostFinalize()
         attachMTPMeasurement(measurement, to: inFlight, chained: false)
         stepCount += 1
         publishGauges()
@@ -4016,7 +4127,61 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// of unevaluated graph — the DAR-325 bug class (legacy `BatchKVCache`
     /// had exactly this). Empty for caches that vend no inner state (mocks).
     func eagerCacheInnerState(_ caches: [CBv2AttendingLayerCache]) -> [MLXArray] {
-        caches.flatMap { ($0 as? KVCache)?.innerState() ?? [] }
+        var result: [MLXArray] = []
+        result.reserveCapacity(8)
+        var seen = Set<ObjectIdentifier>()
+        seen.reserveCapacity(8)
+        if let bank = cacheProvider as? CBv2LayerCacheBank,
+            let kvs = bank.kvCaches, kvs.count == caches.count,
+            zip(kvs, caches).allSatisfy({ $0 as AnyObject === $1 as AnyObject })
+        {
+            for kv in kvs {
+                let inner = kv.innerState()
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
+            }
+            return result
+        }
+        for cache in caches {
+            if let paged = cache as? PagedLayerCache {
+                let inner = paged.innerState()
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
+            } else if let inner = (cache as? KVCache)?.innerState(), !inner.isEmpty {
+                for arr in inner where seen.insert(ObjectIdentifier(arr)).inserted {
+                    result.append(arr)
+                }
+            }
+        }
+        return result
+    }
+
+    /// Offers the certified greedy head on a single-row sampling prefill chunk
+    /// when nothing reads the full vocabulary logits (`logitDiagnostic`,
+    /// `prefillFrontierCapture`, logprobs, constraints, penalties, bias, or
+    /// stochastic sampling). Models that do not accept or cannot certify
+    /// simply leave the request unfulfilled and return normal logits.
+    func prefillCertifiedTokenRequest(
+        for rec: CBv2ScheduledRequest
+    ) -> CBv2CertifiedTokenRequest? {
+        guard CBv2CertifiedTokenRequest.enabled,
+            logitDiagnostic == nil, prefillFrontierCapture() == nil,
+            rec.request.tokenConstraint == nil,
+            rec.request.reasoningBudget == nil,
+            rec.request.sampling.topLogprobs == 0,
+            rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+            !CBv2MTPVerifyPenalties.appliesAny(rec.request.sampling),
+            rec.request.sampling.logitBias.isEmpty,
+            sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler,
+            let certifying = model as? any CBv2CertifiedTokenModel,
+            certifying.cbv2SupportsCertifiedTokens,
+            certifying.cbv2SupportsPrefillCertifiedTokens
+        else { return nil }
+        return CBv2CertifiedTokenRequest(
+            vocabularySize: certifying.cbv2CertifiedVocabularySize,
+            greedy: [true], temperature: nil, noise: nil)
     }
 
     /// Build one target forward with explicit row-aligned recurrent
@@ -5119,6 +5284,10 @@ public final class EngineLoopV2: @unchecked Sendable {
                 tokens: row.count, packed: false, vision: visionChunk,
                 stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
                 launchNanos: wallStartedNanos)
+            let certified: CBv2CertifiedTokenRequest? =
+                row.samples && !visionChunk
+                ? prefillCertifiedTokenRequest(for: rec)
+                : nil
             if visionChunk, let multimodal {
                 // Vision chunk (contains image spans): the NEW pinned path —
                 // spliced input embeddings + span attention masks. Chunks of
@@ -5139,45 +5308,55 @@ public final class EngineLoopV2: @unchecked Sendable {
                 if (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil
                     || positions != nil
                 {
-                    let forward = try targetForward(
-                        tokens: inputs, caches: caches, ids: [rec.id],
-                        positionIds: positions, requirement: requirement)
+                    let forward = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try targetForward(
+                            tokens: inputs, caches: caches, ids: [rec.id],
+                            positionIds: positions, requirement: requirement)
+                    }
                     output = forward.logits  // already narrowed by targetForward
                     cacheInnerState.append(contentsOf: forward.innerState)
                     recurrentEvaluations.merge(forward.recurrent) { _, _ in
                         preconditionFailure("duplicate recurrent evaluation")
                     }
                 } else {
-                    output = try prefillOutput(
-                        tokens: inputs, inputEmbeddings: nil, caches: caches,
-                        requirement: requirement)
+                    output = try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try prefillOutput(
+                            tokens: inputs, inputEmbeddings: nil, caches: caches,
+                            requirement: requirement)
+                    }
                 }
             }
             cacheInnerState.append(contentsOf: eagerCacheInnerState(caches))
             if row.samples {
-                if logitDiagnostic != nil,
-                    let packet = makeLogitDiagnostic(
-                        logits: output[0], requestID: rec.id,
-                        outputIndex: rec.generatedTokenCount, phase: "prefill",
-                        batchIndex: 0, batchSize: 1,
-                        seedToken: rec.tokens[row.start + row.count - 1],
-                        cacheOffset: diagnosticOffset)
-                {
-                    logitDiagnostics.append(packet)
-                }
-                if let capture = prefillFrontierCapture() {
-                    capture(rec.id, output[0])
-                }
-                prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
-                prefillSampled[rec.id] = sampler.sample(
-                    logits: output,
-                    params: [rec.request.sampling],
-                    requestIDs: [rec.id],
-                    stepIndex: stepCount,
-                    pendingSampledTokens: nil,
-                    rowContext: { [Self.samplerRow(rec)] })
-                if let stepLogprobs = sampler.takeStepLogprobs() {
-                    logprobSegments.append(stepLogprobs)
+                if let certified, let tokens = certified.tokens, let flags = certified.nonFinite {
+                    prefillSampled[rec.id] = tokens
+                    prefillNonFinite[rec.id] = flags
+                    noteCertifiedStep(certified)
+                } else {
+                    if logitDiagnostic != nil,
+                        let packet = makeLogitDiagnostic(
+                            logits: output[0], requestID: rec.id,
+                            outputIndex: rec.generatedTokenCount, phase: "prefill",
+                            batchIndex: 0, batchSize: 1,
+                            seedToken: rec.tokens[row.start + row.count - 1],
+                            cacheOffset: diagnosticOffset)
+                    {
+                        logitDiagnostics.append(packet)
+                    }
+                    if let capture = prefillFrontierCapture() {
+                        capture(rec.id, output[0])
+                    }
+                    prefillNonFinite[rec.id] = CBv2NonFiniteLogits.flags(output)
+                    prefillSampled[rec.id] = sampler.sample(
+                        logits: output,
+                        params: [rec.request.sampling],
+                        requestIDs: [rec.id],
+                        stepIndex: stepCount,
+                        pendingSampledTokens: nil,
+                        rowContext: { [Self.samplerRow(rec)] })
+                    if let stepLogprobs = sampler.takeStepLogprobs() {
+                        logprobSegments.append(stepLogprobs)
+                    }
                 }
             } else {
                 // Cheap handle that forces this chunk's graph (incl. KV
@@ -5625,19 +5804,26 @@ public final class EngineLoopV2: @unchecked Sendable {
         // so consulting scheduler state would expose in-flight KV. MTP verify
         // rows wait for their accept/reject rollback below; every other row is
         // final after the host sync and recurrent commit above.
-        let mtpVerifyIDs = Set(step.mtpRound?.verify?.rows.map(\.id) ?? [])
-        for (id, range) in step.computedRanges
-        where !step.discard.contains(id) && !mtpVerifyIDs.contains(id)
-            && !step.nonFiniteFailures.contains(id)
+        let verifyRows = step.mtpRound?.verify?.rows
+        if step.computedRanges.count == 1, let vRows = verifyRows, vRows.count == 1,
+            step.computedRanges.first?.key == vRows[0].id
         {
-            // A chained-plan preemption may already have detached this row
-            // from `kvStates`, but the finalized step still owns the exact
-            // state through `deferredReleases`. Publish before that fence
-            // releases the pages so the completed prefix remains reusable.
-            let detachedState = step.deferredReleases.first { $0.id == id }?.state
-            publishFinalizedResidentBlocks(
-                requestID: id, safeComputedEnd: range.upperBound,
-                state: detachedState)
+            // Single-stream continuing MTP verify round: no non-verify row to publish.
+        } else {
+            let mtpVerifyIDs = verifyRows.map { Set($0.map(\.id)) } ?? Set<CBv2RequestID>()
+            for (id, range) in step.computedRanges
+            where !step.discard.contains(id) && !mtpVerifyIDs.contains(id)
+                && !step.nonFiniteFailures.contains(id)
+            {
+                // A chained-plan preemption may already have detached this row
+                // from `kvStates`, but the finalized step still owns the exact
+                // state through `deferredReleases`. Publish before that fence
+                // releases the pages so the completed prefix remains reusable.
+                let detachedState = step.deferredReleases.first { $0.id == id }?.state
+                publishFinalizedResidentBlocks(
+                    requestID: id, safeComputedEnd: range.upperBound,
+                    state: detachedState)
+            }
         }
 
         // Materialize any lazy logprob gathers at this same boundary (they
@@ -5779,7 +5965,8 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 let text = isStopToken ? "" : (detokenizer?.push([token]) ?? "")
                 if let tracking = nativeShutdownState {
-                    guard tracking.beginCommit() else { return }  // fault retains the actual host owner/loan
+                    // Fault retains the actual host owner/loan.
+                    guard tracking.beginCommit() else { return }
                     nativeCommitHeld = true
                     if let hostLoan { tracking.endLoan(hostLoan) }
                 }
@@ -5819,6 +6006,25 @@ public final class EngineLoopV2: @unchecked Sendable {
         // at this same host-sync boundary (their arrays rode the step's
         // asyncEval), AFTER the plain loop above (seed bonus tokens are
         // confirmed there) and BEFORE the fenced frees below.
+        let canDeferTail =
+            CBv2MTPPostVerifyOverlap.enabled
+            && nativeShutdownState == nil
+            && !draining
+            && historicalFailure == nil
+            && step.sampledRows.isEmpty
+            && step.deferredReleases.isEmpty
+            && step.logitDiagnostics.isEmpty
+            && step.attentionMetadata == nil
+            && step.attentionPacket == nil
+            && step.pagedAttentionWork == nil
+            && step.nativePagedMTPWork == nil
+            && step.mimoKeyRangeWork.isEmpty
+            && step.historicalCheckpoints.isEmpty
+            && quantizedStoragePool == nil
+            && deferredMTPFinishes.isEmpty
+            && scheduler.runningCount == 1
+            && scheduler.waitingCount == 0
+        var deferredPostFinalize = false
         if step.mtpRound != nil {
             // MTP has its own existing readbacks; never wait under this lock.
             if nativeCommitHeld {
@@ -5828,11 +6034,16 @@ public final class EngineLoopV2: @unchecked Sendable {
             if nativeShutdownState != nil {
                 nativeRetirementBoundaryForTesting?("beforeMTPFinalization", step)
             }
-            CBv2StepProfiler.time("v2.mtp.finalize") { finalizeMTPRound(step) }
+            deferredPostFinalize = CBv2StepProfiler.time("v2.mtp.finalize") {
+                finalizeMTPRound(step, allowDeferPostFinalize: canDeferTail)
+            }
             if let tracking = nativeShutdownState {
                 guard tracking.beginCommit() else { return }
                 nativeCommitHeld = true
             }
+        }
+        if deferredPostFinalize {
+            return
         }
         mtp?.recordCommittedDecodeBaseline(
             measurement: step.mtpMeasurement, completedAtNanos: readbackDoneNanos,
@@ -6011,23 +6222,35 @@ public final class EngineLoopV2: @unchecked Sendable {
     private func refreshProgressLeases(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
         for id in step.participants {
             guard let rec = scheduler.record(for: id) else { continue }
-            if var lease = leasesByID[id] {
-                lease.recordProgress(
-                    now: now,
-                    computedTokens: rec.numComputedTokens,
-                    generatedTokens: rec.generatedTokenCount)
-                leasesByID[id] = lease
-            }
-            // Publish the reconciled usage once tokens start flowing (prompt
-            // count with zero completion was already seeded at enqueue, so a
-            // still-prefilling row needs no lock traffic here).
-            if rec.generatedTokenCount > 0 {
-                setUsageSnapshot(
-                    id,
-                    CBv2Usage(
-                        promptTokens: rec.request.promptTokens.count,
-                        completionTokens: rec.generatedTokenCount))
-            }
+            refreshProgressLease(
+                id: id,
+                promptTokens: rec.request.promptTokens.count,
+                computedTokens: rec.numComputedTokens,
+                generatedTokens: rec.generatedTokenCount,
+                now: now)
+        }
+    }
+
+    func refreshProgressLease(
+        id: CBv2RequestID, promptTokens: Int, computedTokens: Int, generatedTokens: Int,
+        now: ContinuousClock.Instant
+    ) {
+        if var lease = leasesByID[id] {
+            lease.recordProgress(
+                now: now,
+                computedTokens: computedTokens,
+                generatedTokens: generatedTokens)
+            leasesByID[id] = lease
+        }
+        // Publish the reconciled usage once tokens start flowing (prompt
+        // count with zero completion was already seeded at enqueue, so a
+        // still-prefilling row needs no lock traffic here).
+        if generatedTokens > 0 {
+            setUsageSnapshot(
+                id,
+                CBv2Usage(
+                    promptTokens: promptTokens,
+                    completionTokens: generatedTokens))
         }
     }
 
@@ -6395,15 +6618,16 @@ public final class EngineLoopV2: @unchecked Sendable {
                             hybridPublicationKV(
                                 donor.rows, requestID: intent.requestID,
                                 promptCount: promptCount, bytes: donor.bytes)
+                        },
+                        completion: { [self] in
+                            engineQueue.async { [self] in
+                                pendingDonationReleaseCount -= 1
+                                barrier.finish(backend: backend)
+                                publishGauges()
+                                completeDrainIfReady()
+                            }
                         }
-                    ) { [self] in
-                        engineQueue.async { [self] in
-                            pendingDonationReleaseCount -= 1
-                            barrier.finish(backend: backend)
-                            publishGauges()
-                            completeDrainIfReady()
-                        }
-                    }
+                    )
                 }
                 return true
             }
@@ -6823,6 +7047,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         default:
             return .terminal(cause: cause, message: cause.diagnostic)
         }
+    }
+
+    func applyPlannedPreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
+        flushPendingMTPPostFinalize()
+        handlePreemptions(ids, now: now)
     }
 
     private func handlePreemptions(_ ids: [CBv2RequestID], now: ContinuousClock.Instant) {
@@ -7342,10 +7571,12 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     static func positionOffset(_ state: [CBv2SequenceKV?]) -> Int {
-        guard let row = state.compactMap({ $0 }).first else {
-            preconditionFailure("CBv2 position state has no owning attention row")
+        for slot in state {
+            if let row = slot {
+                return row.absoluteOffset
+            }
         }
-        return row.absoluteOffset
+        preconditionFailure("CBv2 position state has no owning attention row")
     }
 
     // MARK: Watchdog (engine health signal)

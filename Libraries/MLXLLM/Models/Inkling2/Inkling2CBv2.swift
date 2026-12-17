@@ -463,9 +463,11 @@ final class Inkling2EngineStepState: Inkling2StepState {
                 asyncEval(roots)
             }
         }
-        if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
-            GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+        if isLongPrefill {
+            let limits =
+                Inkling2Model.prefillCommandBufferLimits
+                ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+            GPU.withCommandBufferLimits(limits, submit)
         } else {
             submit()
         }
@@ -591,11 +593,10 @@ extension Inkling2Model {
                 }
                 return res
             }
-            if let limits = Self.prefillCommandBufferLimits {
-                return GPU.withCommandBufferLimits(limits, flushRemaining)
-            }
-            return GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), flushRemaining)
+            let limits =
+                Self.prefillCommandBufferLimits
+                ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+            return GPU.withCommandBufferLimits(limits, flushRemaining)
         }
         return runModel()
     }
@@ -788,6 +789,10 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let mtpCommandBufferOperations = commandBufferOperations(
         Inkling2Env.raw(mtpCommandBufferOperationsKey))
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Self.prefillCommandBufferLimits
+    }
+
     static var prefillCommandBufferOperationsKey: String {
         Inkling2PrefillSwitches.prefillCommandBufferOperationsKey
     }
@@ -803,5 +808,24 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+}
+
+extension Inkling2Model: CBv2MTPDynamicTreeVerifying {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        let text = configuration.text
+        let headDim = text.headDim
+        let gqa = text.kvHeads > 0 ? text.attentionHeads / text.kvHeads : Int.max
+        return (rows == 3 || rows == 4)
+            && Inkling2SiblingVerify.enabled
+            && Inkling2DecodeSwitches.paged8Active
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
+            && headDim % 32 == 0
+            && gqa <= 8
+            && text.relativeDimensions <= Inkling2PagedAttention.maximumRelativeDim
+            && Inkling2PagedAttention.split8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
+            && Inkling2PagedAttention.sequential8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
     }
 }

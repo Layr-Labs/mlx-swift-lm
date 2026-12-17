@@ -13,6 +13,10 @@ import MLX
 public protocol CBv2CertifiedTokenModel: AnyObject {
     /// False keeps every step on the full product (the model's own switch).
     var cbv2SupportsCertifiedTokens: Bool { get }
+    /// True when the model can also fulfill a single-row greedy certified-token
+    /// offer on a sampling prefill chunk. Defaults to `false` so decode-only
+    /// conformers never receive unfulfillable prefill offers.
+    var cbv2SupportsPrefillCertifiedTokens: Bool { get }
     /// The vocabulary size of the model's logits (the sampler is configured for it before the
     /// forward).
     var cbv2CertifiedVocabularySize: Int { get }
@@ -22,7 +26,19 @@ public protocol CBv2CertifiedTokenModel: AnyObject {
 }
 
 extension CBv2CertifiedTokenModel {
+    public var cbv2SupportsPrefillCertifiedTokens: Bool { false }
     public func cbv2WarmCertifiedTokens() {}
+}
+
+/// Optional, request-owned `[k]` int32 device draft tokens for the current
+/// single-request (`B == 1`) rectangular MTP verification forward.
+/// Position `r` (`0 ..< k`) verifies `draftTokens[r]`; position `k` is the bonus row.
+public enum CBv2MTPVerificationDraftTokens {
+    public struct Value: @unchecked Sendable {
+        public let array: MLXArray
+        public init(_ array: MLXArray) { self.array = array }
+    }
+    @TaskLocal public static var current: Value? = nil
 }
 
 /// One decode forward's offer, set as `current` around the forward. The default sampler makes

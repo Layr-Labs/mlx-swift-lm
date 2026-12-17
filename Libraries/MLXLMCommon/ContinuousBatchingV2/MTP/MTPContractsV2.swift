@@ -656,6 +656,96 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
     ) -> MLXArray
 }
 
+/// Optional post-verify device-outcome speculation for request-stateful drafters.
+/// Right after a round's verify graph is submitted, the drafter can enqueue the
+/// next round's draft directly behind the verify on the GPU using device-computed
+/// acceptance (`accepted = prefix_match(draftTokens, targetTokens)`), eliminating
+/// host round-trip bubbles and hiding drafter latency behind verify completion.
+public protocol CBv2MTPDeviceOutcomeSpeculating: CBv2MTPRequestStatefulDrafter {
+    /// Builds lazy next-round draft outputs directly from the in-flight verify's
+    /// `[1, k+1]` target tokens, `[1, k+1, hidden]` target hidden, and `[1, k]`
+    /// draft tokens. Returns arrays to submit immediately via `asyncEval`.
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]
+
+    /// Confirms the speculated draft once host finalization validates exact acceptance.
+    func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState)
+
+    /// Drops any pending speculation so the next round drafts normally.
+    func dropSpeculation(requestState: any CBv2MTPRequestState)
+
+    /// True when a confirmed zero-copy speculation already covers `depth` and was
+    /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
+    func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
+}
+
+/// A read-only projection of the target features can share the verification
+/// graph. It is never adopted on its own. The device acceptance packet still
+/// orders all selection and writes to drafter state.
+public protocol CBv2MTPEarlyProjecting: CBv2MTPDeviceOutcomeSpeculating {
+    func projectVerifyFeatures(
+        _ hidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> MLXArray?
+
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState, earlyContext: MLXArray?
+    ) -> [MLXArray]
+}
+
+extension CBv2MTPEarlyProjecting {
+    public func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        speculateNextRound(
+            targetTokens: targetTokens, targetHidden: targetHidden, draftTokens: draftTokens,
+            depth: depth, draftDepth: draftDepth, requestState: requestState, earlyContext: nil)
+    }
+}
+
+extension CBv2MTPDeviceOutcomeSpeculating {
+    public func hasConfirmedSpeculation(
+        requestState: any CBv2MTPRequestState, depth: Int
+    ) -> Bool { false }
+}
+
+/// Set by the engine (`DARKBLOOM_INKLING2_PL_SPEC=2`) around `speculateNextRound`
+/// behind a prompt-lookup verify: the drafter speculates only where it can
+/// reproduce the plain next-round draft exactly, and a following lookup round
+/// does not adopt that speculation's context K/V.
+public enum CBv2MTPLookupSpeculation {
+    @TaskLocal public static var exactAfterLookup = false
+}
+
+/// Per-round sibling verification state propagated from `EngineLoopV2` to
+/// block drafters so drafting (`draftBlock` / `finishDraft`) and post-verify
+/// speculation (`speculateNextRound`) stay synchronized with the engine's
+/// actual per-round execution gate (including `paged8Active` and storage
+/// `supportsSiblingVerification`).
+public enum CBv2MTPSiblingVerifySpeculation {
+    /// Whether the upcoming round is eligible for dynamic sibling verification
+    /// (false disables RowSkip sibling forks so slot `k - 1` is not wasted on
+    /// an unverified tree branch).
+    @TaskLocal public static var roundAllowsSiblingDraft = true
+    /// Whether the in-flight verification step behind `speculateNextRound`
+    /// actually bound a sibling verification flag (`verify.hasSiblingFlag`).
+    @TaskLocal public static var verifyUsedSiblingFlag = false
+}
+
+/// Optional bypass for request-stateful drafters when an external proposal
+/// (e.g. prompt lookup) supplies the round's draft tokens: records the seed
+/// feature row and staged depth without launching drafter GPU work, keeping
+/// persistent target-feature history exact for subsequent drafter rounds.
+public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
+    func stageExternalDraftRound(
+        seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> Bool
+}
+
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
 /// given draft index `step`'s draft logits `[rows, vocab]` for the round's
 /// rows in order, each sampled row's proposal is the keyed race the target's
@@ -1088,6 +1178,8 @@ public struct CBv2MTPMetrics: Sendable {
     /// Seed steps (eligible rows that decoded eagerly with hidden capture
     /// to establish the drafter carry — no drafts yet).
     public var seedSteps: Int = 0
+    /// Per-round seed counter (matches `roundAudits` granularity).
+    public var seedRounds: Int = 0
     /// Nonblocking assistant graph submissions before target verification.
     public var earlyDraftSubmissions: Int = 0
     /// Cohort draft steps built as shared launches (`draftRowsStep`).
@@ -1127,6 +1219,8 @@ public struct CBv2MTPMetrics: Sendable {
     public var costInputs: [CBv2MTPCostInput] = []
     /// Sum of measured wall time for cost-eligible speculative rounds.
     public var totalRoundWallTimeNanos: UInt64 = 0
+    /// Bounded ring buffer of per-round audit records.
+    public var roundAudits = CBv2MTPRoundAuditLog()
 
     public init() {}
 
@@ -1137,5 +1231,45 @@ public struct CBv2MTPMetrics: Sendable {
     /// Mean accepted drafts per round (nil before any round).
     public var meanAcceptedPerRound: Double? {
         rounds > 0 ? Double(acceptedTokens) / Double(rounds) : nil
+    }
+}
+
+public struct CBv2MTPRoundAuditRecord: Sendable, Equatable {
+    public static let retainedRecordCap = 8192
+    public var requestID: UInt64
+    public var drafted: Int
+    public var accepted: Int
+    public var committed: Int
+    public init(requestID: UInt64, drafted: Int, accepted: Int, committed: Int) {
+        self.requestID = requestID
+        self.drafted = drafted
+        self.accepted = accepted
+        self.committed = committed
+    }
+}
+
+public struct CBv2MTPRoundAuditLog: Sendable {
+    private var storage: [CBv2MTPRoundAuditRecord] = []
+    private var head = 0
+    public private(set) var dropped: UInt64 = 0
+
+    public var capacity: Int { CBv2MTPRoundAuditRecord.retainedRecordCap }
+    public var count: Int { storage.count }
+
+    public init() {}
+
+    public mutating func append(_ record: CBv2MTPRoundAuditRecord) {
+        if storage.count < capacity {
+            storage.append(record)
+            return
+        }
+        storage[head] = record
+        head = (head + 1) % capacity
+        dropped &+= 1
+    }
+
+    public var records: [CBv2MTPRoundAuditRecord] {
+        guard head > 0 else { return storage }
+        return Array(storage[head...]) + Array(storage[..<head])
     }
 }

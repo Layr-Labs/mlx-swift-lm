@@ -322,6 +322,7 @@ public enum Inkling2PagedAttention {
         /// the plan's partitions per row and its row count.
         let rowInfo: MLXArray
         private let siblingFlagAnchor: MLXArray?
+        var hasSiblingFlag: Bool { siblingFlagAnchor != nil }
         let maxPartitions: Int
         /// Arrival counters and partition states of the fused kernel, shared by
         /// the plan's calls (which run one after another on one stream).
@@ -649,6 +650,10 @@ public enum Inkling2PagedAttention {
             simdgroupsPerBlock: psub)
         if case .segmentBuckets(let buckets) = cache.storage {
             precondition(
+                !plan.hasSiblingFlag,
+                "Inkling2PagedAttention: sibling verification requires unbucketed paged storage (not .segmentBuckets)"
+            )
+            precondition(
                 l <= splitMaximumQueries && kernel != .prefill && kernel != .sequential,
                 "bucketed segments serve decode and verification calls")
             return attendBuckets(
@@ -761,6 +766,10 @@ public enum Inkling2PagedAttention {
         } else {
             passPSUB = 1
         }
+        precondition(
+            !plan.hasSiblingFlag || passPSUB == 8,
+            "Inkling2PagedAttention: sibling verification requires an 8-simdgroup paged8 pass (psub == 8), got pass=\(pass) psub=\(passPSUB)"
+        )
         let threads = 32 * blocks * passPSUB
         // A fresh prompt contained in its window reads all keys and values from
         // the current chunk; full tiles also avoid missing query-head lanes.

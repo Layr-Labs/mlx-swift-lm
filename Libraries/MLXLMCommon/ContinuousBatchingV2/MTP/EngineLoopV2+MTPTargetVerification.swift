@@ -2,7 +2,22 @@
 //
 // Target-authoritative scoring strategies for one known MTP draft chain.
 
+import Foundation
 import MLX
+import MLXFast
+
+private let cbv2MTPJoinTokensEnabled: Bool = CBv2MTPEnv.bool(
+    "DARKBLOOM_INKLING2_MTP_JOIN_TOKENS", default: false)
+
+/// Fuses `[seed (1,1), drafts (1,k)]` int32 concat into a single tiny kernel.
+let cbv2MTPJoinSeedDraftKernel = MLXFast.metalKernel(
+    name: "cbv2_mtp_join_seed_draft",
+    inputNames: ["seed", "drafts"],
+    outputNames: ["tokens"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        tokens[i] = (i == 0u) ? seed[0] : drafts[i - 1u];
+        """)
 
 extension EngineLoopV2 {
 
@@ -37,9 +52,11 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver
+        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
+        driver mtp: CBv2MTPRoundDriver
     ) throws -> (
-        scores: MLXArray, accept: MLXArray?, hidden: MLXArray, constraintLogits: MLXArray?,
+        scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
+        constraintLogits: MLXArray?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
         policyTopTwo: (ids: MLXArray, values: MLXArray)?,
         cacheInnerState: [MLXArray],
@@ -48,6 +65,7 @@ extension EngineLoopV2 {
         logprobs: CBv2Logprobs.Gathered?
     ) {
         precondition(!columns.isEmpty, "CBv2 MTP: target verification requires a seed column")
+        let verifyWidth = draftBlock.map { 1 + $0.dim(1) } ?? columns.count
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
         // opted-in free span are scored on the masked window below.
@@ -119,22 +137,23 @@ extension EngineLoopV2 {
                 }
             ? rows.map { $0.rec.request.promptTokens[...] } : []
         let penaltyDrafts: MLXArray? =
-            penaltyOutputs != nil && columns.count > 1
-            ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
-        let verifyParams = rows.map(\.rec.request.sampling)
-        let verifyIDs = rows.map(\.rec.id)
+            penaltyOutputs != nil && verifyWidth > 1
+            ? (draftBlock ?? concatenated(Array(columns.dropFirst()), axis: 1)) : nil
+        let verifyParams = useTargetPrefix ? rows.map(\.rec.request.sampling) : []
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
             ? sampler as? any CBv2FreeSpanSampler : nil
+        let verifyIDs = (useTargetPrefix || spanSampler != nil) ? rows.map(\.rec.id) : []
         // Per-request output-step index of window position 0: the seed token
         // (already confirmed output) was drawn at index base-1, so position j
         // of the window is output index base + j.
-        let verifyStepBases = rows.map(\.rec.generatedTokenCount)
+        let verifyStepBases =
+            (useTargetPrefix || logitDiagnostic != nil) ? rows.map(\.rec.generatedTokenCount) : []
         // Typical acceptance rides the target-prefix path only: an all-greedy
         // batch keeps the argmax packet, and rounds without drafts have no
         // position to decide.
         let typicalDelta: Float? = {
-            guard useTargetPrefix, columns.count > 1,
+            guard useTargetPrefix, verifyWidth > 1,
                 case .typical(let delta) = mtp.config.acceptance
             else { return nil }
             return delta
@@ -200,7 +219,7 @@ extension EngineLoopV2 {
                     logits: logits[batchIndex, localColumn], requestID: row.rec.id,
                     outputIndex: verifyStepBases[batchIndex] + column, phase: phase,
                     batchIndex: batchIndex, batchSize: rows.count, column: column,
-                    verificationWidth: columns.count, draftDepth: columns.count - 1,
+                    verificationWidth: verifyWidth, draftDepth: verifyWidth - 1,
                     seedToken: row.carry?.token, cacheOffset: diagnosticOffsets[batchIndex],
                     policyTopTwo: retainedTopTwo)
                 {
@@ -214,7 +233,7 @@ extension EngineLoopV2 {
             case .serialTarget: false
             case .rectangular, .rectangularExact: true
             case .automatic:
-                columns.count * columns[0].dim(0) <= mtp.config.maxAutomaticRectangularTokens
+                verifyWidth * columns[0].dim(0) <= mtp.config.maxAutomaticRectangularTokens
             }
 
         // A recurrent target may only verify rectangularly through the
@@ -251,7 +270,13 @@ extension EngineLoopV2 {
         // verification for a cache that does not conform, and MUST NOT trap").
         var serializingCaches: [CBv2MTPRectangularSerializing] = []
         if useRectangular {
-            serializingCaches = caches.compactMap { $0 as? CBv2MTPRectangularSerializing }
+            if let bank = cacheProvider as? CBv2LayerCacheBank,
+                let cached = bank.serializingCaches, cached.count == caches.count
+            {
+                serializingCaches = cached
+            } else {
+                serializingCaches = caches.compactMap { $0 as? CBv2MTPRectangularSerializing }
+            }
             if serializingCaches.count != caches.count {
                 if mtp.usesRequestStatefulDrafter, recurrentModel != nil {
                     preconditionFailure(
@@ -265,13 +290,21 @@ extension EngineLoopV2 {
         mtp.recordVerificationStrategy(rectangular: useRectangular)
 
         if !useRectangular {
+            precondition(
+                CBv2MTPSiblingVerifyFlag.current == nil,
+                "CBv2 sibling verification requires rectangular exact recurrent target verification"
+            )
+            let serialColumns: [MLXArray] =
+                draftBlock.map { d in
+                    [columns[0]] + (0 ..< d.dim(1)).map { d[0..., $0 ..< $0 + 1] }
+                } ?? columns
             var scoreColumnsAccum: [MLXArray] = []
             var acceptColumnsAccum: [MLXArray] = []
             var nonFiniteColumns: [MLXArray] = []
             var hiddenColumns: [MLXArray] = []
-            scoreColumnsAccum.reserveCapacity(columns.count)
-            hiddenColumns.reserveCapacity(columns.count)
-            for (columnIndex, column) in columns.enumerated() {
+            scoreColumnsAccum.reserveCapacity(serialColumns.count)
+            hiddenColumns.reserveCapacity(serialColumns.count)
+            for (columnIndex, column) in serialColumns.enumerated() {
                 let nativePagedWork = CBv2NativePagedMTPWork.current
                 let columnWork = try nativePagedWork?.prepareColumn(columnIndex)
                 precondition(column.dim(1) == 1, "CBv2 MTP: serial target column must have L=1")
@@ -322,8 +355,8 @@ extension EngineLoopV2 {
                 // Column c scores the draft at column c + 1; the bonus column
                 // has no draft to decide.
                 let columnDrafts: MLXArray? =
-                    typicalDelta != nil && columnIndex + 1 < columns.count
-                    ? columns[columnIndex + 1] : nil
+                    typicalDelta != nil && columnIndex + 1 < serialColumns.count
+                    ? serialColumns[columnIndex + 1] : nil
                 let scored = scoreColumns(
                     output.logits, columnOffset: columnIndex, drafts: columnDrafts)
                 let columnScores = scored.scores
@@ -377,11 +410,42 @@ extension EngineLoopV2 {
                     cache.mtpBatchesRectangularColumnsAsRows = false
                 }
             }
-            let tokens = concatenated(columns, axis: 1)
+            let tokens: MLXArray
+            if let db = draftBlock, cbv2MTPJoinTokensEnabled,
+                columns[0].ndim == 2, columns[0].dim(0) == 1, columns[0].dim(1) == 1,
+                columns[0].dtype == .int32, db.ndim == 2, db.dim(0) == 1, db.dtype == .int32
+            {
+                let w = 1 + db.dim(1)
+                tokens =
+                    cbv2MTPJoinSeedDraftKernel(
+                        [columns[0], db], grid: (w, 1, 1), threadGroup: (min(w, 32), 1, 1),
+                        outputShapes: [[1, w]], outputDTypes: [.int32])[0]
+            } else {
+                tokens =
+                    draftBlock.map { concatenated([columns[0], $0], axis: 1) }
+                    ?? concatenated(columns, axis: 1)
+            }
             // A native paged rectangular step plans the whole window as one
             // attention owner; its reads must finish construction before sealing.
             let nativePagedWork = CBv2NativePagedMTPWork.current
             let windowWork = try nativePagedWork?.prepareWindow()
+            // Every position of this window is scored by the plain argmax and
+            // nothing else reads its logits: offer the model the certified
+            // head when explicitly opted in (`DARKBLOOM_CBV2_MTP_CERTIFIED_VERIFY=1`).
+            let certified: CBv2CertifiedTokenRequest? = {
+                guard Self.mtpCertifiedVerifyEnabled,
+                    CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
+                    !useTargetPrefix, spanSampler == nil, !hasConstraints, logprobK == 0,
+                    logitDiagnostic == nil, !mtp.usesMarginalPolicy,
+                    (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil,
+                    let certifying = model as? any CBv2CertifiedTokenModel,
+                    certifying.cbv2SupportsCertifiedTokens
+                else { return nil }
+                return CBv2CertifiedTokenRequest(
+                    vocabularySize: certifying.cbv2CertifiedVocabularySize,
+                    greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
+                    temperature: nil, noise: nil)
+            }()
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -403,16 +467,34 @@ extension EngineLoopV2 {
                     rows: rows,
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
+                let verifyDrafts: CBv2MTPVerificationDraftTokens.Value?
+                if certified != nil, tokens.dim(0) == 1 {
+                    if let db = draftBlock, db.ndim == 2, db.dim(0) == 1, db.dim(1) > 0,
+                        db.dtype == .int32
+                    {
+                        verifyDrafts = .init(db.reshaped([db.dim(1)]))
+                    } else if tokens.dim(1) > 1, tokens.dtype == .int32 {
+                        verifyDrafts = .init(tokens[0, 1...])
+                    } else {
+                        verifyDrafts = nil
+                    }
+                } else {
+                    verifyDrafts = nil
+                }
                 output = try SwitchGLUSortScope.$minimumAssignments.withValue(
                     mtp.drafter.verifySortMinimumAssignments
                 ) {
                     try withQwen4PositionScope(
                         ids: rows.map(\.rec.id), positionIds: positionIds
                     ) {
-                        try checkedModelForward(phase: .mtpVerification) {
-                            recurrentModel.forwardWithHiddenCaptured(
-                                tokens: tokens, caches: caches, recurrentState: evaluations,
-                                positionIds: positionIds)
+                        try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
+                            try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                try checkedModelForward(phase: .mtpVerification) {
+                                    recurrentModel.forwardWithHiddenCaptured(
+                                        tokens: tokens, caches: caches, recurrentState: evaluations,
+                                        positionIds: positionIds)
+                                }
+                            }
                         }
                     }
                 }
@@ -429,6 +511,9 @@ extension EngineLoopV2 {
                     recurrent[row.rec.id] = [evaluation]
                 }
             } else {
+                precondition(
+                    CBv2MTPSiblingVerifyFlag.current == nil,
+                    "CBv2 sibling verification requires recurrent capture-verify target")
                 output = try SwitchGLUSortScope.$minimumAssignments.withValue(
                     mtp.drafter.verifySortMinimumAssignments
                 ) {
@@ -442,37 +527,47 @@ extension EngineLoopV2 {
             }
             if hasConstraints { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
-            // Flag the model's logits before a host sampler sees them.
-            nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
-            if mtp.usesRequestStatefulDrafter {
-                guard let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding else {
-                    preconditionFailure(
-                        "CBv2 request-stateful rectangular MTP target lacks top-two provider")
-                }
-                let batch = output.logits.dim(0)
-                let width = output.logits.dim(1)
-                let vocabulary = output.logits.dim(2)
-                let flat = output.logits.reshaped([1, batch * width, vocabulary])
-                let topTwo = provider.cbv2MTPTopTwo(flat)
-                policyTopTwo = (
-                    topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
-                    topTwo.values.reshaped([batch, width, 2]).asType(.float32)
-                )
-            }
-            if useTargetPrefix || spanSampler != nil {
-                let drafts: MLXArray? =
-                    typicalDelta != nil
-                    ? concatenated(Array(columns.dropFirst()), axis: 1) : nil
-                let scored = scoreColumns(output.logits, columnOffset: 0, drafts: drafts)
-                scores = scored.scores
-                accept = scored.accept
-            } else if let policyTopTwo {
-                scores = policyTopTwo.ids[0..., 0..., 0]
+            if let certified, let targets = certified.tokens, let flags = certified.nonFinite {
+                // `output.logits` is a placeholder; tokens and flags are the
+                // full product's 1D `[B * W]` int32 arrays. Defer invalidation
+                // so `mtpBuildVerifyGraph` fuses invalidation + packet concat into 1 op.
+                scores = targets
+                nonFinite = flags
             } else {
-                scores = argMax(output.logits, axis: -1).asType(.int32)
+                // Flag the model's logits before a host sampler sees them.
+                nonFinite = stepNonFiniteFlags(output.logits, keptAxes: 2)
+                if mtp.usesRequestStatefulDrafter {
+                    if let provider = mtp.model as? any CBv2MTPPolicyTopTwoProviding {
+                        let batch = output.logits.dim(0)
+                        let width = output.logits.dim(1)
+                        let vocabulary = output.logits.dim(2)
+                        let flat = output.logits.reshaped([1, batch * width, vocabulary])
+                        let topTwo = provider.cbv2MTPTopTwo(flat)
+                        policyTopTwo = (
+                            topTwo.ids.reshaped([batch, width, 2]).asType(.int32),
+                            topTwo.values.reshaped([batch, width, 2]).asType(.float32)
+                        )
+                    } else if mtp.usesMarginalPolicy {
+                        preconditionFailure(
+                            "CBv2 request-stateful rectangular MTP target lacks top-two provider")
+                    }
+                }
+                if useTargetPrefix || spanSampler != nil {
+                    let drafts: MLXArray? =
+                        typicalDelta != nil
+                        ? (draftBlock ?? concatenated(Array(columns.dropFirst()), axis: 1)) : nil
+                    let scored = scoreColumns(output.logits, columnOffset: 0, drafts: drafts)
+                    scores = scored.scores
+                    accept = scored.accept
+                } else if let policyTopTwo {
+                    scores = policyTopTwo.ids[0..., 0..., 0]
+                } else {
+                    scores = argMax(output.logits, axis: -1).asType(.int32)
+                }
+                captureDiagnostics(
+                    output.logits, columnOffset: 0, phase: "rectangular_verify",
+                    topTwo: policyTopTwo)
             }
-            captureDiagnostics(
-                output.logits, columnOffset: 0, phase: "rectangular_verify", topTwo: policyTopTwo)
             hidden = output.lastHidden
             // Draft-head shortlist (rectangular only; the serial oracle stays
             // byte-identical to the shipped path): each verify position's
@@ -493,9 +588,18 @@ extension EngineLoopV2 {
         let logprobs = windowLogits.map {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
-        scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+        let deferredNonFinite: MLXArray?
+        if windowLogits == nil && shortlist == nil && accept == nil
+            && scores.ndim == 1 && scores.dtype == .int32
+            && nonFinite.ndim == 1 && nonFinite.dtype == .int32
+        {
+            deferredNonFinite = nonFinite
+        } else {
+            scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+            deferredNonFinite = nil
+        }
         return (
-            scores, accept, hidden, constraintLogits, shortlist, policyTopTwo,
+            scores, deferredNonFinite, accept, hidden, constraintLogits, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs
         )

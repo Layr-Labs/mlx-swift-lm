@@ -1,0 +1,81 @@
+import Foundation
+import MLX
+import MLXLMCommon
+
+/// A row limit affects expert work and acceptance, never target values in live rows.
+enum Inkling2RowSkip {
+    static func parseBoolEnv(
+        _ name: String, default fallback: Bool,
+        environment: [String: String] = Inkling2Env.current
+    ) -> Bool {
+        Inkling2Env.bool(name, default: fallback, environment: environment)
+    }
+
+    private static let envEnabled: Bool = parseBoolEnv(
+        "DARKBLOOM_INKLING2_ROW_SKIP", default: false)
+
+    /// Test-only scoped override for `DARKBLOOM_INKLING2_ROW_SKIP`.
+    @TaskLocal static var enabledOverride: Bool? = nil
+
+    static var enabled: Bool {
+        enabledOverride ?? envEnabled
+    }
+
+    private static func parseThreshold(_ name: String) -> Float? {
+        guard let parsed = Inkling2Env.float(name), parsed.isFinite else { return nil }
+        return parsed
+    }
+
+    static let threshold1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T1") ?? 0.25
+    static let threshold2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T2") ?? 0.35
+    static let threshold3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T3") ?? 0.30
+    static let threshold4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_T4") ?? 0.30
+    static let marginal1: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M1") ?? 0.00
+    static let marginal2: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M2") ?? 0.00
+    static let marginal3: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M3") ?? 0.00
+    static let marginal4: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_M4") ?? 0.00
+    static let tailAlpha: Float = parseThreshold("DARKBLOOM_INKLING2_ROW_SKIP_TAIL_ALPHA") ?? 0.0
+    static let gateDeadSteps: Bool = parseBoolEnv(
+        "DARKBLOOM_INKLING2_ROW_SKIP_GATE_STEPS", default: true)
+    static let markovProbGateEnabled: Bool = parseBoolEnv(
+        "DARKBLOOM_INKLING2_ROW_SKIP_EARLY_EXIT", default: true)
+    static var threshold: Float { threshold2 }
+
+    private final class Constants: @unchecked Sendable {
+        let one = MLXArray([Float(1)])
+        let oneRow = MLXArray([Int32(1)])
+        let three = MLXArray([Int32(3)])
+        let four = MLXArray([Int32(4)])
+        let five = MLXArray([Int32(5)])
+        let unlimited = MLXArray([Int32(1 << 20)])
+        // `[flag, candidate token, candidate p bits, candidate mode]`: no candidate, mode 0 (off).
+        let emptySibling = MLXArray([Int32(0), Int32(-1), Int32(0), Int32(0)])
+        init() { eval(one, oneRow, three, four, five, unlimited, emptySibling) }
+    }
+    private static let constants = Constants()
+    static var one: MLXArray { constants.one }
+    static var oneRow: MLXArray { constants.oneRow }
+    static var three: MLXArray { constants.three }
+    static var four: MLXArray { constants.four }
+    static var five: MLXArray { constants.five }
+    static var unlimited: MLXArray { constants.unlimited }
+    static var emptySibling: MLXArray { constants.emptySibling }
+    static var current: MLXArray? { enabled ? CBv2MTPVerificationRowLimit.current?.array : nil }
+    static var rows: MLXArray {
+        enabled ? (CBv2MTPVerificationRowLimit.current?.array ?? unlimited) : unlimited
+    }
+
+    static func routingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
+        guard enabled else { return inputs }
+        var result = inputs
+        result.append(rows)
+        return result
+    }
+}
+
+struct Inkling2DSparkRowSelection {
+    let ids: MLXArray
+    let probability: MLXArray
+    let rowCount: MLXArray
+    let siblingState: MLXArray?
+}

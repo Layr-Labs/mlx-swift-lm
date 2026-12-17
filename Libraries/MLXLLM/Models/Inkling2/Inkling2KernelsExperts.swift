@@ -51,8 +51,10 @@ extension Inkling2Kernels {
     /// Unlimited live-row sentinel (`1 << 20`, never truncating any valid `ROWS` in `1...1024`).
     /// Always passing one scalar keeps a single Metal PSO across all grouped expert kernels.
     static func liveRowsScalar(allowSkip: Bool = true) -> MLXArray {
-        _ = allowSkip
-        return unlimitedLiveRows
+        guard allowSkip, Inkling2RowSkip.enabled, Inkling2Diagnostics.section == nil,
+            let limit = CBv2MTPVerificationRowLimit.current?.array
+        else { return unlimitedLiveRows }
+        return limit
     }
 
     private static func expertRoutingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
@@ -5165,7 +5167,8 @@ extension Inkling2Kernels {
                 let mxPlane = isMx && moeBit4 ? Inkling2MXPlane.decode(down.weight) : nil
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? down.weight
-                let skipZ = false
+                let skipZ =
+                    skipDeadZero && Self.expertSkipDeadZeroEnabled && Inkling2RowSkip.enabled
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + layoutFlags,
                     dtype: x.dtype, weightType: down.weight.dtype,

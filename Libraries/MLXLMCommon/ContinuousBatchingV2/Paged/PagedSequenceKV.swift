@@ -498,6 +498,155 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         // overwritten before they can re-enter any attendable range.
     }
 
+    /// True when this row's backing storage can execute dynamic-tree sibling
+    /// verification for an upcoming `tokens`-token verification window and
+    /// compact the winning sibling branch via `promoteSiblingBranch(span:)`.
+    /// Rejects quantized KV groups and rows whose live segments (plus any new
+    /// pages that appending `tokens` may allocate) exceed
+    /// `PagedLayerCache.modelAttentionMaximumBindings`.
+    public func supportsSiblingVerification(appending tokens: Int) -> Bool {
+        guard groupKey.quantization == nil else { return false }
+        let group = pool.group(groupKey)
+        guard let layout = group.segmentLayout else { return true }
+        let pageSize = pool.config.pageSize
+        let nextPages = (absoluteOffset + max(0, tokens) + pageSize - 1) / pageSize
+        let effectivePages = ringPages.map { min(nextPages, $0) } ?? nextPages
+        let extraPages = max(0, effectivePages - table.count)
+        var segmentIDs = Set<Int>()
+        segmentIDs.reserveCapacity(PagedLayerCache.modelAttentionMaximumBindings + 1)
+        for page in table {
+            segmentIDs.insert(layout.segmentIndex(page: page))
+            if segmentIDs.count > PagedLayerCache.modelAttentionMaximumBindings {
+                return false
+            }
+        }
+        return segmentIDs.count + extraPages <= PagedLayerCache.modelAttentionMaximumBindings
+    }
+
+    /// Promote the sibling (last physical slot, `absoluteOffset - 1`) into its logical
+    /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
+    /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
+    /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
+    public func promoteSiblingBranch(span: Int) {
+        precondition(
+            groupKey.quantization == nil,
+            "[PagedSequenceKV] promoteSiblingBranch(span:) is not supported on quantized KV groups (native recent buffer would be left stale)"
+        )
+        let srcPos = absoluteOffset - 1
+        let dstPos = absoluteOffset - 1 - span
+        precondition(
+            span >= 1 && dstPos >= baseOffset && dstPos >= oldestValidPosition,
+            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), span \(span), oldestValid \(oldestValidPosition))"
+        )
+        let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
+        let s = pool.config.pageSize
+        let dstLogical = dstPos / s
+        let dstPage = ringPages.map { table[dstLogical % $0] } ?? table[dstLogical]
+        let dstSlot = dstPage * Int32(s) + Int32(dstPos % s)
+        pool.writeTokens(
+            group: groupKey, slots: [dstSlot],
+            keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
+        rollback(span)
+    }
+
+    /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default OFF; 1 = opt-in): promote every
+    /// eligible row of one storage group with one gather and one write over
+    /// all rows' slots (the same transfer kernels and bytes as the per-row
+    /// path), instead of one gather and one write per row.
+    private static let siblingPromotionBatchedFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH", default: false)
+    @TaskLocal public static var siblingPromotionBatchedOverride: Bool? = nil
+    public static var siblingPromotionBatched: Bool {
+        siblingPromotionBatchedOverride ?? siblingPromotionBatchedFromEnvironment
+    }
+
+    /// `promoteSiblingBranch(span:)` for a set of rows. Rows that share a segmented,
+    /// unquantized, symmetric group are copied together: all source slots are
+    /// gathered in one dispatch per segment behind the group's write fence,
+    /// then written to their destination slots; each row then rolls back `span`.
+    /// Every other row takes the per-row path.
+    public static func promoteSiblingBranch(rows: [any CBv2SequenceKV], span: Int) {
+        guard siblingPromotionBatched else {
+            for row in rows { row.promoteSiblingBranch(span: span) }
+            return
+        }
+        var batches:
+            [ObjectIdentifier: (pool: PagedKVPool, key: PagedKVGroupKey, rows: [PagedSequenceKV])] =
+                [:]
+        var order: [ObjectIdentifier] = []
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV, paged.batchedPromotionEligible(span: span)
+            else {
+                row.promoteSiblingBranch(span: span)
+                continue
+            }
+            let id = ObjectIdentifier(paged.pool.group(paged.groupKey))
+            if batches[id] == nil {
+                batches[id] = (paged.pool, paged.groupKey, [])
+                order.append(id)
+            }
+            batches[id]!.rows.append(paged)
+        }
+        for id in order {
+            let batch = batches[id]!
+            if batch.rows.count == 1 {
+                batch.rows[0].promoteSiblingBranch(span: span)
+                continue
+            }
+            var sources: [Int32] = []
+            var targets: [Int32] = []
+            sources.reserveCapacity(batch.rows.count)
+            targets.reserveCapacity(batch.rows.count)
+            for row in batch.rows {
+                let src = row.absoluteOffset - 1
+                let dst = row.absoluteOffset - 1 - span
+                sources.append(row.physicalSlot(position: src))
+                targets.append(row.physicalSlot(position: dst))
+            }
+            let gathered = batch.pool.gatherSlots(group: batch.key, slots: sources)
+            batch.pool.writeTokens(
+                group: batch.key, slots: targets,
+                keys: gathered[0].squeezed(axis: 0), values: gathered[1].squeezed(axis: 0))
+            for row in batch.rows { row.rollback(span) }
+        }
+    }
+
+    /// Synchronize (`eval`) every distinct storage group's `writeFence` for the
+    /// given rows after in-place KV compaction (e.g. `promoteSiblingBranch`),
+    /// ensuring compacted KV writes are visible before prefix-cache publication,
+    /// checkpoint capture, or terminal release.
+    public static func synchronizeWriteFences(rows: [any CBv2SequenceKV]) {
+        var fences: [MLXArray] = []
+        var seen = Set<ObjectIdentifier>()
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV else { continue }
+            let group = paged.pool.group(paged.groupKey)
+            if seen.insert(ObjectIdentifier(group)).inserted {
+                fences.append(group.writeFence)
+            }
+        }
+        if !fences.isEmpty { eval(fences) }
+    }
+
+    /// Unquantized symmetric segmented row outside step-owned attention, whose
+    /// promotion source and destination are resident (gatherRange's checks).
+    func batchedPromotionEligible(span: Int) -> Bool {
+        let dstPos = absoluteOffset - 1 - span
+        return groupKey.quantization == nil && !groupKey.isAsymmetric
+            && !pool.usesStepOwnedAttention
+            && pool.group(groupKey).segmentLayout != nil
+            && span >= 1 && dstPos >= baseOffset
+            && dstPos >= oldestValidPosition
+    }
+
+    /// The pool slot (`page * pageSize + slot`) holding `position`.
+    func physicalSlot(position: Int) -> Int32 {
+        let s = pool.config.pageSize
+        let logical = position / s
+        let page = ringPages.map { table[logical % $0] } ?? table[logical]
+        return page * Int32(s) + Int32(position % s)
+    }
+
     // MARK: - Writes
 
     /// Append `keys`/`values` (`[kvHeads, n, headDim]`) at the current

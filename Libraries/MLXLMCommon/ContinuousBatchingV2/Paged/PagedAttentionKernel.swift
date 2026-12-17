@@ -229,8 +229,14 @@ public enum PagedAttentionKernel {
     /// PTOK to `partitionTokens` — the pre-WS-6.4 behaviour, and the kill
     /// switch. Values above `partitionTargetLimit` are CLAMPED, not
     /// rejected.
-    public static let partitionTargetThreadgroups: Int = partitionTarget(
+    @TaskLocal internal static var partitionTargetOverrideForTesting: Int? = nil
+
+    private static let partitionTargetThreadgroupsFromEnvironment: Int = partitionTarget(
         environment: ProcessInfo.processInfo.environment)
+
+    public static var partitionTargetThreadgroups: Int {
+        partitionTargetOverrideForTesting ?? partitionTargetThreadgroupsFromEnvironment
+    }
 
     /// Environment variable backing `partitionTargetThreadgroups`.
     static let partitionTargetEnvironmentKey = "DARKBLOOM_CBV2_PAGED_PTOK_TARGET"

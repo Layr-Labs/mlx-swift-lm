@@ -478,6 +478,17 @@ public protocol CBv2SequenceKV: AnyObject {
     /// Rollback the last `n` tokens (speculative rejection). Must scrub
     /// un-confirmed tail state so it can never be attended to.
     func rollback(_ n: Int)
+    /// Promote the sibling (physical slot `offset - 1`, logical `pos + s`, `s` = sibling
+    /// slot) into `offset - 1 - span` and retreat the cursor by `span` (`span = k - s`:
+    /// 1 for W=3 `[carry, d0_top1, d0_top2]`, 2 for W=4 `[carry, d0_top1, d1, d0_top2]`,
+    /// 1 for the W=4 depth-1 fork `[carry, d0_top1, d1_top1, d1_top2]`),
+    /// preserving exact KV history when the sibling wins.
+    func promoteSiblingBranch(span: Int)
+    /// True when this row's backing storage can execute dynamic-tree sibling
+    /// verification for an upcoming `tokens`-token verification window and
+    /// compact the winning sibling branch via `promoteSiblingBranch(span:)`.
+    /// Default: `false` (fail-closed for quantized or unsupported storage).
+    func supportsSiblingVerification(appending tokens: Int) -> Bool
 
     // MARK: Speculative (MTP) writes
 
@@ -530,8 +541,16 @@ extension CBv2SequenceKV {
 
     /// Default: fail-safe — unknown row classes never speculate.
     public var supportsSpeculativeWrites: Bool { false }
+    /// Default: fail-closed — only storage rows whose attention pass and
+    /// in-place sibling compaction support dynamic tree verification return
+    /// true (e.g. unquantized, unbucketed `PagedSequenceKV`).
+    public func supportsSiblingVerification(appending tokens: Int) -> Bool { false }
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
+    public func promoteSiblingBranch(span: Int) {
+        preconditionFailure(
+            "promoteSiblingBranch(span:) is not supported by \(type(of: self))")
+    }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }
