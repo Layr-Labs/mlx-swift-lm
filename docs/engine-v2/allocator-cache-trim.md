@@ -1,10 +1,9 @@
 # CBv2 idle allocator cache trim
 
-Status: default off, opt-in through
-`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM` (an on word: `1`, `true`,
-`yes`, `on`, trimmed and case-insensitive). The switch is read once per
-process at first use and is listed in
-[`docs/qwen4-kill-switches.md`](../qwen4-kill-switches.md).
+Status: **default on**, with kill-switch rollback through
+`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM` (`0`, `false`, `no`, `off`, trimmed
+and case-insensitive). The switch is read once per process at first use and is
+listed in [`docs/qwen4-kill-switches.md`](../qwen4-kill-switches.md).
 
 ## Audit summary
 
@@ -60,7 +59,7 @@ process-wide ledger on start and unregisters on stop or deinit.
 
 ## Rollback and scope
 
-Unset or any value other than an on word leaves `idleAllocatorCacheTrimNanos`
+Setting `0`, `false`, `no`, or `off` leaves `idleAllocatorCacheTrimNanos`
 at zero. Registration, busy marking, the idle hook and the retained-segment
 window reset all return before touching the coordinator or MLX, so the idle
 branch runs the parent calls unchanged and the MLX buffer cache is untouched.
@@ -77,10 +76,10 @@ allowlist entry and test.
 
 `Tests/MLXLMTests/CBv2IdleAllocatorCacheTrimTests.swift` covers:
 
-- switch parsing (only on words; trimmed, case-insensitive);
+- switch parsing (default on; `0`/`false`/`no`/`off` disable, trimmed, case-insensitive);
 - the pure ledger: whole-process idle delay, one trim per span, busy engine
   holds back idle siblings, unregister/release windows;
-- off by default: no trim and no new work;
+- default-on arming and explicit `=0` kill-switch rollback: no trim when disabled;
 - once-per-span trim with identical greedy tokens across three requests;
 - co-resident engines: an engine suspended with queued work holds back the
   idle sibling's trim; once both are idle exactly one trim is claimed;

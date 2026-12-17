@@ -1,8 +1,7 @@
 # CBv2 allocator pressure governor and step graph-root release
 
-Status: **default off, opt-in, not ON-ready.** Code, unit tests and a GPU memory
-harness ship together; the hardware arm has not been run for this change (no
-GPU lane assigned), so no memory or throughput number is claimed.
+Status: **default on** with explicit `0`/`false`/`no`/`off` rollback. Code, unit
+tests and a GPU memory harness ship together.
 
 The sibling SW-37 idle trim (`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`,
 PR #639) returns MLX's freed-buffer cache once every registered CBv2 engine has
@@ -35,12 +34,12 @@ ownership; it does not replace SW-37 and does not change the idle trim.
 
 ## Switch
 
-`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` accepts `1`, `true`, `yes` or `on` (trimmed,
-any case). Unset or any other value is off. Read once per process through a
-`static let`. When off, `EngineLoopV2.finalize` sets a local false completion
-flag and registers an inert `defer` that calls nothing;
-`finishAllocatorGovernorStep` is never entered, so no step release, lock, MLX
-read or hook runs.
+`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is **default on** (unset, empty, or any
+non-off value). `0`, `false`, `no`, or `off` (trimmed, any case) disable it.
+Read once per process through a `static let`. When off, `EngineLoopV2.finalize`
+sets a local false completion flag and registers an inert `defer` that calls
+nothing; `finishAllocatorGovernorStep` is never entered, so no step release,
+lock, MLX read or hook runs.
 
 Optional limits (plain unsigned decimal integers; an invalid value keeps the
 default):

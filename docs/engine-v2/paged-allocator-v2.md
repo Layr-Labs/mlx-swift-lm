@@ -1,6 +1,6 @@
-# Paged KV allocator v2 (default off)
+# Paged KV allocator v2 (default on)
 
-Switch: `DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2`. Accepted on values: `1`, `true`, `yes`, `on` (trimmed, any case). Unset and every other value keep the parent allocator byte for byte. The switch is resolved once at segmented `PagedKVPool` construction; fixed-slab pools ignore it.
+Switch: `DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2`. Default on; `0`, `false`, `no`, or `off` (trimmed, any case) roll back to the parent allocator byte for byte. The switch is resolved once at segmented `PagedKVPool` construction; fixed-slab pools ignore it.
 
 ## What the parent allocator does
 
@@ -18,7 +18,7 @@ Switch: `DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2`. Accepted on values: `1`, `true`, `y
 ## Rollback and scope
 
 - Switch off at construction selects the parent `PagedKVFreePages`, parent flat `refCounts`/`generations`, parent `segmentForPage` map and parent placement; no v2 placement, chunk or heap code runs. Fixed-slab pools always use the parent path.
-- The switch is a generic segmented-pool allocator switch, not a model or chip gate: it changes physical placement and host metadata storage, not numerics. It is default off pending GPU/M5 token-parity and throughput qualification. It is not forwarded by the provider yet; d-inference `LaunchAgent` passthrough is a follow-up.
+- The switch is a generic segmented-pool allocator switch, not a model or chip gate: it changes physical placement and host metadata storage, not numerics. It is default on with explicit `0`/`false`/`no`/`off` rollback.
 - Caveat: when no fully free run exists, hole-staying may put non-consecutive local pages of one 16-page partition in the same segment (still one segment binding). Parent would have used the lowest free page elsewhere; either way partition math is unchanged.
 
 ## CPU lab measurements (M3 Ultra host, load 65, 2026-12-16; harness over the actual allocator files, stub layout ranges)

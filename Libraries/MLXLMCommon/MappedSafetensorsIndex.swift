@@ -111,9 +111,17 @@ public struct MappedSafetensorsIndex: Equatable, Sendable {
                 throw MappedSafetensorsError.malformedHeader(
                     "invalid header length \(rawHeaderLength)")
             }
-            let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-            guard let size = (attributes[.size] as? NSNumber)?.intValue else {
-                throw MappedSafetensorsError.fileUnreadable("missing file size")
+            var sb = stat()
+            guard fstat(handle.fileDescriptor, &sb) == 0 else {
+                throw MappedSafetensorsError.fileUnreadable(
+                    "fstat failed: \(String(cString: strerror(errno)))")
+            }
+            guard (sb.st_mode & S_IFMT) == S_IFREG else {
+                throw MappedSafetensorsError.fileUnreadable(
+                    "safetensors path is not a regular file")
+            }
+            guard sb.st_size >= 0, let size = Int(exactly: sb.st_size) else {
+                throw MappedSafetensorsError.fileUnreadable("invalid file size")
             }
             fileSize = size
             guard fileSize >= 8, rawHeaderLength <= UInt64(fileSize - 8) else {

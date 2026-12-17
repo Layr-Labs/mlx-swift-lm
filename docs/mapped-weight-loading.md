@@ -2,10 +2,10 @@
 
 > Last updated: 2026-12-16
 
-`DARKBLOOM_MMAP_WEIGHTS` is an off-by-default SDK loader for safetensors
-checkpoints. Unset, empty, `0`, `off` or any value other than a trimmed,
-case-insensitive `1`, `true`, `yes` or `on` leaves `loadModelCheckpoint(urls:isRead:)`
-on the stock concurrent loader byte for byte.
+`DARKBLOOM_MMAP_WEIGHTS` is a **default-on** SDK loader for safetensors
+checkpoints. Setting `0`, `false`, `no`, or `off` (trimmed, any case) leaves
+`loadModelCheckpoint(urls:isRead:)` on the stock concurrent loader byte for
+byte.
 
 ## Index and mapping
 
