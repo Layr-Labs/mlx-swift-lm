@@ -16,11 +16,11 @@ public struct CBv2EngineProfileConfig: Sendable, Equatable {
     /// Explicit configuration wins over the environment. A configuration with
     /// `enabled == false` forces the profiler off even when the environment
     /// variable is set.
-    public var enabled: Bool
+    public let enabled: Bool
     /// Retained raw samples per phase for percentile summaries. Exact count,
     /// total, min and max keep accumulating after this cap; excess samples are
     /// counted in `droppedPhaseSamples`.
-    public var maxSamplesPerPhase: Int
+    public let maxSamplesPerPhase: Int
 
     public init(
         enabled: Bool = true,
@@ -213,6 +213,7 @@ final class CBv2EngineProfiler: @unchecked Sendable {
     }
 
     let configuration: CBv2EngineProfileConfig
+    private let sampleCapacity: Int
     private var phases: [PhaseState]
     private var eventCounts: [UInt64]
     private var totalDroppedSamples: UInt64 = 0
@@ -227,10 +228,13 @@ final class CBv2EngineProfiler: @unchecked Sendable {
         scopeStartedNanos: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) {
         self.configuration = configuration
+        self.sampleCapacity = min(
+            max(1, configuration.maxSamplesPerPhase),
+            CBv2EngineProfileConfig.maximumSamplesPerPhase)
         self.scopeStartedNanos = scopeStartedNanos
         self.phases = CBv2EngineProfilePhase.allCases.map { _ in
             var state = PhaseState()
-            state.samples.reserveCapacity(configuration.maxSamplesPerPhase)
+            state.samples.reserveCapacity(sampleCapacity)
             return state
         }
         self.eventCounts = Array(repeating: 0, count: CBv2EngineProfileEvent.allCases.count)
@@ -287,7 +291,7 @@ final class CBv2EngineProfiler: @unchecked Sendable {
             if nanos < phases[index].minNanos { phases[index].minNanos = nanos }
             if nanos > phases[index].maxNanos { phases[index].maxNanos = nanos }
         }
-        if phases[index].samples.count < configuration.maxSamplesPerPhase {
+        if phases[index].samples.count < sampleCapacity {
             phases[index].samples.append(nanos)
         } else {
             totalDroppedSamples = Self.saturatingAdd(totalDroppedSamples, 1)
@@ -383,7 +387,7 @@ final class CBv2EngineProfiler: @unchecked Sendable {
             mtp: mtp,
             packedPrefill: packedPrefill,
             bounds: CBv2EngineProfileBounds(
-                maxSamplesPerPhase: configuration.maxSamplesPerPhase,
+                maxSamplesPerPhase: sampleCapacity,
                 droppedPhaseSamples: totalDroppedSamples),
             provenance: .standard)
     }

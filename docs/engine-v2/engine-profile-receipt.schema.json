@@ -200,12 +200,12 @@
         "plannedRows": {
           "type": "integer",
           "minimum": 0,
-          "description": "Scope-local sum of planned assignment rows."
+          "description": "Scope-local sum of planned assignment rows for steps that launched."
         },
         "plannedTokens": {
           "type": "integer",
           "minimum": 0,
-          "description": "Scope-local sum of planned assignment tokens."
+          "description": "Scope-local sum of planned assignment tokens for steps that launched."
         },
         "stepsExecuted": {
           "type": "integer",

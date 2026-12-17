@@ -1336,15 +1336,18 @@ public final class EngineLoopV2: @unchecked Sendable {
             && (model as? CBv2PackedPrefillSteppableModel)?.supportsPackedPrefill == true
     }
 
+    /// Engine-queue-only packed-prefill evidence; never re-enters the queue.
+    func packedPrefillActivityOnEngineQueue() -> CBv2PackedPrefillActivity {
+        CBv2PackedPrefillActivity(
+            isSupported: packedPrefillSupported,
+            rowsExecuted: packedPrefillRowsExecuted,
+            groupsExecuted: packedPrefillGroupsExecuted)
+    }
+
     /// Capability + cumulative execution evidence, as `EngineV2` republishes
     /// it to out-of-module callers.
     func packedPrefillActivity() -> CBv2PackedPrefillActivity {
-        engineQueue.sync {
-            CBv2PackedPrefillActivity(
-                isSupported: packedPrefillSupported,
-                rowsExecuted: packedPrefillRowsExecuted,
-                groupsExecuted: packedPrefillGroupsExecuted)
-        }
+        engineQueue.sync { packedPrefillActivityOnEngineQueue() }
     }
 
     /// Teacher-forced scoring EXECUTION evidence (`teacherForcedTop1`).
@@ -3340,7 +3343,6 @@ public final class EngineLoopV2: @unchecked Sendable {
             beginMTPPlan()
             let plan = scheduler.plan()
             engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
-            noteProfilePlan(plan)
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
                     CBv2StepProfiler.record(
@@ -3390,6 +3392,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                         previous.mtpMeasurement = previousMeasurement
                     }
                     inFlight = next
+                    noteProfilePlan(plan)
                     chainedStepCount += 1
                     stepCount += 1
                     releaseNativeCommit()
@@ -3513,9 +3516,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2StepProfiler.record("v2.plan", seconds: CFAbsoluteTimeGetCurrent() - planStart)
         }
         engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
-        noteProfilePlan(plan)
         handlePreemptions(plan.preemptions, now: stepNow)
         guard !plan.assignments.isEmpty else {
+            engineProfiler.noteProfileEvent(.planEmpty)
             publishGauges()
             scheduleIdleRecheck()
             return
@@ -3570,6 +3573,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 error, plan: plan, boundary: boundary, now: stepNow, nativeRootMark: nativeMark)
             guard acquireNativeCommit() else { return }
         }
+        if inFlight != nil { noteProfilePlan(plan) }
         attachMTPMeasurement(measurement, to: inFlight, chained: false)
         stepCount += 1
         publishGauges()

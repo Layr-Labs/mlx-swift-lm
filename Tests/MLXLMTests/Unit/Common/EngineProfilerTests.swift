@@ -110,6 +110,20 @@ extension UnitTests {
             #expect(!receipt.complete)
         }
 
+        @Test func plannedCountersSaturateAtUInt64Max() throws {
+            let profiler = CBv2EngineProfiler(configuration: .init(), scopeStartedNanos: 1)
+            profiler.recordPlan(rows: Int.max, tokens: Int.max)
+            profiler.recordPlan(rows: Int.max, tokens: Int.max)
+            #expect(profiler.plannedRows == UInt64(Int.max) * 2)
+            #expect(profiler.plannedTokens == UInt64(Int.max) * 2)
+            profiler.recordPlan(rows: Int.max, tokens: Int.max)
+            #expect(profiler.plannedRows == UInt64.max)
+            #expect(profiler.plannedTokens == UInt64.max)
+            profiler.recordPlan(rows: 1, tokens: 1)
+            #expect(profiler.plannedRows == UInt64.max)
+            #expect(profiler.plannedTokens == UInt64.max)
+        }
+
         @Test func beginScopeClearsScopeLocalStateAndOptionalHooksNoOpWhenDisabled() throws {
             let none: CBv2EngineProfiler? = nil
             let nilStart = none.beginProfile(.engineStep)
@@ -120,11 +134,11 @@ extension UnitTests {
             none.noteProfilePlan(rows: 1, tokens: 2)
 
             let profiler = CBv2EngineProfiler(configuration: .init(), scopeStartedNanos: 100)
-            let start = try #require(profiler.beginProfile(.plan))
+            let start = profiler.begin(.plan)
             #expect(start >= 100)
-            profiler.endProfile(.plan, startedAt: start, endedAt: start &+ 25)
-            profiler.noteProfileEvent(.tick)
-            profiler.noteProfilePlan(rows: 2, tokens: 9)
+            profiler.end(.plan, startedAt: start, endedAt: start &+ 25)
+            profiler.increment(.tick)
+            profiler.recordPlan(rows: 2, tokens: 9)
             let before = profiler.snapshot(
                 complete: true, counters: .zero, mtp: nil, packedPrefill: nil, now: 200)
             #expect(before.phases.count == 1)

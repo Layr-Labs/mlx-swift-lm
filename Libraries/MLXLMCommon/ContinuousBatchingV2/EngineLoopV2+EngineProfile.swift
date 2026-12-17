@@ -18,11 +18,7 @@ extension EngineLoopV2 {
 
     @inline(__always)
     func noteProfilePlan(_ plan: CBv2StepPlan) {
-        guard let engineProfiler else { return }
-        guard !plan.assignments.isEmpty else {
-            engineProfiler.increment(.planEmpty)
-            return
-        }
+        guard let engineProfiler, !plan.assignments.isEmpty else { return }
         var tokens: UInt64 = 0
         for assignment in plan.assignments {
             tokens = CBv2EngineProfiler.saturatingAdd(
@@ -31,9 +27,10 @@ extension EngineLoopV2 {
         engineProfiler.recordPlan(rows: plan.assignments.count, tokens: Int(clamping: tokens))
     }
 
+    /// Engine-queue-only; callers must already own the engine queue.
     private func makeEngineProfileReceipt() -> CBv2EngineProfileReceipt {
         guard let engineProfiler else { return .disabled }
-        let packed = packedPrefillActivity()
+        let packed = packedPrefillActivityOnEngineQueue()
         let mtpCounters = mtp.map { driver -> CBv2EngineProfileMTPCounters in
             let metrics = driver.metricsSnapshot()
             return CBv2EngineProfileMTPCounters(

@@ -92,6 +92,11 @@ count/total/min/max continue to accumulate, `droppedPhaseSamples` increases,
 and that phase reports `samplesComplete: false`; a nonzero drop count makes
 its percentiles ineligible as a full-run qualification statistic.
 
+Failed launches increment `engine.launch.failed` and add no launch phase
+sample; a finalize readback that exits before completion adds no readback
+sample. `plannedRows` and `plannedTokens` count only plans for steps that
+launched; an empty general step increments `engine.plan.empty`.
+
 ## Receipt schema
 
 The JSON schema is
@@ -103,8 +108,9 @@ event arrays are sorted by name and omit unobserved entries.
 `CBv2EngineProfilerTests` (Unit/Common) pins the schema key set, enum values,
 round-trip, bounds, saturation, percentile math, and disabled receipt.
 `CBv2EngineProfilerEngineTests` checks the disabled path, exact token parity
-with profiling off/on on the scripted engine harness, scope reset, idle
-boundary, and recorded phases/counters against the engine's own counters.
+with profiling off/on on the scripted engine harness, scope reset, the
+`complete` receipt boundary, and recorded phases/counters against the engine's
+own counters.
 
 Host-level microbenchmark measurements of the disabled hooks and schema are in
 the W2-83 report; GPU/end-to-end engine overhead on real model weights requires
