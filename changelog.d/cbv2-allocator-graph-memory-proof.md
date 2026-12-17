@@ -12,15 +12,18 @@
   Scenarios 3 and 4 are synthetic allocator arithmetic and do not model SW-37's
   busy-idle timing ledger (PR #639 owns that ledger and its engine tests).
 - Receipt validation re-derives deterministic receipts from the canonical model
-  and rebuilds GPU-lane checks/measurements from live samples and token digests,
-  rejecting tampered measurements/samples, dropped or duplicated scenarios,
-  fabricated receipts, forged provenance, implausible byte counts and
-  inconsistent encoded `passed` flags.
+  with strict JSON shape (unknown keys and omitted `passed` rejected), and
+  rebuilds GPU-lane checks/measurements from live samples and token digests
+  with per-request active tolerances, peak bounds, cache-limit consistency and
+  out-of-contract/absurd/cache-limit rejection. This is content/contract
+  validation, not hardware attestation: a fully self-consistent fabricated
+  GPU receipt cannot be distinguished, so custody of the lane-written receipt
+  and run log is required.
 - `benchmarks/allocator-graph-memory-proof/run.sh` compiles and runs the CPU
   harness, its self-test and receipt verification.
   `Tests/MLXLMTests/Integration/Engine/CBv2AllocatorGraphMemoryProofTests.swift`
   (`.integration` tag) covers the model/verifier/JSON/validation checks and has
   a `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1` live `Memory.snapshot()` proof with
-  tightened cache/reclaim thresholds and a graph-release proxy (UNRUN until a
-  GPU lane is assigned; optional receipt path
-  `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH`).
+  tightened cache/reclaim thresholds, per-request sample bounds, per-proof peak
+  reset and a graph-lifetime proxy (UNRUN until a GPU lane is assigned;
+  optional receipt path `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH`).

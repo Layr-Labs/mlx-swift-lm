@@ -330,9 +330,8 @@ public struct CBv2AllocatorGraphMemoryScenario: Codable, Equatable, Sendable {
         samples = try container.decode([CBv2AllocatorMemorySample].self, forKey: .samples)
         checks = try container.decode([CBv2AllocatorGraphMemoryCheck].self, forKey: .checks)
         let derived = !checks.isEmpty && checks.allSatisfy(\.passed)
-        if let declared = try container.decodeIfPresent(Bool.self, forKey: .passed),
-            declared != derived
-        {
+        let declared = try container.decode(Bool.self, forKey: .passed)
+        if declared != derived {
             throw CBv2AllocatorGraphMemoryReceiptError.inconsistentPassed("scenario \(name)")
         }
     }
@@ -376,9 +375,8 @@ public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
         scenarios = try container.decode(
             [CBv2AllocatorGraphMemoryScenario].self, forKey: .scenarios)
         let derived = !scenarios.isEmpty && scenarios.allSatisfy(\.passed)
-        if let declared = try container.decodeIfPresent(Bool.self, forKey: .passed),
-            declared != derived
-        {
+        let declared = try container.decode(Bool.self, forKey: .passed)
+        if declared != derived {
             throw CBv2AllocatorGraphMemoryReceiptError.inconsistentPassed("receipt")
         }
     }
@@ -437,9 +435,89 @@ public struct CBv2AllocatorGraphMemoryReceipt: Codable, Equatable, Sendable {
     }
 
     public static func decode(_ data: Data) throws -> CBv2AllocatorGraphMemoryReceipt {
+        try validateJSONShape(data)
         let receipt = try JSONDecoder().decode(CBv2AllocatorGraphMemoryReceipt.self, from: data)
         try receipt.validate()
         return receipt
+    }
+
+    /// Reject unknown keys and missing derived fields so "equal to canonical"
+    /// is a JSON-shape contract as well as a semantic one.
+    public static func validateJSONShape(_ data: Data) throws {
+        let parsed: Any
+        do {
+            parsed = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed("invalid JSON")
+        }
+        func requireKeys(_ object: [String: Any], _ keys: Set<String>, _ context: String) throws {
+            let actual = Set(object.keys)
+            guard actual == keys else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "\(context) keys \(actual.sorted()) != expected \(keys.sorted())")
+            }
+        }
+        guard let root = parsed as? [String: Any] else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed("receipt is not an object")
+        }
+        try requireKeys(root, ["schema", "provenance", "scenarios", "passed"], "receipt")
+        guard root["passed"] is Bool else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                "receipt passed is not a bool")
+        }
+        guard let scenarios = root["scenarios"] as? [[String: Any]] else {
+            throw CBv2AllocatorGraphMemoryReceiptError.validationFailed("scenarios is not an array")
+        }
+        for scenario in scenarios {
+            try requireKeys(
+                scenario,
+                [
+                    "name", "provenance", "summary", "parameters", "measurements", "samples",
+                    "checks", "passed",
+                ],
+                "scenario")
+            guard scenario["passed"] is Bool else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "scenario passed is not a bool")
+            }
+            guard scenario["parameters"] is [String: Any], scenario["measurements"] is [String: Any]
+            else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "scenario parameters/measurements are not objects")
+            }
+            guard let samples = scenario["samples"] as? [[String: Any]] else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "scenario samples is not an array")
+            }
+            let baseSampleKeys: Set<String> = [
+                "label", "activeBytes", "cacheBytes", "peakActiveBytes", "cacheLimitBytes",
+            ]
+            let sampleKeys = baseSampleKeys.union(["peakTotalBytes", "categories"])
+            for sample in samples {
+                let actual = Set(sample.keys)
+                guard actual.isSubset(of: sampleKeys), baseSampleKeys.isSubset(of: actual) else {
+                    throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                        "sample keys \(actual.sorted()) invalid")
+                }
+                if let categories = sample["categories"] {
+                    guard let object = categories as? [String: Any] else {
+                        throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                            "sample categories is not an object")
+                    }
+                    try requireKeys(
+                        object,
+                        ["weightsBytes", "kvBytes", "graphRootBytes", "scratchBytes"],
+                        "categories")
+                }
+            }
+            guard let checks = scenario["checks"] as? [[String: Any]] else {
+                throw CBv2AllocatorGraphMemoryReceiptError.validationFailed(
+                    "scenario checks is not an array")
+            }
+            for item in checks {
+                try requireKeys(item, ["name", "status", "detail"], "check")
+            }
+        }
     }
 }
 
@@ -568,6 +646,23 @@ public enum CBv2AllocatorGraphMemoryVerifier {
             "active \(first.activeBytes) -> \(last.activeBytes), growth \(growth), tolerance \(toleranceBytes)"
         )
     }
+
+    public static func activeWithinTolerance(
+        reference: CBv2AllocatorMemorySample, sample: CBv2AllocatorMemorySample,
+        toleranceBytes: UInt64, name: String
+    ) -> CBv2AllocatorGraphMemoryCheck {
+        let difference =
+            sample.activeBytes >= reference.activeBytes
+            ? sample.activeBytes - reference.activeBytes
+            : reference.activeBytes - sample.activeBytes
+        let plausible =
+            reference.activeBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+            && sample.activeBytes <= CBv2AllocatorGraphMemoryLimits.maximumPlausibleBytes
+        return check(
+            name, plausible && difference <= toleranceBytes,
+            "reference \(reference.label) active \(reference.activeBytes), sample \(sample.label) active \(sample.activeBytes), difference \(difference), tolerance \(toleranceBytes)"
+        )
+    }
 }
 
 public enum CBv2AllocatorGraphMemoryLiveProof {
@@ -584,6 +679,8 @@ public enum CBv2AllocatorGraphMemoryLiveProof {
     public static let maximumPostClearCacheBytes: UInt64 = (64 << 20) / 4
     public static let minimumGraphProbeActiveBytes: UInt64 = (16 << 20) * 3 / 4
     public static let graphReleaseToleranceBytes: UInt64 = 8 << 20
+    public static let maximumPeakRiseBytes: UInt64 =
+        3 * (64 << 20) + (16 << 20) + (8 << 20)
     public static let sampleLabels = [
         "baseline", "afterFirstRequest", "afterRequest91", "afterRequest92", "afterRequest93",
         "beforeClear", "afterClear", "afterClearRequest", "beforeGraphProbe", "duringGraphProbe",
@@ -649,6 +746,8 @@ public enum CBv2AllocatorGraphMemoryLiveProof {
         guard
             let baseline = byLabel["baseline"],
             let afterFirst = byLabel["afterFirstRequest"],
+            let after91 = byLabel["afterRequest91"],
+            let after92 = byLabel["afterRequest92"],
             let after93 = byLabel["afterRequest93"],
             let beforeClear = byLabel["beforeClear"],
             let afterClear = byLabel["afterClear"],
@@ -672,22 +771,49 @@ public enum CBv2AllocatorGraphMemoryLiveProof {
         ]
         for sample in samples {
             checks.append(CBv2AllocatorGraphMemoryVerifier.cacheWithinLimit(sample))
+            checks.append(CBv2AllocatorGraphMemoryVerifier.sampleBounds(sample))
+            checks.append(
+                .init(
+                    name: "\(sample.label).peakBounded",
+                    passed: sample.peakActiveBytes
+                        <= baseline.peakActiveBytes + maximumPeakRiseBytes,
+                    detail:
+                        "peak \(sample.peakActiveBytes) <= baseline peak \(baseline.peakActiveBytes) + \(maximumPeakRiseBytes)"
+                ))
+        }
+        let boundedActiveSamples: [(String, CBv2AllocatorMemorySample)] = [
+            ("baseline", baseline), ("afterRequest91", after91), ("afterRequest92", after92),
+            ("afterRequest93", after93), ("beforeClear", beforeClear), ("afterClear", afterClear),
+            ("afterClearRequest", afterClearRequest), ("beforeGraphProbe", beforeGraph),
+            ("afterGraphScope", afterGraphScope), ("afterGraphClear", afterGraphClear),
+        ]
+        for (label, sample) in boundedActiveSamples {
+            checks.append(
+                CBv2AllocatorGraphMemoryVerifier.activeWithinTolerance(
+                    reference: afterFirst, sample: sample,
+                    toleranceBytes: activeGrowthToleranceBytes,
+                    name: "\(label).activeWithinTolerance"))
         }
         checks.append(
-            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
-                first: afterFirst, last: after93, toleranceBytes: activeGrowthToleranceBytes,
-                name: "requests.activeBoundedAcrossRequests"))
-        checks.append(
-            CBv2AllocatorGraphMemoryVerifier.activeBoundedAcrossRequests(
-                first: afterFirst, last: afterClearRequest,
-                toleranceBytes: activeGrowthToleranceBytes,
-                name: "postClear.activeBoundedAcrossRequests"))
+            .init(
+                name: "baseline.peakBounded",
+                passed: baseline.peakActiveBytes
+                    <= baseline.activeBytes + activeGrowthToleranceBytes,
+                detail:
+                    "baseline peak \(baseline.peakActiveBytes) <= active \(baseline.activeBytes) + \(activeGrowthToleranceBytes)"
+            ))
         checks.append(
             .init(
-                name: "live.peakCoversActive",
-                passed: beforeClear.peakActiveBytes >= beforeClear.activeBytes,
-                detail:
-                    "peak \(beforeClear.peakActiveBytes) >= active \(beforeClear.activeBytes)"))
+                name: "peak.nonDecreasing",
+                passed: zip(samples, samples.dropFirst()).allSatisfy {
+                    $0.peakActiveBytes <= $1.peakActiveBytes
+                },
+                detail: "sample peakActiveBytes must be nondecreasing across the proof"))
+        checks.append(
+            .init(
+                name: "cacheLimit.consistentAcrossSamples",
+                passed: samples.allSatisfy { $0.cacheLimitBytes == baseline.cacheLimitBytes },
+                detail: "all live samples must observe cacheLimit \(baseline.cacheLimitBytes)"))
         checks.append(
             .init(
                 name: "live.tempBufferEnteredCache",
@@ -721,6 +847,14 @@ public enum CBv2AllocatorGraphMemoryLiveProof {
                     >= beforeGraph.activeBytes + minimumGraphProbeActiveBytes,
                 detail:
                     "before \(beforeGraph.activeBytes), during \(duringGraph.activeBytes), minimum rise \(minimumGraphProbeActiveBytes)"
+            ))
+        checks.append(
+            .init(
+                name: "graph.probeRiseBounded",
+                passed: duringGraph.activeBytes
+                    <= beforeGraph.activeBytes + graphProbeBytes + activeGrowthToleranceBytes,
+                detail:
+                    "before \(beforeGraph.activeBytes), during \(duringGraph.activeBytes), maximum rise \(graphProbeBytes + activeGrowthToleranceBytes)"
             ))
         checks.append(
             .init(

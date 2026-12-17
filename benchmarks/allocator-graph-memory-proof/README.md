@@ -18,12 +18,17 @@ benchmarks/allocator-graph-memory-proof/run.sh --verify <receipt.json>
   arithmetic measurements of the synthetic accounting model (active
   allocations, cache limit, clear-cache and graph-root balance), not hardware
   readings; scenarios 3 and 4 do not model SW-37's timing ledger.
-- `--verify` re-validates the receipt: deterministic receipts must match the
-  canonical model receipt; GPU-lane receipts must rebuild their checks and
-  measurements from the live samples and token digests. Tampered, truncated,
-  duplicated, fabricated or provenance-forged receipts fail with exit 1.
-  Invalid/missing arguments fail with exit 64. Validation is content/contract
-  checking, not hardware attestation.
+- `--verify` re-validates receipt content and contract: deterministic receipts
+  must match the canonical model receipt semantically and in JSON shape (no
+  unknown keys, no omitted `passed`); GPU-lane receipts must rebuild their
+  checks and measurements from the live samples and token digests, with every
+  sample field constrained (per-request active tolerance, peak bounds,
+  cache-limit consistency). Malformed, out-of-contract, tampered-derived,
+  relabelled or relocated receipts fail with exit 1. Invalid/missing arguments
+  fail with exit 64.
+- Validation is content/contract checking, not hardware attestation: a fully
+  self-consistent fabricated GPU receipt cannot be distinguished from a real
+  one, so custody of the lane-written receipt and run log is required.
 - A GPU-lane run produces `provenance: gpu-lane-measurement` through the
   `.integration` XCTest suite
   `Tests/MLXLMTests/Integration/Engine/CBv2AllocatorGraphMemoryProofTests.swift`

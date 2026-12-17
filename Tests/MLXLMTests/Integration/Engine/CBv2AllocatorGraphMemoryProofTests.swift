@@ -378,6 +378,47 @@ struct CBv2AllocatorGraphMemoryProofTests {
         } catch let error as CBv2AllocatorGraphMemoryReceiptError {
             #expect(error == .inconsistentPassed("receipt"))
         }
+        var extraKey = try #require(
+            try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any])
+        extraKey["followed_by"] = "not canonical extra key"
+        let extraKeyData = try JSONSerialization.data(withJSONObject: extraKey)
+        do {
+            _ = try CBv2AllocatorGraphMemoryReceipt.decode(extraKeyData)
+            Issue.record("expected extra-key rejection")
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
+            guard case .validationFailed = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        }
+        var omittedPassed = try #require(
+            try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any])
+        omittedPassed.removeValue(forKey: "passed")
+        let omittedData = try JSONSerialization.data(withJSONObject: omittedPassed)
+        do {
+            _ = try CBv2AllocatorGraphMemoryReceipt.decode(omittedData)
+            Issue.record("expected omitted-passed rejection")
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
+            guard case .validationFailed = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        }
+        var omittedScenarioPassed = try #require(
+            try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any])
+        var scenarioObjects = try #require(omittedScenarioPassed["scenarios"] as? [[String: Any]])
+        scenarioObjects[0].removeValue(forKey: "passed")
+        omittedScenarioPassed["scenarios"] = scenarioObjects
+        let omittedScenarioData = try JSONSerialization.data(withJSONObject: omittedScenarioPassed)
+        do {
+            _ = try CBv2AllocatorGraphMemoryReceipt.decode(omittedScenarioData)
+            Issue.record("expected scenario omitted-passed rejection")
+        } catch let error as CBv2AllocatorGraphMemoryReceiptError {
+            guard case .validationFailed = error else {
+                Issue.record("unexpected error \(error)")
+                return
+            }
+        }
     }
 
     @Test func liveReceiptContractRebuildsAndRejectsTampering() throws {
@@ -388,9 +429,34 @@ struct CBv2AllocatorGraphMemoryProofTests {
         let data = try receipt.jsonData()
         let decoded = try CBv2AllocatorGraphMemoryReceipt.decode(data)
         #expect(decoded == receipt)
+        let checkNames = Set(try #require(receipt.scenarios.first).checks.map(\.name))
+        for label in ["afterRequest91", "afterRequest92", "afterRequest93", "beforeClear"] {
+            #expect(checkNames.contains("\(label).activeWithinTolerance"), "\(label)")
+            #expect(checkNames.contains("\(label).peakBounded"), "\(label)")
+        }
+        #expect(checkNames.contains("baseline.peakBounded"))
+        #expect(checkNames.contains("cacheLimit.consistentAcrossSamples"))
         var sampleTamper = receipt
         sampleTamper.scenarios[0].samples[5].cacheBytes = 32 * mib
         try expectRejected(sampleTamper, "live sample rebuild mismatch")
+        for index in [2, 3] {
+            var activeTamper = receipt
+            activeTamper.scenarios[0].samples[index].activeBytes = 1 << 40
+            activeTamper.scenarios[0].samples[index].peakActiveBytes = 1 << 40
+            try expectRejected(activeTamper, "live sample \(index) active 1 TiB")
+            var peakTamper = receipt
+            peakTamper.scenarios[0].samples[index].peakActiveBytes = 1 << 46
+            try expectRejected(peakTamper, "live sample \(index) peak 64 TiB")
+        }
+        var baselinePeak = receipt
+        baselinePeak.scenarios[0].samples[0].peakActiveBytes = 1 << 46
+        try expectRejected(baselinePeak, "live baseline peak 64 TiB")
+        var cacheLimitTamper = receipt
+        cacheLimitTamper.scenarios[0].samples[2].cacheLimitBytes = 512 * mib
+        try expectRejected(cacheLimitTamper, "live sample cache limit tamper")
+        var cacheTamper = receipt
+        cacheTamper.scenarios[0].samples[2].cacheBytes = 1
+        try expectRejected(cacheTamper, "live sample cache tamper")
         var measurementTamper = receipt
         measurementTamper.scenarios[0].measurements["beforeClearCacheBytes"] = 64 * mib + 1
         try expectRejected(measurementTamper, "live measurement tamper")
@@ -437,6 +503,9 @@ struct CBv2AllocatorGraphMemoryProofTests {
         let engine = try engine(seed: 0x4EAA)
         StreamOrDevice.default.stream.synchronize()
         Memory.clearCache()
+        let previousPeak = Memory.peakMemory
+        Memory.peakMemory = 0
+        defer { Memory.peakMemory = previousPeak }
         let baseline = liveSample("baseline")
         let firstTokens = await cbv2SchedCollect(try engine.submit(request(90, tokens: 12))).tokens
         StreamOrDevice.default.stream.synchronize()

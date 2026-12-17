@@ -24,6 +24,15 @@ private func rejected(_ receipt: CBv2AllocatorGraphMemoryReceipt) -> Bool {
     }
 }
 
+private func rejectedData(_ data: Data) -> Bool {
+    do {
+        _ = try CBv2AllocatorGraphMemoryReceipt.decode(data)
+        return false
+    } catch {
+        return true
+    }
+}
+
 private func liveFixtureSamples() -> [CBv2AllocatorMemorySample] {
     let mib: UInt64 = 1 << 20
     let limit = 1024 * mib
@@ -300,6 +309,36 @@ private func runSelfTest() throws -> Int {
         try check(false, "liveReceipt.rejectsAbsurdSample")
     } catch {
         try check(true, "liveReceipt.rejectsAbsurdSample")
+    }
+    for index in [2, 3] {
+        var activeTamper = liveReceipt
+        activeTamper.scenarios[0].samples[index].activeBytes = 1 << 40
+        activeTamper.scenarios[0].samples[index].peakActiveBytes = 1 << 40
+        try check(rejected(activeTamper), "liveReceipt.rejectsSample\(index)Active1TiB")
+        var peakTamper = liveReceipt
+        peakTamper.scenarios[0].samples[index].peakActiveBytes = 1 << 46
+        try check(rejected(peakTamper), "liveReceipt.rejectsSample\(index)Peak64TiB")
+    }
+    var baselinePeak = liveReceipt
+    baselinePeak.scenarios[0].samples[0].peakActiveBytes = 1 << 46
+    try check(rejected(baselinePeak), "liveReceipt.rejectsBaselinePeak64TiB")
+    var limitTamper = liveReceipt
+    limitTamper.scenarios[0].samples[2].cacheLimitBytes = 512 * mib
+    try check(rejected(limitTamper), "liveReceipt.rejectsCacheLimitTamper")
+    var cacheTamper = liveReceipt
+    cacheTamper.scenarios[0].samples[2].cacheBytes = 1
+    try check(rejected(cacheTamper), "liveReceipt.rejectsCacheTamper")
+    var shapeObject =
+        try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any] ?? [:]
+    shapeObject["followed_by"] = "not canonical extra key"
+    if let shapeData = try? JSONSerialization.data(withJSONObject: shapeObject) {
+        try check(rejectedData(shapeData), "receipt.rejectsUnknownJSONKey")
+    }
+    var omittedObject =
+        try JSONSerialization.jsonObject(with: try receipt.jsonData()) as? [String: Any] ?? [:]
+    omittedObject.removeValue(forKey: "passed")
+    if let omittedData = try? JSONSerialization.data(withJSONObject: omittedObject) {
+        try check(rejectedData(omittedData), "receipt.rejectsOmittedPassed")
     }
     return checks
 }

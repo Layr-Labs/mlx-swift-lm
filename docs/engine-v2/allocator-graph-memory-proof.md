@@ -9,9 +9,9 @@ idle-trim timing ledger (`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`, PR #639
 5 s window, 30 s retained-KV rearm and engine dispatch. Complete rollback:
 delete the new `CBv2AllocatorGraphMemoryProof.swift`, the new integration test,
 the `benchmarks/allocator-graph-memory-proof/` files, the new doc and
-`changelog.d/cbv2-allocator-graph-memory-proof.md`, and revert the four added
-`fork.yaml` lines. That restores the repository tree and source targets byte
-for byte to the parent.
+`changelog.d/cbv2-allocator-graph-memory-proof.md`, and revert the six added
+`fork.yaml` lines (five description lines and one changelog glob). That restores
+the repository tree and source targets byte for byte to the parent.
 
 ## What it proves
 
@@ -91,25 +91,33 @@ inputs/outputs, not hardware readings:
 The schema is `darkbloom.cbv2.allocator-graph-memory-proof.v1`. JSON encoding
 is sorted and deterministic; a receipt carries `schema`, `provenance`, derived
 `passed`, and per scenario `name`, `provenance`, `summary`, `parameters`,
-`measurements`, `samples`, `checks` and `passed`. Decoding rejects an encoded
-`passed` that disagrees with the check statuses.
+`measurements`, `samples`, `checks` and `passed`. Decoding rejects unknown keys
+at every JSON object level, missing `passed` fields, and an encoded `passed`
+that disagrees with the check statuses.
 
 `CBv2AllocatorGraphMemoryReceipt.decode`/`validate()` (used by `--verify`) does
 not trust self-reported check statuses:
 
 - **Deterministic receipts** must equal the canonical `standardReceipt()`
-  exactly (scenarios, names, parameters, measurements, samples, checks,
-  summaries and provenance). Tampered measurements/samples/check details,
-  dropped or duplicated scenarios, and a deterministic receipt relabelled as
-  GPU-lane are rejected.
+  semantically and in JSON shape (canonical keys, values, scenarios, names,
+  parameters, measurements, samples, checks, summaries and provenance; no
+  unknown keys, no omitted `passed`). Tampered measurements/samples/check
+  details, dropped or duplicated scenarios, and a deterministic receipt
+  relabelled as GPU-lane are rejected.
 - **GPU-lane receipts** must carry exactly one scenario named
   `live_allocator_and_graph_memory` with the fixed live parameters, the exact
-  twelve sample labels in order, plausible bounded live samples (no model
-  categories or `peakTotalBytes`, cache within limit, peak at least active),
-  token digests, and checks/measurements that are rebuilt exactly from those
-  samples and digests by `CBv2AllocatorGraphMemoryLiveProof`. A fabricated
-  minimal receipt, wrong scenario names/parameters, or tampered sample,
-  measurement, digest or provenance is rejected.
+  twelve sample labels in order, live-only samples (no model categories or
+  `peakTotalBytes`), cache within limit, peak at least active, and token digests.
+  Checks and measurements are rebuilt exactly from the samples and digests;
+  every live sample field is constrained: all idle/request samples' active
+  bytes must stay within 8 MiB of `afterFirstRequest` (including
+  `afterRequest91`, `afterRequest92` and `afterRequest93`), the graph-probe
+  sample must rise at least 12 MiB and at most 24 MiB over `beforeGraphProbe`,
+  baseline peak must be within 8 MiB of baseline active, every sample peak must
+  stay within 216 MiB of baseline peak and be nondecreasing, and every sample
+  must observe the same `cacheLimitBytes`. A fabricated minimal receipt, wrong
+  scenario names/parameters, or an out-of-contract active/peak/cache/limit
+  value is rejected.
 - **Limit:** this is content and contract validation, not cryptographic
   hardware attestation. A fully self-consistent fabricated GPU receipt cannot
   be distinguished from a real one; custody of the lane-written receipt and
@@ -126,7 +134,8 @@ benchmarks/allocator-graph-memory-proof/run.sh --verify <receipt.json>
 `run.sh` rejects missing/unknown arguments with exit 64; `--verify` requires a
 path and never emits a fresh receipt in its place. The harness runs its own
 self-test on model arithmetic, verifier rejection, canonical validation and
-tampered/forged receipt probes before emitting or verifying a receipt.
+tampered/forged/unknown-key/omitted-field receipt probes before emitting or
+verifying a receipt.
 
 ## Tests
 
@@ -144,24 +153,30 @@ MLX_ENABLE_TF32=0 xcodebuild test -scheme mlx-swift-lm-Package \
 CPU tests in the suite cover model arithmetic and overflow rejection, exact
 scenario numbers (including the 64 MiB shared-cache reclaim), verifier
 corruption rejection, deterministic JSON round-trip and schema rejection,
-tampered/forged receipt validation, and live receipt rebuild rejection.
+tampered/forged/unknown-key/omitted-passed receipt validation, and live receipt
+rebuild rejection (including `afterRequest91`/`afterRequest92` active/peak and
+baseline peak tampering).
 
 The live GPU proof is the one `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`-gated
 test in that suite; add the environment value (and optional
 `DARKBLOOM_MEMORY_PROOF_RECEIPT_PATH=<path>`) to the same xcodebuild command
-on an assigned GPU lane. Its checks are explicit thresholds:
+on an assigned GPU lane. The test resets `Memory.peakMemory` for the proof and
+restores it afterwards; `liveSample` records at least the current active value
+as peak. Its checks are explicit thresholds and cover every request sample:
 
-- five greedy requests emit identical token digests and active memory stays
-  within an 8 MiB growth tolerance;
+- five greedy requests emit identical token digests; `afterRequest91`,
+  `afterRequest92`, `afterRequest93` and every idle sample stay within 8 MiB of
+  `afterFirstRequest` active memory;
 - the freed 64 MiB temporary puts at least 48 MiB into `Memory.cacheMemory`,
   `Memory.clearCache()` reclaims at least 48 MiB and leaves at most 16 MiB
   cached, without growing active memory;
-- a 16 MiB graph probe raises active memory by at least 12 MiB and returns
-  within 8 MiB of baseline after the array/lazy graph scope exits, then
-  `clearCache()` does not grow active memory or cache. This is a graph-root
-  release **proxy** from coarse process snapshots; `Memory.snapshot()` does not
-  expose owner-categorized graph roots. The run uses `TinyTestModel`, not real
-  loaded weights.
+- a 16 MiB graph probe evaluates the input array, holds an unevaluated lazy
+  `+ 1` graph alive while sampling (`withExtendedLifetime`), raises active
+  memory by 12–24 MiB, and returns within 8 MiB of baseline after the scope
+  exits; then `clearCache()` does not grow active memory or cache. This is a
+  graph-lifetime **proxy** from coarse process snapshots; `Memory.snapshot()`
+  does not expose owner-categorized graph roots. The run uses `TinyTestModel`,
+  not real loaded weights.
 
 Without an assigned GPU lane the live test, real-model runs, allocator traces
 and hardware memory numbers are **UNRUN**; the deterministic receipt is not a
