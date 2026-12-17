@@ -21,6 +21,11 @@
 // are bit-identical to it (`Qwen4ExpHCFusedTests`).
 // Kill: DARKBLOOM_QWEN4_HC_FUSED=0.
 //
+// `qwen4_moe` calls of two or more token rows (verify windows, folded
+// multirow rows) compute the up-mix input silu(mix / hc) once per value in
+// launch A instead of in every up-mix SIMD group (`actOnce`, the same bits).
+// Kill: DARKBLOOM_QWEN4_HC_ACT_ONCE=0.
+//
 // Prefill chunks (T > 16) run `qwen4_hc_norm` and `qwen4_hc_tail` around
 // the canonical projections (see `prefillPlan`). Kill:
 // DARKBLOOM_QWEN4_HC_PREFILL=0.
@@ -39,6 +44,10 @@ public enum Qwen4ExpHCFusedInvocation: Sendable {
     static func record() { lock.withLock { calls += 1 } }
     public static func snapshot() -> Int { lock.withLock { calls } }
     static func recordPrefill() { lock.withLock { prefillCalls += 1 } }
+    nonisolated(unsafe) private static var actCalls = 0
+    static func recordAct() { lock.withLock { actCalls += 1 } }
+    /// Mixers whose up-mix read launch A's activations (`actOnce`).
+    public static func actSnapshot() -> Int { lock.withLock { actCalls } }
     /// Prefill mixers that took the norm and tail kernels.
     public static func prefillSnapshot() -> Int { lock.withLock { prefillCalls } }
 }
@@ -62,7 +71,8 @@ enum Qwen4ExpHCFused {
     /// window still equals the compiled trace.
     static func plan(
         hyper: MLXArray, norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear?, up: Linear,
-        hcCount: Int, hiddenSize: Int, foldedRows: Bool = false
+        hcCount: Int, hiddenSize: Int, foldedRows: Bool = false, wideSplit: Int = 16,
+        actOnce: Bool = false, fold: Bool = false, foldRPT8: Bool = false
     ) -> Plan? {
         let widest = foldedRows ? Qwen4ExpHCHybrid.maxFoldedTokens : maxTokens
         guard isEnabled(), hcCount == 4, let injection,
@@ -93,7 +103,8 @@ enum Qwen4ExpHCFused {
             rows: rows, hidden: hiddenSize, hcCount: hcCount, up: upBank,
             packsPerThread: Qwen4ExpAffineQMV.packsPerThread(
                 inputDim: rows, outputDim: outputs, bits: upBank.bits),
-            windowLimit: widest)
+            windowLimit: widest, wideSplit: wideSplit, actOnce: actOnce, fold: fold,
+            foldRPT8: foldRPT8)
     }
 
     struct Plan {
@@ -104,6 +115,18 @@ enum Qwen4ExpHCFused {
         let packsPerThread: Int
         /// Widest window this plan launches (folded rows go past `maxTokens`).
         var windowLimit: Int = Qwen4ExpHCFused.maxTokens
+        /// The model's default wide-launch split (32 for `qwen4_moe`, 16
+        /// otherwise); `hcSplit(for:)` applies the overrides.
+        var wideSplit: Int = 16
+        /// `qwen4_moe` (`actOnceApplies`): calls of two or more token rows may
+        /// take launch A's activations (`actOnce`).
+        var actOnce: Bool = false
+        /// `Qwen4ExpHCFold`: the wide launch folds the norm into its qdot pass
+        /// where `Qwen4ExpHCFold.covers` the bank.
+        var fold: Bool = false
+        /// `Qwen4ExpHCFoldRPT8` (opt-in): folded windows of `minTokens` or
+        /// more tokens take 8 down rows a threadgroup where self-checked.
+        var foldRPT8: Bool = false
     }
 
     /// Single-precision normalizer as MLX's `NumberOfElements` computes it.
@@ -131,14 +154,16 @@ enum Qwen4ExpHCFused {
         let inverse = scalar(Float(1.0 / Double(plan.hidden)), key: "inv\(plan.hidden)")
         let eps = scalar(norm.eps, key: "eps\(norm.eps.bitPattern)")
         let residual = pending != nil
+        let act = actOnceWanted(
+            plan, tokens: tokens, tokenGrouped: tokenGrouped, down: down, injection: injection)
         // Norm + down/inject: one launch (`normHybrid`) or two.
-        func stageA(_ hyper: MLXArray) -> (MLXArray, MLXArray, MLXArray)? {
+        func stageA(_ hyper: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray?)? {
             let branch = pending?.branch ?? hyper
             let inject = pending?.injection ?? hyper
             if let folded = normHybrid(
                 plan, hyper: hyper, branch: branch, inject: inject, residual: residual,
                 norm: norm, eps: eps, inverse: inverse, down: down, injection: injection,
-                tokenGrouped: tokenGrouped)
+                tokenGrouped: tokenGrouped, act: act)
             {
                 return folded
             }
@@ -158,18 +183,36 @@ enum Qwen4ExpHCFused {
                     maxTokens: max(plan.windowLimit, Qwen4ExpHCHybrid.maxTokens),
                     tokenGrouped: tokenGrouped)
             else { return nil }
-            return (residual ? normOutputs[0] : hyper, normOutputs[1], projected)
+            return (residual ? normOutputs[0] : hyper, normOutputs[1], projected, nil)
         }
         let hyperInput = Qwen4ExpStageRepeat.chained("hc.a", hyper) { stageA($0)?.2 ?? $0 }
         guard let stagedA = stageA(hyperInput) else { return nil }
-        let (hidden, normed, combinedOut) = stagedA
+        let (hidden, normed, combinedOut, activated) = stagedA
         guard let upBiases = plan.up.biases else { return nil }
         // `Qwen4ExpHCHybrid.tokenGrouped`: one threadgroup per column tile
         // holds every token's two simdgroups.
         let grouped = Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped)
+        // `actOnce`: the up-mix reads launch A's activations.
+        let actKernel = activated == nil ? nil : (grouped ? groupedUpmixActKernel : upmixActKernel)
         func upmix(_ combined: MLXArray) -> [MLXArray] {
-            (grouped ? groupedUpmixKernel : upmixKernel)(
-                [combined, plan.up.weight, plan.up.scales, upBiases, normed],
+            let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed]
+            if let actKernel, let activated {
+                return actKernel(
+                    inputs + [activated],
+                    template: [
+                        ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
+                        ("K_SIZE", plan.rows), ("H", plan.hidden),
+                        ("PACKS_PER_THREAD", plan.packsPerThread),
+                    ],
+                    grid: grouped
+                        ? (32, 2 * tokens * (plan.hidden / 2 + 1), 1)
+                        : (32, 2 * (plan.hidden / 2 + 1), tokens),
+                    threadGroup: grouped ? (32, 2 * tokens, 1) : (32, 2, 1),
+                    outputShapes: [[1, tokens, plan.hidden], [1, tokens, plan.hcCount]],
+                    outputDTypes: [hyper.dtype, hyper.dtype])
+            }
+            return (grouped ? groupedUpmixKernel : upmixKernel)(
+                inputs,
                 template: [
                     ("T", hyper.dtype), ("BITS", plan.up.bits), ("GS", plan.up.groupSize),
                     ("K_SIZE", plan.rows), ("H", plan.hidden),
@@ -185,6 +228,7 @@ enum Qwen4ExpHCFused {
         let combined = Qwen4ExpStageRepeat.chained("hc.b", combinedOut) { upmix($0)[0] }
         let mixed = upmix(combined)
         Qwen4ExpHCFusedInvocation.record()
+        if actKernel != nil { Qwen4ExpHCFusedInvocation.recordAct() }
         return (hidden, mixed[0], mixed[1])
     }
 
@@ -313,6 +357,59 @@ enum Qwen4ExpHCFused {
             simdgroup: "const uint sg = simdgroup_index_in_threadgroup;"),
         header: upmixHeader,
         ensureRowContiguous: true)
+
+    /// `upmixKernel` reading the up-mix input from `act` (launch A's
+    /// activations, `actOnce`); nil when its source could not be derived.
+    private static let upmixActKernel: MLXFast.MLXFastKernel? = qwen4HCUpmixActSource.map {
+        MLXFast.metalKernel(
+            name: "qwen4_hc_upmix_act",
+            inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+            outputNames: ["mixed", "injection"],
+            source: $0,
+            header: upmixHeader,
+            ensureRowContiguous: true)
+    }
+
+    private static let groupedUpmixActKernel: MLXFast.MLXFastKernel? =
+        qwen4HCUpmixActSource.flatMap { source -> MLXFast.MLXFastKernel? in
+            let token = "const uint tok = threadgroup_position_in_grid.z;"
+            let simdgroup = "const uint sg = simdgroup_index_in_threadgroup;"
+            guard source.components(separatedBy: token).count == 2,
+                source.components(separatedBy: simdgroup).count == 2
+            else { return nil }
+            return MLXFast.metalKernel(
+                name: "qwen4_hc_upmix_act_tg",
+                inputNames: ["combined", "w", "scales", "biases", "normed", "act"],
+                outputNames: ["mixed", "injection"],
+                source: Qwen4ExpHCHybrid.groupedSource(source, token: token, simdgroup: simdgroup),
+                header: upmixHeader,
+                ensureRowContiguous: true)
+        }
+
+    /// Tests only: whether both act-once up-mix kernels exist.
+    static var actKernelsAvailable: Bool {
+        upmixActKernel != nil && groupedUpmixActKernel != nil
+            && qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: false) != nil
+    }
+}
+
+/// `upmixSource` reading x from `act` (launch A wrote silu(mix / hc) once per
+/// value with `hcu_input`'s ops) instead of recomputing it; nil unless both of
+/// the source's input reads occur exactly once.
+let qwen4HCUpmixActSource: String? = qwen4HCUpmixActDerived(upmixSource)
+
+func qwen4HCUpmixActDerived(_ source: String) -> String? {
+    let main = "xb[i] = hcu_input(mix, col + i);"
+    let tail = "xb[i] = (col + i < K_SIZE) ? hcu_input(mix, col + i) : T(0);"
+    guard source.components(separatedBy: main).count == 2,
+        source.components(separatedBy: tail).count == 2
+    else { return nil }
+    return
+        source
+        .replacingOccurrences(of: main, with: "xb[i] = act[size_t(tok) * K_SIZE + col + i];")
+        .replacingOccurrences(
+            of: tail,
+            with: "xb[i] = (col + i < K_SIZE) ? act[size_t(tok) * K_SIZE + col + i] : T(0);")
 }
 
 // One threadgroup per (token, stream); thread t owns values [4t, 4t + 4).
@@ -643,13 +740,15 @@ extension Qwen4ExpHCFused {
         return staged * 32 * 4 <= 28 * 1024 ? staged : nil
     }
 
-    /// `(hidden, normed, combined)` for the up-mix launch, or nil where the
-    /// hybrid projection or this split does not apply.
+    /// `(hidden, normed, combined, act)` for the up-mix launch, or nil where
+    /// the hybrid projection or this split does not apply. `act`: the wide
+    /// launch also writes silu(combined / hc) of the down rows (`actOnce`);
+    /// nil where it did not.
     static func normHybrid(
         _ plan: Plan, hyper: MLXArray, branch: MLXArray, inject: MLXArray, residual: Bool,
         norm: Qwen4ExpRMSNorm, eps: MLXArray, inverse: MLXArray, down: Linear,
-        injection: Linear, tokenGrouped: Bool?
-    ) -> (hidden: MLXArray, normed: MLXArray, combined: MLXArray)? {
+        injection: Linear, tokenGrouped: Bool?, act: Bool = false
+    ) -> (hidden: MLXArray, normed: MLXArray, combined: MLXArray, act: MLXArray?)? {
         let tokens = hyper.dim(1)
         let width = plan.hcCount * plan.hidden
         guard twoLaunch, Qwen4ExpHCHybrid.isEnabled(),
@@ -662,35 +761,75 @@ extension Qwen4ExpHCFused {
             let downBiases = bank.down.biases, let injectBiases = bank.injection.biases
         else { return nil }
         // Sixteen-way split (one 4-row quad a threadgroup) where it fits.
+        let split = hcSplit(for: plan, tokens: tokens)
+        let irpt = injectRowsPerGroup(split: split)
         if let staged = wideStagedBlocks(
             hidden: plan.hidden, width: width, downBits: bank.down.bits,
-            injectBits: bank.injection.bits), bank.rows % 4 == 0
+            injectBits: bank.injection.bits, split: split), bank.rows % 4 == 0
         {
             // Several tokens (exact multirow rows folded into one window, or a
             // verify window): token-minor dispatch order, every token's
             // threadgroup of one weight quad back to back, so the quad is read
             // once for all of them. Each threadgroup's arithmetic is unchanged.
             let minor = tokens > 1 && plan.windowLimit > maxTokens && tokenMinorEnabled
-            let outputs = normHybridWideKernel(rows: bank.rows, tokenMinor: minor)(
-                [
-                    hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
-                    bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
-                    injectBiases,
-                ],
-                template: [
-                    ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
-                    ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
-                    ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
-                ],
-                grid: minor ? (512, tokens, bank.rows / 4 + 1) : (512, bank.rows / 4 + 1, tokens),
-                threadGroup: (512, 1, 1),
-                outputShapes: [
-                    residual ? [1, tokens, width] : [1], [1, tokens, width],
-                    [1, tokens, bank.rows + plan.hcCount],
-                ],
-                outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
+            // `plan.fold`: the norm folded into the qdot pass (`Qwen4ExpHCFold`,
+            // the same bits) where it covers this bank and split.
+            // `plan.foldRPT8` (`Qwen4ExpHCFoldRPT8`, opt-in): 8 rows a threadgroup
+            // for windows of `minTokens` or more tokens where its self-check passed.
+            let foldRows =
+                Qwen4ExpHCFoldRPT8.wanted(
+                    plan, tokens: tokens, width: width, bankRows: bank.rows,
+                    downBits: bank.down.bits, injectBits: bank.injection.bits, split: split,
+                    staged: staged, tokenMinor: minor, act: act, residual: residual)
+                ? Qwen4ExpHCFoldRPT8.downRows : Qwen4ExpHCFold.foldRows(tokens: tokens)
+            let foldKernel =
+                plan.fold
+                    && Qwen4ExpHCFold.covers(
+                        hidden: plan.hidden, width: width, rows: bank.rows,
+                        downBits: bank.down.bits, injectBits: bank.injection.bits, split: split,
+                        groupRows: foldRows)
+                ? normHybridFoldKernel(rows: bank.rows, tokenMinor: minor, act: act) : nil
+            let groupRows = foldKernel != nil ? foldRows : 4
+            let actKernel =
+                act && foldKernel == nil
+                ? normHybridWideActKernel(rows: bank.rows, tokenMinor: minor) : nil
+            let writesAct = act && (foldKernel != nil || actKernel != nil)
+            let foldTemplate: [(String, any KernelTemplateArg)] =
+                foldKernel != nil
+                ? [("RPT", foldRows), ("PFW", Qwen4ExpHCFold.prefetch(tokens: tokens))] : []
+            let outputs =
+                (foldKernel ?? actKernel
+                ?? normHybridWideKernel(rows: bank.rows, tokenMinor: minor))(
+                    [
+                        hyper, branch, inject, norm.weight, eps, inverse, bank.down.weight,
+                        bank.down.scales, downBiases, bank.injection.weight, bank.injection.scales,
+                        injectBiases,
+                    ],
+                    template: [
+                        ("T", hyper.dtype), ("WT", norm.weight.dtype), ("H", plan.hidden),
+                        ("RESIDUAL", residual), ("DOWN_BITS", bank.down.bits),
+                        ("INJECT_BITS", bank.injection.bits), ("K", width), ("STAGED", staged),
+                        ("WARM", warmWeights), ("SPLIT", split), ("IRPT", irpt),
+                    ] + foldTemplate,
+                    grid: minor
+                        ? (32 * split, tokens, bank.rows / groupRows + 4 / irpt)
+                        : (32 * split, bank.rows / groupRows + 4 / irpt, tokens),
+                    threadGroup: (32 * split, 1, 1),
+                    outputShapes: [
+                        residual ? [1, tokens, width] : [1], [1, tokens, width],
+                        [1, tokens, bank.rows + plan.hcCount],
+                    ] + (writesAct ? [[1, tokens, bank.rows]] : []),
+                    outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype]
+                        + (writesAct ? [hyper.dtype] : []))
             Qwen4ExpHCHybridInvocation.recordNative()
-            return (residual ? outputs[0] : hyper, outputs[1], outputs[2])
+            if foldKernel != nil { Qwen4ExpHCFoldInvocation.record() }
+            if foldKernel != nil, foldRows == Qwen4ExpHCFoldRPT8.downRows {
+                Qwen4ExpHCFoldRPT8Invocation.record()
+            }
+            return (
+                residual ? outputs[0] : hyper, outputs[1], outputs[2],
+                writesAct ? outputs[3] : nil
+            )
         }
         guard
             let staged = stagedBlocks(
@@ -717,8 +856,13 @@ extension Qwen4ExpHCFused {
             ],
             outputDTypes: [hyper.dtype, hyper.dtype, hyper.dtype])
         Qwen4ExpHCHybridInvocation.recordNative()
-        return (residual ? outputs[0] : hyper, outputs[1], outputs[2])
+        return (residual ? outputs[0] : hyper, outputs[1], outputs[2], nil)
     }
+
+    /// `DARKBLOOM_QWEN4_HC_WARM=1` (tuning): the sixteen-way launch touches
+    /// its weight lines before the norm. The same values either way.
+    static let warmWeights =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_WARM"] == "1"
 
     /// `DARKBLOOM_QWEN4_HC_WIDE_SPLIT=0` keeps the four-way split (8 rows a
     /// threadgroup).
@@ -727,26 +871,66 @@ extension Qwen4ExpHCFused {
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var wideSplitOverride: Bool?
 
-    /// Row-blocks of per-lane qdot values the sixteen-way split stages (every
-    /// SIMD group's share of the down or inject chains but the first one's),
-    /// or nil where the chains do not split sixteen ways or the staged
-    /// values would pass 30 KB.
-    static func wideStagedBlocks(hidden: Int, width: Int, downBits: Int, injectBits: Int) -> Int? {
-        guard wideSplitOverride ?? wideSplitEnabled, hidden.isMultiple(of: 512) else { return nil }
+    /// SIMD groups that share a row-quad's K blocks in the wide launch: 16,
+    /// or 32 (1024-thread threadgroups, the inject rows two to a threadgroup
+    /// so their staged chains fit). Every row's per-block qdots and lane
+    /// chain order are the same at either width. The plan's model default
+    /// (32 for `qwen4_moe`, 16 for the other Qwen4 models) for one-token
+    /// calls; folded multirow rows and verify windows (several tokens) keep
+    /// 16 (on sd2 the 32-way launch was 1.4% slower at eight rows).
+    /// `DARKBLOOM_QWEN4_HC_SPLIT=16|32` sets every call (`=16` is the kill
+    /// switch).
+    static let hcSplitByEnvironment: Int? = {
+        switch Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_SPLIT"] {
+        case "16": return 16
+        case "32": return 32
+        default: return nil
+        }
+    }()
+    /// Tests only (nil: the environment's or the plan's choice).
+    @TaskLocal static var hcSplitOverride: Int?
+    static func hcSplit(for plan: Plan, tokens: Int = 1) -> Int {
+        hcSplitOverride ?? hcSplitByEnvironment
+            ?? defaultSplit(modelSplit: plan.wideSplit, tokens: tokens)
+    }
+
+    /// The default without overrides: the model's split for one token, 16
+    /// for several.
+    static func defaultSplit(modelSplit: Int, tokens: Int) -> Int {
+        tokens == 1 ? modelSplit : 16
+    }
+
+    /// Inject rows per threadgroup of the wide launch at `split`.
+    static func injectRowsPerGroup(split: Int) -> Int { split == 32 ? 2 : 4 }
+
+    /// Row-blocks of per-lane qdot values the wide split stages (every SIMD
+    /// group's share of the down or inject chains but the first one's), or
+    /// nil where the chains do not split `split` ways or the staged values
+    /// would pass 30 KB.
+    static func wideStagedBlocks(
+        hidden: Int, width: Int, downBits: Int, injectBits: Int, split: Int = 16
+    ) -> Int? {
+        guard wideSplitOverride ?? wideSplitEnabled, hidden.isMultiple(of: 512),
+            split == 16 || split == 32
+        else { return nil }
         let downBlock = packFactor(downBits) * 2 * 32
         let injectBlock = packFactor(injectBits) * 32
-        guard width.isMultiple(of: downBlock * 16), width.isMultiple(of: injectBlock * 16)
+        guard width.isMultiple(of: downBlock * split), width.isMultiple(of: injectBlock * split)
         else { return nil }
         let downBlocks = width / downBlock
         let injectBlocks = width / injectBlock
-        let staged = 4 * max(downBlocks - downBlocks / 16, injectBlocks - injectBlocks / 16)
+        let staged = max(
+            4 * (downBlocks - downBlocks / split),
+            injectRowsPerGroup(split: split) * (injectBlocks - injectBlocks / split))
         return staged * 32 * 4 <= 30 * 1024 ? staged : nil
     }
 
-    /// `DARKBLOOM_QWEN4_HC_TOKEN_MINOR=0`: several tokens keep the
-    /// token-major dispatch order of the sixteen-way split.
+    /// `DARKBLOOM_QWEN4_HC_TOKEN_MINOR=1` (experimental, off): folded
+    /// multirow windows take the token-minor dispatch order of the
+    /// sixteen-way split instead of token-major (the same bits). Off: two sd2
+    /// sessions measured c8 1-2% faster without it.
     static let tokenMinorByEnvironment =
-        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_TOKEN_MINOR"] != "0"
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_TOKEN_MINOR"] == "1"
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var tokenMinorOverride: Bool?
     static var tokenMinorEnabled: Bool { tokenMinorOverride ?? tokenMinorByEnvironment }
@@ -758,17 +942,7 @@ extension Qwen4ExpHCFused {
         normHybridWideLock.withLock {
             let key = rows * 2 + (tokenMinor ? 1 : 0)
             if let kernel = normHybridWideKernels[key] { return kernel }
-            let source =
-                tokenMinor
-                ? qwen4HCNormHybridWideSource(rows: rows)
-                    .replacingOccurrences(
-                        of: "const uint tg = threadgroup_position_in_grid.y;",
-                        with: "const uint tg = threadgroup_position_in_grid.z;"
-                    )
-                    .replacingOccurrences(
-                        of: "const uint tok = threadgroup_position_in_grid.z;",
-                        with: "const uint tok = threadgroup_position_in_grid.y;")
-                : qwen4HCNormHybridWideSource(rows: rows)
+            let source = qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor)
             let kernel = MLXFast.metalKernel(
                 name: "qwen4_hc_norm_hybrid_w16_r\(rows)\(tokenMinor ? "_tm" : "")",
                 inputNames: [
@@ -780,6 +954,70 @@ extension Qwen4ExpHCFused {
                 header: qwen4HCHybridHeader + qwen4HCNormHybridHeader,
                 ensureRowContiguous: true)
             normHybridWideKernels[key] = kernel
+            return kernel
+        }
+    }
+
+    nonisolated(unsafe) private static var normHybridWideActKernels: [Int: MLXFast.MLXFastKernel?] =
+        [:]
+
+    /// `normHybridWideKernel` whose down-row writer also writes the row's
+    /// up-mix input `act = silu(combined / hc)` (`actOnce`); nil where that
+    /// source could not be derived.
+    static func normHybridWideActKernel(rows: Int, tokenMinor: Bool = false) -> MLXFast
+        .MLXFastKernel?
+    {
+        normHybridWideLock.withLock {
+            let key = rows * 2 + (tokenMinor ? 1 : 0)
+            if let kernel = normHybridWideActKernels[key] { return kernel }
+            let kernel = qwen4HCNormHybridWideActSource(rows: rows, tokenMinor: tokenMinor).map {
+                MLXFast.metalKernel(
+                    name: "qwen4_hc_norm_hybrid_w16_act_r\(rows)\(tokenMinor ? "_tm" : "")",
+                    inputNames: [
+                        "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
+                        "down_b", "inject_w", "inject_s", "inject_b",
+                    ],
+                    outputNames: ["hidden", "normed", "combined", "act"],
+                    source: $0,
+                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCActHeader,
+                    ensureRowContiguous: true)
+            }
+            normHybridWideActKernels[key] = kernel
+            return kernel
+        }
+    }
+
+    nonisolated(unsafe) private static var normHybridFoldKernels: [Int: MLXFast.MLXFastKernel?] =
+        [:]
+
+    /// The folded wide launch (`Qwen4ExpHCFold`), token-major or token-minor,
+    /// with or without the act writer; nil where the act source could not be
+    /// derived.
+    static func normHybridFoldKernel(rows: Int, tokenMinor: Bool, act: Bool)
+        -> MLXFast.MLXFastKernel?
+    {
+        normHybridWideLock.withLock {
+            let key = rows * 4 + (tokenMinor ? 1 : 0) + (act ? 2 : 0)
+            if let kernel = normHybridFoldKernels[key] { return kernel }
+            let source =
+                act
+                ? qwen4HCNormHybridWideActSource(rows: rows, tokenMinor: tokenMinor, fold: true)
+                : qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: true)
+            let kernel = source.map {
+                MLXFast.metalKernel(
+                    name: "qwen4_hc_norm_hybrid_fold\(act ? "_act" : "")_r\(rows)"
+                        + (tokenMinor ? "_tm" : ""),
+                    inputNames: [
+                        "hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s",
+                        "down_b", "inject_w", "inject_s", "inject_b",
+                    ],
+                    outputNames: ["hidden", "normed", "combined"] + (act ? ["act"] : []),
+                    source: $0,
+                    header: qwen4HCHybridHeader + qwen4HCNormHybridHeader + qwen4HCFoldHeader
+                        + (act ? qwen4HCActHeader : ""),
+                    ensureRowContiguous: true)
+            }
+            normHybridFoldKernels[key] = kernel
             return kernel
         }
     }
@@ -803,6 +1041,191 @@ extension Qwen4ExpHCFused {
             normHybridKernels[rows] = kernel
             return kernel
         }
+    }
+}
+
+// MARK: - Act once: the up-mix input computed once in launch A
+
+/// The up-mix input x = silu(mix / hc) (`hcu_input`: a bf16 divide, the
+/// precise-exp sigmoid and a multiply, every step rounded to T) is a pure
+/// function of one launch-A output value, so launch A's down-row writer can
+/// store it once (`hca_activate`, the same ops) and the up-mix read it,
+/// instead of every up-mix SIMD group recomputing all `rows` of them (2,048
+/// SIMD groups a token at A3B). Calls of one token row keep today's two
+/// launches verbatim; calls of two or more (MTP verify windows, folded
+/// multirow rows) take it on `qwen4_moe`, once their up-mix grid (token
+/// grouped, or tokens on grid z), with these banks' shapes and bits, has
+/// matched the recomputing launches bit for bit on this GPU at model load
+/// (`preCheckActOnce`); a kind without that verdict keeps recomputing. Kill:
+/// DARKBLOOM_QWEN4_HC_ACT_ONCE=0.
+extension Qwen4ExpHCFused {
+    static let actOnceEnvironmentKey = "DARKBLOOM_QWEN4_HC_ACT_ONCE"
+
+    static func actOnceEnabled(environment: [String: String]) -> Bool {
+        let raw = environment[actOnceEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    /// `actOnceEnvironmentKey` as this process started with it.
+    static let actOnceEnabledInProcess = actOnceEnabled(environment: Qwen4ExpEnvironment.snapshot)
+
+    /// Whether a model of `modelType` opts its mixers in (`qwen4_moe`).
+    static func actOnceApplies(modelType: String, enabled: Bool = actOnceEnabledInProcess) -> Bool {
+        enabled && modelType.hasPrefix("qwen4_moe")
+    }
+
+    /// Tests and the self-check only: true forces the act-once launches where
+    /// they apply, false the recomputing ones (nil: the plan and verdicts).
+    @TaskLocal static var actOnceOverride: Bool?
+    /// Tests only: every self-check reports a mismatch.
+    @TaskLocal static var failActSelfCheckForTesting = false
+
+    /// The up-mix grids act once serves: one threadgroup per column tile
+    /// with every token's SIMD groups, or tokens on grid z.
+    enum ActGrid: String, Sendable {
+        case grouped
+        case tokensOnZ = "tokens-on-z"
+    }
+
+    static func actGrid(tokens: Int, tokenGrouped: Bool?) -> ActGrid {
+        Qwen4ExpHCHybrid.groups(tokens: tokens, override: tokenGrouped) ? .grouped : .tokensOnZ
+    }
+
+    /// A verdict's kind: the up-mix grid and every value that selects the
+    /// launches' kernels (bank rows, hidden size, the three banks' bits and
+    /// the up group size, the wide launch's split), so a mixer of other
+    /// shapes in the same process never inherits a verdict.
+    struct ActKind: Hashable, CustomStringConvertible {
+        let grid: ActGrid
+        let rows: Int
+        let hidden: Int
+        let downBits: Int
+        let injectBits: Int
+        let upBits: Int
+        let upGroupSize: Int
+        let split: Int
+
+        var description: String {
+            "\(grid.rawValue) r\(rows) h\(hidden) b\(downBits)/\(injectBits)/\(upBits)"
+                + " g\(upGroupSize) split\(split)"
+        }
+    }
+
+    static func actKind(
+        _ plan: Plan, tokens: Int, tokenGrouped: Bool?, down: Linear, injection: Linear
+    ) -> ActKind {
+        ActKind(
+            grid: actGrid(tokens: tokens, tokenGrouped: tokenGrouped), rows: plan.rows,
+            hidden: plan.hidden, downBits: (down as? QuantizedLinear)?.bits ?? 0,
+            injectBits: (injection as? QuantizedLinear)?.bits ?? 0, upBits: plan.up.bits,
+            upGroupSize: plan.up.groupSize, split: hcSplit(for: plan, tokens: tokens))
+    }
+
+    private static let actLock = NSLock()
+    nonisolated(unsafe) private static var actVerdicts: [ActKind: Bool] = [:]
+
+    static func actVerdict(_ kind: ActKind) -> Bool? { actLock.withLock { actVerdicts[kind] } }
+
+    /// Tests only: the verdicts of every kind on `grid` combined (nil: none).
+    static func actVerdict(_ grid: ActGrid) -> Bool? {
+        actLock.withLock {
+            let found = actVerdicts.filter { $0.key.grid == grid }.map(\.value)
+            return found.isEmpty ? nil : found.allSatisfy { $0 }
+        }
+    }
+
+    /// Tests only: forget the verdicts.
+    static func resetActVerdictsForTesting() { actLock.withLock { actVerdicts.removeAll() } }
+
+    private static func recordActVerdict(_ kind: ActKind, _ ok: Bool) {
+        actLock.withLock { actVerdicts[kind] = (actVerdicts[kind] ?? true) && ok }
+    }
+
+    /// Whether this call takes the act-once launches.
+    static func actOnceWanted(
+        _ plan: Plan, tokens: Int, tokenGrouped: Bool?, down: Linear, injection: Linear
+    ) -> Bool {
+        if let forced = actOnceOverride { return forced }
+        guard plan.actOnce, tokens >= 2 else { return false }
+        // Only a kind that passed its load-time self-check takes it; without
+        // one (a model never prepared, other shapes) the call keeps
+        // recomputing, the same bits, and nothing evaluates mid-graph.
+        return actVerdict(
+            actKind(
+                plan, tokens: tokens, tokenGrouped: tokenGrouped, down: down, injection: injection))
+            ?? false
+    }
+
+    /// The act-once and the recomputing launches on a fixed `[1, tokens, W]`
+    /// probe with a pending injection: hidden, mixed and injection bit for bit.
+    static func actSelfCheck(
+        _ plan: Plan, tokens: Int, tokenGrouped: Bool?, norm: Qwen4ExpRMSNorm, down: Linear,
+        injection: Linear
+    ) -> Bool {
+        if failActSelfCheckForTesting { return false }
+        let width = plan.hcCount * plan.hidden
+        let seed = UInt64(7_300 + tokens)
+        let hyper = MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+        let branch = MLXRandom.normal([1, tokens, plan.hidden], key: MLXRandom.key(seed + 1))
+            .asType(.bfloat16)
+        let inject =
+            (sigmoid(MLXRandom.normal([1, tokens, plan.hcCount], key: MLXRandom.key(seed + 2)))
+            * 2).asType(.bfloat16)
+        func run(_ once: Bool) -> (MLXArray, MLXArray, MLXArray)? {
+            $actOnceOverride.withValue(once) {
+                apply(
+                    plan, hyper: hyper, pending: (branch, inject), norm: norm, down: down,
+                    injection: injection, tokenGrouped: tokenGrouped)
+            }
+        }
+        let before = Qwen4ExpHCFusedInvocation.actSnapshot()
+        guard let once = run(true), Qwen4ExpHCFusedInvocation.actSnapshot() == before + 1,
+            let recomputed = run(false)
+        else { return false }
+        CBv2DeferredHostFill.resolveBeforeEvaluation()
+        eval(once.0, once.1, once.2, recomputed.0, recomputed.1, recomputed.2)
+        for (a, b) in [(once.0, recomputed.0), (once.1, recomputed.1), (once.2, recomputed.2)] {
+            guard a.shape == b.shape, a.dtype == b.dtype, a.dtype.size == 2 else { return false }
+            let differing = notEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                .asType(.int32).sum().item(Int.self)
+            if differing != 0 { return false }
+        }
+        return true
+    }
+
+    /// Load-time self-checks of every up-mix grid act once serves: a verify
+    /// window (3 tokens, grouped), folded multirow rows at the grouped limit
+    /// (8) and past it (9, tokens on grid z). `plans(tokens, foldedRows)`
+    /// gives the mixer's plan for a `[1, tokens, W]` call. Returns (probes
+    /// checked, of them failed).
+    static func preCheckActOnce(
+        plans: (Int, Bool) -> Plan?, norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear
+    ) -> (checked: Int, failed: Int) {
+        var checked = 0
+        var failed = 0
+        for (tokens, folded) in [
+            (3, false), (8, true), (Qwen4ExpHCHybrid.maxGroupedTokens + 1, true),
+        ] {
+            guard let plan = plans(tokens, folded), plan.actOnce else { continue }
+            let kind = actKind(
+                plan, tokens: tokens, tokenGrouped: nil, down: down, injection: injection)
+            let ok = actSelfCheck(
+                plan, tokens: tokens, tokenGrouped: nil, norm: norm, down: down,
+                injection: injection)
+            recordActVerdict(kind, ok)
+            checked += 1
+            if !ok { failed += 1 }
+            logAct(
+                ok
+                    ? "self-check ok (load) \(kind) T=\(tokens)"
+                    : "self-check MISMATCH (load) \(kind) T=\(tokens): keeps recomputing")
+        }
+        return (checked, failed)
+    }
+
+    static func logAct(_ message: String) {
+        FileHandle.standardError.write(Data(("[qwen4-hc-act-once] " + message + "\n").utf8))
     }
 }
 
@@ -876,6 +1299,59 @@ private let qwen4HCNormHybridHeader = """
     }
     """
 
+/// `hcu_sigmoid` and `hcu_input`'s ops on a value: the up-mix input
+/// silu(v / hc) in T, written once per down row by the act-once launch A.
+let qwen4HCActHeader = """
+
+    template <typename T>
+    inline T hca_sigmoid(T x) {
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+        return (x < 0) ? y : 1 - y;
+    }
+
+    template <typename T>
+    inline T hca_activate(T value) {
+        T scaled = value / T(4.0f);
+        T gate = hca_sigmoid(scaled);
+        T activated = scaled * gate;
+        return activated;
+    }
+    """
+
+/// `qwen4HCNormHybridWideSource` in token-major or token-minor dispatch order.
+func qwen4HCNormHybridWideOrderedSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String {
+    let source =
+        fold ? qwen4HCNormHybridFoldSource(rows: rows) : qwen4HCNormHybridWideSource(rows: rows)
+    guard tokenMinor else { return source }
+    return
+        source
+        .replacingOccurrences(
+            of: "const uint tg = threadgroup_position_in_grid.y;",
+            with: "const uint tg = threadgroup_position_in_grid.z;"
+        )
+        .replacingOccurrences(
+            of: "const uint tok = threadgroup_position_in_grid.z;",
+            with: "const uint tok = threadgroup_position_in_grid.y;")
+}
+
+/// The wide source whose down-row writer also stores `act` (the rounded down
+/// value's silu(v / hc), `hca_activate`); nil unless that writer occurs
+/// exactly once.
+func qwen4HCNormHybridWideActSource(rows: Int, tokenMinor: Bool, fold: Bool = false) -> String? {
+    let source = qwen4HCNormHybridWideOrderedSource(rows: rows, tokenMinor: tokenMinor, fold: fold)
+    let writer = "if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);"
+    guard source.components(separatedBy: writer).count == 2 else { return nil }
+    return source.replacingOccurrences(
+        of: writer,
+        with: """
+            if (lane == 0) {
+                const T value = T(acc);
+                combined[size_t(tok) * \(rows + 4) + out_row + row] = value;
+                act[size_t(tok) * \(rows) + out_row + row] = hca_activate(value);
+            }
+            """)
+}
+
 /// The fused norm + hybrid body with sixteen SIMD groups a threadgroup: one
 /// 4-row down quad (or the 4 inject rows) per threadgroup, SIMD group j
 /// computing the blocks [j·NB/16, (j+1)·NB/16) of the rows' lane chains, j = 0
@@ -892,6 +1368,10 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
     constexpr int NSIMD = H / 128;
     constexpr int QUARTER_NSIMD = NSIMD / 4;
     constexpr int QUADS = \(rows / 4);
+    // SPLIT SIMD groups a threadgroup (16 or 32) share each row's K blocks;
+    // the inject rows run IRPT to a threadgroup (4 / IRPT threadgroups).
+    constexpr int TPT = SPLIT * 32;
+    const int irow0 = (int(tg) - QUADS) * IRPT;
     const device T* hyper_row = hyper + size_t(tok) * K;
     const device T* branch_row = branch + size_t(tok) * H;
     T inject_row[4];
@@ -901,8 +1381,48 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
     threadgroup float hc_part[4 * NSIMD];
     threadgroup float staged_q[STAGED * 32];
     threadgroup float lead_q[4 * 32];
+    threadgroup uint warm_sink[1];
 
-    {
+    // WARM: touch this SIMD group's packed weight words before the norm so
+    // the lines are cached when the qdots read them (one register; the
+    // values and the arithmetic are unchanged).
+    if (WARM) {
+        uint warm = 0u;
+        if (tg < uint(QUADS)) {
+            constexpr int WPF = hc_pack_factor<DOWN_BITS>();
+            constexpr int WBP = hc_bytes_per_pack<DOWN_BITS>();
+            constexpr int WROW = K * WBP / WPF;
+            constexpr int WBLOCK = WPF * 2 * 32;
+            constexpr int WNQ = (K / WBLOCK) / SPLIT;
+            for (int b = int(sg) * WNQ; b < (int(sg) + 1) * WNQ; ++b) {
+                for (int row = 0; row < 4; ++row) {
+                    const device uint8_t* wp = (const device uint8_t*)down_w
+                        + (int(tg) * 4 + row) * WROW + int(lane) * 2 * WBP
+                        + b * WBLOCK * WBP / WPF;
+                    warm ^= uint(wp[0]);
+                }
+            }
+        } else {
+            constexpr int WPF = hc_pack_factor<INJECT_BITS>();
+            constexpr int WBP = hc_bytes_per_pack<INJECT_BITS>();
+            constexpr int WROW = K * WBP / WPF;
+            constexpr int WBLOCK = WPF * 32;
+            constexpr int WNE = (K / WBLOCK) / SPLIT;
+            for (int b = int(sg) * WNE; b < (int(sg) + 1) * WNE; ++b) {
+                for (int row = 0; row < IRPT; ++row) {
+                    const device uint8_t* wp = (const device uint8_t*)inject_w
+                        + (irow0 + row) * WROW + int(lane) * WBP + b * WBLOCK * WBP / WPF;
+                    warm ^= uint(wp[0]);
+                }
+            }
+        }
+        if (lane == 0) {
+            warm_sink[0] = warm;
+        }
+    }
+
+    // The stream sums of squares: 16 SIMD groups, four a stream.
+    if (sg < 16u) {
         const int s = int(sg) / 4;
         for (int vv = 0; vv < QUARTER_NSIMD; ++vv) {
             const int v = (int(sg) % 4) * QUARTER_NSIMD + vv;
@@ -934,7 +1454,7 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
     constexpr int GROUPS = K / 64;
 
     if (tg < uint(QUADS)) {
-        for (int p = int(tg) * 512 + int(tid); p < K; p += QUADS * 512) {
+        for (int p = int(tg) * TPT + int(tid); p < K; p += QUADS * TPT) {
             const int s = p / H;
             const int j = p - s * H;
             T h = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, j);
@@ -952,7 +1472,7 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
         constexpr int BLOCK = VPT * 32;
         constexpr int SCALE_STEP = 64 / VPT;
         constexpr int NB = K / BLOCK;
-        constexpr int NQ = NB / 16;
+        constexpr int NQ = NB / SPLIT;
         const int out_row = int(tg) * 4;
         float result[4] = {0.0f};
         float xv[VPT];
@@ -1018,7 +1538,7 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
     constexpr int BLOCK = VPT * 32;
     constexpr int SCALE_STEP = 64 / VPT;
     constexpr int NB = K / BLOCK;
-    constexpr int NE = NB / 16;
+    constexpr int NE = NB / SPLIT;
     float result[4] = {0.0f};
     float xv[VPT];
     T xb[VPT];
@@ -1036,21 +1556,21 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
             xb[i] = hc_normed_value<T, WT>(h, r[s], weight, p);
         }
         float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < IRPT; ++row) {
             float q;
             if (b < NB - 1) {
                 q = hc_qdot<VPT, INJECT_BITS>(
-                    wp + row * IROW_BYTES,
+                    wp + (irow0 + row) * IROW_BYTES,
                     xv,
-                    float(sp[row * GROUPS]),
-                    float(bp[row * GROUPS]),
+                    float(sp[(irow0 + row) * GROUPS]),
+                    float(bp[(irow0 + row) * GROUPS]),
                     sum);
             } else {
                 q = hc_qdot_safe<VPT, INJECT_BITS>(
-                    wp + row * IROW_BYTES,
+                    wp + (irow0 + row) * IROW_BYTES,
                     xv,
-                    float(sp[row * GROUPS]),
-                    float(bp[row * GROUPS]),
+                    float(sp[(irow0 + row) * GROUPS]),
+                    float(bp[(irow0 + row) * GROUPS]),
                     sum);
             }
             if (sg == 0) {
@@ -1061,12 +1581,12 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
         }
     }
     if (sg == 0) {
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < IRPT; ++row) {
             lead_q[row * 32 + int(lane)] = result[row];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg >= 4) return;
+    if (sg >= uint(IRPT)) return;
     {
         const int row = int(sg);
         float acc = lead_q[row * 32 + int(lane)];
@@ -1074,7 +1594,7 @@ func qwen4HCNormHybridWideSource(rows: Int) -> String {
             acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
         }
         acc = simd_sum(acc);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + row] = T(acc);
+        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
     }
     """
 }

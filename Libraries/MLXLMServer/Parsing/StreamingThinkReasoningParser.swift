@@ -28,13 +28,13 @@ struct StreamingThinkReasoningParser: Sendable {
         while shouldContinue {
             switch state {
             case .undecided:
-                if let open = buffer.range(of: opening) {
+                if let open = markerRange(of: opening, in: buffer) {
                     appendContent(String(buffer[..<open.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<open.upperBound)
+                    buffer = String(buffer[open.upperBound...])
                     state = .reasoning
-                } else if let close = buffer.range(of: closing) {
+                } else if let close = markerRange(of: closing, in: buffer) {
                     appendReasoning(String(buffer[..<close.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<close.upperBound)
+                    buffer = String(buffer[close.upperBound...])
                     state = .content
                 } else if final {
                     appendContent(buffer, to: &output)
@@ -44,9 +44,9 @@ struct StreamingThinkReasoningParser: Sendable {
                     shouldContinue = false
                 }
             case .reasoning:
-                if let close = buffer.range(of: closing) {
+                if let close = markerRange(of: closing, in: buffer) {
                     appendReasoning(String(buffer[..<close.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<close.upperBound)
+                    buffer = String(buffer[close.upperBound...])
                     state = .content
                 } else {
                     let reasoning = consumeSafePrefix(
@@ -58,9 +58,9 @@ struct StreamingThinkReasoningParser: Sendable {
                     shouldContinue = false
                 }
             case .content:
-                if let open = buffer.range(of: opening) {
+                if let open = markerRange(of: opening, in: buffer) {
                     appendContent(String(buffer[..<open.lowerBound]), to: &output)
-                    buffer.removeSubrange(buffer.startIndex..<open.upperBound)
+                    buffer = String(buffer[open.upperBound...])
                     state = .reasoning
                 } else {
                     let content = consumeSafePrefix(

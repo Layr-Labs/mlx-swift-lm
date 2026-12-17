@@ -104,24 +104,25 @@ public struct ReasoningParser: Sendable {
         var remaining = text
         var reasoning: [String] = []
 
-        while let start = remaining.range(of: "<think>") {
+        while let start = markerRange(of: "<think>", in: remaining) {
             guard
-                let end = remaining.range(
-                    of: "</think>", range: start.upperBound ..< remaining.endIndex)
+                let end = markerRange(
+                    of: "</think>", in: remaining, range: start.upperBound ..< remaining.endIndex)
             else {
                 // A length stop can leave a generated or prompt-seeded block
                 // open. Its remainder is reasoning, never answer content.
                 reasoning.append(String(remaining[start.upperBound...]))
-                remaining.removeSubrange(start.lowerBound ..< remaining.endIndex)
+                remaining = String(remaining[..<start.lowerBound])
                 break
             }
             reasoning.append(String(remaining[start.upperBound ..< end.lowerBound]))
-            remaining.removeSubrange(start.lowerBound ..< end.upperBound)
+            remaining =
+                String(remaining[..<start.lowerBound]) + String(remaining[end.upperBound...])
         }
 
-        if reasoning.isEmpty, let end = remaining.range(of: "</think>") {
+        if reasoning.isEmpty, let end = markerRange(of: "</think>", in: remaining) {
             reasoning.append(String(remaining[..<end.lowerBound]))
-            remaining.removeSubrange(remaining.startIndex ..< end.upperBound)
+            remaining = String(remaining[end.upperBound...])
         }
 
         let reasoningText = reasoning.joined(separator: "\n").trimmedForReasoning
@@ -145,20 +146,20 @@ public struct ReasoningParser: Sendable {
         let thoughtPrefix = "thought\n"
         let trailingMarkers = ["<turn|>", "<eos>"]
 
-        guard let closeRange = text.range(of: channelClose) else {
+        guard let closeRange = markerRange(of: channelClose, in: text) else {
             // No close marker -- check for an unclosed thinking block
             var remaining = text
-            if let openRange = remaining.range(of: channelOpen) {
+            if let openRange = markerRange(of: channelOpen, in: remaining) {
                 var thinking = String(remaining[openRange.upperBound...])
-                if thinking.hasPrefix(thoughtPrefix) {
-                    thinking = String(thinking.dropFirst(thoughtPrefix.count))
+                if startsWithMarker(thinking, thoughtPrefix) {
+                    thinking = droppingMarker(thoughtPrefix, from: thinking)
                 }
                 let r = thinking.trimmedForReasoning
                 return .init(content: "", reasoningContent: r.isEmpty ? nil : r)
             }
             // Strip bare thought\n prefix
-            if remaining.hasPrefix(thoughtPrefix) {
-                remaining = String(remaining.dropFirst(thoughtPrefix.count))
+            if startsWithMarker(remaining, thoughtPrefix) {
+                remaining = droppingMarker(thoughtPrefix, from: remaining)
             }
             return .init(content: remaining.trimmedForReasoning, reasoningContent: nil)
         }
@@ -166,15 +167,15 @@ public struct ReasoningParser: Sendable {
         var thinkingBlock = String(text[..<closeRange.lowerBound])
         var answer = String(text[closeRange.upperBound...])
 
-        if let openRange = thinkingBlock.range(of: channelOpen) {
+        if let openRange = markerRange(of: channelOpen, in: thinkingBlock) {
             thinkingBlock = String(thinkingBlock[openRange.upperBound...])
         }
-        if thinkingBlock.hasPrefix(thoughtPrefix) {
-            thinkingBlock = String(thinkingBlock.dropFirst(thoughtPrefix.count))
+        if startsWithMarker(thinkingBlock, thoughtPrefix) {
+            thinkingBlock = droppingMarker(thoughtPrefix, from: thinkingBlock)
         }
 
         for marker in trailingMarkers {
-            answer = answer.replacingOccurrences(of: marker, with: "")
+            answer = removingMarker(marker, from: answer)
         }
 
         let r = thinkingBlock.trimmedForReasoning
@@ -192,11 +193,14 @@ public struct ReasoningParser: Sendable {
         var analysis: [String] = []
         var cursor = text.startIndex
 
-        while let channelStart = text.range(of: channelMarker, range: cursor ..< text.endIndex) {
+        while let channelStart = markerRange(
+            of: channelMarker, in: text, range: cursor ..< text.endIndex)
+        {
             let channelNameStart = channelStart.upperBound
             guard
-                let messageStart = text.range(
+                let messageStart = markerRange(
                     of: messageMarker,
+                    in: text,
                     range: channelNameStart ..< text.endIndex
                 )
             else { break }

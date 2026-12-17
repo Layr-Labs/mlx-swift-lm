@@ -411,8 +411,14 @@ def:
         `VideoReaderRetry.nextSample`'s test hook; `AudioReaderRetryTests` and the MiMo audio tests end
         audio readers the same way (`ReaderPassFaults.swift`). `CorruptClipDecoderCodesTests` decodes
         H.264 and HEVC clips with corrupt NAL units and checks that none gives a transient code.
+        `ReasoningEventEmitter` and `StopStringFilter` find their delimiters and stop strings literally
+        and hold partial ones by Unicode scalar, so a prepend or combining mark next to one no longer
+        hides it (`DARKBLOOM_TOOL_PARSER_FIXES`; `ReasoningEventEmitterUnicodeEdgeTests`,
+        `StopStringFilterUnicodeEdgeTests`).
       globs:
         - "Libraries/MLXLMCommon/*.swift"
+        - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
+        - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
         - "Tests/MLXLMTests/CorruptClipDecoderCodesTests.swift"
         - "Tests/MLXLMTests/AudioReaderRetryTests.swift"
@@ -497,8 +503,19 @@ def:
         `DARKBLOOM_GEMMA_SCHEMA_COERCION=1` additionally types quoted numeric arguments at frame close;
         the Gemma streamer withholds those values until the complete parse. Default-off keeps existing
         string exposure. `GemmaQuotedNumberConformanceTests` runs with the flag off and on.
+        Qwen XML and JSON calls keep their top-level arguments in the order the model wrote them
+        (`ToolCall.Function(name:argumentPairs:)`; `DARKBLOOM_TOOL_ARGUMENT_ORDER=0` restores key-sorted
+        dictionaries). `DARKBLOOM_TOOL_PARSER_FIXES` gates the parser fixes (a repeated parameter keeps
+        its first value, text before a frame left open is kept, markers and stop strings are found by
+        Unicode scalar, a call whose end tag the token limit cut is returned) and the rescan after a held
+        start-tag prefix turns out to be text. `TokenLoopHandlerTests` compares a JSON call's name and
+        arguments.
       globs:
         - "changelog.d/glm5-tool-grammar-only.md"
+        - "changelog.d/held-start-tag-rescan.md"
+        - "changelog.d/tool-argument-order.md"
+        - "changelog.d/tool-parser-fixes.md"
+        - "Tests/MLXLMTests/TokenLoopHandlerTests.swift"
         - "changelog.d/qwen35-stream-schema-reading.md"
         - "changelog.d/scalar-exact-tool-arguments.md"
         - "Libraries/MLXFoundationModels/MLXLanguageModel.swift"
@@ -515,6 +532,7 @@ def:
         - "Tests/MLXLMTests/TextToolCallRecovery*.swift"
         - "Tests/MLXLMTests/ToolArgumentNormalizationTests.swift"
         - "Tests/MLXLMTests/ToolCall*.swift"
+        - "Tests/MLXLMTests/UnicodeEdgeFuzz.swift"
         - "Tests/MLXLMTests/ToolSchemaValidatorTests.swift"
         - "Tests/MLXLMTests/ToolNullableSchemaTests.swift"
         - "Tests/MLXLMTests/XMLFunctionParserStrictnessTests.swift"
@@ -840,7 +858,34 @@ def:
             The seam binds segment pages in place only when each page's local index fits the 24 bits of its
             table entry; otherwise the call reads the gathered copy. The grouped expert row and pair knobs
             (`DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`, `_FROM`, `_TILE_AT`, `_UP_ROWS`) ignore values outside
-            their ranges. The image processor refuses a request of more than 64 images before it decodes
+            their ranges. Prefill uses M5-gated Metal 4 NAX MoE/GEMM/router kernels (`isNAXAvailable`,
+            0-ULP GPU-verified `deqFast`, opt-in default-off `RegNax` repacked expert cache via
+            `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=1`), `<= 24 KB` TG-capped M1–M4 fallback tiles,
+            fused prefill stage/residual/projection kernels, unified `Inkling2Env` switch parsing,
+            and last-visit prompt-tail pruning on `cbv2RecurrentPrefill`, with production kill
+            switches (`DARKBLOOM_INKLING2_NAX_PREFILL=0`, `DARKBLOOM_INKLING2_STAGE_FUSION=0`,
+            `DARKBLOOM_INKLING2_EXACT_ROUTER=0`, `DARKBLOOM_INKLING2_PROMPT_TAIL=0`,
+            `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0`) and weight-cache invalidation on model teardown.
+            Decode uses opt-in GPU-verified `0-ULP` lossless codecs (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1`;
+            `Inkling2BytesProjection` 12-bit BF16 window, `Inkling2NVFP4Scales5` `SC5_MODE6` + expert
+            weight tiles, `Inkling2MXPlane` MXFP8 `SC3` via `DARKBLOOM_INKLING2_MX_PLANE`), opt-in
+            BF16 SwiGLU LUT (`DARKBLOOM_INKLING2_LUT_SWIGLU=1`, default off), 8-simdgroup split-phase
+            paged attention (`fused8Body`/`split8Body`/`sequential8Body`/`fused8PrepBody` with
+            `w21RingBias` bounded to `extent == 1024, 64 <= l <= 1024`), fused decode layers with
+            slot/request-scoped `prevExpertIdsBySlot` tenant isolation (per-sequence prefill eviction),
+            `<= 24 KB` non-NAX TG caps, production switches (`DARKBLOOM_INKLING2_LOSSLESS_CODEC`,
+            `DARKBLOOM_INKLING2_MX_PLANE`, `DARKBLOOM_INKLING2_LUT_SWIGLU`,
+            `DARKBLOOM_INKLING2_PAGED8=0`, `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0`,
+            `DARKBLOOM_INKLING2_ROUTER_MMA_BURST=0`), and full codec + LUT cache eviction on
+            `invalidateDecodeProjections()` / `deinit`. Certified unembedding uses LM16-g32 int4 +
+            warp-blocked/int8 + fused Stage 1/1.5/2/3 kernels (`<= 24 KB` non-NAX TG cap verified
+            directly from live MSL declarations) and an opt-in M5-gated deterministic 4-SG NAX
+            `H256 + 4D-SignSym` Stage 1 (`DARKBLOOM_INKLING2_CERTIFIED_NAX=1`, default OFF;
+            `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` disables the certified head). Layer-0 vocabulary
+            precompute (`prepareFirstVisit()` + DSpark `prepareSeedTable(_:)`) is default OFF
+            (opt-in `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1`, RAM-gated to `>= 96 GiB` hosts, GPU `0-ULP`
+            self-checked against `target.dsparkNormedEmbedding`, and evicted on
+            `invalidateDecodeProjections()` / `deinit`). The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
@@ -892,6 +937,7 @@ def:
             - "changelog.d/qwen4-video-caps.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
+            - "Tests/MLXLMTests/KernelKeyScan.swift"
             - "Tests/MLXLMTests/HybridMedia*.swift"
             - "docs/qwen4/**"
             - "docs/qwen4-kill-switches.md"

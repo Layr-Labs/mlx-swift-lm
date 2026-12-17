@@ -484,3 +484,21 @@ final class CBv2AsymmetricPagedAttentionTests: XCTestCase {
             final.values.asData(access: .copy).data, snapshot.values.asData(access: .copy).data)
     }
 }
+
+// MARK: - Guard: an engine binds its admission to a segmented pool
+
+extension CBv2AsymmetricPagedAttentionTests {
+    /// Production serving pools are segmented, and the engine binds its own
+    /// `AdmissionV2` to them. That binding is where pool-side transient
+    /// reservations go, Qwen4's charged prompt mirror included
+    /// (`PagedLayerCache.reserveQwen4Mirror`). Without it the reservation call
+    /// returns no reservation and the mirror would be made uncharged.
+    func testAnEngineBindsItsAdmissionToItsSegmentedPool() async throws {
+        let (engine, backend) = try engine(paged: true)
+        let pool = try XCTUnwrap((backend as? PagedKVBackend)?.pool)
+        XCTAssertNotNil(pool.segmentGrant)
+        XCTAssertTrue(pool.memoryAdmission === engine.admissionForTesting)
+        XCTAssertNotNil(pool.physicalLease)
+        await engine.shutdown()
+    }
+}

@@ -134,6 +134,35 @@ public enum Qwen4ExpAffineQMV: Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }()
 
+    /// `tryMulti` (the QSA q/k/v/indexer fold) over 2 ... `maxGroupedTokens`
+    /// rows: one threadgroup per output tile holding every row's simdgroups,
+    /// each with the one-row arithmetic, so the projections' banks stream
+    /// once per call instead of once per row.
+    /// `DARKBLOOM_QWEN4_QMV_MULTI_GROUPED=0` keeps the rows on grid z. Read once.
+    public static let multiGroupedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_MULTI_GROUPED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var multiGroupedOverride: Bool?
+
+    /// Exact multirow calls (several requests' rows, one token each) of 2 ...
+    /// `maxMultiTokens` rows whose one-row launch is not the K-split kernel
+    /// take the multi-token kernel: each weight pack is converted to float
+    /// once and reused by every row, whose dot products keep the one-token
+    /// kernel's expression for expression (`multiToken`'s bitwise tests
+    /// cover every row of such a launch; rows read as flat vectors, exactly
+    /// as a window's tokens). The token-grouped kernel converted the weights
+    /// once per row (sd2: c5 +3.8%, c8 +7.0% with this on).
+    /// `DARKBLOOM_QWEN4_MULTIROW_QMV_MULTI_TOKEN=0` keeps the token-grouped
+    /// kernel. Read once.
+    public static let multirowMultiTokenEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_QMV_MULTI_TOKEN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
     static func tokenGroupedEnabled(environment: [String: String]) -> Bool {
         let raw = environment["DARKBLOOM_QWEN4_QMV_TOKEN_GROUPED"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -235,6 +264,33 @@ public enum Qwen4ExpAffineQMV: Sendable {
         return inputDim % vpt == 0 && groupSize % vpt == 0
     }
 
+    /// The first routing choice of `tryMatmul` for a call of `rows` vectors:
+    /// a one-request window (`!multirow`) of a K-split shape runs the K-split
+    /// kernel per row (`splitWindow`), and so does a multirow call of one
+    /// (`multirowSplitWindow`), 2 ... `multirowSplitWindowMaxRows` rows; else a multirow
+    /// call of a shape whose one-row launch is not the K-split kernel
+    /// (`multirowMultiToken`), or a one-request window (`multiToken`), of 2 ...
+    /// `maxMultiTokens` rows takes the multi-token kernel; else the later
+    /// layouts (token-grouped, rows-adjacent, token-minor, rows on z).
+    enum WindowRoute: Equatable { case splitWindow, multiToken, other }
+
+    static func windowRoute(
+        rows: Int, multirow: Bool, inputDim: Int, outputDim: Int, bits: Int,
+        splitWindow: Bool, multiToken: Bool, multirowMultiToken: Bool,
+        multirowSplitWindow: Bool = false
+    ) -> WindowRoute {
+        let splits = splitsRows(inputDim: inputDim, outputDim: outputDim, bits: bits)
+        if !multirow || multirowSplitWindow,
+            (2 ... (multirow ? multirowSplitWindowMaxRows : maxTokens)).contains(rows),
+            splitWindow, splits
+        {
+            return .splitWindow
+        }
+        let multi = multirow ? multirowMultiToken && !splits : multiToken
+        if multi, (2 ... maxMultiTokens).contains(rows) { return .multiToken }
+        return .other
+    }
+
     public static func tryMatmul(
         x: MLXArray,
         weight: MLXArray,
@@ -246,7 +302,12 @@ public enum Qwen4ExpAffineQMV: Sendable {
         tokenMinor: Bool? = nil,
         tokenGrouped: Bool? = nil,
         multiToken: Bool? = nil,
-        multirowGrouped: Bool? = nil
+        multirowGrouped: Bool? = nil,
+        multirowMultiToken: Bool? = nil,
+        splitWindow: Bool? = nil,
+        multirowSplitWindow: Bool? = nil,
+        multiTokenRows: Int? = nil,
+        tile: Bool? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -306,13 +367,62 @@ public enum Qwen4ExpAffineQMV: Sendable {
         // whole matrix once per row).
         let interleaved =
             multirow && Self.interleavesRows(environment: environment) && qmvRowsKernel != nil
-        let outputs: [MLXArray]
-        if multiToken ?? Self.multiToken, !multirow, (2 ... maxMultiTokens).contains(rows),
-            let multiKernel = qmvMultiTokenKernel
+        // (0) A Qwen4 caller's exact multi-row tile (`Qwen4ExpTileQMV`, opt-in
+        // per call site) for the shapes and widths in its table.
+        if tile == true, Qwen4ExpTileQMV.enabledInProcess,
+            let geometry = Qwen4ExpTileQMV.geometry(
+                rows: rows, inputDim: inputDim, outputDim: outputDim, bits: bits),
+            var y = Qwen4ExpTileQMV.checkedApply(
+                x: xCompute, weight: weight, scales: scales, biases: biases, bits: bits,
+                groupSize: groupSize, rows: rows, outputShape: leading + [outputDim],
+                geometry: geometry,
+                reference: { row in
+                    Self.tryMatmul(
+                        x: row, weight: weight, scales: scales, biases: biases, bits: bits,
+                        groupSize: groupSize, environment: environment)
+                })
         {
+            y = Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+            Qwen4ExpAffineQMVInvocation.recordNative()
+            return y
+        }
+        let outputs: [MLXArray]
+        // Order: (1) a one-request window (2 ... `maxTokens` rows) or a
+        // multirow call (2 ... `multirowSplitWindowMaxRows`) of a K-split shape
+        // runs the K-split kernel per row (`splitWindow`,
+        // `multirowSplitWindow`); (2) a multirow call
+        // of a shape whose one-row launch is not the K-split kernel, or a
+        // one-request window with `multiToken`, takes the multi-token kernel;
+        // (3) the rest below (token-grouped, rows-adjacent, token-minor, rows
+        // on z), unchanged.
+        let route = Self.windowRoute(
+            rows: rows, multirow: multirow, inputDim: inputDim, outputDim: outputDim, bits: bits,
+            splitWindow: splitWindow ?? Self.splitWindow,
+            multiToken: multiToken ?? Self.multiToken,
+            multirowMultiToken: multirowMultiToken ?? Self.multirowMultiTokenEnabled,
+            multirowSplitWindow: multirowSplitWindow ?? Self.multirowSplitWindowEnabled)
+        if route == .splitWindow, let splitWindowKernel = qmvSplitTokenMinorKernel {
+            // A window or multirow call of a long-row shape (`splitWindow`,
+            // `multirowSplitWindow`): every row runs the K-split kernel a
+            // decode token of that shape runs, with the row on the threadgroup
+            // x axis (a tile's rows run back to back and share its weight
+            // reads): the decode bits per row. Rows are read as flat vectors,
+            // so `[B, T, K]` multirow rows index the same way as a window's.
+            outputs = splitWindowKernel(
+                [xCompute, weight, scales, biases],
+                template: template,
+                grid: (simdWidth * rows, 4 * simdgroups * nTiles, 1),
+                threadGroup: (simdWidth, 4 * simdgroups, 1),
+                outputShapes: [leading + [outputDim]],
+                outputDTypes: [compute])
+        } else if route == .multiToken, let multiKernel = qmvMultiTokenKernel {
             // Multi-token (`multiToken`): one simdgroup computes `ROWS`
             // output rows for every token of the window (up to `MAX_TOKENS`).
-            let rowsPerSimdgroup = Self.multiTokenRowsPerSimdgroup(outputDim: outputDim)
+            // `multiTokenRows` (the Qwen4 target head) sets the output rows
+            // per simdgroup; each row's arithmetic does not depend on it.
+            let rowsPerSimdgroup =
+                multiTokenRows.map { max(1, $0) }
+                ?? Self.multiTokenRowsPerSimdgroup(outputDim: outputDim)
             let tiles =
                 (outputDim + simdgroups * rowsPerSimdgroup - 1)
                 / (simdgroups * rowsPerSimdgroup)
@@ -378,6 +488,77 @@ public enum Qwen4ExpAffineQMV: Sendable {
         Qwen4ExpAffineQMVInvocation.recordNative()
         return y
     }
+
+    /// Load-time self-check of the QSA fold's tile kinds
+    /// (`Qwen4ExpTileQMV.preCheckFold`) against the one-row fold of these
+    /// projections. Returns (kinds checked, failed).
+    public static func preCheckFoldTiles(
+        projections: [(
+            weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
+        )],
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> (checked: Int, failed: Int) {
+        Qwen4ExpTileQMV.preCheckFold(
+            projections: projections,
+            reference: { row in
+                Self.tryMulti(x: row, projections: projections, environment: environment)
+            })
+    }
+
+    /// Load-time self-check of a bank's tile kinds (`Qwen4ExpTileQMV.preCheck`)
+    /// against this bank's one-row route. Returns (kinds checked, failed).
+    public static func preCheckTiles(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> (checked: Int, failed: Int) {
+        Qwen4ExpTileQMV.preCheck(
+            weight: weight, scales: scales, biases: biases, bits: bits, groupSize: groupSize,
+            reference: { row in
+                Self.tryMatmul(
+                    x: row, weight: weight, scales: scales, biases: biases, bits: bits,
+                    groupSize: groupSize, environment: environment)
+            })
+    }
+
+    /// `DARKBLOOM_QWEN4_QMV_SPLIT_WINDOW`: a one-request window (2 ...
+    /// `maxTokens` rows) of a shape whose decode token takes the K-split
+    /// kernel (`splitsRows`: K = 4096 at 8 bits, such as o_proj) runs that
+    /// same kernel for every row, the rows on the threadgroup x axis, instead
+    /// of the token-grouped kernel (which has no K split: a quarter of the
+    /// simdgroups walk the whole row). Each row's arithmetic is the K-split
+    /// kernel's, which reproduces the one-chain kernel bit for bit. On unless
+    /// `0/false/no/off`. Read once.
+    public static let splitWindow: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QMV_SPLIT_WINDOW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// `DARKBLOOM_QWEN4_MULTIROW_QMV_SPLIT_WINDOW`: exact multirow calls
+    /// (several requests' rows) of 2 ... `multirowSplitWindowMaxRows` rows of a shape
+    /// whose decode token takes the K-split kernel (`splitsRows`: the GDN
+    /// out-projection and the QSA o-projection, K = 4096 at 8 bits) run that
+    /// kernel per row, the rows on the threadgroup x axis (the `splitWindow`
+    /// launch), instead of the token-grouped kernel, where two SIMD groups per
+    /// row walk all of K (above 8 rows: the rows-interleaved one-chain
+    /// kernel). Each row keeps its one-row K-split bits. Needs `splitWindow`
+    /// on as well (`DARKBLOOM_QWEN4_QMV_SPLIT_WINDOW`). The
+    /// grouped kernel cost a flat +0.60 ms per step from two rows on (sd2,
+    /// lanes/ROWSLOPE.md §B); per launch at 2048 x 4096 (sd2 microbench,
+    /// dflash/sd2/results/qb-p1.json) the per-row K split takes 12.6 / 18.7 /
+    /// 26.9 / 31.0 µs at 2 / 4 / 5 / 8 rows vs 26.9 / 26.8 / 27.1 / 36.3. On
+    /// unless `0/false/no/off`. Read once.
+    public static let multirowSplitWindowEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_QMV_SPLIT_WINDOW"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    /// Widest multirow call on the split window. In the engine (sd2, BATCH
+    /// kab10 and dflash ks.sh) the split window gained at 2 and 5 rows and was
+    /// within noise but pointing slower at 8 (plain and MTP c8 -0.8 %), so 7
+    /// and 8 rows keep the token-grouped kernel; same bits either way.
+    public static let multirowSplitWindowMaxRows = 6
 
     /// `DARKBLOOM_QWEN4_QMV_KSPLIT=0`: long rows keep one SIMD group per quad
     /// walking the whole row.
@@ -602,6 +783,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                     "PPT_R",
                     packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: routed.bits)
                 ),
+                ("LANE_COMBINE", tailLaneCombineOverride ?? tailLaneCombine),
             ],
             grid: adjacent
                 ? (parallel
@@ -617,6 +799,33 @@ public enum Qwen4ExpAffineQMV: Sendable {
         Qwen4ExpAffineQMVInvocation.recordGatherNative()
         return y
     }
+
+    /// `DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE`: the parallel tail's combine
+    /// (each row's slot-order weighted sum plus the gated shared row) runs one
+    /// lane a row instead of one lane for the quad's four rows in turn. Each
+    /// row's operations and their order are unchanged. On unless
+    /// `0/false/no/off`. Read once.
+    static let tailLaneCombine: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var tailLaneCombineOverride: Bool?
+
+    /// `DARKBLOOM_QWEN4_MOE_FRONT_EARLY_RANKS`: a routed front SIMD group of
+    /// slot k (the front with the router's top-8 folded in) runs the rank
+    /// selection only up to its own slot's rank, 8 - k of the 8 steps; the
+    /// first slot's group, which writes the row's ids and scores, runs all
+    /// eight. Each step is unchanged, so every expert id is the same. On
+    /// unless `0/false/no/off`. Read once.
+    static let frontEarlyRanks: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MOE_FRONT_EARLY_RANKS"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal public static var frontEarlyRanksOverride: Bool?
 
     /// `DARKBLOOM_QWEN4_MOE_FRONT_SPLIT=0`: each front SIMD group runs both the
     /// gate and the up rows of its quad (the previous layout).
@@ -646,17 +855,17 @@ public enum Qwen4ExpAffineQMV: Sendable {
     /// the dense kernel's own per-row loop in their own tiles, so every
     /// output equals its separate `tryMatmul` launch. Nil where any
     /// projection would not take `tryMatmul`'s QMV.
-    /// Multirow folds take the rows-adjacent grid only above this many token
-    /// rows.
-    public static let adjacentFoldMinimumRows = 8
-
+    /// `tile: true` (the `qwen4_moe` QSA fold only, `Qwen4ExpTileQMV`): the
+    /// row counts and banks of its table (3 ... 8 rows) on the exact
+    /// multi-projection tile, ahead of the routes below; nil keeps them.
     public static func tryMulti(
         x: MLXArray,
         projections: [(
             weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int
         )],
         rowsAdjacent: Bool = false,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        tile: Bool? = nil
     ) -> [MLXArray]? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -686,6 +895,25 @@ public enum Qwen4ExpAffineQMV: Sendable {
             sizes.append(p.weight.dim(0))
         }
         guard rows >= 1, rows <= maxTokens else { return nil }
+        // (0) The caller's exact multi-projection tile (`Qwen4ExpTileQMV`):
+        // the row counts and banks in its table, checked against this fold's
+        // one-row launch (the plain decode launch) before first use.
+        if tile == true, Qwen4ExpTileQMV.enabledInProcess, Qwen4ExpTileQMV.qsaFoldEnabledInProcess,
+            let geometry = Qwen4ExpTileQMV.foldGeometry(
+                rows: rows, inputDim: inputDim, outputDims: sizes, bits: first.bits,
+                groupSize: first.groupSize),
+            let ys = Qwen4ExpTileQMV.checkedApplyFold(
+                x: x, projections: projections, rows: rows, leading: Array(x.shape.dropLast()),
+                geometry: geometry,
+                reference: { row in
+                    Self.tryMulti(
+                        x: row, projections: projections, rowsAdjacent: rowsAdjacent,
+                        environment: environment)
+                })
+        {
+            for _ in 0 ..< projections.count { Qwen4ExpAffineQMVInvocation.recordNative() }
+            return ys
+        }
         var padded = projections
         var paddedSizes = sizes
         while padded.count < 4 {
@@ -698,13 +926,19 @@ public enum Qwen4ExpAffineQMV: Sendable {
         let leading = Array(x.shape.dropLast())
         var inputs: [MLXArray] = [x]
         for p in padded { inputs += [p.weight, p.scales, p.biases] }
-        // Several requests' rows (`rowsAdjacent`) of more than eight token
-        // rows (MTP cohort verify windows): rows on grid y, tiles on z, every
-        // row's threadgroup of one weight tile back to back. Two to eight
-        // rows belong to the grouped tile (one threadgroup holding every
-        // row's SIMD groups; QWEN4-DECODE's), not to this layout.
-        let adjacent = rowsAdjacent && rows > Self.adjacentFoldMinimumRows && multiRowsKernel != nil
-        let outputs = (adjacent ? multiRowsKernel! : kernel)(
+        // 2 ... maxGroupedTokens rows (a verify window or exact multirow
+        // rows): one threadgroup per output tile with every row's simdgroups
+        // (`multiGrouped`), so the bank streams once, not once per row.
+        let groupedKernel =
+            (multiGroupedOverride ?? multiGroupedEnabled) && (2 ... maxGroupedTokens).contains(rows)
+            ? multiGroupedKernel : nil
+        // Otherwise several requests' rows (`rowsAdjacent`: more than eight
+        // token rows of MTP cohort verify windows, or any rows with the
+        // grouped tile off): rows on grid y, tiles on z, every row's
+        // threadgroup of one weight tile back to back. Else rows on z.
+        let adjacent =
+            groupedKernel == nil && rowsAdjacent && rows > 1 && multiRowsKernel != nil
+        let outputs = (groupedKernel ?? (adjacent ? multiRowsKernel! : kernel))(
             inputs,
             template: [
                 ("T", MLX.DType.bfloat16),
@@ -720,10 +954,13 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("T1", tiles[0]), ("T2", tiles[0] + tiles[1]),
                 ("T3", tiles[0] + tiles[1] + tiles[2]),
             ],
-            grid: adjacent
-                ? (simdWidth, simdgroups * rows, totalTiles)
-                : (simdWidth, simdgroups * totalTiles, rows),
-            threadGroup: (simdWidth, simdgroups, 1),
+            grid: groupedKernel != nil
+                ? (simdWidth, simdgroups * rows * totalTiles, 1)
+                : adjacent
+                    ? (simdWidth, simdgroups * rows, totalTiles)
+                    : (simdWidth, simdgroups * totalTiles, rows),
+            threadGroup: groupedKernel != nil
+                ? (simdWidth, simdgroups * rows, 1) : (simdWidth, simdgroups, 1),
             outputShapes: paddedSizes.map { leading + [$0] },
             outputDTypes: Array(repeating: .bfloat16, count: 4))
         guard outputs.count == 4 else { return nil }
@@ -927,6 +1164,7 @@ public enum Qwen4ExpAffineQMV: Sendable {
                 ("I_SIZE", intermediate),
                 ("R_TILES", routedTiles),
                 ("TOPK", topK),
+                ("EARLY_RANKS", frontEarlyRanksOverride ?? frontEarlyRanks),
             ] + (expertOrder ? [("ROWS", rows)] : []),
             grid: adjacent
                 ? (simdWidth, simdgroups * rows, sharedTiles + 1 + topK * routedTiles)
@@ -1035,6 +1273,26 @@ private let qmvSplitKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     source: qwen4AffineQMVSplitSource,
     header: qwen4AffineQMVHeader,
     ensureRowContiguous: true)
+
+/// `qmvSplitKernel` with the window row on the threadgroup x axis
+/// (`Qwen4ExpAffineQMV.splitWindow`): the K-split source with exactly its
+/// row index read changed.
+private let qmvSplitTokenMinorKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_ks_tm",
+    inputNames: ["x", "w", "scales", "biases"],
+    outputNames: ["y"],
+    source: qwen4AffineQMVSplitTokenMinorSource,
+    header: qwen4AffineQMVHeader,
+    ensureRowContiguous: true)
+
+let qwen4AffineQMVSplitTokenMinorSource: String = {
+    let tokenMajor = "uint b_idx = threadgroup_position_in_grid.z;"
+    precondition(
+        qwen4AffineQMVSplitSource.components(separatedBy: tokenMajor).count == 2,
+        "Qwen4 K-split QMV source must read its row index exactly once")
+    return qwen4AffineQMVSplitSource.replacingOccurrences(
+        of: tokenMajor, with: "uint b_idx = threadgroup_position_in_grid.x;")
+}()
 
 /// Test access to the dense and K-split kernels (same inputs and template).
 enum Qwen4ExpAffineQMVKernels {
@@ -1168,7 +1426,7 @@ private let qmvMultiTokenKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
 /// row to floats, and `qmv_qdot_unpacked` is `qmv_qdot`'s accumulation with
 /// each `(pack & mask)` operand replaced by its converted float, statement
 /// for statement and operand for operand.
-private let qwen4AffineQMVMultiTokenHeader = """
+let qwen4AffineQMVMultiTokenHeader = """
 
     template <int N, int bits>
     inline void qmv_unpack(const device uint8_t* w, thread float* wf) {
@@ -1724,7 +1982,12 @@ private let qwen4FrontRouteSource = """
                 }
                 float merged_probabilities[8];
                 int merged_indices[8];
-                for (int rank = 0; rank < 8; ++rank) {
+                // Slot k's expert is rank 7 - k (`route_ids` is the reversed rank
+                // order), so a routed SIMD group stops after that rank
+                // (EARLY_RANKS); the first slot's, which writes the row's ids and
+                // scores, runs all eight. The same keys and steps either way.
+                const int ranks = EARLY_RANKS ? 8 - k : 8;
+                for (int rank = 0; rank < ranks; ++rank) {
                   uint best = 0u;
                   for (int j = 0; j < 8; ++j) {
                     best = keys[j] > best ? keys[j] : best;
@@ -1737,16 +2000,20 @@ private let qwen4FrontRouteSource = """
                     if (keys[j] == winner) { keys[j] = 0u; }
                   }
                 }
-                bfloat rounded_denominator = bfloat(0.0f);
-                for (int output = 0; output < 8; ++output) {
-                  rounded_denominator = bfloat(
-                      float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
-                }
-                for (int output = 0; output < 8; ++output) {
-                  int source = 8 - 1 - output;
-                  route_ids[output] = uint(merged_indices[source]);
-                  route_scores[output] = bfloat(
-                      merged_probabilities[source] / float(rounded_denominator));
+                if (ranks == 8) {
+                  bfloat rounded_denominator = bfloat(0.0f);
+                  for (int output = 0; output < 8; ++output) {
+                    rounded_denominator = bfloat(
+                        float(rounded_denominator) + merged_probabilities[8 - 1 - output]);
+                  }
+                  for (int output = 0; output < 8; ++output) {
+                    int source = 8 - 1 - output;
+                    route_ids[output] = uint(merged_indices[source]);
+                    route_scores[output] = bfloat(
+                        merged_probabilities[source] / float(rounded_denominator));
+                  }
+                } else {
+                  route_ids[k] = uint(merged_indices[8 - 1 - k]);
                 }
               }
               const uint expert = route_ids[k];
@@ -1774,7 +2041,40 @@ private let moeFrontRoutedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
 
-private let qwen4MultiQMVSource = """
+private let multiKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_multi",
+    inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "w2", "s2", "b2", "w3", "s3", "b3"],
+    outputNames: ["y0", "y1", "y2", "y3"],
+    source: qwen4AffineQMVMultiSource,
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+/// `multiKernel` with a window's (or multirow call's) rows grouped in one
+/// threadgroup per output tile (`Qwen4ExpAffineQMV.multiGrouped`): the
+/// multi source with exactly its row and simdgroup index reads changed, so
+/// each simdgroup keeps the one-row arithmetic and the rows read each weight
+/// tile together.
+private let multiGroupedKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
+    name: "qwen4_affine_qmv_multi_tg",
+    inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "w2", "s2", "b2", "w3", "s3", "b3"],
+    outputNames: ["y0", "y1", "y2", "y3"],
+    source: {
+        let row = "uint b_idx = threadgroup_position_in_grid.z;"
+        let simdgroup = "uint sg = simdgroup_index_in_threadgroup;"
+        precondition(
+            qwen4AffineQMVMultiSource.components(separatedBy: row).count == 2
+                && qwen4AffineQMVMultiSource.components(separatedBy: simdgroup).count == 2,
+            "Qwen4 multi QMV source must read its row and simdgroup indices exactly once")
+        return
+            qwen4AffineQMVMultiSource
+            .replacingOccurrences(of: row, with: "uint b_idx = simdgroup_index_in_threadgroup / 2;")
+            .replacingOccurrences(
+                of: simdgroup, with: "uint sg = simdgroup_index_in_threadgroup % 2;")
+    }(),
+    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
+    ensureRowContiguous: true)
+
+private let qwen4AffineQMVMultiSource = """
     constexpr int BN = 8;
     uint n_tile = threadgroup_position_in_grid.y;
     uint b_idx = threadgroup_position_in_grid.z;
@@ -1825,19 +2125,11 @@ private let qwen4MultiQMVSource = """
     }
     """
 
-private let multiKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
-    name: "qwen4_affine_qmv_multi",
-    inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "w2", "s2", "b2", "w3", "s3", "b3"],
-    outputNames: ["y0", "y1", "y2", "y3"],
-    source: qwen4MultiQMVSource,
-    header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
-    ensureRowContiguous: true)
-
 private let multiRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
     name: "qwen4_affine_qmv_multi_rows",
     inputNames: ["x", "w0", "s0", "b0", "w1", "s1", "b1", "w2", "s2", "b2", "w3", "s3", "b3"],
     outputNames: ["y0", "y1", "y2", "y3"],
-    source: qwen4RowsAdjacent(qwen4MultiQMVSource, tile: "n_tile"),
+    source: qwen4RowsAdjacent(qwen4AffineQMVMultiSource, tile: "n_tile"),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader,
     ensureRowContiguous: true)
 
@@ -1845,14 +2137,16 @@ private let multiRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
 /// y (rows of one tile adjacent in dispatch order); the arithmetic is the
 /// source's own.
 private func qwen4RowsAdjacent(_ source: String, tile: String) -> String {
-    source
-        .replacingOccurrences(
-            of: "uint \(tile) = threadgroup_position_in_grid.y;",
-            with: "uint \(tile) = threadgroup_position_in_grid.z;"
-        )
-        .replacingOccurrences(
-            of: "uint b_idx = threadgroup_position_in_grid.z;",
-            with: "uint b_idx = threadgroup_position_in_grid.y;")
+    let tileRead = "uint \(tile) = threadgroup_position_in_grid.y;"
+    let rowRead = "uint b_idx = threadgroup_position_in_grid.z;"
+    precondition(
+        source.components(separatedBy: tileRead).count == 2
+            && source.components(separatedBy: rowRead).count == 2,
+        "Qwen4 rows-adjacent source must read its tile and row indices exactly once")
+    return
+        source
+        .replacingOccurrences(of: tileRead, with: "uint \(tile) = threadgroup_position_in_grid.z;")
+        .replacingOccurrences(of: rowRead, with: "uint b_idx = threadgroup_position_in_grid.y;")
 }
 
 private let moeFrontRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKernel(
@@ -1926,15 +2220,8 @@ private let moeFrontRoutedRowsKernel: MLXFast.MLXFastKernel? = MLXFast.metalKern
     ],
     outputNames: ["y", "yl", "yr", "ids_out", "scores_out"],
     source: qwen4RowsAdjacent(
-        """
-        threadgroup float r_local_max[32];
-        threadgroup float r_local_normalizer[32];
-        threadgroup float r_probs[256];
-        threadgroup uint r_ids[8];
-        threadgroup bfloat r_scores[8];
-        """
-            + qwen4MoEFrontSourceTemplate.replacingOccurrences(
-                of: "/*EXPERT*/", with: qwen4FrontRouteSource),
+        qwen4MoEFrontSourceTemplate.replacingOccurrences(
+            of: "/*EXPERT*/", with: qwen4FrontRouteSource),
         tile: "n_tile"),
     header: qwen4AffineQMVHeader + qwen4SharedFrontHeader + qwen4StockQMVHeader,
     ensureRowContiguous: true)
@@ -2050,6 +2337,25 @@ private let qwen4MoETailParallelSource = """
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (LANE_COMBINE) {
+      // One lane a row (LANE_COMBINE): each row's slot-order sum and
+      // shared combine are the same operations in the same order.
+      if (sg != 0 || lane >= 4) {
+        return;
+      }
+      const int row = int(lane);
+      T acc = T(0.0f);
+      for (int k = 0; k < TOPK; ++k) {
+        const T score = scores[int(b_idx) * TOPK + k];
+        const T product = T(float(routed_tg[k * 4 + row]) * float(score));
+        acc = T(float(acc) + float(product));
+      }
+      const T g = gate[b_idx];
+      const T s = Qwen4SharedSigmoid()(g);
+      const T weighted = s * shared_tg[row];
+      y[int(b_idx) * N_SIZE + out_row + row] = acc + weighted;
+      return;
+    }
     if (sg != 0 || lane != 0) {
       return;
     }
@@ -2194,7 +2500,7 @@ private let qwen4SharedFrontSource = """
 // Transcribed from mlx/backend/metal/kernels/quantized.h (qmv / qdot)
 // and Fusion qwen3_5_target_verify_qmv. Arithmetic is the stock affine
 // nibble reconstruction — bit-identical to QuantizedLinear / gather QMM.
-private let qwen4AffineQMVHeader = """
+let qwen4AffineQMVHeader = """
     using namespace metal;
 
     template <int bits>

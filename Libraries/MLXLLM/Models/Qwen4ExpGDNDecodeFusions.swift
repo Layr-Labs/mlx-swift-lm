@@ -359,7 +359,8 @@ enum Qwen4ExpGDNFusedStep {
             ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32
         else { return nil }
         return launch(
-            kernel, convStates: [convState], states: [ssm], qkv: qkv, z: z, a: a, b: b,
+            Qwen4ExpGDNVecState.scope ? vecKernel : kernel, convStates: [convState],
+            states: [ssm], qkv: qkv, z: z, a: a, b: b,
             convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
             normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
     }
@@ -393,7 +394,7 @@ enum Qwen4ExpGDNFusedStep {
         let rows = ssmRows.map { contiguous($0) }
         let pad = maximumStateRows - rows.count
         return launch(
-            rowsKernel, convStates: [convState],
+            Qwen4ExpGDNVecState.scope ? rowsVecKernel : rowsKernel, convStates: [convState],
             states: rows + Array(repeating: rows[0], count: pad), qkv: qkv, z: z, a: a,
             b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
             normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
@@ -480,6 +481,128 @@ enum Qwen4ExpGDNFusedStep {
             + ["alog", "dtb", "qs", "nw", "eps"],
         outputNames: ["y", "conv_stack", "state_stack"],
         source: rowsSource, header: header, ensureRowContiguous: false)
+
+    /// `kernel` / `rowsKernel` with the FP32 state rows moved as `float4`s
+    /// (`Qwen4ExpGDNVecState`): the same values, so the same bits.
+    private static let vecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_vec",
+        inputNames: [
+            "qkv", "zg", "ga", "gb", "st", "cw", "state_in", "alog", "dtb", "qs",
+            "nw", "eps",
+        ],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: vecStateSource(source, rows: false), header: header, ensureRowContiguous: false)
+
+    private static let rowsVecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_rows_vec",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+            + (0 ..< maximumStateRows).map { "state_in\($0)" }
+            + ["alog", "dtb", "qs", "nw", "eps"],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: vecStateSource(rowsSource, rows: true), header: header,
+        ensureRowContiguous: false)
+
+    /// The state row read (one lane's four keys of value row `dv_row`) of
+    /// `source`, and of `rowsSource` (its own row-major state).
+    static let stateLoad = """
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * lane + i;
+            state_rows[r][i] = static_cast<float>(state_in[
+                bb * state_in_strides[0] + hv * state_in_strides[1]
+                + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]);
+          }
+
+        """
+    static let rowsStateLoad = """
+          for (int i = 0; i < n_per_t; ++i) {
+            auto s_idx = n_per_t * lane + i;
+            state_rows[r][i] = static_cast<float>(row_state[(size_t(hv) * D + dv_row) * D + s_idx]);
+          }
+
+        """
+    /// The state stack write (one lane's four keys of value row `dv_idx`).
+    static let stateStore = """
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * dk_idx + i;
+                o_state[s_idx] = static_cast<float>(state[r][i]);
+              }
+
+        """
+
+    /// The state row read as one `float4` per lane where the row is
+    /// contiguous and 16-byte aligned, today's read otherwise (`source`, then
+    /// `rowsSource`).
+    static let vecStateLoad = """
+          {
+            // Qwen4ExpGDNVecState: one float4 per lane where the row is
+            // contiguous and 16-byte aligned (the same four values).
+            static_assert(n_per_t == 4, "one float4 per lane per row");
+            const device float* row_ptr = state_in + (bb * state_in_strides[0] + hv * state_in_strides[1]
+                + dv_row * state_in_strides[2] + int64_t(n_per_t * lane) * state_in_strides[3]);
+            if (state_in_strides[3] == 1 && (reinterpret_cast<ulong>(row_ptr) & 15ul) == 0) {
+              const float4 v4 = *((const device float4*)row_ptr);
+              state_rows[r][0] = v4.x;
+              state_rows[r][1] = v4.y;
+              state_rows[r][2] = v4.z;
+              state_rows[r][3] = v4.w;
+            } else {
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * lane + i;
+                state_rows[r][i] = static_cast<float>(state_in[
+                    bb * state_in_strides[0] + hv * state_in_strides[1]
+                    + dv_row * state_in_strides[2] + s_idx * state_in_strides[3]]);
+              }
+            }
+          }
+
+        """
+    static let rowsVecStateLoad = """
+          {
+            // Qwen4ExpGDNVecState: one float4 per lane where the row is
+            // contiguous and 16-byte aligned (the same four values).
+            static_assert(n_per_t == 4, "one float4 per lane per row");
+            const device float* row_ptr = row_state + (size_t(hv) * D + dv_row) * D + n_per_t * lane;
+            if ((reinterpret_cast<ulong>(row_ptr) & 15ul) == 0) {
+              const float4 v4 = *((const device float4*)row_ptr);
+              state_rows[r][0] = v4.x;
+              state_rows[r][1] = v4.y;
+              state_rows[r][2] = v4.z;
+              state_rows[r][3] = v4.w;
+            } else {
+              for (int i = 0; i < n_per_t; ++i) {
+                auto s_idx = n_per_t * lane + i;
+                state_rows[r][i] = static_cast<float>(row_state[(size_t(hv) * D + dv_row) * D + s_idx]);
+              }
+            }
+          }
+
+        """
+    /// The state stack write as one `float4` per lane (the stack is a fresh,
+    /// row-contiguous output: every lane's four keys start on a 16-byte
+    /// boundary).
+    static let vecStateStore = """
+              // Qwen4ExpGDNVecState: one float4 per lane (the same values).
+              *((device float4*)(o_state + n_per_t * dk_idx)) =
+                  float4(state[r][0], state[r][1], state[r][2], state[r][3]);
+
+        """
+
+    /// `base` (`source` or `rowsSource`) with the state row read and the
+    /// state stack write moved as `float4`s. Each moves the same four FP32
+    /// values.
+    static func vecStateSource(_ base: String, rows: Bool) -> String {
+        var out = base
+        for (old, new) in [
+            (rows ? rowsStateLoad : stateLoad, rows ? rowsVecStateLoad : vecStateLoad),
+            (stateStore, vecStateStore),
+        ] {
+            precondition(
+                out.components(separatedBy: old).count == 2,
+                "Qwen4 GDN window step: the state row read / write moved")
+            out = out.replacingOccurrences(of: old, with: new)
+        }
+        return out
+    }
 
     private static let rowsSource: String = {
         let select = (1 ..< maximumStateRows).map { row in

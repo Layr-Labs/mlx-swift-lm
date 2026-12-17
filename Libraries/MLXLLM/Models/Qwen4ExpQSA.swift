@@ -182,7 +182,7 @@ enum Qwen4ExpGatheredQSA {
     }
 
     static func queryChunk(
-        keyTokens: Int, native: Bool = false,
+        keyTokens: Int, compressRatio: Int = 4, native: Bool = false, scoreTile: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Int {
         let portable: Int
@@ -193,11 +193,61 @@ enum Qwen4ExpGatheredQSA {
         } else {
             portable = 128
         }
-        if native {
-            return max(
-                portable, Qwen4ExpNativeSparseGQA.resolvedQueryTile(environment: environment))
-        }
-        return portable
+        let chunk =
+            native
+            ? max(portable, Qwen4ExpNativeSparseGQA.resolvedQueryTile(environment: environment))
+            : portable
+        guard scoreTile, scoreTileEnabled(environment: environment) else { return chunk }
+        return min(
+            chunk,
+            scoreTileRows(
+                blocks: keyTokens / max(1, compressRatio),
+                heads: native ? 1 : Qwen4ExpNativeIndexer.indexerHeads))
+    }
+
+    /// Fusion `qwen4_qsa_indexer_scores` writes fp32 `[1, rows, blocks]` per
+    /// query tile (the portable path `[1, 4·rows, blocks]`): O(context) bytes
+    /// a row, 2 GiB per tile of 2,048 rows at 1M keys. The query tile shrinks
+    /// past 128K keys so one tile's scores stay within `scoreTileBudgetBytes`
+    /// (in rows of 64: 1,024 at 256K, 512 at 512K, 256 at 1M; unchanged at and
+    /// below 128K). Every stage between the tiles is per query row (each
+    /// score the same MMA chain over its own row and block, top-k a row at a
+    /// time with the same tie rule, sparse attention a row at a time), so the
+    /// output has the same bits for any tile. `qwen4_moe` (A3B) by default
+    /// (`scoreTileApplies`); Flash-Next keeps its tile unless the switch is
+    /// on. Kill: DARKBLOOM_QWEN4_QSA_SCORE_TILE=0 (the tile as before).
+    static let scoreTileEnvFlag = "DARKBLOOM_QWEN4_QSA_SCORE_TILE"
+    static let scoreTileBudgetBytes = 256 << 20
+    /// Tests only: the budget in place of `scoreTileBudgetBytes`.
+    @TaskLocal static var scoreTileBudgetOverride: Int?
+
+    /// An off word: never; an on word: every Qwen4 family; unset: `qwen4_moe`.
+    static func scoreTileApplies(
+        modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[scoreTileEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
+        if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
+        return modelType?.hasPrefix("qwen4_moe") ?? false
+    }
+
+    static func scoreTileEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[scoreTileEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    /// The most query rows whose fp32 scores over `blocks` blocks (and
+    /// `heads` heads) fit the budget: a multiple of 64 when at least 64,
+    /// never below one row.
+    static func scoreTileRows(blocks: Int, heads: Int = 1) -> Int {
+        let budget = scoreTileBudgetOverride ?? scoreTileBudgetBytes
+        let perRow = max(1, blocks) * max(1, heads) * MemoryLayout<Float>.size
+        let rows = budget / perRow
+        return rows >= 64 ? rows / 64 * 64 : max(1, rows)
     }
 
     static func portableIndexerScores(
@@ -274,7 +324,8 @@ enum Qwen4ExpGatheredQSA {
         tokenBudget: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
-        pooledIndexKeys: MLXArray?
+        pooledIndexKeys: MLXArray?,
+        scoreTile: Bool = false
     ) -> MLXArray {
         precondition(queries.ndim == 4 && queries.dim(0) == 1 && queries.dim(2) > 1)
         precondition(queries.dim(1) == queryHeads && queries.dim(3) == headDim)
@@ -297,7 +348,9 @@ enum Qwen4ExpGatheredQSA {
         let nativeEligible = Qwen4ExpNativeSparseGQA.canAttend(
             queries: queries, keys: keys, values: values,
             selectedWidth: min(maxBlocks, blockBudget))
-        let chunk = queryChunk(keyTokens: keyTokens, native: nativeEligible)
+        let chunk = queryChunk(
+            keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible, scoreTile: scoreTile
+        )
         let pooled: MLXArray?
         if maxBlocks > 0 {
             if let pooledIndexKeys {
@@ -355,7 +408,9 @@ enum Qwen4ExpGatheredQSA {
                         to: [batch, chunkTokens, selectedWidth])
                     if maxBlocks > blockBudget {
                         let ranked: MLXArray
-                        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores) {
+                        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(
+                            blockScores, k: blockBudget)
+                        {
                             ranked = nativeTopK.asType(.int32)
                         } else {
                             let kth = maxBlocks - blockBudget
@@ -471,12 +526,22 @@ enum Qwen4ExpGatheredQSA {
     }
 
     /// Canonical singleton selector shared by full and compact KV readers.
+    /// `decodeSelector` (`Qwen4ExpDecodeSelector`, `qwen4_moe`): the same
+    /// scores and ascending blocks in two launches instead of four.
     static func decodeSelectedBlocks(
         indexQueries: MLXArray, pooledIndexKeys: MLXArray, keyTokens: Int,
-        indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int
+        indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int,
+        decodeSelector: Bool = false
     ) -> MLXArray {
         var blockScores: MLXArray
-        if Qwen4ExpNativeIndexer.matchesScoreGeometry(
+        if decodeSelector,
+            Qwen4ExpNativeIndexer.matchesScoreGeometry(
+                queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
+            let narrowScores = Qwen4ExpDecodeSelector.scores(
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1)
+        {
+            blockScores = narrowScores
+        } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
             queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let nativeScores = Qwen4ExpNativeIndexer.scores(
                 queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: keyTokens - 1)
@@ -486,9 +551,14 @@ enum Qwen4ExpGatheredQSA {
             blockScores = portableIndexerScores(
                 queries: indexQueries, pooledKeys: pooledIndexKeys, headDim: indexerHeadDim)
         }
+        if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
+            let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
+        {
+            return ascending
+        }
 
         var selectedBlocks: MLXArray
-        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores) {
+        if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget) {
             selectedBlocks = nativeTopK
         } else {
             let kth = maxBlocks - blockBudget
@@ -502,9 +572,12 @@ enum Qwen4ExpGatheredQSA {
 
     /// Canonical rectangular selector: compact storage changes no score,
     /// top-k tie handling, causal block count, or chronological sort.
+    /// `decodeSelector` (`Qwen4ExpDecodeSelector`, `qwen4_moe`): the same
+    /// scores, and each row's blocks already ascending (no sort launch).
     static func verifySelectedBlocks(
         indexQueries: MLXArray, pooledIndexKeys: MLXArray, keyTokens: Int,
-        indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int, ratio: Int
+        indexerHeadDim: Int, maxBlocks: Int, blockBudget: Int, ratio: Int,
+        decodeSelector: Bool = false
     ) -> MLXArray {
         let queryTokens = indexQueries.dim(1)
         let queryStart = keyTokens - queryTokens
@@ -512,7 +585,14 @@ enum Qwen4ExpGatheredQSA {
             int32Range(queryStart, keyTokens) + 1, ratio
         ).reshaped([1, queryTokens])
         var blockScores: MLXArray
-        if Qwen4ExpNativeIndexer.matchesScoreGeometry(
+        if decodeSelector,
+            Qwen4ExpNativeIndexer.matchesScoreGeometry(
+                queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
+            let narrowScores = Qwen4ExpDecodeSelector.scores(
+                queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart)
+        {
+            blockScores = narrowScores
+        } else if Qwen4ExpNativeIndexer.matchesScoreGeometry(
             queryHeads: indexQueries.dim(2), headDim: indexerHeadDim),
             let nativeScores = Qwen4ExpNativeIndexer.scores(
                 queries: indexQueries, pooledKeys: pooledIndexKeys, maskQOffset: queryStart)
@@ -533,8 +613,17 @@ enum Qwen4ExpGatheredQSA {
             int32Range(selectedWidth).reshaped([1, 1, selectedWidth]),
             to: [1, queryTokens, selectedWidth])
         if maxBlocks > blockBudget {
+            // Rows still inside the budget keep `0 ..< budget` (ascending),
+            // the others their ascending top-k: already sorted, already int32.
+            if decodeSelector, blockBudget == Qwen4ExpDecodeSelector.topK,
+                let ascending = Qwen4ExpDecodeSelector.ascendingTopK(blockScores)
+            {
+                return MLX.where(
+                    (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
+                    selectedBlockRows, ascending)
+            }
             let ranked: MLXArray
-            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores) {
+            if let nativeTopK = Qwen4ExpNativeIndexer.topKIndices(blockScores, k: blockBudget) {
                 ranked = nativeTopK.asType(.int32)
             } else {
                 let kth = maxBlocks - blockBudget
@@ -1046,8 +1135,9 @@ enum Qwen4ExpGatheredQSA {
 /// Fusion `QSAKVCache.pooled_indexer_keys`: keep completed pooled blocks in
 /// a stepped zeros buffer and pool only the new suffix. Concat of an
 /// exact-width bank compiled a 16-deep graph into the 128K indexer GEMM
-/// (167697 / 164087 ms). Default **off** while the no-sync buffer candidate
-/// completes whole-model qualification.
+/// (167697 / 164087 ms). Prompt chunks take it by default
+/// (`prefillEnabled`), and so do `qwen4_moe` decode and verification
+/// windows (`decodeEnabled`).
 enum Qwen4ExpPooledIndex: Sendable {
     static let envFlag = "DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL"
     /// Fusion `QSAKVCache.index_step`. Block capacity grows by
@@ -1060,6 +1150,44 @@ enum Qwen4ExpPooledIndex: Sendable {
         let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+    }
+
+    /// Decode steps and verification windows of `qwen4_moe` extend the bank
+    /// like prompt chunks: a window that completes a block pools that block
+    /// only, instead of re-pooling the whole history (O(context) work every
+    /// fourth token in every QSA layer). The bank holds the bits a full
+    /// re-pool computes (`extend`). Rejected verify columns are dropped by
+    /// `reconcileCommittedFrontier`, snapshots keep the logical frontier only,
+    /// and clears and trims reset it, as for prompt chunks. The other Qwen4
+    /// families keep the full path unless `envFlag` is on.
+    /// Kill: DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL=0.
+    static func decodeEnabled(
+        modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
+        if isEnabled(environment: environment) { return true }
+        return modelType?.hasPrefix("qwen4_moe") ?? false
+    }
+
+    /// Prompt chunks (more than 16 rows) extend the bank by their newly
+    /// completed blocks only, as oMLX's per-layer bank does, instead of
+    /// re-pooling the whole history every chunk (O(context) per chunk per QSA
+    /// layer). Every pooled block is the same function of its own four raw
+    /// keys and its position (mean, k-LayerNorm and RoPE per row), so the
+    /// bank holds the bits a full re-pool computes. Decode and verification
+    /// windows keep `reuseOrCompute`'s full path unless `envFlag` is on.
+    /// Kill: DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL_PREFILL=0.
+    static let prefillEnvFlag = "DARKBLOOM_QWEN4_QSA_POOLED_INCREMENTAL_PREFILL"
+    static let minimumPrefillRows = 17
+
+    static func prefillEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[prefillEnvFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 
     /// Fusion `_growth_capacity`: round `needed` up to `step`, at least
@@ -1151,9 +1279,14 @@ enum Qwen4ExpPooledIndex: Sendable {
         logicalTokens: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        promptRows: Int = 0,
+        incrementalDecode: Bool = false,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> MLXArray? {
-        guard isEnabled(environment: environment),
+        let prefill =
+            promptRows >= minimumPrefillRows && prefillEnabled(environment: environment)
+        let window = promptRows < minimumPrefillRows && incrementalDecode
+        guard prefill || window || isEnabled(environment: environment),
             let indexKeys = Qwen4ExpIndexCapacity.logicalTokens(
                 cache.qwen4IndexKeys, length: logicalTokens),
             let positions = Qwen4ExpIndexCapacity.logicalPositions(
@@ -1184,22 +1317,26 @@ enum Qwen4ExpPooledIndex: Sendable {
     /// `poolCompletedIndexKeys` over 80K tokens × 12 QSA layers is the
     /// first-token gap vs 50K. Reuse the stashed bank when the block count
     /// is unchanged; recompute and stash without `eval` on a miss. The
-    /// opt-in incremental buffer (`update`) extends only the new suffix and
-    /// leaves evaluation on the final consumer; it still needs full state and
-    /// lifecycle qualification before becoming the default.
+    /// incremental buffer (`update`) extends only the new suffix and leaves
+    /// evaluation on the final consumer: prompt chunks, and decode and
+    /// verification windows where `incrementalDecode` (`decodeEnabled`).
     static func reuseOrCompute(
         cache: CBv2Qwen4GatheredCache,
         compressRatio: Int,
         logicalTokens: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
-        applyIndexRope: (MLXArray, MLXArray) -> MLXArray
+        applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        promptRows: Int = 0,
+        incrementalDecode: Bool = false
     ) -> MLXArray {
         if let incremental = update(
             cache: cache,
             compressRatio: compressRatio,
             logicalTokens: logicalTokens,
             indexKeyNorm: indexKeyNorm,
-            applyIndexRope: applyIndexRope)
+            applyIndexRope: applyIndexRope,
+            promptRows: promptRows,
+            incrementalDecode: incrementalDecode)
         {
             return incremental
         }

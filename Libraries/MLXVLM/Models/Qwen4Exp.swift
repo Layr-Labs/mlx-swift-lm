@@ -378,6 +378,16 @@ extension Qwen4Exp: Qwen4ExpPLEResidencyReporting {
     }
 }
 
+/// The served model (the VLM factory loads every Qwen4 checkpoint with a
+/// vision config) takes the engine's certified-token offers through its text
+/// model (`Qwen4ExpGreedyPick`, `qwen4_moe`); its decode forward is the text
+/// model's, where the offer is fulfilled.
+extension Qwen4Exp: CBv2CertifiedTokenModel {
+    public var cbv2SupportsCertifiedTokens: Bool { languageModel.cbv2SupportsCertifiedTokens }
+    public var cbv2CertifiedVocabularySize: Int { languageModel.cbv2CertifiedVocabularySize }
+    public func cbv2WarmCertifiedTokens() { languageModel.cbv2WarmCertifiedTokens() }
+}
+
 extension Qwen4Exp: CBv2PositionAxisProviding {
     public var cbv2PositionAxisCount: Int? { languageModel.cbv2PositionAxisCount }
 }
@@ -504,4 +514,14 @@ extension Qwen4Exp: CBv2MTPPolicyTopTwoProviding {
     ) -> (ids: MLXArray, values: MLXArray) {
         languageModel.cbv2MTPTopTwo(logits)
     }
+}
+
+extension Qwen4Exp: CBv2PromptLayerSubmissionModel {
+    public var cbv2SubmitsPromptLayersEarly: Bool { languageModel.cbv2SubmitsPromptLayersEarly }
+}
+
+extension Qwen4Exp: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { languageModel.cbv2WakesIdleEngine }
+    public var cbv2IdleWakeLongBackoff: Bool { languageModel.cbv2IdleWakeLongBackoff }
+    public var cbv2IdleWakeCoalesce: Bool { languageModel.cbv2IdleWakeCoalesce }
 }

@@ -102,19 +102,17 @@ public struct ToolCall: Hashable, Codable, Sendable {
             self.name = name
             self.argumentPairs = argumentPairs
             var projection = [String: JSONValue]()
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-            var json = Data("{".utf8)
+            // Each member as a streamed call writes it (`ToolArgumentJSON.member`),
+            // so the streamed fragments and this text agree byte for byte.
+            var json = "{"
             for (index, pair) in argumentPairs.enumerated() {
                 if projection[pair.name] == nil { projection[pair.name] = pair.value }
-                if index > 0 { json.append(0x2C) }
-                json.append(try encoder.encode(pair.name))
-                json.append(0x3A)
-                json.append(try encoder.encode(pair.value))
+                if index > 0 { json += "," }
+                json += try ToolArgumentJSON.member(pair.name, pair.value)
             }
-            json.append(0x7D)
+            json += "}"
             self.arguments = projection
-            self.exactArgumentsJSON = String(decoding: json, as: UTF8.self)
+            self.exactArgumentsJSON = json
         }
 
         /// JSON object for transport. Dictionary calls retain the supplied encoder's formatting.

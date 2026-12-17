@@ -53,3 +53,23 @@ enum CBv2NonFiniteLogits {
         return (Array(values[..<rows]), flagged)
     }
 }
+
+extension EngineLoopV2 {
+    /// `CBv2NonFiniteLogits.flags(logits, keptAxes:)` for a decode step or an
+    /// MTP verify window. With the default sampler's `parallelArgMax`
+    /// (`CBv2ModelCapabilities.parallelArgMaxSampling`), through
+    /// `CBv2ParallelArgMax` (1 exactly where some logit of the row is not
+    /// finite, the same int32 flags) on the `[rows, vocab]` view.
+    func stepNonFiniteFlags(_ logits: MLXArray, keptAxes: Int = 1) -> MLXArray {
+        if (sampler as? CBv2DefaultSampler)?.parallelArgMax == true,
+            logits.ndim == keptAxes + 1
+        {
+            let kept = Array(logits.shape.prefix(keptAxes))
+            let rows = kept.reduce(1, *)
+            if let picked = CBv2ParallelArgMax.pick(logits.reshaped([rows, logits.dim(-1)])) {
+                return picked.nonFinite.reshaped(kept)
+            }
+        }
+        return CBv2NonFiniteLogits.flags(logits, keptAxes: keptAxes)
+    }
+}

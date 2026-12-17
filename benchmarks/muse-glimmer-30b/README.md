@@ -34,7 +34,7 @@ CBV2_TREE_LOW=0 BENCH_LABEL=ks-treelow0 \
   .build/release/MuseGlimmerParityBench diag-parity
 
 # Disable fused verify projection
-CBV2_VERIFY_PROJ=0 BENCH_LABEL=ks-verifyproj0 \
+DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ=0 BENCH_LABEL=ks-verifyproj0 \
   .build/release/MuseGlimmerParityBench diag-parity
 
 # Enable adaptive PTOK (must cleanly disable dynamic tree verify with 0 tree rounds and exact parity)
@@ -59,7 +59,7 @@ Raw JSONL logs captured on **Apple M5 Max (128 GiB)** comparing `origin/main` (`
 - `parity-580-fixed-stock.log` / `parity-580-fixed-nax.log` — 13/13 real-30B parity checks (greedy adaptive & fixed7, sampled `t=0.6`/`t=1.0`, prefix-cache cold/warm-same/warm-branch), all `exact_parity: true`, `first_diff_idx: -1`.
 - `parity-580-postreview-stock.log` — post-merge (`#578` + `#580`) real-30B parity rerun with `tree_rounds` & `tree_branch_hits` instrumentation: **168 dynamic-tree verify rounds and 48 accepted non-chain tree branches** (`code`: 45 rounds / 7 hits; `math`: 23 / 3; `math-greedy`: 25 / 5; `prose`: 75 / 33), all `exact_parity: true` (`first_diff_idx: -1`), and `tree_rounds: 0` on sampled `t=0.6` / `t=1.0`.
 - `killswitch-ptok64.log` — real-30B verification with `DARKBLOOM_CBV2_PAGED_PTOK_TARGET=64` across `code`, `math`, and `math-greedy`: all `exact_parity: true`, `tree_rounds: 0`, `tree_branch_hits: 0`.
-- `killswitch-selftest.log`, `killswitch-treelow0.log`, `killswitch-verifyproj0.log` — kill-switch parity verification (`CBV2_TREE_LOW=0`, `CBV2_VERIFY_PROJ=0`).
+- `killswitch-selftest.log`, `killswitch-treelow0.log`, `killswitch-verifyproj0.log` — kill-switch parity verification (`CBV2_TREE_LOW=0`, `DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ=0`).
 - `single-579-{stock,nax}-r{1,2}.log` vs `single-580-fixed-{stock,nax}-r{1,2}.log` — alternating `c=1` single-stream runs (target decode, 4096 prefill, DFlash `code` and `math`).
 - `concurrency-579-stock-clean.log` vs `concurrency-580-fixed-stock-clean.log` — `c=1/2/4/8` concurrency sweeps on M5 Max 128 GiB.
 

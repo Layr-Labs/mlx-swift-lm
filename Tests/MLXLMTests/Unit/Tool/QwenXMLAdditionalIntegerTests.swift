@@ -32,7 +32,13 @@ extension UnitTests {
             let native = XMLFunctionParser(startTag: "<tool_call>", endTag: "</tool_call>")
             #expect(
                 native.parse(content: body, tools: tools)?.function.arguments == ["east": expected])
-            let parameterEnd = try #require(body.range(of: "</parameter>")).upperBound
+            // The value is exposed once its close is decided: by the tag
+            // after the `</parameter>` (`QwenXMLValueClose`), or, off, at the
+            // `</parameter>`.
+            let parameterEnd =
+                QwenXMLValueClose.isEnabled
+                ? try #require(body.range(of: "</parameter>\n</function>")).upperBound
+                : try #require(body.range(of: "</parameter>")).upperBound
             for width in [1, 7, body.count] {
                 var stream = Qwen35ArgumentStreamer(tools: tools)
                 var wire = ""
@@ -65,6 +71,9 @@ extension UnitTests {
             try check(root, literal: "17", expected: .int(17), buffersInteger: true)
             try check(root, literal: "-12", expected: .int(-12), buffersInteger: true)
             try check(root, literal: "not-a-number", expected: .string("not-a-number"))
+            try QwenXMLValueClose.$override.withValue(false) {
+                try check(root, literal: "17", expected: .int(17), buffersInteger: true)
+            }
         }
 
         @Test func preservesTextWithoutAnUnambiguousIntegerDeclaration() throws {

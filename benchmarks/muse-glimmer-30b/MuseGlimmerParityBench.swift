@@ -550,13 +550,24 @@ struct MuseGlimmerE2EBench {
         }
         let drafterLoadSec = Date().timeIntervalSince(drafterStart)
 
+        let env = ProcessInfo.processInfo.environment
+        let activeSwitches: [String: String] = [
+            "DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ": env["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"] ?? "<default>",
+            "CBV2_TREE_LOW": env["CBV2_TREE_LOW"] ?? "<default>",
+            "CBV2_DYN_TREE": env["CBV2_DYN_TREE"] ?? "<default>",
+            "DARKBLOOM_CBV2_PAGED_PTOK_TARGET": env["DARKBLOOM_CBV2_PAGED_PTOK_TARGET"] ?? "<default>",
+            "DARKBLOOM_DFLASH_REQUANT_4BIT": env["DARKBLOOM_DFLASH_REQUANT_4BIT"] ?? "<default>",
+            "DARKBLOOM_CBV2_RESIDENCY": env["DARKBLOOM_CBV2_RESIDENCY"] ?? "<default>",
+        ]
         emitJSON([
             "kind": "load",
             "label": label,
+            "gpu_architecture": GPU.deviceInfo().architecture,
             "model_load_s": modelLoadSec,
             "tokenizer_load_s": tokLoadSec,
             "drafter_load_s": drafterLoadSec,
             "numerics_profile": model.numericsProfile,
+            "active_switches": activeSwitches,
             "active_gib": gib(Memory.activeMemory),
             "footprint_gib": gib(physFootprintBytes()),
         ])

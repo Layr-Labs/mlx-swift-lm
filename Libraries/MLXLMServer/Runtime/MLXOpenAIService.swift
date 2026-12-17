@@ -47,6 +47,9 @@ public struct MLXOpenAIService: Sendable {
         var toolCalls: [OpenAIToolCall] = []
         var usage: OpenAIUsage?
         var finishReason = "stop"
+        /// The output as the Responses stream splits it into items
+        /// (`ResponsesGenerationOrder`, `ResponsesIncompleteItem`).
+        var segments = CollectedSegments()
     }
 
     private let engine: any MLXServerEngine
@@ -477,17 +480,26 @@ public struct MLXOpenAIService: Sendable {
         let generationRequest = try OpenAIRequestValidation.preparedRequest(request)
         let stream = try await engine.streamChatCompletion(request: generationRequest)
         var output = CollectedChatOutput()
+        // Entries a stream of this output would carry (`CollectedLogprobs`).
+        var logprobGate = CollectedLogprobGate(
+            format: request.reasoningParser ?? defaultReasoningParser ?? .none)
+        var segmentProbe = StreamingReasoningParser(
+            format: request.reasoningParser ?? defaultReasoningParser ?? .none)
 
         for try await event in stream {
             switch event {
             case .logprobs(let entries):
-                output.logprobs.append(entries)
+                logprobGate.entries(entries, into: &output.logprobs)
             case .content(let text):
                 output.content += text
+                logprobGate.content(text, into: &output.logprobs)
+                for parsed in segmentProbe.parse(text) { output.segments.note(parsed) }
             case .parsed(let parsed):
                 output.hasNativeChannels = true
                 output.content += parsed.content
                 output.nativeReasoning += parsed.reasoningContent ?? ""
+                logprobGate.parsed(parsed, into: &output.logprobs)
+                output.segments.note(parsed)
             case .toolCall(let toolCall):
                 if request.parallelToolCalls == false,
                     !output.toolCalls.isEmpty
@@ -498,6 +510,9 @@ public struct MLXOpenAIService: Sendable {
                     try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
                 )
                 output.finishReason = "tool_calls"
+                // The Responses stream flushes its parser before a call, then writes the call.
+                for parsed in segmentProbe.finish() { output.segments.note(parsed) }
+                output.segments.noteCall(output.toolCalls.count - 1)
             case .toolCallDelta(let delta):
                 // Not requested on this surface; keep whole calls.
                 guard let toolCall = delta.completed else { continue }
@@ -510,6 +525,9 @@ public struct MLXOpenAIService: Sendable {
                     try OpenAIToolCall(toolCall: toolCall, id: idProvider("call"))
                 )
                 output.finishReason = "tool_calls"
+                // The Responses stream flushes its parser before a call, then writes the call.
+                for parsed in segmentProbe.finish() { output.segments.note(parsed) }
+                output.segments.noteCall(output.toolCalls.count - 1)
             case .info(let info):
                 output.usage = .init(
                     promptTokens: info.promptTokens,
@@ -521,6 +539,8 @@ public struct MLXOpenAIService: Sendable {
                 }
             }
         }
+        logprobGate.finish(into: &output.logprobs)
+        for parsed in segmentProbe.finish() { output.segments.note(parsed) }
 
         return output
     }
@@ -584,24 +604,54 @@ public struct MLXOpenAIService: Sendable {
             : ReasoningParser(format: request.reasoning?.parser ?? defaultReasoningParser ?? .none)
                 .parse(output.content)
         var outputItems: [OpenAIResponseOutputItem] = []
-        if let reasoningContent = parsed.reasoningContent, !reasoningContent.isEmpty {
-            outputItems.append(.reasoning(id: idProvider("rs"), text: reasoningContent))
-        }
-        if !parsed.content.isEmpty {
-            outputItems.append(.message(id: idProvider("msg"), text: parsed.content))
-        }
-        for toolCall in output.toolCalls {
-            outputItems.append(.functionCall(id: idProvider("fc"), toolCall: toolCall))
+        var outputText = parsed.content
+        if ResponsesGenerationOrder.isEnabled {
+            // The stream's items, in generation order (`ResponsesGenerationOrder`).
+            outputText = ""
+            for segment in output.segments.segments {
+                switch segment {
+                case .reasoning(let text):
+                    outputItems.append(.reasoning(id: idProvider("rs"), text: text))
+                case .content(let text):
+                    outputItems.append(.message(id: idProvider("msg"), text: text))
+                    outputText += text
+                case .call(let index):
+                    outputItems.append(
+                        .functionCall(id: idProvider("fc"), toolCall: output.toolCalls[index]))
+                }
+            }
+        } else {
+            if let reasoningContent = parsed.reasoningContent, !reasoningContent.isEmpty {
+                outputItems.append(.reasoning(id: idProvider("rs"), text: reasoningContent))
+            }
+            if !parsed.content.isEmpty {
+                outputItems.append(.message(id: idProvider("msg"), text: parsed.content))
+            }
+            for toolCall in output.toolCalls {
+                outputItems.append(.functionCall(id: idProvider("fc"), toolCall: toolCall))
+            }
         }
 
         let incomplete =
             ["length", "content_filter"].contains(output.finishReason)
+        // The item holding the text the budget cut is `incomplete`, as streamed (`ResponsesIncompleteItem`).
+        if incomplete, ResponsesIncompleteItem.isEnabled {
+            let cutType: String? =
+                switch output.segments.last {
+                case .reasoning: "reasoning"
+                case .content: "message"
+                case .call, .none: nil
+                }
+            if let cutType, let index = outputItems.lastIndex(where: { $0.type == cutType }) {
+                outputItems[index].status = .incomplete
+            }
+        }
         var response = OpenAIResponse(
             id: idProvider("resp"),
             status: incomplete ? .incomplete : .completed,
             model: request.model,
             output: outputItems,
-            outputText: parsed.content,
+            outputText: outputText,
             usage: output.usage.map(OpenAIResponseUsage.init(chatUsage:)),
             metadata: request.metadata,
             incompleteDetails: incomplete

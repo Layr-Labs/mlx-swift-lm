@@ -11,7 +11,8 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
 
     /// Python string literals use either quote character, and values may nest
     /// any bracket kind, so every scan of this dialect shares one configuration.
-    private static let scanner = StructuredTextScanner(quotes: ["'", "\""])
+    /// With `ToolParserFixes` it walks by Unicode scalar (`StructuredTextScanner.byScalar`).
+    private static let scanner = StructuredTextScanner(quotes: ["'", "\""], scalarWalk: true)
 
     public init(startTag: String? = nil, endTag: String? = nil) {
         self.startTag = startTag
@@ -42,10 +43,11 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
     private func unwrapped(_ content: String) -> Substring {
         var text = content[...]
 
-        if let startTag, let startRange = text.range(of: startTag) {
+        let literal: String.CompareOptions = ToolParserFixes.isEnabled ? .literal : []
+        if let startTag, let startRange = text.range(of: startTag, options: literal) {
             text = text[startRange.upperBound...]
         }
-        if let endTag, let endRange = text.range(of: endTag) {
+        if let endTag, let endRange = text.range(of: endTag, options: literal) {
             text = text[..<endRange.lowerBound]
         }
 
@@ -64,7 +66,7 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
         if list.first == "[" {
             guard let end = Self.scanner.endOfGroup(in: list, openedAt: list.startIndex)
             else { return [] }
-            list = list[list.index(after: list.startIndex) ..< end]
+            list = list[Self.scanner.index(after: list.startIndex, in: list) ..< end]
         }
 
         return Self.scanner.splitTopLevel(list, separator: ",")
@@ -85,7 +87,8 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
 
         let funcName = String(name)
         let arguments = parseArguments(
-            String(body[body.index(after: open) ..< close]), funcName: funcName, tools: tools)
+            String(body[Self.scanner.index(after: open, in: body) ..< close]), funcName: funcName,
+            tools: tools)
         return ToolCall(function: .init(name: funcName, arguments: arguments))
     }
 
@@ -114,7 +117,7 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
             guard let eq = Self.scanner.firstTopLevelIndex(of: "=", in: pair) else { continue }
             let key = String(pair[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty else { continue }
-            let value = pair[pair.index(after: eq)...].trimmingWhitespace()
+            let value = pair[Self.scanner.index(after: eq, in: pair)...].trimmingWhitespace()
             arguments[key] = parseArgumentValue(
                 value, key: key, funcName: funcName, tools: tools)
         }
@@ -132,12 +135,15 @@ public struct PythonicToolCallParser: ToolCallParser, Sendable {
         tools: [[String: any Sendable]]?
     ) -> any Sendable {
         let literal = String(value)
+        // By scalar with `ToolParserFixes`: a combining mark joins an opening quote.
+        let first: Character? =
+            ToolParserFixes.isEnabled ? value.unicodeScalars.first.map(Character.init) : value.first
 
-        if value.first == "{" || value.first == "[" {
+        if first == "{" || first == "[" {
             return tryParseJSON(literal) ?? tryParsePythonLiteral(literal) ?? literal
         }
 
-        if value.first == "'" || value.first == "\"" {
+        if first == "'" || first == "\"" {
             let string = (tryParsePythonLiteral(literal) as? String) ?? literal
             return convertParameterValue(
                 string, paramName: key, funcName: funcName, tools: tools)

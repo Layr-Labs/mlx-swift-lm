@@ -998,6 +998,9 @@ public func gatedDeltaUpdate(
         {
             return gatedDeltaPipelined(q: q, k: k, v: v, g: g, beta: beta, state: state)
         }
+        if let packed = Qwen4ExpGDNPacked.update(q: q, k: k, v: v, g: g, beta: beta, state: state) {
+            return packed
+        }
         return gatedDeltaBlockedSeq(q: q, k: k, v: v, g: g, beta: beta, state: state)
     }
 

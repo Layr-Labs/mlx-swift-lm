@@ -68,6 +68,24 @@ protocol ToolCallArgumentStreamer {
     /// JSON text completing everything returned by `append` to exactly
     /// `arguments`, or nil when the exposed prefix disagrees.
     func remainder(completing arguments: [String: JSONValue]) -> String?
+    /// JSON text completing everything returned by `append` to exactly the
+    /// parsed `function`'s arguments (its `encodedArguments()` when it keeps
+    /// member order), or nil when the exposed prefix disagrees.
+    func remainder(completing function: ToolCall.Function) -> String?
+    /// The end of generation: the payload fed so far is final. Returns
+    /// argument JSON text that a reading held back for more input now
+    /// decides (`Qwen35ArgumentStreamer`), or nothing.
+    mutating func finish() -> String
+}
+
+extension ToolCallArgumentStreamer {
+    /// Streamers whose parser builds only dictionaries.
+    func remainder(completing function: ToolCall.Function) -> String? {
+        remainder(completing: function.arguments)
+    }
+
+    /// Streamers that hold nothing back for more input.
+    mutating func finish() -> String { "" }
 }
 
 /// `startTag`: the tag that opened the frame (Nemotron also opens one with a
@@ -96,14 +114,17 @@ enum ToolArgumentJSON {
         "\"" + escaped(text.unicodeScalars) + "\""
     }
 
-    /// JSON string content. Any valid escaping decodes to the same value, so
-    /// this need not match `JSONEncoder` byte for byte.
+    /// JSON string content, escaped as `JSONEncoder` escapes it: the
+    /// two-character escapes for `"`, `\`, `\b`, `\f`, `\n`, `\r` and `\t`,
+    /// `\u00xx` for the other C0 controls, everything else as is.
     static func escaped<S: Sequence>(_ scalars: S) -> String where S.Element == Unicode.Scalar {
         var out = String.UnicodeScalarView()
         for scalar in scalars {
             switch scalar {
             case "\"": out.append(contentsOf: #"\""#.unicodeScalars)
             case "\\": out.append(contentsOf: #"\\"#.unicodeScalars)
+            case "\u{8}": out.append(contentsOf: #"\b"#.unicodeScalars)
+            case "\u{C}": out.append(contentsOf: #"\f"#.unicodeScalars)
             case "\n": out.append(contentsOf: #"\n"#.unicodeScalars)
             case "\r": out.append(contentsOf: #"\r"#.unicodeScalars)
             case "\t": out.append(contentsOf: #"\t"#.unicodeScalars)
@@ -120,10 +141,28 @@ enum ToolArgumentJSON {
 
     /// Compact, key-sorted encoding (the server's tool-argument encoding).
     static func encode(_ value: JSONValue) -> String? {
+        try? encoded(value)
+    }
+
+    private static func encoded(_ value: JSONValue) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(value) else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
+    /// One top-level member, `"key":value`, as both the streamed fragments
+    /// (`ExposedArgumentObject`) and the ordered arguments
+    /// (`ToolCall.Function(name:argumentPairs:)`) write it, so the two agree
+    /// byte for byte. A string value is written as a streamed string is
+    /// (`escaped`); any other value compact and key-sorted.
+    static func member(_ key: String, _ value: JSONValue) throws -> String {
+        let json: String
+        if case .string(let text) = value {
+            json = quoted(text)
+        } else {
+            json = try encoded(value)
+        }
+        return quoted(key) + ":" + json
     }
 
     static func decodeObject(_ text: String) -> [String: JSONValue]? {
@@ -133,7 +172,9 @@ enum ToolArgumentJSON {
 
 /// Exposed prefix of an arguments object: complete members plus at most one
 /// open string member. `remainder(completing:)` closes it against the
-/// authoritative arguments, appending members that were never exposed.
+/// authoritative arguments, appending members that were never exposed: in the
+/// parsed order when the call keeps one (`ToolCall.Function.argumentPairs`),
+/// otherwise sorted by key.
 struct ExposedArgumentObject {
     private var opened = false
     private var members: [(key: String, value: JSONValue)] = []
@@ -146,8 +187,8 @@ struct ExposedArgumentObject {
     }
 
     mutating func member(_ key: String, _ value: JSONValue) -> String? {
-        guard let json = ToolArgumentJSON.encode(value) else { return nil }
-        let text = separator() + ToolArgumentJSON.quoted(key) + ":" + json
+        guard let json = try? ToolArgumentJSON.member(key, value) else { return nil }
+        let text = separator() + json
         members.append((key, value))
         memberKeys.insert(key)
         return text
@@ -193,10 +234,47 @@ struct ExposedArgumentObject {
             count += 1
         }
         for key in arguments.keys.sorted() where !contains(key) {
-            guard let value = arguments[key], let json = ToolArgumentJSON.encode(value) else {
-                return nil
-            }
-            text += (count > 0 ? "," : "") + ToolArgumentJSON.quoted(key) + ":" + json
+            guard let value = arguments[key], let json = try? ToolArgumentJSON.member(key, value)
+            else { return nil }
+            text += (count > 0 ? "," : "") + json
+            count += 1
+        }
+        return text + "}"
+    }
+
+    /// With ordered members the exposed ones must be the first pairs, written
+    /// alike, and an open string the start of the next pair's string; the
+    /// rest follow in pair order. The exposed text and the remainder then
+    /// make `function.encodedArguments()` exactly.
+    func remainder(completing function: ToolCall.Function) -> String? {
+        guard let pairs = function.argumentPairs else {
+            return remainder(completing: function.arguments)
+        }
+        guard memberKeys.count == members.count,
+            members.count + (openKey == nil ? 0 : 1) <= pairs.count
+        else { return nil }
+        for (member, pair) in zip(members, pairs) {
+            guard let exposed = try? ToolArgumentJSON.member(member.key, member.value),
+                let parsed = try? ToolArgumentJSON.member(pair.name, pair.value),
+                exposed == parsed
+            else { return nil }
+        }
+        var text = opened ? "" : "{"
+        var count = members.count
+        if let openKey {
+            let pair = pairs[count]
+            guard !memberKeys.contains(openKey),
+                openKey.unicodeScalars.elementsEqual(pair.name.unicodeScalars),
+                case .string(let full) = pair.value
+            else { return nil }
+            let fullScalars = Array(full.unicodeScalars)
+            guard fullScalars.starts(with: openScalars) else { return nil }
+            text += ToolArgumentJSON.escaped(fullScalars[openScalars.count...]) + "\""
+            count += 1
+        }
+        for pair in pairs[count...] {
+            guard let json = try? ToolArgumentJSON.member(pair.name, pair.value) else { return nil }
+            text += (count > 0 ? "," : "") + json
             count += 1
         }
         return text + "}"

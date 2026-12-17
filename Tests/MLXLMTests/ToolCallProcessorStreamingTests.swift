@@ -6,8 +6,18 @@ struct ToolCallProcessorStreamingTests {
     private static let tools: [[String: any Sendable]] = [
         ["function": ["name": "weather"] as [String: any Sendable]]
     ]
-    private static let function = ToolCall.Function(
-        name: "weather", arguments: ["city": JSONValue.string("Paris")])
+    /// The XML dialect keeps its parameters in the order written (`ToolArgumentOrder`).
+    private static let function =
+        ToolArgumentOrder.enabledInProcess
+        ? try! ToolCall.Function(
+            name: "weather", argumentPairs: [.init(name: "city", value: .string("Paris"))])
+        : ToolCall.Function(name: "weather", arguments: ["city": JSONValue.string("Paris")])
+    /// So does the JSON dialect (`DARKBLOOM_TOOL_PARSER_FIXES`); off, its
+    /// arguments are a dictionary.
+    private static let jsonFunction =
+        ToolParserFixes.enabledInProcess && ToolArgumentOrder.enabledInProcess
+        ? function
+        : ToolCall.Function(name: "weather", arguments: ["city": JSONValue.string("Paris")])
     private static let xml =
         "<tool_call><function=weather><parameter=city>Paris</parameter></function></tool_call>"
     private static let json =
@@ -95,15 +105,16 @@ struct ToolCallProcessorStreamingTests {
                     "</think>\n", "a < b < c\n", "<note>hi</note>", "<", "<t", "🧪 e\u{301} < b\n",
                 ] {
                     let text = prefix + call + "after"
+                    let function = format == .json ? Self.jsonFunction : Self.function
                     for chunks in chunkings(text) {
                         let result = process(chunks, format: format, tools: tools, ordered: ordered)
                         #expect(result.text == prefix + "after", "\(format): \(chunks)")
-                        #expect(result.calls == [Self.function], "\(format): \(chunks)")
+                        #expect(result.calls == [function], "\(format): \(chunks)")
                         #expect(result.rejections.isEmpty, "\(format): \(chunks)")
                         if ordered {
                             #expect(
                                 result.events == [
-                                    .response(prefix), .call(Self.function), .response("after"),
+                                    .response(prefix), .call(function), .response("after"),
                                 ])
                         }
                     }

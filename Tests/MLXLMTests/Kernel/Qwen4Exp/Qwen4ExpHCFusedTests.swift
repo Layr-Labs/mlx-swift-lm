@@ -37,10 +37,11 @@ extension KernelTests {
             Case(hidden: 2560, lowRank: 320, downBits: 4, injectBits: 5, upBits: 4),
         ]
 
-        static func mixer(_ c: Case, seed: UInt64, useCombine: Bool = true)
-            -> Qwen4ExpGatedResidual
-        {
+        static func mixer(
+            _ c: Case, seed: UInt64, useCombine: Bool = true, modelType: String? = nil
+        ) -> Qwen4ExpGatedResidual {
             var config = Qwen4ExpTextConfiguration()
+            if let modelType { config.modelType = modelType }
             config.hiddenSize = c.hidden
             config.hcCount = 4
             config.hcLowrank = c.lowRank
@@ -149,14 +150,369 @@ extension KernelTests {
                         let four = try Qwen4ExpHCFused.$wideSplitOverride.withValue(false) {
                             try run(true)
                         }
+                        // The wide launch at 32 SIMD groups (A3B's default).
+                        let wide32 = try Qwen4ExpHCFused.$hcSplitOverride.withValue(32) {
+                            try run(true)
+                        }
                         let three = try run(false)
                         eval(two.0, two.1, two.2, four.0, four.1, four.2, three.0, three.1, three.2)
+                        eval(wide32.0, wide32.1, wide32.2)
                         #expect(bits(two.0) == bits(three.0), "\(label) hidden")
                         #expect(bits(two.1) == bits(three.1), "\(label) mixed")
                         #expect(bits(two.2) == bits(three.2), "\(label) injection")
                         #expect(bits(four.1) == bits(three.1), "\(label) four-way mixed")
                         #expect(bits(four.2) == bits(three.2), "\(label) four-way injection")
+                        #expect(bits(wide32.0) == bits(three.0), "\(label) split-32 hidden")
+                        #expect(bits(wide32.1) == bits(three.1), "\(label) split-32 mixed")
+                        #expect(bits(wide32.2) == bits(three.2), "\(label) split-32 injection")
                     }
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// Act once: launch A writing the up-mix input once and the up-mix
+        /// reading it, against the recomputing launches: hidden, mixed and
+        /// injection bit for bit, with and without a pending injection, every
+        /// verify width (the grouped up-mix on and off) and folded multirow
+        /// rows at and past the grouped limit (8, 9, 12: tokens on grid z past
+        /// it). The act path runs wherever the wide launch A does.
+        @Test(arguments: cases)
+        func actOnceKeepsTheMixersBits(_ c: Case) throws {
+            #expect(Qwen4ExpHCFused.actKernelsAvailable)
+            let mixer = Self.mixer(c, seed: UInt64(9900 + c.hidden + c.downBits + c.upBits))
+            let bits = Support.bitPatterns
+            let inject = try #require(mixer.blockInjectWeight)
+            for (tokens, foldedRows) in (2 ... Qwen4ExpHCFused.maxTokens).map({ ($0, false) })
+                + [(8, true), (9, true), (12, true)]
+            {
+                let seed = UInt64(9950 + c.hidden + tokens)
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: seed)
+                let branch = Support.input([1, tokens, c.hidden], seed: seed + 1)
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.bfloat16)
+                eval(injection)
+                let plan = try #require(mixer.fusedPlan(hyper, foldedRows: foldedRows))
+                let wide =
+                    Qwen4ExpHCFused.wideStagedBlocks(
+                        hidden: c.hidden, width: 4 * c.hidden, downBits: c.downBits,
+                        injectBits: c.injectBits,
+                        split: Qwen4ExpHCFused.hcSplit(for: plan, tokens: tokens)) != nil
+                for grouped in [false, true] {
+                    for pending in [false, true] {
+                        let label =
+                            "\(c) T=\(tokens) folded=\(foldedRows) grouped=\(grouped) pending=\(pending)"
+                        func run(_ once: Bool) throws -> (MLXArray, MLXArray, MLXArray) {
+                            try #require(
+                                Qwen4ExpHCFused.$actOnceOverride.withValue(once) {
+                                    Qwen4ExpHCFused.apply(
+                                        plan, hyper: hyper,
+                                        pending: pending ? (branch, injection) : nil,
+                                        norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+                                        injection: inject, tokenGrouped: grouped)
+                                }, "\(label)")
+                        }
+                        let before = Qwen4ExpHCFusedInvocation.actSnapshot()
+                        let once = try run(true)
+                        let took = Qwen4ExpHCFusedInvocation.actSnapshot() - before
+                        let recomputed = try run(false)
+                        eval(once.0, once.1, once.2, recomputed.0, recomputed.1, recomputed.2)
+                        #expect(took == (wide ? 1 : 0), "\(label): act path")
+                        #expect(bits(once.0) == bits(recomputed.0), "\(label) hidden")
+                        #expect(bits(once.1) == bits(recomputed.1), "\(label) mixed")
+                        #expect(bits(once.2) == bits(recomputed.2), "\(label) injection")
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
+        /// Act once's reach: `qwen4_moe` only, on unless switched off, never
+        /// for one-row calls; the load-time self-check gives the grouped and
+        /// tokens-on-z grids a verdict (3 probes) for its mixer's shapes only
+        /// (a mixer of other banks keeps recomputing until checked itself),
+        /// and a failed check keeps the recomputing launches with the same
+        /// bits.
+        @Test
+        func actOnceReachAndSelfCheck() throws {
+            let key = Qwen4ExpHCFused.actOnceEnvironmentKey
+            #expect(key == "DARKBLOOM_QWEN4_HC_ACT_ONCE")
+            #expect(Qwen4ExpHCFused.actOnceEnabled(environment: [:]))
+            for off in ["0", "false", "no", "off"] {
+                #expect(!Qwen4ExpHCFused.actOnceEnabled(environment: [key: off]))
+            }
+            #expect(Qwen4ExpHCFused.actOnceApplies(modelType: "qwen4_moe", enabled: true))
+            #expect(!Qwen4ExpHCFused.actOnceApplies(modelType: "qwen4_moe", enabled: false))
+            #expect(!Qwen4ExpHCFused.actOnceApplies(modelType: "qwen4_exp", enabled: true))
+            let c = Self.cases[0]
+            let other = Self.mixer(c, seed: 9_970)
+            #expect(!other.hcActOnce)
+            let mixer = Self.mixer(c, seed: 9_971, modelType: "qwen4_moe")
+            #expect(mixer.hcActOnce == Qwen4ExpHCFused.actOnceEnabledInProcess)
+            guard mixer.hcActOnce else { return }
+            let inject = try #require(mixer.blockInjectWeight)
+            Qwen4ExpHCFused.resetActVerdictsForTesting()
+            defer { Qwen4ExpHCFused.resetActVerdictsForTesting() }
+            let pre = mixer.preCheckActOnce()
+            #expect(pre.checked == 3 && pre.failed == 0, "\(pre)")
+            #expect(Qwen4ExpHCFused.actVerdict(.grouped) == true)
+            #expect(Qwen4ExpHCFused.actVerdict(.tokensOnZ) == true)
+            func call(_ tokens: Int, on m: Qwen4ExpGatedResidual? = nil) throws
+                -> (took: Int, out: (MLXArray, MLXArray, MLXArray))
+            {
+                let m = m ?? mixer
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: UInt64(9_980 + tokens))
+                let branch = Support.input([1, tokens, c.hidden], seed: UInt64(9_990 + tokens))
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: 9_999)) * 2)
+                    .asType(.bfloat16)
+                let plan = try #require(m.fusedPlan(hyper))
+                #expect(plan.actOnce)
+                let mInject = try #require(m.blockInjectWeight)
+                let before = Qwen4ExpHCFusedInvocation.actSnapshot()
+                let out = try #require(
+                    Qwen4ExpHCFused.apply(
+                        plan, hyper: hyper, pending: (branch, injection), norm: m.hcNorm,
+                        down: m.inputMixWeightDown, injection: mInject))
+                eval(out.0, out.1, out.2)
+                return (Qwen4ExpHCFusedInvocation.actSnapshot() - before, out)
+            }
+            let single = try call(1)
+            #expect(single.took == 0, "one-row calls keep today's launches")
+            let three = try call(3)
+            #expect(three.took == 1, "three rows read launch A's activations")
+            // Shape B (other bank bits, same hidden and rows): A's verdict does
+            // not enable it; its own load-time check does.
+            let shapeB = Self.mixer(Self.cases[1], seed: 9_972, modelType: "qwen4_moe")
+            #expect(Self.cases[1].downBits != c.downBits)
+            let unchecked = try call(3, on: shapeB)
+            #expect(unchecked.took == 0, "shape B without its own verdict recomputes")
+            let preB = shapeB.preCheckActOnce()
+            #expect(preB.checked == 3 && preB.failed == 0, "\(preB)")
+            let checkedB = try call(3, on: shapeB)
+            #expect(checkedB.took == 1, "shape B after its own check reads the activations")
+            let bits = Support.bitPatterns
+            #expect(bits(checkedB.out.1) == bits(unchecked.out.1), "shape B mixed")
+            #expect(bits(checkedB.out.2) == bits(unchecked.out.2), "shape B injection")
+            // A failed self-check keeps the recomputing launches, same bits.
+            Qwen4ExpHCFused.resetActVerdictsForTesting()
+            let failed = Qwen4ExpHCFused.$failActSelfCheckForTesting.withValue(true) {
+                mixer.preCheckActOnce()
+            }
+            #expect(failed.checked == 3 && failed.failed == 3, "\(failed)")
+            let fallback = try call(3)
+            #expect(fallback.took == 0, "a failed grid recomputes")
+            #expect(bits(fallback.out.1) == bits(three.out.1))
+            #expect(bits(fallback.out.2) == bits(three.out.2))
+            // Sources without the expected reads give no act kernels.
+            #expect(qwen4HCUpmixActDerived("xb[i] = hcu_input(mix, col + i);") == nil)
+            #expect(qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: false) != nil)
+            #expect(qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: true) != nil)
+            Memory.clearCache()
+        }
+
+        /// The 32-way wide launch is the A3B default for one-token calls only;
+        /// several tokens (folded multirow rows, verify windows) keep 16.
+        @Test
+        func wideSplitDefaultsToThirtyTwoForOneTokenOnly() {
+            #expect(Qwen4ExpHCFused.defaultSplit(modelSplit: 32, tokens: 1) == 32)
+            #expect(Qwen4ExpHCFused.defaultSplit(modelSplit: 32, tokens: 2) == 16)
+            #expect(Qwen4ExpHCFused.defaultSplit(modelSplit: 32, tokens: 8) == 16)
+            #expect(Qwen4ExpHCFused.defaultSplit(modelSplit: 16, tokens: 1) == 16)
+        }
+
+        /// The folded wide launch (`Qwen4ExpHCFold`, `DARKBLOOM_QWEN4_HC_FOLD`)
+        /// against today's wide launch, at T = float32 (no BF16 rounding to
+        /// hide a one-ulp difference): hidden, normed and combined (down rows
+        /// and the inject threadgroups' rows) bit for bit at T = 1...4, split
+        /// 16 and 32, 2 and 4 down rows a threadgroup with and without the
+        /// weight prefetch, token-major and token-minor, with and without a
+        /// pending injection, and the act writer's outputs too. Banks it does
+        /// not cover (4-bit down / 5-bit inject, hidden 2560) decline.
+        @Test(arguments: cases)
+        func foldKeepsTheWideLaunchBits(_ c: Case) throws {
+            let mixer = Self.mixer(c, seed: UInt64(9_870 + c.hidden + c.downBits))
+            let injectBank = try #require(mixer.blockInjectWeight)
+            let bank = try #require(
+                Qwen4ExpHCHybrid.compatible(down: mixer.inputMixWeightDown, injection: injectBank))
+            let width = 4 * c.hidden
+            let f32 = { (a: MLXArray) in a.asType(.float32) }
+            let downS = f32(bank.down.scales)
+            let downB = f32(bank.down.biases!)
+            let injS = f32(bank.injection.scales)
+            let injB = f32(bank.injection.biases!)
+            let eps = MLXArray([mixer.hcNorm.eps])
+            let inverse = MLXArray([Float(1.0 / Double(c.hidden))])
+            let bits = Support.bitPatterns
+            var covered = 0
+            for split in [16, 32] {
+                let irpt = Qwen4ExpHCFused.injectRowsPerGroup(split: split)
+                guard
+                    let staged = Qwen4ExpHCFused.$wideSplitOverride.withValue(
+                        true,
+                        operation: {
+                            Qwen4ExpHCFused.wideStagedBlocks(
+                                hidden: c.hidden, width: width, downBits: c.downBits,
+                                injectBits: c.injectBits, split: split)
+                        })
+                else { continue }
+                for (rows, prefetch) in [(2, true), (4, false), (4, true), (2, false)] {
+                    guard
+                        Qwen4ExpHCFold.covers(
+                            hidden: c.hidden, width: width, rows: bank.rows,
+                            downBits: c.downBits, injectBits: c.injectBits, split: split,
+                            groupRows: rows)
+                    else {
+                        #expect(c.downBits != 8 || c.injectBits != 8, "\(c) should be covered")
+                        continue
+                    }
+                    covered += 1
+                    for tokens in 1 ... 4 {
+                        let seed = UInt64(9_880 + c.hidden + tokens * 7 + split)
+                        let hyper = (Support.input([1, tokens, width], seed: seed) * 3)
+                            .asType(.float32)
+                        let branch = (Support.input([1, tokens, c.hidden], seed: seed + 1) * 2)
+                            .asType(.float32)
+                        let inject = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                            .asType(.float32)
+                        eval(hyper, branch, inject)
+                        for residual in [false, true] {
+                            for minor in [false, true] {
+                                for act in [false, true] {
+                                    let label =
+                                        "\(c) T=\(tokens) split=\(split) rows=\(rows) "
+                                        + "prefetch=\(prefetch) residual=\(residual) "
+                                        + "minor=\(minor) act=\(act)"
+                                    let inputs = [
+                                        hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                                        bank.down.weight, downS, downB, bank.injection.weight, injS,
+                                        injB,
+                                    ]
+                                    let template: [(String, any KernelTemplateArg)] = [
+                                        ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                                        ("H", c.hidden), ("RESIDUAL", residual),
+                                        ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
+                                        ("K", width), ("STAGED", staged), ("WARM", false),
+                                        ("SPLIT", split), ("IRPT", irpt),
+                                    ]
+                                    let shapes: [[Int]] =
+                                        [
+                                            residual ? [1, tokens, width] : [1],
+                                            [1, tokens, width],
+                                            [1, tokens, bank.rows + 4],
+                                        ] + (act ? [[1, tokens, bank.rows]] : [])
+                                    let dtypes = [MLX.DType](
+                                        repeating: .float32, count: act ? 4 : 3)
+                                    var todayKernel = Qwen4ExpHCFused.normHybridWideKernel(
+                                        rows: bank.rows, tokenMinor: minor)
+                                    if act {
+                                        todayKernel = try #require(
+                                            Qwen4ExpHCFused.normHybridWideActKernel(
+                                                rows: bank.rows, tokenMinor: minor),
+                                            Comment(rawValue: label))
+                                    }
+                                    let lanes: Int = 32 * split
+                                    let todayGroups: Int = bank.rows / 4 + 4 / irpt
+                                    let foldGroups: Int = bank.rows / rows + 4 / irpt
+                                    let todayGrid: (Int, Int, Int) =
+                                        minor
+                                        ? (lanes, tokens, todayGroups)
+                                        : (lanes, todayGroups, tokens)
+                                    let foldGrid: (Int, Int, Int) =
+                                        minor
+                                        ? (lanes, tokens, foldGroups) : (lanes, foldGroups, tokens)
+                                    let threadGroup: (Int, Int, Int) = (lanes, 1, 1)
+                                    let foldTemplate: [(String, any KernelTemplateArg)] =
+                                        template + [("RPT", rows), ("PFW", prefetch)]
+                                    let today: [MLXArray] = todayKernel(
+                                        inputs, template: template, grid: todayGrid,
+                                        threadGroup: threadGroup, outputShapes: shapes,
+                                        outputDTypes: dtypes)
+                                    let foldKernel = try #require(
+                                        Qwen4ExpHCFused.normHybridFoldKernel(
+                                            rows: bank.rows, tokenMinor: minor, act: act),
+                                        Comment(rawValue: label))
+                                    let folded: [MLXArray] = foldKernel(
+                                        inputs, template: foldTemplate, grid: foldGrid,
+                                        threadGroup: threadGroup, outputShapes: shapes,
+                                        outputDTypes: dtypes)
+                                    eval(today + folded)
+                                    #expect(bits(folded[1]) == bits(today[1]), "\(label) normed")
+                                    #expect(bits(folded[2]) == bits(today[2]), "\(label) combined")
+                                    if residual {
+                                        #expect(
+                                            bits(folded[0]) == bits(today[0]), "\(label) hidden")
+                                    }
+                                    if act {
+                                        #expect(bits(folded[3]) == bits(today[3]), "\(label) act")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #expect((covered > 0) == (c.downBits == 8 && c.injectBits == 8 && c.hidden == 2048))
+            Memory.clearCache()
+        }
+
+        /// An A3B mixer with the fold (`Qwen4ExpHCFold`) gives the quads'
+        /// bits (hidden, mixed, injection) at T = 1...4 with and without a
+        /// pending injection, and takes the folded launch; the switch words.
+        @Test
+        func foldMixerKeepsTheBits() throws {
+            #expect(Qwen4ExpHCFold.environmentKey == "DARKBLOOM_QWEN4_HC_FOLD")
+            #expect(Qwen4ExpHCFold.applies(modelType: "qwen4_moe", environment: [:]))
+            #expect(!Qwen4ExpHCFold.applies(modelType: "qwen4_exp", environment: [:]))
+            #expect(
+                Qwen4ExpHCFold.applies(
+                    modelType: "qwen4_exp", environment: [Qwen4ExpHCFold.environmentKey: "on"]))
+            for off in ["0", "false", "no", "off"] {
+                #expect(
+                    !Qwen4ExpHCFold.applies(
+                        modelType: "qwen4_moe", environment: [Qwen4ExpHCFold.environmentKey: off]))
+            }
+            #expect(
+                Qwen4ExpHCFold.foldRows(tokens: 1) == 2 && Qwen4ExpHCFold.foldRows(tokens: 3) == 4)
+            #expect(Qwen4ExpHCFold.prefetch(tokens: 1) && !Qwen4ExpHCFold.prefetch(tokens: 2))
+            let c = Self.cases[0]
+            let folded = Qwen4ExpHCFold.$enabledOverride.withValue(true) {
+                Self.mixer(c, seed: 9_890, modelType: "qwen4_moe")
+            }
+            let today = Qwen4ExpHCFold.$enabledOverride.withValue(false) {
+                Self.mixer(c, seed: 9_890, modelType: "qwen4_moe")
+            }
+            #expect(folded.hcFold && !today.hcFold)
+            let foldedInject = try #require(folded.blockInjectWeight)
+            let todayInject = try #require(today.blockInjectWeight)
+            let bits = Support.bitPatterns
+            for tokens in 1 ... 4 {
+                let hyper = Support.input([1, tokens, 4 * c.hidden], seed: UInt64(9_891 + tokens))
+                let branch = Support.input([1, tokens, c.hidden], seed: UInt64(9_895 + tokens))
+                let injection = (sigmoid(Support.input([1, tokens, 4], seed: 9_899)) * 2)
+                    .asType(.bfloat16)
+                let a = try #require(folded.fusedPlan(hyper))
+                let b = try #require(today.fusedPlan(hyper))
+                #expect(a.fold && !b.fold)
+                for pending in [true, false] {
+                    let label = "T=\(tokens) pending=\(pending)"
+                    let before = Qwen4ExpHCFoldInvocation.snapshot()
+                    let x = try #require(
+                        Qwen4ExpHCFused.apply(
+                            a, hyper: hyper, pending: pending ? (branch, injection) : nil,
+                            norm: folded.hcNorm, down: folded.inputMixWeightDown,
+                            injection: foldedInject), Comment(rawValue: label))
+                    let took = Qwen4ExpHCFoldInvocation.snapshot() - before
+                    let y = try #require(
+                        Qwen4ExpHCFused.apply(
+                            b, hyper: hyper, pending: pending ? (branch, injection) : nil,
+                            norm: today.hcNorm, down: today.inputMixWeightDown,
+                            injection: todayInject), Comment(rawValue: label))
+                    #expect(Qwen4ExpHCFoldInvocation.snapshot() - before == took, "\(label) off")
+                    #expect(took >= 1, "\(label): the folded launch ran")
+                    eval(x.0, x.1, x.2, y.0, y.1, y.2)
+                    #expect(bits(x.0) == bits(y.0), "\(label) hidden")
+                    #expect(bits(x.1) == bits(y.1), "\(label) mixed")
+                    #expect(bits(x.2) == bits(y.2), "\(label) injection")
                 }
             }
             Memory.clearCache()
@@ -242,42 +598,19 @@ extension KernelTests {
                     if residual {
                         #expect(bits(split[0]) == bits(norm[0]), "\(label) hidden")
                     }
-                    // The sixteen-way split, where the geometry takes it.
-                    if let wide = Qwen4ExpHCFused.$wideSplitOverride.withValue(
-                        true,
-                        operation: {
-                            Qwen4ExpHCFused.wideStagedBlocks(
-                                hidden: c.hidden, width: width, downBits: c.downBits,
-                                injectBits: c.injectBits)
-                        })
-                    {
-                        let w16 = Qwen4ExpHCFused.normHybridWideKernel(rows: bank.rows)(
-                            [
-                                hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
-                                bank.down.weight, downS, downB, bank.injection.weight, injS, injB,
-                            ],
-                            template: [
-                                ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
-                                ("H", c.hidden), ("RESIDUAL", residual),
-                                ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
-                                ("K", width), ("STAGED", wide),
-                            ],
-                            grid: (512, bank.rows / 4 + 1, tokens), threadGroup: (512, 1, 1),
-                            outputShapes: [
-                                residual ? [1, tokens, width] : [1], [1, tokens, width],
-                                [1, tokens, bank.rows + 4],
-                            ],
-                            outputDTypes: [.float32, .float32, .float32])
-                        eval(w16[0], w16[1], w16[2])
-                        #expect(bits(w16[1]) == bits(norm[1]), "\(label) wide normed")
-                        #expect(bits(w16[2]) == bits(hybrid[0]), "\(label) wide chains")
-                        if residual {
-                            #expect(bits(w16[0]) == bits(norm[0]), "\(label) wide hidden")
-                        }
-                        // Token-minor dispatch order (multirow folded windows):
-                        // the same threadgroups, the same bits.
-                        let minor = Qwen4ExpHCFused.normHybridWideKernel(
-                            rows: bank.rows, tokenMinor: true)(
+                    // The sixteen- and 32-way splits, where the geometry takes
+                    // them, with and without the weight-line touch.
+                    for (split, warm) in [(16, false), (16, true), (32, false), (32, true)] {
+                        let irpt = Qwen4ExpHCFused.injectRowsPerGroup(split: split)
+                        if let wide = Qwen4ExpHCFused.$wideSplitOverride.withValue(
+                            true,
+                            operation: {
+                                Qwen4ExpHCFused.wideStagedBlocks(
+                                    hidden: c.hidden, width: width, downBits: c.downBits,
+                                    injectBits: c.injectBits, split: split)
+                            })
+                        {
+                            let w16 = Qwen4ExpHCFused.normHybridWideKernel(rows: bank.rows)(
                                 [
                                     hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
                                     bank.down.weight, downS, downB, bank.injection.weight, injS,
@@ -287,19 +620,63 @@ extension KernelTests {
                                     ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
                                     ("H", c.hidden), ("RESIDUAL", residual),
                                     ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
-                                    ("K", width), ("STAGED", wide),
+                                    ("K", width), ("STAGED", wide), ("WARM", warm),
+                                    ("SPLIT", split), ("IRPT", irpt),
                                 ],
-                                grid: (512, tokens, bank.rows / 4 + 1), threadGroup: (512, 1, 1),
+                                grid: (32 * split, bank.rows / 4 + 4 / irpt, tokens),
+                                threadGroup: (32 * split, 1, 1),
                                 outputShapes: [
                                     residual ? [1, tokens, width] : [1], [1, tokens, width],
                                     [1, tokens, bank.rows + 4],
                                 ],
                                 outputDTypes: [.float32, .float32, .float32])
-                        eval(minor[0], minor[1], minor[2])
-                        #expect(bits(minor[1]) == bits(w16[1]), "\(label) token-minor normed")
-                        #expect(bits(minor[2]) == bits(w16[2]), "\(label) token-minor chains")
-                        if residual {
-                            #expect(bits(minor[0]) == bits(w16[0]), "\(label) token-minor hidden")
+                            eval(w16[0], w16[1], w16[2])
+                            #expect(
+                                bits(w16[1]) == bits(norm[1]),
+                                "\(label) wide normed split=\(split) warm=\(warm)")
+                            #expect(
+                                bits(w16[2]) == bits(hybrid[0]),
+                                "\(label) wide chains split=\(split) warm=\(warm)")
+                            if residual {
+                                #expect(
+                                    bits(w16[0]) == bits(norm[0]),
+                                    "\(label) wide hidden split=\(split) warm=\(warm)")
+                            }
+                            // Token-minor dispatch order (multirow folded windows):
+                            // the same threadgroups, the same bits.
+                            let minor = Qwen4ExpHCFused.normHybridWideKernel(
+                                rows: bank.rows, tokenMinor: true)(
+                                    [
+                                        hyper, branch, inject, mixer.hcNorm.weight, eps, inverse,
+                                        bank.down.weight, downS, downB, bank.injection.weight, injS,
+                                        injB,
+                                    ],
+                                    template: [
+                                        ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                                        ("H", c.hidden), ("RESIDUAL", residual),
+                                        ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
+                                        ("K", width), ("STAGED", wide), ("WARM", warm),
+                                        ("SPLIT", split), ("IRPT", irpt),
+                                    ],
+                                    grid: (32 * split, tokens, bank.rows / 4 + 4 / irpt),
+                                    threadGroup: (32 * split, 1, 1),
+                                    outputShapes: [
+                                        residual ? [1, tokens, width] : [1], [1, tokens, width],
+                                        [1, tokens, bank.rows + 4],
+                                    ],
+                                    outputDTypes: [.float32, .float32, .float32])
+                            eval(minor[0], minor[1], minor[2])
+                            #expect(
+                                bits(minor[1]) == bits(w16[1]),
+                                "\(label) token-minor normed warm=\(warm)")
+                            #expect(
+                                bits(minor[2]) == bits(w16[2]),
+                                "\(label) token-minor chains warm=\(warm)")
+                            if residual {
+                                #expect(
+                                    bits(minor[0]) == bits(w16[0]),
+                                    "\(label) token-minor hidden warm=\(warm)")
+                            }
                         }
                     }
                 }
@@ -418,5 +795,228 @@ extension KernelTests {
             let final = Qwen4ExpGatedResidual(config, useCombine: false)
             #expect(final.fusedPlan(Support.input([1, 1, 8192], seed: 9606)) == nil)
         }
+    }
+}
+
+// `Qwen4ExpHCFoldRPT8` (`DARKBLOOM_QWEN4_HC_RPT8`): the folded launch at 8 down rows.
+extension KernelTests.Qwen4ExpHCFusedTests {
+    /// The switch is opt-in: an on word on any Qwen4 model; off unset, for
+    /// other words and for other models. The mixer and its plans carry it.
+    @Test func rpt8SwitchIsOptIn() throws {
+        let key = Qwen4ExpHCFoldRPT8.environmentKey
+        #expect(key == "DARKBLOOM_QWEN4_HC_RPT8")
+        #expect(Qwen4ExpHCFoldRPT8.downRows == 8 && Qwen4ExpHCFoldRPT8.minTokens == 3)
+        #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: [:]))
+        for off in ["0", "false", "no", "off", "2"] {
+            #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: [key: off]))
+        }
+        for on in ["1", "true", "yes", "on", " ON "] {
+            #expect(Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: [key: on]))
+            #expect(Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_exp", environment: [key: on]))
+            #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen3_moe", environment: [key: on]))
+        }
+        #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: nil, environment: [key: "1"]))
+        let c = Self.cases[0]
+        let on = Qwen4ExpHCFoldRPT8.$enabledOverride.withValue(true) {
+            Self.mixer(c, seed: 9_760, modelType: "qwen4_moe")
+        }
+        let off = Qwen4ExpHCFoldRPT8.$enabledOverride.withValue(false) {
+            Self.mixer(c, seed: 9_760, modelType: "qwen4_moe")
+        }
+        #expect(on.hcFoldRPT8 && !off.hcFoldRPT8)
+        let hyper = Support.input([1, 5, 4 * c.hidden], seed: 9_761)
+        let onPlan = try #require(on.fusedPlan(hyper))
+        let offPlan = try #require(off.fusedPlan(hyper))
+        #expect(onPlan.foldRPT8 && !offPlan.foldRPT8)
+    }
+
+    /// The folded launch at 8 down rows against 4, at T = float32 (no BF16
+    /// rounding to hide a one-ulp difference): hidden, normed, combined and
+    /// act bit for bit at T = 2, 3, 4, 5, 8, token-major and token-minor,
+    /// with and without a pending injection and the act writer, where 8 rows
+    /// fit the staging (A3B banks at split 16). Split 32 and the banks the
+    /// fold does not cover decline.
+    @Test(arguments: cases)
+    func rpt8KeepsTheFoldBits(_ c: Case) throws {
+        let mixer = Self.mixer(c, seed: UInt64(9_770 + c.hidden + c.downBits))
+        let injectBank = try #require(mixer.blockInjectWeight)
+        let bank = try #require(
+            Qwen4ExpHCHybrid.compatible(down: mixer.inputMixWeightDown, injection: injectBank))
+        let width = 4 * c.hidden
+        let f32 = { (a: MLXArray) in a.asType(.float32) }
+        let downS = f32(bank.down.scales)
+        let downB = f32(bank.down.biases!)
+        let injS = f32(bank.injection.scales)
+        let injB = f32(bank.injection.biases!)
+        let eps = MLXArray([mixer.hcNorm.eps])
+        let inverse = MLXArray([Float(1.0 / Double(c.hidden))])
+        let bits = Support.bitPatterns
+        var covered: [Int] = []
+        for split in [16, 32] {
+            let irpt = Qwen4ExpHCFused.injectRowsPerGroup(split: split)
+            guard
+                let staged = Qwen4ExpHCFused.$wideSplitOverride.withValue(
+                    true,
+                    operation: {
+                        Qwen4ExpHCFused.wideStagedBlocks(
+                            hidden: c.hidden, width: width, downBits: c.downBits,
+                            injectBits: c.injectBits, split: split)
+                    })
+            else { continue }
+            let fits = Qwen4ExpHCFoldRPT8.fits(
+                width: width, bankRows: bank.rows, split: split, staged: staged)
+            let foldCovers = Qwen4ExpHCFold.covers(
+                hidden: c.hidden, width: width, rows: bank.rows, downBits: c.downBits,
+                injectBits: c.injectBits, split: split, groupRows: Qwen4ExpHCFoldRPT8.downRows)
+            guard fits, foldCovers else { continue }
+            covered.append(split)
+            let lanes: Int = 32 * split
+            let threadGroup: (Int, Int, Int) = (lanes, 1, 1)
+            for tokens in [2, 3, 4, 5, 8] {
+                let seed = UInt64(9_780 + c.hidden + tokens * 7 + split)
+                let hyper = (Support.input([1, tokens, width], seed: seed) * 3).asType(.float32)
+                let branch = (Support.input([1, tokens, c.hidden], seed: seed + 1) * 2)
+                    .asType(.float32)
+                let inject = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
+                    .asType(.float32)
+                eval(hyper, branch, inject)
+                let inputs = [
+                    hyper, branch, inject, mixer.hcNorm.weight, eps, inverse, bank.down.weight,
+                    downS, downB, bank.injection.weight, injS, injB,
+                ]
+                for residual in [false, true] {
+                    for minor in [false, true] {
+                        for act in [false, true] {
+                            let label =
+                                "\(c) T=\(tokens) split=\(split) residual=\(residual) "
+                                + "minor=\(minor) act=\(act)"
+                            let kernel = try #require(
+                                Qwen4ExpHCFused.normHybridFoldKernel(
+                                    rows: bank.rows, tokenMinor: minor, act: act),
+                                Comment(rawValue: label))
+                            let shapes: [[Int]] =
+                                [
+                                    residual ? [1, tokens, width] : [1], [1, tokens, width],
+                                    [1, tokens, bank.rows + 4],
+                                ] + (act ? [[1, tokens, bank.rows]] : [])
+                            let dtypes = [MLX.DType](repeating: .float32, count: act ? 4 : 3)
+                            func launch(_ rpt: Int) -> [MLXArray] {
+                                let groups: Int = bank.rows / rpt + 4 / irpt
+                                let grid: (Int, Int, Int) =
+                                    minor ? (lanes, tokens, groups) : (lanes, groups, tokens)
+                                let template: [(String, any KernelTemplateArg)] = [
+                                    ("T", MLX.DType.float32), ("WT", mixer.hcNorm.weight.dtype),
+                                    ("H", c.hidden), ("RESIDUAL", residual),
+                                    ("DOWN_BITS", c.downBits), ("INJECT_BITS", c.injectBits),
+                                    ("K", width), ("STAGED", staged), ("WARM", false),
+                                    ("SPLIT", split), ("IRPT", irpt), ("RPT", rpt), ("PFW", false),
+                                ]
+                                return kernel(
+                                    inputs, template: template, grid: grid,
+                                    threadGroup: threadGroup, outputShapes: shapes,
+                                    outputDTypes: dtypes)
+                            }
+                            let four = launch(4)
+                            let eight = launch(Qwen4ExpHCFoldRPT8.downRows)
+                            eval(four + eight)
+                            #expect(bits(eight[1]) == bits(four[1]), "\(label) normed")
+                            #expect(bits(eight[2]) == bits(four[2]), "\(label) combined")
+                            if residual {
+                                #expect(bits(eight[0]) == bits(four[0]), "\(label) hidden")
+                            }
+                            if act {
+                                #expect(bits(eight[3]) == bits(four[3]), "\(label) act")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let a3b = c.downBits == 8 && c.injectBits == 8 && c.hidden == 2048
+        let expectedSplits: [Int] = a3b ? [16] : []
+        #expect(covered == expectedSplits, "\(c): covered splits \(covered)")
+        Memory.clearCache()
+    }
+
+    /// An opted-in A3B mixer: never prepared, every window keeps 4 rows; its
+    /// load-time self-check gives its kinds a verdict, then windows of 3 or
+    /// more tokens take the 8-row launch (one a call) and 2 tokens keep 4
+    /// rows, verify windows and folded rows, all with the bits of a mixer
+    /// without the switch (hidden, mixed, injection), with and without a
+    /// pending injection. A failed check keeps 4 rows.
+    @Test func rpt8MixerSelfCheckAndBits() throws {
+        let c = Self.cases[0]
+        func build(_ rpt8: Bool) -> Qwen4ExpGatedResidual {
+            Qwen4ExpHCFold.$enabledOverride.withValue(true) {
+                Qwen4ExpHCFoldRPT8.$enabledOverride.withValue(rpt8) {
+                    Self.mixer(c, seed: 9_790, modelType: "qwen4_moe")
+                }
+            }
+        }
+        let eight = build(true)
+        let today = build(false)
+        #expect(eight.hcFold && eight.hcFoldRPT8 && today.hcFold && !today.hcFoldRPT8)
+        let eightInject = try #require(eight.blockInjectWeight)
+        let todayInject = try #require(today.blockInjectWeight)
+        Qwen4ExpHCFoldRPT8.resetVerdictsForTesting()
+        defer { Qwen4ExpHCFoldRPT8.resetVerdictsForTesting() }
+        let bits = Support.bitPatterns
+        /// Calls of `tokens` rows on both mixers, with and without a pending
+        /// injection: the bits are equal; returns the 8-row launches taken.
+        func check(_ tokens: Int, _ label: String) throws -> Int {
+            let folded = tokens > Qwen4ExpHCFused.maxTokens
+            let hyper = Support.input([1, tokens, 4 * c.hidden], seed: UInt64(9_791 + tokens))
+            let branch = Support.input([1, tokens, c.hidden], seed: UInt64(9_792 + tokens))
+            let injection = (sigmoid(Support.input([1, tokens, 4], seed: 9_793)) * 2)
+                .asType(.bfloat16)
+            let a = try #require(
+                eight.fusedPlan(hyper, foldedRows: folded), Comment(rawValue: label))
+            let b = try #require(
+                today.fusedPlan(hyper, foldedRows: folded), Comment(rawValue: label))
+            #expect(a.foldRPT8 && !b.foldRPT8, Comment(rawValue: label))
+            var took = 0
+            for pending in [true, false] {
+                let before = Qwen4ExpHCFoldRPT8Invocation.snapshot()
+                let x = try #require(
+                    Qwen4ExpHCFused.apply(
+                        a, hyper: hyper, pending: pending ? (branch, injection) : nil,
+                        norm: eight.hcNorm, down: eight.inputMixWeightDown,
+                        injection: eightInject), Comment(rawValue: label))
+                let y = try #require(
+                    Qwen4ExpHCFused.apply(
+                        b, hyper: hyper, pending: pending ? (branch, injection) : nil,
+                        norm: today.hcNorm, down: today.inputMixWeightDown,
+                        injection: todayInject), Comment(rawValue: label))
+                took += Qwen4ExpHCFoldRPT8Invocation.snapshot() - before
+                eval(x.0, x.1, x.2, y.0, y.1, y.2)
+                #expect(bits(x.0) == bits(y.0), "\(label) pending=\(pending) hidden")
+                #expect(bits(x.1) == bits(y.1), "\(label) pending=\(pending) mixed")
+                #expect(bits(x.2) == bits(y.2), "\(label) pending=\(pending) injection")
+            }
+            return took
+        }
+        for tokens in [2, 5, 8] {
+            let took = try check(tokens, "unchecked T=\(tokens)")
+            #expect(took == 0, "T=\(tokens): no verdict keeps 4 rows (took \(took))")
+        }
+        let probes = eight.hcActOnce ? 8 : 4
+        let pre = eight.preCheckFoldRPT8()
+        #expect(pre.checked == probes && pre.failed == 0, "\(pre)")
+        let none = today.preCheckFoldRPT8()
+        #expect(none.checked == 0, "\(none)")
+        for tokens in [2, 3, 4, 5, 7, 8, 16] {
+            let took = try check(tokens, "T=\(tokens)")
+            let expected = tokens >= Qwen4ExpHCFoldRPT8.minTokens ? 2 : 0
+            #expect(took == expected, "T=\(tokens): 8-row launches \(took), expected \(expected)")
+        }
+        // A failed self-check keeps 4 rows, same bits.
+        Qwen4ExpHCFoldRPT8.resetVerdictsForTesting()
+        let failed = Qwen4ExpHCFoldRPT8.$failSelfCheckForTesting.withValue(true) {
+            eight.preCheckFoldRPT8()
+        }
+        #expect(failed.checked == probes && failed.failed == probes, "\(failed)")
+        let fallback = try check(5, "failed T=5")
+        #expect(fallback == 0, "a failed kind keeps 4 rows (took \(fallback))")
+        Memory.clearCache()
     }
 }

@@ -172,6 +172,10 @@ public final class PagedKVPool {
     /// segments. Only this pool's nominal request KV can offset its floor.
     var physicalLease: CBv2BackendPhysicalLease?
     var memoryAdmission: AdmissionV2?
+    /// Qwen4 charged prefill mirrors (`PagedLayerCache.qwen4ChargedMirror`) by
+    /// row serial: the caches holding one, so `PagedKVBackend.release` drops
+    /// a released row's mirror and its reservation. Empty for every other model.
+    var qwen4ChargedMirrorCaches: [UInt64: [PagedLayerCacheWeakBox]] = [:]
     var quantizedRecentRows: [PagedKVRecentWeakRow] = []
     /// Scoped evaluation of a completed step's compact native destinations.
     var quantizedRecentEvaluate: ([MLXArray]) throws -> Void = { roots in
@@ -1099,8 +1103,12 @@ public final class PagedKVPool {
     /// documents the hazard at length; this is the unconditional version, and
     /// it must stay unconditional — gating it on ring geometry re-arms the
     /// race at the next resize.
+    /// `views`: segmented groups return K and V as views of their one
+    /// combined gather (`PagedSegmentTransfers.gather`); other layouts
+    /// ignore it.
     func gather(
-        group key: PagedKVGroupKey, pages: [Int32], firstSlot: Int, count: Int
+        group key: PagedKVGroupKey, pages: [Int32], firstSlot: Int, count: Int,
+        views: Bool = false
     ) -> (keys: MLXArray, values: MLXArray) {
         let g = group(key)
         if usesStepOwnedAttention {
@@ -1117,7 +1125,7 @@ public final class PagedKVPool {
         }
         if g.segmentLayout != nil {
             return PagedSegmentTransfers.gather(
-                group: g, pages: pages, firstSlot: firstSlot, count: count)
+                group: g, pages: pages, firstSlot: firstSlot, count: count, views: views)
         }
         let h = g.key.kvHeads
         let d = g.key.headDim

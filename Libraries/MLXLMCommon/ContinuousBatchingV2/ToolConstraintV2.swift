@@ -49,6 +49,13 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
     /// `remainingTokens` while it is positive can return `state` then.
     func maskCacheKey(state: Int, remainingTokens: Int) -> Int?
 
+    /// Opt-in: a row whose confirmed state this returns true for is sampled
+    /// with no mask at all, exactly as a row without a constraint (no
+    /// `allowedTokenIDs` call, no masking op), in ordinary, chained and MTP
+    /// verify draws. `nextState` must then accept every token id from that
+    /// state. A pure function of `state`. Default false: every state masked.
+    func leavesUnmasked(state: Int) -> Bool
+
     /// Opt-in to chained (pipelined) decode. The engine then samples step
     /// N+1 before step N's token reaches the host, masking it with the
     /// constraint state confirmed through N-1 and the budget N+1 will have.
@@ -64,6 +71,7 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
 
 extension CBv2TokenConstraint {
     public func maskCacheKey(state: Int, remainingTokens: Int) -> Int? { nil }
+    public func leavesUnmasked(state: Int) -> Bool { false }
     public var allowsChainedDecode: Bool { false }
 }
 

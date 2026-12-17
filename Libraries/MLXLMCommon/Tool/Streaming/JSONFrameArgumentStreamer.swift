@@ -39,6 +39,16 @@ struct JSONFrameArgumentStreamer: ToolCallArgumentStreamer {
         return fragment
     }
 
+    /// Arguments that stream verbatim are completed by what is left of the
+    /// written text; a call exposed only once complete leaves as the parse
+    /// encodes it (in generation order when the parse kept it).
+    func remainder(completing function: ToolCall.Function) -> String? {
+        if !argumentsComplete, exposedCount == 0, let exact = function.exactArgumentsJSON {
+            return exact
+        }
+        return remainder(completing: function.arguments)
+    }
+
     func remainder(completing arguments: [String: JSONValue]) -> String? {
         if argumentsComplete {
             guard ToolArgumentJSON.decodeObject(scalarString(self.arguments)) == arguments else {

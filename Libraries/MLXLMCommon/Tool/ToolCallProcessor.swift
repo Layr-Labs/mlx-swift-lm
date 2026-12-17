@@ -46,6 +46,9 @@ public class ToolCallProcessor {
 
     // Frame state machine only.
     private let qwenStructuredFrames: Bool
+    /// `.qwen35` ends XML values by `QwenXMLValueClose`; `.mimoV2` reads its
+    /// own to the first `</parameter>`.
+    private let qwenFramesCloseValuesByRule: Bool
     private var qwenFrameScanner: Qwen35ToolFrameScanner?
     private let strictGemma: Bool
     private let glm5Stream: GLM5ToolStream?
@@ -179,6 +182,7 @@ public class ToolCallProcessor {
         // MiMo shares only the structural XML frame scanner. Its payload
         // parser/EOS policy remains a separate strict dialect.
         self.qwenStructuredFrames = format == .qwen35 || format == .mimoV2
+        self.qwenFramesCloseValuesByRule = format == .qwen35 && QwenXMLValueClose.isEnabled
         // Strict Gemma frames may legally contain their end tag inside
         // quoted values; they keep complete-frame exposure.
         self.streaming =
@@ -1479,6 +1483,17 @@ public class ToolCallProcessor {
     /// disagrees with the exposed prefix. An unexposed buffer yields its
     /// calls, or itself as text when nothing parses
     /// (`frameEOS(returnBufferedText: true)`).
+    ///
+    /// The EOS parse completes a call if and only if its payload closed:
+    /// `</function>` for the Qwen XML payload, the call object for the JSON
+    /// dialect (`.qwen35`, `.nemotron`, `.json`; pinned per format by
+    /// `ToolParserFixesTests.eosCompletesACallIffItsPayloadClosed`). So at a
+    /// token limit, `.callCompleted` or `.call` here is a complete call (only
+    /// its end tag was cut), and `.callFailed(.unterminated)` or the frame as
+    /// `.text` is a call cut inside its arguments. `remainingArguments` is the
+    /// argument JSON's closing, as at a closed frame, never repaired markup.
+    /// A cut inside the end tag itself (`</function>\n</tool_`) is dropped
+    /// before the parse (`ToolParserFixes`). `.mimoV2` completes no call here.
     public func processEOSSegments() -> [ToolCallStreamSegment] {
         guard usesFrameEngine else {
             return processEOS(returnBufferedText: true).map { [.text($0)] } ?? []
@@ -1493,15 +1508,17 @@ public class ToolCallProcessor {
             return []
         }
         var segments: [ToolCallStreamSegment] = []
+        let payloadEnd = payloadEndAtEOS()
         if state == .collectingToolCall, callStream != nil {
-            feedRemainingPayload(upTo: toolCallBuffer.endIndex, into: &segments)
+            feedRemainingPayload(upTo: payloadEnd, into: &segments)
+            finishCallStream(into: &segments)
         }
-        let parsed = frameParseEOS(toolCallBuffer)
+        let parsed = frameParseEOS(String(toolCallBuffer[..<payloadEnd]))
         if parsed.isEmpty { frameParseFailures += 1 }
         if let stream = callStream, stream.exposed {
             if parsed.count == 1, let call = parsed.first,
                 call.function.name == stream.streamer.name,
-                let remainder = stream.streamer.remainder(completing: call.function.arguments)
+                let remainder = stream.streamer.remainder(completing: call.function)
             {
                 segments.append(.callCompleted(call: call, remainingArguments: remainder))
             } else {
@@ -1551,7 +1568,7 @@ public class ToolCallProcessor {
             return nil
         }
 
-        let parsed = frameParseEOS(toolCallBuffer)
+        let parsed = frameParseEOS(String(toolCallBuffer[..<payloadEndAtEOS()]))
         toolCalls.append(contentsOf: parsed)
         if parsed.isEmpty { frameParseFailures += 1 }
 
@@ -1747,26 +1764,30 @@ public class ToolCallProcessor {
         }
 
         guard
-            (state == .normal && startTagFirstChars.contains(where: { chunk.contains($0) }))
+            (state == .normal && mayHoldStartTag(chunk))
                 || state != .normal
         else {
             segments.append(.text(chunk))
             return
         }
 
+        // An earlier chunk ended in what may be the start of a start tag.
+        let resumesHeldStart = state == .potentialToolCall && ToolParserFixes.isEnabled
         toolCallBuffer += chunk
         var leadingToken: String?
         // Qwen and Flint frames (and every streamed format) keep visible text
-        // that precedes a still-open frame in the same chunk.
-        let keepsLeadingText = qwenStructuredFrames || flintFrames || streaming != nil
+        // that precedes a still-open frame in the same chunk; so do the other
+        // Qwen XML formats, `.json` and Gemma (`ToolParserFixes`).
+        let keepsLeadingText =
+            qwenStructuredFrames || flintFrames || streaming != nil
+            || (ToolParserFixes.isEnabled && Self.keepsTextBeforeAnOpenFrame.contains(format))
 
         switch state {
         case .normal:
             // Change state to potential tool call
             state = .potentialToolCall
 
-            leadingToken = separateToken(
-                from: &toolCallBuffer, separators: startTags, returnLeading: true)
+            leadingToken = separateLeadingText(beforeFirstOf: startTags)
             // A start tag split across chunks: hold its partial start and
             // separate the text before it, as the single-tag processor did by
             // splitting at the tag's first character. Without this, text
@@ -1777,8 +1798,8 @@ public class ToolCallProcessor {
 
             fallthrough
         case .potentialToolCall:
-            if let startTag = partialMatch(buffer: toolCallBuffer, tags: startTags) {
-                if toolCallBuffer.starts(with: startTag) {
+            if let startTag = framePartialMatch(buffer: toolCallBuffer, tags: startTags) {
+                if bufferStarts(with: startTag) {
                     activeEndTags = parser.endTags(forStartTag: startTag)
                     endTags = activeEndTags!
                     state = .collectingToolCall
@@ -1790,8 +1811,20 @@ public class ToolCallProcessor {
                     appendText(leadingToken, to: &segments)
                     return
                 }
+            } else if resumesHeldStart {
+                // The held text was not a start tag after all. Only its first
+                // character is certainly text: a frame may start anywhere
+                // after it, in the held text or in this chunk, so the rest
+                // is scanned again.
+                state = .normal
+                let buffer = toolCallBuffer
+                toolCallBuffer = ""
+                let (first, rest) = splittingFirst(of: buffer)
+                segments.append(.text(first))
+                if !rest.isEmpty { frameTaggedChunk(rest, into: &segments) }
+                return
             } else {
-                // Otherwise, return the collected text and reset the state
+                // No start tag, whole or split at the end, in this chunk.
                 state = .normal
                 let buffer = toolCallBuffer
                 toolCallBuffer = ""
@@ -1826,9 +1859,7 @@ public class ToolCallProcessor {
                 toolCallBuffer = ""
 
                 // If the token contains the start character, there may be more tool calls to come
-                if let trailingToken,
-                    startTagFirstChars.contains(where: { trailingToken.contains($0) })
-                {
+                if let trailingToken, mayHoldStartTag(trailingToken) {
                     var trailing: [ToolCallStreamSegment] = []
                     frameTaggedChunk(trailingToken, into: &trailing)
                     segments += trailing.filter { segment in
@@ -1880,7 +1911,7 @@ public class ToolCallProcessor {
             return
         }
         guard parsedCall.function.name == stream.streamer.name,
-            let remainder = stream.streamer.remainder(completing: parsedCall.function.arguments)
+            let remainder = stream.streamer.remainder(completing: parsedCall.function)
         else {
             segments.append(.callFailed(.diverged))
             return
@@ -1934,6 +1965,16 @@ public class ToolCallProcessor {
         feed(Substring(scalars[start ..< end]), into: &segments)
     }
 
+    /// The end of generation: arguments the streamer held back for more
+    /// input and the final payload now decides (`ToolCallArgumentStreamer.finish`).
+    private func finishCallStream(into segments: inout [ToolCallStreamSegment]) {
+        guard let stream = callStream, !stream.declined else { return }
+        let fragment = stream.streamer.finish()
+        if stream.exposed, !fragment.isEmpty {
+            segments.append(.callArguments(fragment))
+        }
+    }
+
     private func feed(_ text: Substring, into segments: inout [ToolCallStreamSegment]) {
         guard let stream = callStream, let streaming else { return }
         stream.primed = true
@@ -1976,6 +2017,22 @@ public class ToolCallProcessor {
     /// marker (Qwen and Flint frames and every streamed format). Other
     /// parsers keep their existing start-tag behavior.
     private func separatePartialStart(_ tags: [String]) -> String? {
+        if findsTagsByScalar {
+            let scalars = toolCallBuffer.unicodeScalars
+            let maximum = min(scalars.count, (tags.map(\.unicodeScalars.count).max() ?? 1) - 1)
+            guard maximum > 0 else { return nil }
+            for count in (1 ... maximum).reversed() {
+                let split = scalars.index(scalars.endIndex, offsetBy: -count)
+                let suffix = scalars[split...]
+                guard tags.contains(where: { $0.unicodeScalars.starts(with: suffix) }) else {
+                    continue
+                }
+                let leading = String(toolCallBuffer[..<split])
+                toolCallBuffer = String(toolCallBuffer[split...])
+                return leading.isEmpty ? nil : leading
+            }
+            return nil
+        }
         let maximum = min(toolCallBuffer.count, (tags.map(\.count).max() ?? 1) - 1)
         guard maximum > 0 else { return nil }
         for count in (1 ... maximum).reversed() {
@@ -1993,9 +2050,7 @@ public class ToolCallProcessor {
         String.Index
     >? {
         if flintFrames, let start = parser.startTag, let end = parser.endTag {
-            let input =
-                flintFrameScanner == nil
-                ? toolCallBuffer.dropFirst(start.count) : appendedChunk[...]
+            let input = flintFrameScanner == nil ? droppingStartTag(start) : appendedChunk[...]
             var scanner = flintFrameScanner ?? FlintToolFrameScanner(tools: tools)
             let scalars = input.unicodeScalars
             for index in scalars.indices where scanner.consume(scalars[index]) {
@@ -2011,9 +2066,7 @@ public class ToolCallProcessor {
             return nil
         }
         if strictGemma, let start = parser.startTag, let end = parser.endTag {
-            let input =
-                gemmaFrameScanner == nil
-                ? toolCallBuffer.dropFirst(start.count) : appendedChunk[...]
+            let input = gemmaFrameScanner == nil ? droppingStartTag(start) : appendedChunk[...]
             var scanner = gemmaFrameScanner ?? GemmaToolFrameScanner()
             let scalars = input.unicodeScalars
             for index in scalars.indices {
@@ -2034,9 +2087,11 @@ public class ToolCallProcessor {
             // The first pass includes any split opening wrapper. Subsequent
             // passes scan only newly appended characters, never the entire
             // growing payload (which would make one-token chunks quadratic).
-            let input =
-                qwenFrameScanner == nil ? toolCallBuffer.dropFirst(start.count) : appendedChunk[...]
-            var scanner = qwenFrameScanner ?? Qwen35ToolFrameScanner(endTag: end)
+            let input = qwenFrameScanner == nil ? droppingStartTag(start) : appendedChunk[...]
+            var scanner =
+                qwenFrameScanner
+                ?? Qwen35ToolFrameScanner(
+                    endTag: end, startTag: start, valueClose: qwenFramesCloseValuesByRule)
             let scalars = input.unicodeScalars
             for index in scalars.indices {
                 if scanner.consume(scalars[index]) {
@@ -2045,6 +2100,13 @@ public class ToolCallProcessor {
                     let upper = toolCallBuffer.unicodeScalars.index(
                         toolCallBuffer.unicodeScalars.endIndex, offsetBy: -remaining)
                     qwenFrameScanner = scanner
+                    if scanner.endedAtNextStart {
+                        // A start tag past a stray `</parameter>` ended the
+                        // frame: no end tag, and the start tag opens the next.
+                        let next = toolCallBuffer.unicodeScalars.index(
+                            upper, offsetBy: -start.unicodeScalars.count)
+                        return next ..< next
+                    }
                     return toolCallBuffer.unicodeScalars.index(
                         upper, offsetBy: -end.unicodeScalars.count) ..< upper
                 }
@@ -2064,8 +2126,8 @@ public class ToolCallProcessor {
         } else {
             window = toolCallBuffer
         }
-        guard let separator = firstSeparator(in: window, separators: endTags),
-            let match = window.range(of: separator)
+        guard let separator = firstTag(in: window, among: endTags),
+            let match = tagRange(of: separator, in: window)
         else {
             let longest = endTags.map(\.unicodeScalars.count).max() ?? 1
             endTagScanTail = String.UnicodeScalarView(window.unicodeScalars.suffix(longest - 1))
@@ -2078,6 +2140,117 @@ public class ToolCallProcessor {
         let scalars = toolCallBuffer.unicodeScalars
         let lower = scalars.index(scalars.endIndex, offsetBy: -fromEnd)
         return lower ..< scalars.index(lower, offsetBy: separator.unicodeScalars.count)
+    }
+
+    // MARK: - Tag search (frame engine)
+
+    /// Formats that, with `ToolParserFixes`, also keep the text before a frame
+    /// that stays open past its chunk when calls are not streamed (it was
+    /// dropped). The Qwen and Flint frames and every streamed format always
+    /// keep it.
+    private static let keepsTextBeforeAnOpenFrame: Set<ToolCallFormat> = [
+        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .glm4, .minimaxM2, .atem, .gptOSS,
+        .kimiK2,
+    ]
+
+    /// The frame engine finds its tags by Unicode scalar (`ToolParserFixes`).
+    /// A `Character` merges a Prepend scalar (U+0600…) with the `<` after it
+    /// and a combining mark with the `>` before it, which hid a frame start
+    /// (C3) or a close (C4) from a `Character` search; the call was lost and
+    /// its markup reached the answer. Tags are matched as scalar (UTF-8)
+    /// sequences, and every step after a match is taken on the scalar view,
+    /// so a split inside a `Character` stays where the tag is. Off, the
+    /// `Character` search returns.
+    private var findsTagsByScalar: Bool { ToolParserFixes.isEnabled }
+
+    /// Whether `text` holds the first character of an accepted start tag.
+    private func mayHoldStartTag(_ text: String) -> Bool {
+        guard findsTagsByScalar else {
+            return startTagFirstChars.contains(where: { text.contains($0) })
+        }
+        let firsts = Set(parser.acceptedStartTags.compactMap(\.unicodeScalars.first))
+        return text.unicodeScalars.contains { firsts.contains($0) }
+    }
+
+    /// The first occurrence of `tag` in `text`.
+    private func tagRange(of tag: String, in text: String) -> Range<String.Index>? {
+        guard findsTagsByScalar else { return text.range(of: tag) }
+        return QwenXMLPayloadScanner.scalarRange(of: tag, in: text[...], from: text.startIndex)
+    }
+
+    /// The tag among `tags` that occurs first in `text`.
+    private func firstTag(in text: String, among tags: [String]) -> String? {
+        guard findsTagsByScalar else { return firstSeparator(in: text, separators: tags) }
+        var match: (lower: String.Index, tag: String)?
+        for tag in tags {
+            guard let range = tagRange(of: tag, in: text) else { continue }
+            if match == nil || range.lowerBound < match!.lower { match = (range.lowerBound, tag) }
+        }
+        return match?.tag
+    }
+
+    /// Splits the text before the first of `tags` off `toolCallBuffer`
+    /// (empty when the buffer starts with it); nil when none occurs.
+    private func separateLeadingText(beforeFirstOf tags: [String]) -> String? {
+        guard findsTagsByScalar else {
+            return separateToken(from: &toolCallBuffer, separators: tags, returnLeading: true)
+        }
+        guard let tag = firstTag(in: toolCallBuffer, among: tags),
+            let range = tagRange(of: tag, in: toolCallBuffer)
+        else { return nil }
+        let leading = String(toolCallBuffer[..<range.lowerBound])
+        toolCallBuffer = String(toolCallBuffer[range.lowerBound...])
+        return leading
+    }
+
+    /// The first tag `buffer` agrees with as far as both go.
+    private func framePartialMatch(buffer: String, tags: [String]) -> String? {
+        guard findsTagsByScalar else { return partialMatch(buffer: buffer, tags: tags) }
+        return tags.first { tag in
+            zip(tag.unicodeScalars, buffer.unicodeScalars).allSatisfy { $0 == $1 }
+        }
+    }
+
+    private func bufferStarts(with tag: String) -> Bool {
+        guard findsTagsByScalar else { return toolCallBuffer.starts(with: tag) }
+        return toolCallBuffer.unicodeScalars.starts(with: tag.unicodeScalars)
+    }
+
+    /// `toolCallBuffer` after its opening `start` tag.
+    private func droppingStartTag(_ start: String) -> Substring {
+        guard findsTagsByScalar else { return toolCallBuffer.dropFirst(start.count) }
+        let scalars = toolCallBuffer.unicodeScalars
+        let end =
+            scalars.index(
+                scalars.startIndex, offsetBy: start.unicodeScalars.count,
+                limitedBy: scalars.endIndex)
+            ?? scalars.endIndex
+        return toolCallBuffer[end...]
+    }
+
+    /// Where the frame's payload ends at the end of generation: before a
+    /// trailing partial end tag (a proper prefix of one, by scalar), when
+    /// generation stopped inside the end tag (`</function>\n</tool_`); the
+    /// buffer's end otherwise, or with `ToolParserFixes` off. The EOS parse
+    /// still needs the payload's own close (`</function>`, the JSON call
+    /// object), so dropping it never completes a call cut in its arguments.
+    private func payloadEndAtEOS() -> String.Index {
+        guard ToolParserFixes.isEnabled, state == .collectingToolCall else {
+            return toolCallBuffer.endIndex
+        }
+        let scalars = toolCallBuffer.unicodeScalars
+        let held = Self.endTagPrefixLength(
+            of: scalars, endTags: activeEndTags ?? parser.acceptedEndTags)
+        return scalars.index(scalars.endIndex, offsetBy: -held)
+    }
+
+    /// The first unit of `text` that is certainly not a tag start, and the rest.
+    private func splittingFirst(of text: String) -> (first: String, rest: String) {
+        guard findsTagsByScalar else { return (String(text.prefix(1)), String(text.dropFirst())) }
+        let scalars = text.unicodeScalars
+        guard let first = scalars.indices.first else { return ("", "") }
+        let next = scalars.index(after: first)
+        return (String(text[..<next]), String(text[next...]))
     }
 
     private func separateToken(
@@ -2152,6 +2325,7 @@ struct JSONLeadingObjectScanner {
     /// 1) the first complete top-level JSON object
     /// 2) trailing remainder after that object
     func splitLeadingObject(from buffer: String) -> (object: String, trailing: String)? {
+        if ToolParserFixes.isEnabled { return scalarSplitLeadingObject(from: buffer) }
         guard let start = buffer.firstIndex(where: { !$0.isWhitespace }),
             buffer[start] == startCharacter
         else { return nil }
@@ -2197,6 +2371,54 @@ struct JSONLeadingObjectScanner {
             index = buffer.index(after: index)
         }
 
+        return nil
+    }
+
+    /// `splitLeadingObject` by Unicode scalar (`ToolParserFixes`): a
+    /// `Character` joins a quote with a combining mark, ZWJ or VS16 after it
+    /// (a string value starting with one) and a Prepend scalar with a quote or
+    /// brace after it, which hid the string's or object's bounds.
+    private func scalarSplitLeadingObject(from buffer: String) -> (
+        object: String, trailing: String
+    )? {
+        let scalars = buffer.unicodeScalars
+        guard let opening = startCharacter.unicodeScalars.first,
+            let start = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+            scalars[start] == opening
+        else { return nil }
+
+        var depth = 0
+        var inString = false
+        var isEscaped = false
+        var index = start
+        while index < scalars.endIndex {
+            let scalar = scalars[index]
+            if inString {
+                if isEscaped {
+                    isEscaped = false
+                } else if scalar == "\\" {
+                    isEscaped = true
+                } else if scalar == "\"" {
+                    inString = false
+                }
+            } else {
+                switch scalar {
+                case "\"":
+                    inString = true
+                case "{":
+                    depth += 1
+                case "}":
+                    depth -= 1
+                    if depth == 0 {
+                        let after = scalars.index(after: index)
+                        return (String(buffer[start ..< after]), String(buffer[after...]))
+                    }
+                default:
+                    break
+                }
+            }
+            index = scalars.index(after: index)
+        }
         return nil
     }
 }

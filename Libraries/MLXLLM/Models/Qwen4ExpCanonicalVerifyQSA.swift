@@ -13,28 +13,33 @@ extension Qwen4ExpGatheredQSA {
         queryHeads: Int, kvHeads: Int, headDim: Int, indexerHeadDim: Int,
         compressRatio: Int, tokenBudget: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
-        applyIndexRope: (MLXArray, MLXArray) -> MLXArray
+        applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        incrementalDecode: Bool = false
     ) -> MLXArray {
         let length = queries.dim(2)
         let offset = keys.dim(2) - length
         precondition(cache.qwen4SerializesRectangularAttention && length > 1)
-        precondition(decodeCrossesBudget(offset: offset, compressRatio: compressRatio, tokenBudget: tokenBudget))
+        precondition(
+            decodeCrossesBudget(
+                offset: offset, compressRatio: compressRatio, tokenBudget: tokenBudget))
         var columns: [MLXArray] = []
         columns.reserveCapacity(length)
-        for column in 0..<length {
+        for column in 0 ..< length {
             let visible = offset + column + 1
-            let range = column..<column + 1
+            let range = column ..< column + 1
             let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
                 cache: cache, compressRatio: compressRatio, logicalTokens: visible,
-                indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope)
-            columns.append(attendDecode(
-                queries: queries[0..., 0..., range, 0...],
-                keys: keys[0..., 0..., 0..<visible, 0...],
-                values: values[0..., 0..., 0..<visible, 0...],
-                indexQueries: indexQueries[0..., range, 0..., 0...],
-                pooledIndexKeys: pooled, queryHeads: queryHeads, kvHeads: kvHeads,
-                headDim: headDim, indexerHeadDim: indexerHeadDim,
-                compressRatio: compressRatio, tokenBudget: tokenBudget))
+                indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+                incrementalDecode: incrementalDecode)
+            columns.append(
+                attendDecode(
+                    queries: queries[0..., 0..., range, 0...],
+                    keys: keys[0..., 0..., 0 ..< visible, 0...],
+                    values: values[0..., 0..., 0 ..< visible, 0...],
+                    indexQueries: indexQueries[0..., range, 0..., 0...],
+                    pooledIndexKeys: pooled, queryHeads: queryHeads, kvHeads: kvHeads,
+                    headDim: headDim, indexerHeadDim: indexerHeadDim,
+                    compressRatio: compressRatio, tokenBudget: tokenBudget))
         }
         return concatenated(columns, axis: 1)
     }

@@ -69,14 +69,30 @@ final class CBv2TokenConstraintSampler {
     private var openRow: MLXArray?
 
     /// Test hooks: mask builds that ran `allowedTokenIDs` + upload, and
-    /// cached-mask reuses.
+    /// cached-mask reuses; in debug builds, per row (kept after the request
+    /// finishes), mask builds and draws left unmasked
+    /// (`CBv2TokenConstraint.leavesUnmasked`).
     private(set) var maskBuildCount = 0
     private(set) var maskCacheHitCount = 0
+    private(set) var maskBuildsByRow: [CBv2RequestID: Int] = [:]
+    private(set) var unmaskedFreeSpanDrawsByRow: [CBv2RequestID: Int] = [:]
 
     var hasRows: Bool { !rows.isEmpty }
 
     func hasRows(in ids: [CBv2RequestID]) -> Bool {
         ids.contains { rows[$0] != nil }
+    }
+
+    /// Whether a row's next draw is masked: always, unless the row has not
+    /// failed and its constraint leaves the confirmed state unmasked
+    /// (`CBv2TokenConstraint.leavesUnmasked`).
+    private static func masks(_ row: RowState) -> Bool {
+        row.failure != nil || !row.constraint.leavesUnmasked(state: row.state)
+    }
+
+    /// Whether any of `ids` draws under a mask.
+    func requiresMask(in ids: [CBv2RequestID]) -> Bool {
+        ids.contains { rows[$0].map(Self.masks) ?? false }
     }
 
     func configure(_ descriptions: [CBv2SamplerRow]) {
@@ -136,11 +152,31 @@ final class CBv2TokenConstraintSampler {
         let vocab = logits.dim(-1)
         var rowMasks: [MLXArray] = []
         rowMasks.reserveCapacity(requestIDs.count)
+        var anyMasked = false
         for id in requestIDs {
             guard var row = rows[id] else {
                 rowMasks.append(open(vocab: vocab))
                 continue
             }
+            if !Self.masks(row) {
+                // A state left unmasked: sampled as an unconstrained row. A
+                // chained successor still records the state it assumed, so a
+                // confirmed token that leaves it invalidates the successor.
+                rowMasks.append(open(vocab: vocab))
+                #if DEBUG
+                unmaskedFreeSpanDrawsByRow[id, default: 0] += 1
+                #endif
+                if speculative {
+                    row.speculation = Speculation(
+                        state: row.state, consumed: row.consumed, failure: nil)
+                } else {
+                    row.speculation = nil
+                    row.successorFailure = nil
+                }
+                rows[id] = row
+                continue
+            }
+            anyMasked = true
             let consumed = row.consumed + (speculative ? 1 : 0)
             let remaining = max(0, row.constraint.maxTokens - consumed)
             let key =
@@ -163,6 +199,9 @@ final class CBv2TokenConstraintSampler {
                 }
                 let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
                 maskBuildCount += 1
+                #if DEBUG
+                maskBuildsByRow[id, default: 0] += 1
+                #endif
                 if let key, failure == nil { row.masks.insert(key, mask) }
                 rowMasks.append(mask)
             }
@@ -176,6 +215,9 @@ final class CBv2TokenConstraintSampler {
             }
             rows[id] = row
         }
+        // Every row unmasked: the logits pass through untouched, as for a
+        // batch without constraints.
+        guard anyMasked else { return logits }
         let mask = rowMasks.count == 1 ? rowMasks[0] : concatenated(rowMasks, axis: 0)
         let broadcastMask = logits.ndim == 3 ? mask.expandedDimensions(axis: 1) : mask
         return which(broadcastMask, logits, MLXArray(-Float.infinity).asType(logits.dtype))

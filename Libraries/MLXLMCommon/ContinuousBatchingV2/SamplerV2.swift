@@ -51,6 +51,11 @@ public final class SamplerV2 {
 
     private var rows: [RowState] = []
     private var allGreedy = true
+    /// Argmaxes through `CBv2ParallelArgMax` (the same indices), and no
+    /// greedy mask or greedy argmax when no row is greedy
+    /// (`CBv2ModelCapabilities.parallelArgMaxSampling`). Set once, before the
+    /// first `setRows`.
+    var parallelArgMax = false
     /// [B] bool, built once per membership change.
     private var greedyMask: MLXArray?
 
@@ -74,7 +79,10 @@ public final class SamplerV2 {
             )
         }
         allGreedy = self.rows.allSatisfy(\.greedy)
-        greedyMask = allGreedy ? nil : MLXArray(self.rows.map(\.greedy))
+        // `which(all false, greedy, sampled)` is `sampled`: without greedy rows
+        // the parallel path skips the mask and the greedy argmax.
+        let noGreedy = parallelArgMax && !self.rows.contains(where: \.greedy)
+        greedyMask = allGreedy || noGreedy ? nil : MLXArray(self.rows.map(\.greedy))
     }
 
     // MARK: Step path
@@ -89,7 +97,7 @@ public final class SamplerV2 {
 
         // Fast path: every row greedy ⇒ one argMax, bit-identical to the
         // legacy vectorized greedy decode.
-        let greedyTokens = argMax(logits, axis: -1).asType(.int32)
+        let greedyTokens = Self.argMaxTokens(logits, parallel: parallelArgMax)
         if allGreedy {
             return greedyTokens
         }
@@ -100,10 +108,64 @@ public final class SamplerV2 {
         let vocab = logits.dim(-1)
         let probs = softmax(logits, axis: -1)
         let noise = exponentialNoise(vocab: vocab)
-        let sampledTokens = argMax(probs / noise, axis: -1).asType(.int32)
+        let sampledTokens = Self.argMaxTokens(probs / noise, parallel: parallelArgMax)
 
         guard let greedyMask else { return sampledTokens }
         return which(greedyMask, greedyTokens, sampledTokens)
+    }
+
+    /// `sample(from:)` of `candidates.masked(logits)`, for rows whose stage (4)
+    /// stopped before the top-k-first scatter (`LogitsPipelineV2.Output.topKFirst`,
+    /// `logits` the values the candidates came from): `CBv2TopKFirstDraw`
+    /// draws every sampled row and takes every greedy row's argmax from the
+    /// candidates (the same tokens). Builds the masked row where the draw does
+    /// not cover the rows.
+    func sample(
+        from logits: MLXArray, topKFirst candidates: LogitsPipelineV2.TopKFirstRows
+    ) -> MLXArray {
+        guard !allGreedy,
+            let drawn = CBv2TopKFirstDraw.draw(
+                x: logits, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
+                greedy: greedyMask, keys: keyWords())
+        else { return sample(from: candidates.masked(logits)) }
+        return drawn
+    }
+
+    /// `[rows, 2]` uint32: each row's `MLXRandom.key` words at its current
+    /// step (`exponentialNoise`'s keys; greedy rows' are unused).
+    func keyWords() -> MLXArray {
+        var words: [UInt32] = []
+        words.reserveCapacity(2 * rows.count)
+        for row in rows {
+            let (a, b) = CBv2TopKFirstDraw.keyWords(
+                Self.mix(seed: row.seed, id: row.id.raw, step: row.step))
+            words.append(contentsOf: [a, b])
+        }
+        return MLXArray(words).reshaped([rows.count, 2])
+    }
+
+    /// `keyWords` for MTP verify rows, keyed as `verifyExponentialNoise` keys
+    /// them.
+    func verifyKeyWords(rows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]) -> MLXArray
+    {
+        var words: [UInt32] = []
+        words.reserveCapacity(2 * rows.count)
+        for row in rows {
+            let (a, b) = CBv2TopKFirstDraw.keyWords(
+                Self.mix(seed: row.seed ?? fallbackSeed, id: row.id, step: row.step))
+            words.append(contentsOf: [a, b])
+        }
+        return MLXArray(words).reshaped([rows.count, 2])
+    }
+
+    /// `argMax(x, axis: -1).asType(.int32)` for `x [rows, vocab]`; with
+    /// `parallel`, through `CBv2ParallelArgMax` (MLX's comparator, so the same
+    /// index) where it covers `x`.
+    static func argMaxTokens(_ x: MLXArray, parallel: Bool) -> MLXArray {
+        if parallel, x.ndim == 2, let picked = CBv2ParallelArgMax.pick(x) {
+            return picked.tokens
+        }
+        return argMax(x, axis: -1).asType(.int32)
     }
 
     /// Advance every row's per-request step index. Call exactly once per

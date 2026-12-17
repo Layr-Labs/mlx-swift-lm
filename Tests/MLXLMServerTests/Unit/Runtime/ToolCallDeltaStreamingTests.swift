@@ -259,9 +259,15 @@ extension UnitTests {
             let legacy = #"{"name":"f","arguments":{"x":1},"# + pairs + "}"
             let flagged = String(legacy.dropLast()) + #","argumentEncoding":"scalarPairsV1"}"#
             let parser = JSONToolCallParser(startTag: "<tool>", endTag: "</tool>")
+            // Model output never brings its own pairs: the parser reads
+            // `arguments` (in written order with `DARKBLOOM_TOOL_PARSER_FIXES`
+            // and `DARKBLOOM_TOOL_ARGUMENT_ORDER` on), never `argumentPairs`.
+            let expectedPairs: [ToolCall.ArgumentPair]? =
+                ToolParserFixes.enabledInProcess && ToolArgumentOrder.enabledInProcess
+                ? [ToolCall.ArgumentPair(name: "x", value: .int(1))] : nil
             for raw in [legacy, flagged] {
                 let model = try #require(parser.parse(content: raw, tools: nil))
-                #expect(model.function.argumentPairs == nil)
+                #expect(model.function.argumentPairs == expectedPairs)
                 #expect(model.function.arguments == ["x": .int(1)])
             }
             let old = try JSONDecoder().decode(ToolCall.Function.self, from: Data(legacy.utf8))

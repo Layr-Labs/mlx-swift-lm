@@ -577,6 +577,82 @@ let qwen4SparseGQASteelValueSource = """
         }
     """
 
+/// `qwen4SparseGQASteelDotSource` with K staged key-major: each lane stores
+/// its 16-byte word of a key row in one threadgroup write (as V is staged),
+/// and the score tile loads K transposed through the fragment strides. The
+/// canonical source scatters each word over 8 rows of a dimension-major
+/// tile, 16 lanes to one bank. Every fragment register receives the same K
+/// element, so the multiply-accumulates, the online softmax and the output
+/// are the same bits.
+let qwen4SparseGQASteelDotSourceKeyMajor = """
+            Stile.clear();
+            STEEL_PRAGMA_UNROLL
+            for (short dchunk = 0; dchunk < D_CHUNKS; ++dchunk) {
+                const int dbase = int(dchunk) * DC;
+                for (int elem = lane; elem < H_PAD * (DC / 8); elem += tgp_size) {
+                    const int h = elem / (DC / 8);
+                    const int d8 = elem - h * (DC / 8);
+                    uint4 word = uint4(0);
+                    if (h < GQA) {
+                        if (STRIDED_KV) {
+                            // contiguous() may retain an offset view. Raw
+                            // loads also make query staging alignment-safe.
+                            word = qsa_load_raw_kv_bits(q_base,
+                                int64_t(h) * queries_strides[1]
+                                    + int64_t(dbase + d8 * 8) * queries_strides[3],
+                                queries_strides[3]);
+                        } else {
+                            word = *((const device uint4*)(q_base
+                                + size_t(h) * size_t(queries_strides[1])
+                                + dbase) + d8);
+                        }
+                    }
+                    *((threadgroup uint4*)(Qs + h * LDQ) + d8) = word;
+                }
+                for (int elem = lane; elem < BK * (DC / 8); elem += tgp_size) {
+                    const int k = elem / (DC / 8);
+                    const int d8 = elem - k * (DC / 8);
+                    const int k_pos = selected_pos[k];
+                    uint4 word = uint4(0);
+                    if (k_pos >= 0) {
+                        const size_t physical_row = COMPACT_KV
+                            ? size_t(q_pos) * size_t(selected_tokens) + size_t(topk_off + k)
+                            : size_t(k_pos);
+                        if (STRIDED_KV) {
+                            word = qsa_load_raw_kv_bits(k_base,
+                                int64_t(physical_row) * keys_strides[2]
+                                    + int64_t(dbase + d8 * 8) * keys_strides[3],
+                                keys_strides[3]);
+                        } else {
+                            word = *((const device uint4*)(k_base
+                                + physical_row * size_t(keys_strides[2])
+                                + dbase) + d8);
+                        }
+                    }
+                    *((threadgroup uint4*)(KVs + k * LDV) + d8) = word;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                STEEL_PRAGMA_UNROLL
+                for (short dd = 0; dd < TDC; ++dd) {
+                    simdgroup_barrier(mem_flags::mem_none);
+                    Qtile.template load<T, 1, 1, LDQ, 1>(
+                        &Qs[Qs_offset + dd * kFragSize]);
+                    Ktile.template load<T, 1, 1, 1, LDV>(
+                        &KVs[sn * LDV + sm + dd * kFragSize]);
+                    simdgroup_barrier(mem_flags::mem_none);
+                    qsa_tile_matmad<float, TQ, TK, 1>(Stile, Qtile, Ktile, Stile);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+    """
+
+/// The GQA 8 Steel kernel with key-major K staging (prefill tiles).
+func qwen4SparseGQASteelKeyMajorSource(gqa: Int) -> String {
+    qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSourceKeyMajor
+        + qwen4SparseGQASteelValueSource
+}
+
 func qwen4SparseGQASteelSource(gqa: Int) -> String {
     qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSource
         + qwen4SparseGQASteelValueSource
@@ -619,13 +695,18 @@ func qwen4SparseGQASteelKernelName(preserveKVStrides: Bool, gqa: Int) -> String 
         gqa: gqa)
 }
 
-private func makeQwen4SparseGQASteelKernel(preserveKVStrides: Bool, gqa: Int)
+private func makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: Bool, gqa: Int, keyMajor: Bool = false
+)
     -> MLXFast.MLXFastKernel
 {
     MLXFast.metalKernel(
-        name: qwen4SparseGQASteelKernelName(preserveKVStrides: preserveKVStrides, gqa: gqa),
+        name: qwen4SparseGQASteelKernelName(preserveKVStrides: preserveKVStrides, gqa: gqa)
+            + (keyMajor ? "_kmajor" : ""),
         inputNames: ["queries", "keys", "values", "selected", "q_offset"],
-        outputNames: ["output"], source: qwen4SparseGQASteelSource(gqa: gqa),
+        outputNames: ["output"],
+        source: keyMajor
+            ? qwen4SparseGQASteelKeyMajorSource(gqa: gqa) : qwen4SparseGQASteelSource(gqa: gqa),
         header: qwen4SparseGQASteelHeader + "\n" + qwen4SparseGQAStridedLoadHeader,
         ensureRowContiguous: !preserveKVStrides)
 }
@@ -638,6 +719,16 @@ private let qwen4SparseGQASteelGQA8 = makeQwen4SparseGQASteelKernel(
     preserveKVStrides: false, gqa: 8)
 private let qwen4SparseGQASteelStridedGQA8 = makeQwen4SparseGQASteelKernel(
     preserveKVStrides: true, gqa: 8)
+
+private let qwen4SparseGQASteelKeyMajorGQA8 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: false, gqa: 8, keyMajor: true)
+private let qwen4SparseGQASteelStridedKeyMajorGQA8 = makeQwen4SparseGQASteelKernel(
+    preserveKVStrides: true, gqa: 8, keyMajor: true)
+
+/// GQA 8 (A3B) prefill tiles with key-major K staging, same bits.
+func qwen4SparseGQASteelKeyMajor(preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {
+    preserveKVStrides ? qwen4SparseGQASteelStridedKeyMajorGQA8 : qwen4SparseGQASteelKeyMajorGQA8
+}
 
 /// The Steel kernel for `gqa` query heads per KV head (8 or 12).
 func qwen4SparseGQASteel(gqa: Int, preserveKVStrides: Bool) -> MLXFast.MLXFastKernel {

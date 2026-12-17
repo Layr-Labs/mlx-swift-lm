@@ -179,6 +179,24 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// A batch with rows past the QSA budget still attends its dense rows
+    /// together (`Qwen4ExpAttention.attendRowsSplit`: a bank over those rows)
+    /// and only the sparse rows alone; every row keeps its one-row bits.
+    /// `DARKBLOOM_QWEN4_MIXED_DENSE_ROWS=0` attends every row of such a batch
+    /// alone, as before.
+    static let mixedDenseRowsKey = "DARKBLOOM_QWEN4_MIXED_DENSE_ROWS"
+    static let mixedDenseRowsByEnvironment: Bool = mixedDenseRowsEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    static func mixedDenseRowsEnabled(environment: [String: String]) -> Bool {
+        let raw = environment[mixedDenseRowsKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+    /// Tests only (nil: the environment's choice). A static, not a task
+    /// local: the engine runs the forward on its own queue.
+    nonisolated(unsafe) static var mixedDenseRowsForTesting: Bool?
+    static var mixedDenseRows: Bool { mixedDenseRowsForTesting ?? mixedDenseRowsByEnvironment }
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
@@ -351,6 +369,51 @@ enum Qwen4ExpBatchedQSA {
             "Qwen4 batched positions must retain a distinct request axis")
         return positions[0..., row ..< row + 1, 0...]
     }
+}
+
+/// Mixed batches whose dense rows attended together (`attendRowsSplit`),
+/// and where the other multirow calls that reached it left it.
+public enum Qwen4ExpMixedDenseRowsInvocation {
+    public struct Snapshot: Sendable, Equatable {
+        public var calls = 0
+        public var denseRows = 0
+        public var aloneRows = 0
+        /// Multirow calls `attendRowsDense` declined (the split was asked).
+        public var reached = 0
+        /// The cache was not a paged bank.
+        public var notPaged = 0
+        /// Fewer than two dense rows, or no other row.
+        public var notMixed = 0
+        /// `PagedLayerCache.qwen4SubsetBank` declined.
+        public var noSubset = 0
+        /// `attendRowsDense` declined the subset.
+        public var denseDeclined = 0
+    }
+    enum Exit { case reached, notPaged, notMixed, noSubset, denseDeclined }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var state = Snapshot()
+
+    static func record(dense: Int, alone: Int) {
+        lock.withLock {
+            state.calls += 1
+            state.denseRows += dense
+            state.aloneRows += alone
+        }
+    }
+
+    static func record(_ exit: Exit) {
+        lock.withLock {
+            switch exit {
+            case .reached: state.reached += 1
+            case .notPaged: state.notPaged += 1
+            case .notMixed: state.notMixed += 1
+            case .noSubset: state.noSubset += 1
+            case .denseDeclined: state.denseDeclined += 1
+            }
+        }
+    }
+
+    public static func snapshot() -> Snapshot { lock.withLock { state } }
 }
 
 /// Counts actual multirow attention execution, not clients or scheduler

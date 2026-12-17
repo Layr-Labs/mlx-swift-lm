@@ -30,14 +30,35 @@ struct StructuredTextScanner: Sendable {
     /// Markers that each open and close an opaque span.
     let escapeMarkers: [String]
 
-    init(quotes: Set<Character> = [], escapeMarker: String? = nil) {
+    /// Whether a quote-only dialect also walks by Unicode scalar with
+    /// `ToolParserFixes` (`byScalar`): set for the Pythonic dialect, where a
+    /// prepend mark joins a closing quote and a combining mark an opening one.
+    let scalarWalk: Bool
+
+    init(quotes: Set<Character> = [], escapeMarker: String? = nil, scalarWalk: Bool = false) {
         self.quotes = quotes
         self.escapeMarkers = escapeMarker.map { [$0] } ?? []
+        self.scalarWalk = scalarWalk
     }
 
-    init(quotes: Set<Character>, escapeMarkers: [String]) {
+    init(quotes: Set<Character>, escapeMarkers: [String], scalarWalk: Bool = false) {
         self.quotes = quotes
         self.escapeMarkers = escapeMarkers
+        self.scalarWalk = scalarWalk
+    }
+
+    /// `ToolParserFixes`, for marker-delimited dialects (Gemma's `<|"|>`):
+    /// the text is walked by Unicode scalar, and each scalar is reported as a
+    /// `Character`. A `Character` joins a Prepend scalar (U+0600…) with the `<`
+    /// of a closing marker and a combining mark, ZWJ or VS16 with the `>` of
+    /// an opening one, which hid the marker and opened the rest of the text to
+    /// the span. Callers step on from a reported index with
+    /// `index(after:in:)`.
+    var byScalar: Bool { (scalarWalk || !escapeMarkers.isEmpty) && ToolParserFixes.isEnabled }
+
+    /// The index after `index` in `text`, in the scanner's unit.
+    func index(after index: String.Index, in text: Substring) -> String.Index {
+        byScalar ? text.unicodeScalars.index(after: index) : text.index(after: index)
     }
 
     /// Bracket pairs tracked as nesting. All three share one depth counter, so
@@ -71,7 +92,7 @@ struct StructuredTextScanner: Sendable {
         scan(text) { index, scanned, depth in
             guard depth == 0, scanned == separator else { return .continue }
             fields.append(text[fieldStart ..< index])
-            fieldStart = text.index(after: index)
+            fieldStart = self.index(after: index, in: text)
             return .continue
         }
 
@@ -89,7 +110,8 @@ struct StructuredTextScanner: Sendable {
     /// cannot close the group, so a value containing `)]` or `}` is safe.
     func endOfGroup(in text: Substring, openedAt openingIndex: String.Index) -> String.Index? {
         guard openingIndex < text.endIndex,
-            let closingCharacter = Self.brackets[text[openingIndex]]
+            let closingCharacter = Self.brackets[
+                byScalar ? Character(text.unicodeScalars[openingIndex]) : text[openingIndex]]
         else { return nil }
 
         var closingIndex: String.Index?
@@ -143,16 +165,28 @@ struct StructuredTextScanner: Sendable {
         var depth = 0
         var activeQuote: Character?
         var isEscaped = false
+        let byScalar = byScalar
 
         while index < text.endIndex {
-            let character = text[index]
+            let character = byScalar ? Character(text.unicodeScalars[index]) : text[index]
 
             if activeQuote == nil,
-                let marker = escapeMarkers.first(where: { text[index...].hasPrefix($0) })
+                let marker = escapeMarkers.first(where: {
+                    byScalar
+                        ? text.unicodeScalars[index...].starts(with: $0.unicodeScalars)
+                        : text[index...].hasPrefix($0)
+                })
             {
                 // Skip the whole marker span; a value may contain anything.
-                let contentStart = text.index(index, offsetBy: marker.count)
-                guard let closing = text[contentStart...].range(of: marker) else { return }
+                let contentStart =
+                    byScalar
+                    ? text.unicodeScalars.index(index, offsetBy: marker.unicodeScalars.count)
+                    : text.index(index, offsetBy: marker.count)
+                guard
+                    let closing = byScalar
+                        ? text[contentStart...].range(of: marker, options: .literal)
+                        : text[contentStart...].range(of: marker)
+                else { return }
                 index = closing.upperBound
                 continue
             }
@@ -165,13 +199,13 @@ struct StructuredTextScanner: Sendable {
                 } else if character == quote {
                     activeQuote = nil
                 }
-                index = text.index(after: index)
+                index = self.index(after: index, in: text)
                 continue
             }
 
             if quotes.contains(character) {
                 activeQuote = character
-                index = text.index(after: index)
+                index = self.index(after: index, in: text)
                 continue
             }
 
@@ -185,7 +219,7 @@ struct StructuredTextScanner: Sendable {
                 if visit(index, character, depth) == .stop { return }
             }
 
-            index = text.index(after: index)
+            index = self.index(after: index, in: text)
         }
     }
 }

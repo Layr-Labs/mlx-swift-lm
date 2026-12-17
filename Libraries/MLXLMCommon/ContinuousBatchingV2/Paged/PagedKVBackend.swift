@@ -370,10 +370,11 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             } else {
                 let reserved = PagedKVPool.pageDemand(
                     kind: kind, maxLength: reservation, config: pool.config)
-                states.append(
-                    PagedSequenceKV(
-                        pool: pool, kind: kind, groupKey: pool.groupKey(forLayer: index),
-                        maxLength: maxLength, reservedPages: reserved))
+                let state = PagedSequenceKV(
+                    pool: pool, kind: kind, groupKey: pool.groupKey(forLayer: index),
+                    maxLength: maxLength, reservedPages: reserved)
+                state.admittedPromptLength = promptLength
+                states.append(state)
             }
         }
         if let binding = nativeModelBinding {
@@ -973,6 +974,13 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             guard let entry else { continue }
             guard let paged = entry as? PagedSequenceKV else {
                 fatalError("[PagedKVBackend] release of a foreign sequence state")
+            }
+            // Qwen4 charged prefill mirrors only (empty for every other model):
+            // a released row's mirror, and its admission reservation, go now.
+            if !pool.qwen4ChargedMirrorCaches.isEmpty,
+                let holders = pool.qwen4ChargedMirrorCaches.removeValue(forKey: paged.serial)
+            {
+                for holder in holders { holder.cache?.dropPrefillMirror(serial: paged.serial) }
             }
             paged.releaseStorage()
             attentionRowLayers.removeValue(forKey: paged.serial)

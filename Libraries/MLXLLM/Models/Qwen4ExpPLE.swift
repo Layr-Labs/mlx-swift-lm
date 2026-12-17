@@ -1493,6 +1493,9 @@ final class Qwen4ExpPLELayer: Module {
     let convDilation: Int
     let shortConvStateLen: Int
     let modelLayerIndex: Int
+    /// Decode and verify windows' n-gram ids in one launch
+    /// (`Qwen4ExpNGramIDKernel`, `qwen4_moe`).
+    let ngramIDKernel: Bool
 
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpNGramEmbedding
     @ModuleInfo(key: "key_proj") var keyProj: Linear
@@ -1507,6 +1510,7 @@ final class Qwen4ExpPLELayer: Module {
         gpuGather: Bool? = nil
     ) {
         self.tables = Qwen4ExpNGramTables(args, pleIndex: pleIndex)
+        self.ngramIDKernel = Qwen4ExpNGramIDKernel.applies(modelType: args.modelType)
         self.hcCount = args.hcCount
         self.hiddenSize = args.hiddenSize
         self.convDilation = args.ngramSize
@@ -1518,11 +1522,14 @@ final class Qwen4ExpPLELayer: Module {
         _keyProj.wrappedValue = Linear(args.pleEmbedDim, hcHidden, bias: false)
         _valueProj.wrappedValue = Linear(args.pleEmbedDim, args.hiddenSize, bias: false)
         _normKey.wrappedValue = Qwen4ExpRMSNorm(
-            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize)
+            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize,
+            simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _normQuery.wrappedValue = Qwen4ExpRMSNorm(
-            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize)
+            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize,
+            simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _normConv.wrappedValue = Qwen4ExpRMSNorm(
-            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize)
+            dimensions: hcHidden, eps: args.rmsNormEps, groupSize: args.hiddenSize,
+            simdGroups: Qwen4ExpRMSNormKernel.simdGroupsApplies(modelType: args.modelType))
         _conv1d.wrappedValue = Conv1d(
             inputChannels: hcHidden,
             outputChannels: hcHidden,
@@ -1565,11 +1572,18 @@ final class Qwen4ExpPLELayer: Module {
         return gated + convOut
     }
 
+    /// `tieState` (`Qwen4ExpGDNPrefill.stateTieEnvFlag`): the staged conv
+    /// state is the last `shortConvStateLen` rows of `normed` itself where the
+    /// window has that many rows and the state's dtype (the concatenation's
+    /// last rows, the same values), and the output is evaluated only with the
+    /// staged states, so they no longer keep `normed` and `history` until the
+    /// chunk's end, or concatenate the whole window there for a few rows.
     func cbv2Forward(
         _ hidden: MLXArray,
         inputIds: MLXArray,
         recurrentState: [CBv2RecurrentStateEvaluation],
-        captureRecurrentWindow: Bool = false
+        captureRecurrentWindow: Bool = false,
+        tieState: Bool = false
     ) -> MLXArray {
         if captureRecurrentWindow {
             return cbv2ForwardCaptured(
@@ -1643,23 +1657,36 @@ final class Qwen4ExpPLELayer: Module {
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
         let convOut = shortConv(normed, state: convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
-        let convInput = concatenated([convState, normed], axis: 1)
-        let newConv = convInput[0..., (-shortConvStateLen)..., 0...]
+        // Prompt windows only, as `Qwen4ExpGDNPrefill`: decode and
+        // verification windows keep today's order.
+        let tie = tieState && width >= Qwen4ExpGDNPrefill.minimumTokens
+        let newConv: MLXArray
+        if tie, shortConvStateLen > 0, normed.dim(1) >= shortConvStateLen,
+            convState.dtype == normed.dtype
+        {
+            // The concatenation's last rows are the window's own.
+            newConv = contiguous(normed[0..., (-shortConvStateLen)..., 0...])
+        } else {
+            let convInput = concatenated([convState, normed], axis: 1)
+            newConv = convInput[0..., (-shortConvStateLen)..., 0...]
+        }
         let nextSSM = history[0..., (-tables.contextLen)...]
             .asType(.float32)
             .reshaped([batch, 1, 1, tables.contextLen])
+        var staged: [MLXArray] = []
         for (row, evaluation) in recurrentState.enumerated() {
+            let conv = newConv[row ..< row + 1]
+            let ssm = nextSSM[row ..< row + 1]
+            staged += [conv, ssm]
             do {
-                try evaluation.stage(
-                    modelLayerIndex: pleIndex,
-                    conv: newConv[row ..< row + 1],
-                    ssm: nextSSM[row ..< row + 1])
+                try evaluation.stage(modelLayerIndex: pleIndex, conv: conv, ssm: ssm)
             } catch {
                 preconditionFailure(
                     "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
             }
         }
-        return gated + convOut
+        let output = gated + convOut
+        return tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
     }
 
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
@@ -1769,8 +1796,11 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     private func embedGPU(hidden: MLXArray, history: MLXArray, inputWidth: Int) -> MLXArray {
-        let ids = Qwen4ExpNGramIDs.gpuIds(
-            history: history, inputWidth: inputWidth, tables: tables)
+        let ids =
+            (ngramIDKernel
+                ? Qwen4ExpNGramIDKernel.apply(
+                    history: history, inputWidth: inputWidth, tables: tables) : nil)
+            ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: inputWidth, tables: tables)
         let gathered = pleEmbedding.gather(ids)
         return gathered.reshaped(hidden.dim(0), hidden.dim(1), tables.embedDim)
             .asType(hidden.dtype)
