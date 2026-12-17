@@ -95,7 +95,7 @@ final class T4MLXPrefixCacheMediaIdentityTests: XCTestCase {
             hybridPrefixIdentity: mediaA)
         let matching = cache.candidate(
             tokens: tokens, cacheSalt: repeatRequest.checkpointCacheSalt,
-            maximumChunkSize: 4, mediaIdentity: mediaA, mediaTargetOnly: true)
+            maximumChunkSize: 4, expectedMedia: (mediaA, true))
         XCTAssertEqual(matching?.matchedTokens, 4)
         let hit = try XCTUnwrap(
             cache.lookup(
@@ -110,19 +110,19 @@ final class T4MLXPrefixCacheMediaIdentityTests: XCTestCase {
         XCTAssertNil(
             cache.candidate(
                 tokens: tokens, cacheSalt: requestA.checkpointCacheSalt,
-                maximumChunkSize: 4, mediaIdentity: mediaB, mediaTargetOnly: true))
+                maximumChunkSize: 4, expectedMedia: (mediaB, true)))
         XCTAssertNil(
             cache.candidate(
                 tokens: tokens, cacheSalt: requestA.checkpointCacheSalt,
-                maximumChunkSize: 4, mediaIdentity: nil, mediaTargetOnly: true))
+                maximumChunkSize: 4, expectedMedia: (nil, true)))
         XCTAssertNil(
             cache.candidate(
                 tokens: tokens, cacheSalt: requestA.checkpointCacheSalt,
-                maximumChunkSize: 4, mediaIdentity: mediaA, mediaTargetOnly: false))
+                maximumChunkSize: 4, expectedMedia: (mediaA, false)))
         XCTAssertNil(
             cache.candidate(
                 tokens: tokens, cacheSalt: requestB.checkpointCacheSalt,
-                maximumChunkSize: 4, mediaIdentity: mediaB, mediaTargetOnly: true))
+                maximumChunkSize: 4, expectedMedia: (mediaB, true)))
         XCTAssertNil(
             cache.lookup(
                 tokens: tokens, cacheSalt: requestB.checkpointCacheSalt,
