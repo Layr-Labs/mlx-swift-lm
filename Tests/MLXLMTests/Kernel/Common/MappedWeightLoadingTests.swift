@@ -300,10 +300,10 @@ extension KernelTests {
             }
             let stockWeight = try #require(stock.weights["solo.weight"])
             eval(stockWeight)
-            let originalBytes = stockWeight.asData()
+            let originalBytes: Data = stockWeight.asData().data
             let expectedScaled = stockWeight * Float(3.0)
             eval(expectedScaled)
-            let expectedScaledBytes = expectedScaled.asData()
+            let expectedScaledBytes: Data = expectedScaled.asData().data
 
             var first: ModelCheckpoint!
             var concurrent: ModelCheckpoint!
@@ -321,7 +321,7 @@ extension KernelTests {
                 }
                 let transformed = try #require(first.weights["solo.weight"])
                 eval(transformed)
-                #expect(transformed.asData() == expectedScaledBytes)
+                #expect(transformed.asData().data == expectedScaledBytes)
 
                 // Concurrent load while `first` is active shares the active
                 // base buffer and must observe the original unmutated bytes.
@@ -333,7 +333,7 @@ extension KernelTests {
                 #expect(afterConcurrent.mappedRangesCreated == beforeConcurrent.mappedRangesCreated)
                 let concurrentWeight = try #require(concurrent.weights["solo.weight"])
                 eval(concurrentWeight)
-                #expect(concurrentWeight.asData() == originalBytes)
+                #expect(concurrentWeight.asData().data == originalBytes)
             }
 
             // Drop both active checkpoints so the mapping parks, then warm-reload
@@ -358,7 +358,7 @@ extension KernelTests {
             #expect(afterWarm.mappedRangesCreated == beforeWarm.mappedRangesCreated)
             let reloadedWeight = try #require(reloaded.weights["solo.weight"])
             eval(reloadedWeight)
-            #expect(reloadedWeight.asData() == originalBytes)
+            #expect(reloadedWeight.asData().data == originalBytes)
 
             // Drop `reloaded` (dropping its `activeBase`) while keeping one
             // evaluated tensor alive (`activeOwnerCount == 1`, `activeBase == nil`).
@@ -377,7 +377,7 @@ extension KernelTests {
             let isolatedTransformed = try #require(isolated.weights["solo.weight"]) * Float(5.0)
             isolated.weights["solo.weight"] = isolatedTransformed
             eval(isolatedTransformed)
-            #expect(liveTensor?.asData() == originalBytes)
+            #expect(liveTensor?.asData().data == originalBytes)
             isolated = nil
             liveTensor = nil
             _ = stock
