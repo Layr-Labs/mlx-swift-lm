@@ -25,10 +25,9 @@ public struct VideoMetadata {
 
     public let duration: CMTime
     public let tracks: [Track]
-    /// Whether every track of the asset, of any media type, keeps its sample
-    /// data inside the asset's own bytes. A reference movie's tracks point at
-    /// sample data in other files or at URLs, which a memory-backed asset
-    /// refuses to read (`AVAssetReferenceRestrictions.forbidAll`).
+    /// Whether every track, of any media type, keeps its samples in the asset's
+    /// own bytes. A reference movie's tracks point at other files or URLs, which
+    /// a memory-backed asset does not read (`AVAssetReferenceRestrictions.forbidAll`).
     public let isSelfContained: Bool
 }
 

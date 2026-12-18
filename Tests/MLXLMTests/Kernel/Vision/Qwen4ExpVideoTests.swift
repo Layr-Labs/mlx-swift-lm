@@ -268,7 +268,7 @@ extension KernelTests {
 
         /// Patch 2, merge 2, temporal patch 2, mean and std 0.5. The video
         /// budget is 64 ... 4096 pixels for all frames together.
-        static func processor(
+        private static func processor(
             template: String = "<|vision_start|><|video_pad|><|vision_end|>hi",
             withVideo: Bool = true
         ) throws -> Qwen4ExpProcessor {

@@ -28,22 +28,17 @@ enum Qwen4ExpVideoPreparation {
         }
     }
 
-    /// The error a clip's sampler or geometry failure reaches the caller as, like
-    /// an image the resize cannot use: unreadable track or frame metadata, or a
-    /// frame the in-order reader did not produce, is `videoNotDecodable`; a
-    /// geometry the resize cannot use is `imageProcessingFailure`. The bytes
-    /// decide these, so every attempt fails the same way. A frame the
-    /// presentation-time reader dropped twice keeps its sampler failure: that
-    /// read may succeed again. Other errors, such as `VideoReaderFailure`, which
-    /// says itself whether it is transient, pass through.
+    /// Maps a sampler or geometry failure, which the clip's bytes decide, to
+    /// `videoNotDecodable` or `imageProcessingFailure`. A frame the
+    /// presentation-time reader dropped twice keeps its sampler failure, since a
+    /// retry may read it. Other errors, such as `VideoReaderFailure`, pass through.
     static func processorError(for error: any Error, byPresentationTime: Bool) -> any Error {
         if let failure = error as? Qwen4ExpVideoSampler.Failure {
             return byPresentationTime && failure == .missingFrame
                 ? failure : VLMError.videoNotDecodable
         }
         if let failure = error as? Qwen4ExpMediaGeometry.Failure {
-            // A side below the resize factor or an aspect ratio above 200, as
-            // the image resize refuses.
+            // A side below the resize factor or an aspect ratio above 200.
             return failure == .invalidFrameMetadata
                 ? VLMError.videoNotDecodable
                 : VLMError.imageProcessingFailure("Qwen video frames cannot be resized")

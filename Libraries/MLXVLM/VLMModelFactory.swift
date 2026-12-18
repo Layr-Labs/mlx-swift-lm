@@ -16,11 +16,8 @@ public enum VLMError: LocalizedError, Equatable {
     case processing(String)
     case noVideoTrackFound
     case videoNotDecodable
-    /// The prompt's media placeholders do not pair with the supplied media:
-    /// another count, or a placeholder that is malformed or overlaps another.
-    /// The request's own text or chat template causes it (a literal
-    /// placeholder, or media the template did not place), so the same input
-    /// fails the same way on every attempt.
+    /// The prompt's media placeholders do not pair with the supplied media. The
+    /// request's own text or template causes it, so a retry fails the same way.
     case mediaPlaceholderMismatch(String)
 
     public var errorDescription: String? {
