@@ -220,7 +220,7 @@ public struct QwenVL {
             text: "<|vision_start|>\(paddingToken)<|vision_end|>")
         let placeholderRanges = promptTokens.ranges(of: placeholderTokens)
         guard placeholderRanges.count == frames.count else {
-            throw VLMError.processing(
+            throw VLMError.mediaPlaceholderMismatch(
                 "Number of placeholder tokens does not match number of frames")
         }
         let mergeLength = mergeSize * mergeSize

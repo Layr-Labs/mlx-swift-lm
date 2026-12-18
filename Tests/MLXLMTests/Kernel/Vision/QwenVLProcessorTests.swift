@@ -360,7 +360,11 @@ extension KernelTests {
 
         @Test func replacePaddingTokensRejectsAFrameCountMismatch() {
             let prompt = Self.tokenizer.encode(text: "a" + Self.imageBlock(1))
-            #expect(throws: VLMError.self, "1 placeholder for 2 frames") {
+            #expect(
+                throws: VLMError.mediaPlaceholderMismatch(
+                    "Number of placeholder tokens does not match number of frames"),
+                "1 placeholder for 2 frames"
+            ) {
                 try QwenVL.replacePaddingTokens(
                     in: prompt, frames: [THW(1, 4, 4), THW(1, 4, 4)],
                     paddingToken: "<|image_pad|>", mergeSize: 2, tokenizer: Self.tokenizer)

@@ -194,7 +194,7 @@ extension UnitTests {
         @Test
         func placeholderCountMustMatchClips() {
             #expect(
-                throws: VLMError.processing(
+                throws: VLMError.mediaPlaceholderMismatch(
                     "Qwen video placeholder count does not match supplied clips")
             ) {
                 try expand(
@@ -218,7 +218,9 @@ extension UnitTests {
 
         @Test
         func startTokenWithoutEndTokenIsMalformed() {
-            #expect(throws: VLMError.processing("Qwen video placeholder is malformed")) {
+            #expect(
+                throws: VLMError.mediaPlaceholderMismatch("Qwen video placeholder is malformed")
+            ) {
                 try expand("\(start)\(pad)z", grids: [THW(1, 2, 2)], timestamps: [[0]])
             }
         }
