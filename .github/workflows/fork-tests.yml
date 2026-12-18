@@ -111,6 +111,9 @@ jobs:
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
+      - name: Start the disk use report
+        run: python3 .github/scripts/disk-use.py start
+
       - name: Test the suite runner scripts
         # Checks that scripts/run-nested-suite.sh, which developers use to
         # run one suite, fails when a suite executes zero tests or skips a
@@ -239,11 +242,9 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Report the disk use
-        # Report-only: what the build folders hold and how full the disk is.
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
-        run: |
-          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
-          df -k / "$GITHUB_WORKSPACE" || true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -277,6 +278,9 @@ jobs:
         # Report-only (.github/scripts/ci-resource-sampler.py): every 5 s it
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
+
+      - name: Start the disk use report
+        run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
         id: xcode
@@ -338,11 +342,9 @@ jobs:
           retention-days: 1
 
       - name: Report the disk use
-        # Report-only: what the build folders hold and how full the disk is.
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
-        run: |
-          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
-          df -k / "$GITHUB_WORKSPACE" || true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -394,6 +396,9 @@ jobs:
         # Report-only (.github/scripts/ci-resource-sampler.py): every 5 s it
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
+
+      - name: Start the disk use report
+        run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
         uses: ./.github/actions/select-xcode
@@ -456,11 +461,9 @@ jobs:
           retention-days: 7
 
       - name: Report the disk use
-        # Report-only: what the build folders hold and how full the disk is.
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
-        run: |
-          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
-          df -k / "$GITHUB_WORKSPACE" || true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -694,6 +697,9 @@ jobs:
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
+      - name: Start the disk use report
+        run: python3 .github/scripts/disk-use.py start
+
       - name: Select Xcode
         uses: ./.github/actions/select-xcode
 
@@ -803,11 +809,9 @@ jobs:
           path: ${{ runner.temp }}/coverage-report.txt
 
       - name: Report the disk use
-        # Report-only: what the build folders hold and how full the disk is.
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
-        run: |
-          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
-          df -k / "$GITHUB_WORKSPACE" || true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
