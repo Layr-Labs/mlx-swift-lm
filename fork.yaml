@@ -904,12 +904,16 @@ def:
             `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH=1`), dynamic verification row-skipping (`Inkling2RowSkip`,
             `DARKBLOOM_INKLING2_ROW_SKIP=1`), per-request prompt n-gram suffix lookup (`CBv2PromptSAM`,
             `DARKBLOOM_INKLING2_PROMPT_SAM=1`, bounded to `32,768` tokens/request and `32` active requests),
-            and single-slot post-verify device-outcome speculation overlap (`CBv2MTPDeviceOutcomeSpeculating`,
+            single-slot post-verify device-outcome speculation overlap (`CBv2MTPDeviceOutcomeSpeculating`,
             `CBv2MTPPostVerifyOverlap`, `DARKBLOOM_INKLING2_POST_VERIFY_OVERLAP=1`,
             `DARKBLOOM_CBV2_MTP_PRELAUNCH=1`, `DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP=1`,
             `DARKBLOOM_CBV2_MTP_SKIP_DOUBLE_SUBMIT=1`) with
             `CBv2DecodeCommandBuffers.prefillCommandBufferLimits` (`nil` by default; long-prefill keeps
-            baseline `(operations: 0, megabytes: 0)` unless opted in via `DARKBLOOM_INKLING2_PREFILL_CB_OPS`).
+            baseline `(operations: 0, megabytes: 0)` unless opted in via `DARKBLOOM_INKLING2_PREFILL_CB_OPS`),
+            and opt-in parameterized compile-only prewarm (`CBv2PrewarmAll`, default OFF, enabled via
+            `DARKBLOOM_PREWARM_ALL=1`, empty `defaultPromptRows`, `DARKBLOOM_PREWARM_PROMPT_ROWS`,
+            `Inkling2DSparkDrafter.prewarm(promptRows:)`) plus the standalone `Inkling2ParityBench`
+            executable (`benchmarks/inkling2-mini/`).
             Its private paged pool is granted the segmented pool's own
             charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). Rows that cannot speculate
             record the drafter's prompt history (`checkpointsNonSpeculatingRows`), so they save the same
@@ -1274,7 +1278,8 @@ def:
         report names the commit it was built from), `BenchLoad` (cold-cache model load), and
         `BenchSegmentedDecode`; the Qwen 3.6 A3B campaign (immutable measured prompts, a context
         matrix, prefill/decode receipts), Qwen3-VL 30B-A3B and Gemma 4 / GPT-OSS composed reports,
-        MTP throughput scripts, and the onboarding qualification tests for mutable Metal inputs.
+        the standalone `Inkling2ParityBench` real-weights parity & concurrency harness
+        (`benchmarks/inkling2-mini/`), MTP throughput scripts, and the onboarding qualification tests for mutable Metal inputs.
       globs:
         - "Sources/**"
         - "Plugins/**"

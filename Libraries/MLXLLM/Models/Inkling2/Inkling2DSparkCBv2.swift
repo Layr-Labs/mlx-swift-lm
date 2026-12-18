@@ -46,8 +46,12 @@ extension Inkling2Model {
     }
 
     /// Set `DARKBLOOM_INKLING2_FEATURES_ONE_COPY=1` to fuse the four concatenation copies (default OFF).
-    static let featuresOneCopyEnabled = Inkling2Env.bool(
+    private static let featuresOneCopyFromEnvironment = Inkling2Env.bool(
         "DARKBLOOM_INKLING2_FEATURES_ONE_COPY", default: false)
+    @TaskLocal static var featuresOneCopyOverride: Bool? = nil
+    static var featuresOneCopyEnabled: Bool {
+        featuresOneCopyOverride ?? featuresOneCopyFromEnvironment
+    }
 
     private static let featuresOneCopyKernel = MLXFast.metalKernel(
         name: "inkling2_dspark_features_one_copy",
@@ -83,6 +87,35 @@ extension Inkling2Model {
             for (uint j = 0; j < uint(VEC); ++j) dst[j] = src[off + int64_t(j) * st[nd - 1]];
             """,
         ensureRowContiguous: false)
+
+    /// Compile-only prewarm of the one-copy feature-pack Metal pipeline for a
+    /// serving prompt-row bucket and per-visit hidden width.
+    ///
+    /// Note: `featuresOneCopyKernel` templates on `(T, H, VEC)` rather than
+    /// `rows`, so any positive `rows` warms the same Metal PSO while larger
+    /// buckets additionally exercise runtime buffer sizing. Clears MLX's buffer
+    /// cache immediately after `eval` so transient `[rows, 4 * width]` buffers
+    /// never accumulate across buckets.
+    @discardableResult
+    static func prewarmFeaturesOneCopy(rows: Int, width: Int) -> Bool {
+        guard CBv2PrewarmAll.enabled, featuresOneCopyEnabled,
+            rows > 0, rows <= CBv2PrewarmAll.maxPromptRowsBucket, width > 0
+        else { return false }
+        let executed: Bool
+        do {
+            let z = MLXArray.zeros([rows, width], dtype: .bfloat16)
+            if let out = featuresOneCopy([z, z, z, z]) {
+                eval(out)
+                executed = true
+            } else {
+                executed = false
+            }
+        }
+        if executed {
+            Memory.clearCache()
+        }
+        return executed
+    }
 
     static func featuresOneCopy(_ rows: [MLXArray]) -> MLXArray? {
         guard rows.count == 4, let a = rows.first, a.ndim >= 1, a.ndim <= 4,
@@ -189,6 +222,9 @@ extension Inkling2DSparkDrafter {
             target.dsparkEmbeddingParameters,
             normedEmbedding: { target.dsparkNormedEmbedding($0) })
         model.prepareShortlistTouch(head: drafter.head)
+        if CBv2PrewarmAll.enabled {
+            drafter.prewarm(promptRows: CBv2PrewarmAll.promptRows)
+        }
         return drafter
     }
 }
