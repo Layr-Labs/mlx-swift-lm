@@ -436,10 +436,14 @@ def:
         The custom Metal kernels of TurboQuant, ParoQuant, the weight-only NVFP4 row-exact matrix, the
         MiMo V2.6 decode path and DeepSeek V4 zero their threadgroup arrays after their last use, before
         the threadgroup exits, with the shared `threadgroup_clear` helper (`ModelKernelScratchClearTests`).
+        Loaders that open model files themselves, including the ParoQuant loader's configuration and
+        generation configuration reads, read through `weightFileContents(of:)`, so a process that installs
+        a `WeightFileSources` opener serves them its verified bytes (`WeightFileChunksTests`).
       globs:
         - "Libraries/MLXLMCommon/*.swift"
         - "Libraries/MLXLMCommon/ParoQuant/PairwiseRotation.swift"
         - "changelog.d/model-threadgroup-scratch-clear.md"
+        - "Libraries/MLXLMCommon/ParoQuant/ParoQuantLoader.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"

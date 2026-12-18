@@ -376,6 +376,11 @@ extension KernelTests {
                 let loader = try Self.loader(
                     fixture, identity, .withPreparedPayload, roots: roots)
                 try loader.prepare(plan: whole, includeMTP: false)
+                // Later per-tensor reads are checked against the pass's chunk digests.
+                #expect(Set(loader.verifiedChunks.keys) == Set(identity.files.keys))
+                for (name, file) in identity.files {
+                    #expect(loader.verifiedChunks[name]?.byteCount == file.bytes)
+                }
                 #expect(
                     throws: GLM5NextArtifactError.invalid(
                         "prepare needs a fresh .withPreparedPayload owner")

@@ -167,7 +167,7 @@ public struct Qwen35A3BArtifactContract: Equatable, Sendable {
     }
 
     public static func inspect(configurationURL: URL) throws -> Self {
-        let data = try Data(contentsOf: configurationURL)
+        let data = try weightFileContents(of: configurationURL)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
             let text = root["text_config"] as? [String: Any],
             let target = root["quantization"] as? [String: Any],

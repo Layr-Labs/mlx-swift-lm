@@ -3102,7 +3102,7 @@ public enum Qwen4ExpPLEResidency {
 
     public static func configDeclaresQwen4Exp(at directory: URL) -> Bool {
         let url = directory.appendingPathComponent("config.json")
-        guard let data = try? Data(contentsOf: url),
+        guard let data = try? weightFileContents(of: url),
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return false }
         return isQwen4ExpModelType(json["model_type"] as? String)

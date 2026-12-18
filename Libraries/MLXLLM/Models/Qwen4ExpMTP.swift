@@ -478,7 +478,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     }
 
     static func loadMetadata(from directory: URL) throws -> Qwen4ExpInlineMTPMetadata {
-        let data = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let data = try weightFileContents(of: directory.appendingPathComponent("config.json"))
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
             throw Qwen4ExpInlineMTPError.invalidConfiguration("config.json is not an object")
@@ -552,7 +552,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
 
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         guard FileManager.default.fileExists(atPath: indexURL.path),
-            let indexData = try? Data(contentsOf: indexURL),
+            let indexData = try? weightFileContents(of: indexURL),
             let index = try? JSONDecoder().decode(WeightIndex.self, from: indexData)
         else { return nil }
 
@@ -605,7 +605,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         let index: WeightIndex
         do {
-            index = try JSONDecoder().decode(WeightIndex.self, from: Data(contentsOf: indexURL))
+            index = try JSONDecoder().decode(
+                WeightIndex.self, from: weightFileContents(of: indexURL))
         } catch {
             throw Qwen4ExpInlineMTPError.invalidWeightIndex(String(describing: error))
         }

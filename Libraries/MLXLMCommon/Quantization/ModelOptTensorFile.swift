@@ -1,14 +1,16 @@
 import CryptoKit
 import Foundation
+import MLX
 
 #if canImport(Darwin)
-    import Darwin
+import Darwin
 #else
-    import Glibc
+import Glibc
 #endif
 
 /// A verified, bounded reader for the safetensors subset used by ModelOpt.
-/// Retains one file descriptor; callers must keep checkpoint files immutable.
+/// Every read after the pinned hash is checked against chunk digests taken in
+/// that same pass, so a later change to the file fails the read.
 /// No mmap, whole-shard allocation, dtype coercion or implicit dense expansion.
 public final class ModelOptTensorFile {
     public enum Failure: Error {
@@ -22,6 +24,7 @@ public final class ModelOptTensorFile {
     public let entries: [String: Entry]
     public let verifiedSHA256: String
     private let handle: FileHandle
+    private let source: any WeightFileSource
     private let verifiedSize: UInt64
     private let verifiedModification: Int64
     private let verifiedNanoseconds: Int64
@@ -45,44 +48,41 @@ public final class ModelOptTensorFile {
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw Failure.invalidFile
         }
+        // Held for the size and stamp checks. Bytes are read through `source`: the
+        // installed one, or chunk-checked reads of a duplicate of this descriptor.
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw Failure.invalidFile }
-        // The shard is read twice (hash, then staging) into memory the model
-        // owns; through the file cache that keeps a second copy of the whole
-        // checkpoint resident until memory pressure, which then compresses
-        // the loaded weights. Read around the cache, without read-ahead.
-        _ = fcntl(descriptor, F_NOCACHE, 1)
-        _ = fcntl(descriptor, F_RDAHEAD, 0)
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var succeeded = false
         defer { if !succeeded { try? file.close() } }
         let stamp = try Self.stamp(file)
         let length = try file.seekToEnd()
         guard length >= 10 else { throw Failure.malformed }
-        try file.seek(toOffset: 0)
-        var hash = SHA256()
-        while try autoreleasepool(invoking: { () throws -> Bool in
-            guard let chunk = try file.read(upToCount: 1 << 20), !chunk.isEmpty else {
-                return false
-            }
-            try Task.checkCancellation()
-            hash.update(data: chunk)
-            return true
-        }) {}
-        guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else {
+        // Either way the chunk digests from this pass check every later read.
+        let source: any WeightFileSource
+        let digest: SHA256.Digest
+        if let installed = try WeightFileSources.source(for: url) {
+            source = installed
+            digest = try WeightFileChunkDigests.measure(
+                source: installed, isCancelled: { Task.isCancelled }
+            ).sha256
+        } else {
+            let measured = try ChunkVerifiedWeightFile.measuring(
+                duplicating: descriptor, path: url.path, isCancelled: { Task.isCancelled })
+            source = measured.file
+            digest = measured.sha256
+        }
+        guard digest.map({ String(format: "%02x", $0) }).joined() == sha256 else {
             throw Failure.checksum
         }
-        try file.seek(toOffset: 0)
-        guard let prefix = try file.read(upToCount: 8), prefix.count == 8 else {
-            throw Failure.malformed
-        }
+        guard UInt64(source.byteCount) == length else { throw Failure.invalidFile }
+        let prefix = try Self.read(source, at: 0, count: 8)
         let headerBytes = prefix.enumerated().reduce(UInt64(0)) {
             $0 | UInt64($1.element) << (8 * $1.offset)
         }
         guard headerBytes <= UInt64(headerLimit) else { throw Failure.headerLimit }
-        guard headerBytes <= length - 8,
-            let data = try file.read(upToCount: Int(headerBytes)), data.count == Int(headerBytes)
-        else { throw Failure.malformed }
+        guard headerBytes <= length - 8 else { throw Failure.malformed }
+        let data = try Self.read(source, at: 8, count: Int(headerBytes))
         struct Tensor: Decodable {
             let dtype: String
             let shape: [Int]
@@ -140,6 +140,7 @@ public final class ModelOptTensorFile {
         verifiedSHA256 = sha256
         entries = parsed
         handle = file
+        self.source = source
         self.payloadLimit = payloadLimit
         verifiedSize = stamp.0
         verifiedModification = stamp.1
@@ -153,28 +154,26 @@ public final class ModelOptTensorFile {
             value.st_mode & S_IFMT == S_IFREG, value.st_size >= 0
         else { throw Failure.invalidFile }
         #if canImport(Darwin)
-            return (
-                UInt64(value.st_size), Int64(value.st_mtimespec.tv_sec),
-                Int64(value.st_mtimespec.tv_nsec)
-            )
+        return (
+            UInt64(value.st_size), Int64(value.st_mtimespec.tv_sec),
+            Int64(value.st_mtimespec.tv_nsec)
+        )
         #else
-            return (
-                UInt64(value.st_size), Int64(value.st_mtim.tv_sec), Int64(value.st_mtim.tv_nsec)
-            )
+        return (
+            UInt64(value.st_size), Int64(value.st_mtim.tv_sec), Int64(value.st_mtim.tv_nsec)
+        )
         #endif
     }
 
     deinit { try? handle.close() }
 
-    /// FileHandle returns autoreleased buffers, and loading runs synchronously,
-    /// so without a pool per read every chunk stays resident until the caller's
-    /// pool drains: for a complete load, a second copy of the whole checkpoint.
-    /// The returned copy is Swift-owned and freed when the caller drops it.
-    private static func readOwned(_ handle: FileHandle, upToCount count: Int) throws -> Data? {
-        try autoreleasepool {
-            guard let chunk = try handle.read(upToCount: count) else { return nil }
-            return chunk.withUnsafeBytes { Data($0) }
-        }
+    /// Swift-owned bytes, freed when the caller drops them.
+    private static func read(_ source: any WeightFileSource, at offset: Int, count: Int) throws
+        -> Data
+    {
+        var bytes = Data(count: count)
+        try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: offset) }
+        return bytes
     }
 
     /// Returns at most the configured payload cap. Large tensors must use an
@@ -196,10 +195,8 @@ public final class ModelOptTensorFile {
         try Task.checkCancellation()
         guard try Self.stamp(handle) == (verifiedSize, verifiedModification, verifiedNanoseconds)
         else { throw Failure.invalidFile }
-        try handle.seek(toOffset: entry.offset + UInt64(bytes.lowerBound))
-        guard let data = try Self.readOwned(handle, upToCount: bytes.count),
-            data.count == bytes.count
-        else { throw Failure.malformed }
+        let data = try Self.read(
+            source, at: Int(entry.offset) + bytes.lowerBound, count: bytes.count)
         guard try Self.stamp(handle) == (verifiedSize, verifiedModification, verifiedNanoseconds)
         else { throw Failure.invalidFile }
         return data

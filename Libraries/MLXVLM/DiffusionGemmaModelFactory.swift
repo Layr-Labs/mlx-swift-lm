@@ -49,9 +49,10 @@ public final class DiffusionGemmaContainer: Sendable {
     /// Linear transfer of decoded media into the container's serialized scope.
     /// As with ModelContainer, evaluate arrays before returning them as owned
     /// request data; never share mutable UserInput across concurrent requests.
-    public func perform<V, R: Sendable>(nonSendable values: consuming V,
-        _ action: @Sendable (DiffusionGemmaContext, V) async throws -> R) async rethrows -> sending R
-    {
+    public func perform<V, R: Sendable>(
+        nonSendable values: consuming V,
+        _ action: @Sendable (DiffusionGemmaContext, V) async throws -> R
+    ) async rethrows -> sending R {
         let transferred = SendableBox(values)
         return try await context.read { try await action($0, transferred.consume()) }
     }
@@ -82,11 +83,13 @@ public final class DiffusionGemmaModelFactory: GenericModelFactory, Sendable {
             throw DiffusionGemmaModelError.invalidInput("AR stopping overrides on diffusion load")
         }
         let decoder = JSONDecoder.json5()
-        let configBytes = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+        let configBytes = try weightFileContents(
+            of: directory.appendingPathComponent("config.json"))
         let config = try decoder.decode(DiffusionGemmaConfiguration.self, from: configBytes)
         let generation = try decoder.decode(
             DiffusionGemmaGenerationConfiguration.self,
-            from: Data(contentsOf: directory.appendingPathComponent("generation_config.json")))
+            from: weightFileContents(of: directory.appendingPathComponent("generation_config.json"))
+        )
         let specialIds =
             (generation.eosTokenIds ?? config.base.eosTokenIds?.values ?? config.textConfig
                 .eosTokenIds
@@ -94,11 +97,14 @@ public final class DiffusionGemmaModelFactory: GenericModelFactory, Sendable {
         guard specialIds.allSatisfy({ $0 >= 0 && $0 < config.textConfig.vocabularySize }) else {
             throw DiffusionGemmaModelError.invalidInput("generation special token range")
         }
-        let template = SwiftJinjaSyntaxCompatibility.normalize(
-            try String(
-                contentsOf: configuration.tokenizerDirectory.appendingPathComponent(
-                    "chat_template.jinja"),
-                encoding: .utf8))
+        guard
+            let templateText = String(
+                data: try weightFileContents(
+                    of: configuration.tokenizerDirectory.appendingPathComponent(
+                        "chat_template.jinja")),
+                encoding: .utf8)
+        else { throw DiffusionGemmaModelError.invalidInput("chat template is not UTF-8") }
+        let template = SwiftJinjaSyntaxCompatibility.normalize(templateText)
         guard !template.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DiffusionGemmaModelError.invalidInput("empty chat template")
         }
@@ -107,15 +113,21 @@ public final class DiffusionGemmaModelFactory: GenericModelFactory, Sendable {
         let tokenizer = try await tokenizerLoader.load(from: configuration.tokenizerDirectory)
         let processor: DiffusionGemmaProcessor?
         if config.visionConfig != nil {
-            let settings = try decoder.decode(DiffusionGemmaProcessorConfiguration.self,
-                from: Data(contentsOf: directory.appendingPathComponent("processor_config.json")))
-            processor = try DiffusionGemmaProcessor(configuration: settings, model: config,
+            let settings = try decoder.decode(
+                DiffusionGemmaProcessorConfiguration.self,
+                from: weightFileContents(
+                    of: directory.appendingPathComponent("processor_config.json")))
+            processor = try DiffusionGemmaProcessor(
+                configuration: settings, model: config,
                 tokenizer: tokenizer, template: template)
-        } else { processor = nil }
+        } else {
+            processor = nil
+        }
         try Task.checkCancellation()
         let model = DiffusionGemma(config)
         try MLX.withError { errors in
-            try loadWeights(modelDirectory: directory, model: model,
+            try loadWeights(
+                modelDirectory: directory, model: model,
                 perLayerQuantization: config.base.perLayerQuantization)
             model.train(false)
             eval(model)
