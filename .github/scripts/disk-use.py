@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat as kinds
 import subprocess
 import sys
 import time
@@ -32,6 +33,9 @@ FOLDERS = [
 ]
 ROOTS = [HOME, Path("/private/tmp"), Path("/private/var/folders"), Path("/System/Volumes/VM")]
 DEPTH = 5
+# The end step stops each du and the file walk at these budgets, so it can never hold a job.
+DU_SECONDS = 10
+WALK_SECONDS = 60
 TOP = 20
 MIB = 2**20
 
@@ -52,28 +56,53 @@ def used_kib():
 
 
 def du_kib(path):
-    result = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=600)
+    try:
+        result = subprocess.run(["du", "-skx", str(path)], capture_output=True, text=True, timeout=DU_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
     fields = result.stdout.split()
     return int(fields[0]) if fields and fields[0].isdigit() else None
 
 
 def changed_files(since):
-    """{folder (DEPTH path parts): bytes} of the regular files changed after `since`."""
+    """({folder (DEPTH path parts): bytes} of the regular files changed after `since`, complete).
+
+    The walk stays on each root's volume, follows no link and stops after WALK_SECONDS.
+    """
     sums = {}
+    seen = set()
+    deadline = time.monotonic() + WALK_SECONDS
     for root in ROOTS:
-        for directory, _, files in os.walk(root, onerror=lambda _: None):
+        try:
+            device = os.lstat(root).st_dev
+        except OSError:
+            continue
+        for directory, folders, files in os.walk(root, onerror=lambda _: None):
+            if time.monotonic() > deadline:
+                return sums, False
+            kept = []
+            for name in folders:
+                try:
+                    if os.lstat(os.path.join(directory, name)).st_dev == device:
+                        kept.append(name)
+                except OSError:
+                    pass
+            folders[:] = kept
             for name in files:
                 path = os.path.join(directory, name)
                 try:
-                    stat = os.lstat(path)
+                    info = os.lstat(path)
                 except OSError:
                     continue
                 # ctime: tar keeps an unpacked file's mtime, not its ctime.
-                if max(stat.st_mtime, stat.st_ctime) < since or not os.path.isfile(path):
+                if not kinds.S_ISREG(info.st_mode) or max(info.st_mtime, info.st_ctime) < since:
                     continue
-                folder = "/".join(Path(path).parts[:DEPTH + 1])
-                sums[folder] = sums.get(folder, 0) + stat.st_blocks * 512
-    return sums
+                if (info.st_dev, info.st_ino) in seen:
+                    continue
+                seen.add((info.st_dev, info.st_ino))
+                folder = "/" + "/".join(Path(path).parts[1:DEPTH + 1])
+                sums[folder] = sums.get(folder, 0) + info.st_blocks * 512
+    return sums, True
 
 
 def start():
@@ -108,7 +137,9 @@ def end():
         if kib is not None:
             lines.append(f"| `{folder}` | {kib / 1024:.0f} |")
     if state:
-        sums = changed_files(state["time"])
+        began = time.monotonic()
+        sums, complete = changed_files(state["time"])
+        walked = time.monotonic() - began
         lines.append("")
         lines.append(f"Files changed since the start step, largest {TOP} folders:")
         lines.append("")
@@ -117,6 +148,10 @@ def end():
         for folder, size in sorted(sums.items(), key=lambda item: -item[1])[:TOP]:
             lines.append(f"| `{folder}` | {size / MIB:.0f} |")
         lines.append(f"| all | {sum(sums.values()) / MIB:.0f} |")
+        if not complete:
+            lines.append(f"The walk stopped after {WALK_SECONDS} s; the table is partial.")
+        else:
+            lines.append(f"The walk took {walked:.0f} s.")
     text = "\n".join(lines)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")

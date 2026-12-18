@@ -112,6 +112,7 @@ jobs:
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
       - name: Start the disk use report
+        timeout-minutes: 2
         run: python3 .github/scripts/disk-use.py start
 
       - name: Test the suite runner scripts
@@ -244,6 +245,7 @@ jobs:
       - name: Report the disk use
         # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
+        timeout-minutes: 5
         run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
@@ -280,6 +282,7 @@ jobs:
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
       - name: Start the disk use report
+        timeout-minutes: 2
         run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
@@ -344,6 +347,7 @@ jobs:
       - name: Report the disk use
         # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
+        timeout-minutes: 5
         run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
@@ -398,6 +402,7 @@ jobs:
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
       - name: Start the disk use report
+        timeout-minutes: 2
         run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
@@ -463,6 +468,7 @@ jobs:
       - name: Report the disk use
         # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
+        timeout-minutes: 5
         run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
@@ -698,6 +704,7 @@ jobs:
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
       - name: Start the disk use report
+        timeout-minutes: 2
         run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
@@ -811,6 +818,7 @@ jobs:
       - name: Report the disk use
         # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
         if: ${{ always() }}
+        timeout-minutes: 5
         run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
