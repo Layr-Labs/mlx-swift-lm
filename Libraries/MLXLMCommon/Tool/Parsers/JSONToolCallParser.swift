@@ -68,8 +68,7 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
         if case .object(let object)? = byteOrderMarkPreservingJSON(data) {
             return parseToolCall(from: object, data: data)
         }
-        guard var jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        guard var jsonObject = GeneratedJSON.object(from: data) as? [String: Any] else {
             return nil
         }
 
@@ -81,8 +80,7 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
 
         if let stringifiedArguments = jsonObject["arguments"] as? String {
             guard
-                let argumentsData = stringifiedArguments.data(using: .utf8),
-                let argumentsObject = try? JSONSerialization.jsonObject(with: argumentsData)
+                let argumentsObject = GeneratedJSON.object(from: Data(stringifiedArguments.utf8))
                     as? [String: Any]
             else { return nil }
             jsonObject["arguments"] = argumentsObject
@@ -132,7 +130,7 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
         case .string(let text)?:
             if case .object(let members)? = byteOrderMarkPreservingJSON(Data(text.utf8)) {
                 arguments = members
-            } else if let members = try? JSONDecoder().decode(
+            } else if let members = GeneratedJSON.decoded(
                 [String: JSONValue].self, from: Data(text.utf8))
             {
                 arguments = members

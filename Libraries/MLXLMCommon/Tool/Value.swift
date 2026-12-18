@@ -12,6 +12,10 @@ public enum JSONValue: Hashable, Codable, Sendable {
     case array([JSONValue])
     case object([String: JSONValue])
 
+    /// The most arrays and objects open at once, from the document's root.
+    /// Decoding recurses per level; a task's stack does not hold `JSONDecoder`'s 512.
+    public static let maximumDecodingDepth = 64
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
 
@@ -25,6 +29,11 @@ public enum JSONValue: Hashable, Codable, Sendable {
             self = .double(double)
         } else if let string = try? container.decode(String.self) {
             self = .string(string)
+        } else if decoder.codingPath.count >= Self.maximumDecodingDepth {
+            // An array or object here would open one level past the bound.
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "JSON nests deeper than \(Self.maximumDecodingDepth) levels")
         } else if let array = try? container.decode([JSONValue].self) {
             self = .array(array)
         } else if let object = try? container.decode([String: JSONValue].self) {

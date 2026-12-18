@@ -51,8 +51,8 @@ public struct HarmonyToolCallParser: ToolCallParser, Sendable {
         }
 
         let json = argumentsText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = json.data(using: .utf8),
-            let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+        guard
+            let arguments = GeneratedJSON.decoded([String: JSONValue].self, from: Data(json.utf8))
         else {
             return nil
         }

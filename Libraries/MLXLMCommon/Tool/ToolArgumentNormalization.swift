@@ -17,36 +17,9 @@ enum ToolArgumentNormalization {
     static let maximumValueDepth = 63
 
     /// Whether `text` opens more than `maximumValueDepth` arrays and objects
-    /// at once, counted without recursion. Brackets inside JSON strings do not
-    /// count; malformed text is left to the parser.
+    /// at once, or holds a NUL (`GeneratedJSON.nestsTooDeeply`).
     static func nestsPastTheBound(_ text: String) -> Bool {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for byte in text.utf8 {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if byte == UInt8(ascii: "\\") {
-                    escaped = true
-                } else if byte == UInt8(ascii: "\"") {
-                    inString = false
-                }
-                continue
-            }
-            switch byte {
-            case UInt8(ascii: "\""):
-                inString = true
-            case UInt8(ascii: "["), UInt8(ascii: "{"):
-                depth += 1
-                if depth > maximumValueDepth { return true }
-            case UInt8(ascii: "]"), UInt8(ascii: "}"):
-                depth -= 1
-            default:
-                break
-            }
-        }
-        return false
+        GeneratedJSON.nestsTooDeeply(text.utf8, limit: maximumValueDepth)
     }
 
     static func normalize(_ call: ToolCall, tools: [[String: any Sendable]]?) -> ToolCall {

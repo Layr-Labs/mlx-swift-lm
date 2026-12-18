@@ -1307,9 +1307,7 @@ public class ToolCallProcessor {
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard let data = text.data(using: .utf8),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        guard let root = GeneratedJSON.object(from: Data(text.utf8)) as? [String: Any] else {
             let hasToolKeys =
                 text.contains("\"name\"")
                 && (text.contains("\"arguments\"") || text.contains("\"parameters\""))
@@ -1340,8 +1338,7 @@ public class ToolCallProcessor {
         if argumentValue is [String: Any] {
             argumentsAreValid = true
         } else if let string = argumentValue as? String,
-            let data = string.data(using: .utf8),
-            (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil
+            GeneratedJSON.object(from: Data(string.utf8)) is [String: Any]
         {
             argumentsAreValid = true
         } else {

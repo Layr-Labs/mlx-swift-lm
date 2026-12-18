@@ -717,6 +717,9 @@ struct GemmaArgumentValueParser {
     private let text: String
     private let rejectDuplicates: Bool
     private var index: String.Index
+    /// Arrays and objects open around the value being read, at most
+    /// `ToolArgumentNormalization.maximumValueDepth`, as in JSON text.
+    private var depth = 0
     /// `ToolParserFixes`: the text is read by Unicode scalar. A `Character`
     /// joins a Prepend scalar (U+0600…) with the `<` of a closing `<|"|>`,
     /// and a combining mark, ZWJ or VS16 with the `>` of an opening one, so
@@ -775,6 +778,8 @@ struct GemmaArgumentValueParser {
             return .string(value)
         }
         if consume("{") {
+            guard openContainer() else { return nil }
+            defer { depth -= 1 }
             let schema = Self.containerSchema("object", in: schema)
             var object: [String: Literal] = [:]
             skipWhitespace()
@@ -790,6 +795,8 @@ struct GemmaArgumentValueParser {
             }
         }
         if consume("[") {
+            guard openContainer() else { return nil }
+            defer { depth -= 1 }
             let schema = Self.containerSchema("array", in: schema)
             var array: [Literal] = []
             skipWhitespace()
@@ -809,6 +816,12 @@ struct GemmaArgumentValueParser {
             return .string(string)
         }
         return parseNumber()
+    }
+
+    private mutating func openContainer() -> Bool {
+        guard depth < ToolArgumentNormalization.maximumValueDepth else { return false }
+        depth += 1
+        return true
     }
 
     // Bare keys can contain commas. Carry their declarations through a nullable
