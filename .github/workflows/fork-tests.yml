@@ -138,10 +138,10 @@ jobs:
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/org.swift.swiftpm
             .build
-          key: fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-${{ github.sha }}
+          key: fork-build-v3-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-${{ github.sha }}
           restore-keys: |
-            fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-
-            fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-
+            fork-build-v3-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-
+            fork-build-v3-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-
 
       - name: Remove cached Metal libraries and coverage data
         # The metallib job builds the Metal library from the current sources.
@@ -168,11 +168,14 @@ jobs:
         # restored objects of a file whose content did not change. The
         # checkout gives every file a new modification time.
         # SwiftPM gives the C and C++ files to the selected Xcode's clang (CC).
+        # --product builds the test product only. A test target depends on a
+        # macro, so SwiftPM builds the test product for the host (-tool);
+        # --build-tests also built every library again for the executables.
         run: |
           start=$(date +%s)
           # Swift 6.4 defaults to Swift Build; every SwiftPM call here uses the native
           # build system, so --skip-build and --show-bin-path find these products.
-          CC=$(xcrun -f clang) swift build --build-system native --build-tests --enable-code-coverage --disable-index-store \
+          CC=$(xcrun -f clang) swift build --build-system native --product mlx-swift-lmPackageTests --enable-code-coverage --disable-index-store \
             -debug-info-format none \
             -Xswiftc -enable-incremental-file-hashing
           elapsed=$(( $(date +%s) - start ))
