@@ -3,6 +3,33 @@
 import Foundation
 import MLXLMCommon
 
+/// Content-free categories for a completed answer that failed validation.
+public enum ResponseFormatFailureRule: String, Sendable {
+    case syntax, fence, type, required, length, `enum`, other
+
+    init(reason: String, text: String) {
+        switch reason {
+        case "model output was not valid JSON":
+            self = text.drop(while: { $0.isWhitespace }).hasPrefix("```") ? .fence : .syntax
+        case "response_format json_object requires a JSON object",
+            "value does not match any schema type":
+            self = .type
+        case "string is shorter than schema minLength", "string is longer than schema maxLength":
+            self = .length
+        case "value is not one of the schema enum values", "value does not match schema const":
+            self = .enum
+        default:
+            if reason.hasPrefix("required property '") {
+                self = .required
+            } else if reason.hasPrefix("value does not match schema type '") {
+                self = .type
+            } else {
+                self = .other
+            }
+        }
+    }
+}
+
 public enum OpenAIResponseFormatSupport {
     public static func preparedRequest(_ request: OpenAIChatCompletionRequest) throws
         -> OpenAIChatCompletionRequest
@@ -184,6 +211,9 @@ private struct JSONSchemaSubsetValidator {
             throw invalid("value does not match schema const")
         }
 
+        // The provider's grammar admits null for OpenAPI nullable types. Keep
+        // enum and const binding even when the type admits null.
+        if value == .null, object["nullable"] == .bool(true) { return }
         if let typeValue = object["type"] {
             try validateType(value, typeValue: typeValue)
         }

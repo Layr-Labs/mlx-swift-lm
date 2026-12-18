@@ -203,6 +203,146 @@ struct OpenAIResponsesCompatibilityTests {
         #expect(usage["completion_tokens"] as? Int == 3)
     }
 
+    @Test func toolFreeChatStopChecksOnlyRequestedJSONAfterContent() async throws {
+        let text = "```json\n{}\n```"
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .parsed(.init(content: "", reasoningContent: "thinking")),
+                .parsed(.init(content: text, reasoningContent: nil)),
+                .info(info(prompt: 7, output: 3, stop: "stop")),
+            ]))
+        var chat = OpenAIResponseRequest(model: "qwen3.5-35b-a3b", input: .text("hi"))
+            .chatCompletionRequest
+        chat.stream = true
+        chat.streamOptions = .init(includeUsage: true)
+        for format: OpenAIResponseFormat? in [nil, .text(), .jsonObject()] {
+            chat.responseFormat = format
+            var frames: [String] = []
+            do {
+                for try await frame in try await service.streamChatCompletionFrames(request: chat) {
+                    frames.append(frame)
+                }
+                #expect(format?.requiresJSONOutput != true)
+                #expect(frames.last == ServerSentEventEncoder.done)
+            } catch MLXOpenAIServiceError.invalidResponseFormatOutput {
+                #expect(format?.requiresJSONOutput == true)
+                #expect(frames.last != ServerSentEventEncoder.done)
+            }
+            #expect(frames.joined().contains("```json"))
+        }
+    }
+
+    @Test func committedFormatMissPreservesStopAndUsageOnlyForStreamingClients() async throws {
+        var chat = OpenAIResponseRequest(model: "qwen3.5-35b-a3b", input: .text("hi"))
+            .chatCompletionRequest
+        chat.stream = true  // The provider forces this even for a collecting client.
+        chat.maxTokens = 4096
+        chat.streamOptions = .init(includeUsage: true)
+        chat.responseFormat = .jsonSchema(
+            .init(strict: true, schema: .object(["required": .array([.string("private_key")])])))
+        for stop in ["stop", "length"] {
+            let service = MLXOpenAIService(
+                engine: ResponsesScriptedEngine(events: [
+                    .parsed(.init(content: "{", reasoningContent: nil)),
+                    .parsed(.init(content: "}", reasoningContent: nil)),
+                    .info(info(prompt: 7, output: 3, stop: stop)),
+                ]))
+            let (reports, sink) = AsyncStream<ResponseFormatFailureRule>.makeStream()
+            let frames = try await collect(
+                service.streamChatCompletionFrames(
+                    request: chat, frameGenerationErrors: false,
+                    onCommittedFormatFailure: { sink.yield($0) }))
+            sink.finish()
+            var rules: [ResponseFormatFailureRule] = []
+            for await rule in reports { rules.append(rule) }
+            #expect(rules == (stop == "stop" ? [.required] : []))
+            #expect(frames.last == ServerSentEventEncoder.done)
+            #expect(!frames.joined().contains("private_key"))
+            let chunks = try decode(Array(frames.dropLast()))
+            let choices = chunks.flatMap { $0["choices"] as? [[String: Any]] ?? [] }
+            let deltas = choices.compactMap { $0["delta"] as? [String: Any] }
+            #expect(deltas.compactMap { $0["content"] as? String }.joined() == "{}")
+            #expect(choices.compactMap { $0["finish_reason"] as? String } == [stop])
+            let usage = try #require(chunks.last?["usage"] as? [String: Any])
+            #expect(usage["completion_tokens"] as? Int == 3)
+            if stop == "stop" {
+                await #expect(throws: MLXOpenAIServiceError.self) {
+                    try await collect(service.streamChatCompletionFrames(request: chat))
+                }
+            }
+        }
+    }
+
+    @Test func rolePreambleAloneDoesNotCommitAnAnswer() async throws {
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [.info(info(prompt: 7, output: 0))]))
+        let chat = OpenAIChatCompletionRequest(
+            model: "m", messages: [.init(role: .user, content: .text("hi"))],
+            responseFormat: .jsonObject())
+        await #expect(throws: MLXOpenAIServiceError.self) {
+            try await collect(
+                service.streamChatCompletionFrames(
+                    request: chat, frameGenerationErrors: false,
+                    onCommittedFormatFailure: { _ in Issue.record("no output was emitted") }))
+        }
+    }
+
+    @Test func toolFreeChatStopHonorsNullableProperties() async throws {
+        let text = #"{"city":null}"#
+        let service = MLXOpenAIService(
+            engine: ResponsesScriptedEngine(events: [
+                .parsed(.init(content: "", reasoningContent: "thinking")),
+                .parsed(.init(content: text, reasoningContent: nil)),
+                .info(info(prompt: 7, output: 3, stop: "stop")),
+            ]))
+        var chat = OpenAIResponseRequest(model: "qwen3.5-35b-a3b", input: .text("hi"))
+            .chatCompletionRequest
+        chat.stream = true
+        chat.maxTokens = 4096
+        chat.streamOptions = .init(includeUsage: true)
+        for nullable in [false, true] {
+            chat.responseFormat = .jsonSchema(
+                .init(
+                    strict: true,
+                    schema: .object([
+                        "type": .string("object"), "required": .array([.string("city")]),
+                        "properties": .object([
+                            "city": .object([
+                                "type": .string("string"), "nullable": .bool(nullable),
+                            ])
+                        ]),
+                    ])))
+            let stream = try await service.streamChatCompletionFrames(request: chat)
+            if !nullable {
+                await #expect(throws: MLXOpenAIServiceError.self) { try await collect(stream) }
+                continue
+            }
+            let frames = try await collect(stream)
+            #expect(frames.last == ServerSentEventEncoder.done)
+            let chunks = try decode(Array(frames.dropLast()))
+            let choices = chunks.flatMap { $0["choices"] as? [[String: Any]] ?? [] }
+            let deltas = choices.compactMap { $0["delta"] as? [String: Any] }
+            #expect(deltas.compactMap { $0["content"] as? String }.joined() == text)
+            #expect(choices.compactMap { $0["finish_reason"] as? String } == ["stop"])
+            let usage = try #require(chunks.last?["usage"] as? [String: Any])
+            #expect(usage["completion_tokens"] as? Int == 3)
+        }
+    }
+
+    @Test func nullableDoesNotOverrideFiniteValues() {
+        for restriction: [String: JSONValue] in [
+            ["enum": .array([.string("SF")])], ["const": .string("SF")],
+        ] {
+            var schema = restriction
+            schema["type"] = .string("string")
+            schema["nullable"] = .bool(true)
+            #expect(throws: MLXOpenAIServiceError.self) {
+                try OpenAIResponseFormatSupport.validateAssistantText(
+                    "null", for: .jsonSchema(.init(schema: .object(schema))), hasToolCalls: false)
+            }
+        }
+    }
+
     @Test func nativeNonReasoningTextIsDeliveredBeforeGenerationFinishes() async throws {
         let (source, upstream) = AsyncThrowingStream<MLXServerGenerationEvent, Error>.makeStream()
         defer { upstream.finish() }
