@@ -1692,6 +1692,7 @@ private final class PagedEarlyPublishFaultModel:
 {
     var cbv2Capabilities: CBv2ModelCapabilities {
         var result = CBv2ModelCapabilities.initialRecurrentTarget
+        result.supportsPagedKV = true
         result.supportsRecurrentCheckpointReuse = true
         return result
     }
