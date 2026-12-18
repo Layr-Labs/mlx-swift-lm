@@ -304,6 +304,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// keeps the row-and-context bound.
     public let glm5NextAdmittedBytesPerContextToken: Int?
 
+    /// Exclusive bound on admitted prompt token ids: the smallest token table
+    /// the caller or the model states, never above what `Int32` holds.
+    public let tokenIDLimit: Int
+
     public init(
         model: CBv2SteppableModel,
         layerKinds: [CBv2LayerKind],
@@ -327,9 +331,15 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         automaticMiMoPrefill: Bool = false,
         miMoPrefillMemoryBudget: MiMoV26PrefillMemoryBudget? = nil,
         reasoningBudgetsEnabled: Bool = CBv2ReasoningBudget.enabled(),
-        glm5NextAdmittedBytesPerContextToken: Int? = nil
+        glm5NextAdmittedBytesPerContextToken: Int? = nil,
+        tokenTableRowCount: Int? = nil
     ) {
         self.glm5NextAdmittedBytesPerContextToken = glm5NextAdmittedBytesPerContextToken
+        self.tokenIDLimit = CBv2TokenIDBounds.limit(
+            rowCounts: [
+                tokenTableRowCount,
+                (model as? any CBv2TokenTableProviding)?.cbv2TokenTables?.rowCount,
+            ].compactMap { $0 })
         // Explicit SDK scheduler choices stay unchanged unless the native
         // factory requests this optional default profile. Commit a wider copy
         // only after repricing and genuine budget installation below.
@@ -1553,6 +1563,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Throws `CBv2SchedulerError.duplicateRequestID` when the id is still
     /// live: the duplicate is rejected BEFORE any stream registration, so
     /// the original request's stream is never touched (PR#62 review).
+    /// Throws `CBv2TokenIDOutOfRange`, before any other work, for a prompt id
+    /// outside `0..<tokenIDLimit`.
     public func submit(_ request: CBv2Request) throws -> AsyncStream<CBv2Event> {
         // Without a retirement acknowledgement the terminal is the caller's
         // only release signal, so it keeps following checkpoint publication.
@@ -1606,6 +1618,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         -> (events: AsyncStream<CBv2Event>, registeredStream: CBv2OutputStream?)
     {
         let request = normalizedRequest(request)
+        try CBv2TokenIDBounds.validate(request.promptTokens, limit: tokenIDLimit)
         try requireAcceptingSubmissions()
         if request.multimodal?.nativeMediaToken != nil
             || (nativeShutdownState != nil && request.multimodal != nil)
@@ -1694,6 +1707,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         firstTokenDeadline: CBv2FirstTokenDeadlineAdmission
     ) async throws -> CBv2FirstTokenDeadlineResult {
         let request = normalizedRequest(request)
+        try CBv2TokenIDBounds.validate(request.promptTokens, limit: tokenIDLimit)
         try requireAcceptingSubmissions()
         // An invalidated/mutated seal is not a zero-work success, including
         // when payload mutation has removed the token from a native request.
