@@ -172,6 +172,9 @@ def:
             default off) packs equal-length prompt chunks into one rectangular forward even when
             only some rows sample this step; the sampling rows are sliced out and the rest keep
             their trunk and KV writes. Off restores the parent `(length, samples)` grouping.
+            An opt-in per-engine phase profiler and bounded low-cardinality counters
+            (`EngineProfilerV2`, `DARKBLOOM_CBV2_ENGINE_PROFILE`) produce a versioned receipt
+            (`docs/engine-v2/engine-profiler.md`, `engine-profile-receipt.schema.json`).
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -182,6 +185,7 @@ def:
             - "changelog.d/cbv2-layer-submission.md"
             - "changelog.d/cbv2-token-id-bounds.md"
             - "changelog.d/cbv2-packed-prefill-mixed-sample.md"
+            - "changelog.d/cbv2-engine-profiler.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
