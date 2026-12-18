@@ -1281,6 +1281,9 @@ def:
         Added an offline MTP-depth × KV-quantization × chunk-geometry combination search, token-parity
         and quality gates, and ABBA benchmark plan generator with tests and a dated planning report;
         GPU/M5 evidence remains unrun.
+        Added an offline continuous prefill chunk/solo-stripe geometry search harness with
+        BenchCBv2 receipt calibration, a Gaussian-process surrogate, expected-improvement
+        proposals and a closed-loop campaign runner; GPU/M5 evidence remains unrun.
       globs:
         - "Sources/**"
         - "Plugins/**"
@@ -1297,6 +1300,10 @@ def:
         - "scripts/test_mtp_kv_chunk_search.py"
         - "docs/benchmarks/mtp-kv-chunk-combination-plan-2026-12-16/**"
         - "changelog.d/mtp-kv-chunk-combination-search.md"
+        - "scripts/prefill_geometry_search.py"
+        - "scripts/test_prefill_geometry_search.py"
+        - "docs/benchmarks/prefill-chunk-stripe-geometry-search-2026-12-16/**"
+        - "changelog.d/prefill-chunk-stripe-geometry-search.md"
         - "Makefile"
     - title: "Design plans and specs"
       description: Dated plans and design specs for the Qwen 3.6 A3B and Qwen3-VL ports and output parity.
