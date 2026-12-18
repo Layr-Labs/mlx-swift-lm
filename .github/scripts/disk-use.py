@@ -6,7 +6,8 @@
 
 Bytes written come from the VM's block storage counters (`ioreg`, "Bytes (Write)"
 since boot), which is what the host's SSD receives. Where they went is the
-growth of each folder, from `du -xk -d DEPTH` at the start and at the end.
+growth of each folder under ROOTS, from `du -xk -d DEPTH` at the start and at
+the end; `df` gives the total.
 Files that a job wrote and then deleted count in the counters only.
 
 Every command runs in its own session with a time limit. At the limit it is
@@ -27,8 +28,11 @@ HOME = Path.home()
 TEMP = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
 WORKSPACE = Path(os.environ.get("GITHUB_WORKSPACE", os.getcwd()))
 STATE = TEMP / "disk-use-start.json"
-ROOTS = [str(HOME), "/private/var/folders", "/private/tmp"]
-DEPTH = 4
+# Only the folders that CI jobs write. A walk of all of $HOME does not end in
+# 20 s on these VMs; df gives the total.
+ROOTS = [str(HOME / "actions-runner/_work"), str(HOME / "Library/Caches"), str(HOME / ".cache"),
+         str(HOME / "Library/Developer"), str(HOME / "Library/Logs"), "/private/var/folders", "/private/tmp"]
+DEPTH = 3
 SECONDS = 20
 TOP = 25
 MIB = 2**20
@@ -73,6 +77,8 @@ def sizes():
     """{folder: KiB} for the folders down to DEPTH under each root."""
     found = {}
     for root in ROOTS:
+        if not os.path.isdir(root):
+            continue
         text = command(["du", "-xk", "-d", str(DEPTH), root]) or ""
         for line in text.splitlines():
             kib, _, folder = line.partition("\t")
