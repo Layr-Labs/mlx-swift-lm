@@ -102,6 +102,8 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 
 | switch | default | flipping it | accepts | reach |
 |---|---|---|---|---|
+| `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS` | off | `1`: submit every chained draft step of a stateless drafter as soon as it is built (not only step zero), overlapping the draft with target graph construction; draft graphs and emitted tokens are unchanged, only submission timing | `on` | CBv2 stateless drafters that declare `supportsEarlyDraftSubmission` (Gemma 4); stateful drafters keep their own `submitsEveryDraftStepEarly` |
+| `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING` | off | `1`: key adaptive/marginal depth-controller costs, conditional acceptance, committed baselines and marginal raw cost estimates by exact planned decode rows (including non-drafting neighbor rows) instead of the power-of-two bucket, so widths sharing a bucket keep separate curves; emitted tokens unchanged, fixed-depth plans unaffected | `on` | every CBv2 adaptive/marginal MTP drafter |
 | `DARKBLOOM_QWEN4_MTP_COHORTS` | on (exact multirow) | off: one speculating row; multirow plans decode target-only | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_ROW_WIDTHS` | on | off: one common committed width; a cohort then folds no verify window ahead (`DARKBLOOM_QWEN4_MTP_PREFOLD` stays one-row) | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS` | on | off: drafts row by row, and a cohort folds no verify window ahead (`prefoldVerifyWindows`) | `off` | A3B |
