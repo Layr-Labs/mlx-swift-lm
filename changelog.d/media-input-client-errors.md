@@ -2,8 +2,9 @@
 
 - `VLMError.mediaPlaceholderMismatch` reports a prompt whose media placeholders
   do not pair with the supplied media: another count, or a Qwen video
-  placeholder that is malformed or overlaps another. `QwenVL` and the Qwen
-  timestamped video prompt threw `VLMError.processing` for these.
+  placeholder that is malformed or overlaps another. `QwenVL`, the Qwen
+  timestamped video prompt and `Inkling2Processor` threw `VLMError.processing`
+  for these.
 - `Qwen4ExpProcessor` reports a clip it cannot use as `Qwen3VLProcessor` does:
   unreadable track or frame metadata, or frames the in-order reader did not
   produce, is `VLMError.videoNotDecodable`; a frame geometry the resize cannot

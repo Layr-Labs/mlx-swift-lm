@@ -383,6 +383,31 @@ extension KernelTests {
             }
         }
 
+        /// Only a frame the presentation-time reader dropped stays a sampler
+        /// failure, which a retry may clear; the in-order count is the bytes'.
+        @Test
+        func missingFrameIsRetryableOnlyWhenReadByTime() {
+            typealias Preparation = Qwen4ExpVideoPreparation
+            let missing = Qwen4ExpVideoSampler.Failure.missingFrame
+            #expect(
+                Preparation.processorError(for: missing, byPresentationTime: true)
+                    as? Qwen4ExpVideoSampler.Failure == missing)
+            #expect(
+                Preparation.processorError(for: missing, byPresentationTime: false)
+                    as? VLMError == .videoNotDecodable)
+            #expect(
+                Preparation.processorError(
+                    for: Qwen4ExpVideoSampler.Failure.decodeFailed, byPresentationTime: true)
+                    as? VLMError == .videoNotDecodable)
+            #expect(
+                Preparation.processorError(
+                    for: Qwen4ExpMediaGeometry.Failure.overflow, byPresentationTime: false)
+                    as? VLMError == .imageProcessingFailure("Qwen video frames cannot be resized"))
+            #expect(
+                Preparation.processorError(for: CancellationError(), byPresentationTime: false)
+                    is CancellationError)
+        }
+
         @Test
         func videoWithoutVideoMetadataIsRejected() async throws {
             let input = UserInput(
