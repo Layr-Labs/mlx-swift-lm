@@ -1584,4 +1584,163 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         store.finishPublicationCallbacks(engine: engine)
         XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
     }
+
+    /// Regression test for `[CARBON-P1-1]`: if a decode step hits a paged write
+    /// failure (`handlePagedWriteFailure`) while an early prefill-completion
+    /// checkpoint export is actively reading donor KV pages, donor physical KV
+    /// pages and admission reservations must stay retained until the export
+    /// completes, then release cleanly with zero double-release or leak.
+    func testPrefillCompletionEarlyPublicationRetainsPagedKVOnDecodeWriteFailure() async throws {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        defer { gate.resume.signal() }
+
+        let kinds = [
+            CBv2LayerKind(
+                attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
+        ]
+        let backend = try PagedKVBackend(
+            layerKinds: kinds,
+            config: .init(
+                capacityBytes: 8 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
+                segmentSizeBytes: 64 << 10, layerDTypes: [.bfloat16]))
+        // Call 1: prefill chunk 1 (`chunk` tokens, stages checkpoint at `chunk`).
+        // Call 2: prefill chunk 2 (1 token, confirms Token 1 and launches early publish).
+        // Call 3: decode step 1 — injects a paged KV dtype mismatch to trigger
+        // `handlePagedWriteFailure` while early publication is blocked inside `store`.
+        let model = PagedEarlyPublishFaultModel(failOnCall: 3)
+        let scheduler = CBv2SchedulerConfig(
+            maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
+            prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true)
+        let engine = EngineV2(
+            model: model, layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
+            sampler: CBv2GreedySampler(), schedulerConfig: scheduler,
+            admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store)
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+
+        let request = CBv2Request(
+            id: .init(93), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1093))
+        let submitted = try engine.submitWithRetirement(request)
+        let retired = observeRetirement(submitted.retirement)
+
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered, "early publication blocked inside store")
+
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 8)
+        guard case .error(let message) = result.finishReason else {
+            XCTFail(
+                "expected paged write failure error, got \(String(describing: result.finishReason))"
+            )
+            gate.resume.signal()
+            await engine.shutdown()
+            return
+        }
+        XCTAssertTrue(
+            message.contains("paged KV dtype mismatch"),
+            "unexpected error reason: \(message)")
+
+        // While the async checkpoint export is still blocked inside `store`,
+        // donor paged KV pages and admission reservations MUST remain retained.
+        let snapshot = engine.loopForTesting.onEngineQueueSync {
+            (
+                bytesReserved: backend.bytesReserved,
+                bytesInUse: backend.bytesInUse,
+                admissionReserved: engine.admissionForTesting.bytesReserved,
+                writeFaulted: backend.pool.writeValidation.isFaulted
+            )
+        }
+        XCTAssertGreaterThan(
+            snapshot.bytesReserved, 0,
+            "donor paged KV reservation must stay held until early export finishes")
+        XCTAssertGreaterThan(
+            snapshot.bytesInUse, 0,
+            "donor physical KV pages must stay allocated while export reads them")
+        XCTAssertGreaterThan(
+            snapshot.admissionReserved, 0,
+            "admission reservation must stay held while early export runs")
+        XCTAssertFalse(snapshot.writeFaulted)
+        let retiredEarly = await signalled(retired, within: 0.25)
+        XCTAssertFalse(retiredEarly, "retirement waits for in-flight early publication")
+
+        // Release the export gate: reading the retained pages succeeds and
+        // releases donor KV, admission reservation, and stream ownership cleanly.
+        gate.resume.signal()
+        let retiredAfter = await signalled(retired, within: 10)
+        XCTAssertTrue(retiredAfter)
+        XCTAssertEqual(store.saved.count, 1)
+        XCTAssertTrue(store.donationErrors.isEmpty, "export errors: \(store.donationErrors)")
+        XCTAssertEqual(
+            store.saved.first?.manifest.backendLayout,
+            CBv2CompleteCheckpointManifest.pagedLayout)
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        let afterRelease = engine.loopForTesting.onEngineQueueSync {
+            (bytesReserved: backend.bytesReserved, bytesInUse: backend.bytesInUse)
+        }
+        XCTAssertEqual(afterRelease.bytesReserved, 0)
+        XCTAssertEqual(afterRelease.bytesInUse, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+}
+
+private final class PagedEarlyPublishFaultModel:
+    CBv2RecurrentSteppableModel, CBv2CompleteCheckpointKVTypeProviding, @unchecked Sendable
+{
+    var cbv2Capabilities: CBv2ModelCapabilities {
+        var result = CBv2ModelCapabilities.initialRecurrentTarget
+        result.supportsRecurrentCheckpointReuse = true
+        return result
+    }
+    let cbv2CompleteCheckpointKVDTypes: [DType]? = [.bfloat16]
+    private let spec = CBv2RecurrentStateSpec(layers: [
+        .init(
+            modelLayerIndex: 0, convShape: [1, 1, 1], convDType: .float32,
+            ssmShape: [1, 1, 1, 1], ssmDType: .float32)
+    ])
+    var recurrentStateSpec: CBv2RecurrentStateSpec? { spec }
+    private let lock = NSLock()
+    private var calls = 0
+    private let failOnCall: Int
+
+    init(failOnCall: Int) { self.failOnCall = failOnCall }
+
+    func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+        preconditionFailure("explicit recurrent state is required")
+    }
+
+    func forward(
+        tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation]
+    ) -> MLXArray {
+        let fail = lock.withLock {
+            calls += 1
+            return calls == failOnCall
+        }
+        let rows = tokens.dim(0)
+        let length = tokens.dim(1)
+        let q = MLXArray.ones([rows, 1, length, 64], dtype: .float32)
+        let k = MLXArray.ones([rows, 1, length, 64], dtype: .bfloat16)
+        let v = fail ? k.asType(.float32) : k
+        for cache in caches {
+            _ = cache.updateAndAttend(queries: q, keys: k, values: v, scale: 0.125, sinks: nil)
+        }
+        var logitsRows: [MLXArray] = []
+        for (row, evaluation) in recurrentState.enumerated() {
+            let previous =
+                evaluation.inputState(modelLayerIndex: 0)?.ssm
+                ?? MLXArray.zeros([1, 1, 1, 1])
+            let value = previous.reshaped([]) + sum(tokens[row].asType(.float32))
+            try! evaluation.stage(
+                modelLayerIndex: 0, conv: value.reshaped([1, 1, 1]),
+                ssm: value.reshaped([1, 1, 1, 1]))
+            let target = value.asType(.int32) % 16
+            let logits = MLX.where(MLXArray(Int32(0) ..< Int32(16)) .== target, 10, -10)
+            logitsRows.append(broadcast(logits.reshaped([1, 1, 16]), to: [1, length, 16]))
+        }
+        return concatenated(logitsRows, axis: 0)
+    }
 }

@@ -383,10 +383,11 @@ public final class SchedulerV2 {
     /// first-token projection starts from it.
     private(set) var decodeOnlyStepsOwed = 0
 
-    /// Engine-queue callback invoked by `preempt(_:...)` before releasing a
-    /// victim's capacity reservation. Return `true` when the caller detached
-    /// the reservation (e.g. an in-flight early checkpoint publication still
-    /// pins the victim's KV state) so `preempt` does not refund it prematurely.
+    /// Engine-queue callback invoked by `preempt(_:...)` and
+    /// `requeueOnCapacity(_:)` before releasing a victim's capacity
+    /// reservation. Return `true` when the caller detached the reservation
+    /// (e.g. an in-flight early checkpoint publication still pins the victim's
+    /// KV state) so the scheduler does not refund it prematurely.
     var onPreemptWillRelease: ((CBv2RequestID) -> Bool)?
 
     public init(config: CBv2SchedulerConfig, capacity: CBv2StepCapacity? = nil) {
@@ -1865,7 +1866,9 @@ public final class SchedulerV2 {
         guard let rec = running.first(where: { $0.id == id }), rec.prefillSlice == nil else {
             return false
         }
-        capacity?.releaseAll(id: rec.id)
+        if onPreemptWillRelease?(rec.id) != true {
+            capacity?.releaseAll(id: rec.id)
+        }
         running.removeAll { $0 === rec }
         admissionHeld = false
         rec.numComputedTokens = 0

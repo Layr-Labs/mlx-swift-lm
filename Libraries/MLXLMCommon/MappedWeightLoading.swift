@@ -103,6 +103,7 @@ final class MappedRange: @unchecked Sendable {
     private var activeOwners = 0
     private var retired = false
     private var unmapped = false
+    private weak var activeBase: MLXArray?
 
     init(key: MappedRangeCache.Key, fileOffset: Int, length: Int) throws {
         self.key = key
@@ -147,6 +148,16 @@ final class MappedRange: @unchecked Sendable {
     var activeOwnerCount: Int { lock.withLock { activeOwners } }
     var mappedBytes: Int { length }
 
+    func sharedActiveBase() -> MLXArray? {
+        lock.withLock { activeOwners > 0 ? activeBase : nil }
+    }
+
+    func setActiveBase(_ base: MLXArray) {
+        lock.withLock {
+            if activeOwners > 0 { activeBase = base }
+        }
+    }
+
     func retainOwner() {
         lock.withLock { activeOwners += 1 }
     }
@@ -156,9 +167,12 @@ final class MappedRange: @unchecked Sendable {
     func releaseOwner() -> Bool {
         lock.withLock {
             activeOwners = max(0, activeOwners - 1)
-            if activeOwners == 0 && retired {
-                unmapLocked()
-                return true
+            if activeOwners == 0 {
+                activeBase = nil
+                if retired {
+                    unmapLocked()
+                    return true
+                }
             }
             return false
         }
@@ -208,47 +222,113 @@ final class MappedRangeCache: @unchecked Sendable {
     private var zeroCopyCandidateBytes = 0
     private var copyFallbackBytes = 0
 
-    /// Acquire a mapping with one owner retained for the caller's MLX array.
-    /// Returns the mapping and whether it reused an existing (warm) mapping.
-    func acquire(key: Key, fileOffset: Int, length: Int) throws -> (MappedRange, Bool) {
+    /// Acquire a mapping and a shared `MLXArray` base buffer over it.
+    /// - Parked (`activeOwnerCount == 0`) mappings are reused with a fresh
+    ///   `MLXArray(rawPointer:)` wrapper.
+    /// - Active mappings whose live `activeBase` is still referenced share
+    ///   that exact `MLXArray` (single `allocator::Data`, accurate `use_count()`).
+    /// - Active mappings whose `activeBase` has already been dropped while
+    ///   derived model tensors still keep `activeOwnerCount > 0` are NOT
+    ///   re-wrapped with a second raw-pointer `MLXArray`; instead the caller
+    ///   receives a private uncached `MAP_PRIVATE` mapping retired on release,
+    ///   preventing cross-loader raw-pointer aliasing.
+    func acquireBase(
+        key: Key, fileOffset: Int, length: Int
+    ) throws -> (mapping: MappedRange, base: MLXArray, reused: Bool) {
+        var reusedParked: MappedRange?
         lock.lock()
         if var entry = entries[key] {
-            entry.mapping.retainOwner()
-            sequence &+= 1
-            entry.lastUsed = sequence
-            entries[key] = entry
-            mapReuses += 1
-            lock.unlock()
-            return (entry.mapping, true)
+            if entry.mapping.activeOwnerCount == 0 {
+                entry.mapping.retainOwner()
+                sequence &+= 1
+                entry.lastUsed = sequence
+                entries[key] = entry
+                mapReuses += 1
+                reusedParked = entry.mapping
+            } else if let sharedBase = entry.mapping.sharedActiveBase() {
+                sequence &+= 1
+                entry.lastUsed = sequence
+                entries[key] = entry
+                mapReuses += 1
+                lock.unlock()
+                return (entry.mapping, sharedBase, true)
+            }
         }
         lock.unlock()
 
-        let created = try MappedRange(key: key, fileOffset: fileOffset, length: length)
+        if let mapping = reusedParked {
+            let base = makeBaseArray(for: mapping, length: length)
+            mapping.setActiveBase(base)
+            return (mapping, base, true)
+        }
 
+        let created = try MappedRange(key: key, fileOffset: fileOffset, length: length)
+        var createdBase: MLXArray? = makeBaseArray(for: created, length: length)
+
+        var racedParked: MappedRange?
+        var racedShared: (MappedRange, MLXArray)?
         lock.lock()
         // A concurrent loader may have mapped the same range meanwhile.
         if var existing = entries[key] {
-            existing.mapping.retainOwner()
+            if existing.mapping.activeOwnerCount == 0 {
+                existing.mapping.retainOwner()
+                sequence &+= 1
+                existing.lastUsed = sequence
+                entries[key] = existing
+                mapReuses += 1
+                created.retire()
+                racedParked = existing.mapping
+            } else if let sharedBase = existing.mapping.sharedActiveBase() {
+                sequence &+= 1
+                existing.lastUsed = sequence
+                entries[key] = existing
+                mapReuses += 1
+                created.retire()
+                racedShared = (existing.mapping, sharedBase)
+            } else {
+                // Another loader still owns `existing` without a shareable
+                // base; keep `created` as a private uncached mapping retired
+                // as soon as its last owner releases it.
+                created.retire()
+                mappedRangesCreated += 1
+                let base = createdBase!
+                lock.unlock()
+                return (created, base, false)
+            }
+        } else {
+            let base = createdBase!
+            created.setActiveBase(base)
             sequence &+= 1
-            existing.lastUsed = sequence
-            entries[key] = existing
-            mapReuses += 1
+            entries[key] = Entry(mapping: created, lastUsed: sequence)
+            mappedRangesCreated += 1
+            enforceParkedLimitLocked()
             lock.unlock()
-            created.retire()
-            return (existing.mapping, true)
+            return (created, base, false)
         }
-        sequence &+= 1
-        entries[key] = Entry(mapping: created, lastUsed: sequence)
-        mappedRangesCreated += 1
-        enforceParkedLimitLocked()
         lock.unlock()
-        return (created, false)
+
+        // Drop the unused base outside `lock` so its finalizer can release and
+        // unmap `created` without re-entering `lock`.
+        createdBase = nil
+        if let (mapping, sharedBase) = racedShared {
+            return (mapping, sharedBase, true)
+        }
+        let mapping = racedParked!
+        let base = makeBaseArray(for: mapping, length: length)
+        mapping.setActiveBase(base)
+        return (mapping, base, true)
+    }
+
+    private func makeBaseArray(for mapping: MappedRange, length: Int) -> MLXArray {
+        MLXArray(rawPointer: mapping.pointer, [length], dtype: .uint8) {
+            self.releaseOwner(mapping)
+        }
     }
 
     /// Called by the MLX buffer finalizer when one owner's array is freed.
     func releaseOwner(_ mapping: MappedRange) {
-        let leftRetired = mapping.releaseOwner()
         lock.lock()
+        let leftRetired = mapping.releaseOwner()
         if leftRetired {
             let keys = entries.filter { $0.value.mapping === mapping }.map(\.key)
             for key in keys { entries.removeValue(forKey: key) }
@@ -336,6 +416,7 @@ enum MappedWeightLoading {
         var weights: [String: MLXArray] = [:]
         var weightMetadata: [String: [String: String]] = [:]
         var firstMetadata: [String: String]?
+        var mappedRangeHolders: [MLXArray] = []
         for url in urls {
             let resolvedURL = url.resolvingSymlinksInPath()
             let path = resolvedURL.standardizedFileURL.path
@@ -362,13 +443,9 @@ enum MappedWeightLoading {
                 let key = MappedRangeCache.Key(
                     path: path, fileOffset: range.fileOffset, length: range.length,
                     fingerprint: fingerprint)
-                let (mapping, _) = try MappedRangeCache.shared.acquire(
+                let (_, base, _) = try MappedRangeCache.shared.acquireBase(
                     key: key, fileOffset: range.fileOffset, length: range.length)
-                let base = MLXArray(
-                    rawPointer: mapping.pointer, [range.length], dtype: .uint8
-                ) {
-                    MappedRangeCache.shared.releaseOwner(mapping)
-                }
+                mappedRangeHolders.append(base)
                 for tensor in range.tensors {
                     let offset = range.offsetInRange(of: tensor, dataStart: index.dataStart)
                     guard offset >= 0, offset + tensor.byteCount <= range.length else {
@@ -388,8 +465,10 @@ enum MappedWeightLoading {
                 }
             }
         }
-        return ModelCheckpoint(
+        var checkpoint = ModelCheckpoint(
             weights: weights, metadata: firstMetadata ?? [:],
             weightMetadata: weightMetadata)
+        checkpoint.mappedRangeHolders = mappedRangeHolders
+        return checkpoint
     }
 }

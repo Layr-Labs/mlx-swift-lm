@@ -4203,11 +4203,16 @@ public final class EngineLoopV2: @unchecked Sendable {
             if let state = kvStates.removeValue(forKey: assignment.id) {
                 if nativeShutdownState != nil {
                     nativeRetiredRowOwners[assignment.id, default: []].append(state)
+                } else if let early = earlyCheckpointPublications[assignment.id],
+                    !early.isFinished
+                {
+                    early.attachDeferredState(state)
                 } else {
                     backend.release(state)
                 }
             }
-            // Untracked cleanup has released the payload. Tracked cleanup keeps
+            // Untracked cleanup has released the payload (or attached it to an
+            // in-flight early checkpoint publication). Tracked cleanup keeps
             // these exact rows/backend charges until the failed group's roots
             // are retired below; finishRequest only queues its acknowledgement.
             finishRequest(assignment.id, reason: .error(String(describing: error)), now: now)

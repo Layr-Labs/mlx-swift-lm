@@ -239,5 +239,148 @@ extension KernelTests {
                 #expect(stock.weights["v"]?.shape == [1])
             }
         }
+
+        private func writePageAlignedSingleTensorSafetensors(
+            name: String, dtype: String, shape: [Int], bytes: Data, to url: URL
+        ) throws {
+            let pageSize = MappedSafetensorsIndex.defaultPageSize
+            let header: [String: Any] = [
+                "__metadata__": ["format": "pt"],
+                name: [
+                    "dtype": dtype, "shape": shape, "data_offsets": [0, bytes.count],
+                ],
+            ]
+            var headerData = try JSONSerialization.data(withJSONObject: header)
+            precondition(8 + headerData.count <= pageSize)
+            let pad = pageSize - (8 + headerData.count)
+            if pad > 0 {
+                headerData.append(Data(repeating: 0x20, count: pad))
+            }
+            var data = Data()
+            var length = UInt64(headerData.count).littleEndian
+            withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
+            data.append(headerData)
+            data.append(bytes)
+            try data.write(to: url)
+        }
+
+        /// Regression test for `[CARBON-P1-2]`: a single page-aligned full-range
+        /// tensor transformed in place (`sanitize(weights:)` arithmetic) must
+        /// never donate or mutate the cached `MappedRange` bytes across warm
+        /// reloads or concurrent loaders.
+        @Test func inPlaceSanitizeOnFullRangeTensorDoesNotMutateCachedMapping() throws {
+            let dir = try makeTempDir()
+            defer {
+                _ = MappedWeightResidency.releaseParkedMappings()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            _ = MappedWeightResidency.releaseParkedMappings()
+
+            let pageSize = MappedSafetensorsIndex.defaultPageSize
+            let elementCount = pageSize / MemoryLayout<Float>.size
+            var rawBytes = Data(capacity: pageSize)
+            for i in 0 ..< elementCount {
+                var bits = Float(i + 1).bitPattern.littleEndian
+                withUnsafeBytes(of: &bits) { rawBytes.append(contentsOf: $0) }
+            }
+            let url = dir.appendingPathComponent("solo-full-range.safetensors")
+            try writePageAlignedSingleTensorSafetensors(
+                name: "solo.weight", dtype: "F32", shape: [elementCount], bytes: rawBytes, to: url)
+
+            let index = try MappedSafetensorsIndex.parse(fileURL: url)
+            let ranges = index.pageAlignedRanges(for: index.tensors)
+            #expect(ranges.count == 1)
+            let soloTensor = try #require(index.tensors.first)
+            #expect(ranges[0].offsetInRange(of: soloTensor, dataStart: index.dataStart) == 0)
+            #expect(soloTensor.byteCount == ranges[0].length)
+
+            var stock: ModelCheckpoint!
+            try Self.withEnv("0") {
+                stock = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
+            }
+            let stockWeight = try #require(stock.weights["solo.weight"])
+            eval(stockWeight)
+            let originalBytes = stockWeight.asData()
+            let expectedScaled = stockWeight * Float(3.0)
+            eval(expectedScaled)
+            let expectedScaledBytes = expectedScaled.asData()
+
+            var first: ModelCheckpoint!
+            var concurrent: ModelCheckpoint!
+            try Self.withEnv("1") {
+                first = try MappedWeightLoading.loadModelCheckpoint(
+                    urls: [url], isRead: { _ in true })!
+                #expect(first.mappedRangeHolders.count == 1)
+
+                // Simulate `sanitize(weights:)` replacing the sole full-range
+                // tensor with a same-itemsize arithmetic transform in place,
+                // dropping the original view before `eval`.
+                do {
+                    let original = try #require(first.weights["solo.weight"])
+                    first.weights["solo.weight"] = original * Float(3.0)
+                }
+                let transformed = try #require(first.weights["solo.weight"])
+                eval(transformed)
+                #expect(transformed.asData() == expectedScaledBytes)
+
+                // Concurrent load while `first` is active shares the active
+                // base buffer and must observe the original unmutated bytes.
+                let beforeConcurrent = MappedWeightResidency.snapshot()
+                concurrent = try MappedWeightLoading.loadModelCheckpoint(
+                    urls: [url], isRead: { _ in true })!
+                let afterConcurrent = MappedWeightResidency.snapshot()
+                #expect(afterConcurrent.mapReuses > beforeConcurrent.mapReuses)
+                #expect(afterConcurrent.mappedRangesCreated == beforeConcurrent.mappedRangesCreated)
+                let concurrentWeight = try #require(concurrent.weights["solo.weight"])
+                eval(concurrentWeight)
+                #expect(concurrentWeight.asData() == originalBytes)
+            }
+
+            // Drop both active checkpoints so the mapping parks, then warm-reload
+            // and verify the parked `MappedRange` bytes were never mutated.
+            first = nil
+            concurrent = nil
+            var parked = MappedWeightResidency.snapshot()
+            for _ in 0 ..< 200 where parked.parkedRanges == 0 {
+                Thread.sleep(forTimeInterval: 0.005)
+                parked = MappedWeightResidency.snapshot()
+            }
+            #expect(parked.parkedRanges >= 1, "dropped mapping should park: \(parked)")
+
+            let beforeWarm = MappedWeightResidency.snapshot()
+            var reloaded: ModelCheckpoint!
+            try Self.withEnv("1") {
+                reloaded = try MappedWeightLoading.loadModelCheckpoint(
+                    urls: [url], isRead: { _ in true })!
+            }
+            let afterWarm = MappedWeightResidency.snapshot()
+            #expect(afterWarm.mapReuses > beforeWarm.mapReuses)
+            #expect(afterWarm.mappedRangesCreated == beforeWarm.mappedRangesCreated)
+            let reloadedWeight = try #require(reloaded.weights["solo.weight"])
+            eval(reloadedWeight)
+            #expect(reloadedWeight.asData() == originalBytes)
+
+            // Drop `reloaded` (dropping its `activeBase`) while keeping one
+            // evaluated tensor alive (`activeOwnerCount == 1`, `activeBase == nil`).
+            // A concurrent loader must NOT wrap the same raw pointer a second
+            // time; it gets an isolated private mapping instead.
+            var liveTensor: MLXArray? = reloadedWeight
+            reloaded = nil
+            let beforeIsolated = MappedWeightResidency.snapshot()
+            var isolated: ModelCheckpoint!
+            try Self.withEnv("1") {
+                isolated = try MappedWeightLoading.loadModelCheckpoint(
+                    urls: [url], isRead: { _ in true })!
+            }
+            let afterIsolated = MappedWeightResidency.snapshot()
+            #expect(afterIsolated.mappedRangesCreated > beforeIsolated.mappedRangesCreated)
+            let isolatedTransformed = try #require(isolated.weights["solo.weight"]) * Float(5.0)
+            isolated.weights["solo.weight"] = isolatedTransformed
+            eval(isolatedTransformed)
+            #expect(liveTensor?.asData() == originalBytes)
+            isolated = nil
+            liveTensor = nil
+            _ = stock
+        }
     }
 }
