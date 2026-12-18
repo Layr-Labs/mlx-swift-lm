@@ -1,9 +1,9 @@
 import Foundation
 
-/// Qwen sources share the paged kernel's sealed-app boundary. SwiftPM's
-/// generated Bundle.module accessor does not understand our app packaging.
+/// Qwen sources share the paged kernel's sealed-app boundary and its bundle
+/// discovery (`PagedAttentionResources.resourceBundles`). SwiftPM's generated
+/// Bundle.module accessor does not understand our app packaging.
 enum Qwen4ExpMetalResources {
-    static let bundleName = "mlx-swift-lm_MLXLMCommon.bundle"
     static let names = ["gemm", "quantized_utils", "quantized"]
 
     enum ResourceError: Error, CustomStringConvertible {
@@ -36,10 +36,14 @@ enum Qwen4ExpMetalResources {
             ?? PagedAttentionResources.developmentRoots(executableURL: executableURL)
         var source: String?
         var visited = Set<String>()
+        var bundles: [URL] = []
         for root in roots {
-            let bundle =
-                root.lastPathComponent == bundleName
-                ? root : root.appendingPathComponent(bundleName, isDirectory: true)
+            if root.pathExtension == "bundle" {
+                bundles.append(root)
+            }
+            bundles += PagedAttentionResources.resourceBundles(in: root)
+        }
+        for bundle in bundles {
             // `Bundle` finds the resource in both SwiftPM layouts: the bundle
             // root, or `Contents/Resources/` (the SwiftPM of Swift 6.4).
             guard

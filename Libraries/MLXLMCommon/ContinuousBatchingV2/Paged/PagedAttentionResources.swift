@@ -182,6 +182,27 @@ enum PagedAttentionResources {
         return source
     }
 
+    /// The resource bundles directly in `root`, after symlinks resolve.
+    /// A bundle is found by its `.bundle` suffix, never by its name: a
+    /// target build names it `mlx-swift-lm_MLXLMCommon.bundle`, a host
+    /// (`-tool`) build `mlx-swift-lm_MLXLMCommon-tool.bundle`.
+    static func resourceBundles(
+        in root: URL,
+        fileManager: FileManager = .default
+    ) -> [URL] {
+        guard
+            let children = try? fileManager.contentsOfDirectory(
+                at: root.resolvingSymlinksInPath(),
+                includingPropertiesForKeys: [.isDirectoryKey],
+                // SwiftPM resource bundles can carry the filesystem hidden
+                // flag even with a normal bundle name. Visibility is not
+                // an integrity boundary: keep the same bounded roots,
+                // bundle suffix and byte-conflict checks.
+                options: [])
+        else { return [] }
+        return children.filter { $0.pathExtension == "bundle" }
+    }
+
     static func locate(
         roots: [URL],
         fileManager: FileManager = .default
@@ -203,20 +224,10 @@ enum PagedAttentionResources {
                 matches.append(direct)
             }
 
-            guard
-                let children = try? fileManager.contentsOfDirectory(
-                    at: resolved,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    // SwiftPM resource bundles can carry the filesystem hidden
-                    // flag even with a normal bundle name. Visibility is not
-                    // an integrity boundary: keep the same bounded roots,
-                    // bundle suffix and byte-conflict checks below.
-                    options: [])
-            else { continue }
             // `Bundle` finds the resource in both SwiftPM layouts: a flat
             // bundle has it at the bundle root, and the SwiftPM of Swift
             // 6.4 writes it to `Contents/Resources/`.
-            for bundleURL in children where bundleURL.pathExtension == "bundle" {
+            for bundleURL in resourceBundles(in: resolved, fileManager: fileManager) {
                 if let candidate = Bundle(url: bundleURL)?.url(
                     forResource: resourceName, withExtension: nil),
                     fileManager.isReadableFile(atPath: candidate.path)
