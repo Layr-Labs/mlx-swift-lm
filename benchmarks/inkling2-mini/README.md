@@ -19,7 +19,7 @@ Verify the binary, active rollback switches, and default serving chunk grid (`20
 
 ## Run on Real Weights
 
-Point the harness at a local `thinkingmachines/Inkling-2-Mini` NVFP4 checkpoint directory (containing `config.json`, `model-00001-of-00001.safetensors`, `mtp.safetensors`, tokenizer files, and `preprocessor_config.json`):
+Point the harness at a local `thinkingmachines/Inkling-2-Mini` NVFP4 checkpoint directory (containing `config.json`, `model-00001-of-00001.safetensors`, `mtp.safetensors`, tokenizer files, and `processor_config.json` or `preprocessor_config.json`):
 
 ```bash
 export INKLING2_MODEL_DIR=/path/to/inkling-2-mini-nvfp4

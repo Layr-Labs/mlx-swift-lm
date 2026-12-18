@@ -1527,7 +1527,65 @@ struct Inkling2ParityBench {
             targetSummary == nil,
             "SWEEP_KIND=target must not emit a parity_summary record")
 
-        // 8. Env snapshot captures INKLING2_* and INK2_*.
+        // 8. Processor config detection supports processor_config.json (real Inkling 2
+        // checkpoint) and falls back to preprocessor_config.json.
+        do {
+            let fm = FileManager.default
+            let tmpRoot = fm.temporaryDirectory.appendingPathComponent(
+                "inkling2-parity-self-test-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: tmpRoot) }
+
+            let realCheckpointJSON = """
+                {
+                  "image_processor": {
+                    "do_convert_rgb": true,
+                    "do_normalize": true,
+                    "do_rescale": true,
+                    "image_mean": [0.5, 0.5, 0.5],
+                    "image_processor_type": "Inkling2ImageProcessor",
+                    "image_std": [0.5, 0.5, 0.5],
+                    "rescale_factor": 0.00392156862745098,
+                    "size": {"height": 40, "width": 40}
+                  },
+                  "image_token": "<|unused_200054|>",
+                  "processor_class": "Inkling2Processor"
+                }
+                """
+
+            // Empty directory -> nil
+            check(
+                loadInkling2ProcessorConfiguration(in: tmpRoot) == nil,
+                "empty model directory must return nil processor configuration")
+
+            // processor_config.json only -> loads cleanly
+            let procDir = tmpRoot.appendingPathComponent("proc-only", isDirectory: true)
+            try fm.createDirectory(at: procDir, withIntermediateDirectories: true)
+            try Data(realCheckpointJSON.utf8).write(
+                to: procDir.appendingPathComponent("processor_config.json"))
+            let loadedProc = loadInkling2ProcessorConfiguration(in: procDir)
+            check(
+                loadedProc?.filename == "processor_config.json"
+                    && loadedProc?.config.imageToken == "<|unused_200054|>"
+                    && loadedProc?.config.imageProcessor.tokenHeight == 40
+                    && loadedProc?.config.imageProcessor.tokenWidth == 40,
+                "processor_config.json must decode Inkling2ProcessorConfiguration")
+
+            // preprocessor_config.json only -> fallback loads cleanly
+            let preprocDir = tmpRoot.appendingPathComponent("preproc-only", isDirectory: true)
+            try fm.createDirectory(at: preprocDir, withIntermediateDirectories: true)
+            try Data(realCheckpointJSON.utf8).write(
+                to: preprocDir.appendingPathComponent("preprocessor_config.json"))
+            let loadedPreproc = loadInkling2ProcessorConfiguration(in: preprocDir)
+            check(
+                loadedPreproc?.filename == "preprocessor_config.json"
+                    && loadedPreproc?.config.imageToken == "<|unused_200054|>",
+                "preprocessor_config.json fallback must decode Inkling2ProcessorConfiguration")
+        } catch {
+            failures.append("processor_config.json self-test threw unexpectedly: \(error)")
+        }
+
+        // 9. Env snapshot captures INKLING2_* and INK2_*.
         let snap = activeInklingEnvSnapshot([
             "INKLING2_DSPARK_BITS": "4",
             "INK2_PREFILL_TUNE_GRID": "1",
@@ -1625,14 +1683,9 @@ struct Inkling2ParityBench {
         try await loadWeights(modelDirectory: modelURL, model: model)
 
         let tokenizer = try await #huggingFaceTokenizerLoader().load(from: modelURL)
-        let processor: Inkling2Processor? = {
-            let procURL = modelURL.appendingPathComponent("preprocessor_config.json")
-            guard let data = try? Data(contentsOf: procURL),
-                let procConfig = try? JSONDecoder().decode(
-                    Inkling2ProcessorConfiguration.self, from: data)
-            else { return nil }
-            return Inkling2Processor(procConfig, tokenizer: tokenizer)
-        }()
+        let processor: Inkling2Processor? = loadInkling2ProcessorConfiguration(in: modelURL).map {
+            Inkling2Processor($0.config, tokenizer: tokenizer)
+        }
 
         switch mode {
         case "parity-suite":
@@ -1667,6 +1720,25 @@ struct Inkling2ParityBench {
                 stderr)
             Foundation.exit(2)
         }
+    }
+
+    static func loadInkling2ProcessorConfiguration(
+        in modelDirectory: URL
+    ) -> (config: Inkling2ProcessorConfiguration, filename: String)? {
+        let candidates = ["processor_config.json", "preprocessor_config.json"]
+        for name in candidates {
+            let url = modelDirectory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            do {
+                let data = try Data(contentsOf: url)
+                let cfg = try JSONDecoder().decode(Inkling2ProcessorConfiguration.self, from: data)
+                try cfg.validate()
+                return (cfg, name)
+            } catch {
+                fputs("Warning: failed to decode \(name): \(error)\n", stderr)
+            }
+        }
+        return nil
     }
 
     static func loadDrafterIfNeeded(
