@@ -238,6 +238,13 @@ jobs:
             .build
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      - name: Report the disk use
+        # Report-only: what the build folders hold and how full the disk is.
+        if: ${{ always() }}
+        run: |
+          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
+          df -k / "$GITHUB_WORKSPACE" || true
+
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
         if: ${{ always() }}
@@ -329,6 +336,13 @@ jobs:
           path: ${{ runner.temp }}/metallib/mlx.metallib
           if-no-files-found: error
           retention-days: 1
+
+      - name: Report the disk use
+        # Report-only: what the build folders hold and how full the disk is.
+        if: ${{ always() }}
+        run: |
+          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
+          df -k / "$GITHUB_WORKSPACE" || true
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -440,6 +454,13 @@ jobs:
           path: ~/Library/Logs/DiagnosticReports/*
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Report the disk use
+        # Report-only: what the build folders hold and how full the disk is.
+        if: ${{ always() }}
+        run: |
+          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
+          df -k / "$GITHUB_WORKSPACE" || true
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -780,6 +801,13 @@ jobs:
         with:
           name: coverage-report
           path: ${{ runner.temp }}/coverage-report.txt
+
+      - name: Report the disk use
+        # Report-only: what the build folders hold and how full the disk is.
+        if: ${{ always() }}
+        run: |
+          du -sk .build "$RUNNER_TEMP" 2>/dev/null || true
+          df -k / "$GITHUB_WORKSPACE" || true
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
