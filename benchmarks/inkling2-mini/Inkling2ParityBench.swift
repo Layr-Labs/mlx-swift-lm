@@ -123,13 +123,14 @@ func emitJSON(_ dict: [String: Any]) {
 func activeInklingEnvSnapshot(_ env: [String: String]) -> [String: String] {
     var out: [String: String] = [:]
     for (k, v) in env
-    where k.hasPrefix("DARKBLOOM_INKLING2_")
-        || k.hasPrefix("DARKBLOOM_PREWARM_")
-        || k.hasPrefix("INKLING2_")
-        || k.hasPrefix("INK2_")
-        || k == "DARKBLOOM_TTFT_SHAPE_WARMUP"
-        || k == "DARKBLOOM_CBV2_PAGED_PTOK_TARGET"
-        || k == "DARKBLOOM_CERTIFIED_TOKENS"
+    where k != "INKLING2_MODEL_DIR"
+        && (k.hasPrefix("DARKBLOOM_INKLING2_")
+            || k.hasPrefix("DARKBLOOM_PREWARM_")
+            || k.hasPrefix("INKLING2_")
+            || k.hasPrefix("INK2_")
+            || k == "DARKBLOOM_TTFT_SHAPE_WARMUP"
+            || k == "DARKBLOOM_CBV2_PAGED_PTOK_TARGET"
+            || k == "DARKBLOOM_CERTIFIED_TOKENS")
     {
         out[k] = v
     }
@@ -1007,6 +1008,33 @@ struct Inkling2ParityBench {
         }
     }
 
+    enum VisionParityDisposition: Equatable {
+        case run
+        case skipped(reason: String)
+        case failed(reason: String)
+    }
+
+    static func evaluateVisionParityDisposition(
+        servesVision: Bool,
+        hasProcessor: Bool,
+        env: [String: String],
+        tracker: inout ParityFailureTracker
+    ) -> VisionParityDisposition {
+        guard servesVision else {
+            return .skipped(reason: "checkpoint has no vision_config")
+        }
+        if hasProcessor {
+            return .run
+        }
+        let missingReason =
+            "neither processor_config.json nor preprocessor_config.json loaded/validated"
+        if parseTruthyEnv(env["PARITY_SKIP_VISION"]) {
+            return .skipped(reason: "\(missingReason) (skipped via PARITY_SKIP_VISION=1)")
+        }
+        tracker.record("vision_mixed:processor_config_unavailable", passed: false)
+        return .failed(reason: missingReason)
+    }
+
     static func parseBenchChunk(env: [String: String]) throws -> Int {
         guard let raw = env["INKLING2_BENCH_CHUNK"] else { return 2048 }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1585,13 +1613,68 @@ struct Inkling2ParityBench {
             failures.append("processor_config.json self-test threw unexpectedly: \(error)")
         }
 
-        // 9. Env snapshot captures INKLING2_* and INK2_*.
+        // 9. Vision parity disposition fails closed when servesVision is true and no
+        // processor config loaded, unless PARITY_SKIP_VISION=1 is explicitly set.
+        var visionRunTracker = ParityFailureTracker()
+        let visionRun = evaluateVisionParityDisposition(
+            servesVision: true, hasProcessor: true, env: [:], tracker: &visionRunTracker)
+        check(
+            visionRun == .run && visionRunTracker.passed,
+            "servesVision + processor must run without failing tracker")
+
+        var visionNoConfigTracker = ParityFailureTracker()
+        let visionNoConfig = evaluateVisionParityDisposition(
+            servesVision: false, hasProcessor: false, env: [:], tracker: &visionNoConfigTracker)
+        check(
+            visionNoConfig == .skipped(reason: "checkpoint has no vision_config")
+                && visionNoConfigTracker.passed,
+            "text-only checkpoint must skip vision parity without failing tracker")
+
+        var visionFailTracker = ParityFailureTracker()
+        let visionFail = evaluateVisionParityDisposition(
+            servesVision: true, hasProcessor: false, env: [:], tracker: &visionFailTracker)
+        if case .failed(let reason) = visionFail {
+            check(
+                reason.contains("processor_config.json")
+                    && reason.contains("preprocessor_config.json"),
+                "vision fail reason must mention both processor_config.json and preprocessor_config.json"
+            )
+        } else {
+            failures.append("servesVision without processor must fail closed by default")
+        }
+        check(
+            !visionFailTracker.passed
+                && visionFailTracker.failures.contains("vision_mixed:processor_config_unavailable"),
+            "missing vision processor must record tracker failure")
+
+        var visionSkipTracker = ParityFailureTracker()
+        let visionSkip = evaluateVisionParityDisposition(
+            servesVision: true, hasProcessor: false, env: ["PARITY_SKIP_VISION": "1"],
+            tracker: &visionSkipTracker)
+        if case .skipped(let reason) = visionSkip {
+            check(
+                reason.contains("processor_config.json")
+                    && reason.contains("preprocessor_config.json"),
+                "vision skip reason must mention both processor_config.json and preprocessor_config.json"
+            )
+        } else {
+            failures.append("PARITY_SKIP_VISION=1 must explicitly opt out of vision parity")
+        }
+        check(
+            visionSkipTracker.passed,
+            "PARITY_SKIP_VISION=1 must not record a tracker failure")
+
+        // 10. Env snapshot captures INKLING2_* and INK2_* while excluding INKLING2_MODEL_DIR.
         let snap = activeInklingEnvSnapshot([
+            "INKLING2_MODEL_DIR": "/Users/example/local-weights",
             "INKLING2_DSPARK_BITS": "4",
             "INK2_PREFILL_TUNE_GRID": "1",
             "DARKBLOOM_PREWARM_ALL": "0",
             "UNRELATED_KEY": "ignored",
         ])
+        check(
+            snap["INKLING2_MODEL_DIR"] == nil,
+            "snapshot must omit INKLING2_MODEL_DIR to avoid leaking local paths")
         check(snap["INKLING2_DSPARK_BITS"] == "4", "snapshot missing INKLING2_*")
         check(snap["INK2_PREFILL_TUNE_GRID"] == "1", "snapshot missing INK2_*")
         check(snap["DARKBLOOM_PREWARM_ALL"] == "0", "snapshot missing DARKBLOOM_PREWARM_*")
@@ -1938,17 +2021,30 @@ struct Inkling2ParityBench {
         }
 
         // 6. Vision-mixed batch parity (Inkling2VLM text + image in same EngineV2 batch)
-        if model.servesVision, let processor {
-            try await runVisionMixedParity(
-                model: model, drafter: drafter, processor: processor, textPrompt: prompts[0].1,
-                label: label, chunk: chunk, maxTok: min(maxTok, 64), tracker: &tracker)
-        } else {
+        switch evaluateVisionParityDisposition(
+            servesVision: model.servesVision, hasProcessor: processor != nil, env: env,
+            tracker: &tracker)
+        {
+        case .run:
+            if let processor {
+                try await runVisionMixedParity(
+                    model: model, drafter: drafter, processor: processor, textPrompt: prompts[0].1,
+                    label: label, chunk: chunk, maxTok: min(maxTok, 64), tracker: &tracker)
+            }
+        case .skipped(let reason):
             emitJSON([
                 "kind": "parity_vision_mixed",
                 "label": label,
                 "skipped": true,
-                "reason": model.servesVision
-                    ? "preprocessor_config.json absent" : "checkpoint has no vision_config",
+                "reason": reason,
+            ])
+        case .failed(let reason):
+            emitJSON([
+                "kind": "parity_vision_mixed",
+                "label": label,
+                "skipped": false,
+                "failed": true,
+                "reason": reason,
             ])
         }
 
