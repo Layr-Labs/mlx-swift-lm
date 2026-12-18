@@ -1602,7 +1602,7 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         let backend = try PagedKVBackend(
             layerKinds: kinds,
             config: .init(
-                capacityBytes: 8 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
+                capacityBytes: 64 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
                 segmentSizeBytes: 64 << 10, layerDTypes: [.bfloat16]))
         // Call 1: prefill chunk 1 (`chunk` tokens, stages checkpoint at `chunk`).
         // Call 2: prefill chunk 2 (1 token, `inFlight` when Call 3 chains).
