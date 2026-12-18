@@ -1,0 +1,1 @@
+JSON_RESULT: {"default_prefill_chunk":2048,"env_overrides":{"INKLING2_MODEL_DIR":"<MODEL_DIR>"},"kind":"describe","label":"describe-default-off-983c07ae","modes":["describe","parity-suite","diag-parity","bench-single","concurrency-suite"],"physical_memory_gib":128,"prewarm_enabled":false,"prewarm_prompt_rows":[],"thermal":"nominal"}
