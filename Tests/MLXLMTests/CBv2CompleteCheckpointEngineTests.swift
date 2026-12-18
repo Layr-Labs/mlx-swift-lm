@@ -1605,10 +1605,12 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
                 capacityBytes: 8 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
                 segmentSizeBytes: 64 << 10, layerDTypes: [.bfloat16]))
         // Call 1: prefill chunk 1 (`chunk` tokens, stages checkpoint at `chunk`).
-        // Call 2: prefill chunk 2 (1 token, confirms Token 1 and launches early publish).
-        // Call 3: decode step 1 — injects a paged KV dtype mismatch to trigger
+        // Call 2: prefill chunk 2 (1 token, `inFlight` when Call 3 chains).
+        // Call 3: chained decode step 1 — allows `finalize(step 2)` to confirm
+        // Token 1 and launch early publication (blocking inside `store`).
+        // Call 4: decode step 2 — injects a paged KV dtype mismatch to trigger
         // `handlePagedWriteFailure` while early publication is blocked inside `store`.
-        let model = PagedEarlyPublishFaultModel(failOnCall: 3)
+        let model = PagedEarlyPublishFaultModel(failOnCall: 4)
         let scheduler = CBv2SchedulerConfig(
             maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
             prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true)
@@ -1620,9 +1622,10 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         let receipts = CompleteCheckpointReceiptLog()
         engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
 
-        let request = CBv2Request(
+        var request = CBv2Request(
             id: .init(93), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
             cacheSalt: "tenant", prefixCacheReceiptID: .init(1093))
+        request.terminalPrecedesCheckpointPublication = true
         let submitted = try engine.submitWithRetirement(request)
         let retired = observeRetirement(submitted.retirement)
 
