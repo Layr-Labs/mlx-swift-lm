@@ -51,7 +51,7 @@ struct PagedScratchClearTests {
             out.asArray(Float.self) == Array([[Float]](repeating: group, count: groups).joined()))
     }
 
-    @Test func pagedSourceCarriesTheSharedHelper() throws {
+    @Test func pagedSourceCarriesTheSharedHelper() {
         let source = PagedAttentionResources.source
         #expect(source.contains(ThreadgroupScratch.metalSource))
         #expect(PagedQuantizedMetal.header.contains(ThreadgroupScratch.metalSource))

@@ -7,7 +7,6 @@ import Testing
 extension UnitTests {
 
     /// The Metal sources compiled into the binary keep their threadgroup clears.
-    /// After a `.metal` file changes, run scripts/embed-metal-sources.py.
     @Suite
     struct EmbeddedScratchClearTests {
 
@@ -20,9 +19,8 @@ extension UnitTests {
             }
         }
 
-        /// The compiled Qwen4 preambles declare no kernel and no threadgroup array:
-        /// the kernels that include them declare and clear the arrays.
-        @Test func qwen4PreamblesStageNothingOfTheirOwn() {
+        /// The kernels that include these preambles declare and clear the arrays.
+        @Test func qwen4PreamblesDeclareNoKernelOrThreadgroupArray() {
             #expect(
                 EmbeddedMetalSources.qwen4Quantized.hasPrefix(Qwen4ExpMetalHeaders.quantizedHelpers)
             )
@@ -33,10 +31,7 @@ extension UnitTests {
             ]
             for (name, source) in preambles {
                 #expect(!source.contains("[[kernel]]"), "\(name)")
-                #expect(
-                    source.range(
-                        of: #"\bthreadgroup\s+[A-Za-z_][\w:<>]*\s+\w+\s*\["#,
-                        options: .regularExpression) == nil, "\(name)")
+                #expect(ThreadgroupClearAssertions.declaredArrays(source).isEmpty, "\(name)")
             }
         }
 

@@ -1284,8 +1284,8 @@ def:
         `Package.swift` points MLX at the Layr-Labs `mlx-swift` fork and adds the server, bench and
         test targets. Its native pin includes the current-pass barrier before fast Metal fence
         waits; this ordering correction does not qualify an installed distributed model. The pin
-        combines the fork's threadgroup scratch clears, the default library from caller-owned bytes
-        and the weight file sources.
+        also carries the fork's threadgroup scratch clears, the default library from caller-owned
+        bytes and the weight file sources.
         `patches/` carries the loader patches applied to that dependency; `.gitignore`
         keeps reference implementations out of the tree and `.gitattributes` protects the immutable
         benchmark prompt whose byte content is committed alongside its token IDs and receipts.
@@ -1397,7 +1397,7 @@ def:
         The Fork Tests workflow runs them before it stages the Metal library.
         `Unit/Vision/` tests the media geometry helpers, the decoders of the vision-language configurations, the Qwen4 video prompt expansion, and the Nemotron Super image configuration checks, image preprocessing, vision preparation, video frame sampling, timestamps, tubelet labels and frame grid, and EVS token selection.
         `Unit/Qwen35A3B/` tests the configuration checks of the Qwen3.5 A3B artifact contract.
-        `Unit/Paged/` tests that the Metal sources compiled into the binary are their `.metal` files byte for byte, the page allocator's tiers and placement, the decode dispatches per step over busy-provider arrival and retirement traces, and the entry encoding of the model-attention segment tables.
+        `Unit/Paged/` tests that the Metal sources compiled into the binary are their `.metal` files byte for byte and keep their threadgroup clears, the page allocator's tiers and placement, the decode dispatches per step over busy-provider arrival and retirement traces, and the entry encoding of the model-attention segment tables.
         `Unit/MTP/` tests the owner-wide MTP round bounds over every planned decode width and the deepest round a depth table allows, the `DARKBLOOM_CBV2_MTP_COST_CURVE` switch, and the settled assistant-copy failure rule.
         `Unit/Common/`, `Unit/Embedders/`, `Unit/Tool/ToolCallProcessorFrameStreamingTests.swift`, `Unit/Tool/ToolCallStreamingTests.swift` and `Unit/Tool/ToolCallStreamingDifferentialTests.swift` test the stop-sequence state machine, `UserInput`, the model and embedder containers with stub models, the embedder registries and load errors, the streaming tool-call states and calls exposed while they are generated, the last against the complete-frame parse for seeded template-rendered calls at token-like chunk boundaries.
         `TestTokenizer.swift` keeps the random test tokenizer that upstream removed (a86ee6a7); many fork tests use it.
