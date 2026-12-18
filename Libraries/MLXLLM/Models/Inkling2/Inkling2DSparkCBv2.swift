@@ -111,12 +111,13 @@ extension Inkling2DSparkDrafter {
         FamilyInferenceTuning.positiveInteger(raw)
     }
 
-    static func resolvedMTPMaxDraftTokens(environment: [String: String]) -> Int? {
-        mtpMaxDraftTokens(environment[mtpMaxDraftTokensKey])
+    static func resolvedMTPMaxDraftTokens(
+        environment: [String: String] = Inkling2Env.current
+    ) -> Int? {
+        mtpMaxDraftTokens(Inkling2Env.raw(mtpMaxDraftTokensKey, environment: environment))
     }
 
-    static let configuredMTPMaxDraftTokens = resolvedMTPMaxDraftTokens(
-        environment: ProcessInfo.processInfo.environment)
+    static let configuredMTPMaxDraftTokens = resolvedMTPMaxDraftTokens()
 
     /// The checkpoint's drafter (`mtp.safetensors` beside `config.json`)
     /// bound to its loaded target. Verification is the target's row-exact
