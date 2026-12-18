@@ -6,9 +6,9 @@ import MLXLLM
 import MLXLMCommon
 
 #if canImport(Darwin)
-    import Darwin
+import Darwin
 #else
-    import Glibc
+import Glibc
 #endif
 
 public enum MiMoV26FactoryError: Error, Equatable, LocalizedError, Sendable {
@@ -311,8 +311,17 @@ public enum MiMoV26ModelFactory {
             return .init(name: name, object: object)
         }
     }
+    /// A verified snapshot's source serves the bytes it verified under this name.
     private static func readSmall(_ url: URL) throws -> Data {
-        try MiMoV26FactoryMetadataFile(url).read(maximumBytes: maximumSmallMetadataBytes)
+        guard let source = try WeightFileSources.source(for: url) else {
+            return try MiMoV26FactoryMetadataFile(url).read(maximumBytes: maximumSmallMetadataBytes)
+        }
+        guard source.byteCount <= maximumSmallMetadataBytes else {
+            throw MiMoV26FactoryError.invalidMetadata("metadata exceeds bounded size")
+        }
+        var data = Data(count: source.byteCount)
+        try data.withUnsafeMutableBytes { try source.read(into: $0, at: 0) }
+        return data
     }
     private static func hash(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -328,11 +337,11 @@ private func mimoFactoryObject(_ value: stat, name: String) throws -> MiMoV26Fil
         throw MiMoV26FactoryError.invalidMetadata("non-regular tokenizer asset: \(name)")
     }
     #if canImport(Darwin)
-        let modified = value.st_mtimespec
-        let changed = value.st_ctimespec
+    let modified = value.st_mtimespec
+    let changed = value.st_ctimespec
     #else
-        let modified = value.st_mtim
-        let changed = value.st_ctim
+    let modified = value.st_mtim
+    let changed = value.st_ctim
     #endif
     return .init(
         device: String(value.st_dev), inode: String(value.st_ino), bytes: bytes,

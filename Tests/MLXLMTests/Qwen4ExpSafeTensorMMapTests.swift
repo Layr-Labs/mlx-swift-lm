@@ -1,6 +1,7 @@
 // Copyright © 2026 Eigen Labs Inc.
 
 import Foundation
+import MLXLMCommon
 import XCTest
 
 @testable import MLXLLM
@@ -180,6 +181,117 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
         plain.adviseRows(key: "weight", rows: [3, 0])
         XCTAssertEqual(Qwen4ExpPLEMadvise.snapshot(), quiet)
         XCTAssertEqual(try plain.rowsUInt32(key: "weight", rows: [3, 0]), [6, 7, 0, 1])
+    }
+
+    // MARK: Rows checked against the verified read
+
+    private static let tableKey =
+        "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.0.weight"
+
+    private static let tableRows = 16_384
+
+    /// A 16384 x 20 U32 table (80-byte rows, so some rows cross a block
+    /// boundary; 1.25 MiB, so it runs past the header's 1 MiB chunk) after a
+    /// small tensor, with an index naming it.
+    private func makeTable() throws -> (url: URL, rows: [[UInt32]], tableStart: Int) {
+        let rows = (0 ..< Self.tableRows).map { row in (0 ..< 20).map { UInt32(row * 20 + $0) } }
+        var payload = uint32Data([7, 7, 7, 7])
+        payload.append(uint32Data(rows.flatMap { $0 }))
+        let url = try makeSafeTensor(
+            entries: [
+                "small": ["dtype": "U32", "shape": [4], "data_offsets": [0, 16]],
+                Self.tableKey: [
+                    "dtype": "U32", "shape": [Self.tableRows, 20],
+                    "data_offsets": [16, 16 + Self.tableRows * 80],
+                ],
+            ], payload: payload)
+        let index = [
+            "weight_map": [Self.tableKey: "model.safetensors", "small": "model.safetensors"]
+        ]
+        try JSONSerialization.data(withJSONObject: index).write(
+            to: url.deletingLastPathComponent().appendingPathComponent(
+                "model.safetensors.index.json"))
+        let file = try Data(contentsOf: url)
+        return (url, rows, file.count - Self.tableRows * 80)
+    }
+
+    /// Rewrites one byte in place, keeping the file's size.
+    private func flipByte(_ url: URL, at offset: Int) throws {
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        let byte = try XCTUnwrap(handle.read(upToCount: 1)).first!
+        try handle.seek(toOffset: UInt64(offset))
+        try handle.write(contentsOf: Data([byte ^ 0xff]))
+    }
+
+    func testTableRangesNameTheTableTensorsOnly() throws {
+        let (url, _, tableStart) = try makeTable()
+        let ranges = try Qwen4ExpPLETableRanges.byteRanges(
+            inSnapshot: url.deletingLastPathComponent())
+        XCTAssertEqual(
+            ranges, ["model.safetensors": [tableStart ..< tableStart + Self.tableRows * 80]])
+        XCTAssertEqual(
+            try Qwen4ExpPLETableRanges.byteRanges(
+                inSnapshot: FileManager.default.temporaryDirectory.appendingPathComponent(
+                    UUID().uuidString)), [:])
+    }
+
+    func testRowsAreCheckedAgainstTheVerifiedBlocks() throws {
+        let (url, rows, tableStart) = try makeTable()
+        let ranges = try Qwen4ExpPLETableRanges.byteRanges(
+            inSnapshot: url.deletingLastPathComponent())
+        let verified = try ChunkVerifiedWeightFile.measuring(
+            url: url, blockRanges: ranges["model.safetensors"] ?? [])
+        XCTAssertTrue(
+            verified.file.chunkDigests.blocks.covers(
+                tableStart ..< tableStart + Self.tableRows * 80))
+        let mapped = try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: verified.file)
+        // Row 204 crosses the first block boundary of the file.
+        let wanted = [204, 0, 16_383, 300, 204]
+        XCTAssertEqual(
+            try mapped.rowsUInt32(key: Self.tableKey, rows: wanted), wanted.flatMap { rows[$0] })
+
+        // One byte of row 15000 (past the header's chunk), changed in place after the
+        // verified read and before the table is mapped: a mapping keeps the bytes it
+        // was made with, so the change reaches only a later mapping.
+        try flipByte(url, at: tableStart + 15_000 * 80 + 3)
+        let remapped = try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: verified.file)
+        let block = (tableStart + 15_000 * 80) / WeightFileBlockDigests.defaultBlockSize
+        XCTAssertThrowsError(try remapped.rowsUInt32(key: Self.tableKey, rows: [0, 15_000])) {
+            error in
+            XCTAssertEqual(
+                error as? WeightFileReadError, .blockMismatch(path: url.path, block: block))
+        }
+        // Rows in other blocks still read as verified.
+        XCTAssertEqual(
+            try remapped.rowsUInt32(key: Self.tableKey, rows: [16_383]), rows[16_383])
+    }
+
+    func testRowsWithoutBlockDigestsAreReadThroughTheSource() throws {
+        let (url, rows, tableStart) = try makeTable()
+        let verified = try ChunkVerifiedWeightFile.measuring(url: url)
+        let mapped = try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: verified.file)
+        XCTAssertEqual(try mapped.rowsUInt32(key: Self.tableKey, rows: [5]), rows[5])
+        try flipByte(url, at: tableStart + 900 * 80)
+        verified.file.releaseUntilNextRead()
+        XCTAssertThrowsError(try mapped.rowsUInt32(key: Self.tableKey, rows: [900])) { error in
+            XCTAssertEqual(error as? WeightFileReadError, .chunkMismatch(path: url.path, chunk: 0))
+        }
+    }
+
+    func testAFileThatIsNotTheVerifiedSizeIsRefused() throws {
+        let (url, _, _) = try makeTable()
+        let verified = try ChunkVerifiedWeightFile.measuring(url: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0]))
+        try handle.close()
+        XCTAssertThrowsError(
+            try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: verified.file)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("not the size that was verified"))
+        }
     }
 
     private func makeSafeTensor(
