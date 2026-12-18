@@ -1149,8 +1149,13 @@ def:
         per frame pair, M-RoPE `t = 1` per block) under `UserInput.VideoProcessing.maxFrames`/`maxPixels`;
         `Qwen3VLVideoReferenceLayoutTests` compares it with a golden of Transformers' own processor
         (`scripts/qwen35_video_layout_golden.py`).
+        Media a request breaks is a typed `VLMError`: `mediaPlaceholderMismatch` for placeholders that do not
+        pair with the media (QwenVL, the Qwen timestamped video prompt, Inkling 2), and `videoNotDecodable` /
+        `imageProcessingFailure` for a clip the Qwen video preparation cannot use, on both Qwen processors.
+        `VideoMetadata.isSelfContained` says whether an in-memory video keeps its samples in its own bytes.
       globs:
         - "Libraries/MLXVLM/**"
+        - "changelog.d/media-input-client-errors.md"
         - "changelog.d/qwen3vl-video-reference-layout.md"
         - "scripts/qwen35_video_layout_golden.py"
         - "Tests/MLXLMTests/Idefics3ImageSequenceLengthTests.swift"
