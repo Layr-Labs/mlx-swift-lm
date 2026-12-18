@@ -513,7 +513,13 @@ def:
         Unicode scalar, a call whose end tag the token limit cut is returned) and the rescan after a held
         start-tag prefix turns out to be text. `TokenLoopHandlerTests` compares a JSON call's name and
         arguments.
+        JSON read from generated text nests at most 64 levels, as a d-inference request body does
+        (`GeneratedJSON`, `JSONValue.maximumDecodingDepth`): deeper call text is not read as a call,
+        Gemma 4's strict reader opens at most 63 levels inside a call's arguments, and the bare-key
+        rewrite (`BareKeyJSONParser`) reads at most 64.
       globs:
+        - "changelog.d/generated-json-depth.md"
+        - "Tests/MLXLMTests/Unit/Tool/GeneratedJSONDepthTests.swift"
         - "changelog.d/glm5-tool-grammar-only.md"
         - "changelog.d/held-start-tag-rescan.md"
         - "changelog.d/tool-argument-order.md"

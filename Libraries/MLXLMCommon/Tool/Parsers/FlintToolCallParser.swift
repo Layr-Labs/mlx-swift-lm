@@ -133,9 +133,7 @@ public struct FlintToolCallParser: ToolCallParser, Sendable {
             if previous == ",", scalar == "}" || scalar == "]" { return nil }
             previous = scalar
         }
-        guard
-            let parsed = try? JSONSerialization.jsonObject(
-                with: Data(value.utf8), options: .fragmentsAllowed)
+        guard let parsed = GeneratedJSON.object(from: Data(value.utf8), options: .fragmentsAllowed)
         else { return nil }
         return asSendable(parsed)
     }

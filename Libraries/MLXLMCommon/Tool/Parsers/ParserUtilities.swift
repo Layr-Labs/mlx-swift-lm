@@ -27,8 +27,7 @@ func asSendable(_ value: Any) -> any Sendable {
 /// Deserialize JSON data, returning a Sendable value.
 func deserializeJSON(_ data: Data) -> (any Sendable)? {
     if let value = byteOrderMarkPreservingJSON(data) { return value.sendableValue }
-    guard let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
-    return asSendable(object)
+    return GeneratedJSON.object(from: data).map(asSendable)
 }
 
 /// `JSONSerialization` drops a U+FEFF at the start of every string it reads
@@ -37,7 +36,7 @@ func deserializeJSON(_ data: Data) -> (any Sendable)? {
 /// other, so it keeps the `JSONSerialization` reading.
 func byteOrderMarkPreservingJSON(_ data: Data) -> JSONValue? {
     guard ToolParserFixes.isEnabled, containsByteOrderMark(data),
-        let value = try? JSONDecoder().decode(JSONValue.self, from: data)
+        let value = GeneratedJSON.decoded(JSONValue.self, from: data)
     else { return nil }
     switch value {
     case .array, .object: return value
