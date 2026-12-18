@@ -63,6 +63,7 @@ extension NemotronHModel {
         for (parent, key, value) in updates {
             try parent.update(modules: .unflattened([(key, value)]), verify: .all)
         }
+        invalidateRecurrentStateSpecCache()
     }
 }
 
@@ -108,6 +109,7 @@ extension NemotronHModel {
             try parent.update(modules: .unflattened([(key, value)]), verify: .all)
         }
         refreshSuperFusedSelection()
+        invalidateRecurrentStateSpecCache()
     }
 }
 
@@ -146,6 +148,7 @@ extension NemotronHModel {
     /// layers are untouched. Returns the number of modules switched.
     @discardableResult
     public func setModelOptExecution(_ execution: ModelOptExecution) -> Int {
+        invalidateRecurrentStateSpecCache()
         var count = 0
         for (_, module) in leafModules().flattened() {
             if let projection = module as? ModelOptCalibratedLinear {
@@ -180,6 +183,7 @@ extension NemotronHModel {
     /// (`ModelOptRowExact`); NVFP4 projections run one single-vector product
     /// per row, as routed experts already do under `.rowwise`.
     public func setModelOptRowExactBatches(_ enabled: Bool) {
+        invalidateRecurrentStateSpecCache()
         for (_, module) in namedModules() {
             (module as? ModelOptCalibratedLinear)?.rowExactBatches = enabled
             (module as? NemotronHMoE)?.rowExactBatches = enabled
@@ -190,6 +194,7 @@ extension NemotronHModel {
     /// Super graph prefill uses a fused SSD window kernel by default
     /// (bit-identical to `ssmAttn`); false restores `ssmAttn`.
     public func setModelOptFusedSSD(_ enabled: Bool) {
+        invalidateRecurrentStateSpecCache()
         for (_, module) in namedModules() {
             (module as? NemotronHMamba2Mixer)?.fusedSuperSSD = enabled
         }
@@ -197,6 +202,7 @@ extension NemotronHModel {
 
     /// Selects the accumulation of graph products with many rows (prefill).
     public func setModelOptAccumulation(_ accumulation: ModelOptAccumulation) {
+        invalidateRecurrentStateSpecCache()
         for (_, module) in leafModules().flattened() {
             (module as? ModelOptCalibratedLinear)?.accumulation = accumulation
             (module as? ModelOptNVFP4SwitchLinear)?.accumulation = accumulation

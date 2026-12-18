@@ -300,4 +300,105 @@ struct Gemma4UnifiedTests {
         }
         #expect(output.logits.shape == [1, 6, 32])
     }
+
+    @Test("Gemma4 Unified cached-prefix media prefill keeps bidirectional vision overlay")
+    func cachedPrefixMediaOverlayMatchesOffsetZero() throws {
+        let config = try decodeConfig(
+            """
+            {
+              "model_type": "gemma4_unified",
+              "vocab_size": 32,
+              "image_token_id": 31,
+              "audio_token_id": 30,
+              "video_token_id": 29,
+              "text_config": {
+                "model_type": "gemma4_unified_text",
+                "hidden_size": 8,
+                "num_hidden_layers": 1,
+                "intermediate_size": 16,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "num_global_key_value_heads": 1,
+                "head_dim": 8,
+                "global_head_dim": 8,
+                "vocab_size": 32,
+                "vocab_size_per_layer_input": 32,
+                "num_kv_shared_layers": 0,
+                "hidden_size_per_layer_input": 0,
+                "sliding_window": 8,
+                "sliding_window_pattern": 1,
+                "attention_k_eq_v": true,
+                "use_double_wide_mlp": false,
+                "layer_types": ["full_attention"],
+                "tie_word_embeddings": true
+              },
+              "vision_config": {
+                "model_type": "gemma4_unified_vision",
+                "patch_size": 2,
+                "pooling_kernel_size": 2,
+                "model_patch_size": 4,
+                "mm_embed_dim": 8,
+                "mm_posemb_size": 4,
+                "num_soft_tokens": 4,
+                "output_proj_dims": 8
+              },
+              "audio_config": null
+            }
+            """)
+        let model = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            Gemma4Unified(config)
+        }
+        let pixels = MLXArray.zeros([1, 4, 48], dtype: .float32)
+        let positionIds = MLXArray.zeros([1, 4, 2], dtype: .int32)
+        let prefixTokens = MLXArray([0, 2, 3]).reshaped(1, 3)
+        let suffixTokens = MLXArray([31, 31, 31, 31, 1]).reshaped(1, 5)
+        let fullTokens = concatenated([prefixTokens, suffixTokens], axis: 1)
+
+        let fullInput = LMInput(
+            text: .init(tokens: fullTokens),
+            image: .init(pixels: pixels, positionIds: positionIds)
+        )
+        let fullCache = try model.newCache(parameters: nil)
+        let fullResult = try model.prepare(
+            fullInput, cache: fullCache, state: nil, prefill: .init())
+        guard case .logits(let fullOutput) = fullResult else {
+            Issue.record("Expected Gemma4Unified.prepare to return logits")
+            return
+        }
+        eval(fullOutput.logits)
+
+        let cached = try model.newCache(parameters: nil)
+        let prefixInput = LMInput(tokens: prefixTokens)
+        let prefixResult = try model.prepare(
+            prefixInput, cache: cached, state: nil, prefill: .init())
+        guard case .logits(let prefixOutput) = prefixResult else {
+            Issue.record("Expected Gemma4Unified.prepare to return logits")
+            return
+        }
+        eval(prefixOutput.logits)
+        #expect(cached.map { $0.offset } == [3])
+
+        let suffixInput = LMInput(
+            text: .init(tokens: suffixTokens),
+            image: .init(pixels: pixels, positionIds: positionIds)
+        )
+        let cachedResult = try model.prepare(
+            suffixInput, cache: cached, state: nil, prefill: .init())
+        guard case .logits(let cachedOutput) = cachedResult else {
+            Issue.record("Expected Gemma4Unified.prepare to return logits")
+            return
+        }
+        eval(cachedOutput.logits)
+        #expect(cached.map { $0.offset } == [8])
+
+        let reference = fullOutput.logits[0..., 3..., 0...].asType(.float32)
+        let actual = cachedOutput.logits.asType(.float32)
+        #expect(actual.shape == [1, 5, 32])
+        let diff = abs(reference - actual).max()
+        eval(diff)
+        #expect(
+            diff.item(Float.self) < 1e-4,
+            "Cached-prefix media logits differ from the offset-0 reference by \(diff.item(Float.self))."
+        )
+    }
 }

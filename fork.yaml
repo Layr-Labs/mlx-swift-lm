@@ -249,6 +249,7 @@ def:
             - "changelog.d/prefix-checkpoint-concurrent-row-decode.md"
             - "changelog.d/checkpoint-row-decode-test-coverage.md"
             - "changelog.d/cbv2-long-prefix-checkpoint-manifests.md"
+            - "changelog.d/terminal-generated-checkpoint.md"
             - "changelog.d/gemma-historical-prefill-grid.md"
             - "Tests/MLXLMTests/CompleteCheckpointLongPrefixTests.swift"
             - "docs/prefix-checkpoint-retention.md"
@@ -356,6 +357,7 @@ def:
             - "Tests/MLXLMTests/Integration/ContinuousBatchingV2/CBv2ReasoningBudgetNativeMiMoTests.swift"
             - "Tests/MLXLMTests/DeadlineAdmission/**"
             - "Tests/MLXLMTests/Paged*"
+            - "Tests/MLXLMTests/RectangularReservationTests.swift"
             - "Tests/MLXLMTests/Native*Checkpoint*"
             - "Tests/MLXLMTests/HistoricalWindow*"
             - "Tests/MLXLMTests/GemmaHistoricalPrefillGridTests.swift"
@@ -416,6 +418,8 @@ def:
         `StopStringFilterUnicodeEdgeTests`).
       globs:
         - "Libraries/MLXLMCommon/*.swift"
+        - "changelog.d/residual-rmsnorm-m4-opt-in.md"
+        - "Tests/MLXLMTests/ResidualRMSNormM4GateTests.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
@@ -658,6 +662,8 @@ def:
             - "changelog.d/gemma4-lattice-decode.md"
             - "changelog.d/gemma4-sorted-feedforward.md"
             - "changelog.d/gemma4-width3-feedforward.md"
+            - "changelog.d/gemma4-mtp-batched-attention-opt-in.md"
+            - "changelog.d/sota-gemma4-ttft-tps.md"
             - "changelog.d/exact-fused-norms.md"
             - "changelog.d/exact-fused-attention-prologue.md"
             - "Tests/MLXLMTests/Gemma4*.swift"
@@ -863,7 +869,34 @@ def:
             The seam binds segment pages in place only when each page's local index fits the 24 bits of its
             table entry; otherwise the call reads the gathered copy. The grouped expert row and pair knobs
             (`DARKBLOOM_INKLING2_EXPERT_GROUP_ROWS`, `_FROM`, `_TILE_AT`, `_UP_ROWS`) ignore values outside
-            their ranges. The image processor refuses a request of more than 64 images before it decodes
+            their ranges. Prefill uses M5-gated Metal 4 NAX MoE/GEMM/router kernels (`isNAXAvailable`,
+            0-ULP GPU-verified `deqFast`, opt-in default-off `RegNax` repacked expert cache via
+            `DARKBLOOM_INKLING2_MOE_PREFILL_REGNAX=1`), `<= 24 KB` TG-capped M1–M4 fallback tiles,
+            fused prefill stage/residual/projection kernels, unified `Inkling2Env` switch parsing,
+            and last-visit prompt-tail pruning on `cbv2RecurrentPrefill`, with production kill
+            switches (`DARKBLOOM_INKLING2_NAX_PREFILL=0`, `DARKBLOOM_INKLING2_STAGE_FUSION=0`,
+            `DARKBLOOM_INKLING2_EXACT_ROUTER=0`, `DARKBLOOM_INKLING2_PROMPT_TAIL=0`,
+            `DARKBLOOM_INKLING2_EXACT_WEIGHT_CACHE=0`) and weight-cache invalidation on model teardown.
+            Decode uses opt-in GPU-verified `0-ULP` lossless codecs (`DARKBLOOM_INKLING2_LOSSLESS_CODEC=1`;
+            `Inkling2BytesProjection` 12-bit BF16 window, `Inkling2NVFP4Scales5` `SC5_MODE6` + expert
+            weight tiles, `Inkling2MXPlane` MXFP8 `SC3` via `DARKBLOOM_INKLING2_MX_PLANE`), opt-in
+            BF16 SwiGLU LUT (`DARKBLOOM_INKLING2_LUT_SWIGLU=1`, default off), 8-simdgroup split-phase
+            paged attention (`fused8Body`/`split8Body`/`sequential8Body`/`fused8PrepBody` with
+            `w21RingBias` bounded to `extent == 1024, 64 <= l <= 1024`), fused decode layers with
+            slot/request-scoped `prevExpertIdsBySlot` tenant isolation (per-sequence prefill eviction),
+            `<= 24 KB` non-NAX TG caps, production switches (`DARKBLOOM_INKLING2_LOSSLESS_CODEC`,
+            `DARKBLOOM_INKLING2_MX_PLANE`, `DARKBLOOM_INKLING2_LUT_SWIGLU`,
+            `DARKBLOOM_INKLING2_PAGED8=0`, `DARKBLOOM_INKLING2_PREFILL_OGATE_FUSED=0`,
+            `DARKBLOOM_INKLING2_ROUTER_MMA_BURST=0`), and full codec + LUT cache eviction on
+            `invalidateDecodeProjections()` / `deinit`. Certified unembedding uses LM16-g32 int4 +
+            warp-blocked/int8 + fused Stage 1/1.5/2/3 kernels (`<= 24 KB` non-NAX TG cap verified
+            directly from live MSL declarations) and an opt-in M5-gated deterministic 4-SG NAX
+            `H256 + 4D-SignSym` Stage 1 (`DARKBLOOM_INKLING2_CERTIFIED_NAX=1`, default OFF;
+            `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` disables the certified head). Layer-0 vocabulary
+            precompute (`prepareFirstVisit()` + DSpark `prepareSeedTable(_:)`) is default OFF
+            (opt-in `DARKBLOOM_INKLING2_L0_PRECOMPUTE=1`, RAM-gated to `>= 96 GiB` hosts, GPU `0-ULP`
+            self-checked against `target.dsparkNormedEmbedding`, and evicted on
+            `invalidateDecodeProjections()` / `deinit`). The image processor refuses a request of more than 64 images before it decodes
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
@@ -909,6 +942,10 @@ def:
             - "Libraries/MLXLLM/Models/Qwen4Exp*.swift"
             - "changelog.d/qwen4-ple-residency.md"
             - "changelog.d/qwen4-a3b-fast-paths.md"
+            - "changelog.d/qwen4-concurrent-mtp.md"
+            - "changelog.d/qwen4-long-context-scaling.md"
+            - "changelog.d/qwen4-ms-cache-hits.md"
+            - "changelog.d/qwen4-text-position-scope.md"
             - "changelog.d/qwen4-a3b-reserved-token-mask.md"
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
@@ -984,6 +1021,7 @@ def:
             - "Libraries/MLXLLM/LLMModelFactory.swift"
             - "Tests/MLXLMTests/NemotronH*.swift"
             - "changelog.d/nemotron35-*.md"
+            - "changelog.d/deepseek-v4-indexer-nax-opt-in.md"
             - "Tests/MLXLMTests/DeepseekV4*.swift"
             - "Tests/MLXLMTests/LFM2MoESigmoidRoutingTests.swift"
             - "Tests/MLXLMTests/LFM2MoECausalMaskTests.swift"

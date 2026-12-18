@@ -3,6 +3,33 @@
 import Foundation
 import MLXLMCommon
 
+/// Content-free categories for a completed answer that failed validation.
+public enum ResponseFormatFailureRule: String, Sendable {
+    case syntax, fence, type, required, length, `enum`, other
+
+    init(reason: String, text: String) {
+        switch reason {
+        case "model output was not valid JSON":
+            self = text.drop(while: { $0.isWhitespace }).hasPrefix("```") ? .fence : .syntax
+        case "response_format json_object requires a JSON object",
+            "value does not match any schema type":
+            self = .type
+        case "string is shorter than schema minLength", "string is longer than schema maxLength":
+            self = .length
+        case "value is not one of the schema enum values", "value does not match schema const":
+            self = .enum
+        default:
+            if reason.hasPrefix("required property '") {
+                self = .required
+            } else if reason.hasPrefix("value does not match schema type '") {
+                self = .type
+            } else {
+                self = .other
+            }
+        }
+    }
+}
+
 public enum OpenAIResponseFormatSupport {
     public static func preparedRequest(_ request: OpenAIChatCompletionRequest) throws
         -> OpenAIChatCompletionRequest
@@ -32,11 +59,62 @@ public enum OpenAIResponseFormatSupport {
 
         let decoded = try decodeJSONCandidate(
             from: content, rootMustBeObject: responseFormat.type == .jsonObject)
+        try validate(decoded.value, for: responseFormat)
+        return decoded.text
+    }
+
+    /// Validate the assistant channel as delivered, without extracting a JSON substring.
+    static func validateAssistantText(
+        _ text: String, for format: OpenAIResponseFormat?, hasToolCalls: Bool
+    ) throws {
+        guard let format, format.requiresJSONOutput, !hasToolCalls || !text.isEmpty else { return }
+        guard hasStrictJSONDelimiters(text),
+            let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+        else {
+            throw MLXOpenAIServiceError.invalidResponseFormatOutput(
+                "model output was not valid JSON")
+        }
+        try validate(value, for: format)
+    }
+
+    /// Foundation accepts trailing commas and a leading BOM. Reject both on the
+    /// wire (RFC 8259 §8.1); leave the rest of the grammar to JSONDecoder.
+    private static func hasStrictJSONDelimiters(_ text: String) -> Bool {
+        var quoted = false
+        var escaped = false
+        var afterComma = false
+        for scalar in text.unicodeScalars {
+            if quoted {
+                if escaped {
+                    escaped = false
+                } else if scalar == "\\" {
+                    escaped = true
+                } else if scalar == "\"" {
+                    quoted = false
+                }
+                continue
+            }
+            switch scalar {
+            case " ", "\t", "\r", "\n": continue
+            case "\u{FEFF}", "\0": return false
+            case "\"": quoted = true
+            case "}", "]":
+                if afterComma { return false }
+            default: break
+            }
+            afterComma = scalar == ","
+        }
+        return true
+    }
+
+    private static func validate(_ value: JSONValue, for responseFormat: OpenAIResponseFormat)
+        throws
+    {
         switch responseFormat.type {
         case .text:
-            return content
+            return
         case .jsonObject:
-            guard case .object = decoded.value else {
+            guard case .object = value else {
                 throw MLXOpenAIServiceError.invalidResponseFormatOutput(
                     "response_format json_object requires a JSON object"
                 )
@@ -47,10 +125,8 @@ public enum OpenAIResponseFormatSupport {
                     "response_format json_schema requires a json_schema payload"
                 )
             }
-            try JSONSchemaSubsetValidator.validate(decoded.value, schema: schema.schema)
+            try JSONSchemaSubsetValidator.validate(value, schema: schema.schema)
         }
-
-        return decoded.text
     }
 
     private static func instruction(for responseFormat: OpenAIResponseFormat) throws -> String {
@@ -135,6 +211,9 @@ private struct JSONSchemaSubsetValidator {
             throw invalid("value does not match schema const")
         }
 
+        // The provider's grammar admits null for OpenAPI nullable types. Keep
+        // enum and const binding even when the type admits null.
+        if value == .null, object["nullable"] == .bool(true) { return }
         if let typeValue = object["type"] {
             try validateType(value, typeValue: typeValue)
         }

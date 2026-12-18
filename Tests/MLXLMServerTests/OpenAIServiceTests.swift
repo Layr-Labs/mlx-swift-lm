@@ -410,10 +410,10 @@ struct OpenAIServiceTests {
         #expect(!joined.contains("</think>"))
     }
 
-    @Test("JSON object response format injects instructions and returns normalized JSON")
-    func jsonObjectResponseFormatInjectsInstructionsAndNormalizesJSON() async throws {
+    @Test("JSON object response format injects instructions and returns valid JSON")
+    func jsonObjectResponseFormatInjectsInstructionsAndValidatesJSON() async throws {
         let engine = ScriptedServerEngine(events: [
-            .content("```json\n{\"city\":\"San Francisco\"}\n```"),
+            .content(#"{"city":"San Francisco"}"#),
             .info(.init(promptTokens: 8, completionTokens: 4)),
         ])
         let service = MLXOpenAIService(engine: engine)
@@ -475,7 +475,7 @@ struct OpenAIServiceTests {
         )
         let service = MLXOpenAIService(
             engine: ScriptedServerEngine(events: [
-                .content(#"Here is the object: {"city":"San Francisco"}"#),
+                .content(#"{"city":"San Francisco"}"#),
                 .info(.init(promptTokens: 8, completionTokens: 4)),
             ])
         )

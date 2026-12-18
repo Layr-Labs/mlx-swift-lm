@@ -361,8 +361,9 @@ final class PagedKVGroup {
         guard imported.segmentIDs.count == sourceIDs.count else {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
         }
-        var pageMap: [Int32: Int32] = [:]
         var importedBytes = 0
+        var pairs: [(old: Range<Int>, new: Range<Int>)] = []
+        pairs.reserveCapacity(sourceIDs.count)
         for (old, new) in zip(sourceIDs, imported.segmentIDs) {
             let oldRange = source.layout.range(old)
             let newRange = imported.layout.range(new)
@@ -370,9 +371,36 @@ final class PagedKVGroup {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
             importedBytes += source.segments[old]!.allocatedBytes
-            for (oldPage, newPage) in zip(oldRange.dropFirst(), newRange.dropFirst()) {
-                pageMap[Int32(oldPage)] = Int32(newPage)
+            pairs.append((oldRange, newRange))
+        }
+        // Fast path: source.pages is emitted in ascending segment/page order by
+        // PagedCheckpointStorage. Validate and rebase it in one linear pass
+        // without a full [Int32: Int32] page map; malformed or out-of-order
+        // manifests fall back to the exact dictionary validation below.
+        var rebased: [Int32]? = nil
+        if !pairs.isEmpty || source.pages.isEmpty {
+            var mapped: [Int32] = []
+            mapped.reserveCapacity(source.pages.count)
+            var pairIndex = 0
+            var valid = true
+            for page in source.pages {
+                let old = Int(page)
+                while pairIndex < pairs.count && old >= pairs[pairIndex].old.upperBound {
+                    pairIndex += 1
+                }
+                guard pairIndex < pairs.count else {
+                    valid = false
+                    break
+                }
+                let pair = pairs[pairIndex]
+                guard old > pair.old.lowerBound, old < pair.old.upperBound else {
+                    valid = false
+                    break
+                }
+                mapped.append(
+                    Int32(old - pair.old.lowerBound + pair.new.lowerBound))
             }
+            if valid { rebased = mapped }
         }
         let (promised, overflow) = pagesReserved.addingReportingOverflow(additionalReservedPages)
         guard !overflow else { throw CBv2CompleteCheckpointError.invalidManifest }
@@ -386,16 +414,30 @@ final class PagedKVGroup {
             guard !overflow else { throw CBv2CompleteCheckpointError.invalidManifest }
             physical = next
         }
-        return ImportPlan(
-            layout: grown.layout, importedIDs: imported.segmentIDs, sourceIDs: sourceIDs,
-            growthIDs: grown.segmentIDs, physicalBytes: physical,
-            additionalReservedPages: additionalReservedPages,
-            pages: try source.pages.map {
+        let pages: [Int32]
+        if let rebased {
+            pages = rebased
+        } else {
+            var pageMap: [Int32: Int32] = [:]
+            for pair in pairs {
+                for (oldPage, newPage) in zip(
+                    pair.old.dropFirst(), pair.new.dropFirst())
+                {
+                    pageMap[Int32(oldPage)] = Int32(newPage)
+                }
+            }
+            pages = try source.pages.map {
                 guard let page = pageMap[$0] else {
                     throw CBv2CompleteCheckpointError.invalidManifest
                 }
                 return page
-            })
+            }
+        }
+        return ImportPlan(
+            layout: grown.layout, importedIDs: imported.segmentIDs, sourceIDs: sourceIDs,
+            growthIDs: grown.segmentIDs, physicalBytes: physical,
+            additionalReservedPages: additionalReservedPages,
+            pages: pages)
     }
 
     /// All replacement dictionaries, tables and free queues are prepared
@@ -486,11 +528,65 @@ final class PagedKVGroup {
     func trimSegments(
         retainingUpTo budget: inout Int, willRetire: (PagedKVPageHandle) -> Void
     ) -> Bool {
-        guard segmentLayout != nil else { return false }
+        var noCachedBudget = 0
+        return trimSegments(
+            retainingUpTo: &budget, preservingCachedUpTo: &noCachedBudget,
+            isCached: nil, willRetire: willRetire
+        ).dropped
+    }
+
+    /// Same retirement, additionally keeping free segments that hold cached
+    /// prefix pages committed up to `cachedBudget` (lowest segment index first
+    /// so shared root segments survive ahead of newer suffixes).
+    /// Returns whether any backing was dropped and the bytes of idle cached
+    /// segments kept committed.
+    @discardableResult
+    func trimSegments(
+        retainingUpTo budget: inout Int,
+        preservingCachedUpTo cachedBudget: inout Int,
+        isCached: ((PagedKVPageHandle) -> Bool)?,
+        willRetire: (PagedKVPageHandle) -> Void
+    ) -> (dropped: Bool, keptCachedBytes: Int) {
+        guard segmentLayout != nil else { return (false, 0) }
         var remaining = committedUsablePages
         var dropped = false
+        var keptCachedBytes = 0
+        var preservedCachedIndices: Set<Int> = []
+
+        if let isCached, cachedBudget > 0 {
+            var trimmableCached: [(index: Int, usable: Int, bytes: Int)] = []
+            var freeUsableAfterUncachedTrim = remaining
+            for index in segments.keys.sorted(by: >) {
+                guard let segment = segments[index] else { continue }
+                let usable = segment.pages.count - 1
+                let pages = segment.pages.dropFirst()
+                guard pages.allSatisfy({ refCounts[$0] == 0 }) else { continue }
+                if pages.contains(where: { isCached(currentHandle(Int32($0))) }) {
+                    trimmableCached.append((index, usable, segment.allocatedBytes))
+                } else if freeUsableAfterUncachedTrim - usable >= pagesReserved {
+                    freeUsableAfterUncachedTrim -= usable
+                }
+            }
+            var nonCachedRemaining =
+                freeUsableAfterUncachedTrim - trimmableCached.reduce(0) { $0 + $1.usable }
+            for entry in trimmableCached.reversed() {
+                if nonCachedRemaining < pagesReserved {
+                    // Already pinned by `pagesReserved` — keep without spending `cachedBudget`.
+                    nonCachedRemaining += entry.usable
+                    preservedCachedIndices.insert(entry.index)
+                } else if entry.bytes <= cachedBudget {
+                    cachedBudget -= entry.bytes
+                    keptCachedBytes += entry.bytes
+                    preservedCachedIndices.insert(entry.index)
+                }
+            }
+            budget = max(0, budget - keptCachedBytes)
+        }
+
         for index in segments.keys.sorted(by: >) {
-            guard let segment = segments[index] else { continue }
+            guard !preservedCachedIndices.contains(index),
+                let segment = segments[index]
+            else { continue }
             let usable = segment.pages.count - 1
             guard remaining - usable >= pagesReserved else { continue }
             let pages = segment.pages.dropFirst()
@@ -514,7 +610,7 @@ final class PagedKVGroup {
                 dropped = true
             }
         }
-        return dropped
+        return (dropped, keptCachedBytes)
     }
 
     func releaseRetainedSegments() {

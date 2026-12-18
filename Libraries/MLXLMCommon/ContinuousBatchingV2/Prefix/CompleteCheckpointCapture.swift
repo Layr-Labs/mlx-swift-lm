@@ -21,6 +21,16 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     /// whatever 256-token-aligned range ends land. Engine-queue owned, created with a request's
     /// first staged checkpoint and removed with its staged list.
     var retentions: [CBv2RequestID: CBv2CheckpointRetention] = [:]
+    /// Rolling terminal generated-token captures, newest last, kept beside
+    /// prompt retention so a terminal boundary never displaces a prompt
+    /// checkpoint. At most two: a refused deepest publication still leaves the
+    /// one below it eligible to write.
+    var terminalPositions: [CBv2RequestID: [Int]] = [:]
+    /// Test seam; production reads `CBv2TerminalGeneratedCheckpoint.enabled`.
+    var terminalGeneratedEnabledOverride: Bool?
+    var terminalGeneratedEnabled: Bool {
+        terminalGeneratedEnabledOverride ?? CBv2TerminalGeneratedCheckpoint.enabled
+    }
     /// Staged window copies share the slot's ordinary admission ceiling
     /// (`AdmissionV2.reserveTransient`). Over 1/16 of that capacity a donor
     /// gives up its first, then its fork target, and always keeps its rolling
@@ -69,6 +79,10 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     var inFlightHistoricalBytes = 0
     var historicalCheckpointStrideTokens = CBv2RecurrentCheckpointGeometry
         .historicalCheckpointStrideTokens
+    /// Test seam: counts how many times `manifestFits` fell through to exact
+    /// `storageEncoding()` instead of deciding via a conservative bound.
+    var manifestFitsExactEncodeCountForTesting = 0
+    var useManifestBounds: Bool
     // Deterministic native construction/evaluation fault seam, engine-queue
     // only. Production always uses the ordinary private historical owner.
     var makeHistoricalWindow: (PagedSequenceKV, Int, AdmissionV2) throws -> CBv2HistoricalWindow = {
@@ -114,6 +128,10 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     init(codec: CBv2CompleteCheckpointCodec, store: any CBv2CompletePrefixCache) {
         self.codec = codec
         self.store = store
+        useManifestBounds =
+            CBv2CheckpointStoragePolicy(
+                modelType: codec.qwen4Geometries.first?.storageModelType
+            ).manifestBounds
     }
 
     func setPublicationHandler(_ handler: (@Sendable (CBv2RequestID, [Int]) -> Void)?) {
@@ -145,6 +163,10 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
 
     func hasCheckpoints(requestID: CBv2RequestID) -> Bool {
         staged[requestID]?.isEmpty == false
+    }
+
+    func hasTerminalCheckpoint(requestID: CBv2RequestID) -> Bool {
+        terminalPositions[requestID]?.isEmpty == false
     }
 
     /// The retention verdicts for this request so far, or a fresh plan when
@@ -192,9 +214,11 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         hintTokens: Int? = nil, resumedAt: Int = 0,
         nativeWork: CBv2NativeCompletePrefixWork? = nil,
-        prefix: CBv2CheckpointManifestPrefix? = nil
+        prefix: CBv2CheckpointManifestPrefix? = nil,
+        terminalGenerated: Bool = false
     ) -> [MLXArray] {
-        guard codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
+        guard !terminalGenerated || codec.historicalPrefillPolicy == .ordinary,
+            codec.contiguousLayout == nil, !codec.isNativePagedHistorical,
             !codec.historicalRecurrent, !isClosed,
             position > 1, chunkSize > 1,
             CBv2RecurrentCheckpointGeometry.isRecurrentBoundary(position, chunkSize: chunkSize),
@@ -273,6 +297,22 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
             let captured = CBv2CapturedCompleteCheckpoint(
                 checkpoint: checkpoint, reservation: reservation, captureWork: nativeWork)
             try nativeWork?.retain(arrays: checkpoint.evaluationRoots, owners: [captured])
+            if terminalGenerated {
+                var kept = terminalPositions[requestID] ?? []
+                var checkpoints = staged[requestID] ?? []
+                if kept.count >= 2 {
+                    let oldest = kept.removeFirst()
+                    if let index = checkpoints.firstIndex(where: { $0.position == oldest }) {
+                        let previous = checkpoints.remove(at: index)
+                        retireCaptured(previous, requestID: requestID)
+                    }
+                }
+                checkpoints.append(captured)
+                staged[requestID] = checkpoints
+                kept.append(position)
+                terminalPositions[requestID] = kept
+                return checkpoint.evaluationRoots
+            }
             var verdicts = self.retention(
                 requestID: requestID, stride: nil, hintTokens: hintTokens, resumedAt: resumedAt)
             let retired = Set(verdicts.commit(position))
@@ -301,6 +341,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         completion: @escaping @Sendable () -> Void
     ) -> Bool {
         retentions.removeValue(forKey: requestID)
+        terminalPositions.removeValue(forKey: requestID)
         guard let captures = staged.removeValue(forKey: requestID) else { return false }
         if let nativeWork {
             do {
@@ -341,12 +382,14 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         // a later request can diverge before that deeper endpoint.
         var captures = staged.removeValue(forKey: intent.requestID) ?? []
         retentions.removeValue(forKey: intent.requestID)
+        terminalPositions.removeValue(forKey: intent.requestID)
         captures.sort { ($0.position ?? 0) > ($1.position ?? 0) }
         if let nativeWork {
             do {
                 try nativeWork.retain(arrays: captures.flatMap(\.evaluationRoots), owners: captures)
             } catch { return }
         }
+        let tokens = intent.confirmedTokens ?? intent.tokens
         var exports: [CBv2CompleteCheckpointExport] = []
         if !intent.allowsCompletePublication {
             for capture in captures {
@@ -360,15 +403,15 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                     if let checkpoint = capture.contiguous {
                         source = try checkpoint.export(
                             codec: codec, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else if let checkpoint = capture.historical {
                         source = try codec.exportHistorical(
                             checkpoint: checkpoint, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else if let checkpoint = capture.checkpoint {
                         source = try codec.export(
                             checkpoint: checkpoint, state: state,
-                            tokens: intent.tokens, cacheSalt: intent.cacheSalt)
+                            tokens: tokens, cacheSalt: intent.cacheSalt)
                     } else {
                         throw CBv2CompleteCheckpointError.incompatibleCheckpoint
                     }
@@ -386,17 +429,17 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                 if let checkpoint = capture.contiguous {
                     exports.append(
                         try checkpoint.export(
-                            codec: codec, state: state, tokens: intent.tokens,
+                            codec: codec, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else if let checkpoint = capture.historical {
                     exports.append(
                         try codec.exportHistorical(
-                            checkpoint: checkpoint, state: state, tokens: intent.tokens,
+                            checkpoint: checkpoint, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else if let checkpoint = capture.checkpoint {
                     exports.append(
                         try codec.export(
-                            checkpoint: checkpoint, state: state, tokens: intent.tokens,
+                            checkpoint: checkpoint, state: state, tokens: tokens,
                             cacheSalt: intent.cacheSalt))
                 } else {
                     continue
@@ -427,7 +470,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
         let hasExports = !exports.isEmpty
         let batch = CBv2CompleteCheckpointPublication(
             captures: captures, exports: exports, receiptID: intent.receiptID,
-            tokens: intent.tokens, cacheSalt: intent.cacheSalt,
+            tokens: tokens, cacheSalt: intent.cacheSalt,
             nativeWork: nativeWork, onRetired: onRetired, completion: completion)
         queue.async { [self] in
             if let nativeWork {
@@ -664,13 +707,82 @@ extension CBv2CompleteCheckpointCapture {
     /// boundary the store would refuse must not be kept in place of one it
     /// would write. Without a prefix (callers that predate it) nothing is
     /// checked.
+    ///
+    /// Only the loose unpacked bound is constant in token count. Packed and
+    /// tight unpacked bounds scan the prefix once without copying it. Encode
+    /// exactly when the bound is unavailable, disabled or inconclusive.
     func manifestFits(
         position: Int, chunkSize: Int, prefix: CBv2CheckpointManifestPrefix?,
         descriptors: [CBv2CheckpointTensorDescriptor],
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
     ) -> Bool {
         guard let prefix else { return true }
-        guard position <= prefix.tokens.count else { return false }
+        guard position >= 0, position <= prefix.tokens.count else { return false }
+        let limit = store.maximumManifestBytes
+        guard limit > 0 else { return false }
+        let packsTokens = CBv2CompleteCheckpointManifest.packsPrefixTokens(
+            backendLayout: codec.backendLayout, position: position)
+        let metadataBound =
+            useManifestBounds
+            ? manifestMetadataUpperBoundBytes(
+                position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
+                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+            : nil
+        if !packsTokens, let metadataBound,
+            let worstTokenBytes = Self.checkedMultiply(position, 21),
+            let tokenFieldBound = Self.checkedAdd(18, worstTokenBytes),
+            let o1Bound = Self.checkedAdd(metadataBound, tokenFieldBound),
+            o1Bound <= limit
+        {
+            return true
+        }
+        if let metadataBound {
+            if packsTokens {
+                guard position > 0,
+                    position <= CBv2CompleteCheckpointManifest.maximumEncodedBytes / 2
+                else { return false }
+                var minToken = prefix.tokens[0]
+                var maxToken = minToken
+                for idx in 1 ..< position {
+                    let token = prefix.tokens[idx]
+                    if token < minToken { minToken = token }
+                    if token > maxToken { maxToken = token }
+                }
+                guard minToken >= 0, maxToken <= Int(Int32.max) else { return false }
+                let bitWidth = max(1, Int.bitWidth - maxToken.leadingZeroBitCount)
+                if let totalBits = Self.checkedMultiply(position, bitWidth),
+                    let paddedBits = Self.checkedAdd(totalBits, 7)
+                {
+                    let rawBytes = paddedBits / 8
+                    if let base64Groups = Self.checkedAdd(rawBytes, 2).map({ $0 / 3 }),
+                        let base64Bytes = Self.checkedMultiply(base64Groups, 4),
+                        let tokenFieldBytes = Self.checkedAdd(48, base64Bytes),
+                        let tightBound = Self.checkedAdd(metadataBound, tokenFieldBytes),
+                        tightBound <= limit
+                    {
+                        return true
+                    }
+                }
+            } else if position > 0 {
+                var minToken = prefix.tokens[0]
+                var maxToken = minToken
+                for idx in 1 ..< position {
+                    let token = prefix.tokens[idx]
+                    if token < minToken { minToken = token }
+                    if token > maxToken { maxToken = token }
+                }
+                let perTokenBytes =
+                    max(Self.decimalByteWidth(minToken), Self.decimalByteWidth(maxToken)) + 1
+                if let tokenArrayBytes = Self.checkedMultiply(position, perTokenBytes),
+                    let tokenFieldBytes = Self.checkedAdd(18, tokenArrayBytes),
+                    let tightBound = Self.checkedAdd(metadataBound, tokenFieldBytes),
+                    tightBound <= limit
+                {
+                    return true
+                }
+            }
+        }
+        manifestFitsExactEncodeCountForTesting += 1
         var manifest = CBv2CompleteCheckpointManifest(
             identity: codec.identity, position: position, chunkSize: chunkSize,
             prefixTokens: Array(prefix.tokens.prefix(position)), cacheSalt: prefix.cacheSalt,
@@ -685,6 +797,97 @@ extension CBv2CompleteCheckpointCapture {
             checkpointNativeDTypes: codec.checkpointNativeDTypes)
         manifest.historicalPrefillGrid = codec.historicalPrefillGrid
         guard let encoded = try? manifest.storageEncoding() else { return false }
-        return encoded.count <= store.maximumManifestBytes
+        return encoded.count <= limit
+    }
+
+    /// Token-count-independent upper bound on non-token fields of the manifest's
+    /// JSON `storageEncoding()`. Returns nil on arithmetic overflow so callers
+    /// fall back to exact encoding.
+    func manifestMetadataUpperBoundBytes(
+        position: Int, cacheSalt: String?, descriptors: [CBv2CheckpointTensorDescriptor],
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
+    ) -> Int? {
+        // Outer `{}` (2) + `schemaVersion` (37) + `position` (32) + `chunkSize` (33)
+        // + `identity` fixed keys/punctuation (89) + `backendLayout` key/comma (17)
+        // + `tensors` key/brackets/comma (13).
+        var total = 223
+        func add(_ bytes: Int?) -> Bool {
+            guard let bytes, let next = Self.checkedAdd(total, bytes) else { return false }
+            total = next
+            return true
+        }
+        guard add(Self.jsonStringUpperBound(codec.identity.buildID)),
+            add(Self.jsonStringUpperBound(codec.identity.modelAggregateHash)),
+            add(Self.jsonStringUpperBound(codec.identity.numericsFingerprint)),
+            add(Self.jsonStringUpperBound(codec.identity.promptContractID)),
+            add(Self.jsonStringUpperBound(codec.backendLayout))
+        else { return nil }
+        if codec.historicalPrefillGrid != nil, !add(45) { return nil }
+        if let cacheSalt {
+            guard add(13), add(Self.jsonStringUpperBound(cacheSalt)) else { return nil }
+        }
+        if let assistantCodecID = mediaTargetOnly ? nil : codec.assistant?.prefixCheckpointCodecID {
+            guard add(20), add(Self.jsonStringUpperBound(assistantCodecID)) else { return nil }
+        }
+        if let mediaIdentity {
+            guard let groups = Self.checkedAdd(mediaIdentity.digest.count, 2).map({ $0 / 3 }),
+                let base64Bytes = Self.checkedMultiply(groups, 4),
+                add(31), add(base64Bytes)
+            else { return nil }
+        }
+        if mediaTargetOnly, !add(23) { return nil }
+        if let glm5NextState = codec.glm5NextLayout?.state(position: position) {
+            guard add(285) else { return nil }
+            for layer in glm5NextState.recurrentLayers {
+                guard
+                    let dims = Self.checkedAdd(
+                        layer.convolutionShape.count, layer.recurrentShape.count),
+                    let shapeBytes = Self.checkedMultiply(dims, 21),
+                    add(78), add(shapeBytes)
+                else { return nil }
+            }
+        }
+        if codec.checkpointQuantization != nil, !add(256) { return nil }
+        if let dtypes = codec.checkpointNativeDTypes {
+            guard add(28), add(Self.checkedMultiply(dtypes.count, 11)) else { return nil }
+        }
+        // `CBv2CheckpointTensorDescriptor` validates `shape.count <= 8`, bounding
+        // every descriptor to at most 294 JSON bytes.
+        guard add(Self.checkedMultiply(descriptors.count, 294)) else { return nil }
+        let attentionLayers =
+            codec.glm5NextLayout?.attention.layers ?? codec.contiguousLayout?.layers
+            ?? codec.historicalLayout?.layers
+        if let attentionLayers {
+            guard add(21), add(Self.checkedMultiply(attentionLayers.count, 264)) else {
+                return nil
+            }
+        }
+        return total
+    }
+
+    private static func jsonStringUpperBound(_ string: String) -> Int? {
+        guard let escaped = checkedMultiply(string.utf8.count, 6) else { return nil }
+        return checkedAdd(escaped, 2)
+    }
+
+    private static func decimalByteWidth(_ value: Int) -> Int {
+        if value == Int.min { return 20 }
+        var remaining = value < 0 ? -value : value
+        var width = value < 0 ? 2 : 1
+        while remaining >= 10 {
+            remaining /= 10
+            width += 1
+        }
+        return width
+    }
+
+    private static func checkedAdd(_ lhs: Int, _ rhs: Int) -> Int? {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? nil : sum
+    }
+
+    private static func checkedMultiply(_ lhs: Int, _ rhs: Int) -> Int? {
+        let (product, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        return overflow ? nil : product
     }
 }

@@ -916,6 +916,16 @@ extension Gemma4: LoRAModel {
     public var loraLayers: [Module] { languageModel.decoderLayers }
 }
 
+extension Gemma4: CBv2ModelCapabilityProviding {
+    public var cbv2Capabilities: CBv2ModelCapabilities { languageModel.cbv2Capabilities }
+}
+
+extension Gemma4: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { languageModel.cbv2WakesIdleEngine }
+    public var cbv2IdleWakeLongBackoff: Bool { languageModel.cbv2IdleWakeLongBackoff }
+    public var cbv2IdleWakeCoalesce: Bool { languageModel.cbv2IdleWakeCoalesce }
+}
+
 // MARK: - External vision-embedding seam (CBv2 multimodal prefill)
 
 extension Gemma4 {
@@ -1538,14 +1548,27 @@ private func gemma4ApplyBlockwiseBidirectionalOverlay(
         baseMask = MLXArray.ones([sequenceLength, sequenceLength], dtype: .bool)
     }
 
-    guard tokenTypeIds.dim(1) == baseMask.dim(-1) else {
+    let L = tokenTypeIds.dim(1)
+    let keyColumns = baseMask.dim(-1)
+    guard keyColumns >= L else {
         return mask
     }
 
     let blockSequenceIds = gemma4BlockSequenceIdsForMask(tokenTypeIds)
     let queryBlocks = expandedDimensions(blockSequenceIds, axis: -1)
     let keyBlocks = expandedDimensions(blockSequenceIds, axis: -2)
-    let sameBlock = (queryBlocks .!= -1) & (queryBlocks .== keyBlocks)
+    var sameBlock = (queryBlocks .!= -1) & (queryBlocks .== keyBlocks)
+    // Cached (chunked) prefill: `baseMask` covers all key columns
+    // (`offset + L`) while `sameBlock` only describes the current window's
+    // L columns. Left-pad with `false` so the overlay lands on the LAST L
+    // key columns and cached keys stay causal. Callers must never split an
+    // image block across the cache boundary or the overlay cannot see the
+    // cached half of the block.
+    if keyColumns > L {
+        let padding = MLXArray.zeros(
+            [sameBlock.dim(0), L, keyColumns - L], dtype: .bool)
+        sameBlock = concatenated([padding, sameBlock], axis: -1)
+    }
     return .array(baseMask | expandedDimensions(sameBlock, axis: 1))
 }
 

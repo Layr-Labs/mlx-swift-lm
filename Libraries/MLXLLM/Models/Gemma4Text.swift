@@ -2464,6 +2464,7 @@ func gemma4TextSymmetrizeMask(
 // MARK: - Public Model
 
 public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
+    var wave4 = Gemma4Wave4.current
     public let vocabularySize: Int
     public let kvHeads: [Int]
 
@@ -2922,4 +2923,18 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
     public var cbv2SupportsHistoricalAttentionCheckpoint: Bool {
         !cbv2LayerKinds.contains(where: \.isBidirectional)
     }
+}
+
+extension Gemma4TextModel: CBv2ModelCapabilityProviding {
+    public var cbv2Capabilities: CBv2ModelCapabilities {
+        var capabilities = CBv2ModelCapabilities.attentionOnly
+        capabilities.parallelArgMaxSampling = wave4.parallelArgMax
+        return capabilities
+    }
+}
+
+extension Gemma4TextModel: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { wave4.idleWake }
+    public var cbv2IdleWakeLongBackoff: Bool { wave4.idleWake }
+    public var cbv2IdleWakeCoalesce: Bool { false }
 }

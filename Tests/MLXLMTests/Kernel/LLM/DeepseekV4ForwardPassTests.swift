@@ -296,6 +296,29 @@ extension KernelTests {
             return checkpoint
         }
 
+        @Test func sparsePooledGatherSwitchParsesAndBatchedRowsMatchParent() throws {
+            #expect(!DeepseekV4SparsePooledGather.enabled(environment: [:]))
+            for on in ["1", "true", "yes", "on"] {
+                #expect(
+                    DeepseekV4SparsePooledGather.enabled(
+                        environment: [DeepseekV4SparsePooledGather.flag: on]))
+            }
+            for off in ["0", "false", "no", "off"] {
+                #expect(
+                    !DeepseekV4SparsePooledGather.enabled(
+                        environment: [DeepseekV4SparsePooledGather.flag: off]))
+            }
+            let model = try Self.makeModel()
+            let rows = [Self.row(1, count: 136), Self.row(2, count: 136)]
+            let parent = DeepseekV4SparsePooledGather.$enabledOverride.withValue(false) {
+                ForwardPassChecks.logits(model, rows)
+            }
+            let candidate = DeepseekV4SparsePooledGather.$enabledOverride.withValue(true) {
+                ForwardPassChecks.logits(model, rows)
+            }
+            #expect(SyntheticModel.maxAbsDifference(candidate, parent) == 0)
+        }
+
         @Test func loaderConvertsTheOriginalCheckpointLayout() throws {
             let reference = try Self.makeModel(seed: 5)
             var checkpoint = Self.originalCheckpoint(reference)

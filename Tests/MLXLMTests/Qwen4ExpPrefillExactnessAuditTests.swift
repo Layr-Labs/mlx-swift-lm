@@ -19,14 +19,47 @@ import XCTest
 ///   with 63 / 64 / 65 / 127-row chunks.
 /// Like the lane's suite, these need DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1.
 final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
+    func testMixedLayerDefaultAndRollbackAreModelScoped() {
+        let key = "DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS"
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.hiddenLayers = 40
+        config.numExperts = 256
+        config.numExpertsPerTok = 8
+        Qwen4ExpKernelSupport.withEnvironment([
+            key: nil, Qwen4ExpMultirow.environmentKey: "1",
+            "DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL": "1",
+        ]) {
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                XCTAssertEqual(
+                    config.cbv2Capabilities(gpu: gpu).mixedPrefillLayers,
+                    Qwen4ExpTextConfiguration.defaultM5MixedPrefillLayers)
+            }
+            XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 0)
+            XCTAssertEqual(config.cbv2Capabilities(gpu: "").mixedPrefillLayers, 0)
+            for value in ["0", "-1", "40", "invalid", "2", "39"] {
+                Qwen4ExpKernelSupport.withEnvironment([key: value]) {
+                    let expected = ["2": 2, "39": 39][value] ?? 0
+                    XCTAssertEqual(
+                        config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, expected)
+                }
+            }
+            Qwen4ExpKernelSupport.withEnvironment([key: "3"]) {
+                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M4 Max").mixedPrefillLayers, 3)
+                config.hiddenLayers = 48
+                XCTAssertEqual(config.cbv2Capabilities(gpu: "Apple M5 Ultra").mixedPrefillLayers, 0)
+            }
+        }
+    }
 
     private func compactAndCanonical(_ scores: MLXArray) throws -> ([UInt32], [UInt32]) {
         let scores = scores.asType(.float32)
         eval(scores)
-        let compact = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores))
+        let compact = try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores, v2: true))
         let canonical = try Qwen4ExpKernelSupport.withEnvironment([
             Qwen4ExpNativeIndexer.compactTopKEnvFlag: "0"
-        ]) { try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores)) }
+        ]) { try XCTUnwrap(Qwen4ExpNativeIndexer.topKIndices(scores, v2: true)) }
         eval(compact, canonical)
         return (compact.asArray(UInt32.self), canonical.asArray(UInt32.self))
     }
@@ -37,8 +70,9 @@ final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
         let columns = 4096
         let sentinel = -Float.greatestFiniteMagnitude
         var cases: [(String, [Float])] = []
-        // 100 clear winners, `ties` keys at the threshold, the rest below.
-        for ties in [1_535, 1_536, 1_537, 2_000] {
+        // 100 clear winners, `ties` keys at the threshold, the rest below
+        // (including around the 768-entry candidate cache boundary and above).
+        for ties in [767, 768, 769, 1_535, 1_536, 1_537, 2_000] {
             for distinctLowBits in [false, true] {
                 var row = [Float](repeating: -1, count: columns)
                 for i in 0 ..< 100 { row[(i * 37) % columns] = 10 + Float(i) }
@@ -73,24 +107,47 @@ final class Qwen4ExpPrefillExactnessAuditTests: XCTestCase {
             for i in 0 ..< unmasked { row[(i * 11) % columns] = Float(i % 17) - 8 }
             cases.append(("\(unmasked) unmasked", row))
         }
+        func assertStrictlyAscending(_ values: [UInt32], rows: Int, label: String) {
+            for r in 0 ..< rows {
+                let base = r * Qwen4ExpNativeIndexer.topK
+                for i in 1 ..< Qwen4ExpNativeIndexer.topK {
+                    XCTAssertLessThan(
+                        values[base + i - 1], values[base + i],
+                        "\(label) row \(r) not strictly ascending at \(i)")
+                }
+            }
+        }
         for (label, row) in cases {
             let (compact, canonical) = try compactAndCanonical(MLXArray(row, [1, 1, columns]))
             XCTAssertEqual(compact, canonical, label)
+            assertStrictlyAscending(compact, rows: 1, label: label)
         }
-        // 513-column rows: random, all equal, and two values.
-        let narrow: [(String, MLXArray)] = [
-            ("513 random", MLXRandom.normal([1, 8, 513], key: MLXRandom.key(50_001))),
-            ("513 equal", MLXArray.ones([1, 8, 513], dtype: .float32)),
+        // 513-column rows and 200K-scale 50,000-column rows (clustered [0.5, 16), random, ties).
+        let extra: [(String, Int, MLXArray)] = [
+            ("513 random", 8, MLXRandom.normal([1, 8, 513], key: MLXRandom.key(50_001))),
+            ("513 equal", 8, MLXArray.ones([1, 8, 513], dtype: .float32)),
             (
-                "513 two values",
+                "513 two values", 8,
                 floor(
                     MLXRandom.uniform(
                         low: Float(0), high: Float(2), [1, 8, 513], key: MLXRandom.key(50_002)))
             ),
+            (
+                "50000 clustered", 4,
+                MLXRandom.uniform(
+                    low: Float(0.5), high: Float(16.0), [1, 4, 50_000], key: MLXRandom.key(50_003))
+            ),
+            (
+                "50000 ties", 4,
+                floor(
+                    MLXRandom.uniform(
+                        low: Float(0), high: Float(8), [1, 4, 50_000], key: MLXRandom.key(50_004)))
+            ),
         ]
-        for (label, scores) in narrow {
+        for (label, rows, scores) in extra {
             let (compact, canonical) = try compactAndCanonical(scores)
             XCTAssertEqual(compact, canonical, label)
+            assertStrictlyAscending(compact, rows: rows, label: label)
         }
     }
 

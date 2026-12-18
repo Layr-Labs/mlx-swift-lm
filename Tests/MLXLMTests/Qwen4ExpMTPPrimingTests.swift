@@ -43,11 +43,26 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
-    @Test func moeTargetsPrimeTheHeadByDefaultAndSwitchesStillWin() {
+    @Test func onlyM5A3BSkipsMoEReplayByDefaultAndSwitchesStillWin() {
         let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
         let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
         for type in ["qwen4_moe", "qwen4_moe_text"] {
-            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type)
+            var target = Qwen4ExpTextConfiguration()
+            target.modelType = type
+            target.hiddenSize = 2048
+            target.hiddenLayers = 40
+            target.numExperts = 256
+            target.numExpertsPerTok = 8
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                let skip = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: gpu)
+                #expect(skip == .unprimed)
+                #expect(
+                    Qwen4ExpMTPPriming.replayPolicy(
+                        environment: [replayKey: "0"], defaultPolicy: skip) == .full)
+            }
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M4") == .full)
+            target.hiddenLayers = 48
+            let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M5 Ultra")
             #expect(policy == .full)
             #expect(
                 Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy) == .full)
@@ -61,7 +76,9 @@ struct Qwen4ExpMTPPrimingTests {
         }
         // Flash-Next keeps its qualified carry-only head.
         for type in ["qwen4_exp", "qwen4_exp_text"] {
-            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(modelType: type) == .unprimed)
+            var target = Qwen4ExpTextConfiguration()
+            target.modelType = type
+            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(target) == .unprimed)
         }
     }
 
@@ -414,10 +431,92 @@ struct Qwen4ExpMTPPrimingTests {
         #expect(try bounded.snapshotRequestState(state).cacheLayers[0].offset == 8 + 14)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
-                modelType: "qwen4_moe_text", override: nil) == 4096)
+                modelType: "qwen4_moe_text", override: nil, shortPrime: true) == 512)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                modelType: "qwen4_moe_text", override: 4096) == 4096)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                modelType: "qwen4_moe_text", override: 0) == 0)
         #expect(
             Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
                 modelType: "qwen4_exp_text", override: nil) == 0)
+    }
+
+    @Test func checkpointPolicyRequiresExactA3BAndM5() {
+        for type in ["qwen4_moe", "qwen4_moe_text", "qwen4_moe_other", "qwen4_exp_text"] {
+            for gpu in ["Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
+                let enabled = gpu != "Apple M4" && ["qwen4_moe", "qwen4_moe_text"].contains(type)
+                let p = Qwen4CheckpointPolicy(modelType: type, gpu: gpu, environment: [:])
+                let flags = [
+                    p.grid, p.dualTier, p.shortPrime, p.tailCodec, p.trim, p.restoreHostHistory,
+                ]
+                #expect(flags.allSatisfy { $0 == enabled })
+                let limit = Qwen4ExpInlineMTPAssistant.resolvedPrimeTokens(
+                    modelType: type, override: nil, shortPrime: p.shortPrime)
+                #expect(limit == (enabled ? 512 : (type == "qwen4_exp_text" ? 0 : 4096)))
+            }
+        }
+        func off(_ key: String) -> Qwen4CheckpointPolicy {
+            .init(
+                modelType: "qwen4_moe", gpu: "Apple M5",
+                environment: ["DARKBLOOM_QWEN4_" + key: "0"])
+        }
+        #expect(!off("CHECKPOINT_GRID").grid)
+        #expect(!off("CHECKPOINT_DUAL_TIER").dualTier)
+        #expect(!off("MTP_SHORT_PRIME").shortPrime)
+        #expect(!off("MTP_RESTORE_HOST").restoreHostHistory)
+        #expect(!off("MTP_TAIL_V2").tailCodec && !off("MTP_TAIL_V2").trim)
+        #expect(!off("MTP_TRIM_BACKLOG").trim && off("MTP_TRIM_BACKLOG").tailCodec)
+    }
+
+    @Test func observeCommittedTargetTrimsColdBacklogPastPrimeLimit() throws {
+        var c = configuration()
+        c.modelType = "qwen4_moe_text"
+        MLXRandom.seed(8422)
+        let target = Qwen4ExpTextModel(c)
+        let bounded = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 8,
+            checkpointGPU: "Apple M5", checkpointEnvironment: [:])
+        let reference = try Qwen4ExpInlineMTPAssistant(
+            configuration: c, blockSize: 3, target: target,
+            verificationMode: .rectangularExact, primeChunkTokens: 0,
+            skipColdPromptReplay: false, primeTokenLimit: 0)
+        reference.update(parameters: bounded.parameters())
+        eval(target.parameters(), bounded.parameters(), reference.parameters())
+
+        let state = bounded.makeRequestState()
+        let refState = reference.makeRequestState()
+        defer {
+            bounded.releaseRequestState(state)
+            reference.releaseRequestState(refState)
+        }
+        let typed = try #require(state as? Qwen4ExpInlineMTPAssistant.RequestState)
+        var bytesAfterSecondChunk = 0
+        for (index, range) in [0 ..< 10, 10 ..< 20, 20 ..< 30, 30 ..< 40].enumerated() {
+            observe(bounded, state, range: range)
+            let maintenance = bounded.historyMaintenanceTargets(requestState: state)
+            #expect(!maintenance.isEmpty)
+            #expect(bounded.historyMaintenanceTargets(requestState: state).isEmpty)
+            eval(maintenance + bounded.evaluationTargets(for: state))
+            #expect(typed.backlogInputCount == 8)
+            #expect(typed.committedInputCount == range.upperBound - 1)
+            #expect(typed.logicalInputBase == (range.upperBound - 1) - 8)
+            if index == 1 {
+                bytesAfterSecondChunk = typed.materializedBytes
+            } else if index > 1 {
+                // Live backlog stays flat across subsequent prompt chunks.
+                #expect(typed.materializedBytes <= bytesAfterSecondChunk)
+            }
+        }
+        // Reference observes only the newest 8 tokens (7 backlog pairs + frontier)
+        // matching what the bounded cold head replays with the carry.
+        observe(reference, refState, range: 32 ..< 40)
+        let actual = draft(bounded, state, seed: 40)
+        let expected = draft(reference, refState, seed: 40)
+        #expect(actual.asArray(Float.self) == expected.asArray(Float.self))
     }
 
     @Test func coldSkipDiscardRestoresTrustedHistoryForRetry() throws {

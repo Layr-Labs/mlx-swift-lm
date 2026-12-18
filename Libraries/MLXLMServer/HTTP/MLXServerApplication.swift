@@ -51,7 +51,8 @@ public enum MLXServerApplication {
             try jsonResponse(ServerPropsResponse())
         }
         router.get("/metrics") { _, _ async -> Response in
-            textResponse(await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
+            textResponse(
+                await service.prometheusMetrics(), contentType: "text/plain; charset=utf-8")
         }
         router.get("/models") { _, _ async throws -> Response in
             try jsonResponse(try await service.availableModels())
@@ -88,8 +89,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let chatRequest = try await request.decode(
                     as: OpenAIChatCompletionRequest.self,
@@ -100,7 +100,9 @@ public enum MLXServerApplication {
                         request: chatRequest, frameGenerationErrors: true)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createChatCompletion(request: chatRequest))
+                return try await collectedJSON {
+                    try await service.createChatCompletion(request: chatRequest)
+                }
             }
 
         router.post("/v1/chat/completions", use: handler)
@@ -110,11 +112,13 @@ public enum MLXServerApplication {
                 as: [OpenAIChatCompletionRequest].self,
                 context: context
             )
-            var responses: [OpenAIChatCompletionResponse] = []
-            for chatRequest in requests {
-                responses.append(try await service.createChatCompletion(request: chatRequest))
+            return try await collectedJSON {
+                var responses: [OpenAIChatCompletionResponse] = []
+                for chatRequest in requests {
+                    responses.append(try await service.createChatCompletion(request: chatRequest))
+                }
+                return responses
             }
-            return try jsonResponse(responses)
         }
     }
 
@@ -122,8 +126,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let completionRequest = try await request.decode(
                     as: OpenAICompletionRequest.self,
@@ -148,8 +151,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let create:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let create: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let responseRequest = try await request.decode(
                     as: OpenAIResponseRequest.self,
@@ -159,7 +161,9 @@ public enum MLXServerApplication {
                     let frames = try await service.streamResponseFrames(request: responseRequest)
                     return sseResponse(frames)
                 }
-                return try jsonResponse(try await service.createResponse(request: responseRequest))
+                return try await collectedJSON {
+                    try await service.createResponse(request: responseRequest)
+                }
             }
 
         router.post("/v1/responses", use: create)
@@ -202,8 +206,7 @@ public enum MLXServerApplication {
         _ router: Router<BasicRequestContext>,
         service: MLXOpenAIService
     ) {
-        let handler:
-            @Sendable (Request, BasicRequestContext) async throws -> Response =
+        let handler: @Sendable (Request, BasicRequestContext) async throws -> Response =
             { request, context in
                 let embeddingRequest = try await request.decode(
                     as: OpenAIEmbeddingRequest.self,
@@ -216,7 +219,8 @@ public enum MLXServerApplication {
                 } catch MLXOpenAIServiceError.embeddingsNotConfigured {
                     return try jsonResponse(
                         OpenAIErrorResponse(
-                            message: MLXOpenAIServiceError.embeddingsNotConfigured.localizedDescription,
+                            message: MLXOpenAIServiceError.embeddingsNotConfigured
+                                .localizedDescription,
                             type: "unsupported_endpoint",
                             code: "embeddings_not_configured"
                         ),
@@ -227,6 +231,30 @@ public enum MLXServerApplication {
         router.post("/v1/embeddings", use: handler)
         router.post("/embeddings", use: handler)
         router.post("/embedding", use: handler)
+    }
+}
+
+private func collectedJSON<T: Encodable>(_ collect: () async throws -> T) async throws -> Response {
+    do {
+        return try jsonResponse(try await collect())
+    } catch let error as MLXOpenAIServiceError {
+        let message: String
+        let code: String
+        switch error {
+        case .invalidResponseFormatOutput:
+            // Schema diagnostics can contain model output. Only return fixed text.
+            message = "The model's output did not satisfy the requested response_format."
+            code = "tool_noncompliance"
+        case .responseFormatCutOffByMaxTokens:
+            message =
+                "The model's output hit max_tokens before satisfying the requested response_format."
+            code = "client_error"
+        default:
+            throw error
+        }
+        return try jsonResponse(
+            OpenAIErrorResponse(message: message, type: "invalid_request_error", code: code),
+            status: .init(code: 422))
     }
 }
 

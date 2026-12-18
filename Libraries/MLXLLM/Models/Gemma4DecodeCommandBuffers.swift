@@ -22,8 +22,7 @@ enum Gemma4DecodeCommandBuffers {
     /// `defaultOperations`. Read once per process.
     static let operationsKey = "DARKBLOOM_GEMMA4_CB_OPS"
 
-    /// Nemotron Super's measured value, 100. Inkling 2 measured 400 and 1,000
-    /// about 10 % faster than 100 on an M5 Max; Gemma 4 has not been measured.
+    /// Keep the parent limit until co-hosted Gemma runs qualify `DARKBLOOM_GEMMA4_CB_OPS=400`.
     static let defaultOperations = 100
 
     static let configuredOperations = operations(

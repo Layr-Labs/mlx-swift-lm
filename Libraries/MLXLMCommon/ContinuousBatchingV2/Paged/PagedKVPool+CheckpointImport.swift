@@ -112,13 +112,21 @@ extension PagedKVPool {
             }
             let pageMaps = Dictionary(
                 uniqueKeysWithValues: plans.map { ($0.group.key, $0.plan.pages) })
+            let segmentLayouts = Dictionary(
+                uniqueKeysWithValues: plans.map { ($0.group.key, $0.plan.layout) })
+            var segmentRefs: [PagedSequenceKV.PreparedSegmentRefCounts?] = []
+            segmentRefs.reserveCapacity(checkpoint.layers.count)
             for (index, layer) in checkpoint.layers.enumerated() {
                 let pages = pageMaps[layer.key]!
-                tables.append(Array(pages[layer.firstPage ..< layer.firstPage + layer.pageCount]))
-                rows.append(
-                    PagedSequenceKV(
-                        pool: self, kind: layerKinds[layer.modelIndex], groupKey: layer.key,
-                        maxLength: maximumTokens, reservedPages: rowNeeds[index]))
+                let table = Array(pages[layer.firstPage ..< layer.firstPage + layer.pageCount])
+                tables.append(table)
+                let row = PagedSequenceKV(
+                    pool: self, kind: layerKinds[layer.modelIndex], groupKey: layer.key,
+                    maxLength: maximumTokens, reservedPages: rowNeeds[index])
+                rows.append(row)
+                segmentRefs.append(
+                    row.gatherV2
+                        ? .init(pages: table, layout: segmentLayouts[layer.key]!) : nil)
             }
             for index in rows.indices {
                 if let native = storage.nativeRecent[index] {
@@ -152,10 +160,12 @@ extension PagedKVPool {
                     if layer.ringPages != nil {
                         rows[index].adoptHistoricalWindowPages(
                             tables[index], retainedStart: layer.tokenStart,
-                            storedThrough: checkpoint.position)
+                            storedThrough: checkpoint.position,
+                            segmentRefs: segmentRefs[index])
                     } else {
                         rows[index].adoptExclusiveCheckpointPages(
-                            tables[index], storedThrough: checkpoint.position)
+                            tables[index], storedThrough: checkpoint.position,
+                            segmentRefs: segmentRefs[index])
                     }
                 }
             }

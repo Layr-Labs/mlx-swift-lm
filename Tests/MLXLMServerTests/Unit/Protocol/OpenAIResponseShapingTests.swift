@@ -138,6 +138,49 @@ extension UnitTests {
         }
 
         @Test
+        func serverSentEventEncoderCachesPerThreadJSONEncoder() async throws {
+            let mainID: ObjectIdentifier = {
+                let first = ServerSentEventEncoder.threadCachedEncoder
+                let second = ServerSentEventEncoder.threadCachedEncoder
+                #expect(first === second)
+                // Public `JSONEncoder.openAIServer` still returns fresh instances so callers
+                // mutating it cannot affect the cached SSE encoder.
+                #expect(JSONEncoder.openAIServer !== first)
+                return ObjectIdentifier(first)
+            }()
+
+            // A separate OS thread gets its own isolated `JSONEncoder` instance.
+            let otherThreadID: ObjectIdentifier = await withCheckedContinuation { continuation in
+                Thread.detachNewThread {
+                    let onOtherThread = ServerSentEventEncoder.threadCachedEncoder
+                    #expect(ServerSentEventEncoder.threadCachedEncoder === onOtherThread)
+                    continuation.resume(returning: ObjectIdentifier(onOtherThread))
+                }
+            }
+            #expect(otherThreadID != mainID)
+
+            try await withThrowingTaskGroup(of: Bool.self) { group in
+                for index in 0 ..< 1_024 {
+                    group.addTask {
+                        struct Payload: Encodable {
+                            let b: Int
+                            let a: String
+                        }
+                        let value = Payload(b: index, a: "https://example.org/δ/\(index)\n")
+                        let cached = try ServerSentEventEncoder.encode(value)
+                        let fresh = try ServerSentEventEncoder.encode(value, encoder: .openAIServer)
+                        return cached.utf8.elementsEqual(fresh.utf8)
+                    }
+                }
+                var matches = 0
+                for try await equal in group {
+                    if equal { matches += 1 }
+                }
+                #expect(matches == 1_024)
+            }
+        }
+
+        @Test
         func serviceErrorsDescribeTheProblem() {
             #expect(
                 MLXOpenAIServiceError.responseNotFound("r1").errorDescription

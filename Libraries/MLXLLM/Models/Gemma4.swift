@@ -152,6 +152,16 @@ extension Gemma4Model: CBv2HistoricalAttentionCheckpointProviding {
     }
 }
 
+extension Gemma4Model: CBv2ModelCapabilityProviding {
+    public var cbv2Capabilities: CBv2ModelCapabilities { languageModel.cbv2Capabilities }
+}
+
+extension Gemma4Model: CBv2IdleWakeModel {
+    public var cbv2WakesIdleEngine: Bool { languageModel.cbv2WakesIdleEngine }
+    public var cbv2IdleWakeLongBackoff: Bool { languageModel.cbv2IdleWakeLongBackoff }
+    public var cbv2IdleWakeCoalesce: Bool { languageModel.cbv2IdleWakeCoalesce }
+}
+
 // MARK: - Chat conventions
 
 extension Gemma4Model {

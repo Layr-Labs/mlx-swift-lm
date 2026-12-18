@@ -15,6 +15,15 @@ enum PagedSelectedGather {
     struct Plan {
         let table: MLXArray
         let segmentIDs: [Int]
+        let pageCount: Int
+
+        init(table: MLXArray, segmentIDs: [Int], pageCount: Int? = nil) {
+            let count = pageCount ?? table.size
+            precondition(count >= 0 && count <= table.size)
+            self.table = table
+            self.segmentIDs = segmentIDs
+            self.pageCount = count
+        }
     }
 
     static let maximumBindings = PagedSegmentDispatchPlan.maximumBindings
@@ -150,7 +159,7 @@ enum PagedSelectedGather {
             group.key.quantization == nil,
             "packed selected KV requires its typed native recent reader")
         precondition(indices.ndim == 1 && indices.dtype == .int32 && indices.size > 0)
-        precondition(length > 0 && plan.table.size * group.pageSize >= length)
+        precondition(length > 0 && plan.pageCount * group.pageSize >= length)
         let h = group.key.kvHeads
         let d = group.key.headDim
         let count = indices.size
@@ -176,7 +185,7 @@ enum PagedSelectedGather {
             if boundEnabled() {
                 let batches = bindingBatches(segmentIDs: plan.segmentIDs)
                 PagedSelectedGatherInvocation.record(
-                    pages: plan.table.size, segments: plan.segmentIDs.count,
+                    pages: plan.pageCount, segments: plan.segmentIDs.count,
                     passes: batches.count, selectedRows: count)
                 // Selected indices stay on-device. Each bounded pass binds up
                 // to 17 current buffers and copies only its matching rows.
@@ -242,49 +251,62 @@ enum PagedSelectedGather {
 }
 
 extension PagedSelectedBlockGather {
-    /// Whether `gather(into: batch)` can take a row of `group`: a segmented
-    /// unquantized group of the batch's geometry, with a free slot. Checked
-    /// before the row's write.
-    static func accepts(group: PagedKVGroup, batch: PagedSelectedBlockBatch) -> Bool {
+    /// Whether `gather(into: batch)` can take `queries` queries of `group`: a
+    /// segmented unquantized group of the batch's geometry, with `queries`
+    /// free slots. Checked before the row's write.
+    static func accepts(
+        group: PagedKVGroup, batch: PagedSelectedBlockBatch, queries: Int = 1
+    ) -> Bool {
         guard group.key.quantization == nil, group.segmentLayout != nil,
-            batch.count < batch.capacity
+            queries >= 1, batch.count + queries <= batch.capacity
         else { return false }
         guard let geometry = batch.geometry else { return true }
         return geometry.h == group.key.kvHeads && geometry.d == group.key.headDim
             && geometry.dtype == group.dtype
     }
 
-    /// `gather` of one decode query (`selected` `[1, 1, 512]`, the query at
-    /// `queryOffset`) written into the next slot of `batch` instead of a
-    /// destination of its own: the same passes, rows, zeros, fences and
-    /// completion witness. The group must be `accepts`ed. Returns the slot.
+    /// `gather` of `1 ... 6` queries (`selected` `[1, W, 512]`, the window's
+    /// first query at `queryOffset`) written into the next `W` contiguous slots
+    /// of `batch` instead of a destination of its own: the same passes, rows,
+    /// zeros, fences and completion witness. The group must be `accepts`ed.
+    /// Returns the first slot (`slot ..< slot + W`).
     static func gather(
         group: PagedKVGroup, plan: PagedSelectedGather.Plan, selected: MLXArray,
-        queryOffset: Int, keyTokens: Int, length: Int, into batch: PagedSelectedBlockBatch
+        queryOffset: Int, keyTokens: Int, length: Int, into batch: PagedSelectedBlockBatch,
+        vectorized: Bool
     ) -> Int {
-        precondition(accepts(group: group, batch: batch), "selected-block batch refused the row")
         precondition(
-            selected.shape == [1, 1, blockBudget] && selected.dtype == .int32)
-        precondition(length > 0 && plan.table.size * group.pageSize >= length)
-        precondition(queryOffset >= 0 && keyTokens >= queryOffset + 1)
+            selected.ndim == 3 && selected.dim(0) == 1 && (1 ... 6).contains(selected.dim(1))
+                && selected.dim(2) == blockBudget && selected.dtype == .int32)
+        let width = selected.dim(1)
+        precondition(
+            accepts(group: group, batch: batch, queries: width),
+            "selected-block batch refused the row")
+        precondition(length > 0 && plan.pageCount * group.pageSize >= length)
+        precondition(queryOffset >= 0 && keyTokens >= queryOffset + width)
         let h = group.key.kvHeads
         let d = group.key.headDim
         let batches = PagedSelectedGather.bindingBatches(segmentIDs: plan.segmentIDs)
         precondition(!batches.isEmpty, "selected gather needs at least one segment")
         batch.geometry = (h, d, group.dtype)
-        let slot = batch.claim()
-        let count = slotsPerQuery
-        let rowElements = h * count * d
+        let slot = batch.claim(count: width)
+        let count = width * slotsPerQuery
+        precondition(vectorized || width == 1)
+        let gridX = vectorized ? copyThreads(headDim: d) : d
+        let tgX = min(256, gridX)
+        let kernelForPass = vectorized ? batchedKernel : Qwen4LegacyGather.batchedKernel
+        let rowElements = h * slotsPerQuery * d
         let rowBase = MLXArray([Int64(slot * rowElements), Int64(batch.capacity * rowElements)])
         let rows = [
             plan.table, selected, MLXArray([Int32(queryOffset), Int32(keyTokens)]),
             MLXArray([Int32(length)]),
         ]
-        let common: [(String, any KernelTemplateArg)] = [
-            ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize), ("R", count),
+        var common: [(String, any KernelTemplateArg)] = [
+            ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
         ]
+        if !vectorized { common.append(("R", count)) }
         PagedSelectedGatherInvocation.record(
-            pages: plan.table.size, segments: plan.segmentIDs.count,
+            pages: plan.pageCount, segments: plan.segmentIDs.count,
             passes: batches.count, selectedRows: count)
         var fence = group.writeFence
         var first = true
@@ -312,15 +334,15 @@ extension PagedSelectedBlockGather {
             let tail = [MLXArray(bounds), MLXArray(valueOffsets), rowBase]
             if let destination = batch.destination {
                 fence =
-                    batchedKernel(bindings: bindingCount, fresh: false, zeroElse: first)(
+                    kernelForPass(bindingCount, false, first)(
                         storage + rows + [destination, fence] + tail, template: common,
-                        grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                        grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                         outputShapes: [[1]], outputDTypes: [.int32])[0]
             } else {
-                let results = batchedKernel(bindings: bindingCount, fresh: true, zeroElse: true)(
+                let results = kernelForPass(bindingCount, true, true)(
                     storage + rows + [fence] + tail, template: common,
-                    grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
-                    outputShapes: [[2, batch.capacity, h, count, d], [1]],
+                    grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
+                    outputShapes: [[2, batch.capacity, h, slotsPerQuery, d], [1]],
                     outputDTypes: [group.dtype, .int32])
                 batch.destination = results[0]
                 fence = results[1]
@@ -352,13 +374,15 @@ enum PagedSelectedBlockGather {
     static let ratio = 4
     static let slotsPerQuery = blockBudget * ratio + ratio - 1
 
-    /// The slot's token (or -1) and the copy or zero of every output row.
+    /// One threadgroup per `(kvHead, slot)` row: lane 0 resolves the slot's
+    /// token, page and segment once, broadcasts through threadgroup memory, and
+    /// all lanes copy the row with 4-element vectors when `D % 4 == 0`.
+    private static func copyThreads(headDim d: Int) -> Int {
+        min(256, d % 4 == 0 ? d / 4 : d)
+    }
+
+    /// The slot's token (or -1), computed once in threadgroup lane 0.
     private static let slotToken = """
-            constexpr int kBudget = 512;
-            constexpr int kRatio = 4;
-            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
-            const int q = r / kSlots;
-            const int slot = r - q * kSlots;
             const int q_abs = q_offset[0] + q;
             const int complete_blocks = (q_abs + 1) / kRatio;
             const int valid_blocks = complete_blocks < kBudget ? complete_blocks : kBudget;
@@ -382,24 +406,73 @@ enum PagedSelectedBlockGather {
         """
 
     private static let monolithic = MLXFast.metalKernel(
-        name: "cbv2_paged_selected_block_gather",
+        name: "cbv2_paged_selected_block_gather_v2",
         inputNames: ["keys", "values", "table", "selected", "q_offset", "length", "previous"],
         outputNames: ["output", "fence"],
         source: """
-            const int d = int(thread_position_in_grid.x);
+            threadgroup int tg_page;
+            threadgroup int tg_slot;
+            const int tid = int(thread_position_in_threadgroup.x);
+            const int tgx = int(threads_per_threadgroup.x);
             const int h = int(thread_position_in_grid.y);
             const int r = int(thread_position_in_grid.z);
-            \(slotToken)
-            const size_t target = ((size_t)h * R + r) * D + d;
-            T k = T(0), v = T(0);
-            if (token >= 0 && token < length[0]) {
-                const int page = table[token / S];
-                const size_t source = (((size_t)page * H + h) * S + token % S) * D + d;
-                k = keys[source]; v = values[source];
+            constexpr int kBudget = 512;
+            constexpr int kRatio = 4;
+            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+            const int q = r / kSlots;
+            const int slot = r - q * kSlots;
+            if (tid == 0) {
+                \(slotToken)
+                int page = -1;
+                int page_slot = 0;
+                if (token >= 0 && token < length[0]) {
+                    page = table[token / S];
+                    page_slot = token % S;
+                }
+                tg_page = page;
+                tg_slot = page_slot;
             }
-            output[target] = k;
-            output[(size_t)H * R * D + target] = v;
-            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int page = tg_page;
+            const size_t row_target = ((size_t)h * R + r) * D;
+            device T* dst_k = output + row_target;
+            device T* dst_v = dst_k + (size_t)H * R * D;
+            if (page >= 0) {
+                const size_t row_source = (((size_t)page * H + h) * S + tg_slot) * D;
+                const device T* src_k = keys + row_source;
+                const device T* src_v = values + row_source;
+                if (D % 4 == 0) {
+                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                    const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
+                    const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
+                    for (int idx = tid; idx < D / 4; idx += tgx) {
+                        dk4[idx] = sk4[idx];
+                        dv4[idx] = sv4[idx];
+                    }
+                } else {
+                    for (int idx = tid; idx < D; idx += tgx) {
+                        dst_k[idx] = src_k[idx];
+                        dst_v[idx] = src_v[idx];
+                    }
+                }
+            } else {
+                if (D % 4 == 0) {
+                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                    const vec<T, 4> z4 = vec<T, 4>(T(0));
+                    for (int idx = tid; idx < D / 4; idx += tgx) {
+                        dk4[idx] = z4;
+                        dv4[idx] = z4;
+                    }
+                } else {
+                    for (int idx = tid; idx < D; idx += tgx) {
+                        dst_k[idx] = T(0);
+                        dst_v[idx] = T(0);
+                    }
+                }
+            }
+            if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
             """, ensureRowContiguous: true)
 
     private static let kernelLock = NSLock()
@@ -409,34 +482,90 @@ enum PagedSelectedBlockGather {
         -> String
     {
         let copies = (0 ..< bindings).map { index in
-            let branch = index == 0 ? "if" : "else if"
-            return """
-                    \(branch) (page > bounds[\(2 * index)] && page < bounds[\(2 * index + 1)]) {
-                        const int local = page - bounds[\(2 * index)];
-                        const size_t source = (((size_t)local * H + h) * S + token % S) * D + d;
-                        k = segment\(index)[source];
-                        v = segment\(index)[size_t(value_offsets[\(index)]) + source];
-                        owned = true;
-                    }
-                """
+            "        case \(index): src = segment\(index); break;"
         }.joined(separator: "\n")
         return """
-            const int d = int(thread_position_in_grid.x);
+            threadgroup int tg_seg;
+            threadgroup int tg_local;
+            threadgroup int tg_slot;
+            const int tid = int(thread_position_in_threadgroup.x);
+            const int tgx = int(threads_per_threadgroup.x);
             const int h = int(thread_position_in_grid.y);
             const int r = int(thread_position_in_grid.z);
-            \(slotToken)
-            const size_t target = \(batched ? "size_t(row_base[0]) + " : "")((size_t)h * R + r) * D + d;
-            T k = T(0), v = T(0);
-            bool owned = false;
-            if (token >= 0 && token < length[0]) {
-                const int page = table[token / S];
+            constexpr int kBudget = 512;
+            constexpr int kRatio = 4;
+            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+            const int q = r / kSlots;
+            const int slot = r - q * kSlots;
+            if (tid == 0) {
+                \(slotToken)
+                int seg = -1;
+                int local = 0;
+                int page_slot = 0;
+                if (token >= 0 && token < length[0]) {
+                    const int page = table[token / S];
+                    page_slot = token % S;
+                    for (int i = 0; i < \(bindings); ++i) {
+                        const int lo = bounds[2 * i];
+                        const int hi = bounds[2 * i + 1];
+                        if (page > lo && page < hi) {
+                            seg = i;
+                            local = page - lo;
+                            break;
+                        }
+                    }
+                }
+                tg_seg = seg;
+                tg_local = local;
+                tg_slot = page_slot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int seg = tg_seg;
+            const size_t row_target = \(batched ? "size_t(row_base[0]) + (((size_t)q * H + h) * kSlots + slot) * D" : "((size_t)h * R + r) * D");
+            const size_t v_dst_stride = \(batched ? "size_t(row_base[1])" : "(size_t)H * R * D");
+            device T* dst_k = output + row_target;
+            device T* dst_v = dst_k + v_dst_stride;
+            if (seg >= 0) {
+                const device T* src = segment0;
+                switch (seg) {
             \(copies)
+                default: break;
+                }
+                const size_t row_source = (((size_t)tg_local * H + h) * S + tg_slot) * D;
+                const device T* src_k = src + row_source;
+                const device T* src_v = src + size_t(value_offsets[seg]) + row_source;
+                if (D % 4 == 0) {
+                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                    const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
+                    const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
+                    for (int idx = tid; idx < D / 4; idx += tgx) {
+                        dk4[idx] = sk4[idx];
+                        dv4[idx] = sv4[idx];
+                    }
+                } else {
+                    for (int idx = tid; idx < D; idx += tgx) {
+                        dst_k[idx] = src_k[idx];
+                        dst_v[idx] = src_v[idx];
+                    }
+                }
+            } else if (\(zeroElse ? "true" : "false")) {
+                if (D % 4 == 0) {
+                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                    const vec<T, 4> z4 = vec<T, 4>(T(0));
+                    for (int idx = tid; idx < D / 4; idx += tgx) {
+                        dk4[idx] = z4;
+                        dv4[idx] = z4;
+                    }
+                } else {
+                    for (int idx = tid; idx < D; idx += tgx) {
+                        dst_k[idx] = T(0);
+                        dst_v[idx] = T(0);
+                    }
+                }
             }
-            if (\(zeroElse ? "true" : "owned")) {
-                output[target] = k;
-                output[\(batched ? "size_t(row_base[1])" : "(size_t)H * R * D") + target] = v;
-            }
-            if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+            if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
             """
     }
 
@@ -451,13 +580,13 @@ enum PagedSelectedBlockGather {
             let kernel =
                 first
                 ? MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_first\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_first\(bindings)",
                     inputNames: segments + rows + ["previous", "bounds", "value_offsets"],
                     outputNames: ["output", "fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: true),
                     ensureRowContiguous: true)
                 : MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_rest\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_rest\(bindings)",
                     inputNames: segments + rows + [
                         "output", "previous", "bounds", "value_offsets",
                     ],
@@ -486,14 +615,14 @@ enum PagedSelectedBlockGather {
             let kernel =
                 fresh
                 ? MLXFast.metalKernel(
-                    name: "cbv2_segment_selected_block_gather_batch_first\(bindings)",
+                    name: "cbv2_segment_selected_block_gather_v2_batch_first\(bindings)",
                     inputNames: segments + rows + [
                         "previous", "bounds", "value_offsets", "row_base",
                     ],
                     outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name:
-                        "cbv2_segment_selected_block_gather_batch_\(zeroElse ? "into" : "rest")\(bindings)",
+                        "cbv2_segment_selected_block_gather_v2_batch_\(zeroElse ? "into" : "rest")\(bindings)",
                     inputNames: segments + rows
                         + ["output", "previous", "bounds", "value_offsets", "row_base"],
                     outputNames: ["fence"], source: source, ensureRowContiguous: true,
@@ -516,7 +645,7 @@ enum PagedSelectedBlockGather {
     /// queryOffset, keyTokens), length)`.
     static func gather(
         group: PagedKVGroup, plan: PagedSelectedGather.Plan, selected: MLXArray,
-        queryOffset: Int, keyTokens: Int, length: Int
+        queryOffset: Int, keyTokens: Int, length: Int, vectorized: Bool
     ) -> (keys: MLXArray, values: MLXArray) {
         precondition(
             group.key.quantization == nil,
@@ -524,11 +653,13 @@ enum PagedSelectedBlockGather {
         precondition(
             selected.ndim == 3 && selected.dim(0) == 1 && selected.dim(2) == blockBudget
                 && selected.dtype == .int32)
-        precondition(length > 0 && plan.table.size * group.pageSize >= length)
+        precondition(length > 0 && plan.pageCount * group.pageSize >= length)
         precondition(queryOffset >= 0 && keyTokens >= queryOffset + selected.dim(1))
         let h = group.key.kvHeads
         let d = group.key.headDim
         let count = selected.dim(1) * slotsPerQuery
+        let gridX = vectorized ? copyThreads(headDim: d) : d
+        let tgX = min(256, gridX)
         let rows = [
             plan.table, selected, MLXArray([Int32(queryOffset), Int32(keyTokens)]),
             MLXArray([Int32(length)]),
@@ -539,10 +670,11 @@ enum PagedSelectedBlockGather {
         let outputShape = [2, 1, h, count, d]
         let output: MLXArray
         if group.segmentLayout == nil {
-            let results = monolithic(
+            let kernel = vectorized ? monolithic : Qwen4LegacyGather.monolithic
+            let results = kernel(
                 [group.kSlab, group.vSlab] + rows + [group.writeFence],
                 template: common,
-                grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                 outputShapes: [outputShape, [1]], outputDTypes: [group.dtype, .int32])
             output = results[0]
             group.writeFence = results[1]
@@ -550,9 +682,10 @@ enum PagedSelectedBlockGather {
             let batches = PagedSelectedGather.bindingBatches(segmentIDs: plan.segmentIDs)
             precondition(!batches.isEmpty, "selected gather needs at least one segment")
             PagedSelectedGatherInvocation.record(
-                pages: plan.table.size, segments: plan.segmentIDs.count,
+                pages: plan.pageCount, segments: plan.segmentIDs.count,
                 passes: batches.count, selectedRows: count)
             var fence = group.writeFence
+            let kernelForPass = vectorized ? segmentedKernel : Qwen4LegacyGather.segmentedKernel
             var destination: MLXArray?
             for batch in batches {
                 let bindingCount = PagedSegmentDispatchPlan.bindingClasses.first {
@@ -578,14 +711,14 @@ enum PagedSelectedBlockGather {
                 let tail = [MLXArray(bounds), MLXArray(valueOffsets)]
                 if let current = destination {
                     fence =
-                        segmentedKernel(bindings: bindingCount, first: false)(
+                        kernelForPass(bindingCount, false)(
                             storage + rows + [current, fence] + tail, template: common,
-                            grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                            grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                             outputShapes: [[1]], outputDTypes: [.int32])[0]
                 } else {
-                    let results = segmentedKernel(bindings: bindingCount, first: true)(
+                    let results = kernelForPass(bindingCount, true)(
                         storage + rows + [fence] + tail, template: common,
-                        grid: (d, h, count), threadGroup: (min(256, d), 1, 1),
+                        grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
                         outputShapes: [outputShape, [1]], outputDTypes: [group.dtype, .int32])
                     destination = results[0]
                     fence = results[1]
@@ -602,14 +735,15 @@ enum PagedSelectedBlockGather {
     }
 }
 
-/// Several rows' decode gathers (`PagedSelectedBlockGather.gather`, one
-/// query each) written into ONE `[2, rows, H, 2051, D]` destination, row
-/// `slot` at `[_, slot]`, so a batched attention reads every row's compact K/V
-/// in place (Qwen4 A3B batched sparse rows, `Qwen4ExpBatchedSparseQSA`). Each
-/// row's passes copy the same rows (or zeros) to the same positions of its
-/// slot as its own gather's output, in the same fence order.
+/// Several rows' decode or verify gathers (`PagedSelectedBlockGather.gather`,
+/// `1 ... 6` queries each) written into ONE `[2, slots, H, 2051, D]`
+/// destination, each query's slot at `[_, slot]`, so a batched attention reads
+/// every query's compact K/V in place (Qwen4 A3B batched sparse rows,
+/// `Qwen4ExpBatchedSparseQSA`). Each row's passes copy the same rows (or zeros)
+/// to the same positions of its slots as its own gather's output, in the same
+/// fence order.
 ///
-/// The destination is allocated at `capacity` rows (a size stable across
+/// The destination is allocated at `capacity` query slots (a size stable across
 /// steps, so MLX's buffer cache serves it); slots past `count` are never
 /// written and never read.
 public final class PagedSelectedBlockBatch {
@@ -633,10 +767,11 @@ public final class PagedSelectedBlockBatch {
         return (ordered[0, 0 ..< count], ordered[1, 0 ..< count])
     }
 
-    fileprivate func claim() -> Int {
-        precondition(count < capacity, "selected-block batch is full")
-        count += 1
-        return count - 1
+    fileprivate func claim(count added: Int = 1) -> Int {
+        precondition(added >= 1 && count + added <= capacity, "selected-block batch is full")
+        let first = count
+        count += added
+        return first
     }
 }
 

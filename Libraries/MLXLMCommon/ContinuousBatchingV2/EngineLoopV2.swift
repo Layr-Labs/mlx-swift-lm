@@ -781,10 +781,54 @@ private final class CBv2FirstTokenDeadlineOperation: @unchecked Sendable {
 struct CBv2DonationIntent {
     let requestID: CBv2RequestID
     let tokens: [Int]
+    /// Complete export can include the final sample, which has no resident KV.
+    var confirmedTokens: [Int]? = nil
     let cacheSalt: String?
     var receiptID: CBv2RequestID? = nil
     var allowsCompletePublication = true
+    var allowsHybridPublication = false
     var retiredReservation: CBv2CheckpointReservation? = nil
+}
+
+/// Engine-queue completion barrier when a retiring donor publishes to both L1
+/// RAM (`CBv2HybridPrefixCache`) and L2 SSD (`CBv2CompleteCheckpointCapture`).
+/// Keeps `state` and its detached admission reservation alive until every
+/// queued consumer finishes reading from the retired rows.
+private final class CBv2HybridRetirementBarrier: @unchecked Sendable {
+    private var remaining: Int
+    private var completePositions: [Int]?
+    private let retired: CBv2CompleteCheckpointRetiredState
+    private let retiredReservation: CBv2CheckpointReservation?
+    private let receiptID: CBv2RequestID?
+    private let completeCapture: CBv2CompleteCheckpointCapture?
+    private let afterPublication: () -> Void
+
+    init(
+        count: Int, state: [CBv2SequenceKV?],
+        retiredReservation: CBv2CheckpointReservation?,
+        receiptID: CBv2RequestID?,
+        completeCapture: CBv2CompleteCheckpointCapture?,
+        afterPublication: @escaping () -> Void
+    ) {
+        self.remaining = count
+        self.retired = CBv2CompleteCheckpointRetiredState(state: state)
+        self.retiredReservation = retiredReservation
+        self.receiptID = receiptID
+        self.completeCapture = completeCapture
+        self.afterPublication = afterPublication
+    }
+
+    func finish(completePositions: [Int]? = nil, backend: any CBv2KVBackend) {
+        if let completePositions { self.completePositions = completePositions }
+        remaining -= 1
+        guard remaining == 0 else { return }
+        retired.release(backend: backend)
+        retiredReservation?.release()
+        if let completeCapture, let positions = self.completePositions {
+            completeCapture.reportPublication(receiptID: receiptID, positions: positions)
+        }
+        afterPublication()
+    }
 }
 
 /// Single-consumer cross-queue handoff of engine-owned values (KV state,
@@ -1386,6 +1430,11 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// before enqueue ran) so the regression is deterministic. Zero in
     /// production. Set before submitting.
     var enqueueStartDelayForTesting: TimeInterval = 0
+    /// Whether this engine's Qwen4 decode steps take the canonical text
+    /// positions (`decodeStepPositionIds`): the process switch
+    /// `DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` (`qwen4DecodeTextPositions`).
+    /// Tests set it before the first submission.
+    var qwen4DecodeTextPositionsActive = EngineLoopV2.qwen4DecodeTextPositions
     /// Engine-queue-only, OUTSIDE native commit. Observe the actual completed
     /// page preparation or inject refusal/cancellation; never supply a receipt.
     var nativePagedPrefixPreparedForTesting:
@@ -1462,6 +1511,10 @@ public final class EngineLoopV2: @unchecked Sendable {
         self.prefixCache = prefixCache
         self.residentPrefixBackend = residentPrefixBackend
         self.hybridPrefixCache = hybridPrefixCache
+        if let hybridPrefixCache {
+            let type = (model as? any CBv2CheckpointStorageModel)?.checkpointStorageModelType
+            hybridPrefixCache.leafFirst = CBv2CheckpointStoragePolicy(modelType: type).leafFirst
+        }
         self.completeCheckpointCapture = completeCheckpointCapture
         self.recurrentCheckpointChunkGrid = recurrentCheckpointChunkGrid
         self.causalMediaCheckpoints = causalMediaCheckpoints
@@ -2670,55 +2723,35 @@ public final class EngineLoopV2: @unchecked Sendable {
                                 >= (prefixLookup.adoption?.matched ?? 0)
                         let previewPlan = useResident ? residentPlan : prefixLookup.adoption?.plan
                         let hasPrefixPreview = previewPlan != nil
-                        if let previewPlan {
-                            // Projection needs only immutable plan metadata.
-                            // Installing KV here would wire a deferred paged
-                            // pool even when the deadline verdict rejects.
-                            record.numComputedTokens = previewPlan.replayStart
+                        let start = previewPlan?.replayStart ?? 0
+                        func project() -> CBv2FirstTokenProjectedWork {
+                            // Both forecasts preview the same cursor. Only adoption installs KV.
+                            record.numComputedTokens = start
                             record.prefixReusePlan = previewPlan
+                            defer {
+                                record.numComputedTokens = 0
+                                record.prefixReusePlan = nil
+                            }
+                            let projection = scheduler.firstTokenWorkProjection(
+                                for: request.id,
+                                inFlightAssignments: inFlight?.assignments ?? [],
+                                inFlightAllowsChainedSuccessor:
+                                    inFlight?.permitsChainedSuccessor ?? true,
+                                unmaterializedPrefixAdoption: hasPrefixPreview,
+                                mirrorsSpeculationDepth: admission.mirrorsSpeculationDepth)
+                            return firstTokenProjectedWork(
+                                projection, request: request, reusedPrefix: start > 0,
+                                targetComputedTokens: start, admission: admission,
+                                hasInFlightWork: inFlight != nil)
                         }
-
-                        let projection = scheduler.firstTokenWorkProjection(
-                            for: request.id,
-                            inFlightAssignments: inFlight?.assignments ?? [],
-                            inFlightAllowsChainedSuccessor:
-                                inFlight?.permitsChainedSuccessor ?? true,
-                            unmaterializedPrefixAdoption: hasPrefixPreview,
-                            mirrorsSpeculationDepth: admission.mirrorsSpeculationDepth)
-                        let projectedWork = firstTokenProjectedWork(
-                            projection,
-                            request: request,
-                            reusedPrefix: record.numComputedTokens > 0,
-                            targetComputedTokens: record.numComputedTokens,
-                            admission: admission,
-                            hasInFlightWork: inFlight != nil)
-                        if hasPrefixPreview {
-                            // `applyAdoption` owns the real cursor transition.
-                            // Clear the projection-only view before either
-                            // materializing or discarding the scheduler row.
-                            record.numComputedTokens = 0
-                            record.prefixReusePlan = nil
+                        var projectedWork = project()
+                        func reachable() -> Bool {
+                            scheduler.selectDeadlinePrefill(
+                                for: record, start: start, admission: admission,
+                                clock: config.clock,
+                                work: &projectedWork, reproject: project)
                         }
-                        let reachable: Bool
-                        switch projectedWork {
-                        case .bounded(_, let serviceDuration):
-                            // Authoritative monotonic clock read at the atomic
-                            // verdict. Queue wait and projection CPU time have
-                            // consumed the original absolute budget.
-                            let now = config.clock.now()
-                            reachable =
-                                now < admission.deadline
-                                && serviceDuration <= admission.deadline - now
-                        case .unbounded:
-                            reachable = false
-                        case .unmeasuredNativeMedia:
-                            reachable =
-                                config.clock.now() < admission.deadline
-                                && admission.nativeTargetPrefill?.bootstrap?.isValid(
-                                    request: request, clock: config.clock) == true
-                        }
-
-                        guard reachable else {
+                        guard reachable() else {
                             releaseAbandonedAdoption(prefixLookup.adoption)
                             discardDeadlineRejectedRequest(request.id)
                             complete(.deadlineUnreachable(projectedWork))
@@ -2768,10 +2801,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                             }
                             // Real preparation time consumed the ORIGINAL
                             // absolute deadline; never silently use nil/reset it.
-                            let now = config.clock.now()
-                            guard case .bounded(_, let duration) = projectedWork,
-                                now < admission.deadline, duration <= admission.deadline - now
-                            else {
+                            guard reachable() else {
                                 releaseAbandonedAdoption(prefixLookup.adoption)
                                 discardDeadlineRejectedRequest(request.id)
                                 complete(.deadlineUnreachable(projectedWork))
@@ -3077,6 +3107,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             if !queued { pendingDonationReleaseCount -= 1 }
         }
+        dropHybridStagedCheckpoints(id)
+    }
+
+    private func dropHybridStagedCheckpoints(_ id: CBv2RequestID) {
         guard let cache = hybridPrefixCache else { return }
         pendingDonationReleaseCount += 1
         let queued = cache.dropStaged(requestID: id) { [self] in
@@ -3776,7 +3810,12 @@ public final class EngineLoopV2: @unchecked Sendable {
         let newcomers = rows.filter { waitingBeforePlan.contains($0.id) }
         let requeue: [CBv2ScheduledRequest]
         if newcomers.isEmpty {
-            requeue = rows.count > 1 ? rows.min(by: evictedFirst).map { [$0] } ?? [] : []
+            let candidates = rows.filter { $0.prefillSlice == nil }
+            if rows.count > 1, candidates.isEmpty {
+                scheduler.suspendedScratchRetry = rows[0].id
+                return true
+            }
+            requeue = rows.count > 1 ? candidates.min(by: evictedFirst).map { [$0] } ?? [] : []
         } else if newcomers.count == rows.count, let oldest = newcomers.max(by: evictedFirst) {
             // Never requeue the whole step: the oldest newcomer retries alone.
             requeue = newcomers.filter { $0 !== oldest }
@@ -4164,9 +4203,10 @@ public final class EngineLoopV2: @unchecked Sendable {
             finishAttentionMetadata(metadata, caches: caches, succeeded: forwardSucceeded)
             finishAttentionPacket(packet, caches: caches, succeeded: forwardSucceeded)
         }
-        let positionIds = CBv2PositionState.decodePositionIds(
-            states: ids.map { scheduler.record(for: $0)?.request.positionState },
-            cacheOffsets: rowStates.map(Self.positionOffset))
+        // `[axes, B, 1]`, or `[B, 1]` on a Qwen4 target with
+        // `DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` on: the same values.
+        let positionIds = decodeStepPositionIds(
+            ids: ids, cacheOffsets: rowStates.map(Self.positionOffset))
         let forward:
             (
                 logits: MLXArray, recurrent: [CBv2RequestID: CBv2RecurrentStateEvaluation],
@@ -4670,6 +4710,13 @@ public final class EngineLoopV2: @unchecked Sendable {
         step.attentionPacket = rawAttention
         step.recurrentEvaluations = recurrent
         step.chained = true
+        // Only generated checkpoints need the prefill cap on chained decode.
+        if completeCheckpointCapture?.terminalGeneratedEnabled == true {
+            step.recurrentCheckpointChunkSizes = Dictionary(
+                uniqueKeysWithValues: ids.map {
+                    ($0, scheduler.record(for: $0)!.plannedPrefillChunkSize)
+                })
+        }
         if ids.contains(where: { scheduler.record(for: $0)?.request.tokenConstraint != nil }) {
             step.constrainedRedraw = (last, nonFinite)
         }
@@ -6043,11 +6090,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             return
         }
         var hybridPublication = hybridPublicationIntent(for: rec, reason: reason)
-        let holdsCompleteExportReservation =
-            completeCheckpointCapture != nil && hybridPublication != nil
-        if holdsCompleteExportReservation {
-            hybridPublication?.retiredReservation = completeCheckpointCapture?.codec.admission
-                .detachReservation(id: id)
+        // L1-only donors also read retired rows asynchronously, even when L2 refused capture.
+        if hybridPublication != nil,
+            let admission = completeCheckpointCapture?.codec.admission ?? (capacity as? AdmissionV2)
+        {
+            hybridPublication?.retiredReservation = admission.detachReservation(id: id)
         } else if nativeCompletePrefixContract != nil, let capture = completeCheckpointCapture {
             // Even cancellation/no-donation keeps target C until actual row
             // and prefix consumers retire. IDs cannot refund an older owner.
@@ -6206,7 +6253,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
         } else {
             releaseRecurrentState(recurrentStates.removeValue(forKey: id))
-            if holdsCompleteExportReservation || nativePrefixReservations[id] != nil {
+            if hybridPublication != nil || nativePrefixReservations[id] != nil {
                 ownershipReleaseDeferred = retire(
                     state: [], donating: nil, hybridPublication: hybridPublication,
                     nativeRequestID: id,
@@ -6303,45 +6350,59 @@ public final class EngineLoopV2: @unchecked Sendable {
             }
             return false
         }
-        if let capture = completeCheckpointCapture, let intent = hybridPublication {
-            pendingDonationReleaseCount += 1
-            let retired = CBv2CompleteCheckpointRetiredState(state: state)
-            let handoff = CBv2Handoff(value: afterPublication)
-            capture.publish(intent: intent, state: state) { [self] positions in
-                engineQueue.async { [self] in
-                    retired.release(backend: backend)
-                    intent.retiredReservation?.release()
-                    pendingDonationReleaseCount -= 1
-                    capture.reportPublication(receiptID: intent.receiptID, positions: positions)
-                    handoff.value()
-                    publishGauges()
-                    completeDrainIfReady()
-                }
+        if let intent = hybridPublication {
+            let runComplete =
+                completeCheckpointCapture?.hasCheckpoints(requestID: intent.requestID) == true
+            let hasHybridStaged =
+                hybridPrefixCache?.hasStagedCheckpoints(requestID: intent.requestID) == true
+            let hybridDonor =
+                hasHybridStaged && intent.allowsHybridPublication
+                ? hybridPublicationDonor(state, promptCount: intent.tokens.count)
+                : nil
+            if hasHybridStaged, hybridDonor == nil {
+                dropHybridStagedCheckpoints(intent.requestID)
             }
-            return true
-        }
-        if let cache = hybridPrefixCache, let intent = hybridPublication {
-            let promptCount = intent.tokens.count
-            if let donor = hybridPublicationDonor(state, promptCount: promptCount) {
-                pendingDonationReleaseCount += 1
-                let handoff = CBv2Handoff(value: (state, afterPublication))
-                // The bank decides from `donor.bytes` first and asks for the
-                // rows only when it keeps KV (accepted or compacted).
-                cache.publish(
-                    requestID: intent.requestID, tokens: intent.tokens, cacheSalt: intent.cacheSalt,
-                    receiptID: intent.receiptID, backingBytes: donor.bytes,
-                    kv: {
-                        hybridPublicationKV(
-                            donor.rows, requestID: intent.requestID, promptCount: promptCount,
-                            bytes: donor.bytes)
+            let runHybrid = hybridDonor != nil && hybridPrefixCache != nil
+            if runComplete || runHybrid {
+                let count = (runComplete ? 1 : 0) + (runHybrid ? 1 : 0)
+                pendingDonationReleaseCount += count
+                let barrier = CBv2HybridRetirementBarrier(
+                    count: count, state: state,
+                    retiredReservation: intent.retiredReservation,
+                    receiptID: intent.receiptID,
+                    completeCapture: runComplete ? completeCheckpointCapture : nil,
+                    afterPublication: afterPublication)
+                if runComplete, let capture = completeCheckpointCapture {
+                    capture.publish(intent: intent, state: state) { [self] positions in
+                        engineQueue.async { [self] in
+                            pendingDonationReleaseCount -= 1
+                            barrier.finish(completePositions: positions, backend: backend)
+                            publishGauges()
+                            completeDrainIfReady()
+                        }
                     }
-                ) { [self] in
-                    engineQueue.async { [self] in
-                        backend.release(handoff.value.0)
-                        pendingDonationReleaseCount -= 1
-                        handoff.value.1()
-                        publishGauges()
-                        completeDrainIfReady()
+                }
+                if runHybrid, let cache = hybridPrefixCache, let donor = hybridDonor {
+                    let promptCount = intent.tokens.count
+                    // The bank decides from `donor.bytes` first and asks for the
+                    // rows only when it keeps KV (accepted or compacted).
+                    cache.publish(
+                        requestID: intent.requestID, tokens: intent.tokens,
+                        cacheSalt: intent.cacheSalt, receiptID: intent.receiptID,
+                        backingBytes: donor.bytes,
+                        requiresGather: donor.rows.contains { $0 is PagedSequenceKV },
+                        kv: {
+                            hybridPublicationKV(
+                                donor.rows, requestID: intent.requestID,
+                                promptCount: promptCount, bytes: donor.bytes)
+                        }
+                    ) { [self] in
+                        engineQueue.async { [self] in
+                            pendingDonationReleaseCount -= 1
+                            barrier.finish(backend: backend)
+                            publishGauges()
+                            completeDrainIfReady()
+                        }
                     }
                 }
                 return true

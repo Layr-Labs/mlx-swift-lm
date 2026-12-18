@@ -1,40 +1,38 @@
 // Copyright © 2026 Eigen Labs / Darkbloom Assignment 1.
 //
-// Release builds refuse the Qwen4 opt-ins that change the rounding.
+// Qwen4 prefill NAX and pipelined GDN switches (A3B on M5 only,
+// killable with `0`/`false`/`no`/`off`).
 
 import Foundation
-import os
 
-/// Qwen4 opt-ins whose output is not bit-identical to the default path:
-/// `DARKBLOOM_QWEN4_QSA_NAX`, `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` and
-/// `DARKBLOOM_QWEN4_GDN_PIPELINED`. Debug builds, and builds compiled with
-/// `-DDARKBLOOM_QWEN4_ALLOW_INEXACT`, honour them. A release build refuses
-/// them (one log line per refused flag), so it serves the exact path
-/// whatever the environment sets.
+#if canImport(Metal)
+import Metal
+#endif
+
+/// Qwen4 prefill switches whose fp32 reduction order differs from the legacy
+/// 8x8 MMA / Kahan path: `DARKBLOOM_QWEN4_QSA_NAX`,
+/// `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` and `DARKBLOOM_QWEN4_GDN_PIPELINED`.
+/// Enabled by default for A3B prefill on M5 (decode and MTP verification keep
+/// their bit-exact kernels) in both Debug and Release builds; set any flag to
+/// `0`, `false`, `no`, or `off` to restore the legacy prefill kernel.
 package enum Qwen4ExpInexactOptIn: Sendable {
-    package static var honoredInThisBuild: Bool {
-        #if DEBUG || DARKBLOOM_QWEN4_ALLOW_INEXACT
-        return true
+    package static let gpuName: String = {
+        #if canImport(Metal)
+        MTLCreateSystemDefaultDevice()?.name ?? ""
         #else
-        return false
+        ""
         #endif
+    }()
+
+    package static func qualified(modelType: String, gpu: String = gpuName) -> Bool {
+        (modelType == "qwen4_moe" || modelType == "qwen4_moe_text")
+            && ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"].contains(gpu)
     }
 
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var refused: Set<String> = []
-    private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4InexactOptIn")
-
-    /// Whether `flag` is on ("1", "true", "yes" or "on") and this build
-    /// honours it.
+    /// Whether `flag` is enabled (default on; disabled by `0`, `false`, `no`,
+    /// or `off`, trimmed and case-insensitive).
     package static func isEnabled(_ flag: String, environment: [String: String]) -> Bool {
         let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard ["1", "true", "yes", "on"].contains(raw ?? "") else { return false }
-        if honoredInThisBuild { return true }
-        if lock.withLock({ refused.insert(flag).inserted }) {
-            logger.notice(
-                "\(flag, privacy: .public)=1 refused: not bit-exact; release builds honour it only with -DDARKBLOOM_QWEN4_ALLOW_INEXACT"
-            )
-        }
-        return false
+        return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 }

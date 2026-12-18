@@ -52,16 +52,14 @@ final class CBv2DemandedShortCheckpointPackedTests: XCTestCase {
             try await waitUntilSuspended(engine, at: 3)
             engine.loopForTesting.onEngineQueueSync {
                 if blockerOutputs == 4 {
-                    // Before the ordinary packed group exists, projection has
-                    // no model/cache packing fact. It conservatively prices
-                    // one extra future boundary; it never underprices work.
+                    // Charge the launch once, then separate the remaining prompt cells.
                     let projection = engine.loopForTesting.scheduler.firstTokenWorkProjection(
                         for: targetID,
                         inFlightAssignments: [(.init(7_007), 1), (.init(7_008), 512)])
                     guard case .bounded(let work, _) = projection else {
                         return XCTFail("pre-pack projection must remain bounded")
                     }
-                    XCTAssertEqual(work.scheduledSteps, 5)
+                    XCTAssertEqual(work.scheduledSteps, 9)
                 }
                 engine.loopForTesting.suspendStepExecutionAtCountForTesting = 4
             }
@@ -83,7 +81,9 @@ final class CBv2DemandedShortCheckpointPackedTests: XCTestCase {
                     return XCTFail("actual in-flight work must project once")
                 }
                 XCTAssertEqual(work.prefillTokens, 3_313)
-                XCTAssertEqual(work.scheduledSteps, blockerOutputs == 4 ? 3 : 4)
+                // The shared bound splits the solo stripe into 512-token cells.
+                // The live ranges below still distinguish the two capture paths.
+                XCTAssertEqual(work.scheduledSteps, 7)
             }
         }
         engine.loopForTesting.onEngineQueueSync {

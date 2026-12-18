@@ -97,19 +97,15 @@ enum PagedQuantizedSelectedGather {
             indices.ndim == 1, indices.dtype == .int32, indices.size > 0,
             indices.size <= Int(Int32.max), row.absoluteOffset > 0,
             row.absoluteOffset <= Int(Int32.max), !row.table.isEmpty,
-            row.table.allSatisfy(group.isAllocatable)
+            let plan = row.quantizedSelectedGatherPlan()
         else {
             throw CBv2KVError.backendIneligible(reason: "invalid packed selected KV reader")
         }
         let h = group.key.kvHeads
         let d = group.key.headDim
         let count = indices.size
-        let segmentIDs = Array(
-            Set(
-                row.table.map {
-                    group.segmentLayout!.segmentIndex(page: $0)
-                })
-        ).sorted()
+        let segmentIDs = plan.segmentIDs
+        let table = plan.table
         guard !segmentIDs.isEmpty, segmentIDs.allSatisfy({ group.segments[$0] != nil }) else {
             throw CBv2KVError.backendIneligible(reason: "packed selected KV names missing backing")
         }
@@ -144,7 +140,6 @@ enum PagedQuantizedSelectedGather {
             Int32(row.absoluteOffset), Int32(row.nativeRecentStart),
             Int32(recentKeys?.dim(1) ?? 0), 0, 0, 0, 0, 0,
         ])
-        let table = MLXArray(row.table)
         let destination = MLXArray.zeros([2, 1, h, count, d], dtype: group.dtype)
         lease.retainAdditional([indices, table, parameters, nativeKeys, nativeValues, destination])
         if bound {
