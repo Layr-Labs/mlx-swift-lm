@@ -140,10 +140,10 @@ extension KernelTests {
 
         /// A trim that keeps the encoded stream starts between keyframes: the
         /// decoder needs frames 0-2 to show frame 3, and the clip shows 17.
-        @Test
-        func trimmedClipIsSampledFromItsShownFrames() async throws {
-            let (folder, url) = try await Self.temporaryClip(frames: 20, fps: 10)
-            defer { try? FileManager.default.removeItem(at: folder) }
+        /// A 20-frame clip at 10 fps without its first 3 frames, trimmed
+        /// without re-encoding, and the folder that holds the source clip.
+        private static func trimmedClip() async throws -> (URL, AVMutableComposition) {
+            let (folder, url) = try await temporaryClip(frames: 20, fps: 10)
             let source = AVURLAsset(url: url)
             let track = try #require(try await source.loadTracks(withMediaType: .video).first)
             let composition = AVMutableComposition()
@@ -154,6 +154,13 @@ extension KernelTests {
                 CMTimeRange(
                     start: CMTime(value: 3, timescale: 10), end: CMTime(value: 20, timescale: 10)),
                 of: track, at: .zero)
+            return (folder, composition)
+        }
+
+        @Test
+        func trimmedClipIsSampledFromItsShownFrames() async throws {
+            let (folder, composition) = try await Self.trimmedClip()
+            defer { try? FileManager.default.removeItem(at: folder) }
 
             let sample = try await Qwen4ExpVideoSampler.sampleByPresentationTime(
                 .avAsset(composition), config: Self.configuration(maxFrames: 64)
@@ -172,21 +179,25 @@ extension KernelTests {
         /// counts the decoder's lead-in frames and finds 3 missing).
         @Test
         func processorTakesATrimmedClip() async throws {
-            let (folder, url) = try await Self.temporaryClip(frames: 20, fps: 10)
+            let (folder, composition) = try await Self.trimmedClip()
             defer { try? FileManager.default.removeItem(at: folder) }
-            let source = AVURLAsset(url: url)
-            let track = try #require(try await source.loadTracks(withMediaType: .video).first)
-            let composition = AVMutableComposition()
-            let target = try #require(
-                composition.addMutableTrack(
-                    withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid))
-            try target.insertTimeRange(
-                CMTimeRange(
-                    start: CMTime(value: 3, timescale: 10), end: CMTime(value: 20, timescale: 10)),
-                of: track, at: .zero)
             let input = UserInput(chat: [.user("Watch.", videos: [.avAsset(composition)])])
             let result = try await KernelTests.QwenVLProcessorTests.qwen3().prepare(input: input)
             #expect(result.video?.frames?.map(\.t) == [2], "4 frames make 2 pairs")
+        }
+
+        /// `Qwen4ExpProcessor` decodes in order and finds the trimmed clip's
+        /// frames missing. A completed read gives the same count every time, so
+        /// that is a processor error (a 400 at the provider), not a retry.
+        @Test
+        func orderedReaderMissingFramesAreAProcessorError() async throws {
+            let (folder, composition) = try await Self.trimmedClip()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let input = UserInput(prompt: .text("hi"), videos: [.avAsset(composition)])
+            await #expect(throws: VLMError.videoNotDecodable) {
+                _ = try await KernelTests.Qwen4ExpVideoPreparationKernelTests.processor()
+                    .prepare(input: input)
+            }
         }
 
         /// Media faults stay the processor's client errors (a 400 at the provider).

@@ -12,10 +12,42 @@ enum Qwen4ExpVideoPreparation {
     /// `maxFramePixels`, when set, also bounds one frame's height × width.
     /// `byPresentationTime` reads the selected frames by time instead of
     /// decoding the clip in order (`Qwen4ExpVideoSampler.sampleByPresentationTime`).
+    ///
+    /// A clip the preparation cannot use throws a `VLMError`, as an image the
+    /// resize cannot use does: unreadable track or frame metadata, or a frame
+    /// the in-order reader did not produce, is `videoNotDecodable`; a frame
+    /// geometry the resize cannot use is `imageProcessingFailure`. The bytes
+    /// decide these, so every attempt fails the same way. A frame the
+    /// presentation-time reader dropped twice keeps its sampler failure: that
+    /// read may succeed again. Reader faults keep `VideoReaderFailure`, which
+    /// says itself whether it is transient.
     static func prepare(
         input: UserInput, imageInput: LMInput, tokenizer: any Tokenizer,
         config: Qwen4ExpVideoConfiguration, minPixels: Int, maxPixels: Int,
         maxFramePixels: Int? = nil, byPresentationTime: Bool = false
+    ) async throws -> LMInput {
+        do {
+            return try await prepareClips(
+                input: input, imageInput: imageInput, tokenizer: tokenizer, config: config,
+                minPixels: minPixels, maxPixels: maxPixels, maxFramePixels: maxFramePixels,
+                byPresentationTime: byPresentationTime)
+        } catch let failure as Qwen4ExpVideoSampler.Failure
+            where failure != .missingFrame || !byPresentationTime
+        {
+            throw VLMError.videoNotDecodable
+        } catch Qwen4ExpMediaGeometry.Failure.invalidFrameMetadata {
+            throw VLMError.videoNotDecodable
+        } catch is Qwen4ExpMediaGeometry.Failure {
+            // A side below the resize factor or an aspect ratio above 200, as
+            // the image resize refuses.
+            throw VLMError.imageProcessingFailure("Qwen video frames cannot be resized")
+        }
+    }
+
+    private static func prepareClips(
+        input: UserInput, imageInput: LMInput, tokenizer: any Tokenizer,
+        config: Qwen4ExpVideoConfiguration, minPixels: Int, maxPixels: Int,
+        maxFramePixels: Int?, byPresentationTime: Bool
     ) async throws -> LMInput {
         var pixels: [MLXArray] = []
         var grids: [THW] = []
@@ -47,7 +79,8 @@ enum Qwen4ExpVideoPreparation {
                     temporalFactor: config.temporalPatchSize, factor: factor,
                     minPixels: lower, maxPixels: upper)
                 if let previous = selectedSize, previous != size {
-                    throw VLMError.processing("Qwen video changes frame geometry within a clip")
+                    throw VLMError.imageProcessingFailure(
+                        "Qwen video changes frame geometry within a clip")
                 }
                 selectedSize = size
                 return source.toSRGB()

@@ -25,6 +25,11 @@ public struct VideoMetadata {
 
     public let duration: CMTime
     public let tracks: [Track]
+    /// Whether every track of the asset, of any media type, keeps its sample
+    /// data inside the asset's own bytes. A reference movie's tracks point at
+    /// sample data in other files or at URLs, which a memory-backed asset
+    /// refuses to read (`AVAssetReferenceRestrictions.forbidAll`).
+    public let isSelfContained: Bool
 }
 
 // `.cacheIntermediates: false` prevents CoreImage from holding IOSurface-backed
@@ -361,8 +366,9 @@ public enum MediaProcessing {
         return ciImages
     }
 
-    /// Loads duration and per-track decoded dimensions while retaining an
-    /// in-memory asset's resource-loader owner for the complete metadata probe.
+    /// Loads duration, per-track decoded dimensions and whether every track is
+    /// self-contained, retaining an in-memory asset's resource-loader owner for
+    /// the complete metadata probe.
     public static func metadata(for video: MemoryBackedVideoAsset) async throws -> VideoMetadata {
         try Task.checkCancellation()
         return try await video.withAsset { asset in
@@ -391,7 +397,15 @@ public enum MediaProcessing {
                         naturalSize: naturalSize))
             }
 
-            return VideoMetadata(duration: duration, tracks: tracks)
+            var isSelfContained = true
+            for track in try await asset.load(.tracks) {
+                try Task.checkCancellation()
+                isSelfContained = try await track.load(.isSelfContained)
+                guard isSelfContained else { break }
+            }
+
+            return VideoMetadata(
+                duration: duration, tracks: tracks, isSelfContained: isSelfContained)
         }
     }
 

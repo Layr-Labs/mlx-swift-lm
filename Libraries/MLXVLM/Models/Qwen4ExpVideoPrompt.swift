@@ -22,7 +22,8 @@ enum Qwen4ExpVideoPrompt {
         }
         let slots = source.ranges(of: videoToken)
         guard slots.count == grids.count else {
-            throw VLMError.processing("Qwen video placeholder count does not match supplied clips")
+            throw VLMError.mediaPlaceholderMismatch(
+                "Qwen video placeholder count does not match supplied clips")
         }
         var result = ""
         var cursor = source.startIndex
@@ -31,7 +32,7 @@ enum Qwen4ExpVideoPrompt {
             let hasStart = source[..<slot.lowerBound].hasSuffix(startToken)
             let hasEnd = source[slot.upperBound...].hasPrefix(endToken)
             guard hasStart == hasEnd else {
-                throw VLMError.processing("Qwen video placeholder is malformed")
+                throw VLMError.mediaPlaceholderMismatch("Qwen video placeholder is malformed")
             }
             let lower =
                 hasStart
@@ -39,7 +40,7 @@ enum Qwen4ExpVideoPrompt {
             let upper =
                 hasEnd ? source.index(slot.upperBound, offsetBy: endToken.count) : slot.upperBound
             guard lower >= cursor else {
-                throw VLMError.processing("Qwen video placeholders overlap")
+                throw VLMError.mediaPlaceholderMismatch("Qwen video placeholders overlap")
             }
             result += source[cursor ..< lower]
             for timestamp in timestamps[index] {
@@ -67,7 +68,8 @@ enum Qwen4ExpVideoPrompt {
         }
         let slots = tokens.indices.filter { tokens[$0] == pad }
         guard slots.count == grids.count else {
-            throw VLMError.processing("Qwen video placeholder count does not match supplied clips")
+            throw VLMError.mediaPlaceholderMismatch(
+                "Qwen video placeholder count does not match supplied clips")
         }
         var result: [Int] = []
         var cursor = 0
@@ -76,11 +78,11 @@ enum Qwen4ExpVideoPrompt {
             let hasStart = slot > 0 && tokens[slot - 1] == start
             let hasEnd = slot + 1 < tokens.count && tokens[slot + 1] == end
             guard hasStart == hasEnd else {
-                throw VLMError.processing("Qwen video placeholder is malformed")
+                throw VLMError.mediaPlaceholderMismatch("Qwen video placeholder is malformed")
             }
             let lower = hasStart ? slot - 1 : slot
             guard lower >= cursor else {
-                throw VLMError.processing("Qwen video placeholders overlap")
+                throw VLMError.mediaPlaceholderMismatch("Qwen video placeholders overlap")
             }
             result += tokens[cursor ..< lower]
             for timestamp in timestamps[index] {

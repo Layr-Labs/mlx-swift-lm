@@ -268,7 +268,7 @@ extension KernelTests {
 
         /// Patch 2, merge 2, temporal patch 2, mean and std 0.5. The video
         /// budget is 64 ... 4096 pixels for all frames together.
-        private static func processor(
+        static func processor(
             template: String = "<|vision_start|><|video_pad|><|vision_end|>hi",
             withVideo: Bool = true
         ) throws -> Qwen4ExpProcessor {
@@ -349,7 +349,8 @@ extension KernelTests {
             let input = UserInput(
                 prompt: .text("hi"), videos: [Self.clip(sizes: [16, 32, 16, 32])])
             await #expect(
-                throws: VLMError.processing("Qwen video changes frame geometry within a clip")
+                throws: VLMError.imageProcessingFailure(
+                    "Qwen video changes frame geometry within a clip")
             ) {
                 _ = try await Self.processor().prepare(input: input)
             }
@@ -364,7 +365,20 @@ extension KernelTests {
                     timeStamp: CMTime(seconds: Double($0), preferredTimescale: 600))
             }
             let input = UserInput(prompt: .text("hi"), videos: [.frames(frames)])
-            await #expect(throws: Qwen4ExpMediaGeometry.Failure.invalidGeometry) {
+            await #expect(
+                throws: VLMError.imageProcessingFailure("Qwen video frames cannot be resized")
+            ) {
+                _ = try await Self.processor().prepare(input: input)
+            }
+        }
+
+        /// The sampler's failures reach the caller as processor errors, as the
+        /// image path's do (a 400 at the provider).
+        @Test
+        func clipWithoutVideoTrackIsRejected() async throws {
+            let input = UserInput(
+                prompt: .text("hi"), videos: [.avAsset(AVMutableComposition())])
+            await #expect(throws: VLMError.videoNotDecodable) {
                 _ = try await Self.processor().prepare(input: input)
             }
         }
@@ -385,10 +399,23 @@ extension KernelTests {
             let input = UserInput(
                 prompt: .text("hi"), videos: [Self.clip(sizes: [16, 16, 16, 16])])
             await #expect(
-                throws: VLMError.processing(
+                throws: VLMError.mediaPlaceholderMismatch(
                     "Qwen video placeholder count does not match supplied clips")
             ) {
                 _ = try await Self.processor(template: "hi").prepare(input: input)
+            }
+        }
+
+        @Test
+        func extraVideoSlotIsRejected() async throws {
+            let slot = Self.start + Self.pad + Self.end
+            let input = UserInput(
+                prompt: .text("hi"), videos: [Self.clip(sizes: [16, 16, 16, 16])])
+            await #expect(
+                throws: VLMError.mediaPlaceholderMismatch(
+                    "Qwen video placeholder count does not match supplied clips")
+            ) {
+                _ = try await Self.processor(template: slot + slot + "hi").prepare(input: input)
             }
         }
     }
