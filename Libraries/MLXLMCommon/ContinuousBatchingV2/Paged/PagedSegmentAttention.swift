@@ -241,7 +241,9 @@ enum PagedMTPBatchedColumns {
     static func eligible(queries: MLXArray, row: PagedSequenceKV, group: PagedKVGroup) -> Bool {
         queries.dim(0) == 1 && (2 ... 8).contains(queries.dim(2))
             && row.windowSize == nil && group.segmentLayout != nil
-            && row.absoluteOffset >= row.frozenHighWater
+            && group.key.quantization == nil && !group.key.isAsymmetric
+            && !row.isReleased && row.absoluteOffset >= row.frozenHighWater
+            && row.absoluteOffset + queries.dim(2) <= row.maxLength
             && PagedAttentionKernel.partitionTargetThreadgroups == 0
     }
 
@@ -250,13 +252,14 @@ enum PagedMTPBatchedColumns {
         row: PagedSequenceKV, group: PagedKVGroup,
         sinks: MLXArray?, params: MLXArray, softcap: Bool,
         source: String, dispatchCache: PagedSegmentDispatchCache
-    ) -> MLXArray {
+    ) -> (output: MLXArray, multiQuery: Bool) {
         precondition(eligible(queries: queries, row: row, group: group))
         let count = queries.dim(2)
         let heads = queries.dim(1)
         let width = queries.dim(3)
         // One ordinary chunk write, followed by independent causal query rows.
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        guard !group.writeValidation.isFaulted else { return (queries, false) }
         if PagedMultiQueryAttention.enabled,
             PagedMultiQueryAttention.eligible(
                 columns: count, queryHeads: heads, headDim: width, group: group)
@@ -267,7 +270,7 @@ enum PagedMTPBatchedColumns {
                 queries: batch, row: row, group: group, sinks: sinks, params: params,
                 softcap: softcap, source: source, dispatchCache: dispatchCache)
             let output = result.reshaped(1, count, heads, width).transposed(0, 2, 1, 3)
-            return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
+            return (output.dtype == queries.dtype ? output : output.asType(queries.dtype), true)
         }
         let descriptors = (0 ..< count).map { position in
             let end = row.absoluteOffset - count + position + 1
@@ -286,7 +289,7 @@ enum PagedMTPBatchedColumns {
             group: group, rows: descriptors, sinks: sinks, params: params, softcap: softcap,
             source: source, dispatchCache: dispatchCache)
         let output = result.reshaped(1, count, heads, width).transposed(0, 2, 1, 3)
-        return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
+        return (output.dtype == queries.dtype ? output : output.asType(queries.dtype), false)
     }
 }
 
@@ -311,8 +314,6 @@ enum PagedMultiQueryAttention {
     static let enabled =
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_PAGED_MTP_MULTI_QUERY"] != "0"
-    /// Dispatches issued (test/telemetry hook; process-wide).
-    nonisolated(unsafe) private(set) static var dispatches = 0
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
@@ -548,7 +549,6 @@ enum PagedMultiQueryAttention {
                     threadGroup: (32 * gqa * cpt, 1, 1), outputShapes: [[1]],
                     outputDTypes: [.int32])[0]
         }
-        lock.withLock { dispatches += 1 }
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)

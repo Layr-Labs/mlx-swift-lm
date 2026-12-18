@@ -1,6 +1,37 @@
 import Foundation
 import MLX
 
+/// Never infer the loaded family from provider cache IDs or imported manifests.
+package protocol CBv2CheckpointStorageModel: AnyObject {
+    var checkpointStorageModelType: String? { get }
+}
+
+struct CBv2CheckpointStoragePolicy {
+    let auxiliaryPages: Bool
+    let leafFirst: Bool
+    let manifestBounds: Bool
+
+    init(
+        modelType: String?, gpu: @autoclosure () -> String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        let qualified =
+            modelType.map {
+                Qwen4ExpInexactOptIn.qualified(modelType: $0, gpu: gpu())
+            } ?? false
+        func enabled(_ key: String) -> Bool {
+            switch environment[key] {
+            case "0": return false
+            case "1": return true
+            default: return qualified
+            }
+        }
+        auxiliaryPages = enabled("DARKBLOOM_CBV2_AUX_VM_PAGES")
+        leafFirst = enabled("DARKBLOOM_CBV2_LEAF_FIRST")
+        manifestBounds = enabled("DARKBLOOM_CBV2_MANIFEST_BOUNDS")
+    }
+}
+
 /// A bounded L1 for exact recurrent checkpoints plus their full-attention KV.
 /// Staged, publishing and pinned entries share one hard budget. No disk state
 /// or cross-model cache object is accepted; each instance belongs to one engine.
@@ -19,6 +50,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         let kvBytes: Int
         var lastUse: UInt64
         var pins = 0
+        var descendants = 0
 
         init(
             id: UInt64, scope: Scope, tokens: [Int],
@@ -37,6 +69,8 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     }
 
     public let config: CBv2HybridPrefixCacheConfig
+    // Configured before engine publication; standalone banks have no model identity.
+    var leafFirst = CBv2CheckpointStoragePolicy(modelType: nil).leafFirst
     private let lock = NSLock()
     private let publicationQueue = DispatchQueue(label: "com.eigen.cbv2.hybrid-prefix")
     private var indexes: [Scope: CBv2TokenRadixIndex<Endpoint>] = [:]
@@ -218,7 +252,20 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return nil
     }
 
-    func candidate(tokens: [Int], cacheSalt: String?, maximumChunkSize: Int)
+    func candidate(
+        for request: CBv2Request, maximumChunkSize: Int, dualTier: Bool
+    ) -> CBv2ResidentPrefixCandidate? {
+        candidate(
+            tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
+            maximumChunkSize: maximumChunkSize,
+            expectedMedia: dualTier
+                ? (request.hybridPrefixIdentity, request.usesTargetOnlyMediaCheckpoint) : nil)
+    }
+
+    func candidate(
+        tokens: [Int], cacheSalt: String?, maximumChunkSize: Int,
+        expectedMedia: (identity: CBv2HybridPrefixIdentity?, targetOnly: Bool)? = nil
+    )
         -> CBv2ResidentPrefixCandidate?
     {
         guard tokens.count > 1 else { return nil }
@@ -230,7 +277,12 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         {
             if match.values.contains(where: { endpoint in
                 guard let entry = entries[endpoint.entry] else { return false }
-                return entry.checkpoints[endpoint.checkpoint].chunkSize <= maximumChunkSize
+                let checkpoint = entry.checkpoints[endpoint.checkpoint]
+                guard checkpoint.chunkSize <= maximumChunkSize else { return false }
+                // The legacy probe already scopes media by the identity-bound salt.
+                guard let expectedMedia else { return true }
+                return checkpoint.mediaIdentity == expectedMedia.identity
+                    && checkpoint.mediaTargetOnly == expectedMedia.targetOnly
             }) {
                 return .init(matchedTokens: match.position, prefillTokensSaved: match.position)
             }
@@ -307,6 +359,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
     func publish(
         requestID: CBv2RequestID, tokens: [Int], cacheSalt: String?,
         receiptID: CBv2RequestID? = nil, backingBytes: Int,
+        requiresGather: Bool = false,
         kv: () -> [(keys: MLXArray, values: MLXArray, offset: Int)?]?,
         completion: @escaping @Sendable () -> Void
     ) {
@@ -328,15 +381,17 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
             checkpointOwnership.transfer(checkpoint, from: .staged, to: .publishing)
         }
         let eligible = !closed && highest > 0 && highest <= tokens.count && backingBytes > 0
-        let accepted = eligible && reserveLocked(backingBytes, recordRefusal: false)
+        let accepted = eligible && reserveLocked(backingBytes, recordRefusal: requiresGather)
+        // Only already-owned snapshots can be compacted without a full KV reservation.
+        let mayCompact = eligible && !accepted && !requiresGather
         if accepted { counters.publishingBytes += backingBytes }
         let publication = CBv2HybridPrefixPublication(
             checkpoints: checkpoints, kv: [],
-            kvBytes: accepted ? backingBytes : 0, mayCompact: eligible && !accepted)
+            kvBytes: accepted ? backingBytes : 0, mayCompact: mayCompact)
         checkpoints.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        if eligible {
+        if accepted || mayCompact {
             if let rows = kv() {
                 publication.kv = rows
             } else {
@@ -383,6 +438,7 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
                             tokens: Array(tokens.prefix(publication.checkpoints.last!.position)),
                             checkpoints: publication.checkpoints,
                             kv: publication.kv, kvBytes: publication.kvBytes, lastUse: clock)
+                        if leafFirst { recordDescendantsLocked(entry) }
                         entries[entry.id] = entry
                         counters.residentBytes += entry.kvBytes
                         for checkpoint in entry.checkpoints {
@@ -523,13 +579,48 @@ public final class CBv2HybridPrefixCache: @unchecked Sendable {
         return true
     }
 
+    /// Compare each pair once on insertion, including pinned descendants and
+    /// ancestors published after their children. O(entries × prefix length).
+    private func recordDescendantsLocked(_ entry: Entry) {
+        for other in entries.values where other.scope == entry.scope {
+            let a = entry.tokens.count
+            let b = other.tokens.count
+            guard a != b else { continue }
+            let (short, long) = a < b ? (entry, other) : (other, entry)
+            if long.tokens.starts(with: short.tokens) { short.descendants += 1 }
+        }
+    }
+
+    /// One linear scan per victim, without token comparisons or scratch arrays.
     private func evictionCandidateLocked() -> Entry? {
-        entries.values.filter { $0.pins == 0 }.min { $0.lastUse < $1.lastUse }
+        var best: Entry?
+        var bestIsLeaf = false
+        for entry in entries.values where entry.pins == 0 {
+            let isLeaf = entry.descendants == 0
+            if best == nil || (isLeaf != bestIsLeaf ? isLeaf : entry.lastUse < best!.lastUse) {
+                best = entry
+                bestIsLeaf = isLeaf
+            }
+        }
+        return best
     }
 
     private func removeLocked(_ entry: Entry) {
         guard entries.removeValue(forKey: entry.id) != nil else { return }
         if var index = indexes[entry.scope] {
+            if leafFirst {
+                // Only an entry's final endpoint defines an ancestor, not its shorter checkpoints.
+                for match in index.matches(tokens: entry.tokens[...])
+                where match.position < entry.tokens.count {
+                    for endpoint in match.values {
+                        if let ancestor = entries[endpoint.entry],
+                            ancestor.tokens.count == match.position
+                        {
+                            ancestor.descendants -= 1
+                        }
+                    }
+                }
+            }
             for (offset, checkpoint) in entry.checkpoints.enumerated() {
                 index.remove(
                     tokens: entry.tokens.prefix(checkpoint.position),

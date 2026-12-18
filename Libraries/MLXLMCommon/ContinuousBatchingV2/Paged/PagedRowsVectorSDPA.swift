@@ -24,6 +24,8 @@ enum PagedRowsVectorSDPA {
     /// MLX's one-pass vector kernel's key bound (1,024+ keys take the
     /// two-pass kernel on Max/Ultra GPUs).
     static let maximumKeys = 1023
+    private static let partitionMixedRows =
+        ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PAGED_ROWS_SDPA_PARTITION"] == "1"
 
     static let enabled: Bool = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PAGED_ROWS_SDPA"]?
@@ -36,8 +38,7 @@ enum PagedRowsVectorSDPA {
 
     /// `queries [B, Hq, 1, D]` against each row's `counts[b]` keys starting
     /// at column `starts[b]` of `keys`/`values` `[1, Hkv, total, D]`; output
-    /// `[B, Hq, 1, D]`. Nil where a row is outside the one-pass kernel or the
-    /// layout is not covered.
+    /// `[B, Hq, 1, D]`. Mixed lengths require explicit opt-in and two short rows.
     static func attend(
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         rows: [(start: Int, count: Int)], scale: Float
@@ -49,7 +50,6 @@ enum PagedRowsVectorSDPA {
             [.bfloat16, .float16, .float32].contains(queries.dtype),
             keys.dtype == queries.dtype, values.dtype == queries.dtype
         else { return nil }
-        let batch = queries.dim(0)
         let queryHeads = queries.dim(1)
         let kvHeads = keys.dim(1)
         let headDim = queries.dim(3)
@@ -57,10 +57,56 @@ enum PagedRowsVectorSDPA {
         guard kvHeads > 0, queryHeads % kvHeads == 0, keys.dim(3) == headDim,
             headDim % 32 == 0, headDim <= 256,
             rows.allSatisfy({
-                $0.count >= 1 && $0.count <= maximumKeys && $0.start >= 0
-                    && $0.start + $0.count <= total
+                $0.count >= 1 && $0.start >= 0 && $0.start + $0.count <= total
             })
         else { return nil }
+        let short = rows.indices.filter { rows[$0].count <= maximumKeys }
+        if short.count == rows.count {
+            return launch(
+                queries: queries, keys: keys, values: values, rows: rows, scale: scale)
+        }
+        // A row past the one-pass bound no longer refuses the whole batch:
+        // rows within the bound run the vector kernel together, the rest keep
+        // their own SDPA calls, and every row is scattered back to its index.
+        guard enabledOverride ?? partitionMixedRows, short.count > 1 else { return nil }
+        let shortIndices = MLXArray(short.map { Int32($0) })
+        let shortRows = short.map { rows[$0] }
+        guard
+            let shortOutput = launch(
+                queries: take(queries, shortIndices, axis: 0), keys: keys, values: values,
+                rows: shortRows, scale: scale)
+        else { return nil }
+        var outputs: [MLXArray] = []
+        outputs.reserveCapacity(rows.count)
+        var shortSlot = 0
+        for (index, row) in rows.enumerated() {
+            if row.count <= maximumKeys {
+                outputs.append(
+                    take(shortOutput, MLXArray([Int32(shortSlot)]), axis: 0))
+                shortSlot += 1
+            } else {
+                let columns = row.start ..< row.start + row.count
+                outputs.append(
+                    MLXFast.scaledDotProductAttention(
+                        queries: queries[index ..< index + 1],
+                        keys: keys[0..., 0..., columns, 0...],
+                        values: values[0..., 0..., columns, 0...],
+                        scale: scale, mask: .none))
+            }
+        }
+        return concatenated(outputs, axis: 0)
+    }
+
+    /// Every row is within `maximumKeys`: one launch for all of them.
+    private static func launch(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        rows: [(start: Int, count: Int)], scale: Float
+    ) -> MLXArray? {
+        guard rows.count > 1 else { return nil }
+        let batch = queries.dim(0)
+        let queryHeads = queries.dim(1)
+        let kvHeads = keys.dim(1)
+        let headDim = queries.dim(3)
         let starts = MLXArray(rows.map { Int32($0.start) })
         let counts = MLXArray(rows.map { Int32($0.count) })
         let outputs = kernel(

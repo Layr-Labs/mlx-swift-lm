@@ -15,6 +15,15 @@ extension EngineLoopV2 {
         !constrained || freeSpan
     }
 
+    /// Whether a round's verify window may be folded ahead: one row, or a
+    /// cohort whose rows each commit their own accepted prefix. The fold
+    /// picks each row's next proposal at that row's own acceptance; a common
+    /// committed width can keep fewer rows, which leaves the proposal off
+    /// its position (tokens unchanged, acceptance lost).
+    static func mtpPrefoldsWindow(rows: Int, perRowCommit: Bool) -> Bool {
+        rows == 1 || perRowCommit
+    }
+
     /// Execute a plan containing MTP work. Graph construction includes seed
     /// decodes, frozen-KV drafting, target-authoritative verification, ordinary
     /// decode neighbors, and per-request prefill chunks.
@@ -95,15 +104,16 @@ extension EngineLoopV2 {
             }
             mtp.recordSeedSteps(graph.seedRows.count)
 
+            let completed = work.filter { $0.rec.prefillSlice == nil }
             let step = CBv2InFlightStep(
-                assignments: work.map { (id: $0.rec.id, numTokens: $0.count) },
+                assignments: completed.map { (id: $0.rec.id, numTokens: $0.count) },
                 participants: Set(work.map(\.rec.id)),
                 sampledRows: graph.sampledRows,
                 sampledTokens: graph.sampledTokens,
                 sampledReadback: graph.sampledReadback,
                 evalTargets: graph.prefillEvalTargets,
                 computedRanges: Dictionary(
-                    uniqueKeysWithValues: work.map {
+                    uniqueKeysWithValues: completed.map {
                         ($0.rec.id, $0.start ..< ($0.start + $0.count))
                     }),
                 wallStartedNanos: wallStartedNanos)
@@ -166,19 +176,34 @@ extension EngineLoopV2 {
             // drafts need not be the target's) nor for a grammar-verified row
             // (its committed prefix is re-sampled under the grammar); a free
             // span's targets are already masked.
-            if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
-                Self.mtpPrefoldsRow(
-                    constrained: scheduler.record(for: verify.rows[0].id)?.request
-                        .tokenConstraint != nil,
-                    freeSpan: verify.rows[0].freeSpan != nil),
-                let state = verify.rows[0].assistantState,
-                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter
+            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
+                let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+                Self.mtpPrefoldsWindow(
+                    rows: verify.rows.count, perRowCommit: stateful.commitsAcceptedPrefixPerRow),
+                verify.rows.allSatisfy({ row in
+                    row.assistantState != nil
+                        && Self.mtpPrefoldsRow(
+                            constrained: scheduler.record(for: row.id)?.request
+                                .tokenConstraint != nil,
+                            freeSpan: row.freeSpan != nil)
+                })
             {
                 let prefoldStart = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
-                if let targets = stateful.prefoldVerifyWindow(
-                    targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                    draftTokens: verify.draftIDs, requestState: state)
-                {
+                let targets: [MLXArray]?
+                if verify.rows.count == 1, let state = verify.rows[0].assistantState {
+                    targets = stateful.prefoldVerifyWindow(
+                        targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                        draftTokens: verify.draftIDs, requestState: state)
+                } else {
+                    let states = verify.rows.compactMap(\.assistantState)
+                    targets =
+                        states.count == verify.rows.count
+                        ? stateful.prefoldVerifyWindows(
+                            targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
+                            draftTokens: verify.draftIDs, requestStates: states)
+                        : nil
+                }
+                if let targets {
                     // The round is already submitted: never unwind it from
                     // here. Unsubmitted, the fold runs with the next round.
                     if (try? requireNativeWork()) != nil {

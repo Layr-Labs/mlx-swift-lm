@@ -69,7 +69,7 @@ extension KernelTests {
         /// The served head's geometry: 6-bit g64, 248,320 x 2,048 (random
         /// packed bits, so no float copy of the bank), every window width; its
         /// 2 ... 8-row calls run the exact tile QMV after its load-time
-        /// pre-check (7 kinds), and still equal the row alone, the
+        /// pre-check (13 kinds over 2 ... 16 rows), and still equal the row alone, the
         /// token-grouped head and the multi-token kernel.
         @Test
         func fullSixBitHeadWindowRowsKeepTheirOneRowBits() throws {
@@ -95,7 +95,9 @@ extension KernelTests {
             Qwen4ExpTileQMV.resetForTesting()
             defer { Qwen4ExpTileQMV.resetForTesting() }
             let pre = Qwen4ExpAffineQMM.preCheckTiles(head)
-            #expect(pre.checked == 7 && pre.failed == 0, "\(pre)")
+            let kinds = Support.tableKindCount(inputDim: inputs, outputDim: outputs, bits: 6)
+            #expect(kinds == 13)
+            #expect(pre.checked == kinds && pre.failed == 0, "\(pre)")
             #expect(Self.compare(head: head, x: x, label: "full 6-bit head") == 0)
             Memory.clearCache()
         }

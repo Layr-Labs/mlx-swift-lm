@@ -34,11 +34,19 @@ extension CBv2CertifiedTokenModel {
 /// as before. `DARKBLOOM_CERTIFIED_TOKENS=0` disables the seam.
 public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
     @TaskLocal public static var current: CBv2CertifiedTokenRequest?
+    @TaskLocal static var enabledOverride: Bool? = nil
 
-    public static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CERTIFIED_TOKENS"]?.lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static func parseEnabled(_ raw: String?) -> Bool {
+        guard let raw else { return true }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+        return !["0", "false", "off", "no"].contains(trimmed)
+    }
+
+    private static let enabledFromEnvironment: Bool = parseEnabled(
+        ProcessInfo.processInfo.environment["DARKBLOOM_CERTIFIED_TOKENS"])
+
+    public static var enabled: Bool { enabledOverride ?? enabledFromEnvironment }
 
     /// Rows of the step, in batch order.
     public var rows: Int { greedy.count }

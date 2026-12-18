@@ -1020,6 +1020,47 @@ extension KernelTests {
             }
         }
 
+        @Test func absorbedValueGemmSwitchIsGatedAndDtypeGuarded() throws {
+            #expect(!GLM5NextAbsorbedValueGEMM.enabled(environment: [:]))
+            for on in ["1", "true", "yes", "on"] {
+                #expect(
+                    GLM5NextAbsorbedValueGEMM.enabled(
+                        environment: [GLM5NextAbsorbedValueGEMM.flag: on]))
+            }
+            for off in ["0", "false", "no", "off"] {
+                #expect(
+                    !GLM5NextAbsorbedValueGEMM.enabled(
+                        environment: [GLM5NextAbsorbedValueGEMM.flag: off]))
+            }
+            #expect(
+                !GLM5NextAbsorbedValueGEMM.applies(
+                    qDType: .float32, inputDType: .bfloat16, enabled: true))
+            #expect(
+                GLM5NextAbsorbedValueGEMM.applies(
+                    qDType: .bfloat16, inputDType: .bfloat16, enabled: true))
+            #expect(
+                !GLM5NextAbsorbedValueGEMM.applies(
+                    qDType: .bfloat16, inputDType: .bfloat16, enabled: false))
+            try Device.withDefaultDevice(.gpu) {
+                let f = try Fixture(q4: true)
+                let parent = try f.attention(.absorbed)
+                let candidate = try f.attention(.absorbed)
+                let input = f.hidden(batch: 1, positions: 0 ..< 12)
+                let validity = MLXArray.ones([1, 12], dtype: .bool)
+                let expected = try GLM5NextAbsorbedValueGEMM.$enabledOverride.withValue(false) {
+                    try parent.forward(
+                        input, cache: GLM5NextDSACache(), validity: validity)
+                }
+                let actual = try GLM5NextAbsorbedValueGEMM.$enabledOverride.withValue(true) {
+                    try candidate.forward(
+                        input, cache: GLM5NextDSACache(), validity: validity)
+                }
+                expectClose(
+                    actual, expected, tolerance: f.tolerance(gpu: true),
+                    "BF16 value GEMM parity")
+            }
+        }
+
         @Test func selectionReportsOnlyStaticallyInvalidBudgetColumns() throws {
             try Device.withDefaultDevice(.cpu) {
                 for (history, budget, padding) in [

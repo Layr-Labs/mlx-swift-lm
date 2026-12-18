@@ -167,6 +167,9 @@ enum Qwen4ExpSparseMoePrefill {
         }
         let naxIDs = ids.dtype == .uint32 ? ids : ids.asType(.uint32)
         let naxGateUpInput = rowMapped ? flatX : (sorted.rows ?? flatX)
+        let naxGateUpOptions = nax.map {
+            Qwen4ExpNAXGateUp.gateUpOptions(forPromptTokens: x.dim(1), $0)
+        }
         let naxGateUp =
             nax.map {
                 Qwen4ExpNAXGateUp.supports(
@@ -175,32 +178,36 @@ enum Qwen4ExpSparseMoePrefill {
                     biases: banks.gateUp.biases)
                     && (!$0.swiGLU || banks.gateUp.weight.dim(1) == 2 * hidden)
             } ?? false
-        func naxProject(_ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool)
-            -> MLXArray
-        {
+        func naxProject(
+            _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
+            options: Qwen4ExpNAXGateUp.Options
+        ) -> MLXArray {
             Qwen4ExpNAXGateUp.launch(
                 x: input, ids: naxIDs, rowMap: rowMap, weight: bank.weight, scales: bank.scales,
-                biases: bank.biases, swiGLU: swiGLU, options: nax!)
+                biases: bank.biases, swiGLU: swiGLU, options: options)
         }
 
         let activated: MLXArray
-        if let nax, naxGateUp, nax.swiGLU {
+        if let nax, let gateUpOptions = naxGateUpOptions, naxGateUp, nax.swiGLU {
             activated = P.substage("moe.gateup") {
                 Qwen4ExpNAXGateUp.checked(
-                    "gateup+swiglu \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                    "gateup+swiglu \(gateUpOptions)", rows: naxIDs.size,
+                    experts: block.numExperts,
                     kernel: {
                         naxProject(
-                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true)
+                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true,
+                            options: gateUpOptions)
                     },
                     stock: { swiGLU(gatherQMM(rows(), banks.gateUp)) })
             }
-        } else if let nax, naxGateUp {
+        } else if let gateUpOptions = naxGateUpOptions, naxGateUp {
             let gateUp = P.substage("moe.gateup") {
                 Qwen4ExpNAXGateUp.checked(
-                    "gateup \(nax)", rows: naxIDs.size, experts: block.numExperts,
+                    "gateup \(gateUpOptions)", rows: naxIDs.size, experts: block.numExperts,
                     kernel: {
                         naxProject(
-                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: false)
+                            naxGateUpInput, banks.gateUp, rowMap: sorted.rowMap, swiGLU: false,
+                            options: gateUpOptions)
                     },
                     stock: { gatherQMM(rows(), banks.gateUp) })
             }
@@ -218,7 +225,10 @@ enum Qwen4ExpSparseMoePrefill {
             down = P.substage("moe.down") {
                 Qwen4ExpNAXGateUp.checked(
                     "down \(nax)", rows: naxIDs.size, experts: block.numExperts,
-                    kernel: { naxProject(activated, banks.down, rowMap: nil, swiGLU: false) },
+                    kernel: {
+                        naxProject(
+                            activated, banks.down, rowMap: nil, swiGLU: false, options: nax)
+                    },
                     stock: { gatherQMM(activated, banks.down) })
             }
         } else {

@@ -109,6 +109,7 @@ enum Qwen4ExpCompactQSA {
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
         decodeSelector: Bool = false,
+        selectorV2: Bool = false,
         fusedGather: Bool = false,
         decodeCore: Bool = false,
         decodeQK: Bool = false,
@@ -130,11 +131,13 @@ enum Qwen4ExpCompactQSA {
             cache: cache, compressRatio: 4, logicalTokens: keyTokens,
             indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
             incrementalDecode: incrementalDecode)
-        // An exact multirow decode row (`Qwen4ExpBatchedSparseQSA`, A3B)
-        // defers its attention to the step's batch; under stage B
-        // (`Qwen4ExpBatchedSparseSelect`) its selection, write and gather too.
+        // An exact multirow decode or MTP verify row (`Qwen4ExpBatchedSparseQSA`,
+        // A3B, width 1 ... 6) defers its attention to the step's batch; under
+        // stage B (`Qwen4ExpBatchedSparseSelect`) its selection, write and
+        // gather too.
         let deferral =
-            width == 1 && fusedGather && !decodeCore && !decodeQK
+            (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(width)
+                && fusedGather && !decodeCore && !decodeQK
             ? Qwen4ExpBatchedSparseQSA.deferral(
                 queries: queries, keys: keys, values: values, cache: cache,
                 selection: Qwen4ExpBatchedSparseQSA.Selection(
@@ -146,7 +149,11 @@ enum Qwen4ExpCompactQSA {
             let placeholder = deferral.deferSelection(
                 keys: keys, values: values, queries: queries, indexQueries: indexQueries,
                 pooled: pooled, offset: offset)
-            Qwen4ExpQSAInvocation.recordDecode()
+            if width == 1 {
+                Qwen4ExpQSAInvocation.recordDecode()
+            } else {
+                Qwen4ExpQSAInvocation.recordVerify()
+            }
             Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
             return placeholder
         }
@@ -155,20 +162,24 @@ enum Qwen4ExpCompactQSA {
             selected = Qwen4ExpGatheredQSA.decodeSelectedBlocks(
                 indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
-                decodeSelector: decodeSelector)
+                decodeSelector: decodeSelector, selectorV2: selectorV2)
         } else {
             selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
                 indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                 ratio: 4,
-                decodeSelector: decodeSelector)
+                decodeSelector: decodeSelector, selectorV2: selectorV2)
         }
         // Stage A: the same write and rows, gathered into the step's shared
         // batch; its attention runs with every deferred row's after the last.
         if let deferral {
             let placeholder = deferral.gatherAndDefer(
                 keys: keys, values: values, queries: queries, selected: selected, offset: offset)
-            Qwen4ExpQSAInvocation.recordDecode()
+            if width == 1 {
+                Qwen4ExpQSAInvocation.recordDecode()
+            } else {
+                Qwen4ExpQSAInvocation.recordVerify()
+            }
             Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
             return placeholder
         }

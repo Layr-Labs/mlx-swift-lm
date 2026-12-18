@@ -112,15 +112,19 @@ public struct MLXOpenAIService: Sendable {
         try await streamChatCompletionFrames(request: request, frameGenerationErrors: false)
     }
 
+    /// A relay that already streams to its client can report a final format
+    /// miss instead of interrupting delivered output. Collectors omit the hook.
     public func streamChatCompletionFrames(
         request: OpenAIChatCompletionRequest,
-        frameGenerationErrors: Bool
+        frameGenerationErrors: Bool,
+        onCommittedFormatFailure: (@Sendable (ResponseFormatFailureRule) -> Void)? = nil
     ) async throws -> AsyncThrowingStream<String, Error> {
         await metrics.recordChatRequest()
         var generationRequest = try OpenAIRequestValidation.preparedRequest(request)
         // Chat streams relay calls as OpenAI `tool_calls` fragments while they
         // are generated; the other surfaces still receive complete calls.
         generationRequest.streamToolCallDeltas = true
+        let responseFormat = generationRequest.responseFormat
         let stream = try await engine.streamChatCompletion(request: generationRequest)
         let id = idProvider("chatcmpl")
         let created = Int(Date().timeIntervalSince1970)
@@ -131,6 +135,8 @@ public struct MLXOpenAIService: Sendable {
                 var usage: OpenAIUsage?
                 var finishReason = "stop"
                 var nextToolCallIndex = 0
+                var structuredText: String? = responseFormat?.requiresJSONOutput == true ? "" : nil
+                var emittedReasoning = false
                 var logprobs = ChatLogprobsBuffer()
                 // Engine delta index -> wire index, and calls not yet completed.
                 var streamedToolCallIndices: [Int: Int] = [:]
@@ -163,6 +169,8 @@ public struct MLXOpenAIService: Sendable {
                     )
 
                     func emitParsed(_ parsed: ParsedReasoning) throws {
+                        structuredText?.append(parsed.content)
+                        if parsed.reasoningContent?.isEmpty == false { emittedReasoning = true }
                         let content = parsed.content.isEmpty ? nil : parsed.content
                         guard content != nil || parsed.reasoningContent != nil else { return }
                         continuation.yield(
@@ -283,6 +291,19 @@ public struct MLXOpenAIService: Sendable {
                     for parsed in reasoningParser.finish() {
                         try emitParsed(parsed)
                     }
+                    // A token cut ends the stream with its partial text and usage.
+                    if finishReason != "length", let structuredText {
+                        do {
+                            try OpenAIResponseFormatSupport.validateAssistantText(
+                                structuredText, for: responseFormat,
+                                hasToolCalls: nextToolCallIndex > 0)
+                        } catch MLXOpenAIServiceError.invalidResponseFormatOutput(let reason) {
+                            guard let onCommittedFormatFailure,
+                                !structuredText.isEmpty || emittedReasoning || nextToolCallIndex > 0
+                            else { throw MLXOpenAIServiceError.invalidResponseFormatOutput(reason) }
+                            onCommittedFormatFailure(.init(reason: reason, text: structuredText))
+                        }
+                    }
 
                     continuation.yield(
                         try ServerSentEventEncoder.encode(
@@ -348,7 +369,9 @@ public struct MLXOpenAIService: Sendable {
         let stream = try await engine.streamChatCompletion(request: generationRequest)
         return AsyncThrowingStream { continuation in
             let task = Task {
-                var writer = ResponsesStreamWriter(request: request, idProvider: idProvider)
+                var writer = ResponsesStreamWriter(
+                    request: request, responseFormat: generationRequest.responseFormat,
+                    idProvider: idProvider)
                 var parser = StreamingReasoningParser(
                     format: request.reasoning?.parser ?? defaultReasoningParser ?? .none)
                 do {
@@ -391,7 +414,11 @@ public struct MLXOpenAIService: Sendable {
                     }
                     do {
                         let response = try writer.fail(error)
-                        if request.store != false { await responseStore.save(response) }
+                        if request.store != false,
+                            generationRequest.responseFormat?.requiresJSONOutput != true
+                        {
+                            await responseStore.save(response)
+                        }
                         for frame in writer.takeFrames() { continuation.yield(frame) }
                         continuation.finish()
                     } catch {
@@ -407,7 +434,7 @@ public struct MLXOpenAIService: Sendable {
         await metrics.recordResponseRequest()
         do {
             let output = try await collectChatOutput(request: request.chatCompletionRequest)
-            let response = responseObject(request: request, output: output)
+            let response = try responseObject(request: request, output: output)
             if request.store != false {
                 await responseStore.save(response)
             }
@@ -556,21 +583,20 @@ public struct MLXOpenAIService: Sendable {
                 reasoningContent: output.nativeReasoning.isEmpty ? nil : output.nativeReasoning)
             : ReasoningParser(format: request.reasoningParser ?? defaultReasoningParser ?? .none)
                 .parse(output.content)
-        let content: String
-        if output.toolCalls.isEmpty {
-            do {
-                content = try OpenAIResponseFormatSupport.normalizedContent(
-                    parsed.content,
-                    for: request.responseFormat
-                )
-            } catch is MLXOpenAIServiceError where output.finishReason == "length" {
-                // The generation ended at max_tokens before the answer was
-                // complete (or before it began); its content is not a
-                // malformed answer, so the caller is told what ended it.
-                throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
+        var content = parsed.content
+        if output.finishReason == "length" {
+            // Collected Chat historically returns a whole candidate or a cutoff error.
+            if output.toolCalls.isEmpty {
+                do {
+                    content = try OpenAIResponseFormatSupport.normalizedContent(
+                        content, for: request.responseFormat)
+                } catch is MLXOpenAIServiceError {
+                    throw MLXOpenAIServiceError.responseFormatCutOffByMaxTokens
+                }
             }
         } else {
-            content = parsed.content
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                content, for: request.responseFormat, hasToolCalls: !output.toolCalls.isEmpty)
         }
         let message = OpenAIChatMessage(
             role: .assistant,
@@ -595,7 +621,7 @@ public struct MLXOpenAIService: Sendable {
     private func responseObject(
         request: OpenAIResponseRequest,
         output: CollectedChatOutput
-    ) -> OpenAIResponse {
+    ) throws -> OpenAIResponse {
         let parsed =
             output.hasNativeChannels
             ? ParsedReasoning(
@@ -634,6 +660,11 @@ public struct MLXOpenAIService: Sendable {
 
         let incomplete =
             ["length", "content_filter"].contains(output.finishReason)
+        if !incomplete {
+            try OpenAIResponseFormatSupport.validateAssistantText(
+                outputText, for: request.chatCompletionRequest.responseFormat,
+                hasToolCalls: !output.toolCalls.isEmpty)
+        }
         // The item holding the text the budget cut is `incomplete`, as streamed (`ResponsesIncompleteItem`).
         if incomplete, ResponsesIncompleteItem.isEnabled {
             let cutType: String? =

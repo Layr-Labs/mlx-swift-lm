@@ -28,6 +28,7 @@ final class CBv2PreparedNativePagedCheckpoint {
     private var groups: [Group] = []
     private var rows: [PagedSequenceKV] = []
     private var tables: [[Int32]] = []
+    private var segmentRefs: [PagedSequenceKV.PreparedSegmentRefCounts?] = []
     private var grant: PagedKVGrant.Snapshot?
     private var previousPhysicalBytes = 0
     private var actualPhysicalBytes = 0
@@ -204,13 +205,16 @@ final class CBv2PreparedNativePagedCheckpoint {
                 else {
                     throw CBv2CompleteCheckpointError.incompatibleCheckpoint
                 }
-                tables.append(
-                    Array(group.plan.pages[layer.firstPage ..< layer.firstPage + layer.pageCount]))
-                rows.append(
-                    PagedSequenceKV(
-                        pool: pool, kind: backend.layerKinds[layer.modelIndex],
-                        groupKey: layer.key, maxLength: maximumTokens,
-                        reservedPages: rowNeeds[index]))
+                let table = Array(
+                    group.plan.pages[layer.firstPage ..< layer.firstPage + layer.pageCount])
+                tables.append(table)
+                let row = PagedSequenceKV(
+                    pool: pool, kind: backend.layerKinds[layer.modelIndex],
+                    groupKey: layer.key, maxLength: maximumTokens,
+                    reservedPages: rowNeeds[index])
+                rows.append(row)
+                segmentRefs.append(
+                    row.gatherV2 ? .init(pages: table, layout: group.plan.layout) : nil)
             }
             actualPhysicalBytes = try groups.reduce(0) { total, group in
                 try group.prepared.growth.segments.values.reduce(total) {
@@ -332,10 +336,12 @@ final class CBv2PreparedNativePagedCheckpoint {
                 if layer.ringPages != nil {
                     row.adoptHistoricalWindowPages(
                         tables[index], retainedStart: layer.tokenStart,
-                        storedThrough: owner.storage.plan.position)
+                        storedThrough: owner.storage.plan.position,
+                        segmentRefs: segmentRefs[index])
                 } else {
                     row.adoptExclusiveCheckpointPages(
-                        tables[index], storedThrough: owner.storage.plan.position)
+                        tables[index], storedThrough: owner.storage.plan.position,
+                        segmentRefs: segmentRefs[index])
                 }
             }
         }
@@ -362,6 +368,7 @@ final class CBv2PreparedNativePagedCheckpoint {
             bound: previousPhysicalBytes + owner.lease.targetBytes, actual: actualPhysicalBytes)
         rows.removeAll()
         tables.removeAll()
+        segmentRefs.removeAll()
         return state
     }
 
@@ -399,6 +406,7 @@ final class CBv2PreparedNativePagedCheckpoint {
         }
         rows.removeAll()
         tables.removeAll()
+        segmentRefs.removeAll()
         groups.removeAll()
         hostMetadata = nil
         retiringHostMetadata = nil

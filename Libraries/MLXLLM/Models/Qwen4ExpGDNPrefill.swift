@@ -132,7 +132,8 @@ enum Qwen4ExpGDNPrefill {
             {
                 gatedDeltaUpdate(
                     q: q, k: k, v: v, a: a, b: b, aLog: gdn.aLog, dtBias: gdn.dtBias,
-                    state: ssmState, mask: nil, useBlockedSeq: true)
+                    state: ssmState, mask: nil, useBlockedSeq: true,
+                    inexactPrefill: gdn.inexactPrefill)
             }, arrays: { [$0.0, $0.1] })
         // As the shared prompt path: a one-request window drops the last
         // multirow step's batched states (they would stay resident).

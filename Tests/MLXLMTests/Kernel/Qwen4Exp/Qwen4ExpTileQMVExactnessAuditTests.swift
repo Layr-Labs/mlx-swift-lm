@@ -79,7 +79,7 @@ extension KernelTests {
         /// A g64 pre-check gives g64 kinds their verdicts and none to a g128
         /// bank of the same shape; that bank's first call is checked (a forced
         /// failure keeps the route's values and sticks); its own pre-check
-        /// gives it the table's seven widths.
+        /// gives it every kind of the table (13 for the in-projection).
         @Test
         func preCheckVerdictsArePerGroupSize() throws {
             Qwen4ExpTileQMV.resetForTesting()
@@ -89,10 +89,13 @@ extension KernelTests {
                 [shape.outputs, shape.inputs], bits: 8, groupSize: 64, seed: 48_001)
             let g128 = Support.packed(
                 [shape.outputs, shape.inputs], bits: 8, groupSize: 128, seed: 48_002)
+            let kinds = Support.tableKindCount(
+                inputDim: shape.inputs, outputDim: shape.outputs, bits: 8)
+            #expect(kinds == 13)
             let checked64 = Qwen4ExpAffineQMV.preCheckTiles(
                 weight: g64.weight, scales: g64.scales, biases: g64.biases, bits: 8, groupSize: 64)
-            #expect(checked64.checked == 7 && checked64.failed == 0)
-            for rows in 2 ... 8 {
+            #expect(checked64.checked == kinds && checked64.failed == 0)
+            for rows in 2 ... Qwen4ExpTileQMV.maxRows {
                 let geometry = try #require(
                     Qwen4ExpTileQMV.geometry(
                         rows: rows, inputDim: shape.inputs, outputDim: shape.outputs, bits: 8))
@@ -127,7 +130,7 @@ extension KernelTests {
             let checked128 = Qwen4ExpAffineQMV.preCheckTiles(
                 weight: g128.weight, scales: g128.scales, biases: g128.biases, bits: 8,
                 groupSize: 128)
-            #expect(checked128.checked == 7 && checked128.failed == 0)
+            #expect(checked128.checked == kinds && checked128.failed == 0)
         }
 
         /// N tails past a 64-row multiple at several residues, every

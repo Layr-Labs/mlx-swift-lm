@@ -1589,12 +1589,28 @@ public class NemotronHModel:
         configuration.cbv2LayerKinds
     }
 
+    private let recurrentStateSpecLock = NSLock()
+    private var cachedRecurrentStateSpec: CBv2RecurrentStateSpec?
+
     public var cbv2RecurrentStateSpec: CBv2RecurrentStateSpec {
+        recurrentStateSpecLock.lock()
+        defer { recurrentStateSpecLock.unlock() }
+        if let cachedRecurrentStateSpec { return cachedRecurrentStateSpec }
         let activationDTypes = resolvedRecurrentActivationDTypes()
-        return configuration.cbv2RecurrentStateSpec(
+        let spec = configuration.cbv2RecurrentStateSpec(
             activationDTypes: activationDTypes,
             fallbackActivationDType:
                 backbone.embeddings(MLXArray([0])).dtype)
+        cachedRecurrentStateSpec = spec
+        return spec
+    }
+
+    /// Clears the cached recurrent-state spec after parameters are replaced or
+    /// re-typed (ModelOpt installations); the next read probes once again.
+    public func invalidateRecurrentStateSpecCache() {
+        recurrentStateSpecLock.lock()
+        cachedRecurrentStateSpec = nil
+        recurrentStateSpecLock.unlock()
     }
 
     public var cbv2Capabilities: CBv2ModelCapabilities {

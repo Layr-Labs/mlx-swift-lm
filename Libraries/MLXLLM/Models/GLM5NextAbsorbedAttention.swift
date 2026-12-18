@@ -10,6 +10,30 @@ import Foundation
 import MLX
 import MLXNN
 
+/// Opt-in value GEMM in the projection input dtype. Default off keeps the
+/// parent FP32 value GEMM; unset or an off word restores it exactly.
+enum GLM5NextAbsorbedValueGEMM {
+    static let flag = "DARKBLOOM_GLM5NEXT_ABSORBED_VALUE_BF16"
+
+    static func enabled(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
+    {
+        guard
+            let raw = environment[flag]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+
+    static func applies(qDType: DType, inputDType: DType, enabled: Bool = isEnabled) -> Bool {
+        enabled && qDType == inputDType
+    }
+}
+
 extension GLM5NextDSAAttention {
     /// Default bound on one batched block's FP32 selected latents. Bounds the
     /// contiguous prefill transient; decode is always one query.
@@ -75,9 +99,16 @@ extension GLM5NextDSAAttention {
             let total = exps.sum(axis: -1, keepDims: true)
             // Same attention-weight rounding as the expanded reference.
             let probability = (exps / MLX.where(total .> 0, total, 1)).asType(q.dtype)
-            // [B,Tq,H,L] x [B,Tq,L,C] -> [B,Tq,H,C], already in the kernel dtype.
-            latentBlocks.append(
-                matmul(probability.asType(.float32), selected).asType(projections.inputDType))
+            // [B,Tq,H,L] x [B,Tq,L,C] -> [B,Tq,H,C]; the opt-in path uses the
+            // activation dtype when q.dtype matches the projection input dtype.
+            let value =
+                GLM5NextAbsorbedValueGEMM.applies(
+                    qDType: q.dtype, inputDType: projections.inputDType)
+                ? matmul(
+                    probability.asType(projections.inputDType),
+                    selected.asType(projections.inputDType))
+                : matmul(probability.asType(.float32), selected)
+            latentBlocks.append(value.asType(projections.inputDType))
         }
         let latents =
             latentBlocks.count == 1 ? latentBlocks[0] : concatenated(latentBlocks, axis: 1)

@@ -72,6 +72,34 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         ]
     }
 
+    @Test func rectangularVerifyRequiresExplicit26BOnM5Ultra() throws {
+        var c = try config()
+        c.numAttentionHeads = 16
+        c.numKeyValueHeads = 8
+        c.numGlobalKeyValueHeads = 2
+        let gpu = "Apple M5 Ultra"
+        let master = "DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"
+        let wake = "DARKBLOOM_GEMMA4_IDLE_WAKE"
+        let pick = "DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"
+        let rect = "DARKBLOOM_GEMMA4_RECT_ATTENTION"
+        for (env, expected) in [
+            ([:], [false, false, false]), ([master: "0"], [false, false, false]),
+            ([master: "invalid"], [false, false, false]), ([master: "1"], [true, true, true]),
+            ([wake: "1"], [true, false, false]), ([pick: "1"], [false, true, false]),
+            ([rect: "1"], [false, false, true]),
+            ([master: "0", wake: "1", pick: "1", rect: "1"], [false, false, false]),
+            ([master: "1", wake: "0", pick: "0", rect: "0"], [true, true, true]),
+        ] {
+            let flags = Gemma4Wave4(env)
+            #expect(
+                [flags.idleWake, flags.parallelArgMax, flags.rectangular(c, gpu: gpu)] == expected)
+        }
+        let flags = Gemma4Wave4([rect: "1"])
+        #expect(!flags.rectangular(c, gpu: "Apple M5 Max"))
+        c.hiddenSize = 2048
+        #expect(!flags.rectangular(c, gpu: gpu))
+    }
+
     @Test func exactFourBitGroup64ProductionCheckpointIsEligibleForBoth() throws {
         let c = try config()
 

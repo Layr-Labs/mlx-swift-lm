@@ -328,26 +328,40 @@ extension MLXArray {
             let base = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
             base != MAP_FAILED
         else { return nil }
-        let owner = Unmanaged.passRetained(CBv2HostPages(base: base, byteCount: byteCount))
-        return MLXArray(
-            mlx_array_new_data_managed_payload(
-                base, dims, Int32(dims.count), dtype.cmlxDtype, owner.toOpaque()
+        var result: MLXArray?
+        CBv2HostPages(onRelease: { precondition(munmap(base, byteCount) == 0) }).transfer { token in
+            let raw = mlx_array_new_data_managed_payload(
+                base, dims, Int32(dims.count), dtype.cmlxDtype, token
             ) { payload in
-                guard let payload else { return }
-                Unmanaged<CBv2HostPages>.fromOpaque(payload).release()
-            })
+                if let payload { CBv2HostPages.destroy(payload) }
+            }
+            guard raw.ctx != nil else { return false }
+            result = MLXArray(raw)
+            return true
+        }
+        return result
     }
 }
 
-/// Owns one anonymous mapping until MLX releases the wrapping buffer.
-private final class CBv2HostPages {
-    let base: UnsafeMutableRawPointer
-    let byteCount: Int
+/// MLX may fail before installing the destructor or after calling it. Both
+/// paths consume the same single-use token, never a possibly freed pointer.
+struct CBv2HostPages {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var next = 0
+    private nonisolated(unsafe) static var releases: [Int: () -> Void] = [:]
+    let onRelease: () -> Void
 
-    init(base: UnsafeMutableRawPointer, byteCount: Int) {
-        self.base = base
-        self.byteCount = byteCount
+    func transfer(_ wrap: (UnsafeMutableRawPointer) -> Bool) {
+        let token = Self.lock.withLock {
+            Self.next += 1
+            Self.releases[Self.next] = onRelease
+            return UnsafeMutableRawPointer(bitPattern: Self.next)!
+        }
+        if !wrap(token) { Self.destroy(token) }
     }
 
-    deinit { precondition(munmap(base, byteCount) == 0) }
+    static func destroy(_ token: UnsafeMutableRawPointer) {
+        let release = lock.withLock { releases.removeValue(forKey: Int(bitPattern: token)) }
+        release?()
+    }
 }

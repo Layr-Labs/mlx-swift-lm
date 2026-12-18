@@ -67,6 +67,52 @@ final class Qwen3VLVisionAttentionTests: XCTestCase {
         XCTAssertTrue(allClose(actual, expected, atol: 1e-4).item(Bool.self))
     }
 
+    /// Head dim 72 is gated: off pads to 80 (the parent path), on dispatches 72
+    /// directly, and the pinned MLX fork supports fused 72.
+    func testEnsureFusedSDPAHeadDim72IsGated() {
+        XCTAssertFalse(Qwen3VLVisionFusedSDPA.enabled(environment: [:]))
+        for on in ["1", "true", "yes", "on", " ON "] {
+            XCTAssertTrue(
+                Qwen3VLVisionFusedSDPA.enabled(
+                    environment: [Qwen3VLVisionFusedSDPA.flag: on]), on)
+        }
+        for off in ["0", "false", "no", "off", " OFF "] {
+            XCTAssertFalse(
+                Qwen3VLVisionFusedSDPA.enabled(
+                    environment: [Qwen3VLVisionFusedSDPA.flag: off]), off)
+        }
+        let disabled = Qwen3VLVisionFusedSDPA.$enabledOverride.withValue(false) {
+            Qwen3VLVision.fusedSDPAHeadDimensionTarget(for: 72)
+        }
+        let enabled = Qwen3VLVisionFusedSDPA.$enabledOverride.withValue(true) {
+            Qwen3VLVision.fusedSDPAHeadDimensionTarget(for: 72)
+        }
+        XCTAssertEqual(disabled, 80)
+        XCTAssertEqual(enabled, 72)
+        XCTAssertEqual(Qwen3VLVision.fusedSDPAHeadDimensionTarget(for: 64), 64)
+        XCTAssertEqual(Qwen3VLVision.fusedSDPAHeadDimensionTarget(for: 80), 80)
+        XCTAssertEqual(Qwen3VLVision.fusedSDPAHeadDimensionTarget(for: 128), 128)
+    }
+
+    /// With the opt-in switch on, direct fused SDPA at head dim 72 still
+    /// matches the composed-op reference.
+    func testEnsureFusedSDPAEnabledHeadDim72MatchesComposedReference() {
+        let (H, L, D) = (4, 33, 72)
+        let scale = Float(pow(Double(D), -0.5))
+        let queries = MLXRandom.normal([1, H, L, D], dtype: .float32)
+        let keys = MLXRandom.normal([1, H, L, D], dtype: .float32)
+        let values = MLXRandom.normal([1, H, L, D], dtype: .float32)
+        let actual = Qwen3VLVisionFusedSDPA.$enabledOverride.withValue(true) {
+            Qwen3VLVision.ensureFusedSDPA(
+                queries: queries, keys: keys, values: values, scale: scale)
+        }
+        let scores = matmul(queries * scale, keys.transposed(0, 1, 3, 2))
+        let expected = matmul(softmax(scores, axis: -1), values)
+        eval(actual, expected)
+        XCTAssertEqual(actual.shape, [1, H, L, D])
+        XCTAssertTrue(allClose(actual, expected, atol: 1e-4).item(Bool.self))
+    }
+
     /// The default image budget resolves to 1,280 vision tokens' worth of
     /// pixels under the production factor, clamps to the config ceiling, and
     /// degrades to the ceiling on overflow instead of trapping.

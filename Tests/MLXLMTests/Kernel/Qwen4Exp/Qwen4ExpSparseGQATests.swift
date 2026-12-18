@@ -387,52 +387,61 @@ extension KernelTests {
             }
         }
 
-        /// The opt-in tensor-unit kernel (GPUs with Neural Accelerators):
-        /// within bfloat16 rounding of the Steel kernel and of the float32
-        /// reference, on a capacity view, at GQA 8 and 12. Off by default.
-        /// Skipped where the kernel cannot run: no Neural Accelerators, or a
-        /// build that refuses the inexact opt-ins (`Qwen4ExpInexactOptIn`).
+        /// Tensor-unit prefill kernel (GPUs with Neural Accelerators): on by
+        /// default for prefill tiles (> 16 rows), killable with
+        /// DARKBLOOM_QWEN4_QSA_NAX=0; within bfloat16 rounding of the Steel
+        /// kernel and of the float32 reference, on a capacity view, at GQA 8
+        /// and 12. Decode and MTP verify widths (<= 16 rows) return nil.
         @Test(
             .enabled(
-                if: Qwen4ExpQSANax.available && Qwen4ExpInexactOptIn.honoredInThisBuild,
-                "needs Neural Accelerators and a build that honours the inexact opt-ins"))
+                if: Qwen4ExpQSANax.available,
+                "needs Neural Accelerators"))
         func naxPrefillKernelIsWithinRoundingOfSteel() throws {
-            #expect(!Qwen4ExpQSANax.isEnabled(environment: [:]))
-            try Support.withEnvironment([Qwen4ExpQSANax.envFlag: "1"]) {
-                guard Qwen4ExpQSANax.available else { return }
-                for (width, keyTokens) in [(64, 2101), (300, 4103)] {
-                    let w = Self.window(
-                        width: width, keyTokens: keyTokens, dtype: .bfloat16,
-                        seed: UInt64(9270 + width))
-                    let spareKeys = concatenated(
-                        [w.keys, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
-                    let spareValues = concatenated(
-                        [w.values, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
-                    eval(spareKeys, spareValues)
-                    for queries in [w.queries16, w.queries24] {
-                        let label = "S=\(width) H=\(queries.dim(1))"
-                        let steel = try Self.attend(queries, w, preserveKVStrides: false)
-                        let before = Qwen4ExpQSANaxInvocation.snapshot()
-                        let nax = try #require(
-                            Qwen4ExpQSANax.attend(
-                                queries: queries,
-                                keys: spareKeys[0..., 0..., 0 ..< keyTokens, 0...],
-                                values: spareValues[0..., 0..., 0 ..< keyTokens, 0...],
-                                selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
-                        eval(nax)
-                        #expect(Qwen4ExpQSANaxInvocation.snapshot() == before + 1, "\(label)")
-                        #expect(nax.shape == steel.shape, "\(label)")
-                        #expect(
-                            Support.isClose(nax, steel, atol: 1e-2, rtol: 1e-2),
-                            "\(label) \(Support.maxAbsDifference(nax, steel))")
-                    }
-                    let expected = Self.reference(w)
-                    let nax16 = try #require(
+            #expect(Qwen4ExpQSANax.isEnabled(environment: [:]))
+            #expect(!Qwen4ExpQSANax.isEnabled(environment: [Qwen4ExpQSANax.envFlag: "0"]))
+            guard Qwen4ExpQSANax.available else { return }
+            let decodeWindow = Self.window(
+                width: 4, keyTokens: 2101, dtype: .bfloat16, seed: 9269)
+            #expect(
+                Qwen4ExpQSANax.attend(
+                    queries: decodeWindow.queries16, keys: decodeWindow.keys,
+                    values: decodeWindow.values, selectedBlocks: decodeWindow.blocks,
+                    qOffset: decodeWindow.offset, scale: 1.0 / 16, compressRatio: 4) == nil,
+                "decode and MTP verify widths must stay on bit-exact kernels")
+            for (width, keyTokens) in [(64, 2101), (300, 4103)] {
+                let w = Self.window(
+                    width: width, keyTokens: keyTokens, dtype: .bfloat16,
+                    seed: UInt64(9270 + width))
+                let spareKeys = concatenated(
+                    [w.keys, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
+                let spareValues = concatenated(
+                    [w.values, MLXArray.zeros([1, 2, 24, 256], dtype: .bfloat16)], axis: 2)
+                eval(spareKeys, spareValues)
+                for queries in [w.queries16, w.queries24] {
+                    let label = "S=\(width) H=\(queries.dim(1))"
+                    let steel = try Self.attend(queries, w, preserveKVStrides: false)
+                    let before = Qwen4ExpQSANaxInvocation.snapshot()
+                    let nax = try #require(
                         Qwen4ExpQSANax.attend(
-                            queries: w.queries16, keys: w.keys, values: w.values,
-                            selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16))
-                    #expect(Support.isClose(nax16, expected, atol: 2e-2, rtol: 2e-2))
+                            queries: queries,
+                            keys: spareKeys[0..., 0..., 0 ..< keyTokens, 0...],
+                            values: spareValues[0..., 0..., 0 ..< keyTokens, 0...],
+                            selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16,
+                            compressRatio: 4))
+                    eval(nax)
+                    #expect(Qwen4ExpQSANaxInvocation.snapshot() == before + 1, "\(label)")
+                    #expect(nax.shape == steel.shape, "\(label)")
+                    #expect(
+                        Support.isClose(nax, steel, atol: 1e-2, rtol: 1e-2),
+                        "\(label) \(Support.maxAbsDifference(nax, steel))")
                 }
+                let expected = Self.reference(w)
+                let nax16 = try #require(
+                    Qwen4ExpQSANax.attend(
+                        queries: w.queries16, keys: w.keys, values: w.values,
+                        selectedBlocks: w.blocks, qOffset: w.offset, scale: 1.0 / 16,
+                        compressRatio: 4))
+                #expect(Support.isClose(nax16, expected, atol: 2e-2, rtol: 2e-2))
             }
         }
 

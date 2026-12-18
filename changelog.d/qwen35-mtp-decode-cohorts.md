@@ -19,5 +19,6 @@
 - Switches, read once per process: `DARKBLOOM_QWEN_MTP_ROW_WIDTHS=0` commits
   one common width, `DARKBLOOM_QWEN_MTP_COHORT_DRAFTS=0` drafts row by row, and
   `DARKBLOOM_QWEN_MTP_VERIFY_SORT_MIN` sets the cohort sort threshold (256; `0`
-  keeps the target's). `DARKBLOOM_QWEN_MTP_EARLY_DRAFTS=1` and
-  `DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION=1` are measurement switches.
+  keeps the target's). `DARKBLOOM_QWEN_MTP_EARLY_DRAFTS=1` is a measurement
+  switch. `DARKBLOOM_QWEN_MTP_BATCHED_ATTENTION` remains opt-in (default off;
+  `1`, `true`, `yes` or `on` enables the batched paged verify passes).

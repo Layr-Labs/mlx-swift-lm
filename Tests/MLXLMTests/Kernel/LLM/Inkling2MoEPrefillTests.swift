@@ -365,6 +365,65 @@ extension KernelTests {
                 abs(on.asType(.float32) - off.asType(.float32)).max().item(Float.self)
                     <= 0.02 * scale)
         }
+
+        /// Exercises the opt-in M5 `RegNax` path through `warmRegNaxBank` / `regNaxLookup`
+        /// (`prepare()` route) and compares it bit-for-bit against TG-staged `gemmKernel`
+        /// and within quantization rounding against the sorted `gather_qmm` route.
+        @Test(arguments: [Inkling2ExpertFormat.nvfp4, .mxfp8])
+        func regNaxPreparedMatchesGemmAndSortedRoutes(format: Inkling2ExpertFormat) throws {
+            let (experts, hidden, intermediate, topK, tokens) = (128, 2304, 1152, 8, 64)
+            let gateUp = try Self.randomBank(
+                format, experts: experts, rows: 2 * intermediate, columns: hidden, seed: 71)
+            let down = try Self.randomBank(
+                format, experts: experts, rows: hidden, columns: intermediate, seed: 72)
+            let qUp = try #require(gateUp as? Inkling2QuantizedExpertBank)
+            let qDn = try #require(down as? Inkling2QuantizedExpertBank)
+            defer { Inkling2MoEPrefill.invalidate(weights: [qUp.weight, qDn.weight]) }
+
+            let (indices, weights) = Self.routing(
+                tokens: tokens, experts: experts, topK: topK, seed: 73)
+            let x = (MLXRandom.normal([tokens, hidden], key: MLXRandom.key(74)) * 0.25)
+                .asType(.bfloat16)
+            eval(indices, weights, x)
+
+            let regNaxOut = try Inkling2MoEPrefill.$override.withValue(true) {
+                try Inkling2MoEPrefill.$regNaxOverride.withValue(true) {
+                    let warmedUp = try #require(
+                        Inkling2MoEPrefill.warmRegNaxBank(qUp, isW13: true))
+                    let warmedDn = try #require(
+                        Inkling2MoEPrefill.warmRegNaxBank(qDn, isW13: false))
+                    #expect(warmedUp.isW13)
+                    #expect(!warmedDn.isW13)
+                    #expect(Inkling2MoEPrefill.regNaxLookup(qUp.weight) != nil)
+                    #expect(Inkling2MoEPrefill.regNaxLookup(qDn.weight) != nil)
+                    return Self.run(x, indices, weights, gateUp, down)
+                }
+            }
+            let gemmOut = Inkling2MoEPrefill.$override.withValue(true) {
+                Inkling2MoEPrefill.$regNaxOverride.withValue(false) {
+                    Self.run(x, indices, weights, gateUp, down)
+                }
+            }
+            let sortedOut = Self.sortedRoute(
+                x, indices: indices, weights: weights, gateUp: gateUp, down: down)
+            eval(regNaxOut, gemmOut, sortedOut)
+
+            #expect(
+                arrayEqual(regNaxOut, gemmOut).item(Bool.self),
+                "RegNax vs gemmKernel must be bit-identical for \(format)")
+            let scale = max(abs(sortedOut.asType(.float32)).max().item(Float.self), 1e-6)
+            let sortedDiff = abs(regNaxOut.asType(.float32) - sortedOut.asType(.float32))
+                .max().item(Float.self)
+            #expect(
+                sortedDiff <= 0.02 * scale,
+                "RegNax vs sorted gather_qmm diff=\(sortedDiff) scale=\(scale)")
+
+            Inkling2MoEPrefill.invalidate(weights: [qUp.weight, qDn.weight])
+            Inkling2MoEPrefill.$regNaxOverride.withValue(true) {
+                #expect(Inkling2MoEPrefill.regNaxLookup(qUp.weight) == nil)
+                #expect(Inkling2MoEPrefill.regNaxLookup(qDn.weight) == nil)
+            }
+        }
         // MARK: Bench
 
         /// `INKLING2_MOE_BENCH=1`: ms per call at the real shapes, 2,048 tokens,

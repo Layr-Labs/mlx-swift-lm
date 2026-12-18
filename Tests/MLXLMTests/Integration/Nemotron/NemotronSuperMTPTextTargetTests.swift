@@ -111,4 +111,35 @@ struct NemotronSuperMTPTextTargetTests {
                 caches: [], recurrentState: [], positionIds: MLXArray([Int32(0)]))
         }
     }
+
+    /// The Super adapter and both MTP targets (the capture target inherits the
+    /// text target's declaration) expose the 100-operation limits for plain
+    /// decode and single-token target-only rounds; multi-token verify rounds
+    /// keep MLX's defaults.
+    @Test func singleTokenSpeculativeCommandBufferLimitsReachAdapterAndTargets() throws {
+        let model = try component()
+        let limits = NemotronSuperDecodeCommandBuffers.limits
+        let adapter = NemotronSuperRecurrentAdapter(model)
+        let serial = NemotronSuperMTPTextTarget(model)
+        let captured = try NemotronSuperMTPCaptureTarget(
+            capturing: NemotronSuperMTPFixture.target(seed: 8))
+        for provider in [
+            adapter as any CBv2DecodeCommandBufferLimitsProviding,
+            serial as any CBv2DecodeCommandBufferLimitsProviding,
+            captured as any CBv2DecodeCommandBufferLimitsProviding,
+        ] {
+            #expect(provider.decodeCommandBufferLimits == limits)
+            #expect(provider.speculativeCommandBufferLimits == nil)
+            #expect(provider.singleTokenSpeculativeCommandBufferLimits == limits)
+        }
+        #expect(
+            EngineLoopV2.commandBufferLimits(
+                provider: adapter, tokenCounts: [1, 1, 1, 1, 1], speculative: true) == limits)
+        #expect(
+            EngineLoopV2.commandBufferLimits(
+                provider: serial, tokenCounts: [1], speculative: false) == limits)
+        #expect(
+            EngineLoopV2.commandBufferLimits(
+                provider: captured, tokenCounts: [2, 1], speculative: true) == nil)
+    }
 }

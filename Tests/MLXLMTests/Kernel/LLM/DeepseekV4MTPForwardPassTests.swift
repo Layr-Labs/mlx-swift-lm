@@ -68,9 +68,13 @@ extension KernelTests {
         /// Builds the model. With `seed` nil, the model keeps its initial
         /// weights and nothing reads its module tree before the load, as in
         /// the model factory.
-        static func makeModel(mtp: Bool = true, seed: UInt64? = 1) throws -> DeepseekV4Model {
+        static func makeModel(mtp: Bool = true, seed: UInt64? = 1, intermediate: Int = 16) throws
+            -> DeepseekV4Model
+        {
+            var config = base
+            config["moe_intermediate_size"] = intermediate
             let configuration = try SyntheticModel.configuration(
-                DeepseekV4Configuration.self, base)
+                DeepseekV4Configuration.self, config)
             _deepseekV4MTPEnabled = mtp
             defer { _deepseekV4MTPEnabled = false }
             let model = DeepseekV4Model(configuration)
@@ -208,6 +212,35 @@ extension KernelTests {
             let at = SyntheticModel.maxAbsDifference(original[0..., 4...], changed[0..., 4...])
             #expect(before <= Self.tolerance, "positions before 4 changed by \(before)")
             #expect(at > 1e-3, "the change at 4 must change its own logits")
+        }
+
+        @Test func loaderRestoresAffineExpertsForTargetAndMTP() throws {
+            let reference = try Self.makeModel(seed: 5, intermediate: 32)
+            quantize(
+                model: reference, groupSize: 32, bits: 4, mode: .affine,
+                filter: { path, _ in path.contains(".ffn.switch_mlp.") })
+            let expected = SyntheticModel.flatParameters(reference)
+            let checkpoint = CheckpointLayout.splitExperts(
+                expected, stacked: "switch_mlp", perExpert: "experts",
+                names: ["gate_proj": "w1", "down_proj": "w2", "up_proj": "w3"])
+            let loaded = try Self.makeModel(seed: nil, intermediate: 32)
+            try SyntheticModel.load(
+                checkpoint, into: loaded, quantization: .init(groupSize: 32, bits: 4, mode: .affine)
+            )
+            #expect(loaded.hasMTPHead)
+            let actual = SyntheticModel.flatParameters(loaded)
+            for prefix in ["model.layers.0", "mtp.0.block"] {
+                for projection in ["gate_proj", "down_proj", "up_proj"] {
+                    for suffix in ["weight", "scales", "biases"] {
+                        let key = "\(prefix).ffn.switch_mlp.\(projection).\(suffix)"
+                        let original = try #require(expected[key])
+                        let restored = try #require(actual[key])
+                        #expect(restored.shape == original.shape)
+                        #expect(restored.dtype == original.dtype)
+                        #expect(arrayEqual(restored, original).item(Bool.self))
+                    }
+                }
+            }
         }
 
         /// A checkpoint with one tensor per expert for the backbone and for
