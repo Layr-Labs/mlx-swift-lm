@@ -130,10 +130,10 @@ public final class GLM5NextMTPExecution: GLM5NextMTPAdmittedExecutionFactory {
     {
         let target: GLM5NextTextModel
         var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
-            GLM5NextDecodeCommandBuffers.limits
+            GLM5NextDecodeCommandBuffers.decodeLimits
         }
         var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
-            GLM5NextDecodeCommandBuffers.limits
+            GLM5NextDecodeCommandBuffers.speculativeLimits
         }
         /// GLM has no text positional encoding: media embeddings substitute
         /// at ordinary causal cache offsets.
