@@ -526,6 +526,7 @@ def:
         - "changelog.d/gemma-tool-frame-at-limit.md"
         - "Tests/MLXLMTests/Unit/Tool/QwenXMLAdditionalIntegerTests.swift"
         - "changelog.d/tool-argument-exact-numbers-untyped-containers.md"
+        - "changelog.d/gemma-schema-reading.md"
         - "Libraries/MLXLMCommon/Tool/**"
         - "Libraries/MLXFoundationModels/ToolCalling/AllowedToolOutputRouter.swift"
         - "Tests/MLXLMTests/ChatSessionTests.swift"
