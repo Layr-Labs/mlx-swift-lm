@@ -12,4 +12,6 @@
 - `JSONValue` decoding refuses arrays and objects nested more than 64 levels
   deep, counted from the document's root (`JSONValue.maximumDecodingDepth`), so
   every `JSONDecoder` reading of a `JSONValue` stays within a cooperative
-  thread's stack. Tests: `GeneratedJSONDepthTests`.
+  thread's stack. A structured (`response_format`) answer nested deeper is
+  not valid JSON, on the collected and streamed Chat and Responses paths.
+  Tests: `GeneratedJSONDepthTests`, `OpenAIResponsesCompatibilityTests`.
