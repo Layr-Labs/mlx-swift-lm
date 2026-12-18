@@ -502,6 +502,12 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// while carry-missing rows seed in the same step (`CBv2MTPMixedCarryRounds`).
     /// nil takes `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` (default on; `0`/`false`/`no`/`off` disables).
     public var mtpMixedCarryRounds: Bool? = nil
+    /// Whether equal-length prompt chunks may share one packed rectangular
+    /// forward when only some of them sample this step. nil takes
+    /// `DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE` (unset: false; `1`,
+    /// `true`, `yes` or `on`: true). Default off keeps the parent grouping,
+    /// which packs only equal-length chunks with the same samples flag.
+    public var packedPrefillMixesSamples: Bool? = nil
 
     public init(
         requestTimeout: TimeInterval = 120, stepTimeout: TimeInterval = 30,
@@ -5132,9 +5138,11 @@ public final class EngineLoopV2: @unchecked Sendable {
             let canPackMultimodal =
                 packedModel.supportsPackedMultimodalPrefill
                 && cacheProvider.supportsPackedMultimodalSpans
+            let mixesSamples =
+                config.packedPrefillMixesSamples
+                ?? CBv2PackedPrefillBatching.configuredMixesSamples
             struct PackedGroup {
                 let count: Int
-                let samples: Bool
                 var rows: [RowWork]
             }
             var groups: [PackedGroup] = []
@@ -5170,12 +5178,12 @@ public final class EngineLoopV2: @unchecked Sendable {
                     continue
                 }
                 if let index = groups.firstIndex(where: {
-                    $0.count == row.count && $0.samples == row.samples
+                    $0.count == row.count
+                        && (mixesSamples || $0.rows[0].samples == row.samples)
                 }) {
                     groups[index].rows.append(row)
                 } else {
-                    groups.append(
-                        PackedGroup(count: row.count, samples: row.samples, rows: [row]))
+                    groups.append(PackedGroup(count: row.count, rows: [row]))
                 }
             }
 
@@ -5195,8 +5203,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                         Self.positionOffset(kvStates[$0.rec.id]!)
                     }
                 let caches = eagerCaches(rowStates: group.rows.map { kvStates[$0.rec.id]! })
+                let groupSamples = group.rows.contains(where: \.samples)
                 let requirement: CBv2PrefillRequirement =
-                    group.samples ? .lastPositionLogits : .evaluationOnly
+                    groupSamples ? .lastPositionLogits : .evaluationOnly
                 let spanContexts = group.rows.map {
                     multimodalByID[$0.rec.id]?.chunkContext(
                         start: $0.start, count: $0.count)
@@ -5233,41 +5242,90 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 cacheInnerState.append(contentsOf: eagerCacheInnerState(caches))
 
-                if group.samples {
-                    if let diagnosticOffsets {
-                        for (index, row) in group.rows.enumerated() {
-                            if let packet = makeLogitDiagnostic(
-                                logits: output[index], requestID: row.rec.id,
-                                outputIndex: row.rec.generatedTokenCount, phase: "prefill",
-                                batchIndex: index, batchSize: group.rows.count,
-                                seedToken: row.rec.tokens[row.start + row.count - 1],
-                                cacheOffset: diagnosticOffsets[index])
-                            {
-                                logitDiagnostics.append(packet)
+                if groupSamples {
+                    if mixesSamples, group.rows.contains(where: { !$0.samples }) {
+                        // Mixed sample flags: only rows whose chunk reaches
+                        // their prompt frontier sample; the rest ride the same
+                        // rectangular trunk and keep its KV writes.
+                        let sampleIndices = group.rows.indices.filter { group.rows[$0].samples }
+                        let sampleRows = sampleIndices.map { group.rows[$0] }
+                        if let diagnosticOffsets {
+                            for index in sampleIndices {
+                                let row = group.rows[index]
+                                if let packet = makeLogitDiagnostic(
+                                    logits: output[index], requestID: row.rec.id,
+                                    outputIndex: row.rec.generatedTokenCount, phase: "prefill",
+                                    batchIndex: index, batchSize: group.rows.count,
+                                    seedToken: row.rec.tokens[row.start + row.count - 1],
+                                    cacheOffset: diagnosticOffsets[index])
+                                {
+                                    logitDiagnostics.append(packet)
+                                }
                             }
                         }
-                    }
-                    // Parity seam: the frontier logits, as this backend
-                    // computed them, BEFORE the sampler touches them.
-                    if let capture = prefillFrontierCapture() {
-                        for (index, row) in group.rows.enumerated() {
-                            capture(row.rec.id, output[index])
+                        if let capture = prefillFrontierCapture() {
+                            for index in sampleIndices {
+                                capture(group.rows[index].rec.id, output[index])
+                            }
                         }
-                    }
-                    let nonFinite = CBv2NonFiniteLogits.flags(output)
-                    let sampled = sampler.sample(
-                        logits: output,
-                        params: group.rows.map(\.rec.request.sampling),
-                        requestIDs: group.rows.map(\.rec.id),
-                        stepIndex: stepCount,
-                        pendingSampledTokens: nil,
-                        rowContext: { group.rows.map { Self.samplerRow($0.rec) } })
-                    for (index, row) in group.rows.enumerated() {
-                        prefillSampled[row.rec.id] = sampled[index ..< index + 1]
-                        prefillNonFinite[row.rec.id] = nonFinite[index ..< index + 1]
-                    }
-                    if let stepLogprobs = sampler.takeStepLogprobs() {
-                        logprobSegments.append(stepLogprobs)
+                        let sampleLogits = take(
+                            output, MLXArray(sampleIndices.map { Int32($0) }), axis: 0)
+                        let nonFinite = CBv2NonFiniteLogits.flags(sampleLogits)
+                        let sampled = sampler.sample(
+                            logits: sampleLogits,
+                            params: sampleRows.map(\.rec.request.sampling),
+                            requestIDs: sampleRows.map(\.rec.id),
+                            stepIndex: stepCount,
+                            pendingSampledTokens: nil,
+                            rowContext: { sampleRows.map { Self.samplerRow($0.rec) } })
+                        for (sampleIndex, row) in sampleRows.enumerated() {
+                            prefillSampled[row.rec.id] = sampled[sampleIndex ..< sampleIndex + 1]
+                            prefillNonFinite[row.rec.id] =
+                                nonFinite[sampleIndex ..< sampleIndex + 1]
+                        }
+                        if let stepLogprobs = sampler.takeStepLogprobs() {
+                            logprobSegments.append(stepLogprobs)
+                        }
+                        // Keep the non-sampling rows' KV writes in this
+                        // evaluation root: a small slice of output (the graph
+                        // already projects every packed row).
+                        evalTargets.append(output[0..., 0 ..< 1])
+                    } else {
+                        if let diagnosticOffsets {
+                            for (index, row) in group.rows.enumerated() {
+                                if let packet = makeLogitDiagnostic(
+                                    logits: output[index], requestID: row.rec.id,
+                                    outputIndex: row.rec.generatedTokenCount, phase: "prefill",
+                                    batchIndex: index, batchSize: group.rows.count,
+                                    seedToken: row.rec.tokens[row.start + row.count - 1],
+                                    cacheOffset: diagnosticOffsets[index])
+                                {
+                                    logitDiagnostics.append(packet)
+                                }
+                            }
+                        }
+                        // Parity seam: the frontier logits, as this backend
+                        // computed them, BEFORE the sampler touches them.
+                        if let capture = prefillFrontierCapture() {
+                            for (index, row) in group.rows.enumerated() {
+                                capture(row.rec.id, output[index])
+                            }
+                        }
+                        let nonFinite = CBv2NonFiniteLogits.flags(output)
+                        let sampled = sampler.sample(
+                            logits: output,
+                            params: group.rows.map(\.rec.request.sampling),
+                            requestIDs: group.rows.map(\.rec.id),
+                            stepIndex: stepCount,
+                            pendingSampledTokens: nil,
+                            rowContext: { group.rows.map { Self.samplerRow($0.rec) } })
+                        for (index, row) in group.rows.enumerated() {
+                            prefillSampled[row.rec.id] = sampled[index ..< index + 1]
+                            prefillNonFinite[row.rec.id] = nonFinite[index ..< index + 1]
+                        }
+                        if let stepLogprobs = sampler.takeStepLogprobs() {
+                            logprobSegments.append(stepLogprobs)
+                        }
                     }
                 } else {
                     // One handle commits the whole rectangular trunk and
