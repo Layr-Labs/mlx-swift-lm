@@ -241,6 +241,8 @@ enum ToolArgumentNormalization {
         private var followed = false
         /// A step was refused: some part of the schema went unread.
         private(set) var exhausted = false
+        /// The `pattern` tests this reading may still run.
+        var patterns = ToolPatternWork()
 
         init(root: [String: any Sendable]?) { self.root = root }
 
@@ -516,7 +518,7 @@ enum ToolArgumentNormalization {
                         ? .maybe : .no)
             }
         }
-        parts.append(bounds(of: probe, schema))
+        parts.append(bounds(of: probe, schema, &references))
         if let not = schema["not"] {
             switch admission(of: probe, not, depth: depth + 1, &references) {
             case .yes: parts.append(.no)
@@ -584,8 +586,11 @@ enum ToolArgumentNormalization {
     }
 
     /// The numeric bounds for a number, the length bounds and `pattern` for
-    /// a string; a type probe only learns that some values may fail them.
-    private static func bounds(of probe: Probe, _ schema: [String: any Sendable]) -> Admission {
+    /// a string; a type probe only learns that some values may fail them. A
+    /// pattern the reading's work budget cannot decide is unknown.
+    private static func bounds(
+        of probe: Probe, _ schema: [String: any Sendable], _ references: inout References
+    ) -> Admission {
         let numeric = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
         let textual = ["minLength", "maxLength", "pattern"]
         let keys =
@@ -643,10 +648,9 @@ enum ToolArgumentNormalization {
             for key in present {
                 if key == "pattern" {
                     guard let pattern = schema[key] as? String,
-                        let regex = try? NSRegularExpression(pattern: pattern)
+                        let matched = references.patterns.test(pattern, text)
                     else { return .unknown }
-                    let range = NSRange(text.startIndex..., in: text)
-                    if regex.firstMatch(in: text, range: range) == nil { return .no }
+                    if !matched { return .no }
                 } else {
                     guard let limit = bound(key) else { return .unknown }
                     if key == "minLength" ? Double(length) < limit : Double(length) > limit {
