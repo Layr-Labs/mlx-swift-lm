@@ -7,5 +7,7 @@
   segment and decodes it once instead of once per token. Trailing U+FFFD
   holdback, clean-boundary segment restarts, stop-string holdback and flush are
   unchanged; byte-level BPE text is byte-exact with the per-token loop. Off by
-  default and Qwen4-scoped (the provider checks QSA layer kinds); every other
-  model keeps the per-token loop. Tests: `CBv2DetokenizerBatchTests`.
+  default and scoped by the provider to `qwen4_moe`/`qwen4_moe_text` only; every
+  other model family, including Flash-Next/`qwen4_exp`, keeps the per-token loop.
+  Setting `DARKBLOOM_QWEN4_DETOK_BATCH` drops the reviewed serving profile.
+  Tests: `CBv2DetokenizerBatchTests`.
