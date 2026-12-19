@@ -1,7 +1,7 @@
 # CBv2 allocator pressure governor and step graph-root release
 
-Status: **default on** with explicit `0`/`false`/`no`/`off` rollback. Code, unit
-tests and a GPU memory harness ship together.
+Status: **default off**. M5 Ultra measurements showed 6–8% lower B4 decode
+throughput and 10% higher cold 64K time to first token with the governor enabled.
 
 The sibling SW-37 idle trim (`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`,
 PR #639) returns MLX's freed-buffer cache once every registered CBv2 engine has
@@ -34,12 +34,10 @@ ownership; it does not replace SW-37 and does not change the idle trim.
 
 ## Switch
 
-`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is **default on** (unset, empty, or any
-non-off value). `0`, `false`, `no`, or `off` (trimmed, any case) disable it.
-Read once per process through a `static let`. When off, `EngineLoopV2.finalize`
-sets a local false completion flag and registers an inert `defer` that calls
-nothing; `finishAllocatorGovernorStep` is never entered, so no step release,
-lock, MLX read or hook runs.
+Set `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1` before starting the process.
+Only `1`, `true`, `yes` and `on` (trimmed, case-insensitive) enable it.
+Unset, empty and unknown values leave it off. The optional limits below
+do not enable it. The process reads the configuration once.
 
 Optional limits (plain unsigned decimal integers; an invalid value keeps the
 default):
@@ -151,12 +149,10 @@ metric.
   governor only clears free buffers earlier. SW-37's idle trim and this
   governor are independent and may both be enabled; disabling either leaves
   the other working.
-- Provider forwarding: the d-inference LaunchAgent does not forward these keys
-  yet. The provider already applies `MLXMemoryGuard`, its pressure monitor and
-  `KVPoolReclaimer`; forwarding and foreground/installed-service parity tests
-  are a provider follow-up outside this SDK unit.
+- The provider LaunchAgent forwards explicit values for all four keys.
+  `MLXMemoryGuard`, the provider pressure monitor and `KVPoolReclaimer`
+  operate independently of the governor.
 - Rollback: unset `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` (or set `0`). The static
-  configuration parses to nil, `CBv2AllocatorGovernor.shared` is nil, and every
-  finalize sets the false flag and runs only the inert defer;
-  `finishAllocatorGovernorStep` is never entered, so no step mutation, lock,
+  configuration parses to nil, `CBv2AllocatorGovernor.shared` is nil, and
+  `finishAllocatorGovernorStep` returns immediately, so no governor step mutation, lock,
   snapshot, retained-release request, cache clear or graph-root release runs.

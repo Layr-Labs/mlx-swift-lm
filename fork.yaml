@@ -1502,7 +1502,7 @@ def:
       description: |
         SDK-proven Train-B consolidation stacked on #676: ZDR/media block-key v2 contract and golden
         vectors (#622), resident hybrid prefix publication dedup (#634), idle allocator cache trim
-        (#639), allocator pressure governor (#660), paged KV allocator v2 (#665), paged segment
+        (#639), opt-in allocator pressure governor (#660), paged KV allocator v2 (#665), paged segment
         binding cache (#633), bounded-quantum paged KV tails (#631), vectorized quantized checkpoint
         row encode (#644), opt-in memory-mapped safetensors weight loader (#646), Gemma 4 vision position
         embedding gather (#636), chained decode past deferred waiters (#627), MTP mixed carry rounds

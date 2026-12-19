@@ -60,24 +60,29 @@ private final class GovernorHookRecorder: @unchecked Sendable {
 
 @Suite("CBv2 allocator pressure governor", .serialized)
 struct CBv2AllocatorGovernorTests {
-    @Test func switchDefaultsOnAndHonorsKillSwitch() {
+    @Test func switchRequiresExplicitOptIn() {
         let config = CBv2AllocatorGovernorConfig.self
         let key = config.environmentKey
-        for value in ["0", "false", "no", "off", " FALSE ", "\tOff\n"] {
+        #expect(config.parse(environment: [:]) == nil)
+        #expect(
+            config.parse(environment: [
+                config.cacheHighWaterEnvironmentKey: "64",
+                config.resourceHighWaterEnvironmentKey: "95",
+                config.cooldownEnvironmentKey: "0",
+            ]) == nil)
+        for value in ["", " ", "2", "enabled", "0", "false", "no", "off", " FALSE ", "\tOff\n"] {
             #expect(config.parse(environment: [key: value]) == nil, "\(value)")
         }
-        for value in [nil, "", " ", "1", "true", "yes", "on", " On ", "\tTRUE\n"] {
-            var environment: [String: String] = [:]
-            if let value { environment[key] = value }
-            let limits = config.parse(environment: environment)
-            #expect(limits != nil, "\(String(describing: value))")
+        for value in ["1", "true", "yes", "on", " On ", "\tTRUE\n"] {
+            let limits = config.parse(environment: [key: value])
+            #expect(limits != nil, "\(value)")
             #expect(limits?.cacheHighWaterBytes == config.defaultCacheHighWaterBytes)
             #expect(limits?.resourceHighWaterPercent == config.defaultResourceHighWaterPercent)
             #expect(limits?.cooldownNanoseconds == config.defaultCooldownNanoseconds)
         }
         if ProcessInfo.processInfo.environment[key] == nil {
-            #expect(config.processConfiguration != nil)
-            #expect(CBv2AllocatorGovernor.shared != nil)
+            #expect(config.processConfiguration == nil)
+            #expect(CBv2AllocatorGovernor.shared == nil)
         }
     }
 

@@ -3,7 +3,7 @@
 import Foundation
 import MLX
 
-/// Process-wide, default-on allocator pressure governor for ContinuousBatchingV2.
+/// Process-wide, opt-in allocator pressure governor for ContinuousBatchingV2.
 ///
 /// SW-37's idle trim returns MLX's freed-buffer cache once every CBv2 engine has
 /// been idle. This governor covers the complementary regime: engines that stay
@@ -16,12 +16,9 @@ import MLX
 /// retains the step as an owner during finalization; non-paged paths did not
 /// clear the holders before finalize returned.
 ///
-/// Off path: `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` is set to `0`, `false`, `no`,
-/// or `off` (trimmed, any case). Unset, empty, or any other value enables it.
-/// `EngineLoopV2.finalize` sets a local false completion flag and registers an
-/// inert `defer`; `finishAllocatorGovernorStep` is never called, so no hook,
-/// lock, step mutation or MLX call runs and evaluation order and tokens are
-/// the parent's byte for byte. Read once per process.
+/// Set `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` to `1`, `true`, `yes` or `on`
+/// (trimmed, any case) before process startup. Otherwise the step hook returns
+/// before releasing graph roots or sampling MLX.
 public enum CBv2AllocatorGovernorConfig {
     public static let environmentKey = "DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR"
     public static let cacheHighWaterEnvironmentKey =
@@ -42,16 +39,6 @@ public enum CBv2AllocatorGovernorConfig {
     static let maximumCacheHighWaterMegabytes = 1_048_576
     static let maximumCooldownMilliseconds = 600_000
 
-    static func isOffWord(_ raw: String?) -> Bool {
-        guard
-            let value = raw?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased(),
-            !value.isEmpty
-        else { return false }
-        return ["0", "false", "no", "off"].contains(value)
-    }
-
     static func unsignedInteger(_ raw: String?, in range: ClosedRange<Int>) -> Int? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -63,7 +50,11 @@ public enum CBv2AllocatorGovernorConfig {
     }
 
     static func parse(environment: [String: String]) -> CBv2AllocatorGovernorLimits? {
-        guard !isOffWord(environment[environmentKey]) else { return nil }
+        guard
+            let value = environment[environmentKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            ["1", "true", "yes", "on"].contains(value)
+        else { return nil }
         let highWaterMegabytes =
             unsignedInteger(
                 environment[cacheHighWaterEnvironmentKey],
