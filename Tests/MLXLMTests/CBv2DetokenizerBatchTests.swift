@@ -111,11 +111,16 @@ final class CBv2DetokenizerBatchTests: XCTestCase {
         let sequential = makeBridge(tokenizer, batchPush: false)
         let batched = makeBridge(tokenizer, batchPush: true)
 
+        counter.calls = 0
         let seqFirst = sequential.push([0, 1, 2])
+        let seqFirstCalls = counter.calls
+        counter.calls = 0
         let batchFirst = batched.push([0, 1, 2])
+        let batchFirstCalls = counter.calls
         XCTAssertEqual(seqFirst, "Hello!")
         XCTAssertEqual(batchFirst, seqFirst)
-        XCTAssertEqual(counter.calls, 3, "default path decodes the segment once per token")
+        XCTAssertEqual(seqFirstCalls, 3, "default path decodes the segment once per token")
+        XCTAssertEqual(batchFirstCalls, 1, "batch path decodes a multi-token push once")
 
         counter.calls = 0
         let seqSecond = sequential.push([3, 4, 5])
@@ -179,10 +184,10 @@ final class CBv2DetokenizerBatchTests: XCTestCase {
         }
         XCTAssertEqual(batchText, "Hi🦄!")
         XCTAssertEqual(seqText, batchText)
-        XCTAssertEqual(sequential.flush(), "")
-        XCTAssertEqual(batched.flush(), "")
         XCTAssertEqual(seqCounter.calls, 4)
         XCTAssertEqual(batchCounter.calls, 2)
+        XCTAssertEqual(sequential.flush(), "")
+        XCTAssertEqual(batched.flush(), "")
     }
 
     func testBatchPushNewlineAndSegmentCapStayByteExact() {
