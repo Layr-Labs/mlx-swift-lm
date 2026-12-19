@@ -104,4 +104,36 @@ struct PagedScratchClearTests {
             #expect(lastUse.range.upperBound < calls[0].range.lowerBound, "\(kernel): \(name)")
         }
     }
+
+    /// Every binding class with each first-pass, later-pass and batched variant.
+    static let selectedBlockGatherSources: [(String, String)] =
+        [("selected block gather", PagedSelectedBlockGather.monolithicSource)]
+        + PagedSegmentDispatchPlan.bindingClasses.flatMap { bindings in
+            [(true, false), (false, false), (true, true), (false, true)].map { zeroElse, batched in
+                (
+                    "segment selected block gather, \(bindings) bindings, zero \(zeroElse), batched \(batched)",
+                    PagedSelectedBlockGather.segmentCopies(
+                        bindings: bindings, zeroElse: zeroElse, batched: batched)
+                )
+            }
+        }
+
+    /// Lane 0 of a selected-block gather broadcasts the slot's row lookup through
+    /// threadgroup scalars. The kernel has no return, so every thread ends by
+    /// zeroing each scalar, between two barriers.
+    @Test(arguments: selectedBlockGatherSources)
+    func selectedBlockGatherZeroesItsBroadcastLookup(kernel: String, body: String) {
+        let code = ThreadgroupClearAssertions.withoutComments(body)
+        #expect(!code.contains(/\breturn\b/), "\(kernel)")
+        #expect(ThreadgroupClearAssertions.declaredArrays(code).isEmpty, "\(kernel)")
+        let scalars = code.matches(of: /threadgroup int (\w+);/).map { String($0.1) }
+        #expect(scalars.count >= 2, "\(kernel)")
+        let barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
+        let zeroing =
+            [barrier]
+            + scalars.map { "threadgroup_zero_span(&\($0), 1u, uint(tid), uint(tgx));" }
+            + [barrier]
+        let compact = { (text: String) in text.filter { !$0.isWhitespace } }
+        #expect(compact(code).hasSuffix(compact(zeroing.joined())), "\(kernel)")
+    }
 }

@@ -10,6 +10,9 @@
   their threadgroup arrays after their last use, so request data does not stay
   in threadgroup memory after the threadgroup exits. `pagedattention.metal`
   carries the same text verbatim.
+- The selected-block gather kernels zero the threadgroup scalars through
+  which lane 0 broadcasts each slot's row lookup, between two barriers at
+  their end.
 - The partition pass's only early return exits the whole threadgroup before
   it stages queries. Its pointer arrays use element stores, so the
   threadgroup byte model in `PagedAttentionKernel` stays exact. Outputs are
