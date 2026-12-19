@@ -186,11 +186,7 @@ extension KernelTests {
             let declared = ThreadgroupClearAssertions.declaredArrays(code)
             #expect(declared == ["xs4", "red", "mma_out", "done_cnt"], "\(kernel)")
             #expect(!code.contains("alignas"), "\(kernel)")
-            let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
-            let zeroing = try Regex(
-                barrier
-                    + declared.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
-                    .joined() + #"\s*"# + barrier)
+            let zeroing = try Self.elementZeroing(declared)
             let blocks = code.matches(of: zeroing)
             try #require(blocks.count == 2, "\(kernel)")
             // The MMA path returns right after the first; nothing follows the second.
@@ -432,7 +428,7 @@ extension KernelTests {
             let code = ThreadgroupClearAssertions.withoutComments(body)
             let declared = ThreadgroupClearAssertions.declaredArrays(code)
             #expect(!declared.isEmpty, "\(kernel)")
-            // The fused prep's query and key tiles were aligned before; nothing else is.
+            // Only the fused prep's query and key tiles are `alignas(16)`.
             let aligned = code.matches(of: /alignas\(16\)[ \t]+threadgroup[ \t]+\w+[ \t]+(\w+)/)
                 .map { String($0.1) }
             #expect(
@@ -573,7 +569,8 @@ extension KernelTests {
                 Inkling2Kernels.gateTailScaleRouterHoistV2Source, true
             ),
         ])
-        func fusedRouterClearsOnEveryExit(kernel: String, body: String, deadRowExit: Bool) throws {
+        func fusedMlpRouterClearsOnEveryExit(kernel: String, body: String, deadRowExit: Bool) throws
+        {
             let declared = ThreadgroupClearAssertions.declaredArrays(body)
             let exits = body.matches(of: /if \(r >= lr\) \{[^}]*\}/)
             #expect(exits.count == (deadRowExit ? 1 : 0), "\(kernel)")
@@ -655,8 +652,9 @@ extension KernelTests {
 
         /// The fused routers keep the exact byte models `routerFusedOneRowThreadgroupBytes` and
         /// `routerFusedMultiRowThreadgroupBytes`, so their arrays stay unaligned and are zeroed
-        /// element by element between two barriers. A threadgroup that is not the last to
-        /// arrive zeroes them before it returns; the last one zeroes them at the end.
+        /// element by element between two barriers. In the multi-row router, a threadgroup
+        /// that is not the last to arrive zeroes them and returns; every other threadgroup
+        /// zeroes them at the end.
         @Test(arguments: fusedRouterSources)
         func fusedRouterZeroesEveryArrayBeforeEachExit(
             kernel: String, body: String, arrays: [String], exits: Int
@@ -665,11 +663,7 @@ extension KernelTests {
             #expect(ThreadgroupClearAssertions.declaredArrays(code) == arrays, "\(kernel)")
             #expect(!code.contains("alignas"), "\(kernel)")
             #expect(!code.contains("threadgroup_clear("), "\(kernel)")
-            let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
-            let zeroing = try Regex(
-                barrier
-                    + arrays.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
-                    .joined() + #"\s*"# + barrier)
+            let zeroing = try Self.elementZeroing(arrays)
             let blocks = code.matches(of: zeroing)
             try #require(blocks.count == exits + 1, "\(kernel)")
             #expect(code.matches(of: /\breturn\b/).count == exits, "\(kernel)")
@@ -889,5 +883,15 @@ extension KernelTests {
         }
 
         static let barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
+
+        /// A barrier, then one `threadgroup_zero_span` naming each of `arrays` in order,
+        /// then a barrier.
+        static func elementZeroing(_ arrays: [String]) throws -> Regex<AnyRegexOutput> {
+            let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
+            return try Regex(
+                barrier
+                    + arrays.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
+                    .joined() + #"\s*"# + barrier)
+        }
     }
 }

@@ -405,7 +405,6 @@ enum PagedSelectedBlockGather {
             }
         """
 
-    /// The single-slab kernel's source.
     static let monolithicSource = """
         threadgroup int tg_page;
         threadgroup int tg_slot;

@@ -766,7 +766,6 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     // MARK: Kernels
 
-    /// The certified kernels' header: the threadgroup clear helpers, then `certifiedHelpers`.
     static let certifiedHeader = ThreadgroupScratch.metalSource + certifiedHelpers
 
     /// Shared helpers for certified proxy bounds, ordered-uint atomic tau max, and 4-bit LM16 /

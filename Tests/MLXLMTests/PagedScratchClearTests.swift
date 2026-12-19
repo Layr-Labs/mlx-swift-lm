@@ -126,7 +126,7 @@ struct PagedScratchClearTests {
         let code = ThreadgroupClearAssertions.withoutComments(body)
         #expect(!code.contains(/\breturn\b/), "\(kernel)")
         #expect(ThreadgroupClearAssertions.declaredArrays(code).isEmpty, "\(kernel)")
-        let scalars = code.matches(of: /threadgroup int (\w+);/).map { String($0.1) }
+        let scalars = ThreadgroupScratchSourceCheck.scalars(in: code)
         #expect(scalars.count >= 2, "\(kernel)")
         let barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
         let zeroing =

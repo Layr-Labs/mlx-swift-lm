@@ -2764,8 +2764,8 @@ enum Inkling2PagedAttentionMetal {
                     SEQ8_OGATE_EPILOGUE
                 }
             }
-            // Every thread reaches this point. Element stores keep the
-            // threadgroupBytes model exact.
+            // Every thread reaches this point. Element stores keep
+            // `sequential8ThreadgroupBytes` exact.
             threadgroup_barrier(mem_flags::mem_threadgroup);
             threadgroup_zero_span(tg_pf, TG_PF_FLOATS, tid, 256);
             threadgroup_zero_span(tg_ro, PAIRS_CAP * D, tid, 256);

@@ -2793,17 +2793,17 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_ROUTER_SIMD_PLAN", default: true)
     private static let routerPlanSuffix = routerSIMDPlan ? "_simdplan" : ""
 
-    /// Zeroes every threadgroup array of the fused router kernels.
-    private static let fusedRouterClear =
+    /// Zeroes every threadgroup array of the fused MLP router kernels.
+    private static let fusedMlpRouterClear =
         "threadgroup_clear(uint(tid), uint(NT), xs4, red, mma_buf, dev_arr, mlo, mhi, sgp, sgi_cnt"
         + (routerSIMDPlan ? ", planIDs" : "") + ");"
 
     /// The dead-row exit of the hoisted fused router variants. They have only
     /// written zeros to threadgroup memory by then, and clear it before leaving.
-    private static let fusedRouterDeadRowExit = """
+    private static let fusedMlpRouterDeadRowExit = """
         if (r >= lr) {
             // The whole threadgroup leaves here and zeroes its arrays first.
-            \(fusedRouterClear)
+            \(fusedMlpRouterClear)
             return;
         }
 
@@ -3115,7 +3115,7 @@ extension Inkling2Kernels {
                 }
             }
         \(routerSIMDPlan ? "}\n" : "")}
-        \(fusedRouterClear)
+        \(fusedMlpRouterClear)
         """
 
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
@@ -3308,7 +3308,7 @@ extension Inkling2Kernels {
                 )
                 bd = replacingOnce(
                     bd, "float mv[EPT];",
-                    "const int lr = min(ROWS, max(1, liveRows[0]));\n" + fusedRouterDeadRowExit
+                    "const int lr = min(ROWS, max(1, liveRows[0]));\n" + fusedMlpRouterDeadRowExit
                         + "float mv[EPT];")
                 tl = replacingOnce(
                     tl,
@@ -3409,7 +3409,7 @@ extension Inkling2Kernels {
                     nwv[i] = e < H ? float(nw[e]) : 0.0f;
                 }
                 const int lr = min(ROWS, max(1, liveRows[0]));
-                """ + "\n" + fusedRouterDeadRowExit + """
+                """ + "\n" + fusedMlpRouterDeadRowExit + """
                     #pragma unroll
                     for (int i = 0; i < EPT; i++) {
                         const int e = tid + NT * i;

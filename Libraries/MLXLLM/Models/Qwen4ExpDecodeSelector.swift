@@ -683,7 +683,7 @@ let qwen4WideAscendingTopKSource = """
         const uint row = threadgroup_position_in_grid.x;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `topKThreads`).
+        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
         // The whole threadgroup returns here, before it uses threadgroup memory.
         if (row >= rows || K < uint(TOPK)) {
             return;
@@ -857,7 +857,7 @@ let qwen4TwoStageTopKStage1Source = """
         const uint row = threadgroup_position_in_grid.y;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `topKThreads`).
+        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
         // The whole threadgroup returns here, before it uses threadgroup memory.
         if (row >= rows || p >= P || K < uint(TOPK)) {
             return;
@@ -1046,7 +1046,7 @@ let qwen4TwoStageTopKStage2Source = """
         const uint row = threadgroup_position_in_grid.x;
         const uint rows = uint(stage1_keys_shape[1]);
         const uint M = uint(stage1_keys_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `topKThreads`).
+        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
         // The whole threadgroup returns here, before it uses threadgroup memory.
         if (row >= rows || M < uint(TOPK)) {
             return;
