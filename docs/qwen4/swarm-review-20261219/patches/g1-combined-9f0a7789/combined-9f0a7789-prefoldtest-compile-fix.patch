@@ -1,0 +1,11 @@
+--- a/libs/mlx-swift-lm/Tests/MLXLMTests/Qwen4ExpMTPPrefoldTests.swift
++++ b/libs/mlx-swift-lm/Tests/MLXLMTests/Qwen4ExpMTPPrefoldTests.swift
+@@ -447,7 +447,7 @@
+             let fp = try #require(f.prefold)
+             #expect(fp.baseOffset == sp.baseOffset && fp.width == sp.width, "row \(row)")
+             #expect(f.cacheOffset == s.cacheOffset, "row \(row)")
+-            #expect(fp.draft.shape == sp.draft.shape && fp.residual.shape == sp.residual.shape)
++            #expect(fp.draft?.shape == sp.draft?.shape && fp.residual.shape == sp.residual.shape)
+             #expect(close(fp.residual, sp.residual), "row \(row)")
+             let fState = f.caches.flatMap { $0.innerState() }
+             let sState = s.caches.flatMap { $0.innerState() }
