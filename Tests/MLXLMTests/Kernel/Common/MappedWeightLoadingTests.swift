@@ -137,13 +137,14 @@ extension KernelTests {
             try writeSafetensors(fixtures(), to: url)
 
             var stock: ModelCheckpoint!
-            try Self.withEnv("0") {
+            try Self.withEnv(nil) {
                 stock = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
+                #expect(stock.mappedRangeHolders.isEmpty)
             }
 
             let before = MappedWeightResidency.snapshot()
             var first: ModelCheckpoint!
-            try Self.withEnv(nil) {
+            try Self.withEnv("1") {
                 first = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
             }
             assertParity(stock, first)

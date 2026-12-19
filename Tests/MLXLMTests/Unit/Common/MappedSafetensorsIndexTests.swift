@@ -250,14 +250,14 @@ extension UnitTests {
             #expect(touched != grown)
         }
 
-        @Test func enabledSwitchDefaultsOnAndHonorsKillSwitch() {
-            #expect(MappedWeightResidency.isEnabled(environment: [:]))
-            for value in ["0", "false", "no", "off", " FALSE ", "Off\n"] {
+        @Test func mappedWeightsRequireExplicitOptIn() {
+            #expect(!MappedWeightResidency.isEnabled(environment: [:]))
+            for value in ["", " ", "0", "false", "no", "off", " FALSE ", "Off\n", "2", "on-ish"] {
                 #expect(
                     !MappedWeightResidency.isEnabled(environment: ["DARKBLOOM_MMAP_WEIGHTS": value])
                 )
             }
-            for value in ["", " ", "1", "true", "on", " YES "] {
+            for value in ["1", "true", "on", " YES "] {
                 #expect(
                     MappedWeightResidency.isEnabled(environment: ["DARKBLOOM_MMAP_WEIGHTS": value]))
             }

@@ -2,8 +2,7 @@
 //
 // Lazy, zero-copy weight loading over memory-mapped safetensors shards.
 //
-// Default-on behind DARKBLOOM_MMAP_WEIGHTS (0/false/no/off disables). When
-// enabled, loadModelCheckpoint
+// Opt in with DARKBLOOM_MMAP_WEIGHTS=1/true/yes/on. When enabled, loadModelCheckpoint
 // maps each file's read-tensor ranges page-aligned (MAP_PRIVATE, clean
 // file-backed pages), wraps each range once in an MLXArray over the mapping
 // via MLXArray(rawPointer:) and builds every tensor as a zero-copy
@@ -78,10 +77,9 @@ public enum MappedWeightResidency {
     ) -> Bool {
         guard
             let raw = environment[environmentKey]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            !raw.isEmpty
-        else { return true }
-        return raw != "0" && raw != "false" && raw != "no" && raw != "off"
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
     }
 
     public static func snapshot() -> MappedWeightResidencySnapshot {

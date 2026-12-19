@@ -1504,7 +1504,7 @@ def:
         vectors (#622), resident hybrid prefix publication dedup (#634), idle allocator cache trim
         (#639), allocator pressure governor (#660), paged KV allocator v2 (#665), paged segment
         binding cache (#633), bounded-quantum paged KV tails (#631), vectorized quantized checkpoint
-        row encode (#644), memory-mapped safetensors weight loader (#646), Gemma 4 vision position
+        row encode (#644), opt-in memory-mapped safetensors weight loader (#646), Gemma 4 vision position
         embedding gather (#636), chained decode past deferred waiters (#627), MTP mixed carry rounds
         (#637), per-chip NAX proof ledger gate and probe (#668), deterministic CBv2 replay harness
         (#674), CI shard balance/timeout (#632), and offline qualification/proof harnesses (#641,

@@ -11,10 +11,10 @@ Stacked cleanly on `Layr-Labs/mlx-swift-lm#676` (`b15302f9`), this Train-B conso
   - `#633` (`DARKBLOOM_CBV2_PAGED_SEGMENT_BINDING_CACHE`): bounded segment binding metadata cache (bit-identical).
   - `#631` (`DARKBLOOM_QWEN4_PAGED_SEGMENT_TAIL`): bounded-quantum paged-KV segment tails for qualified M5 A3B 512 MiB pools (fixed `Comment?` compile error in `PagedKVAllocationTraceTests.swift:126`).
   - `#644` (`DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE`): vectorized quantized checkpoint row encode (byte-identical).
-  - `#646` (`DARKBLOOM_MMAP_WEIGHTS`): lazy zero-copy `MAP_PRIVATE` safetensors weight loader with parked warm reuse (fixed `UInt8(truncatingIfNeeded:)` trap in `MappedSafetensorsIndexTests.rangeBytesMatchPayload()`).
   - `#636` (`DARKBLOOM_GEMMA4_VISION_POS_GATHER`): exact 2D vision position-embedding gather (bit-identical).
   - `#627` (`DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`): chained decode past deferred waiters (reconciled with `#676`'s `warmShortSuffixClaimID`).
   - `#637` (`DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS`): mixed carry-ready/carry-missing MTP cohorts keep their positive depth.
+- **Opt-in mapped weights** (`#646`, `DARKBLOOM_MMAP_WEIGHTS=1`): the lazy `MAP_PRIVATE` safetensors loader with parked warm reuse defaults off pending a Gemma 4 correctness fix. With mapped weights, the first token was correct, then the model emitted zeros.
 - **CI, Proof Gate & Harnesses**:
   - `#668`: per-chip NAX kernel enablement proof ledger & probe (no-op when unset).
   - `#674`: deterministic CBv2 replay & token-exactness harness + fix for `CBv2ConcurrencyIsolationFuzzTests` gauge-drain race on seed 7.

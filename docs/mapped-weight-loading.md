@@ -1,11 +1,11 @@
 # Memory-mapped weight loading
 
-> Last updated: 2026-12-16
+> Last updated: 2026-12-19
 
-`DARKBLOOM_MMAP_WEIGHTS` is a **default-on** SDK loader for safetensors
-checkpoints. Setting `0`, `false`, `no`, or `off` (trimmed, any case) leaves
-`loadModelCheckpoint(urls:isRead:)` on the stock concurrent loader byte for
-byte.
+`loadModelCheckpoint(urls:isRead:)` uses the stock concurrent loader by default.
+Only `DARKBLOOM_MMAP_WEIGHTS` set to `1`, `true`, `yes` or `on` (trimmed, any
+case) opts into mapping. Leave it off for Gemma 4: with mapped weights, the
+26B QAT 4-bit model produced the correct first token followed by zeros.
 
 ## Index and mapping
 
