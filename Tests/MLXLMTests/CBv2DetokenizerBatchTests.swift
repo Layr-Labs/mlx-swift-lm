@@ -3,7 +3,7 @@ import XCTest
 
 @testable import MLXLMCommon
 
-private final class DecodeCounter {
+private final class DecodeCounter: @unchecked Sendable {
     var calls = 0
 }
 
