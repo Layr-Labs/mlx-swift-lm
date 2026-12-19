@@ -340,7 +340,7 @@ extension KernelTests {
             let one = try Self.block(in: source, after: "if (tiles == 1u) {")
             let many = try Self.block(in: source, after: "else {", from: one.range.upperBound)
             let between = source[one.range.upperBound ..< many.range.lowerBound]
-            #expect(between.allSatisfy(\.isWhitespace))
+            #expect(between.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, one tile", one.inside)
             try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, tiles", many.inside)
             var rest = source
@@ -427,7 +427,7 @@ extension KernelTests {
             let open = barriers[barriers.count - 2]
             let close = barriers[barriers.count - 1]
             #expect(
-                code[close.upperBound...].allSatisfy(\.isWhitespace),
+                code[close.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 "\(kernel): code after the zeroing")
             let statements = code[open.upperBound ..< close.lowerBound].split(separator: ";")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
