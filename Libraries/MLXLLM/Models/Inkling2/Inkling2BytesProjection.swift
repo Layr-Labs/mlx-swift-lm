@@ -2,6 +2,7 @@
 import Cmlx
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// A BF16 `[N, K]` matrix stored in 75 % of the bytes as interleaved 48-byte superblocks
 /// (32 weights = 3 consecutive `uint4`s: pre-swizzled sign|mantissa bytes + pre-swizzled
@@ -288,8 +289,12 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_rows_hist",
         inputNames: ["w", "prm"],
         outputNames: ["hist"],
-        source: """
-            threadgroup atomic_uint localHist[256];
+        source: histSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var histSource: String {
+        return """
+            alignas(16) threadgroup atomic_uint localHist[256];
             const uint tid = thread_index_in_threadgroup;
             atomic_store_explicit(&localHist[tid], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -314,7 +319,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             if (c != 0u) {
                 atomic_fetch_add_explicit((device atomic_uint*)(hist + tid), c, memory_order_relaxed);
             }
-            """)
+            threadgroup_clear(tid, threads_per_threadgroup.x, localHist);
+            """
+    }
 
     private static let encodePackCountKernel = MLXFast.metalKernel(
         name: "inkling2_bytes_rows_pack",
@@ -1269,7 +1276,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_segmented_product",
         inputNames: ["x0", "x1", "x2", "packed", "esc", "offs", "liveRows"],
         outputNames: ["out"],
-        source: """
+        source: segmentedSource,
+        header: header)
+
+    static var segmentedSource: String {
+        return """
             constexpr int NSB = K / 32;
             const uint lane = thread_index_in_simdgroup;
             const int ks = int(simdgroup_index_in_threadgroup), count = x0_shape[0];
@@ -1287,7 +1298,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             const uint sh = (fm & 1) ? 16u : 0u;
             const int sub = fn / 2, xoff = (fm / 2) * 8;
             const uint wrow0 = uint(col + nb0 + min(fm, valid - 1));
-            threadgroup float buf[SK * 64 * NR];
+            alignas(16) threadgroup float buf[SK * 64 * NR];
             if constexpr (NR == 2) {
                 const int first1 = first0 + 8;
                 const int nb1 = first1 < nseg ? (nseg >= 8 ? min(first1, nseg - 8) : 0) : nb0;
@@ -1446,11 +1457,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     out[size_t(c) * NTOT + col + n] = static_cast<OT>(v);
                 }
             }
-            """,
-        header: header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
-    fileprivate static let segmentedPreSource = makeSegmentedPreSource(rows: 3)
-    private static let segmentedPreFourSource = makeSegmentedPreSource(rows: 4)
+    fileprivate static let segmentedPreSource = makeSegmentedPreSource(
+        rows: 3, tail: !segmentedTailSuffix.isEmpty)
+    private static let segmentedPreFourSource = makeSegmentedPreSource(
+        rows: 4, tail: !segmentedTailSuffix.isEmpty)
 
     private static let segmentedTailSuffix =
         Inkling2Env.bool("DARKBLOOM_INKLING2_QKV_PAIR_TAIL", default: true) ? "_tail" : ""
@@ -1467,12 +1481,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * STRIDE + at];
                 out[size_t(c) * NTOT + uint(channel) + (e & 15u)] = static_cast<OT>(v);
             }
+            // Every thread takes this branch, so the whole threadgroup clears here.
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
             return;
         }
 
         """
 
-    private static func makeSegmentedPreSource(rows: Int) -> String {
+    static func makeSegmentedPreSource(rows: Int, tail: Bool) -> String {
         """
         constexpr int NSB = K / 32;
         constexpr uint B2 = (uint(BASE) * 0x10001u) << 7;
@@ -1596,7 +1612,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             simdgroup_store(a0, mine, 8); simdgroup_store(a1, mine + 64, 8);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        \(segmentedTailSuffix.isEmpty ? "" : segmentedTail)const int countE = min(PAIRED_X ? \(rows) : int(x0_shape[0]), max(1, liveRows[0]));
+        \(tail ? segmentedTail : "")const int countE = min(PAIRED_X ? \(rows) : int(x0_shape[0]), max(1, liveRows[0]));
         int colE = 0, nsegE = 0, first0E = 0;
         if constexpr (LINEAR) {
             colE = channel;
@@ -1623,6 +1639,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * STRIDE + at];
             out[size_t(c) * NTOT + colE + n] = static_cast<OT>(v);
         }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
         """
     }
 
@@ -1703,15 +1720,20 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_slc_touch_experts_ranked",
         inputNames: ["weights", "predIds", "predLiveRows", "orderDep"],
         outputNames: ["out"],
-        source: """
+        source: slcTouchExpertsRankedSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: false)
+
+    static var slcTouchExpertsRankedSource: String {
+        return """
             (void)orderDep;
             const device uint4* base = (const device uint4*)weights + FIRST_V4;
             const uint tid = thread_index_in_threadgroup;
             const uint gid = thread_position_in_grid.x;
             const uint stride = threads_per_grid.x;
             const uint s2 = stride * 2u, s3 = stride * 3u, s4 = stride * 4u;
-            threadgroup uint tg_eid[32];
-            threadgroup uint tg_uniq[33];
+            alignas(16) threadgroup uint tg_eid[32];
+            alignas(16) threadgroup uint tg_uniq[33];
             if (tid < 32u) {
                 const uint activeLen = min(uint(PRED_LEN >> 3), uint(max(1, predLiveRows[0]))) * 8u;
                 const uint my_eid = (tid < activeLen) ? min(uint(predIds[tid]), uint(NUM_EXPERTS - 1)) : 0xFFFFu;
@@ -1799,8 +1821,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             if (thread_index_in_simdgroup == 0u) {
                 out[threadgroup_position_in_grid.x * 8u + simdgroup_index_in_threadgroup] = acc;
             }
-            """,
-        ensureRowContiguous: false)
+            threadgroup_clear(tid, threads_per_threadgroup.x, tg_eid, tg_uniq);
+            """
+    }
 
     /// Fused `outputGate` + coded BF16 `oProj` for `1 ... 8` rows (`NR = 2, PF = 2`, 144 TGs for N=2304;
     /// `SHUF = true` for `1...4` rows at 56 GPR g17s / 50 GPR g15d, direct for `5...8` rows at 57 GPR, 0 B spill).
@@ -1808,7 +1831,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_output_gate_product",
         inputNames: ["att", "prod", "packed", "esc", "offs", "liveRows"],
         outputNames: ["out"],
-        source: """
+        source: outputGateSegmentedSource,
+        header: transformedHeader)
+
+    static var outputGateSegmentedSource: String {
+        return """
             constexpr int NSB = K / 32;
             constexpr bool EVEN16 = (N % 16 == 0);
             const uint lane = thread_index_in_simdgroup;
@@ -1834,7 +1861,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             const uint sbDelta = rowDelta * uint(NSB * 12);
             const uint sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2);
             const uint cOff = 8u - uint(sub);
-            threadgroup float buf[SK * 128];
+            alignas(16) threadgroup float buf[SK * 128];
             simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             if (ks < NSB) {
@@ -1911,8 +1938,9 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 float v = buf[at]; for (int s = 1; s < SK; s++) v += buf[s * 128 + at];
                 out[size_t(c) * N + n] = static_cast<OT>(v);
             }
-            """,
-        header: transformedHeader)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// Fused `outputGate` + coded BF16 `oProj` + 0-ULP `postAttnConv` (`KS = 4`) + residual add
     /// + conv-state capture for `1 ... 8` rows (`NR = 1, 2 PF=2, 3`; `liveRows`-aware; 0 B spill
@@ -1921,7 +1949,12 @@ public final class Inkling2BytesRows: @unchecked Sendable {
         name: "inkling2_bytes_oproj_post_attn_conv",
         inputNames: ["att", "prod", "packed", "esc", "offs", "ap", "cw", "hid", "lp", "liveRows"],
         outputNames: ["res", "an"],
-        source: """
+        source: oProjPostAttnConvSource,
+        header: transformedHeader,
+        ensureRowContiguous: false)
+
+    static var oProjPostAttnConvSource: String {
+        return """
             constexpr int NSB = K / 32;
             const uint lane = thread_index_in_simdgroup;
             const int ks = int(simdgroup_index_in_threadgroup), count = att_shape[0];
@@ -1942,7 +1975,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 | (uint(bytes_shuf_lane(baseLane, int(r1))) << 16);
             const uint wrow0 = uint(first0 + fm);
             const uint sbDelta = uint(8 * NSB * 12), sbBase = wrow0 * uint(NSB * 12) + uint(sub * 2), cOff = 8u - uint(sub);
-            threadgroup float buf[SK * 64 * NR];
+            alignas(16) threadgroup float buf[SK * 64 * NR];
             if constexpr (NR == 3) {
                 simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2097,14 +2130,14 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     if (sib && t == min(int(lp[1]), L - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
                 }
             }
-            """,
-        header: transformedHeader,
-        ensureRowContiguous: false)
+            threadgroup_clear(uint(tid), threads_per_threadgroup.x, buf);
+            """
+    }
 
     fileprivate static let oProjPostAttnConvPreSource = makeOProjPreSource(wave4: false)
     private static let oProjWave4Source = makeOProjPreSource(wave4: true)
 
-    private static func makeOProjPreSource(wave4: Bool) -> String {
+    static func makeOProjPreSource(wave4: Bool) -> String {
         // Each eight-lane row has one old and one new BF16. For a live
         // physical row t the logical slot q is at most t, so every history
         // read from the new half is an earlier live row, even on a fork.
@@ -2146,7 +2179,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             constexpr bool O_C2 = O_SWZ && PAREPI && (O_WAVE || !O_COMPACT);
             constexpr int O_STRIDE = O_C2 ? 64 : (O_COMPACT ? 48 : 128);
             constexpr int O_ROW_STEP = O_COMPACT ? 16 : 1;
-            alignas(O_C2 ? 16 : 4) threadgroup float buf[SK * O_STRIDE];
+            alignas(16) threadgroup float buf[SK * O_STRIDE];
             // OHOIST: the epilogue's conv weights, residual and conv-state reads, issued before the K loop.
             float4 oh_c4 = float4(0.0f);
             float oh_hv = 0.0f;
@@ -2378,6 +2411,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                     if (sib && t == min(int(lp[1]), L - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
                 }
             }
+            threadgroup_clear(uint(tid), threads_per_threadgroup.x, buf);
             """
     }
 
@@ -2464,7 +2498,11 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             "packed", "esc", "offs", "prm",
         ],
         outputNames: ["out"],
-        source: """
+        source: transformedGemvSource,
+        header: transformedHeader)
+
+    static var transformedGemvSource: String {
+        return """
             const int g0 = int(thread_position_in_grid.x);
             const int tid = int(thread_index_in_threadgroup);
             const int sub = g0 % SK;
@@ -2510,7 +2548,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 scale = metal::precise::rsqrt(t / float(K) + prm[0]);
             }
             constexpr int KP = K / 32 * (32 + XPAD);
-            threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
+            alignas(16) threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
             threadgroup T* xs = (threadgroup T*)xs4;
             float v;
             if constexpr (STAGE && XMODE == 2) {
@@ -2542,6 +2580,12 @@ public final class Inkling2BytesRows: @unchecked Sendable {
                 v = bytes_k4_chain_x<K, SK, BASE>(
                     bytes_xl_gate<T>{att, prod + GO}, packed, esc, offs, uint(gcol), sub);
             }
+            if constexpr (STAGE && (XMODE == 1 || XMODE == 2)) {
+                // tgPlane is the same for the whole threadgroup, so every thread is here.
+                if (XMODE == 2 || tgPlane >= 0) {
+                    threadgroup_clear(uint(tid), uint(TG), xs4);
+                }
+            }
             float total = v;
             for (int i = 1; i < SK; i++) {
                 total += simd_shuffle_down(v, ushort(i));
@@ -2549,8 +2593,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             if (valid && sub == 0) {
                 out[gid] = static_cast<OT>(total);
             }
-            """,
-        header: transformedHeader)
+            """
+    }
 
     /// `x . W^T` for `x` `[R, K]` bf16, 1 <= R <= 8, equal to `rowProduct(x, W)` bit for bit.
     public func product(_ x: MLXArray) -> MLXArray {

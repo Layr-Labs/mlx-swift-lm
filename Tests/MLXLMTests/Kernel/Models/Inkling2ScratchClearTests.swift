@@ -15,6 +15,32 @@ extension KernelTests {
                 ("certified exact", Inkling2CertifiedHead.exactSource),
                 ("certified select", Inkling2CertifiedHead.selectBody),
                 ("certified race partial", Inkling2CertifiedHead.racePartialSource),
+                ("certified upper norm", Inkling2CertifiedHead.upperNormBody),
+                ("certified proxy GEMV", Inkling2CertifiedHead.proxyGemvMultiSource),
+                ("certified proxy", Inkling2CertifiedHead.proxySource),
+                ("certified compact", Inkling2CertifiedHead.compactFastU4Source),
+                ("certified exact tau", Inkling2CertifiedHead.exactTauSource),
+                ("certified exact tau fast", Inkling2CertifiedHead.exactTauFastSource),
+                (
+                    "certified exact tau and compact",
+                    Inkling2CertifiedHead.fusedExactTauCompactSource
+                ),
+                ("certified exact select", Inkling2CertifiedHead.exactSelectSource),
+                (
+                    "certified adaptive exact select",
+                    Inkling2CertifiedHead.adaptiveExactSelectSource
+                ),
+                ("certified NAX build", Inkling2CertifiedHead.naxBuildH256Source),
+                ("certified NAX prep", Inkling2CertifiedHead.prepH256SeedNaxSource),
+                ("certified NAX stage 1", Inkling2CertifiedHead.naxSg4TgLutStage1Source),
+                (
+                    "certified NAX exact tau and compact",
+                    Inkling2CertifiedHead.fusedExactTauCompactNaxSource
+                ),
+                (
+                    "certified NAX adaptive select",
+                    Inkling2CertifiedHead.adaptiveFastSelectNaxSource
+                ),
                 ("bytes rows product", Inkling2BytesRows.productSource),
                 ("rows product", Inkling2Kernels.rowsProductSource),
                 ("DSpark certified select", Inkling2DSparkCertifiedUnembed.selectSource),
@@ -32,7 +58,6 @@ extension KernelTests {
                 ("planned down tiles", Inkling2Kernels.expertSource(up: false, planned: true)),
                 ("plan", Inkling2Kernels.planSource),
                 ("router GEMV select", Inkling2Kernels.routerSelectSource),
-                ("fused router", Inkling2Kernels.routerFusedSource),
                 ("gate/up group mixed", Inkling2Kernels.gateUpGroupMixedSource),
                 ("down group mixed", Inkling2Kernels.downGroupMixedSource),
             ]
@@ -61,6 +86,7 @@ extension KernelTests {
                         pairsOnly: pairsOnly, hoist: hoist, deferLiveRows: deferLiveRows)
                 )
             }
+            + layerSources
 
         @Test(arguments: sources)
         func kernelClearsEveryArrayAfterItsLastUse(kernel: String, body: String) throws {
@@ -296,11 +322,388 @@ extension KernelTests {
             }
         }
 
+        /// Stage 2 declares `finTau` in each branch of its tile-count split, so each
+        /// branch is checked on its own, and the arrays they share after both.
+        @Test func certifiedStage2ClearsInEachBranch() throws {
+            let source = Inkling2CertifiedHead.stage2FusedSource
+            let one = try Self.block(in: source, after: "if (tiles == 1u) {")
+            let many = try Self.block(in: source, after: "else {", from: one.range.upperBound)
+            let between = source[one.range.upperBound ..< many.range.lowerBound]
+            #expect(between.allSatisfy(\.isWhitespace))
+            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, one tile", one.inside)
+            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, tiles", many.inside)
+            var rest = source
+            rest.removeSubrange(one.range.lowerBound ..< many.range.upperBound)
+            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2", rest)
+        }
+
+        /// The braced block that starts with `opening`, searched from `start`: its range,
+        /// from `opening` to the matching `}`, and the text inside it.
+        static func block(
+            in body: String, after opening: String, from start: String.Index? = nil
+        ) throws -> (range: Range<String.Index>, inside: String) {
+            let open = try #require(
+                body.range(of: opening, range: (start ?? body.startIndex) ..< body.endIndex))
+            var depth = 1
+            var index = open.upperBound
+            while depth > 0, index < body.endIndex {
+                if body[index] == "{" { depth += 1 } else if body[index] == "}" { depth -= 1 }
+                index = body.index(after: index)
+            }
+            try #require(depth == 0)
+            return (
+                open.lowerBound ..< index,
+                String(body[open.upperBound ..< body.index(before: index)])
+            )
+        }
+
+        /// The 8-simdgroup paged kernels with every variant that changes their
+        /// source: the row-limited dead-tile exit, and the fused prep's merge step
+        /// (`bits` 64) with its direct prefix, sliding and short-prefix forms.
+        static let pagedSplitPhaseSources: [(String, String)] = {
+            let metal = Inkling2PagedAttentionMetal.self
+            var sources = [
+                ("split 8", metal.split8Body),
+                ("fused 8", metal.fused8Body.replacingOccurrences(of: "DEAD_TILE", with: "")),
+                (
+                    "fused 8 row-limited",
+                    metal.fused8Body.replacingOccurrences(of: "DEAD_TILE", with: metal.deadTile)
+                ),
+                ("sequential 8", metal.sequential8Body),
+            ]
+            for bits in [0, 64] {
+                sources.append(("fused prep bits \(bits)", metal.fusedPrepBodyCS(bits: bits)))
+                for length in 2 ... 4 {
+                    sources += [
+                        (
+                            "fused prep bits \(bits) prefix \(length)",
+                            metal.fusedPrepBodyCS(bits: bits, directPrefixLength: length)
+                        ),
+                        (
+                            "fused prep bits \(bits) sliding \(length)",
+                            metal.fusedPrepBodyCS(
+                                bits: bits, directPrefixLength: length, directSliding: true)
+                        ),
+                        (
+                            "fused prep bits \(bits) short prefix \(length)",
+                            metal.fusedPrepBodyCS(
+                                bits: bits, directPrefixLength: length, shortPrefix: true)
+                        ),
+                    ]
+                }
+            }
+            return sources
+        }()
+
+        /// The 8-simdgroup paged kernels keep exact threadgroup byte models
+        /// (`split8ThreadgroupBytes`, `sequential8ThreadgroupBytes`,
+        /// `fused8PrepThreadgroupBytes`). Each zeroes every array it declares, element
+        /// by element and over its whole declared length, once, between the last two
+        /// barriers, where the kernel ends. The only return is the whole threadgroup's,
+        /// before it declares any array.
+        @Test(arguments: pagedSplitPhaseSources)
+        func pagedSplitPhaseKernelZeroesEveryArrayAtItsEnd(kernel: String, body: String) throws {
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            let declared = ThreadgroupClearAssertions.declaredArrays(code)
+            #expect(!declared.isEmpty, "\(kernel)")
+            // The fused prep's query and key tiles were aligned before; nothing else is.
+            let aligned = code.matches(of: /alignas\(16\)[ \t]+threadgroup[ \t]+\w+[ \t]+(\w+)/)
+                .map { String($0.1) }
+            #expect(
+                aligned == (kernel.hasPrefix("fused prep") ? ["tg_q", "tg_kn"] : []), "\(kernel)")
+            let barriers = code.ranges(of: Self.barrier)
+            try #require(barriers.count >= 2, "\(kernel)")
+            let open = barriers[barriers.count - 2]
+            let close = barriers[barriers.count - 1]
+            #expect(
+                code[close.upperBound...].allSatisfy(\.isWhitespace),
+                "\(kernel): code after the zeroing")
+            let statements = code[open.upperBound ..< close.lowerBound].split(separator: ";")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            #expect(statements.count == declared.count, "\(kernel)")
+            for name in declared {
+                let declarationPattern = try Regex(
+                    "threadgroup[ \\t]+[\\w:<>, ]+?[ \\t]+\(name)[ \\t]*\\[([^\\]]+)\\]")
+                let declaration = try #require(
+                    code.firstMatch(of: declarationPattern), "\(kernel): \(name)")
+                let length = try #require(declaration.output[1].substring)
+                #expect(
+                    statements.contains("threadgroup_zero_span(\(name), \(length), tid, 256)"),
+                    "\(kernel): \(name) is not zeroed over its length")
+                let laterMentions = code.matches(of: try Regex("\\b\(name)\\b"))
+                    .filter { $0.range.lowerBound >= open.upperBound }
+                #expect(laterMentions.count == 1, "\(kernel): \(name) is used after it is zeroed")
+            }
+            let firstDeclaration = try #require(
+                code.firstMatch(of: /threadgroup[ \t]+[\w:<>, ]+?[ \t]+\w+[ \t]*\[/))
+            let exits = code.matches(of: /\breturn\b/)
+            for exit in exits {
+                #expect(
+                    exit.range.lowerBound < firstDeclaration.range.lowerBound,
+                    "\(kernel): a return after the arrays are declared")
+            }
+            if !exits.isEmpty {
+                #expect(
+                    body.contains(
+                        "The whole threadgroup returns here, before it uses threadgroup memory."),
+                    "\(kernel)")
+            }
+        }
+
+        /// The layer kernels (gate tails, post-MLP) and the coded-bank products that
+        /// follow the plain rule: one clear after the last use, no late return.
+        static let layerSources: [(String, String)] =
+            [
+                ("gate tail partial, rows", Inkling2Kernels.gateTailPartialMultiSource),
+                ("post MLP", Inkling2Kernels.postMLPSource),
+                ("post MLP sliding", Inkling2Kernels.postMLPSlidingSource),
+                ("bytes rows histogram", Inkling2BytesRows.histSource),
+                ("bytes segmented product", Inkling2BytesRows.segmentedSource),
+                ("bytes SLC touch, ranked experts", Inkling2BytesRows.slcTouchExpertsRankedSource),
+                ("bytes output gate product", Inkling2BytesRows.outputGateSegmentedSource),
+                ("bytes o-proj post-attention conv", Inkling2BytesRows.oProjPostAttnConvSource),
+                ("bytes o-proj pre-add", Inkling2BytesRows.makeOProjPreSource(wave4: false)),
+                ("bytes o-proj pre-add, 4 rows", Inkling2BytesRows.makeOProjPreSource(wave4: true)),
+                ("bytes transformed GEMV", Inkling2BytesRows.transformedGemvSource),
+            ]
+            // The gate tail flat kernels, with and without the index rewrite and the
+            // early tail loads.
+            + [false, true].flatMap { indexed in
+                [false, true].map { loadsFirst in
+                    (
+                        "gate tail flat indexed \(indexed) loads first \(loadsFirst)",
+                        Inkling2Kernels.gateIndices(
+                            Inkling2Kernels.gateTailFlatSource(
+                                Inkling2Kernels.gateTailFlatBaseSource, loadsFirst: loadsFirst),
+                            indexed: indexed)
+                    )
+                }
+            }
+            + [false, true].map { indexed in
+                (
+                    "gate tail flat hoisted indexed \(indexed)",
+                    Inkling2Kernels.gateIndices(
+                        Inkling2Kernels.gateTailFlatHoistBaseSource, indexed: indexed)
+                )
+            }
+            + [false, true].map { anFirst in
+                (
+                    "post MLP capture 1D, state first \(anFirst)",
+                    Inkling2Kernels.capture1DSource(
+                        Inkling2Kernels.postMLPCapture1DBaseSource, anFirst: anFirst)
+                )
+            }
+            // The scale reduce: plain, with projection pairs, or pairs only; hoisted
+            // loads, or (not hoisted) the norm weights read with the values.
+            + [(false, false), (true, false), (true, true)].flatMap { pairs, pairsOnly in
+                [(false, false), (false, true), (true, false)].map { hoist, nwFirst in
+                    (
+                        "gate tail scale reduce pairs \(pairs) only \(pairsOnly) hoist \(hoist)"
+                            + " norms first \(nwFirst)",
+                        Inkling2Kernels.gateTailScaleReduceSource(
+                            projectionPairs: pairs, pairsOnly: pairsOnly, hoist: hoist,
+                            nwFirst: nwFirst)
+                    )
+                }
+            }
+
+        /// The fused MLP router kernels: only the last threadgroup to arrive builds
+        /// the plan, and every threadgroup reaches the one clear at the end. The
+        /// hoisted variants read the live rows after zeroing the expert masks, so
+        /// their dead-row exit clears every array before it returns.
+        @Test(arguments: [
+            (
+                "mix conv norm router",
+                Inkling2Kernels.mixNormRouterSource(
+                    convolved: true, hoist: false, deferLiveRows: false),
+                false
+            ),
+            (
+                "mix given norm router",
+                Inkling2Kernels.mixNormRouterSource(
+                    convolved: false, hoist: false, deferLiveRows: false),
+                false
+            ),
+            (
+                "mix given norm router, hoisted",
+                Inkling2Kernels.mixNormRouterSource(
+                    convolved: false, hoist: true, deferLiveRows: false),
+                false
+            ),
+            (
+                "mix given norm router, hoisted, deferred live rows",
+                Inkling2Kernels.mixNormRouterSource(
+                    convolved: false, hoist: true, deferLiveRows: true),
+                true
+            ),
+            ("gate tail scale router", Inkling2Kernels.gateTailScaleRouterSource, false),
+            (
+                "gate tail scale router, hoisted", Inkling2Kernels.gateTailScaleRouterHoistSource,
+                true
+            ),
+            (
+                "gate tail scale router, hoisted v2",
+                Inkling2Kernels.gateTailScaleRouterHoistV2Source, true
+            ),
+        ])
+        func fusedRouterClearsOnEveryExit(kernel: String, body: String, deadRowExit: Bool) throws {
+            let declared = ThreadgroupClearAssertions.declaredArrays(body)
+            let exits = body.matches(of: /if \(r >= lr\) \{[^}]*\}/)
+            #expect(exits.count == (deadRowExit ? 1 : 0), "\(kernel)")
+            for exit in exits {
+                let branch = ThreadgroupClearAssertions.withoutComments(String(exit.output))
+                let clear = try #require(branch.firstMatch(of: /threadgroup_clear\(([^;]*)\);/))
+                let named = clear.1.split(separator: ",").dropFirst(2).map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                #expect(Set(named) == Set(declared), "\(kernel)")
+                let leave = try #require(branch.range(of: "return;"))
+                #expect(clear.range.upperBound <= leave.lowerBound, "\(kernel)")
+            }
+            var rest = body
+            for exit in exits.reversed() { rest.removeSubrange(exit.range) }
+            #expect(rest.contains("if (last) {"), "\(kernel)")
+            try ThreadgroupClearAssertions.expectClearsEveryArray(kernel, rest)
+        }
+
+        /// The 2-D capture post-MLP kernel's combine lambda returns a value; that is
+        /// not an exit of the kernel.
+        @Test func postMLPCapture2DClearsEveryArray() throws {
+            let body = Inkling2Kernels.postMLPCapture2DSource
+            let lambdaReturn = "return static_cast<T>(sum);"
+            #expect(body.ranges(of: lambdaReturn).count == 1)
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                "post MLP capture 2D",
+                body.replacingOccurrences(of: lambdaReturn, with: "static_cast<T>(sum);"))
+        }
+
+        /// The paired-row tail of the bytes pre-add product finishes inside its own
+        /// `if constexpr` branch, so it clears the array before it returns.
+        @Test(arguments: [3, 4])
+        func bytesSegmentedPreClearsOnEachPath(rows: Int) throws {
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                "bytes segmented pre-add, \(rows) rows",
+                Inkling2BytesRows.makeSegmentedPreSource(rows: rows, tail: false))
+            let body = Inkling2BytesRows.makeSegmentedPreSource(rows: rows, tail: true)
+            let tail = try #require(
+                body.firstMatch(
+                    of:
+                        /if constexpr \(PAIRED_X && SEG_COMPACT == 2[\s\S]*?threadgroup_clear\(([^;]*)\);\s*return;\s*\}/
+                ))
+            #expect(tail.1.contains("buf"))
+            var rest = body
+            rest.removeSubrange(tail.range)
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                "bytes segmented pre-add tail, \(rows) rows", rest)
+        }
+
+        /// The bytes transformed GEMV stages its inputs only on staged threadgroups,
+        /// so only those clear the staging array.
+        @Test func bytesTransformedGemvClearsOnlyStagedInputs() throws {
+            let body = Inkling2BytesRows.transformedGemvSource
+            let staged = try #require(
+                body.range(of: "if constexpr (STAGE && (XMODE == 1 || XMODE == 2)) {"))
+            let clear = try #require(body.range(of: "threadgroup_clear(uint(tid), uint(TG), xs4);"))
+            #expect(staged.upperBound <= clear.lowerBound)
+        }
+
+        static let fusedRouterSources: [(String, String, [String], Int)] = [
+            (
+                "fused router", Inkling2Kernels.routerFusedSource,
+                [
+                    "ink2_w", "ink2_x", "ink2_arrival", "ink2_sel", "ink2_score", "ink2_pick",
+                    "ink2_top",
+                ],
+                0
+            ),
+            (
+                "fused router, several rows", Inkling2Kernels.routerFusedMultiSource,
+                [
+                    "ink2_w", "ink2_mma_buf", "ink2_arrival", "ink2_pidx", "ink2_mlo", "ink2_mhi",
+                    "ink2_sgp", "ink2_sgi", "ink2_pick",
+                ],
+                2
+            ),
+        ]
+
+        /// The fused routers keep the exact byte models `routerFusedOneRowThreadgroupBytes` and
+        /// `routerFusedMultiRowThreadgroupBytes`, so their arrays stay unaligned and are zeroed
+        /// element by element between two barriers. A threadgroup that is not the last to
+        /// arrive zeroes them before it returns; the last one zeroes them at the end.
+        @Test(arguments: fusedRouterSources)
+        func fusedRouterZeroesEveryArrayBeforeEachExit(
+            kernel: String, body: String, arrays: [String], exits: Int
+        ) throws {
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            #expect(ThreadgroupClearAssertions.declaredArrays(code) == arrays, "\(kernel)")
+            #expect(!code.contains("alignas"), "\(kernel)")
+            #expect(!code.contains("threadgroup_clear("), "\(kernel)")
+            let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
+            let zeroing = try Regex(
+                barrier
+                    + arrays.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
+                    .joined() + #"\s*"# + barrier)
+            let blocks = code.matches(of: zeroing)
+            try #require(blocks.count == exits + 1, "\(kernel)")
+            #expect(code.matches(of: /\breturn\b/).count == exits, "\(kernel)")
+            for block in blocks.dropLast() {
+                // Only a threadgroup that is not the last to arrive leaves early, after the zeroing.
+                #expect(
+                    code[..<block.range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                        .hasSuffix("if (ink2_arrival[0] != uint(G - 1)) {"), "\(kernel)")
+                #expect(
+                    code[block.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                        .hasPrefix("return;"), "\(kernel)")
+            }
+            let last = try #require(blocks.last)
+            #expect(
+                code[last.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty, "\(kernel)")
+        }
+
+        static let downPostSources: [(String, String?)] = [
+            ("fused down post-MLP", Inkling2Kernels.downPostSc5Source(direct: false, tail: false)),
+            (
+                "fused down post-MLP, direct",
+                Inkling2Kernels.downPostSc5Source(direct: true, tail: false)
+            ),
+            (
+                "fused down post-MLP, direct, indexed tail",
+                Inkling2Kernels.downPostSc5Source(direct: true, tail: true)
+            ),
+            ("fused MXFP8 down post-MLP", Inkling2Kernels.fusedDownPostMxSc3Source),
+        ]
+
+        /// The fused down + post-MLP kernels run the post-MLP in a lambda: a thread with no
+        /// element returns from the lambda, and every thread then clears the arrays.
+        @Test(arguments: downPostSources)
+        func fusedDownPostClearsAfterItsPostMLP(kernel: String, body: String?) throws {
+            let code = ThreadgroupClearAssertions.withoutComments(try #require(body, "\(kernel)"))
+            let open = try #require(code.range(of: "auto ink2_post_mlp = [&]() {"), "\(kernel)")
+            let call = try #require(code.firstMatch(of: /\};\s*ink2_post_mlp\(\);/), "\(kernel)")
+            #expect(
+                !code[open.upperBound ..< call.range.lowerBound].contains("threadgroup_barrier"),
+                "\(kernel)")
+            for exit in code.matches(of: /\breturn\b/) {
+                #expect(
+                    exit.range.lowerBound >= open.upperBound
+                        && exit.range.upperBound <= call.range.lowerBound,
+                    "\(kernel): a return outside the post-MLP lambda")
+            }
+            #expect(
+                code[call.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    == "threadgroup_clear(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);",
+                "\(kernel)")
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                kernel, code.replacing(/\breturn;/, with: ""))
+        }
+
         @Test func kernelHeadersCarryTheScratchHelpers() {
             for header in [
                 Inkling2Kernels.header, Inkling2Kernels.rowHeader,
                 Inkling2Kernels.expertsGemvHeader, Inkling2BytesRows.header,
-                Inkling2PagedAttentionMetal.header,
+                Inkling2PagedAttentionMetal.header, Inkling2CertifiedHead.certifiedHeader,
             ] {
                 #expect(header.contains(ThreadgroupScratch.metalSource))
             }

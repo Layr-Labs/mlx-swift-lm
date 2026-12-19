@@ -928,8 +928,9 @@ def:
             vision-language section.
             The Inkling 2 kernels zero their threadgroup arrays and request-derived threadgroup scalars
             before each threadgroup exits (`ThreadgroupScratch.metalSource`). Kernels whose host code
-            models their threadgroup bytes exactly (paged attention, the fused mix and down projection,
-            the tiled exact FP32 product) keep their arrays unaligned and zero them element by element.
+            models their threadgroup bytes exactly (paged attention, the fused routers, the fused mix
+            and down projection, the tiled exact FP32 product) keep their arrays unaligned and zero
+            them element by element.
           globs:
             - "Libraries/MLXLLM/Models/Inkling2/**"
             - "Tests/MLXLMTests/Inkling2*.swift"

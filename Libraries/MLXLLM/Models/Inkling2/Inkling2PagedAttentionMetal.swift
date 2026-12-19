@@ -2380,7 +2380,23 @@ enum Inkling2PagedAttentionMetal {
                         *reinterpret_cast<device float2*>(partials + slots * D + slot * 2) = float2(my_m, my_l);
                     }
                 }
-            """#
+            """# + "\n" + split8Zeroing
+
+    /// Zeroes the arrays `split8Core` declares, after their last use. Every thread
+    /// reaches it. Element stores keep `split8ThreadgroupBytes` exact.
+    private static let split8Zeroing = #"""
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(tg_pf, 8 * 128, tid, 256);
+            threadgroup_zero_span(tg_o, 2 * PAIRS_CAP * D, tid, 256);
+            threadgroup_zero_span(tg_tmax, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_corr, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_ps, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_hm, 16, tid, 256);
+            threadgroup_zero_span(tg_hl, 16, tid, 256);
+            threadgroup_zero_span(tg_page_id, 8, tid, 256);
+            threadgroup_zero_span(tg_page_act, 8, tid, 256);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        """#
 
     /// Dead-tile skip and post-write partial-tile clamp for `fused8Body` in a batch-1
     /// verify window: fully dead tiles zero output on `z == 0` and return without reading
@@ -2396,6 +2412,7 @@ enum Inkling2PagedAttentionMetal {
                         *reinterpret_cast<device vec<T, 4>*>(out + row * D + (k % (D / 4)) * 4) = vec<T, 4>(T(0));
                     }
                 }
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 return;
             }
             if (i1 >= lr_lim) {
@@ -2440,62 +2457,69 @@ enum Inkling2PagedAttentionMetal {
                     }
                 }
             }
-            if (maxparts == 1) return;
-
+            // One partition stores its rows above; otherwise the last threadgroup to arrive
+            // merges. Both are the same for the whole threadgroup, so every thread reaches
+            // the zeroing at the end.
+            const bool one_part = maxparts == 1;
             threadgroup uint* arrival = reinterpret_cast<threadgroup uint*>(tg_tmax);
             device atomic_uint* counter = reinterpret_cast<device atomic_uint*>(counters) + gid;
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            bool last = false;
+            if (!one_part) {
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    arrival[0] = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                last = arrival[0] == uint(maxparts - 1);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (arrival[0] != uint(maxparts - 1)) return;
-            threadgroup_barrier(mem_flags::mem_device);
-            if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
+            if (last) {
+                threadgroup_barrier(mem_flags::mem_device);
+                if (tid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 
-            if ((int)sg < pairs) {
-                const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
-                const size_t s0 = (size_t)sg * maxparts + pbeg;
-                const int own_k = z - pbeg;
-                const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
-                float pm = -FLT_MAX, pl = 0.0f;
-                if ((int)lane < np) {
-                    if ((int)lane == own_k) {
-                        pm = my_m; pl = my_l;
-                    } else {
-                        const float2 ml = *reinterpret_cast<const device coherent(device) float2*>(mlbase + (s0 + (size_t)lane) * 2);
-                        pm = ml.x; pl = ml.y;
+                if ((int)sg < pairs) {
+                    const int pbeg = sg_lo / PTOK - pfirst, np = sg_qpos_hi / PTOK - sg_lo / PTOK + 1;
+                    const size_t s0 = (size_t)sg * maxparts + pbeg;
+                    const int own_k = z - pbeg;
+                    const float sink_val = float(sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]);
+                    float pm = -FLT_MAX, pl = 0.0f;
+                    if ((int)lane < np) {
+                        if ((int)lane == own_k) {
+                            pm = my_m; pl = my_l;
+                        } else {
+                            const float2 ml = *reinterpret_cast<const device coherent(device) float2*>(mlbase + (s0 + (size_t)lane) * 2);
+                            pm = ml.x; pl = ml.y;
+                        }
                     }
-                }
-                float m = -FLT_MAX, l = 0.0f;
-                VecF acc = VecF(0.0f);
-                const int limit = min(np, FUSED_PARTS);
-                for (int k0 = 0; k0 < limit; k0 += 2) {
-                    const VecF pv0 = (k0 == own_k)
-                        ? my_merged
-                        : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
-                    const VecF pv1 = (k0 + 1 < limit)
-                        ? ((k0 + 1 == own_k)
+                    float m = -FLT_MAX, l = 0.0f;
+                    VecF acc = VecF(0.0f);
+                    const int limit = min(np, FUSED_PARTS);
+                    for (int k0 = 0; k0 < limit; k0 += 2) {
+                        const VecF pv0 = (k0 == own_k)
                             ? my_merged
-                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
-                        : VecF(0.0f);
-                    float a, w;
-                    ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
-                    acc = fma(pv0, w, acc * a);
-                    if (k0 + 1 < limit) {
-                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
-                        acc = fma(pv1, w, acc * a);
+                            : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 0)) * D)[lane];
+                        const VecF pv1 = (k0 + 1 < limit)
+                            ? ((k0 + 1 == own_k)
+                                ? my_merged
+                                : reinterpret_cast<const device coherent(device) VecF*>(vbase + (s0 + (size_t)(k0 + 1)) * D)[lane])
+                            : VecF(0.0f);
+                        float a, w;
+                        ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0)), simd_shuffle(pl, ushort(k0)), a, w);
+                        acc = fma(pv0, w, acc * a);
+                        if (k0 + 1 < limit) {
+                            ink2::merge_partition_scalars(m, l, simd_shuffle(pm, ushort(k0 + 1)), simd_shuffle(pl, ushort(k0 + 1)), a, w);
+                            acc = fma(pv1, w, acc * a);
+                        }
                     }
+                    const float2 f = ink2::sink_factors(m, l, sink_val);
+                    VecT ov;
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < E; e++) ov[e] = T(ink2::finish_value(acc[e], f));
+                    reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
                 }
-                const float2 f = ink2::sink_factors(m, l, sink_val);
-                VecT ov;
-                _Pragma("clang loop unroll(full)")
-                for (int e = 0; e < E; e++) ov[e] = T(ink2::finish_value(acc[e], f));
-                reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;
             }
-        """#
+        """# + "\n" + split8Zeroing
 
     /// 8-simdgroup split-phase sequential kernel (`PSUB == 8`, `QPT <= 2`,
     /// `QPT * GQA <= 8`, `D % 32 == 0`, `S == 16`, `PTOK == 128`).
@@ -2740,6 +2764,17 @@ enum Inkling2PagedAttentionMetal {
                     SEQ8_OGATE_EPILOGUE
                 }
             }
+            // Every thread reaches this point. Element stores keep the
+            // threadgroupBytes model exact.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(tg_pf, TG_PF_FLOATS, tid, 256);
+            threadgroup_zero_span(tg_ro, PAIRS_CAP * D, tid, 256);
+            threadgroup_zero_span(tg_tmax, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_corr, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_ps, 8 * 8, tid, 256);
+            threadgroup_zero_span(tg_page_id, 8, tid, 256);
+            threadgroup_zero_span(tg_page_act, 8, tid, 256);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         """#
 
     /// Helpers for `fused8PrepBody`: exact 0-ULP simd reduction + TG-sourced Q/rel/K QK^T.
@@ -3066,6 +3101,7 @@ enum Inkling2PagedAttentionMetal {
                         }
                     }
                 }
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 return;
             }
             if (i1 >= live_cap) {
@@ -3462,6 +3498,19 @@ enum Inkling2PagedAttentionMetal {
             of: "sinks[ink2::io_row<TM>(b, sg_h, sg_qi, QH, L)]", with: "tg_sk[sg]"
         )
         .replacingOccurrences(of: fused8OutStore, with: fusedPrepGatedOutStore)
+        .replacingOccurrences(
+            of: fused8PrepZeroingAnchor, with: fused8PrepZeroingAnchor + "\n" + fused8PrepZeroing)
+
+    /// The prep arrays of `fused8PrepBody` are zeroed with the split-phase arrays, after
+    /// the final merge reads `tg_sk`. Element stores keep `fused8PrepThreadgroupBytes` exact.
+    private static let fused8PrepZeroingAnchor = "threadgroup_zero_span(tg_page_act, 8, tid, 256);"
+    private static let fused8PrepZeroing = #"""
+            threadgroup_zero_span(tg_q, PAIRS_CAP * D, tid, 256);
+            threadgroup_zero_span(tg_rel, PAIRS_CAP * DREL, tid, 256);
+            threadgroup_zero_span(tg_sk, PAIRS_CAP, tid, 256);
+            threadgroup_zero_span(tg_kn, 4 * D, tid, 256);
+            threadgroup_zero_span(tg_vn, 4 * D, tid, 256);
+        """#
 
     private static let fused8OutStore =
         "reinterpret_cast<device VecT*>(out + ((size_t)(b * L + sg_qi) * QH + sg_h) * D)[lane] = ov;"
@@ -3583,6 +3632,7 @@ extension Inkling2PagedAttentionMetal {
             // A prefix has no holes. Stop at the first page after q_max,
             // and derive the V path directly from the first new token.
             direct = csOnce(direct, "threadgroup uchar tg_page_act[8];", "")
+            direct = csOnce(direct, "threadgroup_zero_span(tg_page_act, 8, tid, 256);", "")
             direct = csOnce(direct, "tg_page_act[sg] = my_page_active ? (is_fast ? 1 : 2) : 0;", "")
             direct = csOnce(
                 direct, "const uchar act = tg_page_act[pg_slot];", "const int pg = 8 * p + pg_slot;"
