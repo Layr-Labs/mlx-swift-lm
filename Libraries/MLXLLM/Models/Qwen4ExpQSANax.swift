@@ -14,8 +14,9 @@
 // an fp32 online softmax, and P @ V with the fp32 probabilities as fp16
 // hi and lo pieces (their sum is P within 2^-24). Only the fp32 summation
 // grouping differs from the Steel kernel, so an output can differ from it
-// in its last bfloat16 bit: a measured rounding change, opt-in with
-// DARKBLOOM_QWEN4_QSA_NAX=1 on GPUs with Neural Accelerators.
+// in its last bfloat16 bit. Enabled by default for prefill query tiles
+// (> 16 rows) on GPUs with Neural Accelerators; kill with
+// DARKBLOOM_QWEN4_QSA_NAX=0.
 
 import Foundation
 import MLX
@@ -33,6 +34,13 @@ enum Qwen4ExpQSANax {
     static let envFlag = "DARKBLOOM_QWEN4_QSA_NAX"
     static let headDim = 256
     static let topK = 512
+    /// Prefill tiles only; decode (1) and MTP verify windows (<= 16) stay on
+    /// the bit-exact kernels.
+    static let minimumQueries = 17
+
+    static func supports(kvHeads: Int, compressRatio: Int) -> Bool {
+        kvHeads == 2 && compressRatio == 4
+    }
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         Qwen4ExpInexactOptIn.isEnabled(envFlag, environment: environment)
@@ -53,20 +61,28 @@ enum Qwen4ExpQSANax {
     /// nil where the kernel does not apply.
     static func attend(
         queries: MLXArray, keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray,
-        qOffset: Int, scale: Float
+        qOffset: Int, scale: Float, compressRatio: Int
     ) -> MLXArray? {
         guard isEnabled(), available,
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(3) == headDim,
             keys.ndim == 4, keys.dim(0) == 1, keys.dim(3) == headDim, values.shape == keys.shape,
             queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,
-            keys.dim(1) > 0, queries.dim(1) % keys.dim(1) == 0,
+            supports(kvHeads: keys.dim(1), compressRatio: compressRatio),
+            queries.dim(1) % keys.dim(1) == 0,
             [8, 12].contains(queries.dim(1) / keys.dim(1)),
             selectedBlocks.size == queries.dim(2) * topK
         else { return nil }
         let qL = queries.dim(2)
         let kL = keys.dim(2)
-        guard qL > 0, qOffset >= 0, qOffset + qL <= kL else { return nil }
-        let selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
+        guard qL >= minimumQueries, qOffset >= 0, qOffset + qL <= kL else { return nil }
+        let selected: MLXArray
+        if selectedBlocks.dtype == .int32 {
+            selected = selectedBlocks.reshaped([qL, topK]).contiguous()
+        } else if selectedBlocks.dtype == .uint32 {
+            selected = selectedBlocks.reshaped([qL, topK]).contiguous().view(dtype: .int32)
+        } else {
+            selected = selectedBlocks.reshaped([qL, topK]).asType(.int32).contiguous()
+        }
         let params = MLXArray([Int32(clamping: qOffset), Int32(clamping: kL)])
         let output = kernel(
             [queries, keys, values, selected, params, MLXArray([scale])],

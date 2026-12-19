@@ -152,6 +152,39 @@ enum Qwen4ExpKernelSupport {
     /// The A3B QSA banks the fold's table is queried at (8-bit, group 64).
     static let foldTableOutputs = [8192, 512, 512, 640]
 
+    /// The distinct self-check kinds of a single-bank table over 2 ...
+    /// `maxRows` rows: the count its load-time pre-check runs.
+    static func tableKindCount(inputDim: Int, outputDim: Int, bits: Int, groupSize: Int = 64)
+        -> Int
+    {
+        Set(
+            (2 ... Qwen4ExpTileQMV.maxRows).compactMap { rows in
+                Qwen4ExpTileQMV.geometry(
+                    rows: rows, inputDim: inputDim, outputDim: outputDim, bits: bits
+                ).map {
+                    Qwen4ExpTileQMV.kind(
+                        bits: bits, groupSize: groupSize, inputDim: inputDim,
+                        outputDim: outputDim, rows: rows, geometry: $0, dtype: .bfloat16)
+                }
+            }
+        ).count
+    }
+
+    /// The distinct runtime paths (`Qwen4ExpTileQMV.widthPath`) of the fold's
+    /// table over 2 ... `maxRows` rows.
+    static var foldTablePathCount: Int {
+        Set(
+            (2 ... Qwen4ExpTileQMV.maxRows).compactMap { rows in
+                Qwen4ExpTileQMV.foldGeometry(
+                    rows: rows, inputDim: 2048, outputDims: foldTableOutputs, bits: 8,
+                    groupSize: 64
+                ).map {
+                    "\(Qwen4ExpTileQMV.widthPath(rows: rows, geometry: $0)) \($0.rowsPerSimdgroup)x\($0.rowsPerThreadgroup)"
+                }
+            }
+        ).count
+    }
+
     /// Whether `Qwen4ExpTileQMV.geometry` selects `bits` at any table shape
     /// and any width.
     static func tileTableSelects(bits: Int) -> Bool {

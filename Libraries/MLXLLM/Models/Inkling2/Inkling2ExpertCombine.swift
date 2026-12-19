@@ -18,11 +18,8 @@ import MLXLMCommon
 /// Inkling2ExpertCombineTests checks this per device.
 enum Inkling2ExpertCombine {
     /// `DARKBLOOM_INKLING2_FUSED_COMBINE=0` keeps the unsort gather and the MLX reduction.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_FUSED_COMBINE"]?
-            .lowercased()
-        return raw.map { !["0", "false", "off", "no"].contains($0) } ?? true
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_FUSED_COMBINE", default: true)
 
     private static let kernel = MLXFast.metalKernel(
         name: "inkling2_expert_weighted_unsort",
@@ -84,11 +81,8 @@ enum Inkling2ExpertSort {
     /// Off by default: on the M5 Max (quiet host, 3 interleaved rounds) the
     /// two argsorts are ~5 ms per 2,048-token chunk faster than this sort.
     /// `DARKBLOOM_INKLING2_COUNTING_SORT=1` turns it on.
-    static let enabled: Bool = {
-        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_COUNTING_SORT"]?
-            .lowercased()
-        return raw.map { ["1", "true", "on", "yes"].contains($0) } ?? false
-    }()
+    static let enabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_COUNTING_SORT", default: false)
 
     static let block = 1024
 

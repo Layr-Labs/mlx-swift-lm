@@ -119,19 +119,21 @@ extension UnitTests {
             #expect(scheduler.waiting.map { $0.id } == [second.id])
         }
 
-        @Test func theProjectionMatchesThePlans() throws {
+        @Test func theProjectionCoversBothFinishingLanePlans() throws {
             for lane in [true, false] {
                 let scheduler = scheduler(lane: lane)
                 _ = try startLong(scheduler, prompt: 24)
                 let target = request(prompt: 3)
                 try scheduler.enqueue(target)
                 let projected = try work(scheduler.firstTokenWorkProjection(for: target.id))
-                if lane {
-                    #expect(projected.scheduledSteps == 1)
-                } else {
-                    #expect(projected.scheduledSteps > 1)
-                }
-                #expect(simulate(scheduler, until: target.id) == projected, "lane \(lane)")
+                let live = simulate(scheduler, until: target.id)
+                #expect(live.scheduledSteps == (lane ? 1 : 5))
+                #expect(live.prefillTokens == (lane ? 7 : 23))
+                // Both forecasts cover the five remaining chunks and the short prompt.
+                #expect(projected.scheduledSteps == 6)
+                #expect(projected.prefillTokens == 23)
+                #expect(projected.decodeSteps == [.init(rows: 1, width: 1): 6])
+                #expect(projected.scheduledTokens >= live.scheduledTokens)
             }
         }
 
@@ -149,6 +151,137 @@ extension UnitTests {
             #expect(
                 CBv2SchedulerConfig().finishingPromptsPassPartialCap
                     == CBv2SchedulerConfig.envFinishingPromptsPassPartialCap)
+        }
+
+        private func interleaveScheduler(lane: Bool, decodeSteps: Int = 2) -> SchedulerV2 {
+            var config = CBv2SchedulerConfig(
+                maxConcurrentRequests: 8, maxBatchedTokensPerStep: 64,
+                prefillChunkSize: 4, maxConcurrentPartialPrefills: 1, maxWaiting: 64)
+            config.finishingPromptsPassPartialCap = lane
+            config.decodeStepsBetweenPrefillChunks = decodeSteps
+            return SchedulerV2(config: config)
+        }
+
+        @Test func finishingWaitersAlwaysRespectDecodeHolds() throws {
+            for lane in [true, false] {
+                let scheduler = interleaveScheduler(lane: lane, decodeSteps: 2)
+                // Establish an active decode row so decodeStepsBetweenPrefillChunks applies.
+                let decoder = request(prompt: 1, maxTokens: 200)
+                try scheduler.enqueue(decoder)
+                CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+                // Run a single-chunk prompt beside the decoder to arm `decodeOnlyStepsOwed == 2`
+                // with zero running partials, isolating the `promptWorkHeld` gate.
+                try scheduler.enqueue(request(prompt: 4, maxTokens: 200))
+                CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+                #expect(scheduler.decodeOnlyStepsOwed == 2)
+
+                let short = request(prompt: 3, maxTokens: 1)
+                try scheduler.enqueue(short)
+                let projected = try work(scheduler.firstTokenWorkProjection(for: short.id))
+                #expect(projected.scheduledSteps == 3)
+                #expect(simulate(scheduler, until: short.id) == projected, "lane \(lane)")
+            }
+            // After the hold the independent partial-cap lane still works.
+            for lane in [true, false] {
+                let scheduler = interleaveScheduler(lane: lane, decodeSteps: 2)
+                try scheduler.enqueue(request(prompt: 1, maxTokens: 200))
+                CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+                try scheduler.enqueue(request(prompt: 20, maxTokens: 200))
+                CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+                #expect(scheduler.decodeOnlyStepsOwed == 2)
+
+                let short = request(prompt: 3, maxTokens: 1)
+                try scheduler.enqueue(short)
+                let projected = try work(scheduler.firstTokenWorkProjection(for: short.id))
+                let live = simulate(scheduler, until: short.id)
+                #expect(live.scheduledSteps == (lane ? 3 : 12), "lane \(lane)")
+                #expect(live.mixedSteps == (lane ? 1 : 4))
+                #expect(live.decodeTokens == live.scheduledSteps)
+                // Two existing holds, then five prompt turns with four gaps.
+                #expect(projected.prefillTokens == 16 + 3)
+                #expect(projected.mixedSteps == 5)
+                #expect(projected.scheduledSteps == 2 + 5 + 4 * 2)
+                // Only the decoder and the long prompt can generate more tokens.
+                #expect(projected.decodeTokens == 2 + 13 * 2)
+                #expect(projected.scheduledTokens >= live.scheduledTokens)
+            }
+        }
+
+        @Test func speculativeWidthCannotSelectAWinnerDuringAHold() throws {
+            for depth in [0, 1, 3] {
+                for limit in [1, 100] {
+                    var config = CBv2SchedulerConfig(
+                        maxConcurrentRequests: 4,
+                        maxBatchedTokensPerStep: 8, prefillChunkSize: 8,
+                        maxConcurrentPartialPrefills: 1)
+                    config.finishingPromptsPassPartialCap = true
+                    config.decodeStepsBetweenPrefillChunks = 2
+                    let s = SchedulerV2(config: config)
+                    let decoder = try startLong(s, prompt: 2)
+                    let seed = request(prompt: 2)
+                    try s.enqueue(seed)
+                    CBv2SchedSim.confirm(s, plan: s.plan())
+                    s.finish(id: seed.id, reason: .length)
+                    s.speculationPlanner = { _ in depth }
+                    s.speculationDraftTokenUpperBound = 3
+                    let target = request(prompt: 3, maxTokens: 8)
+                    try s.enqueue(request(prompt: 5, maxTokens: limit))
+                    try s.enqueue(target)
+                    guard
+                        case .bounded(let forecast, let ops) = s.firstTokenWorkProjection(
+                            for: target.id)
+                    else {
+                        Issue.record("missing forecast")
+                        continue
+                    }
+                    #expect(forecast.prefillTokens == 8)
+                    #expect(forecast.scheduledSteps >= 4)
+                    // Two width-four decoders can fill the entire budget until retirement.
+                    for free in [7, 512] {
+                        let ledger = AdmissionV2(
+                            layerKinds: [
+                                .init(
+                                    attention: .full, headDim: 1,
+                                    kvHeads: 1, queryHeads: 1)
+                            ], bytesCapacity: free * 4,
+                            config: .init(watermarkFraction: 0))
+                        #expect(ledger.canGuarantee(projectedOperations: ops) == (free == 512))
+                    }
+                    for _ in 0 ..< 2 {
+                        let held = s.plan()
+                        #expect(held.assignments.map(\.id) == [decoder.id])
+                        if depth > 0 { s.rollbackComputed(id: decoder.id, tokens: depth) }
+                        s.markPendingSamples(ids: [decoder.id])
+                        s.recordSampled(id: decoder.id, token: 4)
+                    }
+                }
+            }
+        }
+
+        @Test func freshWaitersCannotReloadDebtAheadOfAnOlderPartial() throws {
+            let scheduler = interleaveScheduler(lane: true, decodeSteps: 2)
+            let decoder = request(prompt: 1, maxTokens: 200)
+            try scheduler.enqueue(decoder)
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+            let older = request(prompt: 32, maxTokens: 1)
+            try scheduler.enqueue(older)
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+            #expect(scheduler.decodeOnlyStepsOwed == 2)
+
+            for _ in 0 ..< 4 {
+                for debt in [1, 0] {
+                    try scheduler.enqueue(request(prompt: 3, maxTokens: 1))
+                    let held = scheduler.plan()
+                    #expect(held.assignments.map(\.id) == [decoder.id])
+                    #expect(scheduler.decodeOnlyStepsOwed == debt)
+                    CBv2SchedSim.confirm(scheduler, plan: held)
+                }
+                let next = scheduler.plan()
+                #expect(next.assignments.first { $0.id == older.id }?.numTokens == 4)
+                for id in CBv2SchedSim.confirm(scheduler, plan: next) where id != decoder.id {
+                    scheduler.finish(id: id, reason: .length)
+                }
+            }
         }
     }
 }

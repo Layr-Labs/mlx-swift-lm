@@ -10,6 +10,8 @@ import os
 /// Compact and full-KV reads use the same ordered score/value implementation.
 enum Qwen4ExpParallelQSA {
     static let flag = "DARKBLOOM_QWEN4_QSA_PARALLEL_SCORES"
+    private static let scoreTile =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_DECODE_QK_DC32"] == "1" ? 32 : 64
     static let fullKVFlag = "DARKBLOOM_QWEN4_QSA_PARALLEL_FULL_KV"
     static let valuePartitionsFlag = "DARKBLOOM_QWEN4_QSA_PARALLEL_VALUE_PARTITIONS"
     static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
@@ -122,7 +124,7 @@ enum Qwen4ExpParallelQSA {
             pipelinedScores && compactKV
             ? Qwen4ExpDecodePV.scoresKernel(gqa: gqa)(
                 [inputs[0], inputs[1], inputs[3], inputs[4]],
-                template: [("T", dtype), ("BK", 64), ("DC", 64)],
+                template: [("T", dtype), ("BK", 64), ("DC", scoreTile)],
                 grid: (queryTokens * simdWidth, kvHeads * warps, keyTiles),
                 threadGroup: (simdWidth, warps, 1),
                 outputShapes: [[queryTokens, 2, 16, keyTiles * 64]], outputDTypes: [.float32])[0]

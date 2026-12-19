@@ -466,9 +466,11 @@ package enum Qwen4ExpGDNPacked: Sendable {
 /// math is the recurrence's, but the two 128-wide dots sum in a different
 /// fp32 order (8-lane float2 partials and fused multiply-adds instead of the
 /// canonical 32-lane Kahan dot), so outputs and states differ from the
-/// canonical kernel in the last bits: a rounding change, opt-in with
-/// DARKBLOOM_QWEN4_GDN_PIPELINED=1.
+/// canonical kernel in the last bits. Enabled by default for unmasked Qwen4
+/// prefill (T >= 64); decode and MTP verification keep the bit-exact kernels.
+/// Kill with DARKBLOOM_QWEN4_GDN_PIPELINED=0.
 package enum Qwen4ExpGDNPipelined: Sendable {
+    @TaskLocal package static var invocationCount: OSAllocatedUnfairLock<Int>?
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_PIPELINED"
     package static let valueBlock = 16
     package static let threads = 128
@@ -505,6 +507,7 @@ package func gatedDeltaPipelined(
     let Dk = q.dim(3)
     let Hv = v.dim(2)
     let Dv = v.dim(3)
+    Qwen4ExpGDNPipelined.invocationCount?.withLock { $0 += 1 }
     let outputs = gdnPipelinedKernel(
         [q, k, v, g.asType(.float32), beta.asType(.float32), state, MLXArray(T)],
         template: [

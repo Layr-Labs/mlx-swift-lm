@@ -12,23 +12,21 @@ extension KernelTests {
     struct Inkling2ScratchClearTests {
         static let sources: [(String, String)] =
             [
-                ("certified proxy tile", Inkling2CertifiedHead.proxyTileSource),
                 ("certified exact", Inkling2CertifiedHead.exactSource),
-                ("certified select", Inkling2CertifiedHead.selectSource),
+                ("certified select", Inkling2CertifiedHead.selectBody),
                 ("certified race partial", Inkling2CertifiedHead.racePartialSource),
                 ("bytes rows product", Inkling2BytesRows.productSource),
                 ("rows product", Inkling2Kernels.rowsProductSource),
                 ("DSpark certified select", Inkling2DSparkCertifiedUnembed.selectSource),
                 ("exact FP32 product", Inkling2ExactFP32.kernelSource),
-                ("exact FP32 tiled product", Inkling2ExactFP32.tiledSource),
                 ("expert sort count", Inkling2ExpertSort.countSource),
                 ("expert sort scatter", Inkling2ExpertSort.scatterSource),
                 ("gate input", Inkling2GateInput.source),
-                ("stage message gate", Inkling2StageFusion.messageGateSource),
                 ("vision layer norm", Inkling2VisionLayerNorm.source),
                 ("segmented product", Inkling2Kernels.segmentedSource),
                 ("transformed GEMV", Inkling2Kernels.transformedGemvSource),
                 ("loop messages", Inkling2Kernels.loopMessagesSource),
+                ("loop messages hoisted", Inkling2Kernels.loopMessagesHoistSource),
                 ("gate tail partial", Inkling2Kernels.gateTailPartialSource),
                 ("planned gate/up tiles", Inkling2Kernels.expertSource(up: true, planned: true)),
                 ("planned down tiles", Inkling2Kernels.expertSource(up: false, planned: true)),
@@ -47,12 +45,21 @@ extension KernelTests {
                         "layer mix convolved \(convolved) gates \(gates)",
                         Inkling2Kernels.mixSource(convolved: convolved, gates: gates)
                     )
-                } + [
-                    (
-                        "layer mix down convolved \(convolved)",
-                        Inkling2Kernels.mixDownSource(convolved: convolved)
-                    )
-                ]
+                }
+            }
+            // The given-norms mix variants: projection pairs, pairs only, hoisted
+            // loads and the deferred live-row exit.
+            + [
+                (true, false, false, false), (true, false, true, false), (true, false, true, true),
+                (true, true, false, false), (true, true, true, false), (true, true, true, true),
+                (false, false, true, false), (false, false, true, true),
+            ].map { pairs, pairsOnly, hoist, deferLiveRows in
+                (
+                    "layer mix pairs \(pairs) only \(pairsOnly) hoist \(hoist) defer \(deferLiveRows)",
+                    Inkling2Kernels.mixSource(
+                        convolved: false, gates: false, projectionPairs: pairs,
+                        pairsOnly: pairsOnly, hoist: hoist, deferLiveRows: deferLiveRows)
+                )
             }
 
         @Test(arguments: sources)
@@ -61,7 +68,7 @@ extension KernelTests {
         }
 
         /// The gathering expert kernels return early when the threadgroup has no
-        /// work item, so that exit clears the preamble's arrays first.
+        /// work item, so each such exit clears the preamble's arrays first.
         @Test(arguments: [
             ("gate/up tiles", Inkling2Kernels.expertSource(up: true, planned: false)),
             ("down tiles", Inkling2Kernels.expertSource(up: false, planned: false)),
@@ -69,38 +76,140 @@ extension KernelTests {
             ("down group", Inkling2Kernels.downGroupSource),
         ])
         func gatheringKernelClearsOnEveryExit(kernel: String, body: String) throws {
-            let exit = try #require(body.firstMatch(of: /if \(expert < 0\) \{[^}]*\}/))
-            let branch = String(exit.output)
-            let clear = try #require(
-                branch.range(
-                    of: "threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);"
-                ))
-            let leave = try #require(branch.range(of: "return;"))
-            #expect(clear.upperBound <= leave.lowerBound, "\(kernel)")
+            let exits = body.matches(of: /if \(expert < 0\) \{[^}]*\}/)
+            #expect(!exits.isEmpty, "\(kernel)")
+            for exit in exits {
+                let branch = String(exit.output)
+                let clear = try #require(
+                    branch.range(
+                        of:
+                            "threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);"
+                    ))
+                let leave = try #require(branch.range(of: "return;"))
+                #expect(clear.upperBound <= leave.lowerBound, "\(kernel)")
+            }
             var rest = body
-            rest.removeSubrange(exit.range)
+            for exit in exits.reversed() { rest.removeSubrange(exit.range) }
             try ThreadgroupClearAssertions.expectClearsEveryArray(kernel, rest)
+        }
+
+        /// The certified proxy tile's non-list branch clears its own arrays and
+        /// returns; the list path clears its arrays at the end.
+        @Test func certifiedProxyTileClearsOnEachPath() throws {
+            let body = Inkling2CertifiedHead.proxyTileSource
+            let open = try #require(body.range(of: "if constexpr (!LIST) {"))
+            let exit = try #require(
+                body[open.upperBound...].firstMatch(
+                    of:
+                        /threadgroup_clear\(tid, threads_per_threadgroup\.x, tgMax, tgBest\);\s*return;\s*\}/
+                ))
+            var branch = String(body[open.lowerBound ..< exit.range.upperBound])
+            branch = branch.replacingOccurrences(of: "return;", with: "")
+            try ThreadgroupClearAssertions.expectClearsEveryArray("proxy tile, not a list", branch)
+            var rest = body
+            rest.removeSubrange(open.lowerBound ..< exit.range.upperBound)
+            try ThreadgroupClearAssertions.expectClearsEveryArray("proxy tile, list", rest)
+        }
+
+        /// The message gate keeps nothing in threadgroup memory.
+        @Test func stageMessageGateHasNoThreadgroupMemory() {
+            let code = ThreadgroupClearAssertions.withoutComments(
+                Inkling2StageFusion.messageGateSource)
+            #expect(!code.contains(/\bthreadgroup[ \t]/))
+        }
+
+        /// The tiled exact FP32 product keeps the layout `estimatedThreadgroupBytes`
+        /// models, so each `if constexpr` branch zeroes its unaligned arrays element
+        /// by element, between two barriers, before it ends.
+        @Test func exactFP32TiledZeroesEachBranch() throws {
+            let code = ThreadgroupClearAssertions.withoutComments(Inkling2ExactFP32.tiledSource)
+            #expect(!code.contains("alignas"))
+            #expect(!code.contains(/\breturn\b/))
+            let blocks = code.matches(
+                of:
+                    /threadgroup_barrier\(mem_flags::mem_threadgroup\);\s*threadgroup_zero_span\(&xs\[0\]\[0\]\[0\],[^;]*\);\s*threadgroup_zero_span\(&ws\[0\]\[0\]\[0\],[^;]*\);\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);/
+            )
+            try #require(blocks.count == 2)
+            let arrays = /\b(xs|ws)\b/
+            // After the first branch's zeroing, the next mention declares the second's arrays.
+            let next = code[blocks[0].range.upperBound...]
+            let mention = try #require(next.firstMatch(of: arrays))
+            #expect(next[..<mention.range.lowerBound].contains("} else {"))
+            #expect(
+                next[mention.range.lowerBound...].hasPrefix("xs[DBUF][BK][XP], ws[DBUF][BK][WP];"))
+            #expect(code[blocks[1].range.upperBound...].firstMatch(of: arrays) == nil)
+        }
+
+        static let mixDownSources: [(String, String)] = [
+            ("given", Inkling2Kernels.mixDownSource(convolved: false)),
+            ("convolved", Inkling2Kernels.mixDownSource(convolved: true)),
+            ("given hoisted", Inkling2Kernels.mixDownSource(convolved: false, hoist: true)),
+            (
+                "given hoisted, deferred exit",
+                Inkling2Kernels.mixDownSource(convolved: false, hoist: true, deferLiveRows: true)
+            ),
+        ]
+
+        /// The fused mix + down projection keeps the exact byte model
+        /// `mixDownThreadgroupBytes`, so its arrays stay unaligned and are zeroed
+        /// element by element, between two barriers, before each exit. Every
+        /// other return is the whole threadgroup's, before its path uses them.
+        @Test(arguments: mixDownSources)
+        func mixDownZeroesEveryArrayBeforeEachExit(kernel: String, body: String) throws {
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            let declared = ThreadgroupClearAssertions.declaredArrays(code)
+            #expect(declared == ["xs4", "red", "mma_out", "done_cnt"], "\(kernel)")
+            #expect(!code.contains("alignas"), "\(kernel)")
+            let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
+            let zeroing = try Regex(
+                barrier
+                    + declared.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
+                    .joined() + #"\s*"# + barrier)
+            let blocks = code.matches(of: zeroing)
+            try #require(blocks.count == 2, "\(kernel)")
+            // The MMA path returns right after the first; nothing follows the second.
+            let mmaExit = code[blocks[0].range.upperBound...]
+            let leave = try #require(mmaExit.firstMatch(of: /\A\s*return;/))
+            #expect(
+                code[blocks[1].range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty, "\(kernel)")
+            let alias = try #require(code.range(of: "threadgroup PO* xs = (threadgroup PO*)xs4;"))
+            let mma = try #require(code.range(of: "if constexpr (MD_MMA_OK) {"))
+            let names = try Regex(#"\b("# + declared.joined(separator: "|") + #")\b"#)
+            var others = 0
+            for exit in code.matches(of: /\breturn\b/)
+            where !leave.range.contains(exit.range.lowerBound) {
+                let start =
+                    exit.range.lowerBound < mma.lowerBound
+                    ? alias.upperBound
+                    : exit.range.lowerBound < blocks[0].range.lowerBound
+                        ? mma.upperBound : leave.range.upperBound
+                #expect(
+                    code[start ..< exit.range.lowerBound].firstMatch(of: names) == nil,
+                    "\(kernel): a return after its path uses an array")
+                others += 1
+            }
+            #expect(
+                body.ranges(of: "The whole threadgroup returns here").count == others,
+                "\(kernel)")
         }
 
         /// The transformed GEMV stages its input only on a branch every thread
         /// of the threadgroup takes together, so the clear sits inside it.
         @Test func transformedGemvClearsInsideTheStagedBranch() throws {
             let body = Inkling2Kernels.transformedGemvSource
-            let branch = try #require(
-                body.range(of: "if (STAGE && (XMODE == 2 || tgPlane >= 0)) {"))
+            let branch = try #require(body.range(of: "if (XMODE == 2 || tgPlane >= 0) {"))
             let otherwise = try #require(
                 body.range(
-                    of: "} else if (XMODE == 1) {", range: branch.upperBound ..< body.endIndex))
+                    of: "} else if constexpr (XMODE == 1) {",
+                    range: branch.upperBound ..< body.endIndex))
             let clear = try #require(body.range(of: "threadgroup_clear("))
             #expect(branch.upperBound < clear.lowerBound && clear.upperBound < otherwise.lowerBound)
         }
 
         /// Threadgroup scalars derived from the request are zeroed after their
         /// last use, between two barriers (the clear that follows starts with one).
-        @Test(arguments: [
-            ("plan", Inkling2Kernels.planSource, "ink2_items"),
-            ("fused router", Inkling2Kernels.routerFusedSource, "ink2_arrival"),
-        ])
+        @Test(arguments: [("plan", Inkling2Kernels.planSource, "ink2_items")])
         func kernelZeroesItsThreadgroupScalar(kernel: String, body: String, name: String) throws {
             let code = ThreadgroupClearAssertions.withoutComments(body)
             let zero = try #require(code.range(of: "threadgroup_zero_span(&\(name), 1u,"))
@@ -154,26 +263,36 @@ extension KernelTests {
             }
         }
 
-        /// Each simdgroup of the prefill kernel uses its own slice of
-        /// `scratch_all`, so each zeroes that slice after its last use. The
-        /// only return comes before the array is declared.
-        @Test func pagedPrefillZeroesEachSimdgroupSlice() throws {
+        /// Each simdgroup of the prefill kernel uses its own slices of the bias
+        /// scratch and `tg_o_all`, so each zeroes those slices after its last use.
+        /// The kernel's only return comes before the arrays are declared.
+        @Test(arguments: [(false, false), (true, false), (false, true), (true, true)])
+        func pagedPrefillZeroesEachSimdgroupSlice(combineValueStages: Bool, ringBias: Bool) throws {
             let code = ThreadgroupClearAssertions.withoutComments(
-                Inkling2PagedAttentionMetal.prefillBody)
-            #expect(ThreadgroupClearAssertions.declaredArrays(code) == ["scratch_all"])
-            let declaration = try #require(
-                code.range(of: "threadgroup float scratch_all[NS * 16 * 64];"))
-            #expect(code.contains("threadgroup float* scratch = scratch_all + sg * 16 * 64;"))
-            let spans = code.ranges(of: "threadgroup_zero_span(scratch, 16 * 64, lane, 32);")
+                Inkling2PagedAttentionMetal.prefillSource(
+                    combineValueStages: combineValueStages, ringBias: ringBias))
+            let scratch = ringBias ? "rb" : "scratch_all"
+            #expect(
+                Set(ThreadgroupClearAssertions.declaredArrays(code)) == [scratch, "tg_o_all"])
+            #expect(!code.contains("alignas"))
+            let zeroing =
+                ringBias
+                ? "threadgroup_zero_span(rb, 16 * 10, lane, 32);"
+                : "threadgroup_zero_span(scratch, 16 * BIAS_STRIDE, lane, 32);"
+            let spans = code.ranges(of: zeroing)
             try #require(spans.count == 1)
             let span = spans[0]
             #expect(
                 code[..<span.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
                     .hasSuffix("simdgroup_barrier(mem_flags::mem_threadgroup);"))
+            let rest = code[span.upperBound...].filter { !$0.isWhitespace }
             #expect(
-                code[span.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            for exit in code.matches(of: /\breturn\b/) {
-                #expect(exit.range.lowerBound < declaration.lowerBound)
+                rest
+                    == "ifconstexpr(STAGE_NF>0){threadgroup_zero_span(tg_o_all+sg*(STAGE_NF*2*32),STAGE_NF*2*32,lane,32);}"
+            )
+            let declaration = try #require(code.firstMatch(of: /threadgroup float4? \w+\[/))
+            for exit in code.matches(of: /\breturn;/) {
+                #expect(exit.range.lowerBound < declaration.range.lowerBound)
             }
         }
 

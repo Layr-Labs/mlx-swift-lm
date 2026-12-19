@@ -123,7 +123,8 @@ final class Inkling2DecoderLayer: Module {
     /// (q, k, v, mlp) in loop passes after the first. Returns the next partial
     /// state in the model dtype.
     func callAsFunction(
-        _ hidden: MLXArray, blocks: [MLXArray], messages: MLXArray?, slot: Int,
+        _ hidden: MLXArray, blocks: [MLXArray], messages: MLXArray?,
+        factoredMessages: Inkling2FactoredMessages? = nil, slot: Int,
         state: Inkling2StepState
     ) -> MLXArray {
         if Inkling2RowExact.active,
@@ -133,54 +134,386 @@ final class Inkling2DecoderLayer: Module {
             return y
         }
         let dtype = hidden.dtype
-        let message: (Int) -> MLXArray? = { i in messages?[.ellipsis, i, 0...] }
+        var cachedMessages = messages
+        func fullMessages() -> MLXArray? {
+            if let m = cachedMessages { return m }
+            guard let f = factoredMessages else { return nil }
+            let n0 = (f.s0.asType(.float32) * f.inv0.reshaped(-1, 1)).expandedDimensions(axis: 1)
+            let n1 = (f.s1.asType(.float32) * f.inv1.reshaped(-1, 1)).expandedDimensions(axis: 1)
+            let m = (f.weights[0..., 0..., 0 ..< 1] * n0 + f.weights[0..., 0..., 1 ..< 2] * n1)
+                .expandedDimensions(axis: 0)
+            cachedMessages = m
+            return m
+        }
+        let message: (Int) -> MLXArray? = { i in fullMessages()?[.ellipsis, i, 0...] }
+        func runGateNorm(
+            _ gate: Inkling2MessageGate, _ norm: Inkling2RMSNorm,
+            h: MLXArray, m: MLXArray, mixed: MLXArray? = nil, precomputedG: MLXArray? = nil
+        ) -> MLXArray {
+            if !Inkling2RowExact.active, Inkling2StageFusion.active,
+                Inkling2StageFusion.messageGateNormFuseEnabled
+            {
+                let hf = h.dtype == .float32 ? h : h.asType(.float32)
+                let mf = m.dtype == .float32 ? m : m.asType(.float32)
+                let g: MLXArray?
+                if let precomputedG {
+                    g = precomputedG
+                } else if let mixIn = mixed
+                    ?? (Inkling2GateInput.supported(hf, mf, dtype: gate.down.dtype)
+                        ? Inkling2GateInput.normalized(hf, mf, dtype: gate.down.dtype) : nil)
+                {
+                    g = Inkling2RowExact.matmul(mixIn, transposedWeight: gate.down)
+                } else {
+                    g = nil
+                }
+                if let g,
+                    let y = Inkling2StageFusion.messageGateNormCast(
+                        g, wf: gate.forget, wg: gate.gain, h: hf, m: mf, norm: norm, dtype: dtype)
+                {
+                    return y
+                }
+            }
+            return Inkling2StageFusion.rmsNormCast(norm, gate(h, message: m), dtype: dtype)
+        }
 
         let queryInput: MLXArray
         let keyInput: MLXArray
         let valueInput: MLXArray
+        let noControllers = controllers == nil || (messages == nil && factoredMessages == nil)
+        let useFusedAttnMix = (Inkling2PrefillOpt.ctrlOpt & 1) != 0
         if isFull {
-            var q = hidden
-            var k = hidden
-            var v = hidden
-            if let attentionInput {
-                let mixed = attentionInput(blocks: blocks, partial: hidden)
-                (q, k, v) = (
-                    mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...], mixed[.ellipsis, 2, 0...]
+            if let attentionInput, noControllers, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormCast3(
+                    queries: attentionInput.query, states: blocks + [hidden],
+                    norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+            {
+                (queryInput, keyInput, valueInput) = fused
+            } else if useFusedAttnMix, let attentionInput, let controllers, let factoredMessages,
+                !Inkling2RowExact.active, Inkling2StageFusion.active,
+                Inkling2StageFusion.messageGateNormFuseEnabled,
+                let amg = Inkling2ResidualMix.attnMixGate3Factored(
+                    queries: attentionInput.query, states: blocks + [hidden], sharedH: false,
+                    messages: factoredMessages, dtype: controllers.query.down.dtype),
+                let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3(
+                    amg.gi0, amg.gi1, amg.gi2,
+                    w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down
                 )
+                    ?? Optional(
+                        (
+                            Inkling2RowExact.matmul(
+                                amg.gi0, transposedWeight: controllers.query.down),
+                            Inkling2RowExact.matmul(
+                                amg.gi1, transposedWeight: controllers.key.down),
+                            Inkling2RowExact.matmul(
+                                amg.gi2, transposedWeight: controllers.value.down)
+                        )),
+                let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                    g0, g1, g2,
+                    gates: (controllers.query, controllers.key, controllers.value),
+                    h: amg.h, sharedH: false, messages: factoredMessages,
+                    norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+            {
+                (queryInput, keyInput, valueInput) = fused3
+            } else {
+                var q = hidden
+                var k = hidden
+                var v = hidden
+                var mixedFull: MLXArray? = nil
+                if let attentionInput {
+                    let mixed = attentionInput(blocks: blocks, partial: hidden)
+                    mixedFull = mixed
+                    (q, k, v) = (
+                        mixed[.ellipsis, 0, 0...], mixed[.ellipsis, 1, 0...],
+                        mixed[.ellipsis, 2, 0...]
+                    )
+                }
+                if let controllers, let factoredMessages, !Inkling2RowExact.active,
+                    let mixedFull, Inkling2StageFusion.active,
+                    Inkling2StageFusion.messageGateNormFuseEnabled,
+                    let gi3 = Inkling2GateInput.normalized3Factored(
+                        h: mixedFull, sharedH: false, messages: factoredMessages,
+                        dtype: controllers.query.down.dtype),
+                    let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                        Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                        Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                        Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                        gates: (controllers.query, controllers.key, controllers.value),
+                        h: mixedFull, sharedH: false, messages: factoredMessages,
+                        norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+                {
+                    (queryInput, keyInput, valueInput) = fused3
+                } else if let controllers, let messages = fullMessages() {
+                    let gi3: (MLXArray, MLXArray, MLXArray)? =
+                        (!Inkling2RowExact.active && mixedFull != nil)
+                        ? Inkling2GateInput.normalized3(
+                            h: mixedFull!, sharedH: false, messages: messages,
+                            dtype: controllers.query.down.dtype)
+                        : nil
+                    if let gi3, let mixedFull, Inkling2StageFusion.active,
+                        Inkling2StageFusion.messageGateNormFuseEnabled
+                    {
+                        let g0 = Inkling2RowExact.matmul(
+                            gi3.0, transposedWeight: controllers.query.down)
+                        let g1 = Inkling2RowExact.matmul(
+                            gi3.1, transposedWeight: controllers.key.down)
+                        let g2 = Inkling2RowExact.matmul(
+                            gi3.2, transposedWeight: controllers.value.down)
+                        if let fused3 = Inkling2StageFusion.messageGateNormCast3(
+                            g0, g1, g2,
+                            gates: (controllers.query, controllers.key, controllers.value),
+                            h: mixedFull, sharedH: false, messages: messages,
+                            norms: (queryNorm!, keyNorm!, valueNorm!), dtype: dtype)
+                        {
+                            (queryInput, keyInput, valueInput) = fused3
+                        } else {
+                            queryInput = runGateNorm(
+                                controllers.query, queryNorm!, h: q, m: message(0)!,
+                                precomputedG: g0)
+                            keyInput = runGateNorm(
+                                controllers.key, keyNorm!, h: k, m: message(1)!, precomputedG: g1)
+                            valueInput = runGateNorm(
+                                controllers.value, valueNorm!, h: v, m: message(2)!,
+                                precomputedG: g2)
+                        }
+                    } else if let mq = message(0), let mk = message(1), let mv = message(2) {
+                        queryInput = runGateNorm(
+                            controllers.query, queryNorm!, h: q, m: mq, mixed: gi3?.0)
+                        keyInput = runGateNorm(
+                            controllers.key, keyNorm!, h: k, m: mk, mixed: gi3?.1)
+                        valueInput = runGateNorm(
+                            controllers.value, valueNorm!, h: v, m: mv, mixed: gi3?.2)
+                    } else {
+                        queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
+                        keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
+                        valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
+                    }
+                } else {
+                    queryInput = Inkling2StageFusion.rmsNormCast(queryNorm!, q, dtype: dtype)
+                    keyInput = Inkling2StageFusion.rmsNormCast(keyNorm!, k, dtype: dtype)
+                    valueInput = Inkling2StageFusion.rmsNormCast(valueNorm!, v, dtype: dtype)
+                }
             }
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                q = controllers.query(q, message: mq)
-                k = controllers.key(k, message: mk)
-                v = controllers.value(v, message: mv)
-            }
-            queryInput = queryNorm!(q).asType(dtype)
-            keyInput = keyNorm!(k).asType(dtype)
-            valueInput = valueNorm!(v).asType(dtype)
+        } else if let attentionInput, noControllers, !Inkling2RowExact.active,
+            let fused = Inkling2ResidualMix.mixNormCast1(
+                queries: attentionInput.query, states: blocks + [hidden],
+                norm: inputNorm!, dtype: dtype)
+        {
+            queryInput = fused
+            keyInput = fused
+            valueInput = fused
+        } else if useFusedAttnMix, Inkling2PrefillGEMM.gate3SharedEnabled,
+            let attentionInput, let controllers, let factoredMessages,
+            !Inkling2RowExact.active, Inkling2StageFusion.active,
+            Inkling2StageFusion.messageGateNormFuseEnabled,
+            let amg = Inkling2ResidualMix.attnMixGate3SharedFactored(
+                queries: attentionInput.query, states: blocks + [hidden],
+                messages: factoredMessages, dtype: controllers.query.down.dtype),
+            let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3Shared(
+                rh: amg.rh, m0: amg.m0, m1: amg.m1, m2: amg.m2,
+                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down),
+            let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                g0, g1, g2,
+                gates: (controllers.query, controllers.key, controllers.value),
+                h: amg.h, sharedH: true, messages: factoredMessages,
+                norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
+        {
+            (queryInput, keyInput, valueInput) = fused3
+        } else if useFusedAttnMix, let attentionInput, let controllers, let factoredMessages,
+            !Inkling2RowExact.active, Inkling2StageFusion.active,
+            Inkling2StageFusion.messageGateNormFuseEnabled,
+            let amg = Inkling2ResidualMix.attnMixGate3Factored(
+                queries: attentionInput.query, states: blocks + [hidden], sharedH: true,
+                messages: factoredMessages, dtype: controllers.query.down.dtype),
+            let (g0, g1, g2) = Inkling2PrefillGEMM.matmulGate3(
+                amg.gi0, amg.gi1, amg.gi2,
+                w0: controllers.query.down, w1: controllers.key.down, w2: controllers.value.down)
+                ?? Optional(
+                    (
+                        Inkling2RowExact.matmul(amg.gi0, transposedWeight: controllers.query.down),
+                        Inkling2RowExact.matmul(amg.gi1, transposedWeight: controllers.key.down),
+                        Inkling2RowExact.matmul(amg.gi2, transposedWeight: controllers.value.down)
+                    )),
+            let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                g0, g1, g2,
+                gates: (controllers.query, controllers.key, controllers.value),
+                h: amg.h, sharedH: true, messages: factoredMessages,
+                norms: (inputNorm!, inputNorm!, inputNorm!), dtype: dtype)
+        {
+            (queryInput, keyInput, valueInput) = fused3
         } else {
             let x =
                 attentionInput.map { $0(blocks: blocks, partial: hidden)[.ellipsis, 0, 0...] }
                 ?? hidden
             let norm = inputNorm!
-            if let controllers, let mq = message(0), let mk = message(1), let mv = message(2) {
-                queryInput = norm(controllers.query(x, message: mq)).asType(dtype)
-                keyInput = norm(controllers.key(x, message: mk)).asType(dtype)
-                valueInput = norm(controllers.value(x, message: mv)).asType(dtype)
+            if let controllers, let factoredMessages, !Inkling2RowExact.active,
+                x.dtype == .float32, Inkling2StageFusion.active,
+                Inkling2StageFusion.messageGateNormFuseEnabled,
+                let gi3 = Inkling2GateInput.normalized3Factored(
+                    h: x, sharedH: true, messages: factoredMessages,
+                    dtype: controllers.query.down.dtype),
+                let fused3 = Inkling2StageFusion.messageGateNormCast3Factored(
+                    Inkling2RowExact.matmul(gi3.0, transposedWeight: controllers.query.down),
+                    Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down),
+                    Inkling2RowExact.matmul(gi3.2, transposedWeight: controllers.value.down),
+                    gates: (controllers.query, controllers.key, controllers.value),
+                    h: x, sharedH: true, messages: factoredMessages,
+                    norms: (norm, norm, norm), dtype: dtype)
+            {
+                (queryInput, keyInput, valueInput) = fused3
+            } else if let controllers, let messages = fullMessages() {
+                let gi3: (MLXArray, MLXArray, MLXArray)? =
+                    (!Inkling2RowExact.active && x.dtype == .float32)
+                    ? Inkling2GateInput.normalized3(
+                        h: x, sharedH: true, messages: messages,
+                        dtype: controllers.query.down.dtype)
+                    : nil
+                if let gi3, Inkling2StageFusion.active,
+                    Inkling2StageFusion.messageGateNormFuseEnabled
+                {
+                    let g0 = Inkling2RowExact.matmul(
+                        gi3.0, transposedWeight: controllers.query.down)
+                    let g1 = Inkling2RowExact.matmul(gi3.1, transposedWeight: controllers.key.down)
+                    let g2 = Inkling2RowExact.matmul(
+                        gi3.2, transposedWeight: controllers.value.down)
+                    if let fused3 = Inkling2StageFusion.messageGateNormCast3(
+                        g0, g1, g2,
+                        gates: (controllers.query, controllers.key, controllers.value),
+                        h: x, sharedH: true, messages: messages,
+                        norms: (norm, norm, norm), dtype: dtype)
+                    {
+                        (queryInput, keyInput, valueInput) = fused3
+                    } else {
+                        queryInput = runGateNorm(
+                            controllers.query, norm, h: x, m: message(0)!, precomputedG: g0)
+                        keyInput = runGateNorm(
+                            controllers.key, norm, h: x, m: message(1)!, precomputedG: g1)
+                        valueInput = runGateNorm(
+                            controllers.value, norm, h: x, m: message(2)!, precomputedG: g2)
+                    }
+                } else if let mq = message(0), let mk = message(1), let mv = message(2) {
+                    queryInput = runGateNorm(controllers.query, norm, h: x, m: mq, mixed: gi3?.0)
+                    keyInput = runGateNorm(controllers.key, norm, h: x, m: mk, mixed: gi3?.1)
+                    valueInput = runGateNorm(controllers.value, norm, h: x, m: mv, mixed: gi3?.2)
+                } else {
+                    queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
+                    keyInput = queryInput
+                    valueInput = queryInput
+                }
             } else {
-                queryInput = norm(x).asType(dtype)
+                queryInput = Inkling2StageFusion.rmsNormCast(norm, x, dtype: dtype)
                 keyInput = queryInput
                 valueInput = queryInput
             }
         }
 
         Inkling2Diagnostics.section?("inputs", [queryInput, keyInput, valueInput])
+        func routedStage(
+            _ residual: MLXArray, _ mlpBlocks: [MLXArray], _ state: Inkling2StepState,
+            preNormed: MLXArray? = nil, preGate: (mlpIn: MLXArray, gi: MLXArray)? = nil,
+            residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil
+        ) -> (output: MLXArray, mlpState: MLXArray) {
+            let mlpNormed: MLXArray
+            if let preNormed {
+                mlpNormed = preNormed
+            } else if noControllers, !Inkling2RowExact.active,
+                let fused = Inkling2ResidualMix.mixNormCast1(
+                    queries: mlpInput.query, states: mlpBlocks + [residual],
+                    norm: mlpNorm, dtype: dtype)
+            {
+                mlpNormed = fused
+            } else {
+                let mlpIn =
+                    preGate?.mlpIn
+                    ?? mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
+                if let controllers, let factoredMessages, !Inkling2RowExact.active,
+                    Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
+                    let gi = preGate?.gi
+                        ?? Inkling2GateInput.normalizedFactored(
+                            h: mlpIn, messages: factoredMessages, qIndex: 3,
+                            dtype: controllers.mlp.down.dtype),
+                    let fused = Inkling2StageFusion.messageGateNormCastFactored(
+                        Inkling2PrefillGEMM.matmulGate1(gi, transposedWeight: controllers.mlp.down)
+                            ?? Inkling2RowExact.matmul(gi, transposedWeight: controllers.mlp.down),
+                        wf: controllers.mlp.forget, wg: controllers.mlp.gain, h: mlpIn,
+                        messages: factoredMessages, qIndex: 3, norm: mlpNorm, dtype: dtype)
+                {
+                    mlpNormed = fused
+                } else if let controllers, let mm = message(3) {
+                    mlpNormed = runGateNorm(controllers.mlp, mlpNorm, h: mlpIn, m: mm)
+                } else {
+                    mlpNormed = Inkling2StageFusion.rmsNormCast(mlpNorm, mlpIn, dtype: dtype)
+                }
+            }
+            Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
+            let output: MLXArray
+            let mlpState: MLXArray
+            if !Inkling2RowExact.active,
+                let fused = Inkling2MoEPrefill.sparseMoEWithPostMLP(
+                    mlp, mlpNormed, postMLPConvolution, residual: residual,
+                    residualParts: residualParts, dtype: dtype, slot: slot, state: state)
+            {
+                (output, mlpState) = (fused.output, fused.next)
+            } else {
+                let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
+                Inkling2Diagnostics.section?("experts", [routed])
+                if let fused = Inkling2StageFusion.convolution(
+                    postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
+                    kind: .postMLP, state: state)
+                {
+                    (output, mlpState) = (fused.output, fused.next)
+                } else {
+                    let mixed: MLXArray
+                    (mixed, mlpState) = postMLPConvolution(
+                        routed, state: state.convState(slot: slot, .postMLP))
+                    state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
+                    output = (residual + mixed.asType(.float32)).asType(dtype)
+                }
+            }
+            Inkling2Diagnostics.section?("post-mlp", [output, mlpState])
+            return (output, mlpState)
+        }
+
+        let length = hidden.dim(1)
+        let promptTailRows: Int? =
+            (messages == nil && factoredMessages == nil && controllers == nil && hidden.ndim == 3
+                && !((state as? Inkling2EngineStepState)?.capturesPositions ?? false))
+            ? Inkling2PromptTail.rows(
+                layer: index, length: length, kernel: postMLPConvolution.kernel,
+                grouped: Inkling2PromptTail.groupedExperts(
+                    mlp, rows: postMLPConvolution.kernel, hidden: hidden.dim(2), dtype: dtype))
+            : nil
         let attended = attention(
             query: queryInput, key: keyInput, value: valueInput, slot: slot, state: state)
         Inkling2Diagnostics.section?("attention", [attended])
         var residual: MLXArray
         var mlpBlocks = blocks
+        var residualParts: (conv: MLXArray, hidden: MLXArray?)? = nil
+        var precomputedMlpNormed: MLXArray? = nil
+        var precomputedMlpGate: (mlpIn: MLXArray, gi: MLXArray)? = nil
         if isBlockBoundary { mlpBlocks.append(hidden) }
-        // Inkling2StageFusion: the convolution and the residual add in one kernel, same bits.
-        if let fused = Inkling2StageFusion.convolution(
+        if Inkling2PrefillOpt.fusePostAttnMlp, !Inkling2RowExact.active, promptTailRows == nil,
+            noControllers,
+            let fused = Inkling2ResidualMix.postAttnConvMixNorm1(
+                postAttentionConvolution, attended: attended, hidden: hidden,
+                isBlockBoundary: isBlockBoundary, mlpBlocks: mlpBlocks, queries: mlpInput.query,
+                norm: mlpNorm, dtype: dtype, slot: slot, state: state)
+        {
+            residual = fused.residual
+            residualParts = fused.parts
+            precomputedMlpNormed = fused.mlpNormed
+        } else if Inkling2PrefillOpt.fusePostAttnMlp, !Inkling2RowExact.active,
+            promptTailRows == nil, let controllers, let factoredMessages,
+            Inkling2StageFusion.active, Inkling2StageFusion.messageGateNormFuseEnabled,
+            let fused = Inkling2ResidualMix.postAttnConvMixGate1Factored(
+                postAttentionConvolution, attended: attended, hidden: hidden,
+                isBlockBoundary: isBlockBoundary, mlpBlocks: mlpBlocks, queries: mlpInput.query,
+                messages: factoredMessages, dtype: controllers.mlp.down.dtype, slot: slot,
+                state: state)
+        {
+            residual = fused.residual
+            residualParts = fused.parts
+            precomputedMlpGate = (fused.mlpIn, fused.gi)
+        } else if let fused = Inkling2StageFusion.convolution(
             postAttentionConvolution, attended, tail: isBlockBoundary ? .widened : .added(hidden),
             slot: slot, kind: .postAttention, state: state)
         {
@@ -194,29 +527,63 @@ final class Inkling2DecoderLayer: Module {
                 residual = hidden.asType(.float32) + residual
             }
         }
-        var mlpIn = mlpInput(blocks: mlpBlocks, partial: residual)[.ellipsis, 0, 0...]
-        if let controllers, let mm = message(3) {
-            mlpIn = controllers.mlp(mlpIn, message: mm)
+
+        if let tail = promptTailRows {
+            let start = length - tail
+            let (tailOutput, mlpState) = routedStage(
+                residual[0..., start..., 0...], mlpBlocks.map { $0[0..., start..., 0...] },
+                Inkling2PromptTailState(positions: state.positions))
+            state.setConvState(slot: slot, .postMLP, mlpState, input: tailOutput)
+            return Inkling2PromptTail.dropPrefix
+                ? tailOutput
+                : concatenated([hidden[0..., ..<start, 0...], tailOutput], axis: 1)
         }
-        let mlpNormed = mlpNorm(mlpIn).asType(dtype)
-        Inkling2Diagnostics.section?("post-attention", [mlpNormed, residual])
-        let routed = Self.invariantPrefillExperts(mlp, mlpNormed)
-        Inkling2Diagnostics.section?("experts", [routed])
-        let output: MLXArray
-        let mlpState: MLXArray
-        if let fused = Inkling2StageFusion.convolution(
-            postMLPConvolution, routed, tail: .residual(residual, dtype), slot: slot,
-            kind: .postMLP, state: state)
-        {
-            (output, mlpState) = (fused.output, fused.next)
-        } else {
-            let mixed: MLXArray
-            (mixed, mlpState) = postMLPConvolution(
-                routed, state: state.convState(slot: slot, .postMLP))
-            state.setConvState(slot: slot, .postMLP, mlpState, input: routed)
-            output = (residual + mixed.asType(.float32)).asType(dtype)
-        }
-        Inkling2Diagnostics.section?("post-mlp", [output, mlpState])
-        return output
+        return routedStage(
+            residual, mlpBlocks, state,
+            preNormed: precomputedMlpNormed, preGate: precomputedMlpGate,
+            residualParts: residualParts
+        ).output
+    }
+}
+
+/// Last-visit prompt-tail pruning when callers read only the final row.
+enum Inkling2PromptTail {
+    static let enabled: Bool = Inkling2Env.bool("DARKBLOOM_INKLING2_PROMPT_TAIL", default: true)
+    static let rowsOverride: Int? = Inkling2Env.int("DARKBLOOM_INKLING2_PROMPT_TAIL_ROWS")
+    @TaskLocal static var rowsTaskOverride: Int? = nil
+    @TaskLocal static var finalLayer: Int? = nil
+    @TaskLocal static var dropPrefix = false
+
+    static func groupedExperts(
+        _ mlp: Inkling2SparseMoE, rows: Int, hidden: Int, dtype: DType
+    ) -> Bool {
+        guard let gateUp = Inkling2MoEPrefill.Bank(mlp.experts.gateUp),
+            let down = Inkling2MoEPrefill.Bank(mlp.experts.down)
+        else { return false }
+        return Inkling2MoEPrefill.selectTile(
+            rows: rows, hidden: hidden, dtype: dtype, topK: mlp.router.topK,
+            gateUp: gateUp, down: down) != nil
+    }
+
+    static func rows(layer: Int, length: Int, kernel: Int, grouped: Bool) -> Int? {
+        guard enabled, !Inkling2RowExact.active, layer == finalLayer, kernel >= 2,
+            Inkling2Diagnostics.section == nil, Inkling2Diagnostics.routerIndices == nil,
+            Inkling2Diagnostics.routerSelection == nil
+        else { return nil }
+        let rows = max(
+            kernel,
+            rowsTaskOverride ?? rowsOverride
+                ?? (grouped ? kernel : Inkling2DecoderLayer.prefillExpertMinimumTokens))
+        return length >= 2 * rows ? rows : nil
+    }
+}
+
+final class Inkling2PromptTailState: Inkling2StepState {
+    let positions: MLXArray
+    init(positions: MLXArray) { self.positions = positions }
+    func convState(slot: Int, _ kind: Inkling2ConvKind) -> MLXArray? { nil }
+    func setConvState(slot: Int, _ kind: Inkling2ConvKind, _ state: MLXArray, input: MLXArray) {}
+    func attend(slot: Int, _ inputs: Inkling2AttentionInputs) -> MLXArray {
+        preconditionFailure("Inkling2PromptTailState does not attend")
     }
 }

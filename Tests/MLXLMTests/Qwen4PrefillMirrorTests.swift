@@ -1598,3 +1598,80 @@ extension Qwen4PrefillMirrorTests {
             "refused by admission")
     }
 }
+
+extension Qwen4PrefillMirrorTests {
+    func testPrefillSuffixDeclinesCompactVerifyBeforePageWrites() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+
+        let kind = CBv2LayerKind(attention: .full, headDim: 256, kvHeads: 2, queryHeads: 16)
+        let cases: [(offset: Int, width: Int)] = [(16_400, 7), (32_800, 13), (66_000, 32)]
+        for (caseIndex, item) in cases.enumerated() {
+            let total = item.offset + item.width
+            let maxLength = total + 16
+            let backend = try PagedKVBackend(
+                layerKinds: [kind],
+                config: .init(
+                    capacityBytes: 256 << 20, maxPrefillChunk: 4096,
+                    nominalMaxSequenceLength: maxLength,
+                    segmentSizeBytes: 8 << 20, layerDTypes: [.bfloat16]))
+            let seed = UInt64(8100 + caseIndex * 100)
+            let prefixK = MLXRandom.normal(
+                [1, 2, item.offset, 256], key: MLXRandom.key(seed)
+            ).asType(.bfloat16)
+            let prefixV = MLXRandom.normal(
+                [1, 2, item.offset, 256], key: MLXRandom.key(seed + 1)
+            ).asType(.bfloat16)
+            let suffixQ = MLXRandom.normal(
+                [1, 16, item.width, 256], key: MLXRandom.key(seed + 2)
+            ).asType(.bfloat16)
+            let suffixK = MLXRandom.normal(
+                [1, 2, item.width, 256], key: MLXRandom.key(seed + 3)
+            ).asType(.bfloat16)
+            let suffixV = MLXRandom.normal(
+                [1, 2, item.width, 256], key: MLXRandom.key(seed + 4)
+            ).asType(.bfloat16)
+            let indexQueries = MLXRandom.normal(
+                [1, item.width, 4, 128], key: MLXRandom.key(seed + 5)
+            ).asType(.bfloat16)
+            let pooled = MLXRandom.normal(
+                [1, total / 4, 128], key: MLXRandom.key(seed + 6)
+            ).asType(.bfloat16)
+            eval(prefixK, prefixV, suffixQ, suffixK, suffixV, indexQueries, pooled)
+
+            for selectorV2 in [false, true] {
+                let rows = try backend.makeSequenceState(
+                    layerKinds: backend.layerKinds, promptLength: total, maxLength: maxLength)
+                let cache = try XCTUnwrap(backend.makeLayerCaches().first)
+                cache.setRetainsChunkForBorrowers(false)
+                cache.setRows([try XCTUnwrap(rows[0])])
+                defer {
+                    Stream.gpu.synchronize()
+                    cache.setRows([])
+                    backend.release(rows)
+                }
+
+                // Seed paged prefix KV and pre-pooled indexer bank (warm hit).
+                let row = try XCTUnwrap(cache.rows.first as? PagedSequenceKV)
+                row.write(keys: prefixK.squeezed(axis: 0), values: prefixV.squeezed(axis: 0))
+                cache.setRows([row])
+                eval(cache.innerState())
+                cache.qwen4PooledIndexKeys = pooled
+                cache.qwen4PooledIndexBlocks = total / 4
+                let gathersBefore = cache.prefillHistoryGathers
+
+                XCTAssertNil(
+                    Qwen4ExpCompactQSA.attend(
+                        queries: suffixQ, keys: suffixK, values: suffixV,
+                        indexQueries: indexQueries,
+                        cache: cache, offset: item.offset, indexerHeadDim: 128,
+                        indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
+                        decodeSelector: true, selectorV2: selectorV2, fusedGather: true,
+                        decodeCore: true, decodeQK: true,
+                        incrementalDecode: false, environment: [:]))
+                XCTAssertEqual(row.absoluteOffset, item.offset)
+                XCTAssertEqual(cache.prefillHistoryGathers, gathersBefore)
+            }
+        }
+    }
+}

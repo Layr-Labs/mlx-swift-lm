@@ -39,6 +39,8 @@ extension UnitTests {
             ("indexer staged score", qwen4IndexerScoreStagedSource),
             ("indexer top-k", qwen4IndexerTopKSource),
             ("indexer compact top-k", qwen4IndexerTopKCompactSource),
+            ("legacy indexer top-k", qwen4LegacyTopKSource),
+            ("legacy indexer compact top-k", qwen4LegacyTopKCompactSource),
             ("narrow score", qwen4NarrowScoreSource),
             ("ascending top-k", qwen4AscendingTopKSource),
             ("batched select scores", Qwen4ExpBatchedSparseSelect.scoresSource(bindings: 2)),

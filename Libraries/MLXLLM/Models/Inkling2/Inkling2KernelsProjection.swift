@@ -60,14 +60,32 @@ extension Inkling2Kernels {
             const device T* row0 = w + size_t(nb) * K;
             const ink2_rows_contiguous src{start};
             const int rb = count <= 8 ? 1 : count <= 16 ? 2 : count <= 32 ? 4 : 8;
-            if (rb == 1) {
+            if constexpr (MAXRB == 1) {
                 ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
-            } else if (rb == 2) {
-                ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
-            } else if (rb == 4) {
-                ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+            } else if constexpr (MAXRB == 2) {
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
+            } else if constexpr (MAXRB == 4) {
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 2) {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
             } else {
-                ink2_mma_tile<T, T, 0, K, SK, 8, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                if (rb == 1) {
+                    ink2_mma_tile<T, T, 0, K, SK, 1, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 2) {
+                    ink2_mma_tile<T, T, 0, K, SK, 2, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else if (rb == 4) {
+                    ink2_mma_tile<T, T, 0, K, SK, 4, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                } else {
+                    ink2_mma_tile<T, T, 0, K, SK, 8, false, OPT, PF>(x, src, count, row0, nullptr, K, 0, lane, ks, mine);
+                }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             // Split-K partials added in order; outputs below a simdgroup's first
@@ -120,7 +138,7 @@ extension Inkling2Kernels {
 
     /// One-row products with at least this many outputs take `gemvKernel`
     /// (exact operands only); `DARKBLOOM_INKLING2_GEMV=0` keeps the tiles.
-    static let gemvEnabled = ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV"] != "0"
+    static let gemvEnabled = Inkling2Env.bool("DARKBLOOM_INKLING2_GEMV", default: true)
     /// Where the one-row GEMVs run: `DARKBLOOM_INKLING2_GEMV_SITES`, comma list
     /// of router, seg, rows, split, up, down (default seg, split, up, down;
     /// with eight-way split-K the segmented and expert GEMVs use eight lanes
@@ -129,8 +147,8 @@ extension Inkling2Kernels {
     /// to the router tile plus the selection kernel, 0.5-0.7 ms per step on
     /// the M3 Ultra).
     static let gemvSites: Set<String> = Set(
-        (ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_GEMV_SITES"]
-            ?? "seg,split,up,down").split(separator: ",").map(String.init))
+        Inkling2Env.string("DARKBLOOM_INKLING2_GEMV_SITES", default: "seg,split,up,down")
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
     static func gemvSite(_ name: String) -> Bool { gemvEnabled && gemvSites.contains(name) }
     static let gemvMinimumOutputs = 512
 

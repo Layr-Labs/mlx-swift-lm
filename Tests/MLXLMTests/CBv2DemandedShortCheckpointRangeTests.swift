@@ -139,4 +139,29 @@ final class CBv2DemandedShortCheckpointRangeTests: XCTestCase {
             XCTAssertEqual(record.numComputedTokens, 2_800)
         }
     }
+
+    func testLatestMinimumGainOverrideCapsTailWithoutLoweringStoreFloor() {
+        var settings = config()
+        settings.demandedLatestCheckpointMinimumTokens = 1_024
+        // Default gain floor (1,024): 512-token gain over 28,672 is not cut.
+        let defaultRange = settings.demandedCheckpointRange(
+            promptTokens: 29_300, hintTokens: nil, computedTokens: 28_672, proposed: 628,
+            armedSoloStripeTokens: 4_096, hasPrefixReuse: false, requestAllowsCheckpoint: true,
+            continuation: nil)
+        XCTAssertEqual(defaultRange.count, 628)
+        // Company-invariant 256-token gain floor: cuts at 29,184 (tail = 116).
+        let companyInvariantRange = settings.demandedCheckpointRange(
+            promptTokens: 29_300, hintTokens: nil, computedTokens: 28_672, proposed: 628,
+            armedSoloStripeTokens: 4_096, hasPrefixReuse: false, requestAllowsCheckpoint: true,
+            continuation: nil,
+            latestMinimumGainTokens: CBv2SchedulerConfig.demandedBoundaryAlignment)
+        XCTAssertEqual(companyInvariantRange.count, 512)
+        // Store effective-token floor (`latest >= 1_024`) is still enforced.
+        let belowFloor = settings.demandedCheckpointRange(
+            promptTokens: 900, hintTokens: nil, computedTokens: 0, proposed: 900,
+            armedSoloStripeTokens: 4_096, hasPrefixReuse: false, requestAllowsCheckpoint: true,
+            continuation: nil,
+            latestMinimumGainTokens: CBv2SchedulerConfig.demandedBoundaryAlignment)
+        XCTAssertEqual(belowFloor.count, 900)
+    }
 }

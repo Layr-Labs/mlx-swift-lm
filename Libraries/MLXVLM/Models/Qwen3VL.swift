@@ -551,6 +551,25 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
 
 // MARK: - Vision
 
+/// Opt-in direct fused SDPA at head dim 72. Default off keeps the parent
+/// zero-pad-to-80 path; unset or an off word restores it exactly.
+enum Qwen3VLVisionFusedSDPA {
+    static let flag = "DARKBLOOM_QWEN3VL_FUSED_SDPA_72"
+
+    static func enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
+        guard
+            let raw = environment[flag]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    static let enabledByEnvironment = enabled()
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var enabledOverride: Bool?
+    static var isEnabled: Bool { enabledOverride ?? enabledByEnvironment }
+}
+
 enum Qwen3VLVision {
 
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
@@ -576,18 +595,23 @@ enum Qwen3VLVision {
         return rotated.asType(tensor.dtype)
     }
 
-    /// The fused SDPA Metal kernel supports head dims 64/80/128; the vision tower's is 72
-    /// (1152/16), which otherwise falls back to composed ops that materialize the
-    /// [L, L] score matrix per head. Zero-padding Q/K/V to 80 preserves the math exactly
-    /// (padded dims contribute nothing to the dot products; `scale` is passed explicitly)
-    /// and dispatches the O(L)-memory fused kernel. Same trick as `gemma4EnsureFusedSDPA`
-    /// and mlx-vlm's Python `ensure_fused_sdpa`.
+    /// The fused SDPA Metal kernel supports head dims 64/80/128; the vision
+    /// tower's head dim 72 (1152/16) zero-pads to 80 by default. Opting into
+    /// `Qwen3VLVisionFusedSDPA` dispatches 72 directly. Padding to 80 preserves
+    /// the math exactly (padded dims contribute nothing to the dot products;
+    /// `scale` is passed explicitly) and dispatches the O(L)-memory fused
+    /// kernel. Same trick as `gemma4EnsureFusedSDPA` and mlx-vlm's Python
+    /// `ensure_fused_sdpa`.
+    static func fusedSDPAHeadDimensionTarget(for headDim: Int) -> Int {
+        let fusedDims = Qwen3VLVisionFusedSDPA.isEnabled ? [64, 72, 80, 128] : [64, 80, 128]
+        return fusedDims.first(where: { headDim <= $0 }) ?? headDim
+    }
+
     static func ensureFusedSDPA(
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
     ) -> MLXArray {
-        let fusedDims = [64, 80, 128]
         let headDim = queries.dim(queries.ndim - 1)
-        let target = fusedDims.first(where: { headDim <= $0 }) ?? headDim
+        let target = fusedSDPAHeadDimensionTarget(for: headDim)
 
         if target == headDim {
             return MLXFast.scaledDotProductAttention(

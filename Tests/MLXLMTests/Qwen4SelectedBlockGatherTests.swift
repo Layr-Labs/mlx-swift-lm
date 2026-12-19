@@ -78,8 +78,14 @@ struct Qwen4SelectedBlockGatherTests {
                 let indices = Qwen4ExpCompactQSA.tokenIndices(
                     selected: selected, offset: offset, keyTokens: length)
                 let today = row.gatherSelected(indices)
+                row.gatherV2 = false
+                let parent = row.gatherSelectedBlocks(
+                    selected, queryOffset: offset, keyTokens: length)
+                row.gatherV2 = true
                 let fused = row.gatherSelectedBlocks(
                     selected, queryOffset: offset, keyTokens: length)
+                #expect(Self.bytes(fused.keys) == Self.bytes(parent.keys))
+                #expect(Self.bytes(fused.values) == Self.bytes(parent.values))
                 #expect(fused.keys.shape == today.keys.shape)
                 #expect(fused.values.shape == today.values.shape)
                 #expect(
@@ -130,6 +136,168 @@ struct Qwen4SelectedBlockGatherTests {
         try check(
             headDim: 64, kvHeads: 1, count: 2600, widths: [1, 4],
             segmentSizeBytes: nil, seed: 9500)
+    }
+
+    /// Multi-query batched gather (`L = 1, 4`) across single-pass and
+    /// multi-pass segmented pools matches per-row `gatherSelectedBlocks`
+    /// byte-for-byte.
+    @Test(arguments: [1 << 20, 64 << 20])
+    func multiQueryBatchGatherMatchesPerRowGather(segmentSizeBytes: Int) throws {
+        let headDim = 256
+        let kvHeads = 2
+        let lengths = [4_117, 4_203]
+        let kind = CBv2LayerKind(
+            attention: .full, headDim: headDim, kvHeads: kvHeads, queryHeads: 8 * kvHeads)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 5_000,
+                nominalMaxSequenceLength: 5_000, segmentSizeBytes: segmentSizeBytes))
+        let statesA = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 0, maxLength: lengths[0])
+        let statesB = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 0, maxLength: lengths[1])
+        defer {
+            backend.release(statesA)
+            backend.release(statesB)
+        }
+        let rows = [
+            try #require(statesA[0] as? PagedSequenceKV),
+            try #require(statesB[0] as? PagedSequenceKV),
+        ]
+        for (i, row) in rows.enumerated() {
+            let count = lengths[i]
+            let keys = MLXRandom.normal(
+                [kvHeads, count, headDim], key: MLXRandom.key(UInt64(9600 + i * 2))
+            ).asType(.bfloat16)
+            let values = MLXRandom.normal(
+                [kvHeads, count, headDim], key: MLXRandom.key(UInt64(9601 + i * 2))
+            ).asType(.bfloat16)
+            eval(keys, values)
+            row.write(keys: keys, values: values)
+        }
+        for width in [1, 4] {
+            let batch = PagedSelectedBlockBatch(capacity: rows.count * width)
+            var expectedKeys: [MLXArray] = []
+            var expectedValues: [MLXArray] = []
+            var slots: [Int] = []
+            for (i, row) in rows.enumerated() {
+                let length = row.absoluteOffset
+                let offset = length - width
+                let selected = Self.selectedBlocks(
+                    offset: offset, width: width, seed: UInt64(9700 + i * 10 + width))
+                row.gatherV2 = false
+                let alone = row.gatherSelectedBlocks(
+                    selected, queryOffset: offset, keyTokens: length)
+                row.gatherV2 = true
+                let reshapedK = alone.keys
+                    .reshaped([kvHeads, width, PagedSelectedBlockGather.slotsPerQuery, headDim])
+                    .transposed(1, 0, 2, 3)
+                let reshapedV = alone.values
+                    .reshaped([kvHeads, width, PagedSelectedBlockGather.slotsPerQuery, headDim])
+                    .transposed(1, 0, 2, 3)
+                expectedKeys.append(reshapedK)
+                expectedValues.append(reshapedV)
+                #expect(row.canGatherSelectedBlocks(queries: width, into: batch))
+                slots.append(
+                    row.gatherSelectedBlocks(
+                        selected, queryOffset: offset, keyTokens: length, into: batch))
+            }
+            #expect(slots == [0, width])
+            #expect(batch.count == rows.count * width)
+            #expect(!rows[0].canGatherSelectedBlocks(queries: 1, into: batch))
+            let gathered = try #require(batch.gathered())
+            for (i, slot) in slots.enumerated() {
+                let range = slot ..< (slot + width)
+                #expect(
+                    Self.bytes(gathered.keys[range]) == Self.bytes(expectedKeys[i]),
+                    "keys row=\(i) width=\(width) seg=\(segmentSizeBytes)")
+                #expect(
+                    Self.bytes(gathered.values[range]) == Self.bytes(expectedValues[i]),
+                    "values row=\(i) width=\(width) seg=\(segmentSizeBytes)")
+            }
+        }
+    }
+
+    /// Incremental segment ref-counts and cached page-table prefix stay
+    /// exact across multi-segment appends, rollbacks dropping segments, and
+    /// subsequent re-appends.
+    @Test
+    func segmentRefCountTrackingMatchesFullScanAcrossAppendRollbackAndReappend() throws {
+        let headDim = 64
+        let kvHeads = 1
+        let maxLength = 2_176
+        let kind = CBv2LayerKind(
+            attention: .full, headDim: headDim, kvHeads: kvHeads, queryHeads: 4)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 8 << 20, dtype: .bfloat16, maxPrefillChunk: maxLength,
+                nominalMaxSequenceLength: maxLength, segmentSizeBytes: 64 << 10))
+        let states = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 0, maxLength: maxLength)
+        defer { backend.release(states) }
+        let row = try #require(states[0] as? PagedSequenceKV)
+        let group = backend.pool.group(row.groupKey)
+        row.gatherV2 = true
+
+        func verify(seed: UInt64, label: String) {
+            let length = row.absoluteOffset
+            let width = length == 2_048 ? 1 : 3
+            let offset = length - width
+            let selected = Self.selectedBlocks(offset: offset, width: width, seed: seed)
+            let indices = Qwen4ExpCompactQSA.tokenIndices(
+                selected: selected, offset: offset, keyTokens: length)
+            let fullScan = PagedSelectedGather.prepare(group: group, pages: row.table)
+            let reference = PagedSelectedGather.gather(
+                group: group, plan: fullScan, indices: indices, length: length)
+            let fused = row.gatherSelectedBlocks(selected, queryOffset: offset, keyTokens: length)
+            #expect(
+                row.selectedGatherPlanForTesting.segmentIDs == fullScan.segmentIDs,
+                "\(label) segmentIDs")
+            #expect(Self.bytes(fused.keys) == Self.bytes(reference.keys), "\(label) keys")
+            #expect(Self.bytes(fused.values) == Self.bytes(reference.values), "\(label) values")
+        }
+
+        let initial = maxLength
+        let k1 = MLXRandom.normal([kvHeads, initial, headDim], key: MLXRandom.key(9800))
+            .asType(.bfloat16)
+        let v1 = MLXRandom.normal([kvHeads, initial, headDim], key: MLXRandom.key(9801))
+            .asType(.bfloat16)
+        eval(k1, v1)
+        row.write(keys: k1, values: v1)
+        verify(seed: 9810, label: "initial")
+        let segmentsBeforeRollback = try #require(row.selectedGatherPlanForTesting.segmentIDs)
+        #expect(segmentsBeforeRollback.count > 1)
+
+        let original = row.table
+        let append = 128
+        row.rollback(append)
+        verify(seed: 9820, label: "after rollback")
+        let remaining = try #require(row.selectedGatherPlanForTesting.segmentIDs)
+        #expect(Set(remaining).isStrictSubset(of: Set(segmentsBeforeRollback)))
+
+        // A second row takes the freed full segment before the first row regrows.
+        let otherStates = try backend.makeSequenceState(
+            layerKinds: [kind], promptLength: 0, maxLength: append)
+        defer { backend.release(otherStates) }
+        let other = try #require(otherStates[0] as? PagedSequenceKV)
+        let poison = MLXArray.full([kvHeads, append, headDim], values: MLXArray(42))
+            .asType(.bfloat16)
+        other.write(keys: poison, values: poison)
+        #expect(!Set(original.suffix(8)).isDisjoint(with: other.table))
+
+        // Re-append fresh tokens spanning new pages and segments.
+        let k2 = MLXRandom.normal([kvHeads, append, headDim], key: MLXRandom.key(9830))
+            .asType(.bfloat16)
+        let v2 = MLXRandom.normal([kvHeads, append, headDim], key: MLXRandom.key(9831))
+            .asType(.bfloat16)
+        eval(k2, v2)
+        row.write(keys: k2, values: v2)
+        #expect(row.table.count == original.count)
+        #expect(row.table != original)
+        #expect(Set(row.table).isDisjoint(with: other.table))
+        verify(seed: 9840, label: "after reappend")
     }
 
     @Test

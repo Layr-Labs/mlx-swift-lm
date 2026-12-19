@@ -288,9 +288,10 @@ extension EngineLoopV2 {
                                 "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
                         }
                     }
-                    let positionIds = CBv2PositionState.decodePositionIds(
-                        states: rows.map(\.rec.request.positionState),
-                        cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) })
+                    let positionIds = mtpVerifyPositionIds(
+                        rows: rows,
+                        cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
+                        length: 1)
                     output = try withQwen4PositionScope(
                         ids: rows.map(\.rec.id), positionIds: positionIds
                     ) {
@@ -398,8 +399,8 @@ extension EngineLoopV2 {
                             "CBv2 recurrent MTP bind failed for \(row.rec.id): \(error)")
                     }
                 }
-                let positionIds = CBv2PositionState.decodePositionIds(
-                    states: rows.map(\.rec.request.positionState),
+                let positionIds = mtpVerifyPositionIds(
+                    rows: rows,
                     cacheOffsets: rows.map { Self.positionOffset(kvStates[$0.rec.id]!) },
                     length: tokens.dim(1))
                 output = try SwitchGLUSortScope.$minimumAssignments.withValue(
@@ -532,5 +533,23 @@ extension EngineLoopV2 {
             exp(values - logSumExp(logits.asType(.float32), axis: -1, keepDims: true)),
             axis: -1)
         return (ids.asType(.int32), (mass * 1_000_000).asType(.int32))
+    }
+}
+
+extension EngineLoopV2 {
+    /// MTP verify positions: equal planes by construction (`decodeDeltas`),
+    /// so a Qwen4 target with the text-position switch on takes the canonical
+    /// `[B, length]` form and skips per-layer plane-equality readbacks. Other
+    /// models keep the broadcast planes their M-RoPE requires.
+    func mtpVerifyPositionIds(
+        rows: [CBv2MTPRowWork], cacheOffsets: [Int], length: Int
+    ) -> MLXArray? {
+        let states = rows.map(\.rec.request.positionState)
+        if qwen4DecodeTextPositionsActive && Self.isQwen4Target(layerKinds) {
+            return CBv2PositionState.decodeTextPositionIds(
+                states: states, cacheOffsets: cacheOffsets, length: length)
+        }
+        return CBv2PositionState.decodePositionIds(
+            states: states, cacheOffsets: cacheOffsets, length: length)
     }
 }

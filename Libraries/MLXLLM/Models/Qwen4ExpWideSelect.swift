@@ -24,14 +24,14 @@ import MLXLMCommon
 ///   order (d = 0, 8, ..., 120); `max(., 0)` of each head is then added in
 ///   head order, with the same mask and scale: every score has the same bits.
 ///   Threadgroup memory is the 8.3 KB query strip only.
-/// - Top-k: stage B's ascending top-k with 1,024 threads in each row's one
-///   threadgroup instead of 256. The histogram passes count the same
-///   integers (counts do not depend on order), the 256-bucket walk runs on
-///   the first 256 threads (the same threshold), and the segment walk keeps
-///   its global descending block order (thread 0 still owns the top
-///   segment): the same ties, the same 512 blocks in ascending order.
-/// - Launches per QSA layer: two, as stage B (score, top-k). No threadgroup
-///   waits on another.
+/// - Top-k: 1,024-thread coalesced stride-1 3-pass 11-bit radix
+///   (`shift = 21, 10, 0`, 2,048 bins in 8 KB TG mem) + coalesced gather +
+///   in-TG ascending bitonic sort, preserving exact `(key desc, index desc)`
+///   tie-breaking; for `maxBlocks > 8,192`, 2-stage multi-TG parallel Top-K
+///   (`P = min(32, (maxBlocks + 2047) / 2048)` TGs per row, runtime grid dim).
+/// - Launches per QSA layer: two up to 8,192 blocks (score, top-k), three
+///   above 8,192 (score, stage-1 local top-512, stage-2 global top-512). No
+///   threadgroup waits on another.
 ///
 /// Each kind (dtype, binding class) checks itself against the one-row
 /// kernels at load, bit for bit (every row's scores and blocks); an
@@ -51,7 +51,9 @@ enum Qwen4ExpWideSelect {
     static func applies(
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
-        guard let modelType, modelType.hasPrefix("qwen4_") else { return false }
+        guard let modelType, modelType.hasPrefix("qwen4_"),
+            Qwen4ExpDecodeSelector.enabled(environment: environment)
+        else { return false }
         if let enabledOverride { return enabledOverride }
         let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -91,8 +93,9 @@ enum Qwen4ExpWideSelect {
             const device T* pooled = pooled0;
         SELECT_ROW_BINDING
             queries += size_t(batch_row) * size_t(queries_strides[0]);
-            scores += size_t(batch_row) * size_t(row_params[0]);
             const int M = int(queries_shape[2]);
+            const size_t out_stride = size_t(row_params[0]);
+            scores += size_t(batch_row) * size_t(M) * out_stride;
             const int N = int(row_params[1u + 2u * batch_row]);
             const int mask_off = int(row_params[2u + 2u * batch_row]);
             const int subtiles = (N + BN - 1) / BN;
@@ -189,7 +192,7 @@ enum Qwen4ExpWideSelect {
                         const int col = c_col + j * 8 + int(sn) + e;
                         const bool masked = col >= (mask_off + row + 1) / 4;
                         if (row < M && col < N) {
-                            scores[size_t(row) * size_t(N) + size_t(col)] =
+                            scores[size_t(row) * out_stride + size_t(col)] =
                                 masked ? kSentinel : frag[e] * kInvSqrtD;
                         }
                     }
@@ -211,43 +214,27 @@ enum Qwen4ExpWideSelect {
         return scoreSource.replacingOccurrences(of: anchor, with: select)
     }
 
-    /// Stage B's ascending top-k (each row's block count) with 1,024 threads:
-    /// the bucket walk on the first 256 threads, everything else unchanged.
+    /// 1,024-thread 3-pass 11-bit coalesced ascending top-k reading each
+    /// flattened query row's block count from `row_blocks`.
     static let topKSource: String = {
-        var text = Qwen4ExpBatchedSparseSelect.topKSource
-        func replace(_ old: String, _ new: String) {
-            precondition(
-                text.components(separatedBy: old).count == 2,
-                "Qwen4 wide select: the top-k source moved")
-            text = text.replacingOccurrences(of: old, with: new)
-        }
-        replace("constexpr int THREADS = 256;", "constexpr int THREADS = 1024;")
-        replace(
-            "atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);",
-            """
-            if (tid < 256u) {
-                            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-                        }
-            """)
-        replace(
-            "const uint byte = 255u - tid;",
-            """
-            const bool walker = tid < 256u;
-                        const uint byte = walker ? 255u - tid : 0u;
-            """)
-        replace(
-            "const uint bucket = atomic_load_explicit(&hist[byte], memory_order_relaxed);",
-            "const uint bucket = walker ? atomic_load_explicit(&hist[byte], memory_order_relaxed) : 0u;"
-        )
-        replace(
-            "partial_a[simd] = above + bucket;",
-            "if (walker) { partial_a[simd] = above + bucket; }")
-        replace("for (uint s = 0; s < simd; ++s) {", "for (uint s = 0; walker && s < simd; ++s) {")
-        replace(
-            "if (greater_before + above < uint(TOPK)",
-            "if (walker && greater_before + above < uint(TOPK)")
-        replace("} else if (tid == uint(THREADS) - 1u", "} else if (tid == 255u")
-        return text
+        let old = "const uint K = uint(scores_shape[2]);"
+        precondition(
+            qwen4WideAscendingTopKSource.components(separatedBy: old).count == 2,
+            "Qwen4 wide select: the top-k source moved")
+        return qwen4WideAscendingTopKSource.replacingOccurrences(
+            of: old, with: "const uint K = uint(row_blocks[row]);")
+    }()
+
+    /// Stage 1 of 2-stage multi-TG top-k reading each flattened query row's
+    /// block count from `row_blocks` (short ragged rows with `slice_count <= 512`
+    /// copy directly and mark padding `idx = 0xFFFFFFFFu`).
+    static let topKStage1Source: String = {
+        let old = "const uint K = uint(scores_shape[2]);"
+        precondition(
+            qwen4TwoStageTopKStage1Source.components(separatedBy: old).count == 2,
+            "Qwen4 wide select: the stage-1 top-k source moved")
+        return qwen4TwoStageTopKStage1Source.replacingOccurrences(
+            of: old, with: "const uint K = uint(row_blocks[row]);")
     }()
 
     private static let kernelLock = NSLock()
@@ -269,7 +256,13 @@ enum Qwen4ExpWideSelect {
     private static let topKKernel = MLXFast.metalKernel(
         name: "darkbloom_qwen4_qsa_topk_ascending_wide_rows",
         inputNames: ["scores", "row_blocks"], outputNames: ["indices"], source: topKSource,
-        header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+        header: qwen4IndexerScoreHeader + qwen4TopK1024Header, ensureRowContiguous: true)
+
+    private static let topKStage1Kernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_qsa_topk_ascending_wide_rows_stage1",
+        inputNames: ["scores", "row_blocks"], outputNames: ["stage1_keys", "stage1_indices"],
+        source: topKStage1Source,
+        header: qwen4IndexerScoreHeader + qwen4TopK1024Header, ensureRowContiguous: true)
 
     /// Score threadgroups per row for rows of at most `maxBlocks` blocks.
     static func threadgroupsPerRow(maxBlocks: Int, subtilesPerSimdgroup: Int) -> Int {
@@ -279,13 +272,14 @@ enum Qwen4ExpWideSelect {
     }
 
     /// Stage B's selection (`Qwen4ExpBatchedSparseSelect.select`) on the
-    /// wide kernels: every row's scores `[1, rows, maxBlocks]` fp32 (row r's
-    /// first `N_r` columns) and its 512 blocks `[1, rows, 512]` int32
-    /// ascending, from stage B's operands.
+    /// wide kernels: every row's scores `[1, rows * L, maxBlocks]` fp32 (row r,
+    /// query col's first `N_r` columns) and its 512 blocks `[1, rows * L, 512]`
+    /// int32 ascending, from stage B's operands.
     static func select(
         _ operands: Qwen4ExpBatchedSparseSelect.Operands,
         subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
     ) -> (scores: MLXArray, selected: MLXArray) {
+        let totalRows = operands.totalQueries
         let groups = threadgroupsPerRow(
             maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
         let scores = scoreKernel(bindings: operands.bindings)(
@@ -293,14 +287,36 @@ enum Qwen4ExpWideSelect {
             template: [("T", operands.dtype)],
             grid: (groups * scoreThreads, operands.rows, 1),
             threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, operands.rows, operands.maxBlocks]],
+            outputShapes: [[1, totalRows, operands.maxBlocks]],
             outputDTypes: [.float32])[0]
-        let selected = topKKernel(
-            [scores, operands.rowBlocks],
-            grid: (topKThreads * operands.rows, 1, 1),
-            threadGroup: (topKThreads, 1, 1),
-            outputShapes: [[1, operands.rows, Qwen4ExpBatchedSparseSelect.topK]],
-            outputDTypes: [.int32])[0]
+        let partitions = Qwen4ExpDecodeSelector.topKPartitions(blocks: operands.maxBlocks)
+        let selected: MLXArray
+        if partitions == 1 {
+            selected =
+                topKKernel(
+                    [scores, operands.rowBlocks],
+                    grid: (topKThreads * totalRows, 1, 1),
+                    threadGroup: (topKThreads, 1, 1),
+                    outputShapes: [[1, totalRows, Qwen4ExpBatchedSparseSelect.topK]],
+                    outputDTypes: [.int32])[0]
+        } else {
+            let stage1 = topKStage1Kernel(
+                [scores, operands.rowBlocks],
+                grid: (partitions * topKThreads, totalRows, 1),
+                threadGroup: (topKThreads, 1, 1),
+                outputShapes: [
+                    [1, totalRows, partitions * Qwen4ExpBatchedSparseSelect.topK],
+                    [1, totalRows, partitions * Qwen4ExpBatchedSparseSelect.topK],
+                ],
+                outputDTypes: [.uint32, .uint32])
+            selected =
+                qwen4TwoStageTopKStage2Kernel(
+                    [stage1[0], stage1[1]],
+                    grid: (topKThreads * totalRows, 1, 1),
+                    threadGroup: (topKThreads, 1, 1),
+                    outputShapes: [[1, totalRows, Qwen4ExpBatchedSparseSelect.topK]],
+                    outputDTypes: [.int32])[0]
+        }
         return (scores, selected)
     }
 
@@ -355,12 +371,15 @@ enum Qwen4ExpWideSelect {
         }
         eval(wide.scores, wide.selected)
         for reference in references { eval(reference.0, reference.1) }
+        let queryTokens = queries[0].dim(1)
         for row in queries.indices {
             let count = pooled[row].dim(1)
+            let base = row * queryTokens
+            let end = base + queryTokens
             guard
-                wide.scores[0, row, 0 ..< count].asArray(Float.self).map(\.bitPattern)
+                wide.scores[0, base ..< end, 0 ..< count].asArray(Float.self).map(\.bitPattern)
                     == references[row].0.asArray(Float.self).map(\.bitPattern),
-                wide.selected[0, row].asArray(Int32.self)
+                wide.selected[0, base ..< end].asArray(Int32.self)
                     == references[row].1.asArray(Int32.self)
             else { return false }
         }
@@ -370,6 +389,7 @@ enum Qwen4ExpWideSelect {
     /// `check` on fixed random rows of the given block counts (and tails).
     static func check(
         dtype: DType, blocks: [Int], seed: UInt64,
+        queryTokens: Int = 1,
         subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
     ) -> Bool {
         var queries: [MLXArray] = []
@@ -379,14 +399,17 @@ enum Qwen4ExpWideSelect {
             let key = seed + UInt64(row) * 3
             queries.append(
                 MLXRandom.normal(
-                    [1, 1, Qwen4ExpBatchedSparseSelect.heads, Qwen4ExpBatchedSparseSelect.headDim],
+                    [
+                        1, queryTokens, Qwen4ExpBatchedSparseSelect.heads,
+                        Qwen4ExpBatchedSparseSelect.headDim,
+                    ],
                     key: MLXRandom.key(key)
                 ).asType(dtype))
             pooled.append(
                 MLXRandom.normal(
                     [1, count, Qwen4ExpBatchedSparseSelect.headDim], key: MLXRandom.key(key + 1)
                 ).asType(dtype))
-            offsets.append(count * 4 - 1 + row % 4)
+            offsets.append(count * 4 - queryTokens + row % 4)
         }
         return check(
             queries: queries, pooled: pooled, offsets: offsets,
@@ -396,7 +419,7 @@ enum Qwen4ExpWideSelect {
     /// Load-time self-check of every binding class at `dtypes` (stage B's
     /// row counts per class, block counts past one SIMD group's loop).
     /// Returns (kinds checked, failed); nothing on another GPU.
-    static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {
+    static func preCheck(dtypes: [DType], verify: Bool = false) -> (checked: Int, failed: Int) {
         guard Qwen4ExpBatchedSparseQSA.architectureVerified,
             Device.defaultDevice().deviceType == .gpu
         else { return (0, 0) }
@@ -407,16 +430,21 @@ enum Qwen4ExpWideSelect {
             for bindings in Qwen4ExpBatchedSparseSelect.bindingClasses {
                 let kind = Kind(dtype: String(describing: dtype), bindings: bindings)
                 checked += 1
-                if let known = verdict(kind) {
+                if !verify, let known = verdict(kind) {
                     if !known { failed += 1 }
                     continue
                 }
-                let same = Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
-                    rows in
-                    check(
-                        dtype: dtype, blocks: Array(counts.prefix(rows)),
-                        seed: 59 + UInt64(bindings * 10 + rows))
-                }
+                let same =
+                    Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
+                        rows in
+                        check(
+                            dtype: dtype, blocks: Array(counts.prefix(rows)),
+                            seed: 59 + UInt64(bindings * 10 + rows))
+                    }
+                    && (!verify
+                        || check(
+                            dtype: dtype, blocks: Array(counts.prefix(bindings)),
+                            seed: 109 + UInt64(bindings * 10), queryTokens: 4))
                 lock.withLock { verdicts[kind] = same }
                 if !same { failed += 1 }
             }

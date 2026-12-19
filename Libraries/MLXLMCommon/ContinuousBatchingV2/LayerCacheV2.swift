@@ -74,6 +74,7 @@ public final class CBv2LayerCache: CBv2AttendingLayerCache {
     /// Qwen4 QSA indexer side-state for the currently bound B1 row.
     public var qwen4IndexKeys: MLXArray?
     public var qwen4IndexTokenCount: Int?
+    package var qwen4IndexCapacityV2 = false
     public var qwen4IndexPositionIds: MLXArray?
     public var qwen4PooledIndexKeys: MLXArray?
     public var qwen4PooledIndexBlocks: Int = 0
@@ -307,6 +308,16 @@ extension CBv2LayerCache: KVCache {
             }
             if rows.count > 1 {
                 arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(row))
+            }
+        }
+        if qwen4IndexCapacityV2, rows.count == 1 {
+            let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
+                $0
+            }
+            if !local.isEmpty {
+                arrays.append(contentsOf: local)
+            } else {
+                arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(rows[0]))
             }
         }
         return arrays

@@ -965,6 +965,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 schedulerConfig.resolvedSoloPrefillStripeTokens(isMultimodal: false)
                 ?? schedulerConfig.prefillChunkSize
             scheduler.disarmsSoloStripe = true
+            if mtpDriver?.tracksPersistentHistory == true,
+                scheduler.fixedPrefillChunkGrid == 2048 || scheduler.fixedPrefillChunkGrid == 4096
+            {
+                scheduler.mixedPrefillLayers = modelCapabilities.mixedPrefillLayers
+            }
         }
         if schedulerConfig.mixedStepPrefillTokenCap == nil,
             let raw = ProcessInfo.processInfo.environment[
@@ -975,6 +980,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             log.info(
                 "CBv2 mixed-step prefill cap: \(cap, privacy: .public) tokens")
         }
+        // Prove every range through the checkpoint, including inherited ranges.
+        let checkpointGrid =
+            modelCapabilities.authenticatesCheckpointGrid
+            ? scheduler.fixedPrefillChunkGrid : nil
+        scheduler.projectsCheckpointGrid = checkpointGrid != nil
         let fullRecurrentCheckpointEligible =
             modelCapabilities.supportsRecurrentCheckpointReuse
             && (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec != nil
@@ -1051,7 +1061,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 checkpointQuantization: checkpointQuantization,
                 qwen4Geometries: qwen4Geometries,
                 nativePagedBinding: nativePagedPrefixBinding,
-                glm5NextBackend: backend as? PagedKVBackend)
+                glm5NextBackend: backend as? PagedKVBackend,
+                historicalPrefillPolicy: checkpointGrid.map { .fixed($0) } ?? .ordinary)
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
@@ -1112,16 +1123,15 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             let needsGrid =
                 (model as? any CBv2HistoricalAttentionCheckpointProviding)?
                 .cbv2RequiresHistoricalPrefillGrid == true
-            let guardedText =
-                needsGrid && schedulerConfig.maxConcurrentRequests == 1
-                && mtpDriver == nil && checkpointQuantization == nil
-                && pagedCheckpointConfig.quantization == nil
             let codec = CBv2CompleteCheckpointCodec(
                 identity: completePrefixCache.identity, layerKinds: layerKinds,
                 recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
                 assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
                 checkpointQuantization: checkpointQuantization,
-                historicalPrefillPolicy: guardedText ? .widthOneText(schedulerConfig) : .ordinary)
+                historicalPrefillPolicy: .select(
+                    schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
+                    quantizedCheckpoint: checkpointQuantization != nil,
+                    quantizedPages: pagedCheckpointConfig.quantization != nil))
             self.completePrefixCache = completePrefixCache
             self.completeCheckpointCodec = codec
             self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
@@ -1215,11 +1225,13 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             capacity: admission,
             prefixCache: activePrefixCache,
             residentPrefixBackend: residentPrefixBackend,
-            hybridPrefixCache: self.hybridPrefixCache,
+            hybridPrefixCache: self.completePrefixCache == nil
+                || modelCapabilities.dualTierCheckpoints
+                ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
-            recurrentCheckpointChunkGrid: modelCapabilities
-                .alignsRecurrentCheckpointsToPrefillChunks
-                ? schedulerConfig.prefillChunkSize : nil,
+            recurrentCheckpointChunkGrid: checkpointGrid
+                ?? (modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                    ? schedulerConfig.prefillChunkSize : nil),
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
             nominalFullKVBytesPerToken: admission.fullKVBytesPerToken,
@@ -1818,6 +1830,31 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     }
 
     private func resolvePrefixLookup(for request: CBv2Request) -> CBv2PrefixLookup {
+        if modelCapabilities.dualTierCheckpoints, let hybridPrefixCache, completePrefixCache != nil
+        {
+            let resident = hybridPrefixLookup(for: request, cache: hybridPrefixCache)
+            let durable = completeCheckpointLookup(for: request)
+            if resident.adoption != nil, durable.adoption != nil {
+                if resident.matchedTokens >= durable.matchedTokens {
+                    durable.adoption?.completeCheckpoint?.close()
+                    return resident
+                }
+                if let pin = resident.adoption?.hybridPin {
+                    hybridPrefixCache.endAdoption(pin: pin)
+                }
+                return durable
+            }
+            if resident.adoption != nil { return resident }
+            if durable.adoption != nil { return durable }
+            if durable.outcome == .adoptionFailed { return durable }
+            if resident.outcome == .adoptionFailed { return resident }
+            if resident.outcome == .miss || durable.outcome == .miss {
+                return .init(
+                    adoption: nil, outcome: .miss,
+                    matchedTokens: max(resident.matchedTokens, durable.matchedTokens))
+            }
+            return durable
+        }
         if completePrefixCache != nil {
             return completeCheckpointLookup(for: request)
         }
@@ -1949,9 +1986,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 causalMedia: modelCapabilities.supportsCausalMediaCheckpointReuse)
         {
             return hybridPrefixCache.candidate(
-                tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
+                for: request,
                 maximumChunkSize: max(
-                    schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0))
+                    schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0),
+                dualTier: modelCapabilities.dualTierCheckpoints)
         }
         guard let residentPrefixBackend,
             let probe = makeResidentPrefixProbe(for: request),

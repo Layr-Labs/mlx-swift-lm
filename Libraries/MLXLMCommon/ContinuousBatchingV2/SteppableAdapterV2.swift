@@ -35,6 +35,11 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
         (model as? CBv2DecodeCommandBufferLimitsProviding)?.speculativeCommandBufferLimits
     }
 
+    public var singleTokenSpeculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?
+            .singleTokenSpeculativeCommandBufferLimits
+    }
+
     public func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),
@@ -81,6 +86,12 @@ extension CBv2SteppableLanguageModelAdapter: CBv2PositionAxisProviding {
 extension CBv2SteppableLanguageModelAdapter: CBv2CompleteCheckpointKVTypeProviding {
     public var cbv2CompleteCheckpointKVDTypes: [DType]? {
         (model as? any CBv2CompleteCheckpointKVTypeProviding)?.cbv2CompleteCheckpointKVDTypes
+    }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2CheckpointStorageModel {
+    package var checkpointStorageModelType: String? {
+        (model as? any CBv2CheckpointStorageModel)?.checkpointStorageModelType
     }
 }
 
