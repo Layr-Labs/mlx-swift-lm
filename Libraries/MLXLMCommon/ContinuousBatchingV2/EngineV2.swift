@@ -245,6 +245,19 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     public func forwardShapeSnapshot() -> CBv2ForwardShapeSnapshot {
         loop.forwardShapeSnapshot()
     }
+    /// Reset and start a new profile scope at an idle engine boundary. Throws
+    /// `CBv2EngineProfileError.profilerDisabled` when profiling is off.
+    @_spi(Benchmarking)
+    public func beginEngineProfileObservation() throws -> CBv2EngineProfileReceipt {
+        try loop.beginEngineProfileObservation()
+    }
+
+    /// Bounded phase samples, low-cardinality events, and engine counters.
+    /// Returns `.disabled` when profiling is off; adds no device evaluation.
+    @_spi(Benchmarking)
+    public func engineProfileReceipt() -> CBv2EngineProfileReceipt {
+        loop.engineProfileSnapshot()
+    }
     /// Steps that evaluated the eager caches' offset/KV inner state (DAR-325
     /// guard). Test hook; engine-thread owned, read at quiescent points.
     public var offsetChainEvalSteps: Int { loop.offsetChainEvalSteps }
@@ -304,6 +317,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// keeps the row-and-context bound.
     public let glm5NextAdmittedBytesPerContextToken: Int?
 
+    /// Exclusive bound on admitted prompt token ids: the smallest token table
+    /// the caller or the model states, never above what `Int32` holds.
+    public let tokenIDLimit: Int
+
     public init(
         model: CBv2SteppableModel,
         layerKinds: [CBv2LayerKind],
@@ -327,9 +344,15 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         automaticMiMoPrefill: Bool = false,
         miMoPrefillMemoryBudget: MiMoV26PrefillMemoryBudget? = nil,
         reasoningBudgetsEnabled: Bool = CBv2ReasoningBudget.enabled(),
-        glm5NextAdmittedBytesPerContextToken: Int? = nil
+        glm5NextAdmittedBytesPerContextToken: Int? = nil,
+        tokenTableRowCount: Int? = nil
     ) {
         self.glm5NextAdmittedBytesPerContextToken = glm5NextAdmittedBytesPerContextToken
+        self.tokenIDLimit = CBv2TokenIDBounds.limit(
+            rowCounts: [
+                tokenTableRowCount,
+                (model as? any CBv2TokenTableProviding)?.cbv2TokenTables?.rowCount,
+            ].compactMap { $0 })
         // Explicit SDK scheduler choices stay unchanged unless the native
         // factory requests this optional default profile. Commit a wider copy
         // only after repricing and genuine budget installation below.
@@ -1220,7 +1243,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
             recurrentCheckpointChunkGrid: checkpointGrid
-                ?? (modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                ?? ((modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
+                    || modelCapabilities.requiresFixedPrefillChunkGrid)
                     ? schedulerConfig.prefillChunkSize : nil),
             causalMediaCheckpoints: modelCapabilities.supportsCausalMediaCheckpointReuse,
             prefixReuseCapability: prefixReuseCapability,
@@ -1565,6 +1589,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Throws `CBv2SchedulerError.duplicateRequestID` when the id is still
     /// live: the duplicate is rejected BEFORE any stream registration, so
     /// the original request's stream is never touched (PR#62 review).
+    /// Throws `CBv2TokenIDOutOfRange`, before any other work, for a prompt id
+    /// outside `0..<tokenIDLimit`.
     public func submit(_ request: CBv2Request) throws -> AsyncStream<CBv2Event> {
         // Without a retirement acknowledgement the terminal is the caller's
         // only release signal, so it keeps following checkpoint publication.
@@ -1618,6 +1644,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         -> (events: AsyncStream<CBv2Event>, registeredStream: CBv2OutputStream?)
     {
         let request = normalizedRequest(request)
+        try CBv2TokenIDBounds.validate(request.promptTokens, limit: tokenIDLimit)
         try requireAcceptingSubmissions()
         if request.multimodal?.nativeMediaToken != nil
             || (nativeShutdownState != nil && request.multimodal != nil)
@@ -1706,6 +1733,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         firstTokenDeadline: CBv2FirstTokenDeadlineAdmission
     ) async throws -> CBv2FirstTokenDeadlineResult {
         let request = normalizedRequest(request)
+        try CBv2TokenIDBounds.validate(request.promptTokens, limit: tokenIDLimit)
         try requireAcceptingSubmissions()
         // An invalidated/mutated seal is not a zero-work success, including
         // when payload mutation has removed the token from a native request.
@@ -1850,7 +1878,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard prefixCache != nil || residentPrefixBackend != nil else {
             return CBv2PrefixLookup(adoption: nil, outcome: .disabled, matchedTokens: 0)
         }
-        guard request.prefixCacheEnabled else {
+        guard request.allowsSharedPrefixCache else {
             return CBv2PrefixLookup(adoption: nil, outcome: .skippedPolicy, matchedTokens: 0)
         }
         guard cbv2LayerKindsAllowPrefixReuse(layerKinds) else {
@@ -1952,12 +1980,20 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// mutable index and physical page refs are intentionally untouched here.
     private func makeResidentPrefixProbe(for request: CBv2Request) -> CBv2PagedPrefixProbe? {
         guard let residentPrefixBackend,
-            request.prefixCacheEnabled,
-            cbv2LayerKindsAllowPrefixReuse(layerKinds),
-            request.multimodal == nil
+            request.allowsSharedPrefixCache,
+            cbv2LayerKindsAllowPrefixReuse(layerKinds)
         else { return nil }
+        let mediaKey: CBv2PrefixMediaKey?
+        if request.multimodal != nil {
+            guard CBv2BlockHasher.mediaBlockKeysDefaultEnabled,
+                let key = request.prefixMediaBlockKey
+            else { return nil }
+            mediaKey = key
+        } else {
+            mediaKey = nil
+        }
         return residentPrefixBackend.preparePrefixProbe(
-            tokens: request.promptTokens, cacheSalt: request.cacheSalt)
+            tokens: request.promptTokens, cacheSalt: request.cacheSalt, mediaKey: mediaKey)
     }
 
     /// Advisory only: no page reference is taken here. A generation-checked
@@ -2070,7 +2106,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         guard let contract = nativeCompletePrefixContract,
             completePrefixCache === store, completeCheckpointCodec === codec,
             request.multimodal == nil, request.positionState == nil,
-            request.maxTokens > 0, request.promptTokens.count > 1, request.prefixCacheEnabled,
+            request.maxTokens > 0, request.promptTokens.count > 1, request.allowsSharedPrefixCache,
             request.prefixCacheReceiptID != nil
         else {
             throw CBv2NativeShutdownError.unsupportedConsumer

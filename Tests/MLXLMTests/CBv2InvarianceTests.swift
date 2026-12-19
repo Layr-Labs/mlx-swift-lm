@@ -222,12 +222,7 @@ final class CBv2InvarianceTests: XCTestCase {
     /// difference into a flipped token; the KV is fixed prefilled context, so
     /// `maxAttendLength` — and hence the sizer's input — is constant per run.
     func testPagedRowInvariantToBatchmateAttendedLength() throws {
-        let source: String
-        do {
-            source = try PagedAttentionResources.loadSourceForCurrentProcess()
-        } catch {
-            throw XCTSkip("paged attention runtime resource unavailable: \(error)")
-        }
+        let source = PagedAttentionResources.source
 
         let kvHeads = 8
         let queryHeads = 64

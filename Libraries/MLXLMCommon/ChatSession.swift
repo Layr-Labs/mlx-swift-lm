@@ -45,6 +45,7 @@ public struct SpeculativeDecodingConfig: Sendable {
     package enum DraftModelSource: Sendable {
         case loaded(ModelContainer)
         case deferred(bytes: Int, @Sendable () async throws -> ModelContainer)
+        case coordinated(slot: String, MultiModelSpeculativeDraftCoordinator)
     }
 
     package let draftModelSource: DraftModelSource
@@ -104,6 +105,17 @@ public struct SpeculativeDecodingConfig: Sendable {
         self.memoryPolicy = memoryPolicy
     }
 
+    public init(
+        coordinator: MultiModelSpeculativeDraftCoordinator,
+        slot: String,
+        numDraftTokens: Int = 5,
+        memoryPolicy: SpeculativeDecodingMemoryPolicy? = nil
+    ) {
+        self.draftModelSource = .coordinated(slot: slot, coordinator)
+        self.numDraftTokens = numDraftTokens
+        self.memoryPolicy = memoryPolicy
+    }
+
     package var estimatedDraftModelBytes: Int? {
         guard case .deferred(let bytes, _) = draftModelSource else {
             return nil
@@ -117,6 +129,8 @@ public struct SpeculativeDecodingConfig: Sendable {
             draftModel
         case .deferred(_, let load):
             try await load()
+        case .coordinated(let slot, let coordinator):
+            try await coordinator.loadOrCreateDraft(for: slot)
         }
     }
 }
@@ -1386,89 +1400,99 @@ public final class ChatSession {
                                 generation = try defaultGeneration()
                             } else {
                                 let cachedDraftContainer = await loadedDraftModel.read { $0 }
-                                let draftContainer: ModelContainer
+                                let loadedDraft: ModelContainer?
                                 if let cachedDraftContainer {
-                                    draftContainer = cachedDraftContainer
+                                    loadedDraft = cachedDraftContainer
                                 } else {
-                                    draftContainer = try await speculativeDecoding.loadDraftModel()
+                                    do {
+                                        loadedDraft = try await speculativeDecoding.loadDraftModel()
+                                    } catch let error as SpeculativeDraftCreationError {
+                                        if error.reason == .loadFailed { throw error }
+                                        loadedDraft = nil
+                                    }
                                 }
 
-                                let draftModel = await draftContainer.perform { context in
-                                    SendableBox(context.model)
-                                }.consume()
-                                let memoryEvaluation = speculativeDecoding.memoryPolicy?.evaluate(
-                                    mainModel: model,
-                                    draftModel: draftModel)
+                                if let draftContainer = loadedDraft {
+                                    let draftModel = await draftContainer.perform { context in
+                                        SendableBox(context.model)
+                                    }.consume()
+                                    let memoryEvaluation = speculativeDecoding.memoryPolicy?
+                                        .evaluate(
+                                            mainModel: model,
+                                            draftModel: draftModel)
 
-                                if let memoryEvaluation,
-                                    !memoryEvaluation.shouldUseSpeculativeDecoding
-                                {
-                                    if memoryEvaluation.action == .fail {
-                                        throw SpeculativeDecodingMemoryError(
-                                            evaluation: memoryEvaluation)
-                                    }
+                                    if let memoryEvaluation,
+                                        !memoryEvaluation.shouldUseSpeculativeDecoding
+                                    {
+                                        if memoryEvaluation.action == .fail {
+                                            throw SpeculativeDecodingMemoryError(
+                                                evaluation: memoryEvaluation)
+                                        }
 
-                                    generation = try defaultGeneration()
-                                } else {
-                                    if cachedDraftContainer == nil {
-                                        await loadedDraftModel.update { storedDraftModel in
-                                            if storedDraftModel == nil {
-                                                storedDraftModel = draftContainer
+                                        generation = try defaultGeneration()
+                                    } else {
+                                        if cachedDraftContainer == nil {
+                                            await loadedDraftModel.update { storedDraftModel in
+                                                if storedDraftModel == nil {
+                                                    storedDraftModel = draftContainer
+                                                }
                                             }
                                         }
+
+                                        if reusedMainCacheWithoutDraft {
+                                            // The main cache took a suffix-only path, but
+                                            // speculation was admitted without a matching
+                                            // draft cache. Rebuild both from the full input.
+                                            kvCache = KVCacheStorage(
+                                                try model.newCache(parameters: generateParameters),
+                                                plan: kvCachePlan)
+                                            draftKVCache = nil
+                                            lmState = nil
+                                            input = preparedInput
+                                            cachedPromptTokenCount = 0
+                                        }
+
+                                        // Allocate the draft KV cache once and reuse it across turns,
+                                        // exactly like the main model's KV cache.
+                                        if draftKVCache == nil {
+                                            draftKVCache = KVCacheStorage(
+                                                try draftModel.newCache(
+                                                    parameters: generateParameters),
+                                                plan: kvCachePlan)
+                                            cache = .kvcache(
+                                                .init(
+                                                    main: kvCache,
+                                                    draft: draftKVCache,
+                                                    state: lmState,
+                                                    conversation: conversation))
+                                        }
+
+                                        let iterator = try SpeculativeTokenIterator(
+                                            input: input,
+                                            mainModel: model,
+                                            draftModel: draftModel,
+                                            mainCacheStorage: kvCache,
+                                            draftCacheStorage: draftKVCache!,
+                                            mainState: lmState,
+                                            parameters: generateParameters,
+                                            numDraftTokens: speculativeDecoding.numDraftTokens,
+                                            components: components
+                                        )
+                                        // Carry the post-prefill state, as the standard path does,
+                                        // so the next turn keeps its anchor.
+                                        lmState = iterator.state
+
+                                        generation = GenerationRun(
+                                            MLXLMCommon.generateTaskRecordingTokens(
+                                                promptTokenCount: input.text.tokens.size,
+                                                modelConfiguration: modelConfiguration,
+                                                tokenizer: tokenizer,
+                                                iterator: iterator,
+                                                tools: toolValidationSchemas,
+                                                toolCallPolicy: generateParameters.toolCallPolicy))
                                     }
-
-                                    if reusedMainCacheWithoutDraft {
-                                        // The main cache took a suffix-only path, but
-                                        // speculation was admitted without a matching
-                                        // draft cache. Rebuild both from the full input.
-                                        kvCache = KVCacheStorage(
-                                            try model.newCache(parameters: generateParameters),
-                                            plan: kvCachePlan)
-                                        draftKVCache = nil
-                                        lmState = nil
-                                        input = preparedInput
-                                        cachedPromptTokenCount = 0
-                                    }
-
-                                    // Allocate the draft KV cache once and reuse it across turns,
-                                    // exactly like the main model's KV cache.
-                                    if draftKVCache == nil {
-                                        draftKVCache = KVCacheStorage(
-                                            try draftModel.newCache(
-                                                parameters: generateParameters),
-                                            plan: kvCachePlan)
-                                        cache = .kvcache(
-                                            .init(
-                                                main: kvCache,
-                                                draft: draftKVCache,
-                                                state: lmState,
-                                                conversation: conversation))
-                                    }
-
-                                    let iterator = try SpeculativeTokenIterator(
-                                        input: input,
-                                        mainModel: model,
-                                        draftModel: draftModel,
-                                        mainCacheStorage: kvCache,
-                                        draftCacheStorage: draftKVCache!,
-                                        mainState: lmState,
-                                        parameters: generateParameters,
-                                        numDraftTokens: speculativeDecoding.numDraftTokens,
-                                        components: components
-                                    )
-                                    // Carry the post-prefill state, as the standard path does,
-                                    // so the next turn keeps its anchor.
-                                    lmState = iterator.state
-
-                                    generation = GenerationRun(
-                                        MLXLMCommon.generateTaskRecordingTokens(
-                                            promptTokenCount: input.text.tokens.size,
-                                            modelConfiguration: modelConfiguration,
-                                            tokenizer: tokenizer,
-                                            iterator: iterator,
-                                            tools: toolValidationSchemas,
-                                            toolCallPolicy: generateParameters.toolCallPolicy))
+                                } else {
+                                    generation = try defaultGeneration()
                                 }
                             }
                         } else {

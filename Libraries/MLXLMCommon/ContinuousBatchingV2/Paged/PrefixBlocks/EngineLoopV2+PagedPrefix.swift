@@ -16,11 +16,12 @@ extension EngineLoopV2 {
     func residentReusePlan(
         for match: CBv2PagedPrefixMatch, request: CBv2Request
     ) -> CBv2PrefixReusePlan? {
-        guard let plan = prefixReuseCapability.plan(
-            matchedBoundary: match.matchedTokens,
-            maximumSequenceLength: request.promptTokens.count + max(request.maxTokens, 1),
-            nominalFullKVBytesPerToken: nominalFullKVBytesPerToken,
-            reserveFullSequenceTokens: scheduler.reserveFullSequenceTokens),
+        guard
+            let plan = prefixReuseCapability.plan(
+                matchedBoundary: match.matchedTokens,
+                maximumSequenceLength: request.promptTokens.count + max(request.maxTokens, 1),
+                nominalFullKVBytesPerToken: nominalFullKVBytesPerToken,
+                reserveFullSequenceTokens: scheduler.reserveFullSequenceTokens),
             plan.prefillTokensSaved > 0
         else { return nil }
         return plan
@@ -104,8 +105,8 @@ extension EngineLoopV2 {
             var cursor = residentPrefixCursorByID[requestID],
             let rec = scheduler.record(for: requestID),
             let state = explicitState ?? kvStates[requestID],
-            rec.request.prefixCacheEnabled,
-            rec.request.multimodal == nil
+            rec.request.allowsSharedPrefixCache,
+            rec.request.multimodal == nil || cursor.mediaKey != nil
         else { return }
 
         let safeEnd = min(max(0, safeComputedEnd), rec.tokens.count)
@@ -117,10 +118,18 @@ extension EngineLoopV2 {
             let start = blockIndex * cursor.hasher.blockSize
             let end = start + cursor.hasher.blockSize
             guard end <= rec.tokens.count else { return }
-            let hash = cursor.hasher.blockHash(
-                parent: cursor.chainHashes.last,
-                blockTokens: rec.tokens[start ..< end],
-                blockIndex: blockIndex)
+            let hash =
+                if let mediaKey = cursor.mediaKey {
+                    cursor.hasher.mediaBlockHash(
+                        parent: cursor.chainHashes.last,
+                        blockTokens: rec.tokens[start ..< end],
+                        blockIndex: blockIndex, mediaKey: mediaKey)
+                } else {
+                    cursor.hasher.blockHash(
+                        parent: cursor.chainHashes.last,
+                        blockTokens: rec.tokens[start ..< end],
+                        blockIndex: blockIndex)
+                }
             cursor.chainHashes.append(hash)
         }
 

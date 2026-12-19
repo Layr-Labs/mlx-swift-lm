@@ -496,14 +496,25 @@ extension EngineLoopV2 {
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
         }
-        if mtp.planDepth > 0,
-            eligibleRows.contains(where: { !mtp.hasValidCarry(for: $0) })
-        {
-            // Seeding is step-global. Keep existing persistent histories
-            // resident and perform one ordinary hidden-returning target step
-            // for every eligible row rather than destroying their carries.
-            mtp.forceSynchronizedSeed()
-            mtp.recordControllerFallback("synchronized_seed")
+        if mtp.planDepth > 0 {
+            let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
+            let carryReadyRows = eligibleRows.count - carryMissingRows
+            if carryMissingRows > 0 {
+                // Default seeding is step-global: one hidden-returning target
+                // step for every eligible row keeps their histories resident.
+                // The opt-in keeps the positive depth for a mixed plan.
+                let mixedCarryRounds =
+                    config.mtpMixedCarryRounds ?? CBv2MTPMixedCarryRounds.envEnabled
+                if CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: mixedCarryRounds, carryReadyRows: carryReadyRows,
+                    carryMissingRows: carryMissingRows)
+                {
+                    mtp.recordMixedCarryCohortPlan()
+                } else {
+                    mtp.forceSynchronizedSeed()
+                    mtp.recordControllerFallback("synchronized_seed")
+                }
+            }
         }
 
         for rec in rows {
@@ -603,7 +614,7 @@ extension EngineLoopV2 {
             hybridPrefixCache != nil || completeCheckpointCapture?.codec.assistant != nil,
             (mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter)?.checkpointsNonSpeculatingRows
                 == true,
-            rec.request.prefixCacheEnabled, !rec.request.hasOutOfBandCheckpointInput,
+            rec.request.allowsSharedPrefixCache, !rec.request.hasOutOfBandCheckpointInput,
             rec.preemptionCount == 0
         else { return false }
         // The final prompt token alone is a decode row whose state is released.

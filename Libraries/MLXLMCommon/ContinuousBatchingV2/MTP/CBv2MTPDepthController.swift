@@ -168,6 +168,9 @@ final class CBv2MTPDepthController {
     }
 
     let maxDepth: Int
+    /// Key controller state by exact planned decode rows instead of the
+    /// power-of-two bucket (`exactWidthKeys`). Off preserves bucket sharing.
+    let exactWidthKeys: Bool
     let fixedDepth: Int?
     /// Fixed depth by planned decode rows (`CBv2MTPConfig.fixedDraftTokensByDecodeRows`).
     let fixedDepthByDecodeRows: [Int]?
@@ -191,10 +194,12 @@ final class CBv2MTPDepthController {
 
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
-        maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false
+        maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
+        exactWidthKeys: Bool = false
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
+        self.exactWidthKeys = exactWidthKeys
         self.fixedDepth = fixedDepth.map { min(max($0, 0), resolvedMax) }
         // Only a fixed depth takes a width table; an empty table is none.
         let table =
@@ -230,6 +235,14 @@ final class CBv2MTPDepthController {
         return bucket
     }
 
+    /// The state key for a plan of `plannedDecodeRows` decode rows: its exact
+    /// row count when `exactWidthKeys` is on, else the power-of-two bucket.
+    /// Widths sharing a bucket otherwise share cost and acceptance estimates.
+    func rowKey(_ plannedDecodeRows: Int) -> Int {
+        guard plannedDecodeRows > 0 else { return 0 }
+        return exactWidthKeys ? plannedDecodeRows : Self.decodeRowBucket(plannedDecodeRows)
+    }
+
     func preview(plannedDecodeRows: Int, canSpeculate: Bool) -> CBv2MTPDepthDecision {
         decide(plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate, mutate: false)
     }
@@ -243,7 +256,7 @@ final class CBv2MTPDepthController {
     func beginWorkload(rowIDs: [CBv2RequestID]) {
         guard usesCommittedDecodeBaseline, Set(rowIDs) != Set(workloadRows) else { return }
         workloadRows = rowIDs
-        let bucket = Self.decodeRowBucket(rowIDs.count)
+        let bucket = rowKey(rowIDs.count)
         guard bucket > 0 else { return }
         let previous = buckets[bucket] ?? BucketState()
         var fresh = BucketState()
@@ -264,7 +277,7 @@ final class CBv2MTPDepthController {
     /// by the driver; only shape knowledge and isolated depth-zero warmup survive.
     func invalidateWorkload() {
         guard usesCommittedDecodeBaseline else { return }
-        let bucket = Self.decodeRowBucket(workloadRows.count)
+        let bucket = rowKey(workloadRows.count)
         workloadRows.removeAll(keepingCapacity: true)
         guard bucket > 0 else { return }
         var fresh = BucketState()
@@ -291,7 +304,7 @@ final class CBv2MTPDepthController {
         guard usesCommittedDecodeBaseline, decision.depth > 0,
             decision.depth <= maxDepth, wallTimeNanos > 0,
             committedTokens > 0, rowCount > 0,
-            Self.decodeRowBucket(rowCount) == decision.decodeRowBucket
+            rowKey(rowCount) == decision.decodeRowBucket
         else {
             cancelCommittedWindow(decodeRowBucket: decision.decodeRowBucket)
             return false
@@ -455,7 +468,7 @@ final class CBv2MTPDepthController {
     private func decide(
         plannedDecodeRows: Int, canSpeculate: Bool, mutate: Bool
     ) -> CBv2MTPDepthDecision {
-        let bucket = Self.decodeRowBucket(plannedDecodeRows)
+        let bucket = rowKey(plannedDecodeRows)
         guard bucket > 0 else {
             return finish(
                 CBv2MTPDepthDecision(

@@ -707,6 +707,9 @@ final class HistoricalWindowCheckpointEngineTests: XCTestCase {
             engine.loopForTesting.onEngineQueueSync {
                 capture.historicalSlotStagedByteCapOverride = cap
                 capture.historicalStagedByteBudgetOverride = .max
+                // Keep staged windows held until finish so this test exercises
+                // the slot-wide staged-window cap while the donor is mid-decode.
+                engine.loopForTesting.prefillCompletionCheckpointPublishOverrideForTesting = false
             }
             let donorStream = try engine.submit(
                 .init(

@@ -204,6 +204,12 @@ func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = []) throws
 func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bool) throws
     -> ModelCheckpoint
 {
+    if MappedWeightResidency.isEnabled(),
+        let mapped = (try? MappedWeightLoading.loadModelCheckpoint(urls: urls, isRead: isRead))
+            ?? nil
+    {
+        return mapped
+    }
     struct WorkItem {
         let file: Int
         let url: URL
@@ -582,65 +588,71 @@ public func loadWeights(
         isRead: { name in
             exclusions.mapName(name) != nil && checkpointFilter?(name) != false
         })
+    // Keep mapped-range base buffers alive through sanitize, parameter update,
+    // bf16 conversion, and inference materialization so every mapped tensor has
+    // `data.use_count() >= 2` and MLX never donates file-mapped pages in place.
+    let mappedRangeHolders = checkpoint.mappedRangeHolders
     mark("read shards (parallel)")
 
-    let prism = try (model as? any PrismHadamardLoading).map {
-        try PrismHadamardCheckpoint(
-            directory: modelDirectory,
-            configuration: $0.prismCheckpoint, weights: checkpoint.weights)
-    }
-    if prism != nil {
-        checkpoint.weights = checkpoint.weights.filter { !$0.key.hasSuffix(".signs") }
-    }
+    try withExtendedLifetime(mappedRangeHolders) {
+        let prism = try (model as? any PrismHadamardLoading).map {
+            try PrismHadamardCheckpoint(
+                directory: modelDirectory,
+                configuration: $0.prismCheckpoint, weights: checkpoint.weights)
+        }
+        if prism != nil {
+            checkpoint.weights = checkpoint.weights.filter { !$0.key.hasSuffix(".signs") }
+        }
 
-    // Stage the checkpoint's quantization policy for sanitizers whose
-    // module-topology decisions depend on it (e.g. the Qwen3.5 routed-expert
-    // gate/up fusion, which must keep heterogeneous pairs split).
-    checkpoint.perLayerQuantization = perLayerQuantization
-    if let policyReceiving = model as? QuantizationPolicyReceiving {
-        policyReceiving.checkpointPerLayerQuantization = perLayerQuantization
+        // Stage the checkpoint's quantization policy for sanitizers whose
+        // module-topology decisions depend on it (e.g. the Qwen3.5 routed-expert
+        // gate/up fusion, which must keep heterogeneous pairs split).
+        checkpoint.perLayerQuantization = perLayerQuantization
+        if let policyReceiving = model as? QuantizationPolicyReceiving {
+            policyReceiving.checkpointPerLayerQuantization = perLayerQuantization
+        }
+
+        // per-model cleanup (models can inspect metadata to customize behavior)
+        checkpoint = try model.prepareCheckpoint(checkpoint)
+        mark("sanitize")
+
+        try applyCheckpoint(checkpoint, to: model) { weights in
+            mark("quantize wire")
+            try prism?.install(model: model, weights: weights)
+        }
+        mark("update params")
+
+        // Drop the staging checkpoint before dtype conversion so we don't keep
+        // two copies of safetensor arrays alive during the bf16 pass.
+        checkpoint.weights.removeAll(keepingCapacity: false)
+        if let materializing = model as? IncrementalCheckpointMaterializing,
+            materializing.needsIncrementalCheckpointMaterialization
+        {
+            try materializing.materializeCheckpointWeightsIncrementally()
+            mark("incremental checkpoint materialization")
+        }
+        MLX.Memory.clearCache()
+
+        // Convert fp16 parameters to bf16 to eliminate AsType cascades.
+        // Metal's kernel dispatcher promotes mixed fp16/fp32 operations to full fp32,
+        // causing extra kernel dispatches across all layers. bf16 shares fp32's exponent
+        // range, so the promotion is eliminated. Quantization scales/biases are also
+        // converted — QuantizedMatmul uses scales dtype to determine output dtype.
+        //
+        // Controlled by DARKBLOOM_BF16_WEIGHTS (default: ON, set to "0" to disable).
+        // The conversion runs before the derived inference state is prepared, so
+        // that state is built from the converted weights.
+        let bf16Env = ProcessInfo.processInfo.environment["DARKBLOOM_BF16_WEIGHTS"] ?? "1"
+        if bf16Env == "1" && prism == nil {
+            convertToBFloat16(model: model)
+            mark("bf16 convert")
+        }
+
+        // Build derived inference-only state and realize the model while the loader
+        // still has exclusive access. Forward passes must remain read-only.
+        materializeModelForInference(model)
+        mark("eval")
     }
-
-    // per-model cleanup (models can inspect metadata to customize behavior)
-    checkpoint = try model.prepareCheckpoint(checkpoint)
-    mark("sanitize")
-
-    try applyCheckpoint(checkpoint, to: model) { weights in
-        mark("quantize wire")
-        try prism?.install(model: model, weights: weights)
-    }
-    mark("update params")
-
-    // Drop the staging checkpoint before dtype conversion so we don't keep
-    // two copies of safetensor arrays alive during the bf16 pass.
-    checkpoint.weights.removeAll(keepingCapacity: false)
-    if let materializing = model as? IncrementalCheckpointMaterializing,
-        materializing.needsIncrementalCheckpointMaterialization
-    {
-        try materializing.materializeCheckpointWeightsIncrementally()
-        mark("incremental checkpoint materialization")
-    }
-    MLX.Memory.clearCache()
-
-    // Convert fp16 parameters to bf16 to eliminate AsType cascades.
-    // Metal's kernel dispatcher promotes mixed fp16/fp32 operations to full fp32,
-    // causing extra kernel dispatches across all layers. bf16 shares fp32's exponent
-    // range, so the promotion is eliminated. Quantization scales/biases are also
-    // converted — QuantizedMatmul uses scales dtype to determine output dtype.
-    //
-    // Controlled by DARKBLOOM_BF16_WEIGHTS (default: ON, set to "0" to disable).
-    // The conversion runs before the derived inference state is prepared, so
-    // that state is built from the converted weights.
-    let bf16Env = ProcessInfo.processInfo.environment["DARKBLOOM_BF16_WEIGHTS"] ?? "1"
-    if bf16Env == "1" && prism == nil {
-        convertToBFloat16(model: model)
-        mark("bf16 convert")
-    }
-
-    // Build derived inference-only state and realize the model while the loader
-    // still has exclusive access. Forward passes must remain read-only.
-    materializeModelForInference(model)
-    mark("eval")
 }
 
 /// Quantize the layers `checkpoint` has scales for, then update `module` with strict validation.

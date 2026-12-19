@@ -1,16 +1,19 @@
 // CBv2IdleWake.swift
 //
-// Opt-in seam (Qwen4 today): a model whose engine wakes for a request the
+// Universal idle wake (`CBv2IdleWakeModel`): an engine wakes for a request the
 // moment it is enqueued on an idle loop (superseding the pending idle recheck)
 // and, while truly idle (no work, not draining) for 100 ms, re-polls every
-// 25 ms instead of every 1 ms. The 1 ms poll is ~1,000 wake-ups a second (~3.7 %
-// of a core on an idle provider); the kick keeps pickup immediate however long
-// the recheck sleeps. Scheduling only: every step computes what it computed.
+// 25 ms (and every 200 ms from 1 s of true idle) instead of every 1 ms. The
+// 1 ms poll is ~1,000 wake-ups a second (~3.7 % of a core on an idle provider);
+// the direct enqueue kick keeps pickup immediate however long the recheck
+// sleeps. Scheduling only: every step computes what it computed.
 
 import Foundation
 
-/// A model that asks for the idle wake. Models that do not conform (or answer
-/// false) keep today's 1 ms idle recheck.
+/// Optional per-model override for CBv2 idle wake behavior. Models that do not
+/// conform use the universal engine default (`cbv2WakesIdleEngine == true`,
+/// `cbv2IdleWakeLongBackoff == true`, `cbv2IdleWakeCoalesce == false`); models
+/// that conform may explicitly opt out or opt into burst coalescing.
 public protocol CBv2IdleWakeModel: AnyObject {
     /// True: enqueue kicks an idle loop and the idle recheck backs off. Read
     /// once per engine loop.
@@ -26,9 +29,9 @@ public protocol CBv2IdleWakeModel: AnyObject {
 }
 
 extension CBv2IdleWakeModel {
-    /// Default: the 25 ms stage only.
-    public var cbv2IdleWakeLongBackoff: Bool { false }
-    /// Default: the kick steps at once.
+    /// Default: 200 ms long backoff stage enabled when idle wake is active.
+    public var cbv2IdleWakeLongBackoff: Bool { true }
+    /// Default: the kick steps at once (no lone-request coalesce hold).
     public var cbv2IdleWakeCoalesce: Bool { false }
 }
 

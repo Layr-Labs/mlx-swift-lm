@@ -75,18 +75,10 @@ enum DiffusionGemmaSoftEmbedding {
 
     private static let kernel: MLXFast.MLXFastKernel? = {
         guard (try? Qwen4ExpMetalHeaders.validateResources()) != nil else { return nil }
-        var quantized = Qwen4ExpMetalHeaders.quantized
-        guard
-            let start = quantized.range(
-                of:
-                    "\ntemplate <typename T, int group_size, int bits, int D, bool batched>\n[[kernel]]"
-            )
-                ?? quantized.range(of: "\n[[kernel]]")
-        else { return nil }
-        quantized = String(quantized[..<start.lowerBound])
         let header =
             Qwen4ExpMetalHeaders.gemm + "\n"
-            + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + quantized + """
+            + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
+                + """
 
                 constant int diffusion_soft_K = 262144;
                 constant int diffusion_soft_N = 2816;

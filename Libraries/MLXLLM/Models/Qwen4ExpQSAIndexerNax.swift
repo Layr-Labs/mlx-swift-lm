@@ -44,6 +44,7 @@ enum Qwen4ExpQSAIndexerNax {
         environment: [String: String]
     ) -> MLXArray? {
         guard supportsCompression(compressRatio), isEnabled(environment: environment),
+            NAXKernelEnablement.provenForHost(.qwen4QSAIndexerNAX),
             Qwen4ExpHCPrefillNax.available,
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(1) == 4, queries.dim(3) == 128,
             pooled.ndim == 4, pooled.dim(0) == 1, pooled.dim(1) == 1, pooled.dim(3) == 128,

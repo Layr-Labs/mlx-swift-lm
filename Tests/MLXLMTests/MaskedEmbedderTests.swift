@@ -2,8 +2,9 @@
 
 import Foundation
 import MLX
-@testable import MLXLLM
 import Testing
+
+@testable import MLXLLM
 
 @Suite("Gemma4MaskedEmbedder")
 struct MaskedEmbedderTests {
@@ -69,6 +70,37 @@ struct MaskedEmbedderTests {
         // At least one value should appear 12 times (the sentinel).
         let sentinelCount = valueCounts.values.max() ?? 0
         #expect(sentinelCount >= 12)
+    }
+
+    @Test func orderingMustBePermutationOfVocabulary() throws {
+        let (embedder, _) = buildEmbedder()
+        try embedder.validateTokenOrdering()
+        let refused: [[Int32]] = [
+            Array(0 ..< 15) + [16], [-1] + Array(1 ..< 16), [0] + Array(0 ..< 15), Array(0 ..< 15),
+        ]
+        for ordering in refused {
+            embedder.setTestWeights(
+                centroidsWeight: .zeros([8, 4]), tokenOrdering: MLXArray(ordering))
+            #expect(throws: Gemma4MTPError.self) { try embedder.validateTokenOrdering() }
+        }
+    }
+
+    @Test func idsOutsideHeadReadRowZero() {
+        // Every centroid is selected, so the out-of-range entry is gathered.
+        let embedder = Gemma4MaskedEmbedder(hiddenSize: 4, numCentroids: 8, topK: 8, vocabSize: 16)
+        let lmHead = MLXArray((0 ..< 64).map { Float($0 % 7) }).reshaped([16, 4])
+        let hidden = MLXArray([Float(1), 2, 3, 4]).reshaped([1, 1, 4])
+        func logits(_ ordering: [Int32]) -> [Float] {
+            embedder.setTestWeights(
+                centroidsWeight: .zeros([8, 4]), tokenOrdering: MLXArray(ordering))
+            return embedder(hiddenStates: hidden, lmHeadWeight: lmHead)
+                .reshaped([-1]).asArray(Float.self)
+        }
+        var outside = Array(Int32(0) ..< 16)
+        outside[9] = 1 << 20
+        var rowZero = outside
+        rowZero[9] = 0
+        #expect(logits(outside) == logits(rowZero))
     }
 
     @Test func argmaxFallsInTopKCentroid() {

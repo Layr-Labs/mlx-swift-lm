@@ -37,6 +37,9 @@ let package = Package(
         .executable(
             name: "mlx-server",
             targets: ["mlx-server"]),
+        .executable(
+            name: "nax-proof-probe",
+            targets: ["nax-proof-probe"]),
         .library(
             name: "MLXFoundationModels",
             targets: ["MLXFoundationModels"]),
@@ -128,11 +131,12 @@ let package = Package(
                 "README.md"
             ],
             resources: [
-                // CBv2 paged-attention MSL source, JIT-compiled at runtime
-                // via MLXFast.metalKernel (NOT compiled by SwiftPM).
+                // The paged-attention and native Qwen4 Metal sources. The
+                // runtime compiles the copies embedded in the binary
+                // (EmbeddedMetalSources.swift, scripts/embed-metal-sources.py);
+                // these text copies ship for reference and release checks.
+                // SwiftPM must not compile them.
                 .copy("ContinuousBatchingV2/Paged/pagedattention.metal"),
-                // Exact MLX preambles used by native Qwen4 JIT kernels.
-                // Copy as text; SwiftPM must not compile these header fragments.
                 .copy("Resources/Qwen4Metal"),
             ]
         ),
@@ -167,6 +171,11 @@ let package = Package(
             name: "mlx-server",
             dependencies: ["MLXLMServer"],
             path: "Executables/mlx-server"
+        ),
+        .executableTarget(
+            name: "nax-proof-probe",
+            dependencies: ["MLXLMCommon"],
+            path: "Executables/nax-proof-probe"
         ),
         .target(
             name: "MLXRerankers",
@@ -263,6 +272,7 @@ let package = Package(
                 .process("Resources/gemma4-E4B-assistant-config.json"),
                 .process("Resources/mtp-oracle/gemma4-e2b-block3-max64.json"),
                 .process("Resources/block_hash_vectors.json"),
+                .process("Resources/prefix_media_block_key_v2_vectors.json"),
                 .process("Resources/qwen35-video-layout-golden.json"),
                 .process("Resources/inkling2-vision-reference-precision.json"),
                 .process("Resources/inkling2-vision-tiny-oracle.json"),

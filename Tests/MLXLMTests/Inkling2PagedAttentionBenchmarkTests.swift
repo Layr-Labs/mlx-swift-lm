@@ -162,7 +162,7 @@ final class Inkling2PagedAttentionBenchmarkTests: XCTestCase {
         MLX.GPU.set(memoryLimit: 12 << 30)
         MLX.GPU.set(cacheLimit: 2 << 30)
         let pool = makePool(pages: 16_384)
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         let proj = (MLXRandom.normal([16, 1024]) * 0.5).asType(.bfloat16)
         let chain = Int(ProcessInfo.processInfo.environment["INKLING2_ATTN_BENCH_CHAIN"] ?? "48")!
         let contexts = [1024, 8192, 32768, 131_072]
@@ -322,7 +322,7 @@ final class Inkling2PagedAttentionBenchmarkTests: XCTestCase {
         MLX.GPU.set(memoryLimit: 12 << 30)
         MLX.GPU.set(cacheLimit: 2 << 30)
         let pool = makePool(pages: 16_384)
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         let proj = (MLXRandom.normal([16, 1024]) * 0.5).asType(.bfloat16)
         let batches =
             (ProcessInfo.processInfo.environment["INKLING2_ATTN_LATENCY_BATCHES"]
@@ -809,7 +809,7 @@ final class Inkling2PagedAttentionBenchmarkTests: XCTestCase {
         MLX.GPU.set(memoryLimit: 12 << 30)
         MLX.GPU.set(cacheLimit: 2 << 30)
         let pool = makePool(pages: 16_384)
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         let proj = (MLXRandom.normal([16, 1024]) * 0.5).asType(.bfloat16)
         let copy = MLXFast.metalKernel(
             name: "inkling2_gpu_floor", inputNames: ["x"], outputNames: ["y"],

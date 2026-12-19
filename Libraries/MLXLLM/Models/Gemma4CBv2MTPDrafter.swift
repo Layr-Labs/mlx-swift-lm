@@ -36,7 +36,16 @@ struct Gemma4Wave4: Sendable {
 
     init(_ environment: [String: String]) {
         let master = environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-        idleWake = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"]) == "1"
+        let wakeRaw = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if let wakeRaw, ["0", "false", "no", "off"].contains(wakeRaw) {
+            idleWake = false
+        } else if let wakeRaw, ["1", "true", "yes", "on"].contains(wakeRaw) {
+            idleWake = true
+        } else {
+            idleWake = true
+        }
         parallelArgMax = (master ?? environment["DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"]) == "1"
         rectAttention = (master ?? environment["DARKBLOOM_GEMMA4_RECT_ATTENTION"]) == "1"
     }

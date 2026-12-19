@@ -758,7 +758,7 @@ extension EngineLoopV2 {
             for: rec.id,
             maximumSequenceLength: rec.request.promptTokens.count
                 + max(rec.request.maxTokens, 1),
-            historicalPrefixPromptTokens: rec.request.prefixCacheEnabled
+            historicalPrefixPromptTokens: rec.request.allowsSharedPrefixCache
                 && completeCheckpointCapture?.codec.assistant
                     is any CBv2HistoricalMTPPrefixCheckpointCoding
                 ? rec.request.promptTokens : nil)
@@ -1029,8 +1029,13 @@ extension EngineLoopV2 {
                 // Captures are already fenced. Overlap the read-only draft
                 // with target graph construction; finalization still joins
                 // this token through the acceptance packet. At depth one,
-                // nextHidden is unused and need not be materialized.
-                if draftIndex == 0 && mtp.drafter.supportsEarlyDraftSubmission {
+                // nextHidden is unused and need not be materialized. With
+                // `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1` every draft step is
+                // submitted as soon as it is built; off, only step zero is.
+                if mtp.submitsStatelessDraftStepEarly(
+                    draftIndex,
+                    supportsEarlyDraftSubmission: mtp.drafter.supportsEarlyDraftSubmission)
+                {
                     retainNativeWork([next, nextHidden])
                     try requireNativeWork()
                     asyncEval(next)
