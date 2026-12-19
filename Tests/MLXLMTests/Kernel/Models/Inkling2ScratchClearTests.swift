@@ -348,6 +348,21 @@ extension KernelTests {
             try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2", rest)
         }
 
+        /// The certified NAX prep decides whether to seed from `xMeta`, which thread 0
+        /// writes to device memory, so the barrier before that branch orders device
+        /// memory too and every thread takes the same branch to the clear.
+        @Test func certifiedNaxPrepOrdersTheSeedFlagBeforeItBranches() throws {
+            let code = ThreadgroupClearAssertions.withoutComments(
+                Inkling2CertifiedHead.prepH256SeedNaxSource)
+            let branch = try #require(code.range(of: "bool doSeed=false;"))
+            let before = code[..<branch.lowerBound]
+            #expect(before.contains("xMeta[r*8u+4u]=isfinite(nt)?nt:INFINITY;"))
+            #expect(code[branch.upperBound...].contains("isfinite(xMeta[r*8u+4u])"))
+            #expect(
+                before.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(
+                    "threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);"))
+        }
+
         /// The braced block that starts with `opening`, searched from `start`: its range,
         /// from `opening` to the matching `}`, and the text inside it.
         static func block(

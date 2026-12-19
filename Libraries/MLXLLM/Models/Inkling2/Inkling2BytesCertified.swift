@@ -3283,7 +3283,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 float nt=sqrt(tss)*xSc*1.002f, fe=sqrt(smQ[0][4])*xSc*(4.0f*sqrt(float(K)*0.25f)*1.005f);
                 xMeta[r*8u+4u]=isfinite(nt)?nt:INFINITY; xMeta[r*8u+5u]=xSc; xMeta[r*8u+6u]=smW[0]; xMeta[r*8u+7u]=isfinite(fe)?fe:INFINITY;
               }
-              TGB;
+              // Device scope: doSeed below reads thread 0's xMeta store.
+              threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
               bool doSeed=false; uint dt=0xFFFFFFFFu;
               if constexpr (HAS_DRAFT) { if (int(r)<kd) { int rawDt=draftTokens[r]; if (rawDt>=0&&uint(rawDt)<uint(N)&&isfinite(xMeta[r*8u+4u])) { dt=uint(rawDt); doSeed=true; } } }
               if (!doSeed) { if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } }
