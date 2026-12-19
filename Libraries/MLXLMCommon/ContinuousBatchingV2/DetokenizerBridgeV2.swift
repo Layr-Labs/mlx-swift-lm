@@ -20,21 +20,31 @@ public final class CBv2TextDetokenizer: CBv2IncrementalDetokenizer {
 
     private let detokenizer: DetokenizerV2
     private let holdback: StopHoldback
+    private let batchPush: Bool
 
     /// True once a stop string fully matched; the engine finishes the
     /// request with `.stop` and no further text is ever emitted.
     public private(set) var matchedStopString = false
 
-    public init(detokenizer: DetokenizerV2, holdback: StopHoldback) {
+    public init(
+        detokenizer: DetokenizerV2, holdback: StopHoldback, batchPush: Bool = false
+    ) {
         self.detokenizer = detokenizer
         self.holdback = holdback
+        self.batchPush = batchPush
     }
 
     public func push(_ tokens: [Int]) -> String {
         guard !matchedStopString else { return "" }
-        var text = ""
-        for token in tokens {
-            text += detokenizer.append(token)
+        let text: String
+        if batchPush, tokens.count > 1 {
+            text = detokenizer.append(contentsOf: tokens)
+        } else {
+            var joined = ""
+            for token in tokens {
+                joined += detokenizer.append(token)
+            }
+            text = joined
         }
         guard !holdback.isPassthrough else { return text }
         let scan = holdback.ingest(text)
@@ -62,10 +72,14 @@ public final class CBv2TextDetokenizerFactory: CBv2DetokenizerFactory {
 
     private let tokenizer: any Tokenizer
     private let skipSpecialTokens: Bool
+    private let batchPush: Bool
 
-    public init(tokenizer: any Tokenizer, skipSpecialTokens: Bool = false) {
+    public init(
+        tokenizer: any Tokenizer, skipSpecialTokens: Bool = false, batchPush: Bool = false
+    ) {
         self.tokenizer = tokenizer
         self.skipSpecialTokens = skipSpecialTokens
+        self.batchPush = batchPush
     }
 
     public func makeDetokenizer(stopStrings: [String]) -> CBv2IncrementalDetokenizer {
@@ -78,6 +92,7 @@ public final class CBv2TextDetokenizerFactory: CBv2DetokenizerFactory {
         CBv2TextDetokenizer(
             detokenizer: DetokenizerV2(
                 tokenizer: tokenizer, skipSpecialTokens: skipSpecialTokens),
-            holdback: StopHoldback(stopStrings: stopStrings, scope: scope))
+            holdback: StopHoldback(stopStrings: stopStrings, scope: scope),
+            batchPush: batchPush)
     }
 }

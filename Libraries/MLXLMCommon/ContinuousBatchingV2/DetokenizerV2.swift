@@ -94,6 +94,33 @@ public final class DetokenizerV2 {
         return emitted
     }
 
+    /// Append several generated tokens (one committed MTP window, for
+    /// example) with ONE segment decode instead of one per token. For
+    /// append-only decodes (byte-level BPE) the concatenated emitted bytes
+    /// equal those of appending the tokens one at a time; a newline inside
+    /// the batch defers the segment restart to the batch boundary. The same
+    /// holdback, clean-boundary and soft-cap rules apply.
+    public func append(contentsOf tokens: [Int]) -> String {
+        guard !tokens.isEmpty else { return "" }
+        if tokens.count == 1 { return append(tokens[0]) }
+        segmentTokens.append(contentsOf: tokens)
+        let decoded = decodeSegment()
+        let stable = Self.strippingTrailingReplacementRun(decoded)
+        let emitted = emit(upTo: stable)
+
+        // Same clean-boundary guard as `append(_:)`. A newline inside the
+        // batch waits for the next push instead of restarting mid-batch: the
+        // sequence stays in the segment, so its context and emitted prefix
+        // are unchanged for an append-only decode.
+        if stable.count == decoded.count,
+            stable == emittedPrefix,
+            (decoded.last == UInt8(ascii: "\n") || segmentTokens.count >= maxSegmentTokens)
+        {
+            startNewSegment()
+        }
+        return emitted
+    }
+
     /// Release any held-back text at end of generation. A trailing
     /// incomplete character (the model stopped mid-sequence) decodes to
     /// U+FFFD here — that is end-of-stream, not mid-stream.
